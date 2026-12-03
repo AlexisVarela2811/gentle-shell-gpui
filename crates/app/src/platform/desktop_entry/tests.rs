@@ -277,3 +277,64 @@ fn quotes_reserved_exec_characters() {
             .any(|line| line == r#"Exec="/opt/\\"\\\\\\$\\`" %f"#)
     );
 }
+
+#[test]
+fn a_second_install_reports_nothing_changed() {
+    let root = DataHome::new();
+    let exe = root.exe("Gentle Shell");
+    assert!(matches!(
+        change(&root.0, Some(&exe), true).unwrap(),
+        Change::Applied
+    ));
+    let entry = root.0.join(ENTRY);
+    let icon = root.0.join(ICON);
+    let before = [&entry, &icon].map(|p| fs::read(p).unwrap());
+    assert!(matches!(
+        change(&root.0, Some(&exe), true).unwrap(),
+        Change::Unchanged
+    ));
+    assert_eq!(before, [&entry, &icon].map(|p| fs::read(p).unwrap()));
+}
+
+#[test]
+fn removing_when_nothing_is_installed_reports_nothing_changed() {
+    let root = DataHome::new();
+    assert!(matches!(
+        change(&root.0, None, false).unwrap(),
+        Change::Unchanged
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn notices_say_what_happened() {
+    let ok = || Ok(());
+    assert_eq!(
+        finish(Change::Applied, true, ok()),
+        "Desktop entry installed"
+    );
+    assert_eq!(
+        finish(Change::Applied, false, ok()),
+        "Desktop entry removed"
+    );
+    assert_eq!(
+        finish(Change::Unchanged, true, ok()),
+        "Desktop entry already installed"
+    );
+    assert_eq!(
+        finish(Change::Unchanged, false, ok()),
+        "Desktop entry already removed"
+    );
+    assert_eq!(
+        finish(Change::PreservedUnmarked, true, ok()),
+        "Existing unmarked desktop entry left unchanged"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_cache_refresh_is_a_warning_not_an_error() {
+    let message = finish(Change::Applied, true, Err("exit status: 1".into()));
+    assert!(message.starts_with("Desktop entry installed"), "{message}");
+    assert!(message.contains("exit status: 1"), "{message}");
+}
