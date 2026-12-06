@@ -173,20 +173,29 @@ fn change_with_assets(
     Ok(outcome)
 }
 
-/// The notice for a finished change. A failed launcher-cache refresh does not
-/// undo the change, so it is reported as a warning inside a success.
+/// What a finished change tells the user. The UI renders it in the interface
+/// language; a failed launcher-cache refresh does not undo the change, so it
+/// travels beside the notice and is shown as a warning.
 #[cfg(target_os = "linux")]
-fn finish(change: Change, install: bool, refresh: Result<(), String>) -> String {
-    let message = match change {
-        Change::PreservedUnmarked => "Existing unmarked desktop entry left unchanged",
-        Change::Unchanged if install => "Desktop entry already installed",
-        Change::Unchanged => "Desktop entry already removed",
-        Change::Applied if install => "Desktop entry installed",
-        Change::Applied => "Desktop entry removed",
+pub struct Outcome {
+    /// Locale key of the notice text.
+    pub key: &'static str,
+    /// Why refreshing the launcher cache failed, if it did.
+    pub refresh_error: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+fn finish(change: Change, install: bool, refresh: Result<(), String>) -> Outcome {
+    let key = match change {
+        Change::PreservedUnmarked => "palette.desktop_entry.unmarked_kept",
+        Change::Unchanged if install => "palette.desktop_entry.already_installed",
+        Change::Unchanged => "palette.desktop_entry.already_removed",
+        Change::Applied if install => "palette.desktop_entry.installed",
+        Change::Applied => "palette.desktop_entry.removed",
     };
-    match refresh {
-        Ok(()) => message.into(),
-        Err(e) => format!("{message}, but updating the desktop database failed: {e}"),
+    Outcome {
+        key,
+        refresh_error: refresh.err(),
     }
 }
 
@@ -262,7 +271,7 @@ fn lock_data(metadata: &fs::Metadata) -> io::Result<std::os::unix::net::UnixList
 }
 
 #[cfg(target_os = "linux")]
-pub fn run(install: bool) -> Result<String, String> {
+pub fn run(install: bool) -> Result<Outcome, String> {
     let data = dirs::data_dir().ok_or("Cannot locate your user data directory")?;
     let exe = std::env::current_exe().ok();
     if install {

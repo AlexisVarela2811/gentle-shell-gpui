@@ -308,33 +308,35 @@ fn removing_when_nothing_is_installed_reports_nothing_changed() {
 #[cfg(target_os = "linux")]
 #[test]
 fn notices_say_what_happened() {
-    let ok = || Ok(());
+    let key = |change, install| finish(change, install, Ok(())).key;
     assert_eq!(
-        finish(Change::Applied, true, ok()),
-        "Desktop entry installed"
+        key(Change::Applied, true),
+        "palette.desktop_entry.installed"
+    );
+    assert_eq!(key(Change::Applied, false), "palette.desktop_entry.removed");
+    assert_eq!(
+        key(Change::Unchanged, true),
+        "palette.desktop_entry.already_installed"
     );
     assert_eq!(
-        finish(Change::Applied, false, ok()),
-        "Desktop entry removed"
+        key(Change::Unchanged, false),
+        "palette.desktop_entry.already_removed"
     );
     assert_eq!(
-        finish(Change::Unchanged, true, ok()),
-        "Desktop entry already installed"
-    );
-    assert_eq!(
-        finish(Change::Unchanged, false, ok()),
-        "Desktop entry already removed"
-    );
-    assert_eq!(
-        finish(Change::PreservedUnmarked, true, ok()),
-        "Existing unmarked desktop entry left unchanged"
+        key(Change::PreservedUnmarked, true),
+        "palette.desktop_entry.unmarked_kept"
     );
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_failed_cache_refresh_is_a_warning_not_an_error() {
-    let message = finish(Change::Applied, true, Err("exit status: 1".into()));
-    assert!(message.starts_with("Desktop entry installed"), "{message}");
-    assert!(message.contains("exit status: 1"), "{message}");
+fn a_failed_cache_refresh_travels_beside_the_notice() {
+    let outcome = finish(Change::Applied, true, Err("exit status: 1".into()));
+    assert_eq!(outcome.key, "palette.desktop_entry.installed");
+    assert_eq!(outcome.refresh_error.as_deref(), Some("exit status: 1"));
+    assert!(
+        finish(Change::Applied, true, Ok(()))
+            .refresh_error
+            .is_none()
+    );
 }
