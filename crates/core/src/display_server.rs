@@ -7,6 +7,8 @@
 //! window can't draw its own), while its Wayland windows get none.
 
 use std::ffi::OsStr;
+use std::path::PathBuf;
+use std::time::SystemTime;
 
 /// Any value but empty or `0` keeps the window on Wayland under a Wayland
 /// session, at the cost of the in-app browser; `0` keeps it on XWayland,
@@ -46,6 +48,23 @@ pub fn linux_window(
         (true, false) => DisplayServer::Wayland,
         (false, false) => DisplayServer::None,
     }
+}
+
+/// The X authority file to connect with when `XAUTHORITY` is unset: the newest
+/// `xauth_*` cookie in `$XDG_RUNTIME_DIR` (XWayland writes one per session),
+/// else `~/.Xauthority` when the caller found one. A Wayland session need not
+/// export `XAUTHORITY`, so GPUI's X11 connection otherwise fails with
+/// "Authorization required, but no authorization protocol specified". The
+/// caller reads the runtime dir and checks the home file; this only chooses.
+pub fn x11_authority_cookie(
+    runtime_cookies: &[(PathBuf, SystemTime)],
+    home_xauthority: Option<PathBuf>,
+) -> Option<PathBuf> {
+    runtime_cookies
+        .iter()
+        .max_by_key(|(_, modified)| *modified)
+        .map(|(path, _)| path.clone())
+        .or(home_xauthority)
 }
 
 #[cfg(test)]
@@ -109,5 +128,38 @@ mod tests {
             DisplayServer::X11
         );
         assert_eq!(linux_window(os(""), None, None, None), DisplayServer::None);
+    }
+
+    #[test]
+    fn the_x11_cookie_is_the_newest_runtime_xauth_else_the_home_file() {
+        use std::path::PathBuf;
+        use std::time::{Duration, SystemTime};
+        let epoch = SystemTime::UNIX_EPOCH;
+        let old = (PathBuf::from("/run/user/1000/xauth_old"), epoch);
+        let new = (
+            PathBuf::from("/run/user/1000/xauth_new"),
+            epoch + Duration::from_secs(10),
+        );
+        // The newest runtime cookie wins, whatever the order.
+        assert_eq!(
+            x11_authority_cookie(&[old.clone(), new.clone()], None),
+            Some(new.0.clone())
+        );
+        assert_eq!(
+            x11_authority_cookie(&[new.clone(), old.clone()], None),
+            Some(new.0.clone())
+        );
+        // No runtime cookie: the home file the caller found, else nothing.
+        let home = PathBuf::from("/home/me/.Xauthority");
+        assert_eq!(
+            x11_authority_cookie(&[], Some(home.clone())),
+            Some(home.clone())
+        );
+        assert_eq!(x11_authority_cookie(&[], None), None);
+        // A runtime cookie beats the home file.
+        assert_eq!(
+            x11_authority_cookie(&[new.clone()], Some(home.clone())),
+            Some(new.0)
+        );
     }
 }
