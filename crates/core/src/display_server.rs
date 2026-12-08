@@ -158,7 +158,7 @@ mod tests {
         assert_eq!(x11_authority_cookie(&[], None), None);
         // A runtime cookie beats the home file.
         assert_eq!(
-            x11_authority_cookie(&[new.clone()], Some(home.clone())),
+            x11_authority_cookie(std::slice::from_ref(&new), Some(home.clone())),
             Some(new.0)
         );
     }
