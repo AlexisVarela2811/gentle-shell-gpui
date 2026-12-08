@@ -164,6 +164,7 @@
   "settings.appearance.theme.motion_summary_still": "Sin movimiento. No cuesta nada.",
   "settings.appearance.theme.motion_note_battery": "Con batería: el movimiento baja a Moderado.",
   "settings.appearance.theme.motion_note_saving": "Mientras ahorra energía, las escenas quedan quietas.",
+  "settings.appearance.theme.power_easing": "Reducir movimiento en batería y ahorro de energía",
   "settings.appearance.theme.animate_unfocused": "Animar en segundo plano",
   "settings.appearance.theme.animate_unfocused_hint": "Las escenas y el movimiento de la UI del agente siguen aunque la app no esté adelante. Usa más batería.",
   "settings.appearance.theme.typing_kisses": "Besos al escribir",

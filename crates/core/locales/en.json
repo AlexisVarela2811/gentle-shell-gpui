@@ -164,6 +164,7 @@
   "settings.appearance.theme.motion_summary_still": "No motion. Costs nothing.",
   "settings.appearance.theme.motion_note_battery": "On battery: scenes move at Calm.",
   "settings.appearance.theme.motion_note_saving": "Saving power: scenes hold still.",
+  "settings.appearance.theme.power_easing": "Reduce motion on battery and power saver",
   "settings.appearance.theme.animate_unfocused": "Animate in the background",
   "settings.appearance.theme.animate_unfocused_hint": "Keep scenes and Agent UI motion running while the app isn't in front. Uses more battery.",
   "settings.appearance.theme.typing_kisses": "Typing kisses",

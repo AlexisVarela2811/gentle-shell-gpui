@@ -570,6 +570,18 @@ impl SettingsView {
                             }),
                     ),
             ))
+            .child(setting(
+                language::text(cx, "settings.appearance.theme.power_easing"),
+                None,
+                switch(
+                    "power-easing",
+                    backdrop::power_easing(cx),
+                    cx.listener(|_, on: &bool, _, cx| {
+                        backdrop::set_power_easing(*on, cx);
+                        cx.notify();
+                    }),
+                ),
+            ))
         })
         // Always offered: it covers Agent UI motion too, not only scenes.
         .child(setting(

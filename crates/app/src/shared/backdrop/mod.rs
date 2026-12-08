@@ -368,6 +368,23 @@ fn read_animate_unfocused(path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether the machine's power state eases the chosen motion, the person's
+/// choice in Configuration › Appearance, saved as `powerEasing` (`true` or
+/// `false`) in the app's settings file. Missing means on: on battery Fluid
+/// and Smooth slow to Calm, and saving power holds every scene still.
+const POWER_EASING_KEY: &str = "powerEasing";
+
+struct PowerEasingChoice(bool);
+
+impl Global for PowerEasingChoice {}
+
+/// The saved [`POWER_EASING_KEY`]: on unless it is `false`.
+fn read_power_easing(path: &std::path::Path) -> bool {
+    crate::shared::themes::read_key(path, POWER_EASING_KEY)
+        .and_then(|value| value.as_bool())
+        .unwrap_or(true)
+}
+
 /// Read the saved motion, decorations, background motion and custom
 /// background choices, and keep following the power state.
 pub fn init(cx: &mut App) {
@@ -391,6 +408,9 @@ pub fn init(cx: &mut App) {
     )));
     cx.set_global(UnfocusedChoice(
         store.as_deref().is_some_and(read_animate_unfocused),
+    ));
+    cx.set_global(PowerEasingChoice(
+        store.as_deref().is_none_or(read_power_easing),
     ));
     custom::init(cx);
     cx.set_global(PowerNow(power::current()));
@@ -419,17 +439,21 @@ pub fn motion(cx: &App) -> Motion {
         .map_or_else(Motion::default, |m| m.0)
 }
 
-/// How much scenes move now: the person's choice, eased by the power state.
-/// On battery Fluid and Smooth slow to Calm; saving power (Low Power Mode,
-/// battery saver) holds every scene still.
+/// How much scenes move now: the person's choice, eased by the power state
+/// when the person keeps power easing on ([`power_easing`]). On battery
+/// Fluid and Smooth slow to Calm; saving power (Low Power Mode, battery
+/// saver) holds every scene still.
 pub fn motion_now(cx: &App) -> Motion {
     let power = cx
         .try_global::<PowerNow>()
         .map_or_else(Power::default, |p| p.0);
-    eased(motion(cx), power)
+    eased(motion(cx), power, power_easing(cx))
 }
 
-fn eased(motion: Motion, power: Power) -> Motion {
+fn eased(motion: Motion, power: Power, easing: bool) -> Motion {
+    if !easing {
+        return motion;
+    }
     match (motion, power) {
         (_, Power::Saving) => Motion::Still,
         (Motion::Fluid | Motion::Smooth, Power::Battery) => Motion::Calm,
@@ -437,9 +461,32 @@ fn eased(motion: Motion, power: Power) -> Motion {
     }
 }
 
+/// Whether the machine's power state eases the chosen motion, by the
+/// person's choice.
+pub fn power_easing(cx: &App) -> bool {
+    cx.try_global::<PowerEasingChoice>().is_none_or(|c| c.0)
+}
+
+/// Choose and save whether the machine's power state eases the chosen
+/// motion.
+pub fn set_power_easing(on: bool, cx: &mut App) {
+    cx.set_global(PowerEasingChoice(on));
+    cx.refresh_windows();
+    if let Some(path) = crate::shared::themes::store_path() {
+        cx.background_executor()
+            .spawn(async move {
+                let _ = crate::shared::themes::write_key(&path, POWER_EASING_KEY, on.into());
+            })
+            .detach();
+    }
+}
+
 /// Why scenes move less than chosen right now, if they do, as the catalog key
 /// of the note.
 pub fn power_note_key(cx: &App) -> Option<&'static str> {
+    if !power_easing(cx) {
+        return None;
+    }
     let power = cx
         .try_global::<PowerNow>()
         .map_or_else(Power::default, |p| p.0);
@@ -1713,7 +1760,8 @@ fn paint_frame(
 mod tests {
     // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
     use super::{
-        Motion, Power, UNFOCUSED_KEY, eased, lets_move, read_animate_unfocused, scene_moves,
+        Motion, POWER_EASING_KEY, Power, UNFOCUSED_KEY, eased, lets_move, read_animate_unfocused,
+        read_power_easing, scene_moves,
     };
 
     #[test]
@@ -1734,7 +1782,7 @@ mod tests {
         // Reduced motion, Still, saving power or no speed still win.
         assert!(!scene_moves(Motion::Calm, 1., false, false, true, true));
         assert!(!scene_moves(Motion::Still, 1., false, false, true, false));
-        let saving = eased(Motion::Fluid, Power::Saving);
+        let saving = eased(Motion::Fluid, Power::Saving, true);
         assert!(!scene_moves(saving, 1., false, false, true, false));
         assert!(!scene_moves(Motion::Calm, 0., false, false, true, false));
     }
@@ -1747,6 +1795,49 @@ mod tests {
         assert!(!scene_moves(Motion::Calm, 1., true, true, true, false));
         assert!(!scene_moves(Motion::Calm, 1., true, true, false, false));
         assert!(scene_moves(Motion::Calm, 1., false, true, false, false));
+    }
+
+    #[test]
+    fn power_eases_motion_only_while_the_person_keeps_it_on() {
+        // On (the default, today's table): on battery Fluid and Smooth slow
+        // to Calm; saving power holds every scene still.
+        assert_eq!(eased(Motion::Fluid, Power::Battery, true), Motion::Calm);
+        assert_eq!(eased(Motion::Smooth, Power::Battery, true), Motion::Calm);
+        assert_eq!(eased(Motion::Calm, Power::Battery, true), Motion::Calm);
+        assert_eq!(eased(Motion::Fluid, Power::Saving, true), Motion::Still);
+        assert_eq!(eased(Motion::Still, Power::Saving, true), Motion::Still);
+        // Plugged in, nothing eases either way.
+        assert_eq!(eased(Motion::Fluid, Power::Plugged, true), Motion::Fluid);
+        assert_eq!(eased(Motion::Fluid, Power::Plugged, false), Motion::Fluid);
+        // Off: the machine's power state never changes the chosen motion.
+        for motion in Motion::ALL {
+            for power in [Power::Plugged, Power::Battery, Power::Saving] {
+                assert_eq!(eased(motion, power, false), motion);
+            }
+        }
+    }
+
+    #[test]
+    fn power_easing_is_on_until_saved_off() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "gentle-backdrop-power-easing-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        // No file, then a file without the key: on (today's behavior).
+        assert!(read_power_easing(&path));
+        crate::shared::themes::write_key(&path, "theme", "Gentle".into()).unwrap();
+        assert!(read_power_easing(&path));
+        crate::shared::themes::write_key(&path, POWER_EASING_KEY, false.into()).unwrap();
+        assert!(!read_power_easing(&path));
+        crate::shared::themes::write_key(&path, POWER_EASING_KEY, true.into()).unwrap();
+        assert!(read_power_easing(&path));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
