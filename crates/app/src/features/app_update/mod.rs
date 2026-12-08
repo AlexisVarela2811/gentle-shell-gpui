@@ -22,6 +22,7 @@ mod install;
 mod network;
 mod relaunch;
 mod release;
+mod server;
 
 // The extraction functions are `crate::features`'s: the setup installs unpack
 // their downloads with the same code, and their words are read here.
@@ -39,6 +40,9 @@ pub const RELEASES_URL: &str =
 const SUMS: &str = "SHA256SUMS";
 /// The executable inside every archive (`.exe` on Windows).
 const BINARY: &str = "gentle-shell-gpui";
+/// The server this app runs for its agents, beside itself where it is its
+/// own file (`server::ensure`).
+const SERVER: &str = "gentle-shell-server";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
@@ -362,6 +366,18 @@ pub fn init(cx: &mut App) {
         .detach();
     if !is_dev(CURRENT) {
         check(false, cx);
+        // An install that arrived without the server it runs for its agents
+        // (#674) cannot start a tab: fetch this release's own one, once,
+        // while the window opens. With a server already beside the app this
+        // returns at once.
+        let words = Words::read(cx);
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(error) = server::ensure(CURRENT, &words) {
+                    eprintln!("the server could not be fetched: {}", error.message);
+                }
+            })
+            .detach();
     }
 }
 

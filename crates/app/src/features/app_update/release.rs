@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{BINARY, Problem, Words};
+use super::{BINARY, Problem, RELEASES_URL, SERVER, Words};
 use gentle_core::version::{is_newer, stable_parts};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +57,24 @@ pub(super) fn asset_name(version: &str, os: &str, arch: &str) -> Option<String> 
         _ => return None,
     };
     Some(format!("{BINARY}-{version}-{suffix}"))
+}
+
+/// The release's own server archive for `(os, arch)`: the app keeps the
+/// server as a file beside itself on Windows and Linux, while macOS has it
+/// inside the bundle. `None` where there is nothing to place.
+pub(super) fn server_asset_name(version: &str, os: &str, arch: &str) -> Option<String> {
+    let suffix = match (os, arch) {
+        ("windows", "x86_64") => "windows-x86_64.zip".to_string(),
+        ("linux", "x86_64") => "linux-x86_64.tar.gz".to_string(),
+        _ => return None,
+    };
+    Some(format!("{SERVER}-{version}-{suffix}"))
+}
+
+/// Where a release's asset is fetched from when only its version is known:
+/// the tag's own download, as `packaging/server/install.sh` does.
+pub(super) fn asset_url(version: &str, name: &str) -> String {
+    format!("{RELEASES_URL}/download/v{version}/{name}")
 }
 
 pub(super) fn platform_asset(release: &Release) -> Option<&Asset> {
@@ -241,6 +259,29 @@ mod tests {
         assert_eq!(name("linux", "aarch64"), None);
         assert_eq!(name("windows", "aarch64"), None);
         assert_eq!(name("freebsd", "x86_64"), None);
+    }
+
+    #[test]
+    fn names_the_server_asset_per_platform() {
+        let name = |os, arch| server_asset_name("1.2.3", os, arch);
+        assert_eq!(
+            name("windows", "x86_64").as_deref(),
+            Some("gentle-shell-server-1.2.3-windows-x86_64.zip")
+        );
+        assert_eq!(
+            name("linux", "x86_64").as_deref(),
+            Some("gentle-shell-server-1.2.3-linux-x86_64.tar.gz")
+        );
+        // macOS keeps it inside the bundle, which an update swaps whole.
+        assert_eq!(name("macos", "aarch64"), None);
+        assert_eq!(name("linux", "aarch64"), None);
+        assert_eq!(
+            asset_url("1.2.3", "gentle-shell-server-1.2.3-windows-x86_64.zip"),
+            concat!(
+                "https://github.com/Gentleman-Programming/gentle-shell-gpui/releases",
+                "/download/v1.2.3/gentle-shell-server-1.2.3-windows-x86_64.zip"
+            )
+        );
     }
 
     #[test]

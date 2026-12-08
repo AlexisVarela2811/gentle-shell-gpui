@@ -42,7 +42,7 @@ pub(super) fn bundle_of(exe: &Path) -> Option<PathBuf> {
 
 /// `…/target/[<triple>/]{debug,release,dist}/<exe>`: a `cargo` build, not a
 /// release (`<triple>` for cross builds such as the packaging scripts make).
-fn in_cargo_target(exe: &Path) -> bool {
+pub(super) fn in_cargo_target(exe: &Path) -> bool {
     let profile = exe.parent();
     let named =
         |p: Option<&Path>, name: &str| p.and_then(Path::file_name).is_some_and(|n| n == name);
@@ -166,19 +166,24 @@ pub(super) fn replace_running_exe(target: &Path, new: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The `gentle-shell-server` the installers put beside the app's `exe`.
-pub(super) fn server_beside(exe: &Path) -> PathBuf {
-    exe.with_file_name(if cfg!(windows) {
+/// The server's file name, as the installers put it beside the app.
+pub(super) fn server_name() -> &'static str {
+    if cfg!(windows) {
         "gentle-shell-server.exe"
     } else {
         "gentle-shell-server"
-    })
+    }
+}
+
+/// The `gentle-shell-server` the installers put beside the app's `exe`.
+pub(super) fn server_beside(exe: &Path) -> PathBuf {
+    exe.with_file_name(server_name())
 }
 
 /// Windows and Linux: the server that came with the update replaces the
 /// one beside `exe` (macOS's is inside the bundle, swapped whole). An
 /// archive without one leaves it as it is.
-fn replace_server(exe: &Path, payload: &Path) -> io::Result<()> {
+pub(super) fn replace_server(exe: &Path, payload: &Path) -> io::Result<()> {
     let (new, installed) = (server_beside(payload), server_beside(exe));
     if !new.is_file() {
         return Ok(());
@@ -283,6 +288,11 @@ pub(super) fn install_blocking(
         let payload = find_payload(std::env::consts::OS, &unpacked, &release.version, words)
             .map_err(fail(words.unexpected_archive.clone()))?;
         replace(&target, &payload, words)?;
+        // An archive without a server leaves the new app unable to start a
+        // tab (#674); the release publishes its server separately too.
+        if let Err(error) = super::server::ensure(&release.version, words) {
+            eprintln!("the server could not be fetched: {}", error.message);
+        }
         Ok(target.path().to_path_buf())
     })();
     let _ = fs::remove_dir_all(&work);
