@@ -44,10 +44,6 @@ impl SessionView {
         let levels = self.models.thinking_levels.clone();
         let current = self.models.thinking.clone();
         let name = effort_name(cx, &current);
-        let shorts: Vec<String> = levels
-            .iter()
-            .map(|level| effort_short_name(cx, level))
-            .collect();
         let index = effort_index(&levels, &current);
         let fraction = effort_fraction(&levels, &current);
         // Glide only right after a change: the card's elements are rebuilt
@@ -148,7 +144,7 @@ impl SessionView {
                     .child(effort_slider(
                         &levels, &current, fraction, from, moves, &weak,
                     ))
-                    .child(effort_labels(&levels, &shorts, index, &weak))
+                    .child(effort_labels(cx, &levels, index, &weak))
                     .child(thinking_switch(cx));
                 let card = keys.slider(card, step);
                 ui::island(cx)
@@ -469,12 +465,7 @@ fn effort_slider(
 }
 
 /// Level names under their stops; the current one in the brand color.
-fn effort_labels(
-    levels: &[String],
-    shorts: &[String],
-    index: usize,
-    weak: &WeakEntity<SessionView>,
-) -> Div {
+fn effort_labels(cx: &App, levels: &[String], index: usize, weak: &WeakEntity<SessionView>) -> Div {
     let count = levels.len();
     div()
         .relative()
@@ -499,7 +490,7 @@ fn effort_labels(
                 .on_click(move |_, _, cx| {
                     let _ = weak.update(cx, |this, cx| this.set_thinking(pick.clone(), cx));
                 })
-                .child(shorts[i].clone())
+                .child(effort_short_name(cx, level))
         }))
 }
 
@@ -544,9 +535,11 @@ fn thinking_switch(cx: &App) -> Div {
 #[cfg(test)]
 mod tests {
     use super::{
-        EFFORT_INSET, EFFORT_KNOB, EFFORT_TRACK_W, effort_fill_w, effort_fraction, effort_step,
-        effort_stop_x,
+        EFFORT_INSET, EFFORT_KNOB, EFFORT_TRACK_W, effort_fill_w, effort_fraction,
+        effort_level_key, effort_name, effort_short_name, effort_step, effort_stop_x,
     };
+    use crate::shared::language;
+    use gpui_kit::TestAppContext;
 
     /// The level names the interface draws are the catalog's, in every
     /// language: a level is the app's own text, not Pi's id.
@@ -555,7 +548,8 @@ mod tests {
         let catalog = gentle_core::locale::Catalog::builtin();
         for level in gentle_core::profiles::THINKING_LEVELS {
             for form in ["name", "short"] {
-                let key = format!("session.picker.effort.{level}.{form}");
+                // The key the code asks for, so the two cannot drift apart.
+                let key = effort_level_key(level, form);
                 assert!(
                     catalog.lookup("en", &key).is_some(),
                     "`{key}` has no English text"
@@ -574,19 +568,69 @@ mod tests {
     fn spanish_names_the_levels_and_an_unknown_one_keeps_its_id() {
         let catalog = gentle_core::locale::Catalog::builtin();
         assert_eq!(
-            catalog.lookup("es", "session.picker.effort.medium.name"),
+            catalog.lookup("es", &effort_level_key("medium", "name")),
             Some("medio")
         );
         assert_eq!(
-            catalog.lookup("es", "session.picker.effort.high.name"),
+            catalog.lookup("es", &effort_level_key("high", "name")),
             Some("alto")
+        );
+        // The slider keeps short forms that fit under their stop.
+        assert_eq!(
+            catalog.lookup("es", &effort_level_key("max", "short")),
+            Some("máx")
         );
         // The id stays the value sent with `set_thinking_level`, so the
         // catalog falls back to it for a level it does not know.
         assert_eq!(
-            catalog.lookup("es", "session.picker.effort.ultra.name"),
+            catalog.lookup("es", &effort_level_key("ultra", "name")),
             None
         );
+    }
+
+    /// The names the interface draws come from the catalog, in the language
+    /// in use, and a level the catalog does not know keeps its raw id
+    /// (#689).
+    #[gpui::test]
+    fn the_level_names_come_from_the_catalog(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            language::use_for_test("es", cx);
+        });
+        cx.update(|cx| {
+            assert_eq!(effort_name(cx, "medium"), "medio");
+            assert_eq!(effort_name(cx, "high"), "alto");
+            assert_eq!(effort_short_name(cx, "max"), "máx");
+            // Pi's id is what the catalog falls back to for a level it
+            // does not know.
+            assert_eq!(effort_name(cx, "ultra"), "ultra");
+            assert_eq!(effort_short_name(cx, "ultra"), "ultra");
+        });
+    }
+
+    /// English keeps the names and the short forms the app drew before
+    /// the names came from the catalog: the level's id, and "min"/"med"
+    /// under their stop.
+    #[test]
+    fn english_keeps_the_names_and_short_forms_it_drew_before() {
+        let catalog = gentle_core::locale::Catalog::builtin();
+        for level in gentle_core::profiles::THINKING_LEVELS {
+            assert_eq!(
+                catalog.lookup("en", &effort_level_key(level, "name")),
+                Some(level),
+                "English named `{level}` with its id"
+            );
+            let short = match level {
+                "minimal" => "min",
+                "medium" => "med",
+                other => other,
+            };
+            assert_eq!(
+                catalog.lookup("en", &effort_level_key(level, "short")),
+                Some(short),
+                "English shortened `{level}` to `{short}`"
+            );
+        }
     }
 
     #[test]
