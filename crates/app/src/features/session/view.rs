@@ -2655,6 +2655,22 @@ impl Render for SessionView {
                         // A wheel or trackpad scroll takes over from a glide and
                         // shows the rail's thumb.
                         .on_scroll(cx.listener(|this, _, _, cx| this.on_user_scroll(cx)))
+                        // A plain click in the conversation hands focus back to
+                        // the composer, so typing keeps going after clicking a
+                        // message (to read, scroll or rest the pointer). Text
+                        // selection keeps its focus: the next copy needs it.
+                        // Links, buttons and menus consume their own clicks and
+                        // take focus after this, so they keep theirs.
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                                if gpui_kit::base::TextSelection::selected_text(window, cx)
+                                    .is_empty()
+                                {
+                                    this.focus_composer(window, cx);
+                                }
+                            }),
+                        )
                         // A gutter for the message rail on the left edge.
                         .child(
                             div()

@@ -7516,3 +7516,63 @@ fn an_extension_notify_toasts_and_lights_the_bell_only_when_it_failed(cx: &mut T
         "and leaves one row behind the bell"
     );
 }
+
+/// A plain click in the transcript (not a drag, not a link or button, no
+/// text selection) hands focus back to the composer, so typing after
+/// clicking the conversation keeps going where the person writes. Selecting
+/// text keeps the selection's focus: a copy follows.
+#[gpui::test]
+fn a_plain_transcript_click_refocuses_the_composer(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Block, Item};
+    use gpui_kit::{MouseButton, point, px};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (view, cx) = rooted_tab(cx);
+    view.update_in(cx, |view, window, cx| {
+        view.transcript.items.push(Item::Assistant {
+            blocks: vec![Block::Text("the parser is fixed".into())],
+            streaming: false,
+            error: None,
+        });
+        view.sync_view(cx);
+        view.focus_composer(window, cx);
+    });
+    cx.run_until_parked();
+    let bounds = cx.debug_bounds("answer-0-0").expect("the answer is drawn");
+    let inside = point(bounds.left() + px(4.), bounds.top() + px(8.));
+
+    // A plain click in the answer's text: the composer keeps the focus.
+    cx.simulate_mouse_down(inside, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(inside, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        use gpui_kit::Focusable as _;
+        let focused = view.read(cx).composer().read(cx).focus_handle(cx);
+        assert!(
+            focused.is_focused(window),
+            "a plain click in the transcript must leave focus in the composer"
+        );
+    });
+
+    // Selecting text with a drag keeps the text's focus: the copy that
+    // follows needs it.
+    let (start, end) = (
+        point(bounds.left() + px(1.), bounds.top() + px(8.)),
+        point(bounds.right() - px(1.), bounds.top() + px(8.)),
+    );
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        use gpui_kit::Focusable as _;
+        let focused = view.read(cx).composer().read(cx).focus_handle(cx);
+        assert!(
+            !focused.is_focused(window),
+            "a drag selection in the transcript must keep the text's focus"
+        );
+    });
+}
