@@ -42,6 +42,17 @@ pub fn region(host: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether an upstream error is Z.AI's balance/resource-pack error (code
+/// 1113): the endpoint answered, so the key simply carries no plan or
+/// balance there — usually because the wrong endpoint was picked at sign-in.
+pub fn is_balance_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    error.contains("1113")
+        && (error.contains("余额不足")
+            || lower.contains("insufficient balance")
+            || lower.contains("resource package"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,5 +106,34 @@ mod tests {
     #[test]
     fn matching_ignores_case_and_a_final_dot() {
         assert_eq!(region("Open.BigModel.CN."), Some("providers.region.china"));
+    }
+
+    #[test]
+    fn the_real_chinese_balance_error_is_recognized() {
+        let error = r#"429: {"code":"1113","message":"余额不足或可用资源包,请充值。"}"#;
+        assert!(is_balance_error(error));
+    }
+
+    #[test]
+    fn the_real_english_balance_error_is_recognized() {
+        let error = r#"{"error":{"code":"1113","message":"Insufficient balance or no resource package. Please recharge."}}"#;
+        assert!(is_balance_error(error));
+    }
+
+    #[test]
+    fn an_unrelated_error_is_not_a_balance_error() {
+        assert!(!is_balance_error("rate limit exceeded, retry later"));
+    }
+
+    #[test]
+    fn the_code_alone_is_not_enough() {
+        assert!(!is_balance_error(
+            r#"{"code":"1113","message":"something else"}"#
+        ));
+    }
+
+    #[test]
+    fn the_phrase_alone_is_not_enough() {
+        assert!(!is_balance_error("insufficient balance in your wallet"));
     }
 }
