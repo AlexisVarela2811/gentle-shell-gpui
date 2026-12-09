@@ -3062,6 +3062,8 @@
   "providers.remote.open_shell_on": ". Open Gentle Shell in a terminal on",
   "providers.remote.open_terminal_prefix": "Open a terminal on",
   "providers.remote.this_agent_runs_on": "This agent runs on",
+  "providers.region.china": "China",
+  "providers.region.international": "International",
   "providers.row.api_key": "API key",
   "providers.row.env": "env",
   "providers.row.signed_in": "signed in",
