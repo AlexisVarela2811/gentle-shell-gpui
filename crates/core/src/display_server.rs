@@ -50,9 +50,16 @@ pub fn linux_window(
     }
 }
 
+/// Whether a file of `$XDG_RUNTIME_DIR` named `name` is the X cookie a
+/// compositor wrote for its XWayland: `xauth_*` (KWin and others) or
+/// `.mutter-Xwaylandauth.*` (GNOME's mutter).
+pub fn is_runtime_x11_cookie(name: &str) -> bool {
+    name.starts_with("xauth_") || name.starts_with(".mutter-Xwaylandauth.")
+}
+
 /// The X authority file to connect with when `XAUTHORITY` is unset: the newest
-/// `xauth_*` cookie in `$XDG_RUNTIME_DIR` (XWayland writes one per session),
-/// else `~/.Xauthority` when the caller found one. A Wayland session need not
+/// XWayland cookie in `$XDG_RUNTIME_DIR` ([`is_runtime_x11_cookie`]; one is
+/// written per session), else `~/.Xauthority` when the caller found one. A Wayland session need not
 /// export `XAUTHORITY`, so GPUI's X11 connection otherwise fails with
 /// "Authorization required, but no authorization protocol specified". The
 /// caller reads the runtime dir and checks the home file; this only chooses.
@@ -128,6 +135,24 @@ mod tests {
             DisplayServer::X11
         );
         assert_eq!(linux_window(os(""), None, None, None), DisplayServer::None);
+    }
+
+    #[test]
+    fn a_runtime_x11_cookie_is_the_one_kwin_or_mutter_writes() {
+        assert!(is_runtime_x11_cookie("xauth_AbC123"));
+        assert!(is_runtime_x11_cookie(".mutter-Xwaylandauth.9XK2A3"));
+        // Anything else in the runtime dir is not a cookie.
+        for other in [
+            "xauth",
+            "Xauthority",
+            ".Xauthority",
+            "mutter-Xwaylandauth.9XK2A3",
+            ".mutter-Xwaylandauth",
+            "wayland-0",
+            "",
+        ] {
+            assert!(!is_runtime_x11_cookie(other), "{other}");
+        }
     }
 
     #[test]
