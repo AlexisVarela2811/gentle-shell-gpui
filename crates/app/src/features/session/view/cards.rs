@@ -213,9 +213,11 @@ struct CustomLook {
     body: CustomBody,
 }
 
-/// Custom messages whose text is Markdown.
+/// Custom messages whose text is Markdown: every extension message (pi-btw's
+/// `btw-note`, unknown types) is drawn like an answer, formatted and
+/// selectable; only a job notice keeps its monospace tail of output.
 pub(in crate::features::session) fn markdown_custom(kind: &str) -> bool {
-    kind == "gentle-agents.result"
+    kind != "gentle-jobs.notice"
 }
 
 fn custom_look(kind: &str, details: &serde_json::Value, cx: &App) -> CustomLook {
@@ -224,7 +226,11 @@ fn custom_look(kind: &str, details: &serde_json::Value, cx: &App) -> CustomLook 
         title,
         tone,
         badge: None,
-        body: CustomBody::Head,
+        body: if markdown_custom(kind) {
+            CustomBody::Markdown
+        } else {
+            CustomBody::Head
+        },
     };
     match kind {
         // gentle-agents.ts `taskDetails`: `{gentleAgents: {agent, status, …}}`.
@@ -313,7 +319,7 @@ fn custom_look(kind: &str, details: &serde_json::Value, cx: &App) -> CustomLook 
 
 #[cfg(test)]
 mod tests {
-    use super::{CustomBody, CustomLook, Tone, custom_look};
+    use super::{CustomBody, CustomLook, Tone, custom_look, markdown_custom};
     use gpui_kit::TestAppContext;
     use serde_json::json;
 
@@ -381,5 +387,39 @@ mod tests {
             ("Verification reminder", Tone::Warning)
         );
         assert_eq!(look(cx, "some.type", &json!({})).title, "some.type");
+    }
+
+    /// An extension's own message (pi-btw's `btw-note`, any unknown type)
+    /// is Markdown, drawn like an answer: formatted and selectable. Only a
+    /// job notice keeps its monospace tail.
+    #[gpui::test]
+    fn extension_messages_render_as_markdown(cx: &mut TestAppContext) {
+        for kind in ["btw-note", "some.type", "gentle-pi.review-preflight"] {
+            assert_eq!(
+                look(cx, kind, &json!({})).body,
+                CustomBody::Markdown,
+                "{kind}"
+            );
+        }
+        assert_eq!(
+            look(cx, "gentle-jobs.notice", &json!({})).body,
+            CustomBody::Tail
+        );
+        // The card asks for a Markdown body exactly when the view builds its
+        // Markdown state; otherwise it would draw no body at all.
+        for kind in [
+            "btw-note",
+            "some.type",
+            "gentle-agents.result",
+            "gentle-agents.message",
+            "gentle-jobs.notice",
+            "gentle-pi.exploration-budget",
+        ] {
+            assert_eq!(
+                look(cx, kind, &json!({})).body == CustomBody::Markdown,
+                markdown_custom(kind),
+                "{kind}"
+            );
+        }
     }
 }
