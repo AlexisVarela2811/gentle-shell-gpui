@@ -118,7 +118,7 @@ pub fn chip<V: EventEmitter<DiagramEvent>>(
                         let (ide, file, line) = (ide.clone(), file.clone(), code_ref.line);
                         menu = menu.item(
                             PopupMenuItem::new(
-                                language::text(cx, "genui.refs.open_in").replace("{}", &ide.name),
+                                language::text(cx, "genui.refs.open_in").replace("{}", ide.name),
                             )
                             .icon(Icon::new(IconName::CodeXml))
                             .on_click(move |_, _, _| {

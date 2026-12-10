@@ -106,9 +106,9 @@ impl TemplatesView {
         let result = store::dir(cx)
             .ok_or_else(|| "no data folder".to_string())
             .and_then(|dir| store::rename_template(&dir, path, name).map_err(|e| e.to_string()));
-        self.error = result
-            .err()
-            .map(|e| language::text(cx, "genui.templates.rename_failed").replace("{}", &e));
+        self.error = result.err().map(|e| {
+            language::text(cx, "genui.templates.rename_failed").replace("{}", &e.to_string())
+        });
         self.reload(cx);
         cx.notify();
     }
@@ -117,9 +117,9 @@ impl TemplatesView {
         let Some((path, _)) = self.list.get(ix) else {
             return;
         };
-        self.error = store::delete_template(path)
-            .err()
-            .map(|e| language::text(cx, "genui.templates.delete_failed").replace("{}", &e));
+        self.error = store::delete_template(path).err().map(|e| {
+            language::text(cx, "genui.templates.delete_failed").replace("{}", &e.to_string())
+        });
         self.reload(cx);
         cx.notify();
     }

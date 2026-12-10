@@ -359,7 +359,7 @@ impl UsageView {
                     .w(rems(*width / 16.))
                     .flex_shrink_0()
                     .text_right()
-                    .child(language::text(cx, *label))
+                    .child(language::text(cx, label))
             }))
     }
 
