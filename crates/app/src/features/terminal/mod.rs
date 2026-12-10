@@ -913,6 +913,25 @@ impl TerminalView {
         else {
             return;
         };
+        self.paste_text(&text, cx);
+    }
+
+    /// Files or folders dropped on the pane, from Finder or the file tree:
+    /// their paths typed at the prompt, escaped for the shell, the way a
+    /// paste would type them. The pane takes the focus, so typing goes on.
+    fn drop_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = gentle_core::terminal_drop::dropped_paths(paths, cfg!(not(windows)))
+        else {
+            return;
+        };
+        self.drop_first_interrupt(cx);
+        window.focus(&self.focus_handle, cx);
+        self.paste_text(&text, cx);
+    }
+
+    /// `text` to the shell as a paste: bracketed when the program asked for
+    /// it, otherwise with its line ends as the Return key.
+    fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
         let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
         let bytes = if bracketed {
             // Strip ESC so pasted text cannot end the bracket early.
@@ -1712,6 +1731,14 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::send_keystroke))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.drop_paths(paths.paths(), window, cx);
+            }))
+            .on_drop(cx.listener(
+                |this, drag: &crate::features::files::FileDrag, window, cx| {
+                    this.drop_paths(std::slice::from_ref(&drag.path), window, cx);
+                },
+            ))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
@@ -1872,6 +1899,66 @@ mod tests {
         cx.executor().advance_clock(Duration::from_secs(5));
         cx.run_until_parked();
         assert_eq!(told.get(), 2, "told while it wrote nothing");
+    }
+
+    /// A folder dropped from Finder on the pane is typed at the prompt,
+    /// escaped for the shell, as Ghostty does.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn a_folder_dropped_on_the_pane_types_its_escaped_path(cx: &mut gpui::TestAppContext) {
+        use std::time::{Duration, Instant};
+
+        use alacritty_terminal::grid::Dimensions as _;
+        use alacritty_terminal::index::{Column, Line, Point};
+        use gpui_kit::{ExternalPaths, FileDropEvent};
+
+        // `cat` keeps the line unsent, so the terminal's echo is all it shows.
+        let shell = || {
+            (
+                "/bin/sh".to_string(),
+                vec!["-c".to_string(), "exec cat".to_string()],
+            )
+        };
+        let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
+            super::TerminalView::with_shell(std::env::temp_dir(), shell, window, cx)
+        });
+        cx.run_until_parked();
+        let pane = cx
+            .debug_bounds("terminal-input")
+            .expect("the pane is drawn");
+        let folder = std::path::PathBuf::from("/tmp/My Folder (1)");
+        cx.simulate_event(FileDropEvent::Entered {
+            position: pane.center(),
+            paths: ExternalPaths(vec![folder].into()),
+        });
+        cx.simulate_event(FileDropEvent::Submit {
+            position: pane.center(),
+        });
+
+        // The screen's text drops trailing blanks; the space after the path
+        // is covered in `gentle_core::terminal_drop`.
+        let typed = r"/tmp/My\ Folder\ \(1\)";
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let screen = loop {
+            cx.run_until_parked();
+            let screen = cx.update(|_, cx| {
+                let term = view.read(cx).term.clone();
+                let term = term.lock();
+                let end = Point::new(
+                    Line(term.screen_lines() as i32 - 1),
+                    Column(term.columns() - 1),
+                );
+                term.bounds_to_string(Point::new(Line(0), Column(0)), end)
+            });
+            if screen.contains(typed) || Instant::now() > deadline {
+                break screen;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            screen.contains(typed),
+            "not typed at the prompt: {screen:?}"
+        );
     }
 
     /// Neither a backend's shell nor another machine's tells it wrote:
