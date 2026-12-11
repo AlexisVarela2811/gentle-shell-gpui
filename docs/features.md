@@ -524,6 +524,8 @@ Configuration → General → **Where agents run** keeps the app as the native f
 
 Sign in with a subscription (Claude Pro/Max, ChatGPT, Copilot, …) or an API key (DeepSeek, OpenAI, Gemini, …), or sign out. It runs Pi's own `ModelRuntime.login` through a small Node helper, and Pi writes `auth.json` as `/login` does.
 
+Under its name, each row also says where the provider's requests go: the host they are sent to, and its region where one family serves from more than one (Z.AI's China and international endpoints), so a key is stored under the right one.
+
 <details>
 <summary><kbd>More</kbd> <strong>How sign-in works</strong></summary>
 
