@@ -25,8 +25,9 @@ pub fn dropped_paths<P: AsRef<Path>>(paths: &[P], posix: bool) -> Option<String>
     Some(typed)
 }
 
-/// Characters an sh-like shell reads as more than themselves.
-const POSIX_SPECIAL: &str = " \t\\'\"`$&|;<>()[]{}*?!#~";
+/// Characters an sh-like shell reads as more than themselves (`^` is
+/// glob negation in zsh with `extendedglob`).
+const POSIX_SPECIAL: &str = " \t\\'\"`$&|;<>()[]{}*?!#~^";
 
 fn escape_posix(path: &str, out: &mut String) {
     if path.chars().any(char::is_control) {
@@ -90,6 +91,12 @@ mod tests {
             dropped_paths(&["/Users/me/My Folder (1)/it's $HOME&co"], true).as_deref(),
             Some(r"/Users/me/My\ Folder\ \(1\)/it\'s\ \$HOME\&co ")
         );
+    }
+
+    /// zsh with `extendedglob` reads `^` as glob negation.
+    #[test]
+    fn a_caret_is_escaped_for_zsh_extendedglob() {
+        assert_eq!(dropped_paths(&["/t/^x"], true).as_deref(), Some(r"/t/\^x "));
     }
 
     #[test]
