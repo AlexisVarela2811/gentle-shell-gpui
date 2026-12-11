@@ -11,7 +11,7 @@ use gpui_kit::*;
 use crate::features::updates::status::{
     Words, main_update_target, pi_update_available, status_rows,
 };
-use crate::shared::language;
+use crate::shared::{language, ui};
 
 use super::super::{
     SettingsView,
@@ -59,6 +59,11 @@ pub(super) fn backend_updates_section(
         language::text(cx, "settings.updates.backend.versions"),
         snapshot.versions.join(" · "),
     ))
+    // The rows below come from the active tab's Shell; one that runs in
+    // another environment has none that speak for this one.
+    .when_some(view.status_elsewhere(cx), |card, note| {
+        card.child(div().pt_2().text_xs().text_color(ui::muted()).child(note))
+    })
     .children(
         status
             .into_iter()

@@ -540,6 +540,7 @@ impl SettingsView {
     /// serve.
     fn reload_with(&mut self, refresh_updates: bool, cx: &mut Context<Self>) {
         self.ask_shell_status(cx);
+        let refresh_updates = self.follow_runs_on(refresh_updates, cx);
         let shell_updates = self.ask_update_status(refresh_updates, cx);
         if !shell_updates {
             self.shell_updates.status = None;

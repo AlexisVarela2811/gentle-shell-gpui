@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::shared::button::ActionButton;
+use gentle_core::backend::Backend;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -43,6 +44,52 @@ pub(super) struct ShellUpdates {
     wait_notice: Option<Task<()>>,
     /// The waiting notice timed out; the read stays awaited.
     wait_expired: bool,
+    /// The environment Where agents run selects while the active tab's agent
+    /// runs in another one: its status names that other install, so the card
+    /// reads the selected environment's npm check instead and says so.
+    elsewhere: Option<Backend>,
+    /// The tab's status was set aside for that reason: its own environment
+    /// selected again asks it afresh, so its full status returns.
+    ask_again: bool,
+}
+
+impl ShellUpdates {
+    /// Whether the active tab's Shell speaks for the environment Where agents
+    /// run selects. When it does not, nothing is asked of it and the npm path
+    /// of the selected environment runs instead.
+    pub(super) fn tab_reports(&self) -> bool {
+        self.elsewhere.is_none()
+    }
+
+    /// The selected environment the card has no tab for, when the active
+    /// tab's agent runs elsewhere.
+    pub(super) fn elsewhere(&self) -> Option<&Backend> {
+        self.elsewhere.as_ref()
+    }
+
+    /// Where agents run now selects `selected` while the active tab's agent
+    /// runs in `tab`, where it started (`runs_on.rs` never moves an open tab):
+    /// the status shown belongs to the other environment, so it is dropped
+    /// without a restart. Returns whether to ask the tab again, which happens
+    /// once its own environment is selected again.
+    fn follow(&mut self, tab: &Backend, selected: &Backend) -> bool {
+        if tab == selected {
+            self.elsewhere = None;
+            return std::mem::take(&mut self.ask_again);
+        }
+        self.elsewhere = Some(selected.clone());
+        let status = self.status.take().is_some();
+        let pending = self.pending.take().is_some();
+        let awaiting = self.awaiting.take().is_some();
+        if status || pending || awaiting {
+            // Nothing is waited on for a status the card no longer shows; the
+            // tab answers afresh when its own environment returns.
+            self.wait_notice = None;
+            self.wait_expired = false;
+            self.ask_again = true;
+        }
+        false
+    }
 }
 
 impl SettingsView {
@@ -51,6 +98,9 @@ impl SettingsView {
     /// answer (not advertised, its tab still starting, or it failed before),
     /// and then the npm path runs as before.
     pub(super) fn ask_update_status(&mut self, refresh: bool, cx: &mut Context<Self>) -> bool {
+        if !self.shell_updates.tab_reports() {
+            return false;
+        }
         if self.shell_updates.failed {
             return false;
         }
@@ -87,6 +137,29 @@ impl SettingsView {
             }
             Err(_) => false,
         }
+    }
+
+    /// Where agents run decides whose update status the card shows: the
+    /// active tab's Gentle Shell speaks for the environment its agent runs in,
+    /// which an open tab keeps when the choice changes. Returns whether to ask
+    /// the tab again (its own environment is selected again, or a refresh was
+    /// asked).
+    pub(super) fn follow_runs_on(&mut self, refresh: bool, cx: &App) -> bool {
+        let selected = crate::features::backend::for_tab(&self.cwd);
+        let tab = self.session.as_ref().map_or_else(
+            || selected.clone(),
+            |session| session.read(cx).credential_backend(),
+        );
+        self.shell_updates.follow(&tab, &selected) || refresh
+    }
+
+    /// The name of the environment the card cannot report from, when the
+    /// active tab's agent runs in another one: named in the card's
+    /// explanation of why its full status is missing.
+    pub(super) fn status_elsewhere(&self, cx: &App) -> Option<String> {
+        let environment = self.shell_updates.elsewhere()?;
+        let name = environment.label_text(&|key| language::text(cx, key));
+        Some(language::text(cx, "settings.updates.needs_tab").replace("{environment}", &name))
     }
 
     /// Configuration reads Gentle Shell's own update status (not the npm
@@ -904,10 +977,92 @@ fn upgrade_output(lines: Vec<String>, failed: bool) -> Div {
 
 #[cfg(test)]
 mod tests {
+    use gentle_core::backend::Backend;
+    use pi_rpc::desktop_rpc::{DesktopRecord, SCHEMA, UpdateStatus, decode_payload};
+
     use super::{
-        ShellUpdateUiState, UpgradeChannel, UpgradeOutcome, UpgradeTarget, upgrade_outcome,
+        ShellUpdateUiState, ShellUpdates, UpgradeChannel, UpgradeOutcome, UpgradeTarget,
+        upgrade_outcome,
     };
     use gentle_core::version::offer_for;
+
+    /// The active tab's `get_update_status` answer: the Windows install's
+    /// channel, versions and last check.
+    fn status() -> UpdateStatus {
+        let line = serde_json::json!({
+            "schema": SCHEMA, "kind": "response", "requestId": "desktop-71", "ok": true,
+            "data": {
+                "refreshed": true,
+                "offline": false,
+                "gentleShell": { "current": "5.1.0", "latest": "5.3.0", "channel": "release", "state": "update_available", "command": "gentle-shell upgrade", "checkedAt": "2026-11-17T12:00:00.000Z" },
+                "pi": { "current": "1.9.0", "latest": null, "state": "unknown", "command": "gentle-shell update", "checkedAt": null },
+                "packages": { "available": false, "items": [], "truncated": false, "command": "gentle-shell update --extensions", "checkedAt": null }
+            },
+        })
+        .to_string();
+        match decode_payload(&line).expect("a desktop response") {
+            DesktopRecord::Response(response) => {
+                response.update_status().expect("an update status")
+            }
+            other => panic!("expected a response, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn update_card_ignores_the_tabs_status_when_it_runs_in_another_environment() {
+        let ubuntu = Backend::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let mut updates = ShellUpdates {
+            status: Some(status()),
+            ..ShellUpdates::default()
+        };
+        assert!(updates.tab_reports());
+        // The tab's agent runs on this computer, where it started, while Where
+        // agents run points at WSL: its channel, versions and last check name
+        // the other install, so the card drops them and the selected
+        // environment's npm answer is what it shows.
+        assert!(!updates.follow(&Backend::Local, &ubuntu));
+        assert!(
+            updates.status.is_none(),
+            "the other environment's rows are gone"
+        );
+        assert!(
+            !updates.tab_reports(),
+            "nothing is asked of a tab that runs elsewhere"
+        );
+        assert_eq!(
+            updates.elsewhere().map(Backend::label),
+            Some("WSL · Ubuntu".to_string()),
+            "the card names the environment it has no tab for"
+        );
+        // Its own environment selected again: its full status applies, so it
+        // is asked afresh instead of staying on the npm answer.
+        assert!(updates.follow(&Backend::Local, &Backend::Local));
+        assert!(updates.tab_reports());
+        assert_eq!(updates.elsewhere(), None);
+    }
+
+    #[test]
+    fn update_card_follows_a_runs_on_change_without_a_restart() {
+        let ubuntu = Backend::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let mut updates = ShellUpdates {
+            status: Some(status()),
+            ..ShellUpdates::default()
+        };
+        // Switching Where agents run applies at once, with no status of the
+        // other environment left over.
+        assert!(!updates.follow(&Backend::Local, &ubuntu));
+        assert!(updates.status.is_none(), "the status goes at once");
+        assert!(updates.elsewhere().is_some());
+        // A reload that finds the same mismatch asks nothing and asks again
+        // only once the tab's own environment is selected again.
+        assert!(!updates.follow(&Backend::Local, &ubuntu));
+        assert!(updates.follow(&Backend::Local, &Backend::Local));
+        assert!(!updates.follow(&Backend::Local, &Backend::Local));
+    }
 
     #[test]
     fn default_upgrade_blocks_packages_while_it_owns_the_job_slot() {

@@ -773,6 +773,7 @@
   "settings.updates.waiting_for_tab": "Waiting for the agent tab to start…",
   "settings.updates.checking": "Checking Gentle Shell for updates…",
   "settings.updates.check": "Check for updates",
+  "settings.updates.needs_tab": "Full update status needs an agent tab on {environment}.",
   "settings.updates.backend.section": "Gentle Shell and Engram",
   "settings.updates.backend.versions": "Versions",
   "settings.updates.backend.checking": "checking…",
