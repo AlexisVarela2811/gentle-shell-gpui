@@ -6863,6 +6863,38 @@ fn task_panel_warning_is_below_its_title(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn task_board_packs_agents_beside_activity_without_todos(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    seed(&view, &[], cx);
+    cx.update(|_, cx| {
+        super::todo_style::set_test_style(gentle_core::todo_view::TodoStyle::Board, cx)
+    });
+    view.update(cx, |view, cx| {
+        view.transcript
+            .apply(&json!({"type": "tool_execution_start", "toolCallId": "r1",
+            "toolName": "read", "args": {"path": "README.md"}}));
+        cx.notify();
+    });
+
+    for (width, wide) in [(1000., true), (460., false)] {
+        cx.simulate_resize(gpui_kit::size(px(width), px(900.)));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let agent = cx.debug_bounds("todo-board-agent").expect("agent row");
+        let step = cx.debug_bounds("todo-board-step").expect("activity row");
+        if wide {
+            assert!(agent.left() < step.left(), "agents on the left");
+            assert_eq!(agent.top(), step.top(), "no empty to-do slot above agents");
+        } else {
+            assert_eq!(agent.left(), step.left(), "one column");
+            assert!(step.top() < agent.top(), "activity precedes agents");
+        }
+    }
+}
+
+#[gpui::test]
 fn the_task_panel_opens_a_helpers_activity_and_a_jobs_output(cx: &mut TestAppContext) {
     let (view, cx) = open(&[], cx);
     cx.update(|_, cx| {
