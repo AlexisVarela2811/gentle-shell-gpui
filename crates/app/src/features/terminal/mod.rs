@@ -206,6 +206,10 @@ pub struct TerminalView {
     close_hints: u64,
     /// The shell's output repaints at most ~30 times a second.
     stream_pace: ui::StreamPace,
+    /// The shell reads sh syntax, so a dropped path is escaped for it:
+    /// everywhere but this Windows computer's own shell (cmd). A backend's
+    /// (`wsl.exe`, `ssh`) and another machine's are Linux or macOS shells.
+    posix_shell: bool,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -404,6 +408,7 @@ impl TerminalView {
             cell: metrics.size,
             dims,
         };
+        let posix_shell = !cfg!(windows) || !matches!(launch, Launch::Pty(_, None, _));
         let (cwd, relay, pty, shell_idle, error, shell) = match launch {
             Launch::Pty(cwd, backend, local_shell) => match spawn_pty(
                 &cwd,
@@ -484,6 +489,7 @@ impl TerminalView {
             double_interrupt: DoubleInterrupt::default(),
             close_hints: 0,
             stream_pace: Default::default(),
+            posix_shell,
         }
     }
 
@@ -920,8 +926,7 @@ impl TerminalView {
     /// their paths typed at the prompt, escaped for the shell, the way a
     /// paste would type them. The pane takes the focus, so typing goes on.
     fn drop_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = gentle_core::terminal_drop::dropped_paths(paths, cfg!(not(windows)))
-        else {
+        let Some(text) = gentle_core::terminal_drop::dropped_paths(paths, self.posix_shell) else {
             return;
         };
         self.drop_first_interrupt(cx);
