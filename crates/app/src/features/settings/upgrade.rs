@@ -120,6 +120,7 @@ impl ShellUpdates {
             self.wait_expired = false;
             self.ask_again = true;
             followed.changed = true;
+            followed.dropped = true;
         }
         followed
     }
@@ -133,6 +134,10 @@ pub(super) struct Follow {
     pub(super) retry: bool,
     /// What the card shows changed: its rows, the notice or the button.
     pub(super) changed: bool,
+    /// The tab's answer, read or waiting notice was set aside. The reload that
+    /// asked the tab skipped the selected environment's own check, so that one
+    /// has to start now (and not again while it stays here).
+    pub(super) dropped: bool,
 }
 
 /// Whether the active tab's update status speaks for `selected`, the
@@ -305,8 +310,13 @@ impl SettingsView {
         }
         if !self.shell_updates.tab_reports() {
             // Nothing of what it reported is shown: the card reads the selected
-            // environment and says which one needs an agent tab. Repainted only
-            // when that changed, not on every event the tab streams.
+            // environment and says which one needs an agent tab. The reload that
+            // asked this tab skipped that check, so it starts now; one that
+            // drops nothing (the steady mismatch) leaves it running, so this
+            // never repeats itself.
+            if follow.dropped {
+                self.reload(cx);
+            }
             if follow.changed {
                 cx.notify();
             }
@@ -1201,6 +1211,7 @@ mod tests {
         let same = updates.follow(Some(&Backend::Local), &ubuntu);
         assert!(!same.retry);
         assert!(!same.changed, "nothing to repaint");
+        assert!(!same.dropped, "and nothing to start again");
         let back = updates.follow(Some(&Backend::Local), &Backend::Local);
         assert!(back.retry);
         assert!(back.changed, "the notice goes");
@@ -1221,8 +1232,11 @@ mod tests {
             ..ShellUpdates::default()
         };
         // It is now ready in WSL while Where agents run selects this computer:
-        // neither the read in flight nor the one awaited is shown.
-        assert!(!updates.follow(Some(&ubuntu), &Backend::Local).retry);
+        // neither the read in flight nor the one awaited is shown, and the npm
+        // check the reload skipped because it asked the tab starts now.
+        let followed = updates.follow(Some(&ubuntu), &Backend::Local);
+        assert!(!followed.retry);
+        assert!(followed.dropped, "the ask it owed goes with it");
         assert!(updates.pending.is_none(), "its answer won't be shown");
         assert!(updates.awaiting.is_none(), "nothing waits for it");
         assert!(!updates.tab_reports());
