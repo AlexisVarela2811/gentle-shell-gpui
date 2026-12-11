@@ -53,7 +53,7 @@ pub(super) mod todo_styles;
 mod transcript_list;
 
 pub(super) use activity::parse_rate_limit;
-pub(super) use cards::markdown_custom;
+pub(super) use cards::{custom_markdown, markdown_custom};
 use live::{ConfirmedSkill, Span, TICK, label_stamp, ticker_needed, track};
 pub(super) use live::{Live, RateLimit};
 pub(super) use path_menu::PathMenu;
@@ -340,24 +340,26 @@ impl SessionView {
         let mut jobs = Vec::new();
         let items = self.transcript.items.get(from..).unwrap_or_default();
         for (item_ix, item) in (from..).zip(items) {
-            let texts: Vec<(usize, &str)> = match item {
+            let texts: Vec<(usize, std::borrow::Cow<str>)> = match item {
                 Item::Assistant { blocks, .. } => blocks
                     .iter()
                     .enumerate()
                     .filter_map(|(ix, block)| match block {
-                        Block::Text(text) => Some((ix, text.as_str())),
+                        Block::Text(text) => Some((ix, text.as_str().into())),
                         _ => None,
                     })
                     .collect(),
                 // Helpers answer in Markdown, like the assistant.
-                Item::Custom { kind, text, .. } if markdown_custom(kind) => vec![(0, text)],
+                Item::Custom { kind, text, .. } if markdown_custom(kind) => {
+                    vec![(0, custom_markdown(kind, text))]
+                }
                 _ => continue,
             };
             for (block_ix, text) in texts {
                 if !self.markdown.contains_key(&(item_ix, block_ix)) {
                     continue;
                 }
-                let (shown, drawn) = shown_markdown(&self.diagrams, &env, text, &mut jobs);
+                let (shown, drawn) = shown_markdown(&self.diagrams, &env, &text, &mut jobs);
                 sync_markdown_block(&mut self.markdown, (item_ix, block_ix), (&shown, drawn), cx);
             }
         }
@@ -387,7 +389,8 @@ impl SessionView {
             Some(Item::Custom { kind, text, .. })
                 if markdown_custom(kind) && !self.markdown.contains_key(&(ix, 0)) =>
             {
-                let shown = shown_markdown(&self.diagrams, &env, text, &mut jobs);
+                let text = custom_markdown(kind, text);
+                let shown = shown_markdown(&self.diagrams, &env, &text, &mut jobs);
                 ensure_markdown_block(&mut self.markdown, (ix, 0), (&shown.0, shown.1), cx);
             }
             _ => {}
@@ -1433,13 +1436,7 @@ impl SessionView {
                 kind,
                 text,
                 details,
-            } => {
-                let lines = match self.list.prepared(ix) {
-                    Some(Prepared::Lines(lines)) => *lines,
-                    _ => line_count(text),
-                };
-                self.render_custom(ix, kind, text, details, lines, cx)
-            }
+            } => self.render_custom(ix, kind, text, details, cx),
             Item::CommandOutput { command, notices } => {
                 let lines = match self.list.prepared(ix) {
                     Some(Prepared::Lines(lines)) => *lines,
