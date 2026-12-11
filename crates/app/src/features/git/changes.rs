@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use gentle_core::git::status::{EntryKind, StatusEntry, WorkTree, parse_status_v2};
 use gentle_core::git::truncate_diff;
 
-use super::flight::Flights;
+use super::flight::{Flights, Want};
 use super::{Folder, git, run};
 
 /// The work tree read running for each repository: the Changes tabs on it
@@ -16,9 +16,10 @@ static WORK_TREES: LazyLock<Flights<Folder, Option<WorkTree>>> = LazyLock::new(F
 
 /// The work tree of the repository at `toplevel`, with each entry's staged
 /// and unstaged line counts; `None` outside one. Asked while one for
-/// `toplevel` is running, it waits for that one and shares the next.
-pub fn work_tree(toplevel: &Folder) -> Option<WorkTree> {
-    WORK_TREES.run(toplevel, || read_work_tree(toplevel))
+/// `toplevel` is running, it waits for that one and shares it
+/// ([`Want::Recent`]) or the next ([`Want::Fresh`]).
+pub fn work_tree(toplevel: &Folder, want: Want) -> Option<WorkTree> {
+    WORK_TREES.run(toplevel, want, || read_work_tree(toplevel))
 }
 
 fn read_work_tree(toplevel: &Folder) -> Option<WorkTree> {
@@ -263,7 +264,7 @@ mod tests {
         for name in ["notes[1].txt", "notes1.txt"] {
             std::fs::write(dir.join(name), "text\n").unwrap();
         }
-        let tree = work_tree(&dir).unwrap();
+        let tree = work_tree(&dir, Want::Fresh).unwrap();
         let entry = tree
             .entries
             .iter()
@@ -290,7 +291,7 @@ mod tests {
 
         stage(&dir, &["notes[1].txt".to_string()]).unwrap();
 
-        let tree = work_tree(&dir).unwrap();
+        let tree = work_tree(&dir, Want::Fresh).unwrap();
         let kind = |path: &str| {
             let entry = tree.entries.iter().find(|entry| entry.path == path);
             entry.unwrap().kind
@@ -309,7 +310,7 @@ mod tests {
         };
         let index = std::fs::read(dir.join(".git/index")).unwrap();
 
-        let tree = work_tree(&dir).unwrap();
+        let tree = work_tree(&dir, Want::Fresh).unwrap();
 
         let unchanged = std::fs::read(dir.join(".git/index")).unwrap() == index;
         let _ = std::fs::remove_dir_all(dir.path());
@@ -329,5 +330,51 @@ mod tests {
             ]
         );
         assert!(unchanged, "work_tree rewrote .git/index");
+    }
+
+    /// `work_tree` goes through the shared flights: asked while a read for
+    /// its repository runs, it waits on that read instead of starting
+    /// another.
+    #[test]
+    fn work_tree_waits_on_the_read_running_for_its_repository() {
+        use std::time::{Duration, Instant};
+        let dir = Folder::here(std::env::temp_dir().join(format!(
+            "gs-git-work-tree-flight-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let busy = {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                WORK_TREES.run(&dir, Want::Fresh, move || {
+                    released.recv().unwrap();
+                    None
+                })
+            })
+        };
+        let until_users = |users: usize| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while WORK_TREES.users(&dir) != users {
+                assert!(Instant::now() < deadline, "never reached {users} users");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until_users(1);
+        let asked = {
+            let dir = dir.clone();
+            std::thread::spawn(move || work_tree(&dir, Want::Fresh))
+        };
+        until_users(2);
+        release.send(()).unwrap();
+        assert_eq!(busy.join().unwrap(), None);
+        // It returns, with whatever the folder holds (nothing: no
+        // repository was made there).
+        asked.join().expect("the call returns");
+        let _ = std::fs::remove_dir_all(dir.path());
     }
 }

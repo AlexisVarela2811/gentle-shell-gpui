@@ -2446,6 +2446,16 @@ fn unread(why: git::Unread) -> Notice {
             "files.viewer.notice.diff_unreadable",
             Detail::Text(why),
         ),
+        // Over the read cap, which is the patch's hard limit: refused as
+        // a patch over it is.
+        git::Unread::TooLarge(size) => Notice::too_large(
+            "files.viewer.notice.too_large_diff",
+            "files.viewer.notice.over_diff_before",
+            "files.viewer.notice.over_diff_after",
+            size,
+            preview::PATCH,
+            Fit::Refuse,
+        ),
     }
 }
 

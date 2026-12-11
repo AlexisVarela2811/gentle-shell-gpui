@@ -25,7 +25,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{file_icon, status_color};
-use crate::features::git::{self, ChangeGroup, EntryKind, Folder, StatusEntry, WorkTree};
+use crate::features::git::{self, ChangeGroup, EntryKind, Folder, StatusEntry, Want, WorkTree};
 use crate::shared::{language, themes, ui};
 
 const POLL: Duration = Duration::from_secs(3);
@@ -97,8 +97,8 @@ struct Repo {
 }
 
 impl Repo {
-    fn read(root: &Path, toplevel: Folder) -> Option<Self> {
-        let tree = git::work_tree(&toplevel)?;
+    fn read(root: &Path, toplevel: Folder, want: Want) -> Option<Self> {
+        let tree = git::work_tree(&toplevel, want)?;
         let repository = git::repository_path(&Folder::here(root), &toplevel);
         let stashes = if tree.entries.is_empty() {
             git::stash_count(&toplevel)
@@ -260,7 +260,9 @@ impl ChangesView {
             loop {
                 // Only while shown and the window is in front.
                 let Ok(due) = this.update_in(cx, |this, window, _| {
-                    (this.visible && window.is_window_active()).then(|| this.status_job())
+                    // The next tick reads again: the read running now will do.
+                    (this.visible && window.is_window_active())
+                        .then(|| this.status_job(Want::Recent))
                 }) else {
                     break;
                 };
@@ -366,7 +368,7 @@ impl ChangesView {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let job = self.status_job();
+        let job = self.status_job(Want::Fresh);
         cx.spawn(async move |this, cx| {
             let repo = cx.background_executor().spawn(job).await;
             let _ = this.update(cx, |this, cx| this.apply(repo, cx));
@@ -374,12 +376,15 @@ impl ChangesView {
         .detach();
     }
 
-    fn status_job(&self) -> impl Future<Output = Option<Repo>> + Send + 'static + use<> {
+    fn status_job(
+        &self,
+        want: Want,
+    ) -> impl Future<Output = Option<Repo>> + Send + 'static + use<> {
         let root = self.root.clone();
         let known = self.worktree.clone().or_else(|| self.toplevel());
         async move {
             let toplevel = known.or_else(|| git::toplevel(&Folder::here(&root)))?;
-            Repo::read(&root, toplevel)
+            Repo::read(&root, toplevel, want)
         }
     }
 
@@ -551,7 +556,8 @@ impl ChangesView {
                 .background_executor()
                 .spawn(async move {
                     let result = job(&toplevel);
-                    let tree = Repo::read(&root, toplevel);
+                    // After an action: a read that sees what it did.
+                    let tree = Repo::read(&root, toplevel, Want::Fresh);
                     (result, tree)
                 })
                 .await;
@@ -904,7 +910,8 @@ impl ChangesView {
                                 Ok(())
                             }
                         });
-                    let tree = Repo::read(&root, toplevel);
+                    // After an action: a read that sees what it did.
+                    let tree = Repo::read(&root, toplevel, Want::Fresh);
                     (committed, result, tree)
                 })
                 .await;

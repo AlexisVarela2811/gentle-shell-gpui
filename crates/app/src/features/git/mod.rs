@@ -36,6 +36,7 @@ pub use changes::{
     commit, discard, last_commit_message, push, stage, stage_tracked, staged_diff, stash_count,
     stash_push, unstage, unstage_all, work_tree,
 };
+pub use flight::Want;
 pub use gentle_core::git::log::{Commit, Graph};
 pub use gentle_core::git::refs::{RefEntry, RefsSnapshot, Worktree};
 pub use gentle_core::git::status::{
@@ -58,24 +59,45 @@ fn git(cwd: &Folder, args: &[&str]) -> Option<String> {
         let out = on_machine(cwd, &[], args, None).ok()?;
         return (out.code == Some(0) && !out.truncated).then_some(out.stdout);
     }
+    read_here(cwd, args).ok()
+}
+
+/// `args` read on this computer: git's output when it succeeded.
+fn read_here(cwd: &Folder, args: &[&str]) -> Result<String, Stop> {
     let mut command = crate::features::backend::git(cwd, &[]);
     command.args(args);
     let out = bounded(command, READ_DEADLINE, READ_CAP)?;
-    Some(String::from_utf8_lossy(&out).into_owned())
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// How long a read on this computer may run before it's stopped: a status
 /// on a huge work tree (a home folder, over WSL's `/mnt/c`) may never end.
-const READ_DEADLINE: Duration = Duration::from_secs(60);
+/// Generous, so a slow repository that does finish still shows; one read
+/// per folder runs at a time (`flight`), so waiting costs one process.
+const READ_DEADLINE: Duration = Duration::from_secs(5 * 60);
 
 /// The most output a read on this computer may print before it's stopped.
 const READ_CAP: usize = 64 * 1024 * 1024;
 
+/// How much of a bounded run's output its reader thread reads at once; the
+/// most it holds while the channel to the caller is full.
+const READ_CHUNK: usize = 64 * 1024;
+
+/// Why a bounded run gave no output ([`bounded`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Stop {
+    /// It couldn't start, its output couldn't be read, it ran past its
+    /// deadline or it exited unsuccessfully.
+    Failed,
+    /// It printed more than its cap.
+    OverCap,
+}
+
 /// `command`'s stdout when it exited successfully within `deadline` and
-/// printed at most `cap` bytes; otherwise `None`, and one still running is
+/// printed at most `cap` bytes; otherwise why not, and one still running is
 /// killed with what it started. Unlike `Command::output`, a run that can't
-/// start or whose output doesn't fit in memory is `None`, never a panic.
-fn bounded(mut command: Command, deadline: Duration, cap: usize) -> Option<Vec<u8>> {
+/// start or whose output doesn't fit in memory is an error, never a panic.
+fn bounded(mut command: Command, deadline: Duration, cap: usize) -> Result<Vec<u8>, Stop> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -83,39 +105,82 @@ fn bounded(mut command: Command, deadline: Duration, cap: usize) -> Option<Vec<u
         command.process_group(0);
     }
     let until = Instant::now() + deadline;
+    let shown = format!("{command:?}");
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
-    let Some(stdout) = child.stdout.take() else {
+        .map_err(|_| Stop::Failed)?;
+    let Some(mut stdout) = child.stdout.take() else {
         pi_rpc::kill_tree(&mut child);
-        return None;
+        return Err(Stop::Failed);
     };
-    let (sent, read) = mpsc::channel();
+    // A few chunks at a time: a reader left blocked by a descendant that
+    // escaped the kill holds one chunk, never the whole output.
+    let (sent, chunks) = mpsc::sync_channel::<std::io::Result<Vec<u8>>>(16);
     std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        // One byte past the cap tells output over it from output at it.
-        let done = stdout.take(cap as u64 + 1).read_to_end(&mut bytes);
-        let _ = sent.send(done.map(|_| bytes));
-    });
-    let bytes = match read.recv_timeout(deadline) {
-        Ok(Ok(bytes)) if bytes.len() <= cap => bytes,
-        // Over the cap, unreadable, or still printing at the deadline.
-        _ => {
-            pi_rpc::kill_tree(&mut child);
-            return None;
+        loop {
+            let mut chunk = vec![0; READ_CHUNK];
+            let read = match stdout.read(&mut chunk) {
+                Ok(0) => return,
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    let _ = sent.send(Err(error));
+                    return;
+                }
+            };
+            chunk.truncate(read);
+            if sent.send(Ok(chunk)).is_err() {
+                return;
+            }
         }
-    };
+    });
+    let mut bytes = Vec::new();
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        match chunks.recv_timeout(left) {
+            Ok(Ok(chunk)) => {
+                bytes.extend_from_slice(&chunk);
+                if bytes.len() > cap {
+                    pi_rpc::kill_tree(&mut child);
+                    // Said, so a repository that shows nothing because it's
+                    // too big or too slow can be told from a folder that
+                    // isn't one.
+                    eprintln!("{shown} printed over {cap} bytes; stopped");
+                    return Err(Stop::OverCap);
+                }
+            }
+            Ok(Err(error)) => {
+                pi_rpc::kill_tree(&mut child);
+                eprintln!("{shown}: couldn't read its output: {error}");
+                return Err(Stop::Failed);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                pi_rpc::kill_tree(&mut child);
+                eprintln!("{shown} ran over {deadline:?}; stopped");
+                return Err(Stop::Failed);
+            }
+            // Its output ended.
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
     // Its output ended: it exits now or soon after.
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success().then_some(bytes),
+            Ok(Some(status)) if status.success() => return Ok(bytes),
+            Ok(Some(_)) => return Err(Stop::Failed),
             Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
-            _ => {
+            Ok(None) => {
                 pi_rpc::kill_tree(&mut child);
-                return None;
+                eprintln!("{shown} ran over {deadline:?}; stopped");
+                return Err(Stop::Failed);
+            }
+            Err(error) => {
+                pi_rpc::kill_tree(&mut child);
+                eprintln!("{shown}: couldn't wait for it: {error}");
+                return Err(Stop::Failed);
             }
         }
     }
@@ -129,16 +194,22 @@ pub enum Unread {
     /// The machine couldn't run it (not connected, the connection lost)
     /// or it ended with no exit code; why, in words.
     Machine(String),
+    /// Its output on this computer was over the read cap; the number is
+    /// the bytes read before it was stopped, at least the cap plus one.
+    TooLarge(u64),
 }
 
-/// [`git`] for a pane that says why a read on another machine failed:
-/// git's output, `None` when git itself failed; on this computer exactly
-/// as [`git`] reads it.
+/// [`git`] for a pane that says why a read failed: git's output, `None`
+/// when git itself failed; on this computer as [`git`] reads it, but output
+/// over the read cap is [`Unread::TooLarge`], not a failed git.
 pub fn read(cwd: &Folder, args: &[&str]) -> Result<Option<String>, Unread> {
     if cwd.is_remote() {
-        read_there(cwd, args, &[0])
-    } else {
-        Ok(git(cwd, args))
+        return read_there(cwd, args, &[0]);
+    }
+    match read_here(cwd, args) {
+        Ok(out) => Ok(Some(out)),
+        Err(Stop::Failed) => Ok(None),
+        Err(Stop::OverCap) => Err(Unread::TooLarge(READ_CAP as u64 + 1)),
     }
 }
 
@@ -349,20 +420,23 @@ pub(crate) mod tests {
     #[test]
     fn a_bounded_run_returns_what_a_successful_command_printed() {
         let out = bounded(sh("printf hello"), Duration::from_secs(10), 1024);
-        assert_eq!(out.as_deref(), Some(&b"hello"[..]));
+        assert_eq!(out.as_deref(), Ok(&b"hello"[..]));
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_bounded_run_of_a_failing_command_is_none() {
+    fn a_bounded_run_of_a_failing_command_failed() {
         let out = bounded(sh("printf partial; exit 3"), Duration::from_secs(10), 1024);
-        assert_eq!(out, None);
+        assert_eq!(out, Err(Stop::Failed));
     }
 
     #[test]
-    fn a_bounded_run_that_cannot_start_is_none() {
+    fn a_bounded_run_that_cannot_start_failed() {
         let missing = Command::new("gentle-shell-no-such-program-843");
-        assert_eq!(bounded(missing, Duration::from_secs(10), 1024), None);
+        assert_eq!(
+            bounded(missing, Duration::from_secs(10), 1024),
+            Err(Stop::Failed)
+        );
     }
 
     #[cfg(unix)]
@@ -379,7 +453,10 @@ pub(crate) mod tests {
         // The shell and a child of its own, as git under wsl.exe would be.
         let script = format!("sleep 30 & echo $$ $! > '{}'; wait", pids.display());
         let started = Instant::now();
-        assert_eq!(bounded(sh(&script), Duration::from_secs(2), 1024), None);
+        assert_eq!(
+            bounded(sh(&script), Duration::from_secs(2), 1024),
+            Err(Stop::Failed)
+        );
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "it waited for the command"
@@ -401,11 +478,11 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_bounded_run_printing_past_its_cap_is_stopped_and_none() {
+    fn a_bounded_run_printing_past_its_cap_is_stopped_over_its_cap() {
         let started = Instant::now();
         // Prints forever: only the cap ends it.
         let out = bounded(sh("yes 843"), Duration::from_secs(30), 4096);
-        assert_eq!(out, None);
+        assert_eq!(out, Err(Stop::OverCap));
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "it waited for the deadline"
@@ -417,7 +494,7 @@ pub(crate) mod tests {
     fn a_bounded_run_that_closed_its_output_but_keeps_running_is_killed() {
         let started = Instant::now();
         let out = bounded(sh("exec >&-; sleep 30"), Duration::from_millis(500), 1024);
-        assert_eq!(out, None);
+        assert_eq!(out, Err(Stop::Failed));
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
@@ -429,14 +506,35 @@ pub(crate) mod tests {
             Duration::from_secs(5),
             1024,
         );
-        assert_eq!(out.as_deref(), Some(&b"hi"[..]));
+        assert_eq!(out.as_deref(), Ok(&b"hi"[..]));
     }
 
     #[cfg(unix)]
     #[test]
     fn a_bounded_run_printing_exactly_its_cap_is_kept() {
         let out = bounded(sh("head -c 4096 /dev/zero"), Duration::from_secs(10), 4096);
-        assert_eq!(out.map(|bytes| bytes.len()), Some(4096));
+        assert_eq!(out.map(|bytes| bytes.len()), Ok(4096));
+    }
+
+    /// Output over the cap is told from a run that failed: the diff viewer
+    /// says the patch is too large, not that the folder isn't a repository.
+    #[cfg(unix)]
+    #[test]
+    fn a_bounded_run_over_its_cap_is_told_from_a_failed_one() {
+        let deadline = Duration::from_secs(10);
+        // Over the cap by one byte, even from a command that then fails.
+        let over = bounded(sh("head -c 4097 /dev/zero"), deadline, 4096);
+        assert_eq!(over, Err(Stop::OverCap));
+        let failed = bounded(sh("head -c 4096 /dev/zero; exit 1"), deadline, 4096);
+        assert_eq!(failed, Err(Stop::Failed));
+        // Output many chunks long, under the cap: all of it, in order.
+        let chunks = READ_CHUNK * 5 + 7;
+        let whole = bounded(
+            sh(&format!("head -c {chunks} /dev/zero | tr '\\0' a")),
+            deadline,
+            chunks,
+        );
+        assert_eq!(whole, Ok(vec![b'a'; chunks]));
     }
 
     /// A fresh repository under the temp folder, named after `test`, with one
@@ -640,7 +738,7 @@ pub(crate) mod tests {
         let (machine, heard) = played_machine(true);
         let there = Folder::on(machine, dir.path());
 
-        assert_eq!(work_tree(&there), work_tree(&dir));
+        assert_eq!(work_tree(&there, Want::Fresh), work_tree(&dir, Want::Fresh));
         assert_eq!(refs_snapshot(&there), refs_snapshot(&dir));
         let top = toplevel(&there).unwrap();
         assert_eq!(top.machine(), there.machine(), "a path there stays there");
@@ -657,7 +755,7 @@ pub(crate) mod tests {
 
         heard.lock().unwrap().clear();
         stage(&there, &["new.txt".into()]).unwrap();
-        let staged = work_tree(&dir).unwrap();
+        let staged = work_tree(&dir, Want::Fresh).unwrap();
         let new = staged.entries.iter().find(|e| e.path == "new.txt").unwrap();
         assert_eq!(new.staged(), Some('A'), "staged on the machine");
         let cwd = dir.to_string_lossy().into_owned();
@@ -864,7 +962,7 @@ pub(crate) mod tests {
             )
         );
         stage(&dir, &["new.txt".into()]).unwrap();
-        let new = work_tree(&dir)
+        let new = work_tree(&dir, Want::Fresh)
             .unwrap()
             .entries
             .into_iter()
@@ -901,14 +999,20 @@ pub(crate) mod tests {
         let unborn = snapshot(&top).unwrap();
         assert_eq!(unborn.branch.as_deref(), Some("main"));
         assert_eq!(unborn.files[0].path, "a file.txt");
-        let tree = work_tree(&top).unwrap();
+        let tree = work_tree(&top, Want::Fresh).unwrap();
         assert_eq!(tree.branch.head.as_deref(), Some("main"));
         assert_eq!(tree.branch.oid, None);
         assert_eq!(tree.entries[0].unstaged(), Some('?'));
         stage(&top, &["a file.txt".into()]).unwrap();
-        assert_eq!(work_tree(&top).unwrap().entries[0].staged(), Some('A'));
+        assert_eq!(
+            work_tree(&top, Want::Fresh).unwrap().entries[0].staged(),
+            Some('A')
+        );
         unstage_all(&top).unwrap();
-        assert_eq!(work_tree(&top).unwrap().entries[0].unstaged(), Some('?'));
+        assert_eq!(
+            work_tree(&top, Want::Fresh).unwrap().entries[0].unstaged(),
+            Some('?')
+        );
         stage(&top, &["a file.txt".into()]).unwrap();
         assert!(commit(&top, "", "", false).is_err());
         commit(&top, "feat: first", "Body line.", false).unwrap();
@@ -921,7 +1025,7 @@ pub(crate) mod tests {
         std::fs::write(dir.join("a file.txt"), "edit\n").unwrap();
         std::fs::write(dir.join("loose.txt"), "x\n").unwrap();
         stage_tracked(&top).unwrap();
-        let sides: Vec<_> = work_tree(&top)
+        let sides: Vec<_> = work_tree(&top, Want::Fresh)
             .unwrap()
             .entries
             .iter()
@@ -935,29 +1039,39 @@ pub(crate) mod tests {
             ]
         );
         unstage_all(&top).unwrap();
-        discard(&top, &work_tree(&top).unwrap().entries[0], false).unwrap();
+        discard(
+            &top,
+            &work_tree(&top, Want::Fresh).unwrap().entries[0],
+            false,
+        )
+        .unwrap();
         std::fs::remove_file(dir.join("loose.txt")).unwrap();
-        assert!(work_tree(&top).unwrap().entries.is_empty());
+        assert!(work_tree(&top, Want::Fresh).unwrap().entries.is_empty());
 
         // Staged and unstaged halves of one file, then a rename.
         std::fs::write(dir.join("a file.txt"), "two\n").unwrap();
         stage(&top, &["a file.txt".into()]).unwrap();
         std::fs::write(dir.join("a file.txt"), "three\n").unwrap();
-        let entry = work_tree(&top).unwrap().entries.remove(0);
+        let entry = work_tree(&top, Want::Fresh).unwrap().entries.remove(0);
         assert_eq!((entry.staged(), entry.unstaged()), (Some('M'), Some('M')));
         assert!(staged_diff(&top, 10_000).unwrap().contains("+two"));
         discard(&top, &entry, false).unwrap();
-        let entry = work_tree(&top).unwrap().entries.remove(0);
+        let entry = work_tree(&top, Want::Fresh).unwrap().entries.remove(0);
         assert_eq!((entry.staged(), entry.unstaged()), (Some('M'), None));
         unstage(&top, &["a file.txt".into()]).unwrap();
-        discard(&top, &work_tree(&top).unwrap().entries[0], false).unwrap();
-        assert!(work_tree(&top).unwrap().entries.is_empty());
+        discard(
+            &top,
+            &work_tree(&top, Want::Fresh).unwrap().entries[0],
+            false,
+        )
+        .unwrap();
+        assert!(work_tree(&top, Want::Fresh).unwrap().entries.is_empty());
         sh(&["mv", "a file.txt", "b file.txt"]);
-        let entry = work_tree(&top).unwrap().entries.remove(0);
+        let entry = work_tree(&top, Want::Fresh).unwrap().entries.remove(0);
         assert_eq!(entry.staged(), Some('R'));
         assert_eq!(entry.orig.as_deref(), Some("a file.txt"));
         discard(&top, &entry, true).unwrap();
-        assert!(work_tree(&top).unwrap().entries.is_empty());
+        assert!(work_tree(&top, Want::Fresh).unwrap().entries.is_empty());
         commit(&top, "", "", true).unwrap();
 
         // Stash, refs and the footer numbers.
@@ -976,7 +1090,10 @@ pub(crate) mod tests {
         assert_eq!(refs.stashes[0].message, "parked");
         assert!(refs.worktrees.is_empty());
         stash(&top, StashAction::Pop, &refs.stashes[0].name).unwrap();
-        assert_eq!(work_tree(&top).unwrap().entries[0].path, "new.txt");
+        assert_eq!(
+            work_tree(&top, Want::Fresh).unwrap().entries[0].path,
+            "new.txt"
+        );
         assert!(push(&top).unwrap_err().contains("no remote"));
         stash_push(&top, "parked again").unwrap();
 
