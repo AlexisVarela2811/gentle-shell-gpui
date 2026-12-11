@@ -182,6 +182,12 @@ impl SnapshotLoad {
         self.install_environment = Some(environment);
     }
 
+    /// The kept install was dropped (another environment's): nothing stands as
+    /// this one's answer until its probe answers.
+    fn install_dropped(&mut self) {
+        self.install_environment = None;
+    }
+
     /// Claude Code's sign-in was checked.
     pub(super) fn claude_checked(&self) -> bool {
         self.phases.claude_checked()
@@ -236,6 +242,7 @@ impl SettingsView {
                     snapshot.versions.clear();
                     snapshot.managed = false;
                     snapshot.update = None;
+                    this.load.install_dropped();
                 }
                 this.snapshot = Some(snapshot);
                 this.adopt_shell(cx);
@@ -489,7 +496,16 @@ mod tests {
             !load.probed(),
             "the phases answered for WSL only once its probe did"
         );
-        load.probed_for(ubuntu);
+        load.probed_for(ubuntu.clone());
         assert!(load.probed());
+        // Switching away and back before that probe answers: the install was
+        // dropped with its values, so it cannot count as WSL's answer (the card
+        // keeps checking instead of showing empty versions).
+        let (_, keeps) = load.reload_of(Backend::Local, true);
+        assert!(!keeps, "WSL's install is another environment's");
+        load.install_dropped();
+        let (_, keeps) = load.reload_of(ubuntu, true);
+        assert!(!keeps, "what was dropped is not kept for WSL");
+        assert!(!load.probed(), "and nothing counts as answered yet");
     }
 }

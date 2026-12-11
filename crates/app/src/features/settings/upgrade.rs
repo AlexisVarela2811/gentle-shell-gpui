@@ -76,10 +76,16 @@ impl ShellUpdates {
     /// The tab is gone: nothing is awaited of it (a refresh left marked pending
     /// would keep later asks off the npm path).
     fn forget_pending(&mut self) {
-        self.pending = None;
-        self.awaiting = None;
+        self.forget_refresh();
         self.wait_notice = None;
         self.wait_expired = false;
+    }
+
+    /// A refresh whose tab cannot answer it any more: the ask takes its own
+    /// path instead of reporting it handled.
+    fn forget_refresh(&mut self) {
+        self.pending = None;
+        self.awaiting = None;
     }
 
     /// Where agents run now selects `selected` while the active tab's agent
@@ -145,6 +151,27 @@ fn check_control(tab: Option<bool>, tab_reports: bool, elsewhere_checking: bool)
     tab.or_else(|| (!tab_reports).then_some(elsewhere_checking))
 }
 
+/// What an ask does with a refresh already in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InFlight {
+    /// Kept: the tab's Shell can still answer it.
+    Keep,
+    /// Dropped: its tab cannot answer it any more, so the ask takes its own
+    /// path and the same refresh is asked of whichever tab answers next.
+    Drop,
+    /// Nothing was in flight: the request is made.
+    Ask,
+}
+
+fn in_flight(session: Option<ReadSupport>, refresh_pending: bool) -> InFlight {
+    match (session, refresh_pending) {
+        // Only a tab whose Shell answers the read can hold one.
+        (Some(ReadSupport::Rpc), true) => InFlight::Keep,
+        (_, true) => InFlight::Drop,
+        (_, false) => InFlight::Ask,
+    }
+}
+
 impl SettingsView {
     /// Ask the active agent tab's Gentle Shell for its update status
     /// (`refresh` looks it up, bounded by the Shell); `false` when it cannot
@@ -152,7 +179,7 @@ impl SettingsView {
     /// agent runs in another environment than the one selected), and then the
     /// npm path runs as before. A refresh already in flight is kept instead of
     /// being replaced by a plain read.
-    pub(super) fn ask_update_status(&mut self, refresh: bool, cx: &mut Context<Self>) -> bool {
+    pub(super) fn ask_update_status(&mut self, mut refresh: bool, cx: &mut Context<Self>) -> bool {
         if !self.shell_updates.tab_reports() {
             return false;
         }
@@ -164,13 +191,20 @@ impl SettingsView {
             self.shell_updates.forget_pending();
             return false;
         };
-        if self.shell_updates.refresh_pending() {
-            return true;
-        }
-        match session
+        let support = session
             .read(cx)
-            .read_support(DesktopMethod::GetUpdateStatus)
-        {
+            .read_support(DesktopMethod::GetUpdateStatus);
+        match in_flight(Some(support), self.shell_updates.refresh_pending()) {
+            InFlight::Keep => return true,
+            InFlight::Drop => {
+                // Its tab cannot answer it any more: nothing stays in flight, and
+                // the same refresh is asked of whichever tab answers next.
+                self.shell_updates.forget_refresh();
+                refresh = true;
+            }
+            InFlight::Ask => {}
+        }
+        match support {
             ReadSupport::Rpc => {}
             ReadSupport::NotReady => {
                 let refresh = refresh || self.shell_updates.awaiting == Some(true);
@@ -1077,8 +1111,8 @@ mod tests {
     use pi_rpc::desktop_rpc::{DesktopRecord, SCHEMA, UpdateStatus, decode_payload};
 
     use super::{
-        ShellUpdateUiState, ShellUpdates, UpgradeChannel, UpgradeOutcome, UpgradeTarget,
-        check_control, tab_speaks_for, upgrade_outcome,
+        InFlight, ShellUpdateUiState, ShellUpdates, UpgradeChannel, UpgradeOutcome, UpgradeTarget,
+        check_control, in_flight, tab_speaks_for, upgrade_outcome,
     };
     use gentle_core::version::offer_for;
 
@@ -1227,6 +1261,22 @@ mod tests {
         assert!(updates.follow(Some(&Backend::Local), &Backend::Local).retry);
         assert!(!updates.failed, "the failure no longer blocks the retry");
         assert!(!updates.follow(Some(&Backend::Local), &Backend::Local).retry);
+    }
+
+    #[test]
+    fn a_refresh_in_flight_is_kept_only_while_its_tab_can_answer() {
+        use crate::features::session::ReadSupport;
+
+        // A tab whose Shell answers: the plain ask must not replace it.
+        assert_eq!(in_flight(Some(ReadSupport::Rpc), true), InFlight::Keep);
+        // Nothing in flight: the request is made.
+        assert_eq!(in_flight(Some(ReadSupport::Rpc), false), InFlight::Ask);
+        // No tab, one still starting, or one without the method: the refresh it
+        // owed goes, so the ask takes its own path (npm, or the wait).
+        for session in [None, Some(ReadSupport::NotReady), Some(ReadSupport::Legacy)] {
+            assert_eq!(in_flight(session, true), InFlight::Drop);
+            assert_eq!(in_flight(session, false), InFlight::Ask);
+        }
     }
 
     #[test]
