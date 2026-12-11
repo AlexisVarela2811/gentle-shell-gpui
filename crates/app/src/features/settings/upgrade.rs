@@ -73,6 +73,15 @@ impl ShellUpdates {
         matches!(self.pending, Some((_, true)))
     }
 
+    /// The tab is gone: nothing is awaited of it (a refresh left marked pending
+    /// would keep later asks off the npm path).
+    fn forget_pending(&mut self) {
+        self.pending = None;
+        self.awaiting = None;
+        self.wait_notice = None;
+        self.wait_expired = false;
+    }
+
     /// Where agents run now selects `selected` while the active tab's agent
     /// runs in `tab`, where it started (`runs_on.rs` never moves an open tab):
     /// the status shown belongs to the other environment, so it is dropped
@@ -150,12 +159,14 @@ impl SettingsView {
         if self.shell_updates.failed {
             return false;
         }
+        let Some(session) = self.session.clone() else {
+            // Nothing is there to answer what was asked of it: the npm path.
+            self.shell_updates.forget_pending();
+            return false;
+        };
         if self.shell_updates.refresh_pending() {
             return true;
         }
-        let Some(session) = self.session.clone() else {
-            return false;
-        };
         match session
             .read(cx)
             .read_support(DesktopMethod::GetUpdateStatus)
@@ -1216,6 +1227,22 @@ mod tests {
         assert!(updates.follow(Some(&Backend::Local), &Backend::Local).retry);
         assert!(!updates.failed, "the failure no longer blocks the retry");
         assert!(!updates.follow(Some(&Backend::Local), &Backend::Local).retry);
+    }
+
+    #[test]
+    fn a_tab_that_goes_away_forgets_the_refresh_it_owed() {
+        let mut updates = ShellUpdates {
+            pending: Some((9, true)),
+            awaiting: Some(true),
+            ..ShellUpdates::default()
+        };
+        assert!(updates.refresh_pending());
+        // No session answers it: nothing may stay awaited, or later asks report
+        // the Shell path as handled and the card keeps checking.
+        updates.forget_pending();
+        assert!(!updates.refresh_pending());
+        assert!(updates.pending.is_none());
+        assert!(updates.awaiting.is_none());
     }
 
     #[test]
