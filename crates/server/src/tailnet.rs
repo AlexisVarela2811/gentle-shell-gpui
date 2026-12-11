@@ -14,7 +14,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -148,7 +148,11 @@ impl Tailscale {
     }
 
     fn json(&self, args: &[&str]) -> Result<Value> {
-        let mut command = Command::new(&self.program);
+        // The server has no window, so a console child would flash one of its
+        // own on Windows (`CREATE_NO_WINDOW`, from `pi_rpc::command`): the
+        // listener spawns one of these on every request, and the screen would
+        // flicker with them while a phone is connected.
+        let mut command = pi_rpc::command(&self.program);
         // Its complaints go to the server's log.
         command
             .args(args)
