@@ -4675,7 +4675,8 @@ fn release_ctrl_c(cx: &mut VisualTestContext) {
 
 /// Two Ctrl+C on the idle agent ask the window to close its pane, sending
 /// nothing and leaving the draft alone; a held key or any other key between
-/// the presses starts over.
+/// the presses starts over. With a draft typed, the first press clears it
+/// instead (see `view::editor_keys`), so the presses start from an empty one.
 #[gpui::test]
 fn double_ctrl_c_on_the_idle_agent_closes_its_pane(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);
@@ -4683,7 +4684,16 @@ fn double_ctrl_c_on_the_idle_agent_closes_its_pane(cx: &mut TestAppContext) {
     let armed = |cx: &mut VisualTestContext| {
         view.read_with(cx, |view, _| view.live.double_interrupt.armed().is_some())
     };
+    // A typed draft: Ctrl+C clears it and shows no hint yet.
     type_in_composer(&view, cx, "exit");
+    cx.simulate_keystrokes("ctrl-c");
+    assert_eq!(
+        composer_text(&view, cx),
+        "",
+        "the first press clears the draft"
+    );
+    assert!(!armed(cx), "and shows no close hint");
+    release_ctrl_c(cx);
 
     cx.simulate_keystrokes("ctrl-c");
     assert!(armed(cx), "the first press shows the hint");
@@ -4702,7 +4712,11 @@ fn double_ctrl_c_on_the_idle_agent_closes_its_pane(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-c");
     assert_eq!(*closes.borrow(), 1, "the second press closes");
     assert!(!armed(cx));
-    assert_eq!(composer_text(&view, cx), "exit");
+    assert_eq!(
+        composer_text(&view, cx),
+        "",
+        "the draft was cleared, never sent"
+    );
     assert_eq!(sent_prompts(&view, cx), 0);
 }
 
