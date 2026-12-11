@@ -121,6 +121,12 @@ impl Phases {
     pub(super) fn updates_checked(&self) -> bool {
         self.updates_in != 0
     }
+
+    /// The update check this reload asks for has not answered yet: it runs, or
+    /// waits for the launcher probe that starts it.
+    pub(super) fn updates_checking(&self) -> bool {
+        self.updates_wanted && self.updates_in != self.generation
+    }
 }
 
 /// The phases and their tasks.
@@ -162,6 +168,11 @@ impl SnapshotLoad {
     /// The Gentle Shell and Engram update checks answered.
     pub(super) fn updates_checked(&self) -> bool {
         self.phases.updates_checked()
+    }
+
+    /// The update check this reload asks for has not answered yet.
+    pub(super) fn updates_checking(&self) -> bool {
+        self.phases.updates_checking()
     }
 }
 
@@ -388,5 +399,31 @@ mod tests {
         phases.files_arrived(generation);
         assert_eq!(phases.probe_arrived(generation), Some(true));
         assert_eq!(phases.open(SettingsPage::UpdatesTools), None);
+    }
+
+    #[test]
+    fn a_wanted_update_check_is_checking_until_it_answers() {
+        let mut phases = Phases::default();
+        assert!(!phases.updates_checking(), "nothing was asked for");
+        let generation = phases.begin_reload(false);
+        assert!(!phases.updates_checking(), "Updates was not opened");
+        assert_eq!(phases.open(SettingsPage::UpdatesTools), None);
+        assert!(
+            phases.updates_checking(),
+            "asked, waiting for the launcher probe"
+        );
+        assert_eq!(phases.files_arrived(generation), Some(false));
+        assert_eq!(phases.probe_arrived(generation), Some(true));
+        assert!(phases.updates_checking(), "the check runs after the probe");
+        assert!(phases.updates_arrived(generation));
+        assert!(!phases.updates_checking(), "it answered");
+        // A reload asks again, and is checking until its own answer.
+        let next = phases.begin_reload(true);
+        assert!(phases.updates_checking());
+        phases.files_arrived(next);
+        phases.probe_arrived(next);
+        assert!(phases.updates_checking());
+        assert!(phases.updates_arrived(next));
+        assert!(!phases.updates_checking());
     }
 }
