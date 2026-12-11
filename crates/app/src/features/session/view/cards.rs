@@ -5,7 +5,7 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{INPUT_LINES, OUTPUT, STEP, fold_key, head_slice, tail_slice};
+use super::{INPUT_LINES, OUTPUT, Prepared, STEP, fold_key, head_slice, line_count, tail_slice};
 use crate::features::session::SessionView;
 use crate::shared::language;
 use crate::shared::ui;
@@ -17,9 +17,13 @@ impl SessionView {
         kind: &str,
         text: &str,
         details: &serde_json::Value,
-        lines: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let prepared = match self.list.prepared(ix) {
+            Some(Prepared::Custom(lines, markdown)) => Some((*lines, markdown)),
+            _ => None,
+        };
+        let lines = prepared.map_or_else(|| line_count(text), |(lines, _)| lines);
         let look = custom_look(kind, details, cx);
         let key = fold_key(ix, 0, OUTPUT);
         let open = self.expanded.contains(&key);
@@ -29,6 +33,17 @@ impl SessionView {
         let not_shown = language::text(cx, "session.cards.more_lines_hidden");
         let body = match look.body {
             CustomBody::Markdown => self.markdown.get(&(ix, 0)).map(|(state, ..)| {
+                // The text its Markdown state was made from, made once.
+                let made;
+                let markdown: &str = match prepared {
+                    Some((_, cell)) => {
+                        cell.get_or_init(|| custom_markdown(kind, text).into_owned().into())
+                    }
+                    None => {
+                        made = custom_markdown(kind, text);
+                        &made
+                    }
+                };
                 div()
                     .px_3()
                     .pb_2()
@@ -40,7 +55,7 @@ impl SessionView {
                     })
                     .child(self.markdown_view(
                         state,
-                        text,
+                        markdown,
                         ("mermaid-install-custom", ix),
                         (ix, 0),
                         cx,
@@ -218,6 +233,21 @@ struct CustomLook {
 /// selectable; only a job notice keeps its monospace tail of output.
 pub(in crate::features::session) fn markdown_custom(kind: &str) -> bool {
     kind != "gentle-jobs.notice"
+}
+
+/// The Markdown a custom message's card renders. An extension's own text
+/// shows any HTML-looking fragment as typed (`odd/tasks/<existing>.md`,
+/// `<placeholder>`), as a message you sent does: the renderer would drop the
+/// tag and its text with it. A helper agent's answer renders like any answer.
+pub(in crate::features::session) fn custom_markdown<'a>(
+    kind: &str,
+    text: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    if kind == "gentle-agents.result" {
+        text.into()
+    } else {
+        gentle_core::markdown::literal_html(text)
+    }
 }
 
 fn custom_look(kind: &str, details: &serde_json::Value, cx: &App) -> CustomLook {
