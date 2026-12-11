@@ -194,8 +194,8 @@ pub enum Unread {
     /// The machine couldn't run it (not connected, the connection lost)
     /// or it ended with no exit code; why, in words.
     Machine(String),
-    /// Its output on this computer was over the read cap; the number is
-    /// the bytes read before it was stopped, at least the cap plus one.
+    /// Its output on this computer was over the read cap, which it was
+    /// stopped at; the number is a size it's at least (the cap plus one).
     TooLarge(u64),
 }
 

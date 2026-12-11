@@ -394,6 +394,82 @@ mod tests {
     }
 
     #[test]
+    fn a_recent_caller_waiting_on_a_read_that_panics_reads_anew() {
+        let flights = Arc::new(Flights::<&'static str, usize>::new());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (release, released) = mpsc::channel::<()>();
+        let released = Arc::new(Mutex::new(released));
+        let reader = {
+            let (reads, released) = (reads.clone(), released.clone());
+            move || {
+                let number = reads.fetch_add(1, Ordering::SeqCst) + 1;
+                if number == 1 {
+                    released.lock().unwrap().recv().unwrap();
+                    panic!("the first read failed");
+                }
+                number
+            }
+        };
+        let first = {
+            let (flights, reader) = (flights.clone(), reader.clone());
+            thread::spawn(move || flights.run(&"repo", Want::Fresh, reader))
+        };
+        until_users(&flights, "repo", 1);
+        let recent = {
+            let (flights, reader) = (flights.clone(), reader.clone());
+            thread::spawn(move || flights.run(&"repo", Want::Recent, reader))
+        };
+        until_users(&flights, "repo", 2);
+        release.send(()).unwrap();
+
+        assert!(first.join().is_err(), "the first caller sees its panic");
+        assert_eq!(
+            recent.join().unwrap(),
+            2,
+            "the one it took failed: it reads"
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert_eq!(flights.in_use(), 0);
+    }
+
+    #[test]
+    fn a_recent_caller_with_no_read_running_never_takes_a_kept_older_one() {
+        let flights = Arc::new(Flights::<&'static str, usize>::new());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (release, released) = mpsc::channel::<()>();
+        let released = Arc::new(Mutex::new(released));
+        let reader = {
+            let (reads, released) = (reads.clone(), released.clone());
+            move || {
+                let number = reads.fetch_add(1, Ordering::SeqCst) + 1;
+                if number == 1 {
+                    released.lock().unwrap().recv().unwrap();
+                }
+                number
+            }
+        };
+        let first = {
+            let (flights, reader) = (flights.clone(), reader.clone());
+            thread::spawn(move || flights.run(&"repo", Want::Fresh, reader))
+        };
+        until_users(&flights, "repo", 1);
+        let waiter = {
+            let (flights, reader) = (flights.clone(), reader.clone());
+            thread::spawn(move || flights.run(&"repo", Want::Recent, reader))
+        };
+        until_users(&flights, "repo", 2);
+        release.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), 1);
+        assert_eq!(waiter.join().unwrap(), 1);
+        assert_eq!(
+            flights.run(&"repo", Want::Recent, reader),
+            2,
+            "no read running: it reads anew"
+        );
+        assert_eq!(flights.in_use(), 0);
+    }
+
+    #[test]
     fn a_read_that_panics_frees_its_key() {
         let flights = Flights::<&'static str, usize>::new();
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
