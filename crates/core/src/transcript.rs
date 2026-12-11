@@ -1,7 +1,6 @@
 //! Conversation state rebuilt from Pi session events. Pure data: the view
 //! layer renders it and owns no protocol knowledge.
 
-use crate::provider_region;
 use serde_json::Value;
 
 pub mod steps;
@@ -371,19 +370,30 @@ impl Transcript {
                     self.touch(ix);
                 }
             }
-            "auto_retry_start" => self.notice(
-                NoticeLevel::Warning,
-                format!(
-                    "Retrying ({}/{}): {}",
-                    event["attempt"].as_u64().unwrap_or(0),
-                    event["maxAttempts"].as_u64().unwrap_or(0),
-                    event["errorMessage"].as_str().unwrap_or("provider error")
-                ),
-            ),
-            "auto_retry_end" if event["success"] == false => self.notice(
-                NoticeLevel::Error,
-                provider_error(event["finalError"].as_str().unwrap_or("Retries exhausted")),
-            ),
+            "auto_retry_start" => {
+                // The failed attempt before it reads differently once it is
+                // retried (the view leaves explanations to the last word).
+                self.touch(self.items.len().saturating_sub(1));
+                self.notice(
+                    NoticeLevel::Warning,
+                    format!(
+                        "Retrying ({}/{}): {}",
+                        event["attempt"].as_u64().unwrap_or(0),
+                        event["maxAttempts"].as_u64().unwrap_or(0),
+                        event["errorMessage"].as_str().unwrap_or("provider error")
+                    ),
+                )
+            }
+            "auto_retry_end" if event["success"] == false => {
+                self.touch(self.items.len().saturating_sub(1));
+                self.notice(
+                    NoticeLevel::Error,
+                    event["finalError"]
+                        .as_str()
+                        .unwrap_or("Retries exhausted")
+                        .to_string(),
+                )
+            }
             "compaction_start" => self.notice(NoticeLevel::Info, "Compacting context…".into()),
             "compaction_end" => {
                 if let Some(error) = event["errorMessage"].as_str() {
@@ -646,11 +656,12 @@ impl Transcript {
             *blocks = parse_blocks(&message["content"]);
             *streaming = false;
             *error = match message["stopReason"].as_str() {
-                Some("error") => Some(provider_error(
+                Some("error") => Some(
                     message["errorMessage"]
                         .as_str()
-                        .unwrap_or("The provider returned an error"),
-                )),
+                        .unwrap_or("The provider returned an error")
+                        .to_string(),
+                ),
                 Some("aborted") => Some("Aborted".into()),
                 _ => None,
             };
@@ -716,23 +727,6 @@ fn parse_usage(usage: &Value) -> Option<Usage> {
         cache_write: usage["cacheWrite"].as_u64().unwrap_or(0),
         cost: usage["cost"]["total"].as_f64().unwrap_or(0.0),
     })
-}
-
-/// The text a failed request leaves: on the assistant message, and on the
-/// notice that closes exhausted retries. Z.AI's balance error (code 1113)
-/// gets a plain-language hint: the endpoint answered, so the key has no
-/// plan or balance there — usually the wrong endpoint was picked at
-/// sign-in.
-fn provider_error(message: &str) -> String {
-    if provider_region::is_balance_error(message) {
-        format!(
-            "{message} This key has no balance or plan on that endpoint; if you \
-             signed in with a coding plan, check that you picked the right \
-             endpoint (Z.AI has a China one and an international one)."
-        )
-    } else {
-        message.to_string()
-    }
 }
 
 /// How much `!command` output a shell item keeps (its tail).
@@ -1143,40 +1137,6 @@ mod tests {
             panic!()
         };
         assert_eq!(error.as_deref(), Some("No API key"));
-    }
-
-    #[test]
-    fn the_zai_balance_error_carries_a_hint_on_the_message() {
-        let mut t = Transcript::default();
-        t.apply(&json!({"type":"message_start","message":{"role":"assistant","content":[]}}));
-        t.apply(&json!({"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"429: {\"code\":\"1113\",\"message\":\"余额不足或可用资源包,请充值。\"}","content":[]}}));
-        let Item::Assistant { error, .. } = &t.items[0] else {
-            panic!()
-        };
-        let error = error.as_deref().unwrap_or_default();
-        assert!(error.starts_with("429: {\"code\":\"1113\""), "{error}");
-        assert!(error.contains("right endpoint"), "{error}");
-        assert!(error.contains("Z.AI"), "{error}");
-    }
-
-    #[test]
-    fn the_last_word_after_exhausted_retries_carries_the_hint_too() {
-        let error = "429: {\"code\":\"1113\",\"message\":\"余额不足或可用资源包,请充值。\"}";
-        let mut t = Transcript::default();
-        t.apply(
-            &json!({"type":"auto_retry_start","attempt":1,"maxAttempts":3,"errorMessage":error}),
-        );
-        t.apply(&json!({"type":"auto_retry_end","success":false,"finalError":error}));
-        let Some(Item::Notice { text, .. }) = t.items.last() else {
-            panic!()
-        };
-        // The banner above it is a status line; the final notice is what stays.
-        let Some(Item::Notice { text: banner, .. }) = t.items.first() else {
-            panic!()
-        };
-        assert!(banner.starts_with("Retrying (1/3)"), "{banner}");
-        assert!(text.starts_with("429: {\"code\":\"1113\""), "{text}");
-        assert!(text.contains("right endpoint"), "{text}");
     }
 
     #[test]

@@ -7857,3 +7857,41 @@ fn a_plain_transcript_click_returns_the_keyboard_to_a_waiting_question(cx: &mut 
         );
     });
 }
+
+/// Z.AI's balance error (code 1113) is explained once: not under each
+/// attempt that is retried, only under the failure that stays.
+#[gpui::test]
+fn the_zai_balance_hint_shows_once_under_the_last_failure(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let error = "429: {\"code\":\"1113\",\"message\":\"余额不足或可用资源包,请充值。\"}";
+    let failed = |view: &mut SessionView| {
+        view.transcript.apply(
+            &json!({"type": "message_start", "message": {"role": "assistant", "content": []}}),
+        );
+        view.transcript
+            .apply(&json!({"type": "message_end", "message": {
+            "role": "assistant", "stopReason": "error", "errorMessage": error, "content": []}}));
+    };
+    view.update(cx, |view, cx| {
+        failed(view);
+        cx.notify();
+    });
+    // A lone failure carries it.
+    assert!(drawn(cx, "balance-hint-0"));
+
+    view.update(cx, |view, cx| {
+        view.transcript
+            .apply(&json!({"type": "auto_retry_start", "attempt": 1,
+            "maxAttempts": 1, "errorMessage": error}));
+        failed(view);
+        view.transcript
+            .apply(&json!({"type": "auto_retry_end", "success": false, "finalError": error}));
+        cx.notify();
+    });
+    // Items: the failed attempt, its retry banner, the retried attempt, and
+    // the notice that closes the retries: only the last explains.
+    for retried in ["balance-hint-0", "balance-hint-1", "balance-hint-2"] {
+        assert!(!drawn(cx, retried), "{retried}");
+    }
+    assert!(drawn(cx, "balance-hint-3"));
+}

@@ -1039,6 +1039,7 @@
   "session.view.try_again": "Reintentar",
   "session.view.unknown": "desconocido",
   "session.view.working": "Trabajando…",
+  "session.view.balance_hint": "Esta clave no tiene saldo ni plan en ese endpoint. Si iniciaste sesión con un plan de código, revisa que elegiste el endpoint correcto: Z.AI tiene uno de China y uno internacional.",
   "session.dialogs.cancel": "Cancelar",
   "session.dialogs.choose": "Elegir",
   "session.dialogs.current": "actual:",
