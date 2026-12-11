@@ -731,9 +731,12 @@ impl ExplorerView {
     }
 
     /// A list header: "Recent", or the folder shown above its entries.
-    fn render_header(&self, recent: bool) -> Stateful<Div> {
+    fn render_header(&self, recent: bool, cx: &App) -> Stateful<Div> {
         let (id, label) = if recent {
-            ("explorer-recent-header", "Recent".to_string())
+            (
+                "explorer-recent-header",
+                crate::shared::language::text(cx, "explorer.recent"),
+            )
         } else {
             (
                 "explorer-entries-header",
@@ -891,14 +894,14 @@ impl ExplorerView {
                 "explorer-windows",
                 IconName::Monitor,
                 "Windows".to_string(),
-                "Browse this computer's folders".to_string(),
+                crate::shared::language::text(cx, "explorer.browse_local"),
             )
         } else {
             (
                 "explorer-distro",
                 IconName::Server,
                 distro.clone(),
-                format!("Browse {distro} (WSL), where agents run"),
+                crate::shared::language::text(cx, "explorer.browse_distro").replace("{}", distro),
             )
         };
         Some(
@@ -953,10 +956,15 @@ impl Render for ExplorerView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let list = if self.rows() == 0 {
             let text = match (&self.typed, &self.error) {
-                (_, Some(error)) => format!("Can't read this folder: {error}"),
-                (Some(path), None) => format!("↵ goes to {}", self.display_path(path).display()),
-                (None, None) if self.entries.is_empty() => "Empty folder".into(),
-                (None, None) => "No matches".into(),
+                (_, Some(error)) => {
+                    crate::shared::language::text(cx, "explorer.read_error").replace("{}", error)
+                }
+                (Some(path), None) => crate::shared::language::text(cx, "explorer.goes_to")
+                    .replace("{}", &self.display_path(path).display().to_string()),
+                (None, None) if self.entries.is_empty() => {
+                    crate::shared::language::text(cx, "explorer.empty_folder")
+                }
+                (None, None) => crate::shared::language::text(cx, "explorer.no_matches"),
             };
             v_flex()
                 .id("explorer-list")
@@ -991,12 +999,12 @@ impl Render for ExplorerView {
                     range
                         .map(|at| match at.checked_sub(usize::from(recent > 0)) {
                             _ if recent == 0 => this.render_row(at, at, &this.shown[at], cx),
-                            None => this.render_header(true),
+                            None => this.render_header(true, cx),
                             Some(i) if i < recent => {
                                 let folder = this.recent[i].clone();
                                 this.render_recent(i, &folder, cx)
                             }
-                            Some(i) if i == recent => this.render_header(false),
+                            Some(i) if i == recent => this.render_header(false, cx),
                             Some(_) => {
                                 let i = at - recent - 2;
                                 this.render_row(i + recent, i, &this.shown[i], cx)
