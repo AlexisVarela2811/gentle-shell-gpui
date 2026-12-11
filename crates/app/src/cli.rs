@@ -1,20 +1,23 @@
 //! Command line: `gentle-shell-gpui [FOLDER] [--cwd] [-p|--prompt TEXT]
-//! [--open-url URL] [--diagnostics] [-V|--version] [-h|--help]`.
+//! [--open-url URL] [--diagnostics] [-V|--version] [-h|--help] [-- FOLDER]`.
 
 use std::path::{Path, PathBuf};
 
 /// What `--help` prints.
 pub const USAGE: &str = "Usage: gentle-shell-gpui [FOLDER] [OPTIONS]
 
-  FOLDER               Open this folder as a workspace (default: the last one)
-  --cwd                Open the folder the app was launched in
-  -p, --prompt TEXT    Start a new agent tab with this first message
-  --open-url URL       Show a page in the running app's browser
-  --diagnostics        Record diagnostics from launch
-  -V, --version        Print the version and exit
-  -h, --help           Print this help and exit
+  FOLDER                      Open this folder as a workspace (default: the last one)
+  --cwd                       Open the folder the app was launched in
+  -p, --prompt TEXT           Start a new agent tab with this first message
+  --open-url, --url URL       Show a page in the running app's browser
+  --diagnostics               Record diagnostics from launch
+  -V, --version               Print the version and exit
+  -h, --help                  Print this help and exit
+  --                          What follows is the folder, even if it starts with -
 
-  workspace <command>  Manage the running app's workspaces (workspace --help)";
+  workspace <command>         Manage the running app's workspaces (workspace --help)
+  --tab t|a                   Open a terminal (t) or agent (a) tab here in the running app
+  --diagnostics-report [FILE] Rank a diagnostics recording and exit";
 
 /// `gentle-shell-gpui [FOLDER] [--cwd] [-p|--prompt TEXT]`
 pub struct Cli {
@@ -51,7 +54,13 @@ fn parse_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Cli {
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
-        if arg == "-p" || arg == "--prompt" {
+        if arg == "--" {
+            // The end of the options: a folder may start with `-`.
+            if cli.folder.is_none() {
+                cli.folder = args.next().map(PathBuf::from);
+            }
+            break;
+        } else if arg == "-p" || arg == "--prompt" {
             cli.prompt = args.next().map(|p| p.to_string_lossy().into_owned());
         } else if arg == "--cwd" {
             cli.here = true;
@@ -168,6 +177,18 @@ mod tests {
             assert!(!cli.version, "{flag}");
             assert_eq!(cli.folder, None, "{flag}");
         }
+    }
+
+    /// After `--`, a folder whose name starts with `-` is the folder.
+    #[test]
+    fn a_double_dash_ends_the_options() {
+        let cli = parse(&["--cwd", "--", "-odd folder", "extra"]);
+        assert_eq!(cli.folder, Some(PathBuf::from("-odd folder")));
+        assert!(cli.here);
+        assert!(cli.ignored.is_empty());
+        // A folder given before it keeps its place.
+        let cli = parse(&["project", "--", "-other"]);
+        assert_eq!(cli.folder, Some(PathBuf::from("project")));
     }
 
     /// An option this version doesn't know (a newer one, or one a launcher

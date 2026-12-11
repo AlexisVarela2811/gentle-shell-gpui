@@ -79,8 +79,26 @@ fn main() {
         }
         return;
     }
-    for option in &cli.ignored {
-        eprintln!("gentle-shell-gpui: ignoring unknown option {option}");
+    if !cli.ignored.is_empty() {
+        // The app goes on to open its window: on Windows it borrows the
+        // terminal only to say so, then lets go, so closing that terminal
+        // doesn't close the app.
+        #[cfg(windows)]
+        let attached = unsafe {
+            windows::Win32::System::Console::AttachConsole(
+                windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            )
+            .is_ok()
+        };
+        for option in &cli.ignored {
+            eprintln!("gentle-shell-gpui: ignoring unknown option {option}");
+        }
+        #[cfg(windows)]
+        if attached {
+            unsafe {
+                let _ = windows::Win32::System::Console::FreeConsole();
+            }
+        }
     }
     let folder = cli::requested_folder(&cli);
     let prompt = cli.prompt;
