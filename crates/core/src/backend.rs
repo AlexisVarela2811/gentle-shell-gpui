@@ -243,11 +243,12 @@ const LOGIN_SHELL: &str = r#"s="${SHELL:-}"; [ -n "$s" ] || s="$(getent passwd "
 /// programs without a login shell, so `gentle-shell` and its Node would not
 /// be found otherwise.
 ///
-/// The shell runs without a controlling terminal (`setsid -w`, where the
-/// system has it): `wsl.exe --exec` leaves one, and an rc file that attaches
-/// to it, as tmux, zellij or herdr auto-attach do, would never answer.
+/// The shell runs without a terminal: no controlling one (`setsid -w`, where
+/// the system has it; `wsl.exe --exec` leaves one) and stdin from `/dev/null`.
+/// An rc file that auto-attaches to the terminal (tmux, zellij or herdr),
+/// whether it finds it through `/dev/tty` or `[ -t 0 ]`, would never answer.
 pub fn path_probe() -> Vec<String> {
-    let shell = format!(r#""$s" -l -i -c 'printf "{PATH_START}%s{PATH_END}" "$PATH"'"#);
+    let shell = format!(r#""$s" -l -i -c 'printf "{PATH_START}%s{PATH_END}" "$PATH"' </dev/null"#);
     let script = format!(
         "{LOGIN_SHELL}; if setsid -w true </dev/null >/dev/null 2>&1; then exec setsid -w {shell}; fi; exec {shell}"
     );
@@ -313,9 +314,10 @@ pub fn parse_distros(out: &str) -> Vec<Distro> {
 mod tests {
     use super::*;
 
-    /// A login shell whose rc attaches to the controlling terminal (tmux,
-    /// zellij or herdr auto-attach) never returns while it has one; the probe
-    /// still answers when it starts on a terminal (`script` gives it one).
+    /// A login shell whose rc attaches to the terminal (tmux, zellij or herdr
+    /// auto-attach), found through `/dev/tty` or `[ -t 0 ]`, never returns
+    /// while it has one; the probe still answers when it starts on a terminal
+    /// (`script` gives it one as controlling terminal and stdin).
     #[cfg(target_os = "linux")]
     #[test]
     fn the_path_probe_answers_when_the_login_shell_would_attach_to_the_terminal() {
@@ -327,7 +329,7 @@ mod tests {
         let shell = dir.join("attaching-shell");
         std::fs::write(
             &shell,
-            "#!/bin/sh\nif (: </dev/tty) 2>/dev/null; then sleep 60; fi\nprintf '__GENTLE_PATH_START__/opt/tools/bin:/usr/bin__GENTLE_PATH_END__'\n",
+            "#!/bin/sh\nif [ -t 0 ] || (: </dev/tty) 2>/dev/null; then sleep 60; fi\nprintf '__GENTLE_PATH_START__/opt/tools/bin:/usr/bin__GENTLE_PATH_END__'\n",
         )
         .unwrap();
         std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
