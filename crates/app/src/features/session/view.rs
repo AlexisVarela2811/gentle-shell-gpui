@@ -23,7 +23,7 @@ use crate::shared::language;
 use crate::shared::overlay::LiveSlots;
 use crate::shared::ui;
 use gentle_core::input_style::InputStyle;
-use gentle_core::todo_view::TodoStyle;
+use gentle_core::todo_view::{RAIL_GUTTER, TodoStyle};
 use gentle_core::tools;
 use gentle_core::transcript::steps::{self, StepKind};
 use gentle_core::transcript::{Block, Item, NoticeLevel, ToolStatus, assistant_visible};
@@ -47,8 +47,6 @@ mod session_details;
 mod slash_menu;
 mod todo_board;
 mod todo_island;
-/// Room the message rail takes on the conversation's left edge.
-const RAIL_GUTTER: f32 = 18.;
 pub(super) mod todo_styles;
 mod transcript_list;
 
@@ -2512,7 +2510,10 @@ impl SessionView {
                     .min_w_0()
                     // The reading width, or the pane's (Configuration ›
                     // Appearance › Conversation width).
-                    .when_some(super::chat_width::cap(760., cx), |d, max| d.max_w(max))
+                    .when_some(
+                        super::chat_width::cap(gentle_core::chat_width::READING_WIDTH, cx),
+                        |d, max| d.max_w(max),
+                    )
                     .map(|d| if narrow { d.px_3() } else { d.px_6() })
                     // The column's top padding before each row.
                     .when(!tight, |d| d.pt(rems(24. / 16.)))
@@ -2578,7 +2579,7 @@ impl Render for SessionView {
         }
         // Where the task list shows (Configuration › Appearance).
         let todo_look = self.todo_style_now(rem_size, cx);
-        let todo_floats = self.todo_panel_floats(rem_size);
+        let todo_floats = self.todo_panel_floats(rem_size, cx);
         let main = v_flex()
             .relative()
             .flex_1()
