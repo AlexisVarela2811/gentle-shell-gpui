@@ -64,6 +64,15 @@ pub fn ensure_x11_authority() {
     if std::env::var_os("XAUTHORITY").is_some_and(|value| !value.is_empty()) {
         return;
     }
+    // No Wayland session: nothing is chosen (`x11_authority_cookie`), so the
+    // runtime dir, which may hold another session's cookie, is not even read.
+    let wayland_display = std::env::var_os("WAYLAND_DISPLAY");
+    if wayland_display
+        .as_ref()
+        .is_none_or(|value| value.is_empty())
+    {
+        return;
+    }
     let runtime_cookies = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .map(|dir| runtime_xauth_cookies(&dir))
@@ -72,7 +81,7 @@ pub fn ensure_x11_authority() {
         .map(|home| PathBuf::from(home).join(".Xauthority"))
         .filter(|path| path.is_file());
     if let Some(path) = gentle_core::display_server::x11_authority_cookie(
-        std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+        wayland_display.as_deref(),
         &runtime_cookies,
         home_xauthority,
     ) {
