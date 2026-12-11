@@ -851,8 +851,6 @@ fn three_jobs(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestC
     (view, cx)
 }
 
-/// The composer's Jobs chip sits right after Helpers while the session has
-/// jobs, its label the running count (S27).
 /// The Agents window's Activity pane follows the same end: it opens at it,
 /// keeps it with new output, and holds when the user scrolls away.
 #[gpui::test]
@@ -894,18 +892,23 @@ fn the_agents_window_thread_follows_the_end(cx: &mut TestAppContext) {
     });
     let (offset, max) = scroll(&view, cx);
     assert!(offset >= max - 48., "followed the end: {offset} of {max}");
-    view.update(cx, |view, cx| {
-        view.activity.agents = gentle_core::activity::parse(&[thread(70).to_string()]);
+    // The user scrolls up: new content arrives below, the view holds.
+    view.update(cx, |view, _| {
         view.agents_panel
             .follow
             .scroll
             .set_offset(point(px(0.), px(0.)));
+    });
+    view.update(cx, |view, cx| {
+        view.activity.agents = gentle_core::activity::parse(&[thread(260).to_string()]);
         cx.notify();
     });
     let (offset, _) = scroll(&view, cx);
     assert_eq!(offset, 0., "scrolled up: arriving output moved nothing");
 }
 
+/// The composer's Jobs chip sits right after Helpers while the session has
+/// jobs, its label the running count (S27).
 #[gpui::test]
 fn the_jobs_chip_shows_the_running_count_after_helpers(cx: &mut TestAppContext) {
     let (view, cx) = three_jobs(cx);

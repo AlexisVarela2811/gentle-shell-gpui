@@ -307,17 +307,12 @@ pub struct ThreadFollow {
     /// The thread shows again: reach its end once, however the last one was
     /// left scrolled.
     fresh: bool,
-    /// The view follows the thread's end until the user scrolls away from it.
-    following: bool,
 }
 
 impl Default for ThreadFollow {
     /// A thread just opened: reach its end and follow it from there.
     fn default() -> Self {
-        Self {
-            fresh: true,
-            following: true,
-        }
+        Self { fresh: true }
     }
 }
 
@@ -334,22 +329,7 @@ impl ThreadFollow {
     /// read off the end means the user scrolled there — hold that view until
     /// they read the end again.
     pub fn frame(&self, at_bottom: bool) -> (bool, Self) {
-        if self.fresh {
-            return (
-                true,
-                Self {
-                    fresh: false,
-                    following: true,
-                },
-            );
-        }
-        (
-            at_bottom,
-            Self {
-                fresh: false,
-                following: at_bottom,
-            },
-        )
+        (self.fresh || at_bottom, Self { fresh: false })
     }
 }
 
