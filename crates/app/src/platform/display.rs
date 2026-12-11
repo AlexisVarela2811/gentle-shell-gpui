@@ -45,8 +45,11 @@ pub fn windowing() -> Option<gpui_kit::WindowingRequest> {
 /// or `.mutter-Xwaylandauth.*` under GNOME), and a Wayland session need not
 /// export `XAUTHORITY`. The window connects to X11 (so the in-app browser can
 /// embed), and without the cookie that connection fails with "Authorization
-/// required, but no authorization protocol specified". When `XAUTHORITY` is
-/// unset, point it at the runtime dir's cookie (newest), else `~/.Xauthority`.
+/// required, but no authorization protocol specified". Under a Wayland
+/// session, when `XAUTHORITY` is unset, point it at the runtime dir's cookie
+/// (newest), else `~/.Xauthority`. A plain X11 session is left alone: the
+/// runtime dir belongs to the user, not the session, so it may hold another
+/// session's cookie, and libxcb already falls back to `~/.Xauthority`.
 /// Terminals, agents and whatever they start inherit it, so their X11
 /// programs connect too.
 ///
@@ -68,9 +71,11 @@ pub fn ensure_x11_authority() {
     let home_xauthority = std::env::var_os("HOME")
         .map(|home| PathBuf::from(home).join(".Xauthority"))
         .filter(|path| path.is_file());
-    if let Some(path) =
-        gentle_core::display_server::x11_authority_cookie(&runtime_cookies, home_xauthority)
-    {
+    if let Some(path) = gentle_core::display_server::x11_authority_cookie(
+        std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+        &runtime_cookies,
+        home_xauthority,
+    ) {
         // SAFETY: `main` calls this as its first statement, before the crash
         // handler, the single-instance listener (`instance::claim`) and GPUI
         // start any thread, so nothing else reads or writes the environment.

@@ -63,10 +63,19 @@ pub fn is_runtime_x11_cookie(name: &str) -> bool {
 /// export `XAUTHORITY`, so GPUI's X11 connection otherwise fails with
 /// "Authorization required, but no authorization protocol specified". The
 /// caller reads the runtime dir and checks the home file; this only chooses.
+///
+/// Only under a Wayland session (`wayland_display` set and not empty), the
+/// XWayland case: the runtime dir belongs to the user, not the session, so in
+/// a plain X11 session (`ssh -X`, a local X server) it may hold another
+/// session's cookie, and libxcb already falls back to `~/.Xauthority`.
 pub fn x11_authority_cookie(
+    wayland_display: Option<&OsStr>,
     runtime_cookies: &[(PathBuf, SystemTime)],
     home_xauthority: Option<PathBuf>,
 ) -> Option<PathBuf> {
+    if wayland_display.is_none_or(OsStr::is_empty) {
+        return None;
+    }
     runtime_cookies
         .iter()
         .max_by_key(|(_, modified)| *modified)
@@ -165,26 +174,52 @@ mod tests {
             PathBuf::from("/run/user/1000/xauth_new"),
             epoch + Duration::from_secs(10),
         );
+        let wayland = os("wayland-0");
         // The newest runtime cookie wins, whatever the order.
         assert_eq!(
-            x11_authority_cookie(&[old.clone(), new.clone()], None),
+            x11_authority_cookie(wayland, &[old.clone(), new.clone()], None),
             Some(new.0.clone())
         );
         assert_eq!(
-            x11_authority_cookie(&[new.clone(), old.clone()], None),
+            x11_authority_cookie(wayland, &[new.clone(), old.clone()], None),
             Some(new.0.clone())
         );
         // No runtime cookie: the home file the caller found, else nothing.
         let home = PathBuf::from("/home/me/.Xauthority");
         assert_eq!(
-            x11_authority_cookie(&[], Some(home.clone())),
+            x11_authority_cookie(wayland, &[], Some(home.clone())),
             Some(home.clone())
         );
-        assert_eq!(x11_authority_cookie(&[], None), None);
+        assert_eq!(x11_authority_cookie(wayland, &[], None), None);
         // A runtime cookie beats the home file.
         assert_eq!(
-            x11_authority_cookie(std::slice::from_ref(&new), Some(home.clone())),
+            x11_authority_cookie(wayland, std::slice::from_ref(&new), Some(home.clone())),
             Some(new.0)
         );
+    }
+
+    #[test]
+    fn without_a_wayland_session_no_x11_cookie_is_chosen() {
+        use std::path::PathBuf;
+        use std::time::SystemTime;
+        // A plain X11 session (`ssh -X`, a local X server) while the same user
+        // has a Wayland session elsewhere: the runtime dir holds that other
+        // session's cookie, and libxcb already falls back to `~/.Xauthority`.
+        let other_session = (
+            PathBuf::from("/run/user/1000/xauth_other"),
+            SystemTime::UNIX_EPOCH,
+        );
+        let home = PathBuf::from("/home/me/.Xauthority");
+        for wayland in [None, os("")] {
+            assert_eq!(
+                x11_authority_cookie(
+                    wayland,
+                    std::slice::from_ref(&other_session),
+                    Some(home.clone())
+                ),
+                None,
+                "{wayland:?}"
+            );
+        }
     }
 }
