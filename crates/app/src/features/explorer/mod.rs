@@ -856,7 +856,12 @@ impl ExplorerView {
                     }),
             )
             .when(repo, |d| {
-                d.child(div().text_xs().text_color(ui::muted()).child("repo"))
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(ui::muted())
+                        .child(crate::shared::language::text(cx, "explorer.repo")),
+                )
             })
     }
 
@@ -1052,13 +1057,22 @@ impl Render for ExplorerView {
                 .icon(Icon::new(IconName::Check))
                 .label(crate::shared::language::text(cx, "explorer.pick"))
         } else {
-            open_here.icon(Icon::new(IconName::Bot)).label("Open here")
+            open_here
+                .icon(Icon::new(IconName::Bot))
+                .label(crate::shared::language::text(cx, "explorer.open_here"))
         };
         let agent_hint = if pick {
             crate::shared::language::text(cx, "explorer.pick_hint")
         } else {
             "Gentle Shell".to_string()
         };
+        let (hint_enter, hint_parent, hint_home, hint_terminal, hint_close) = (
+            crate::shared::language::text(cx, "explorer.hint.enter"),
+            crate::shared::language::text(cx, "explorer.hint.parent"),
+            crate::shared::language::text(cx, "explorer.hint.home"),
+            crate::shared::language::text(cx, "explorer.hint.terminal"),
+            crate::shared::language::text(cx, "explorer.hint.close"),
+        );
 
         let panel = v_flex()
             .id("explorer")
@@ -1087,7 +1101,7 @@ impl Render for ExplorerView {
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::ArrowUp))
-                            .tooltip("Parent folder (-)")
+                            .tooltip(crate::shared::language::text(cx, "explorer.parent_tip"))
                             .on_click(cx.listener(|this, _, window, cx| this.go_up(window, cx))),
                     )
                     .child(self.render_crumbs(cx))
@@ -1154,9 +1168,9 @@ impl Render for ExplorerView {
                     .child(
                         ui::hint_row(
                             [
-                                ui::hint([ui::kbd("↵")], "enter"),
-                                ui::hint([ui::kbd("-")], "parent"),
-                                ui::hint([ui::kbd("~")], "home"),
+                                ui::hint([ui::kbd("↵")], hint_enter),
+                                ui::hint([ui::kbd("-")], hint_parent),
+                                ui::hint([ui::kbd("~")], hint_home),
                                 ui::hint(
                                     [ui::key_button("explorer-agent", format!("{secondary} ↵"))
                                         .debug_selector(|| "explorer-agent".into())
@@ -1171,7 +1185,7 @@ impl Render for ExplorerView {
                                         .on_click(
                                             cx.listener(|this, _, _, cx| this.open_terminal(cx)),
                                         )],
-                                    "terminal",
+                                    hint_terminal,
                                 ),
                             ]
                             .into_iter()
@@ -1183,7 +1197,7 @@ impl Render for ExplorerView {
                         [ui::key_button("explorer-close", "esc")
                             .debug_selector(|| "explorer-close".into())
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(ExplorerEvent::Close)))],
-                        "close",
+                        hint_close,
                     )),
             );
 

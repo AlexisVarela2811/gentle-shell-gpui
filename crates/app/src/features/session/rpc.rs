@@ -26,6 +26,7 @@ use super::{SessionEvent, SessionView, attachments, builtins};
 use crate::features::profiles::{
     ConfigChange, ConfigFailure, ConfigOutcome, ConfigSupport, ConfigTicket, ProfileApply,
 };
+use crate::shared::language;
 use gentle_core::transcript::NoticeLevel;
 
 /// How long a Desktop request may stay unanswered before the tab drops it.
@@ -1459,9 +1460,10 @@ impl SessionView {
                 };
                 match data["text"].as_str().filter(|t| !t.trim().is_empty()) {
                     Some(text) => this.copy_text(text.to_string(), cx),
-                    None => {
-                        this.toast(Notification::warning("There is no answer to copy yet."), cx)
-                    }
+                    None => this.toast(
+                        Notification::warning(language::text(cx, "session.copy.no_answer")),
+                        cx,
+                    ),
                 }
             },
         );
