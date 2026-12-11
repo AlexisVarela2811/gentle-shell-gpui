@@ -11,6 +11,8 @@
 
 use gpui_kit::*;
 
+use gentle_core::backend::Backend;
+
 use super::{
     SettingsView,
     navigation::{Category, SettingsPage},
@@ -135,6 +137,10 @@ pub(super) struct SnapshotLoad {
     /// The update check may use the npm path: the active tab's Shell does
     /// not report its update status.
     npm_updates: bool,
+    /// The environment the launcher probe last answered for.
+    install_environment: Option<Backend>,
+    /// The environment Where agents run selects for the reload in progress.
+    selected_environment: Option<Backend>,
     _files: Task<()>,
     _probe: Task<()>,
     _claude: Task<()>,
@@ -146,6 +152,8 @@ impl Default for SnapshotLoad {
         Self {
             phases: Phases::default(),
             npm_updates: false,
+            install_environment: None,
+            selected_environment: None,
             _files: Task::ready(()),
             _probe: Task::ready(()),
             _claude: Task::ready(()),
@@ -157,7 +165,21 @@ impl Default for SnapshotLoad {
 impl SnapshotLoad {
     /// The launcher probe answered (for this or an earlier reload).
     pub(super) fn probed(&self) -> bool {
-        self.phases.probed()
+        self.phases.probed() && self.install_environment == self.selected_environment
+    }
+
+    /// A reload of `environment` starts: the generation it runs as, and
+    /// whether the install the card shows (versions, whether gentle-ai manages
+    /// it, its offer) belongs to it and may stay while the probe reads again.
+    fn reload_of(&mut self, environment: Backend, refresh: bool) -> (u64, bool) {
+        self.selected_environment = Some(environment);
+        let keeps = self.install_environment == self.selected_environment;
+        (self.phases.begin_reload(refresh), keeps)
+    }
+
+    /// The launcher probe answered for `environment`.
+    fn probed_for(&mut self, environment: Backend) {
+        self.install_environment = Some(environment);
     }
 
     /// Claude Code's sign-in was checked.
@@ -187,7 +209,8 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         let load = &mut self.load;
-        let generation = load.phases.begin_reload(refresh_updates);
+        let environment = crate::features::backend::for_tab(&self.cwd);
+        let (generation, keeps) = load.reload_of(environment, refresh_updates);
         load.npm_updates = npm_updates;
         load._probe = Task::ready(());
         load._claude = Task::ready(());
@@ -205,6 +228,14 @@ impl SettingsView {
                 let mut snapshot = snapshot;
                 if let Some(previous) = &this.snapshot {
                     snapshot.keep_checks_of(previous, this.load.npm_updates);
+                }
+                if !keeps {
+                    // The versions, whether gentle-ai manages the install and
+                    // the offer they yield come from another environment's
+                    // probe: the card checks again instead of showing them.
+                    snapshot.versions.clear();
+                    snapshot.managed = false;
+                    snapshot.update = None;
                 }
                 this.snapshot = Some(snapshot);
                 this.adopt_shell(cx);
@@ -230,7 +261,7 @@ impl SettingsView {
     fn start_probe(&mut self, generation: u64, cx: &mut Context<Self>) {
         let cwd = self.cwd.clone();
         self.load._probe = cx.spawn(async move |this, cx| {
-            let probed = cx
+            let (environment, probed) = cx
                 .background_executor()
                 .spawn(async move { services::snapshot::probe_launcher(&cwd) })
                 .await;
@@ -238,6 +269,7 @@ impl SettingsView {
                 let Some(updates) = this.load.phases.probe_arrived(generation) else {
                     return;
                 };
+                this.load.probed_for(environment);
                 if let Some(snapshot) = this.snapshot.as_mut() {
                     snapshot.adopt_probe(probed);
                 }
@@ -301,8 +333,9 @@ impl SettingsView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Check, Phases};
+    use super::{Check, Phases, SnapshotLoad};
     use crate::features::settings::navigation::SettingsPage;
+    use gentle_core::backend::Backend;
 
     #[test]
     fn an_older_reloads_results_are_discarded() {
@@ -425,5 +458,38 @@ mod tests {
         assert!(phases.updates_checking());
         assert!(phases.updates_arrived(next));
         assert!(!phases.updates_checking());
+    }
+
+    #[test]
+    fn an_install_of_another_environment_is_not_shown_while_it_is_read_again() {
+        let ubuntu = Backend::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let mut load = SnapshotLoad::default();
+        let (first, keeps) = load.reload_of(Backend::Local, false);
+        assert!(!keeps, "nothing was probed yet");
+        assert!(!load.probed());
+        load.phases.files_arrived(first);
+        load.phases.probe_arrived(first);
+        load.probed_for(Backend::Local);
+        assert!(load.probed());
+        // A reload that reads this computer again keeps its last answers, as
+        // before.
+        let (_, keeps) = load.reload_of(Backend::Local, true);
+        assert!(keeps);
+        assert!(load.probed());
+        // Where agents run now points at WSL: this computer's versions are not
+        // shown, and the card checks again instead of reading them.
+        let (second, keeps) = load.reload_of(ubuntu.clone(), true);
+        assert!(!keeps, "another environment's install is not kept");
+        assert!(!load.probed());
+        load.phases.files_arrived(second);
+        load.phases.probe_arrived(second);
+        assert!(
+            !load.probed(),
+            "the phases answered for WSL only once its probe did"
+        );
+        load.probed_for(ubuntu);
+        assert!(load.probed());
     }
 }

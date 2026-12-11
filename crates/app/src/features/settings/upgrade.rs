@@ -76,20 +76,21 @@ impl ShellUpdates {
     /// Where agents run now selects `selected` while the active tab's agent
     /// runs in `tab`, where it started (`runs_on.rs` never moves an open tab):
     /// the status shown belongs to the other environment, so it is dropped
-    /// without a restart. Returns whether to ask the tab again, which happens
-    /// once its own environment is selected again; a Shell that failed before
-    /// is retried then too.
-    fn follow(&mut self, tab: Option<&Backend>, selected: &Backend) -> bool {
+    /// without a restart. A Shell that failed before is retried once its own
+    /// environment is selected again.
+    fn follow(&mut self, tab: Option<&Backend>, selected: &Backend) -> Follow {
+        let mut followed = Follow::default();
         if tab_speaks_for(tab, selected) {
-            self.elsewhere = None;
-            if !std::mem::take(&mut self.ask_again) {
-                return false;
+            followed.changed = self.elsewhere.take().is_some();
+            followed.retry = std::mem::take(&mut self.ask_again);
+            if followed.retry {
+                // Asked once more, refresh included: a Shell that failed before
+                // belongs to the environment selected again, not to the others.
+                self.failed = false;
             }
-            // Asked once more, refresh included: a Shell that failed before
-            // belongs to the environment selected again, not to the others.
-            self.failed = false;
-            return true;
+            return followed;
         }
+        followed.changed = self.elsewhere.as_ref() != Some(selected);
         self.elsewhere = Some(selected.clone());
         let status = self.status.take().is_some();
         let pending = self.pending.take().is_some();
@@ -103,9 +104,20 @@ impl ShellUpdates {
             self.wait_notice = None;
             self.wait_expired = false;
             self.ask_again = true;
+            followed.changed = true;
         }
-        false
+        followed
     }
+}
+
+/// What a re-evaluation of Where agents run decided for the update card.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Follow {
+    /// The tab must be asked again: its own environment is selected again (or
+    /// a refresh was asked).
+    pub(super) retry: bool,
+    /// What the card shows changed: its rows, the notice or the button.
+    pub(super) changed: bool,
 }
 
 /// Whether the active tab's update status speaks for `selected`, the
@@ -178,16 +190,16 @@ impl SettingsView {
 
     /// Where agents run decides whose update status the card shows: the
     /// active tab's Gentle Shell speaks for the environment its agent runs in,
-    /// which an open tab keeps when the choice changes. Returns whether to ask
-    /// the tab again (its own environment is selected again, or a refresh was
-    /// asked).
-    pub(super) fn follow_runs_on(&mut self, refresh: bool, cx: &App) -> bool {
+    /// which an open tab keeps when the choice changes.
+    pub(super) fn follow_runs_on(&mut self, refresh: bool, cx: &App) -> Follow {
         let selected = crate::features::backend::for_tab(&self.cwd);
         let tab = self
             .session
             .as_ref()
             .map(|session| session.read(cx).credential_backend());
-        self.shell_updates.follow(tab.as_ref(), &selected) || refresh
+        let mut followed = self.shell_updates.follow(tab.as_ref(), &selected);
+        followed.retry |= refresh;
+        followed
     }
 
     /// The card's Check-for-updates control: whether it shows and whether a
@@ -238,8 +250,8 @@ impl SettingsView {
         // may be elsewhere than Where agents run has pointed since: its answer
         // counts only for the environment selected now, so the comparison runs
         // again before anything it reported is used.
-        let retry = self.follow_runs_on(false, cx);
-        if retry {
+        let follow = self.follow_runs_on(false, cx);
+        if follow.retry {
             // Its own environment is selected again: asked afresh, as a reload
             // would.
             self.ask_update_status(true, cx);
@@ -248,9 +260,16 @@ impl SettingsView {
         }
         if !self.shell_updates.tab_reports() {
             // Nothing of what it reported is shown: the card reads the selected
-            // environment and says which one needs an agent tab.
-            cx.notify();
+            // environment and says which one needs an agent tab. Repainted only
+            // when that changed, not on every event the tab streams.
+            if follow.changed {
+                cx.notify();
+            }
             return;
+        }
+        if follow.changed {
+            // Its own environment is back: the notice goes.
+            cx.notify();
         }
         if self.shell_updates.pending.is_none()
             && let Some(refresh) = self.shell_updates.awaiting.take()
@@ -1088,7 +1107,10 @@ mod tests {
         // agents run points at WSL: its channel, versions and last check name
         // the other install, so the card drops them and the selected
         // environment's npm answer is what it shows.
-        assert!(!updates.follow(Some(&Backend::Local), &ubuntu));
+        assert!(
+            !updates.follow(Some(&Backend::Local), &ubuntu).retry,
+            "nothing to ask again"
+        );
         assert!(
             updates.status.is_none(),
             "the other environment's rows are gone"
@@ -1104,7 +1126,7 @@ mod tests {
         );
         // Its own environment selected again: its full status applies, so it
         // is asked afresh instead of staying on the npm answer.
-        assert!(updates.follow(Some(&Backend::Local), &Backend::Local));
+        assert!(updates.follow(Some(&Backend::Local), &Backend::Local).retry);
         assert!(updates.tab_reports());
         assert_eq!(updates.elsewhere(), None);
     }
@@ -1120,14 +1142,26 @@ mod tests {
         };
         // Switching Where agents run applies at once, with no status of the
         // other environment left over.
-        assert!(!updates.follow(Some(&Backend::Local), &ubuntu));
+        let switched = updates.follow(Some(&Backend::Local), &ubuntu);
+        assert!(!switched.retry);
+        assert!(
+            switched.changed,
+            "the rows, the notice and the button change"
+        );
         assert!(updates.status.is_none(), "the status goes at once");
         assert!(updates.elsewhere().is_some());
-        // A reload that finds the same mismatch asks nothing and asks again
-        // only once the tab's own environment is selected again.
-        assert!(!updates.follow(Some(&Backend::Local), &ubuntu));
-        assert!(updates.follow(Some(&Backend::Local), &Backend::Local));
-        assert!(!updates.follow(Some(&Backend::Local), &Backend::Local));
+        // A reload that finds the same mismatch asks nothing, changes nothing
+        // (so the card is not repainted on every event the tab streams), and
+        // asks again only once the tab's own environment is selected again.
+        let same = updates.follow(Some(&Backend::Local), &ubuntu);
+        assert!(!same.retry);
+        assert!(!same.changed, "nothing to repaint");
+        let back = updates.follow(Some(&Backend::Local), &Backend::Local);
+        assert!(back.retry);
+        assert!(back.changed, "the notice goes");
+        let settled = updates.follow(Some(&Backend::Local), &Backend::Local);
+        assert!(!settled.retry);
+        assert!(!settled.changed);
     }
 
     #[test]
@@ -1143,7 +1177,7 @@ mod tests {
         };
         // It is now ready in WSL while Where agents run selects this computer:
         // neither the read in flight nor the one awaited is shown.
-        assert!(!updates.follow(Some(&ubuntu), &Backend::Local));
+        assert!(!updates.follow(Some(&ubuntu), &Backend::Local).retry);
         assert!(updates.pending.is_none(), "its answer won't be shown");
         assert!(updates.awaiting.is_none(), "nothing waits for it");
         assert!(!updates.tab_reports());
@@ -1175,13 +1209,28 @@ mod tests {
             failed: true,
             ..ShellUpdates::default()
         };
-        assert!(!updates.follow(Some(&Backend::Local), &ubuntu));
+        assert!(!updates.follow(Some(&Backend::Local), &ubuntu).retry);
         assert!(updates.elsewhere().is_some());
         // Back to the tab's environment: asked once more (refresh), instead of
         // the npm answer until Configuration reopens.
-        assert!(updates.follow(Some(&Backend::Local), &Backend::Local));
+        assert!(updates.follow(Some(&Backend::Local), &Backend::Local).retry);
         assert!(!updates.failed, "the failure no longer blocks the retry");
-        assert!(!updates.follow(Some(&Backend::Local), &Backend::Local));
+        assert!(!updates.follow(Some(&Backend::Local), &Backend::Local).retry);
+    }
+
+    #[test]
+    fn a_failure_followed_by_a_mismatch_keeps_one_retry_only() {
+        let ubuntu = Backend::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let mut updates = ShellUpdates {
+            failed: true,
+            ..ShellUpdates::default()
+        };
+        assert!(!updates.follow(Some(&Backend::Local), &ubuntu).retry);
+        assert!(!updates.follow(Some(&Backend::Local), &ubuntu).retry);
+        assert!(updates.follow(Some(&Backend::Local), &Backend::Local).retry);
+        assert!(!updates.follow(Some(&Backend::Local), &Backend::Local).retry);
     }
 
     #[test]
