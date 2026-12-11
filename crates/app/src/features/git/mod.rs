@@ -14,13 +14,17 @@
 //! the parsers read the same output. Paths git prints for it stay that
 //! machine's paths.
 
+use std::io::Read as _;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 pub use crate::features::backend::Folder;
 use pi_rpc::remote::relay::{EXEC_MAX_TIMEOUT_MS, Exec, ExecOutput};
 
 mod changes;
+mod flight;
 mod log;
 mod observation;
 pub mod ops;
@@ -55,14 +59,66 @@ fn git(cwd: &Folder, args: &[&str]) -> Option<String> {
         return (out.code == Some(0) && !out.truncated).then_some(out.stdout);
     }
     let mut command = crate::features::backend::git(cwd, &[]);
-    command
-        .args(args)
+    command.args(args);
+    let out = bounded(command, READ_DEADLINE, READ_CAP)?;
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// How long a read on this computer may run before it's stopped: a status
+/// on a huge work tree (a home folder, over WSL's `/mnt/c`) may never end.
+const READ_DEADLINE: Duration = Duration::from_secs(60);
+
+/// The most output a read on this computer may print before it's stopped.
+const READ_CAP: usize = 64 * 1024 * 1024;
+
+/// `command`'s stdout when it exited successfully within `deadline` and
+/// printed at most `cap` bytes; otherwise `None`, and one still running is
+/// killed with what it started. Unlike `Command::output`, a run that can't
+/// start or whose output doesn't fit in memory is `None`, never a panic.
+fn bounded(mut command: Command, deadline: Duration, cap: usize) -> Option<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // Its own process group, so a stop ends what it started too.
+        command.process_group(0);
+    }
+    let until = Instant::now() + deadline;
+    let mut child = command
         .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    let out = command.output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let Some(stdout) = child.stdout.take() else {
+        pi_rpc::kill_tree(&mut child);
+        return None;
+    };
+    let (sent, read) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        // One byte past the cap tells output over it from output at it.
+        let done = stdout.take(cap as u64 + 1).read_to_end(&mut bytes);
+        let _ = sent.send(done.map(|_| bytes));
+    });
+    let bytes = match read.recv_timeout(deadline) {
+        Ok(Ok(bytes)) if bytes.len() <= cap => bytes,
+        // Over the cap, unreadable, or still printing at the deadline.
+        _ => {
+            pi_rpc::kill_tree(&mut child);
+            return None;
+        }
+    };
+    // Its output ended: it exits now or soon after.
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success().then_some(bytes),
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                pi_rpc::kill_tree(&mut child);
+                return None;
+            }
+        }
+    }
 }
 
 /// Why a read on another machine shows nothing ([`read`]).
@@ -281,6 +337,107 @@ fn failure(stdout: &str, stderr: &str) -> String {
 pub(crate) mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[cfg(unix)]
+    fn sh(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bounded_run_returns_what_a_successful_command_printed() {
+        let out = bounded(sh("printf hello"), Duration::from_secs(10), 1024);
+        assert_eq!(out.as_deref(), Some(&b"hello"[..]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bounded_run_of_a_failing_command_is_none() {
+        let out = bounded(sh("printf partial; exit 3"), Duration::from_secs(10), 1024);
+        assert_eq!(out, None);
+    }
+
+    #[test]
+    fn a_bounded_run_that_cannot_start_is_none() {
+        let missing = Command::new("gentle-shell-no-such-program-843");
+        assert_eq!(bounded(missing, Duration::from_secs(10), 1024), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bounded_run_past_its_deadline_is_killed_with_what_it_started() {
+        let pids = std::env::temp_dir().join(format!(
+            "gs-git-bounded-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // The shell and a child of its own, as git under wsl.exe would be.
+        let script = format!("sleep 30 & echo $$ $! > '{}'; wait", pids.display());
+        let started = Instant::now();
+        assert_eq!(bounded(sh(&script), Duration::from_secs(2), 1024), None);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "it waited for the command"
+        );
+        let written = std::fs::read_to_string(&pids).unwrap();
+        let _ = std::fs::remove_file(&pids);
+        let written: Vec<&str> = written.split_whitespace().collect();
+        assert_eq!(written.len(), 2, "the shell and its child: {written:?}");
+        for pid in written {
+            let alive = Command::new("kill")
+                .args(["-0", pid])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            assert!(!alive, "process {pid} survived the deadline");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bounded_run_printing_past_its_cap_is_stopped_and_none() {
+        let started = Instant::now();
+        // Prints forever: only the cap ends it.
+        let out = bounded(sh("yes 843"), Duration::from_secs(30), 4096);
+        assert_eq!(out, None);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "it waited for the deadline"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bounded_run_that_closed_its_output_but_keeps_running_is_killed() {
+        let started = Instant::now();
+        let out = bounded(sh("exec >&-; sleep 30"), Duration::from_millis(500), 1024);
+        assert_eq!(out, None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bounded_run_that_closed_its_output_then_succeeded_is_kept() {
+        let out = bounded(
+            sh("printf hi; exec >&-; sleep 0.2"),
+            Duration::from_secs(5),
+            1024,
+        );
+        assert_eq!(out.as_deref(), Some(&b"hi"[..]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bounded_run_printing_exactly_its_cap_is_kept() {
+        let out = bounded(sh("head -c 4096 /dev/zero"), Duration::from_secs(10), 4096);
+        assert_eq!(out.map(|bytes| bytes.len()), Some(4096));
+    }
 
     /// A fresh repository under the temp folder, named after `test`, with one
     /// commit and three changes: `same.txt` rewritten with the same content

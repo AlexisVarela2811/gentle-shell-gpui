@@ -2,14 +2,26 @@
 //! what acts on it (stage, unstage, discard, stash, commit, push), plus the
 //! last commit message and the staged diff.
 
+use std::sync::LazyLock;
+
 use gentle_core::git::status::{EntryKind, StatusEntry, WorkTree, parse_status_v2};
 use gentle_core::git::truncate_diff;
 
+use super::flight::Flights;
 use super::{Folder, git, run};
 
+/// The work tree read running for each repository: the Changes tabs on it
+/// share one at a time.
+static WORK_TREES: LazyLock<Flights<Folder, Option<WorkTree>>> = LazyLock::new(Flights::new);
+
 /// The work tree of the repository at `toplevel`, with each entry's staged
-/// and unstaged line counts; `None` outside one.
+/// and unstaged line counts; `None` outside one. Asked while one for
+/// `toplevel` is running, it waits for that one and shares the next.
 pub fn work_tree(toplevel: &Folder) -> Option<WorkTree> {
+    WORK_TREES.run(toplevel, || read_work_tree(toplevel))
+}
+
+fn read_work_tree(toplevel: &Folder) -> Option<WorkTree> {
     let mut tree = git(
         toplevel,
         &[
