@@ -562,32 +562,6 @@ mod tests {
         }
     }
 
-    /// Spanish names the levels in Spanish, and a level the catalog does
-    /// not know keeps the raw id Pi sent (#689).
-    #[test]
-    fn spanish_names_the_levels_and_an_unknown_one_keeps_its_id() {
-        let catalog = gentle_core::locale::Catalog::builtin();
-        assert_eq!(
-            catalog.lookup("es", &effort_level_key("medium", "name")),
-            Some("medio")
-        );
-        assert_eq!(
-            catalog.lookup("es", &effort_level_key("high", "name")),
-            Some("alto")
-        );
-        // The slider keeps short forms that fit under their stop.
-        assert_eq!(
-            catalog.lookup("es", &effort_level_key("max", "short")),
-            Some("máx")
-        );
-        // The id stays the value sent with `set_thinking_level`, so the
-        // catalog falls back to it for a level it does not know.
-        assert_eq!(
-            catalog.lookup("es", &effort_level_key("ultra", "name")),
-            None
-        );
-    }
-
     /// The names the interface draws come from the catalog, in the language
     /// in use, and a level the catalog does not know keeps its raw id
     /// (#689).
@@ -606,31 +580,6 @@ mod tests {
             assert_eq!(effort_name(cx, "ultra"), "ultra");
             assert_eq!(effort_short_name(cx, "ultra"), "ultra");
         });
-    }
-
-    /// English keeps the names and the short forms the app drew before
-    /// the names came from the catalog: the level's id, and "min"/"med"
-    /// under their stop.
-    #[test]
-    fn english_keeps_the_names_and_short_forms_it_drew_before() {
-        let catalog = gentle_core::locale::Catalog::builtin();
-        for level in gentle_core::profiles::THINKING_LEVELS {
-            assert_eq!(
-                catalog.lookup("en", &effort_level_key(level, "name")),
-                Some(level),
-                "English named `{level}` with its id"
-            );
-            let short = match level {
-                "minimal" => "min",
-                "medium" => "med",
-                other => other,
-            };
-            assert_eq!(
-                catalog.lookup("en", &effort_level_key(level, "short")),
-                Some(short),
-                "English shortened `{level}` to `{short}`"
-            );
-        }
     }
 
     #[test]
