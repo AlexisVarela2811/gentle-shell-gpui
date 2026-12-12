@@ -48,6 +48,7 @@ mod shell_status;
 mod sign_ins;
 mod snapshot;
 mod telemetry;
+mod terminal_shell;
 mod theme;
 mod todo_style;
 mod tower;
@@ -136,6 +137,9 @@ pub struct SettingsView {
     devices: devices::Devices,
     /// Browser: the browsers found on this machine.
     browsers: browser::Browsers,
+    /// Terminal choices: the shells and terminal applications found on this
+    /// machine.
+    terminal_choices: terminal_shell::TerminalChoices,
     /// Engram's own update.
     engram: upgrade::EngramUpdate,
     /// Theme: importing and sharing themes.
@@ -322,6 +326,7 @@ impl SettingsView {
             tower: tower::Tower::default(),
             devices: devices::Devices::default(),
             browsers: browser::Browsers::default(),
+            terminal_choices: terminal_shell::TerminalChoices::default(),
             engram: upgrade::EngramUpdate::default(),
             theme_share: theme::ThemeShare::new(window, cx),
             theme_search,
@@ -358,6 +363,7 @@ impl SettingsView {
         this.refresh_tower(cx);
         this.refresh_devices(cx);
         this.refresh_browsers(cx);
+        this.refresh_terminal_choices(cx);
         this.refresh_runs_on(cx);
         this
     }

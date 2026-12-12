@@ -70,6 +70,7 @@ pub mod setup;
 pub mod skill_source;
 pub mod system_open;
 pub mod terminal_drop;
+pub mod terminals;
 pub mod text;
 pub mod theme_decorations;
 pub mod todo_view;

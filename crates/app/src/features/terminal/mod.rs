@@ -3,6 +3,7 @@
 
 mod colors;
 mod keys;
+pub mod shell;
 
 pub(crate) use keys::{CONTEXT as KEY_CONTEXT, SendKeystroke, shortcut_catalog};
 
@@ -141,10 +142,6 @@ impl Geometry {
     }
 }
 
-/// The program and arguments a PTY of this computer runs when no backend
-/// runs its shell: [`login_shell`], or a test's shell.
-type LocalShell = fn() -> (String, Vec<String>);
-
 // Tests: how many times this thread read a shell's folder from the system.
 #[cfg(test)]
 thread_local! {
@@ -152,7 +149,7 @@ thread_local! {
 }
 
 enum Launch {
-    Pty(PathBuf, Option<Vec<String>>, LocalShell),
+    Pty(PathBuf, Option<Vec<String>>, shell::LocalShell),
     Relay(RemoteShell),
 }
 
@@ -228,31 +225,6 @@ impl Drop for TerminalView {
     }
 }
 
-/// The local login shell: its program and arguments.
-#[cfg(unix)]
-fn login_shell() -> (String, Vec<String>) {
-    let program = std::env::var("SHELL")
-        .ok()
-        .filter(|s| !s.is_empty() && Path::new(s).exists())
-        .or_else(|| {
-            Path::new("/bin/zsh")
-                .exists()
-                .then(|| "/bin/zsh".to_string())
-        })
-        .unwrap_or_else(|| "/bin/sh".to_string());
-    (program, vec!["-l".to_string()])
-}
-
-/// The local login shell: its program and arguments.
-#[cfg(windows)]
-fn login_shell() -> (String, Vec<String>) {
-    let program = std::env::var("COMSPEC")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "powershell.exe".to_string());
-    (program, Vec::new())
-}
-
 /// Starts the PTY and its I/O thread. Also a way to ask whether the shell is
 /// idle, and its process (Linux and macOS), for the local login shell only:
 /// a backend's shell (`wsl.exe`, `ssh`) runs its jobs, in its folders,
@@ -263,7 +235,7 @@ fn spawn_pty(
     listener: Listener,
     size: WindowSize,
     backend: Option<Vec<String>>,
-    local_shell: LocalShell,
+    local_shell: shell::LocalShell,
 ) -> anyhow::Result<(EventLoopSender, Option<ShellIdle>, Option<u32>)> {
     // Where the project's agents run, the backend's login shell in the
     // project folder; there the folder is the backend's, so the PTY starts
@@ -275,14 +247,14 @@ fn spawn_pty(
             None,
         ),
         None => {
-            let (program, args) = local_shell();
+            let program = local_shell.program().to_string();
             let working_directory = if cwd.is_dir() {
                 cwd.to_path_buf()
             } else {
                 dirs::home_dir().unwrap_or_else(|| cwd.to_path_buf())
             };
             (
-                tty::Shell::new(program.clone(), args),
+                tty::Shell::new(program.clone(), local_shell.args().to_vec()),
                 working_directory,
                 Some(program),
             )
@@ -345,25 +317,27 @@ pub(crate) fn bind_keys(cx: &mut App) {
 impl TerminalView {
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let backend = crate::features::backend::terminal(&cwd);
-        Self::build(Launch::Pty(cwd, backend, login_shell), window, cx)
+        let local_shell = shell::local_shell(cx);
+        Self::build(Launch::Pty(cwd, backend, local_shell), window, cx)
     }
 
     /// The floating shell runs on this computer, independently of where
     /// the workspace runs its agents and terminal panes.
     pub fn new_local(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::build(Launch::Pty(cwd, None, login_shell), window, cx)
+        let local_shell = shell::local_shell(cx);
+        Self::build(Launch::Pty(cwd, None, local_shell), window, cx)
     }
 
-    /// A shell of this computer in `cwd` that runs `shell` instead of the
+    /// A shell of this computer in `cwd` that runs `local` instead of the
     /// user's login shell.
     #[cfg(all(test, unix))]
     pub(crate) fn with_shell(
         cwd: PathBuf,
-        shell: LocalShell,
+        local: shell::LocalShell,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::build(Launch::Pty(cwd, None, shell), window, cx)
+        Self::build(Launch::Pty(cwd, None, local), window, cx)
     }
 
     pub(crate) fn new_remote(
@@ -408,7 +382,12 @@ impl TerminalView {
             cell: metrics.size,
             dims,
         };
-        let posix_shell = !cfg!(windows) || !matches!(launch, Launch::Pty(_, None, _));
+        // A backend's shell and another machine's read sh syntax; so does
+        // this computer's while the chosen one does (cmd doesn't).
+        let posix_shell = match &launch {
+            Launch::Pty(_, None, local) => local.posix(),
+            Launch::Pty(_, Some(_), _) | Launch::Relay(_) => true,
+        };
         let (cwd, relay, pty, shell_idle, error, shell) = match launch {
             Launch::Pty(cwd, backend, local_shell) => match spawn_pty(
                 &cwd,
@@ -1978,7 +1957,11 @@ mod tests {
 
         let (backend, mut backend_cx, backend_told, _backend) = told_view(cx, |window, cx| {
             let argv = vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()];
-            let launch = super::Launch::Pty(std::env::temp_dir(), Some(argv), super::login_shell);
+            let launch = super::Launch::Pty(
+                std::env::temp_dir(),
+                Some(argv),
+                super::shell::login_shell(),
+            );
             super::TerminalView::build(launch, window, cx)
         });
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

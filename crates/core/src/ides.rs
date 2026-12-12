@@ -101,6 +101,14 @@ pub fn app_lookups(os: Os, mac: &[&'static str], windows: &[Spot], linux: &[Spot
         Os::Windows => windows,
         Os::Linux => linux,
     };
+    spot_lookups(spots)
+}
+
+/// Every place these spots name, most preferred first: a Flatpak app's two
+/// exported launchers are two of them. Shared by the editors, the web
+/// browsers (`crate::web_browsers`) and the shells (`crate::terminals`),
+/// whose programs install as plain files on macOS too.
+pub fn spot_lookups(spots: &[Spot]) -> Vec<Lookup> {
     spots
         .iter()
         .flat_map(|spot| match *spot {

@@ -36,7 +36,11 @@ impl SettingsView {
         let page_ = v_flex().gap_3();
         let sections: Option<Div> = match page {
             SettingsPage::GeneralShell => snapshot.map(|s| general::shell(self, s, cx)),
-            SettingsPage::GeneralBackend => Some(page_.child(self.runs_on_section(cx))),
+            SettingsPage::GeneralBackend => Some(
+                page_
+                    .child(self.runs_on_section(cx))
+                    .child(self.terminal_shell_section(cx)),
+            ),
             SettingsPage::GeneralWorkspaces => Some(page_.child(self.workspaces_section(cx))),
             SettingsPage::GeneralDiagnostics => Some(
                 page_
