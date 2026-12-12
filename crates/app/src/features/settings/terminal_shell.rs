@@ -13,13 +13,16 @@ use gpui_kit::*;
 
 use super::SettingsView;
 use super::layout::{Tone, note, section_described, setting, stacked, switch};
-use crate::features::terminal::shell;
-use crate::platform::terminals;
+use crate::features::terminal::{apps, shell};
+use crate::platform::terminal_apps::Installed;
+use crate::platform::{terminal_apps, terminals};
 use crate::shared::{language, ui};
 
-/// The shells found on this machine, once looked for.
+/// The shells and terminal applications found on this machine, once looked
+/// for.
 pub(super) struct TerminalChoices {
     shells: Option<Vec<&'static Shell>>,
+    apps: Option<Vec<Installed>>,
     /// Any shell, even one the catalog doesn't know: a program and its
     /// arguments, saved on Enter.
     custom: Entity<InputState>,
@@ -66,6 +69,7 @@ impl TerminalChoices {
         });
         Self {
             shells: None,
+            apps: None,
             custom,
             _custom: subscription,
             custom_posix: saved.is_none_or(|custom| custom.posix),
@@ -86,11 +90,12 @@ impl SettingsView {
             _ => None,
         };
         self.terminal_choices._task = Some(cx.spawn(async move |this, cx| {
-            let (shells, program) = cx
+            let (shells, apps, program) = cx
                 .background_executor()
                 .spawn(async move {
                     (
                         terminals::detect(),
+                        terminal_apps::detect(),
                         custom.as_deref().and_then(terminals::program),
                     )
                 })
@@ -98,6 +103,7 @@ impl SettingsView {
             let _ = this.update(cx, |this, cx| {
                 this.terminal_choices.shells =
                     Some(shells.into_iter().map(|found| found.shell).collect());
+                this.terminal_choices.apps = Some(apps);
                 this.terminal_choices.custom_found = program.map(|_| true);
                 cx.notify();
             });
@@ -116,6 +122,7 @@ impl SettingsView {
             self.terminal_shell_list(cx),
         ))
         .child(self.custom_shell(cx))
+        .child(self.terminal_app_section(cx))
     }
 
     /// Any shell, even one the catalog doesn't know: a program and its
@@ -264,6 +271,61 @@ impl SettingsView {
                 .child(note(
                     Tone::Info,
                     language::text(cx, "settings.general.terminal_shell.none_found"),
+                ))
+                .into_any_element();
+        }
+        list.into_any_element()
+    }
+
+    pub(super) fn terminal_app_section(&self, cx: &mut Context<Self>) -> Div {
+        section_described(
+            IconName::Terminal,
+            language::text(cx, "settings.general.terminal_app.section"),
+            language::text(cx, "settings.general.terminal_app.description"),
+        )
+        .child(stacked(
+            language::text(cx, "settings.general.terminal_app.which"),
+            None,
+            self.terminal_app_list(cx),
+        ))
+    }
+
+    /// Every terminal application found here; the one a folder opens in has
+    /// the check.
+    fn terminal_app_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(found) = &self.terminal_choices.apps else {
+            return looking(cx, "settings.general.terminal_app.looking");
+        };
+        let choosing = apps::resolve(found, cx).map(|installed| installed.app.id);
+        let list = v_flex()
+            .pt_1()
+            .max_w(rems(420. / 16.))
+            .children(found.iter().enumerate().map(|(ix, installed)| {
+                let app = installed.app;
+                let selected = choosing == Some(app.id);
+                ui::picker_row(
+                    ("terminal-app", ix),
+                    false,
+                    selected,
+                    Some(IconName::Terminal),
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color(if selected { ui::fg() } else { ui::muted() })
+                        .child(app.name.to_string()),
+                )
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    apps::set_chosen(Some(app), cx);
+                    cx.notify();
+                }))
+            }));
+        if found.is_empty() {
+            return list
+                .child(note(
+                    Tone::Info,
+                    language::text(cx, "settings.general.terminal_app.none_found"),
                 ))
                 .into_any_element();
         }

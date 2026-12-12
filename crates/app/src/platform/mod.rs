@@ -16,6 +16,7 @@ pub mod instance;
 pub mod power;
 pub mod shell_idle;
 pub mod shims;
+pub mod terminal_apps;
 pub mod terminals;
 pub mod trash;
 pub mod video;

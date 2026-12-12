@@ -26,7 +26,7 @@ use super::ops::{self, ClipMode};
 use super::refs::{RefsEvent, RefsView};
 use super::{FileDrag, file_icon, status_color};
 use crate::features::git::{self, Folder, GitSnapshot};
-use crate::platform::{ides, trash};
+use crate::platform::{ides, terminal_apps, trash};
 use crate::shared::{language, themes, ui};
 
 const ROW_HEIGHT: f32 = 26.;
@@ -240,6 +240,8 @@ pub struct FileTreeView {
     refs: Entity<RefsView>,
     /// Code editors installed here, for the ⋯ menu's "Open in …".
     ides: Rc<Vec<ides::Installed>>,
+    /// Terminal applications installed here, for the same menu's terminal.
+    term_apps: Rc<Vec<terminal_apps::Installed>>,
     /// Resolving the work tree a focused tab's folder is in ([`Self::follow_cwd`]).
     _follow: Task<()>,
     /// The other worktree of the root's repository the focused tab works
@@ -388,6 +390,7 @@ impl FileTreeView {
             changes,
             refs,
             ides: Rc::default(),
+            term_apps: Rc::default(),
             _follow: Task::ready(()),
             followed: None,
             unavailable: None,
@@ -410,6 +413,14 @@ impl FileTreeView {
                 .spawn(async { ides::detect() })
                 .await;
             let _ = this.update(cx, |this, _| this.ides = Rc::new(found));
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async { terminal_apps::detect() })
+                .await;
+            let _ = this.update(cx, |this, _| this.term_apps = Rc::new(found));
         })
         .detach();
         this._poll = cx.spawn_in(window, async move |this, cx| {
@@ -2229,6 +2240,31 @@ impl FileTreeView {
             menu
         } else {
             menu.separator()
+        };
+        // A folder opens in the terminal application Configuration chose, or
+        // else the first one found here.
+        let menu = match crate::features::terminal::apps::resolve(&self.term_apps, cx) {
+            Some(installed) => {
+                let apps = self.term_apps.clone();
+                let root = root.clone();
+                let could_not_open = could_not_open.clone();
+                let name = installed.app.name;
+                menu.separator().item(
+                    PopupMenuItem::new(format!("{open_in} {name}"))
+                        .icon(Icon::new(IconName::Terminal))
+                        .on_click(move |_, window, cx| {
+                            if let Err(err) =
+                                crate::features::terminal::apps::open(&apps, &root, cx)
+                            {
+                                window.push_notification(
+                                    Notification::error(format!("{could_not_open} {name}: {err}")),
+                                    cx,
+                                );
+                            }
+                        }),
+                )
+            }
+            None => menu,
         };
         menu.item(
             PopupMenuItem::new(language::text(cx, "files.tree.show_ignored"))
