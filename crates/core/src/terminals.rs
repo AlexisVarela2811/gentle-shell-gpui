@@ -10,12 +10,14 @@ use serde_json::Value;
 
 use crate::ides::{Base, Lookup, Os, Spot, spot_lookups};
 
-/// Key of the app's `settings.json` for the chosen [`Shell::id`]; missing or
-/// unknown means the system's login shell.
+/// Key of the app's `settings.json` for the chosen shell: a catalogued
+/// [`Shell::id`] (`"zsh"`) or a [`Custom`] as
+/// `{"program": …, "args": […], "posix": …}`; missing or unknown means the
+/// system's login shell.
 pub const KEY: &str = "terminalShell";
 
 /// A shell a terminal pane can run.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Shell {
     /// What the settings file calls it.
     pub id: &'static str,
@@ -23,7 +25,7 @@ pub struct Shell {
     /// The arguments that start it as a login shell (none when it has no
     /// such flag, and then it starts the way it always does).
     pub login_args: &'static [&'static str],
-    /// Whether it reads POSIX sh syntax: a path dropped on the pane is
+    /// Whether it accepts sh-style quoting: a path dropped on the pane is
     /// escaped for it (`crate::terminal_drop`).
     pub posix: bool,
     mac: &'static [Spot],
@@ -178,16 +180,68 @@ pub const SHELLS: &[Shell] = &[
     },
 ];
 
-/// The saved shell choice, or `None` for the system's login shell (also for
-/// a value this version doesn't know).
-pub fn choice(value: &Value) -> Option<&'static Shell> {
-    let id = value.as_str()?;
-    SHELLS.iter().find(|shell| shell.id == id)
+/// The saved choice: a shell of [`SHELLS`], or any program the user typed
+/// with its own arguments (the shell the catalog doesn't know).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Choice {
+    /// A shell of the catalog.
+    Catalog(&'static Shell),
+    /// A program the catalog doesn't know.
+    Custom(Custom),
 }
 
-/// The settings value for `shell` (`None`: the system's login shell).
-pub fn choice_json(shell: Option<&Shell>) -> Value {
-    shell.map_or(Value::Null, |shell| Value::from(shell.id))
+/// A program the catalog doesn't know: what the user typed, the arguments
+/// that start it, and whether it accepts sh-style quoting (only the user can
+/// say for a program the catalog can't answer for).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Custom {
+    pub program: String,
+    pub args: Vec<String>,
+    pub posix: bool,
+}
+
+/// The saved choice, or `None` for the system's login shell (also for a
+/// value this version doesn't know).
+pub fn choice(value: &Value) -> Option<Choice> {
+    if let Some(id) = value.as_str() {
+        return SHELLS
+            .iter()
+            .find(|shell| shell.id == id)
+            .map(Choice::Catalog);
+    }
+    let object = value.as_object()?;
+    let program = object.get("program")?.as_str().filter(|p| !p.is_empty())?;
+    let args = object
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|args| {
+            args.iter()
+                .filter_map(|arg| arg.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let posix = object
+        .get("posix")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(Choice::Custom(Custom {
+        program: program.to_string(),
+        args,
+        posix,
+    }))
+}
+
+/// The settings value for `choice` (`None`: the system's login shell).
+pub fn choice_json(choice: Option<&Choice>) -> Value {
+    match choice {
+        None => Value::Null,
+        Some(Choice::Catalog(shell)) => Value::from(shell.id),
+        Some(Choice::Custom(custom)) => serde_json::json!({
+            "program": custom.program,
+            "args": custom.args,
+            "posix": custom.posix,
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -196,13 +250,51 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn the_choice_round_trips_and_anything_unknown_is_the_login_shell() {
-        let zsh = choice(&json!("zsh")).unwrap();
+    fn a_catalogued_choice_round_trips_and_anything_unknown_is_the_login_shell() {
+        let zsh = Choice::Catalog(SHELLS.iter().find(|shell| shell.id == "zsh").unwrap());
+        let Some(Choice::Catalog(zsh)) = choice(&choice_json(Some(&zsh))) else {
+            panic!("zsh does not round trip");
+        };
         assert_eq!(zsh.name, "zsh");
-        assert_eq!(choice(&choice_json(Some(zsh))).unwrap().id, "zsh");
+        let Some(Choice::Catalog(zsh)) = choice(&json!("zsh")) else {
+            panic!("zsh is in the catalog");
+        };
+        assert_eq!(zsh.name, "zsh");
         assert!(choice(&json!("csh")).is_none());
         assert!(choice(&Value::Null).is_none());
         assert_eq!(choice_json(None), Value::Null);
+    }
+
+    #[test]
+    fn a_custom_choice_round_trips_with_its_arguments_and_posix() {
+        let custom = Choice::Custom(Custom {
+            program: "/opt/homebrew/bin/fish".to_string(),
+            args: vec!["-l".to_string(), "--no-config".to_string()],
+            posix: true,
+        });
+        assert_eq!(
+            choice_json(Some(&custom)),
+            json!({
+                "program": "/opt/homebrew/bin/fish",
+                "args": ["-l", "--no-config"],
+                "posix": true,
+            })
+        );
+        assert_eq!(choice(&choice_json(Some(&custom))), Some(custom));
+        // A program and nothing else still round trips.
+        let bare = Choice::Custom(Custom {
+            program: "pwsh".to_string(),
+            args: Vec::new(),
+            posix: false,
+        });
+        assert_eq!(choice(&choice_json(Some(&bare))), Some(bare));
+    }
+
+    #[test]
+    fn an_object_without_a_program_is_the_login_shell() {
+        assert!(choice(&json!({ "args": ["-l"], "posix": true })).is_none());
+        assert!(choice(&json!({ "program": "", "args": [] })).is_none());
+        assert!(choice(&json!({ "program": 7 })).is_none());
     }
 
     #[test]
