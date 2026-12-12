@@ -122,7 +122,6 @@ impl SettingsView {
             self.terminal_shell_list(cx),
         ))
         .child(self.custom_shell(cx))
-        .child(self.terminal_app_section(cx))
     }
 
     /// Any shell, even one the catalog doesn't know: a program and its
@@ -299,7 +298,6 @@ impl SettingsView {
         let choosing = apps::resolve(found, cx).map(|installed| installed.app.id);
         let list = v_flex()
             .pt_1()
-            .max_w(rems(420. / 16.))
             .children(found.iter().enumerate().map(|(ix, installed)| {
                 let app = installed.app;
                 let selected = choosing == Some(app.id);
@@ -345,7 +343,7 @@ fn looking(cx: &mut Context<SettingsView>, key: &'static str) -> AnyElement {
 }
 
 fn list() -> Div {
-    v_flex().pt_1().max_w(rems(420. / 16.))
+    v_flex().pt_1()
 }
 
 /// One choice of a list: its icon, its name, and the check when chosen. The
