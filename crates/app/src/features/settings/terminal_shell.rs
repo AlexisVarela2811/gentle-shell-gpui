@@ -130,6 +130,7 @@ impl SettingsView {
         let field = ui::field()
             .w_full()
             .min_w_0()
+            .h(rems(30. / 16.))
             .child(
                 Icon::new(IconName::SquareTerminal)
                     .small()
