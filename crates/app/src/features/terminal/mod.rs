@@ -1852,10 +1852,11 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn silent_shell() -> (String, Vec<String>) {
-        (
-            "/bin/sh".to_string(),
+    fn silent_shell() -> super::shell::LocalShell {
+        super::shell::LocalShell::new(
+            "/bin/sh",
             vec!["-c".to_string(), "exec sleep 30".to_string()],
+            true,
         )
     }
 
@@ -1869,7 +1870,7 @@ mod tests {
 
         let dir = std::env::temp_dir();
         let (view, mut cx, told, _subscription) = told_view(cx, |window, cx| {
-            super::TerminalView::with_shell(dir, silent_shell, window, cx)
+            super::TerminalView::with_shell(dir, silent_shell(), window, cx)
         });
         wake(&view, &mut cx);
         assert_eq!(told.get(), 1, "not told at once");
@@ -1898,12 +1899,11 @@ mod tests {
         use gpui_kit::{ExternalPaths, FileDropEvent};
 
         // `cat` keeps the line unsent, so the terminal's echo is all it shows.
-        let shell = || {
-            (
-                "/bin/sh".to_string(),
-                vec!["-c".to_string(), "exec cat".to_string()],
-            )
-        };
+        let shell = super::shell::LocalShell::new(
+            "/bin/sh",
+            vec!["-c".to_string(), "exec cat".to_string()],
+            true,
+        );
         let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
             super::TerminalView::with_shell(std::env::temp_dir(), shell, window, cx)
         });
@@ -2000,10 +2000,11 @@ mod tests {
         std::fs::create_dir_all(&moved).unwrap();
         let opened = dir.clone();
         let (view, mut cx, _, _subscription) = told_view(cx, |window, cx| {
-            let shell = || {
-                let script = "cd moved && exec sleep 30";
-                ("/bin/sh".to_string(), vec!["-c".to_string(), script.into()])
-            };
+            let shell = super::shell::LocalShell::new(
+                "/bin/sh",
+                vec!["-c".to_string(), "cd moved && exec sleep 30".to_string()],
+                true,
+            );
             super::TerminalView::with_shell(opened, shell, window, cx)
         });
         let expected = moved.canonicalize().unwrap();
@@ -2064,7 +2065,7 @@ mod tests {
                 lines: 4,
             };
             let term = Term::new(Config::default(), &dims, listener.clone());
-            let shell = || ("/bin/sh".to_string(), Vec::new());
+            let shell = super::shell::LocalShell::new("/bin/sh", Vec::new(), true);
             let term = Arc::new(FairMutex::new(term));
             super::spawn_pty(&dir, term, listener, size, backend, shell).unwrap()
         };
