@@ -2270,15 +2270,15 @@ fn session_info_opens_existing_context_popover(cx: &mut TestAppContext) {
     assert!(!drawn(cx, "context-session-details"));
 }
 
-/// A long total is drawn with its digits grouped in the interface language,
-/// while the state keeps the value Pi reported.
+/// A long total and the cost's whole part are drawn with their digits grouped
+/// in the interface language, while the state keeps the value Pi reported.
 #[gpui::test]
 fn session_totals_draw_counts_with_grouped_digits(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);
     view.update_in(cx, |view, window, cx| {
         view.apply_stats(
             Ok(json!({"tokens": {"total": 49501383, "input": 1000},
-                "totalMessages": 463, "cost": 23.1272})),
+                "totalMessages": 463, "cost": 1234.5678})),
             cx,
         );
         view.open_session_info(window, cx);
@@ -2297,7 +2297,7 @@ fn session_totals_draw_counts_with_grouped_digits(cx: &mut TestAppContext) {
     ));
     assert!(drawn(
         cx,
-        "context-session-detail-session.details.reported_cost-$23.1272"
+        "context-session-detail-session.details.reported_cost-$1,234.5678"
     ));
     view.update(cx, |view, cx| {
         assert!(view.usage.session_stats.as_deref().is_some_and(|rows| {
@@ -2308,7 +2308,11 @@ fn session_totals_draw_counts_with_grouped_digits(cx: &mut TestAppContext) {
     });
     assert!(drawn(
         cx,
-        "context-session-detail-session.details.total_tokens-49.501.383"
+        "context-session-detail-session.details.total_tokens-49\u{A0}501\u{A0}383"
+    ));
+    assert!(drawn(
+        cx,
+        "context-session-detail-session.details.reported_cost-$1\u{A0}234.5678"
     ));
 }
 

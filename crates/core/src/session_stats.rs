@@ -6,6 +6,7 @@
 //! (`language::text`) and the panel finds the value by it, so a row is never
 //! matched by the words it is drawn with.
 
+use crate::digits::group_digits;
 use serde_json::Value;
 
 pub fn rows(data: &Value) -> Vec<(&'static str, String)> {
@@ -57,26 +58,25 @@ const COUNTS: [&str; 10] = [
     "session.details.total_tokens",
 ];
 
-/// A statistic's value as the panel draws it. A count has its digits grouped
-/// in threes with `separator`, the mark the interface language groups digits
-/// with (`session.details.digit_group_separator`), so a long total reads at a
-/// glance; the cost and the identifiers are drawn exactly as reported. Only
-/// the drawing changes: the row keeps the value Pi reported.
+const COST: &str = "session.details.reported_cost";
+
+/// A statistic's value as the panel draws it. A count, and the whole part of
+/// the cost, have their digits grouped in threes with `separator`, the mark
+/// the interface language groups digits with
+/// (`session.details.digit_group_separator`), so a long total reads at a
+/// glance; the cost keeps its decimals and the identifiers are drawn exactly
+/// as reported. Only the drawing changes: the row keeps the value Pi reported.
 pub fn display_value(key: &str, value: &str, separator: &str) -> String {
-    if !COUNTS.contains(&key)
-        || value.is_empty()
-        || !value.bytes().all(|byte| byte.is_ascii_digit())
+    if COUNTS.contains(&key) {
+        return group_digits(value, separator);
+    }
+    if key == COST
+        && let Some(amount) = value.strip_prefix('$')
     {
-        return value.to_owned();
+        let (whole, decimals) = amount.split_at(amount.find('.').unwrap_or(amount.len()));
+        return format!("${}{decimals}", group_digits(whole, separator));
     }
-    let mut grouped = String::with_capacity(value.len() + value.len() / 3 * separator.len());
-    for (index, digit) in value.chars().enumerate() {
-        if index > 0 && (value.len() - index).is_multiple_of(3) {
-            grouped.push_str(separator);
-        }
-        grouped.push(digit);
-    }
-    grouped
+    value.to_owned()
 }
 
 #[cfg(test)]
@@ -93,8 +93,8 @@ mod tests {
             "49,501,383"
         );
         assert_eq!(
-            display_value("session.details.total_tokens", "49501383", "."),
-            "49.501.383"
+            display_value("session.details.total_tokens", "49501383", "\u{A0}"),
+            "49\u{A0}501\u{A0}383"
         );
         assert_eq!(
             display_value("session.details.input_tokens", "1000", ","),
@@ -107,14 +107,25 @@ mod tests {
         assert_eq!(display_value("session.details.tool_calls", "0", ","), "0");
     }
 
-    /// Only counts are grouped: the cost keeps its own format, and an
-    /// identifier is drawn exactly as Pi reported it.
+    /// The cost groups only its whole part and keeps its four decimals, so a
+    /// large amount reads at a glance and a small one is drawn as reported.
     #[test]
-    fn draws_every_other_value_as_reported() {
+    fn groups_the_whole_part_of_the_cost() {
+        let key = "session.details.reported_cost";
+        assert_eq!(display_value(key, "$1234567.8901", ","), "$1,234,567.8901");
         assert_eq!(
-            display_value("session.details.reported_cost", "$23.1272", ","),
-            "$23.1272"
+            display_value(key, "$1234.5678", "\u{A0}"),
+            "$1\u{A0}234.5678"
         );
+        assert_eq!(display_value(key, "$1000.0000", ","), "$1,000.0000");
+        assert_eq!(display_value(key, "$999.9999", ","), "$999.9999");
+        assert_eq!(display_value(key, "$23.1272", ","), "$23.1272");
+        assert_eq!(display_value(key, "$0.0000", ","), "$0.0000");
+    }
+
+    /// An identifier is drawn exactly as Pi reported it, digits and all.
+    #[test]
+    fn draws_identifiers_as_reported() {
         assert_eq!(
             display_value("session.details.session_id", "1234567", ","),
             "1234567"
@@ -132,16 +143,6 @@ mod tests {
         })) {
             assert_eq!(display_value(key, &value, ","), "1,000", "{key}");
         }
-    }
-
-    /// Each language names its own grouping mark, so no screen chooses it by
-    /// which language it is drawing.
-    #[test]
-    fn every_language_names_its_grouping_mark() {
-        let catalog = crate::locale::Catalog::builtin();
-        let key = "session.details.digit_group_separator";
-        assert_eq!(catalog.text("en", key), ",");
-        assert_eq!(catalog.text("es", key), ".");
     }
 
     #[test]

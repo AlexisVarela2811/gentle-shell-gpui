@@ -21,6 +21,7 @@ pub mod credits;
 pub mod design_board;
 pub mod devices;
 pub mod diagnostics;
+pub mod digits;
 pub mod display_server;
 pub mod docs;
 pub mod double_interrupt;

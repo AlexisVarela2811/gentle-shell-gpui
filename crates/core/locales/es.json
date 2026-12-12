@@ -1212,7 +1212,7 @@
   "session.details.project": "Proyecto",
   "session.details.reasoning_effort": "Esfuerzo de razonamiento",
   "session.details.reported_cost": "Costo informado (USD)",
-  "session.details.digit_group_separator": ".",
+  "session.details.digit_group_separator": "\u00A0",
   "session.details.session_file": "Archivo de la sesión",
   "session.details.session_id": "ID de la sesión",
   "session.details.session_totals": "Totales de la sesión",
