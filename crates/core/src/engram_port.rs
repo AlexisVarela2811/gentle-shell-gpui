@@ -553,8 +553,16 @@ mod tests {
         std::thread::spawn(move || {
             for stream in accepting.incoming().take(1) {
                 let mut stream = stream.unwrap();
-                let mut request = [0u8; 512];
-                let _ = stream.read(&mut request);
+                // Read the whole request: closing with some of it unread
+                // resets the connection, and the client can lose the answer.
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 512];
+                while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&chunk[..n]),
+                    }
+                }
                 let body =
                     format!(r#"{{"status":"ok","service":"engram","instance_id":"{OTHER}"}}"#);
                 let _ = write!(
