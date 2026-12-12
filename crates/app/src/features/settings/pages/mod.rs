@@ -39,7 +39,8 @@ impl SettingsView {
             SettingsPage::GeneralBackend => Some(
                 page_
                     .child(self.runs_on_section(cx))
-                    .child(self.terminal_shell_section(cx)),
+                    .child(self.terminal_shell_section(cx))
+                    .child(self.terminal_app_section(cx)),
             ),
             SettingsPage::GeneralWorkspaces => Some(page_.child(self.workspaces_section(cx))),
             SettingsPage::GeneralDiagnostics => Some(

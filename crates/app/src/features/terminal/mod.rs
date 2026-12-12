@@ -1,6 +1,7 @@
 //! An Alacritty terminal painted cell-accurately with GPUI, driven by a
 //! local PTY or a relay-owned shell.
 
+pub mod apps;
 mod colors;
 mod keys;
 pub mod shell;
