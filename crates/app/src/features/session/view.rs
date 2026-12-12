@@ -32,6 +32,7 @@ mod activity;
 mod cards;
 mod composer;
 mod dialogs;
+mod editor_keys;
 mod effort;
 mod history_picker;
 mod links;
