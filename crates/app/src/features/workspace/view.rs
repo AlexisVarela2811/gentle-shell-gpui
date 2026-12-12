@@ -1548,9 +1548,12 @@ exec /bin/cat >/dev/null
             let _ = window.draw(cx);
         });
 
-        // Nothing has focused the root handle before the switch.
+        // The first frame of an empty workspace leaves the root handle holding
+        // the keyboard: a workspace restored with no tabs never passes through
+        // `activate`, so without that frame-level focus the window has nothing
+        // focused and the leader's choices are dispatched into an empty path.
         let focus = workspace.read_with(&cx, |workspace, _| workspace.focus.clone());
-        cx.update(|window, _| assert!(!focus.is_focused(window)));
+        cx.update(|window, _| assert!(focus.is_focused(window)));
 
         // Switch to the empty workspace B through the real entry path: no
         // manual `focus_active` call, exactly what the app does.
