@@ -775,6 +775,7 @@
   "settings.updates.waiting_for_tab": "Esperando que arranque la pestaña del agente…",
   "settings.updates.checking": "Buscando actualizaciones de Gentle Shell…",
   "settings.updates.check": "Buscar actualizaciones",
+  "settings.updates.needs_tab": "El estado completo de actualización necesita una pestaña de agente en «{environment}».",
   "settings.updates.backend.section": "Gentle Shell y Engram",
   "settings.updates.backend.versions": "Versiones",
   "settings.updates.backend.checking": "comprobando…",
