@@ -81,10 +81,10 @@ pub enum Health {
 
 /// Asks `/health` on each loopback port passed after the script (`sh -c
 /// HEALTH_PROBE sh <port>…`), through bash's `/dev/tcp` (no `curl` needed),
-/// within 5 s each (a refusal can take 2 s where loopback goes through
-/// Windows, WSL's mirrored networking). Each port prints `@@health <port>
-/// refused`, `@@health <port> none`, or `@@health <port>`, the answer and
-/// `@@end`.
+/// within 5 s each (a refusal can take 2 s, or never come, where loopback
+/// goes through Windows, WSL's mirrored networking). Each port prints
+/// `@@health <port> refused`, `@@health <port> none`, or `@@health <port>`,
+/// the answer and `@@end`.
 pub const HEALTH_PROBE: &str = r#"for p in "$@"; do r="$(timeout 5 bash -c 'exec 3<>"/dev/tcp/127.0.0.1/$1"; printf "GET /health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n" >&3; cat <&3' sh "$p" 2>/dev/null)"; s=$?; if [ -n "$r" ]; then printf '@@health %s\n%s\n@@end\n' "$p" "$r"; elif [ "$s" = 1 ]; then printf '@@health %s refused\n' "$p"; else printf '@@health %s none\n' "$p"; fi; done"#;
 
 /// The output of [`HEALTH_PROBE`]: what each port it asked answered.
@@ -143,10 +143,14 @@ fn read_answer(answer: &str) -> Health {
     }
 }
 
-/// Prints the first loopback port passed after the script (`sh -c
-/// FREE_PROBE sh <port>…`) that nothing listens on, seen from the distro
-/// (within 5 s each, as [`HEALTH_PROBE`]).
-pub const FREE_PROBE: &str = r#"for p in "$@"; do timeout 5 bash -c 'exec 3<>"/dev/tcp/127.0.0.1/$1"' sh "$p" 2>/dev/null; if [ $? = 1 ]; then echo "$p"; exit 0; fi; done"#;
+/// Prints the first port passed after the script (`sh -c FREE_PROBE sh
+/// <port>…`) that no socket in the distro listens on, read from
+/// `/proc/net/tcp` and `tcp6` (state `0A`), which list every distro's: WSL2
+/// runs them in one network namespace. It doesn't connect: under WSL's
+/// mirrored networking a connection to a closed loopback port hangs instead
+/// of being refused. Windows' own listeners don't show there; the app checks
+/// those itself.
+pub const FREE_PROBE: &str = r#"l=' '; for f in /proc/net/tcp /proc/net/tcp6; do [ -r "$f" ] || continue; while read -r _ a _ s _; do [ "$s" = 0A ] && l="$l$((0x${a##*:})) "; done < "$f"; done; for p in "$@"; do case "$l" in *" $p "*) ;; *) echo "$p"; exit 0;; esac; done"#;
 
 /// The output of [`FREE_PROBE`].
 pub fn parse_free(out: &str) -> Option<u16> {
@@ -537,14 +541,17 @@ mod tests {
         use std::io::{Read as _, Write as _};
         use std::net::TcpListener;
 
-        let engram = TcpListener::bind("127.0.0.1:0").unwrap();
-        let busy = engram.local_addr().unwrap().port();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy = server.local_addr().unwrap().port();
         let free = {
             let probe = TcpListener::bind("127.0.0.1:0").unwrap();
             probe.local_addr().unwrap().port()
         };
+        // `server` stays open for the whole test: the free probe reads it as
+        // listening in `/proc`; only the health probe connects.
+        let accepting = server.try_clone().unwrap();
         std::thread::spawn(move || {
-            for stream in engram.incoming().take(2) {
+            for stream in accepting.incoming().take(1) {
                 let mut stream = stream.unwrap();
                 let mut request = [0u8; 512];
                 let _ = stream.read(&mut request);
