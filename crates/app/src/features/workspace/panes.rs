@@ -2313,10 +2313,11 @@ mod tests {
             let mut factories = PaneFactories::get(cx);
             factories.terminal = Some(Rc::new(|cwd, window, cx| {
                 // A shell that writes nothing.
-                let shell = || {
-                    let script = "exec sleep 30";
-                    ("/bin/sh".to_string(), vec!["-c".to_string(), script.into()])
-                };
+                let shell = crate::features::terminal::shell::LocalShell::new(
+                    "/bin/sh",
+                    vec!["-c".to_string(), "exec sleep 30".to_string()],
+                    true,
+                );
                 let view = cx.new(|cx| TerminalView::with_shell(cwd, shell, window, cx));
                 PaneItem {
                     kind: PaneKind::Terminal,
@@ -2382,10 +2383,14 @@ mod tests {
         with_workspace(cx, vec![space], 0, move |ws, window, cx| {
             let mut factories = PaneFactories::get(cx);
             factories.terminal = Some(Rc::new(|cwd, window, cx| {
-                let shell = || {
-                    let script = "cd moved && echo moved && exec sleep 30";
-                    ("/bin/sh".to_string(), vec!["-c".to_string(), script.into()])
-                };
+                let shell = crate::features::terminal::shell::LocalShell::new(
+                    "/bin/sh",
+                    vec![
+                        "-c".to_string(),
+                        "cd moved && echo moved && exec sleep 30".to_string(),
+                    ],
+                    true,
+                );
                 let view = cx.new(|cx| TerminalView::with_shell(cwd, shell, window, cx));
                 PaneItem {
                     kind: PaneKind::Terminal,
