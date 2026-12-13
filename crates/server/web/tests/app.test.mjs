@@ -1599,6 +1599,29 @@ test('a photo attached while the agent works turns Stop into Send: the tap sends
   assert.equal(act.getAttribute('aria-label'), 'Stop the agent');
 });
 
+// The working line says what the Inbox says: a session whose agent waits on a
+// subagent or a background process is working, with no turn of its own running.
+test('the working line shows while the Inbox says Working with no turn running, the composer still sends a prompt, and the line goes when the Inbox stops saying it', async (t) => {
+  const busy = { id: 's7', state: 'working', title: 'Waits on a worker', since: Date.now() - 60000, cwd: '/work/x' };
+  const { root, stream, view } = conversationOf(t, busy);
+  stream.fire('snapshot', { messages: [{ role: 'user', content: 'port it' }], state: { isStreaming: false }, questions: [] });
+  await settle();
+  const strip = classed(root, 'strip')[0];
+  assert.equal(strip.hidden, false, 'the Inbox says Working: so does the conversation');
+  assert.equal(textOf(all(strip).find((n) => n.getAttribute?.('role') === 'status')), 'Working');
+  // What is sent is a prompt, not a steer: no turn of the agent's own runs.
+  const act = classed(root, 'act')[0];
+  assert.equal(act.getAttribute('aria-label'), 'Send');
+  const field = all(classed(root, 'composer')[0]).find((n) => n.tagName === 'TEXTAREA');
+  assert.equal(field.placeholder, 'Message the agent…');
+  field.value = 'and then the docs';
+  await field.fire('input');
+  assert.equal(act.getAttribute('aria-label'), 'Send');
+  app.state.machines = [studio([{ ...busy, state: 'idle' }])];
+  view.machines();
+  assert.equal(strip.hidden, true, 'the Inbox says it is done: the line goes');
+});
+
 test('answering an approval leaves «Approved · time» where it was asked; denying leaves «Denied»', async (t) => {
   const { root, stream } = conversationOf(t, { id: 's3', state: 'waiting', title: 'Prune', cwd: '/work/engram' });
   const ask = { id: 'q1', method: 'confirm', title: 'Run this command?', message: 'engram prune --older-than 90d' };

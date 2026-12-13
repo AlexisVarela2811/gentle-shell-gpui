@@ -1704,9 +1704,12 @@ export function conversation(machineId, sessionId) {
     const over = Boolean(c.ended) || c.gone;
     const working = isWorking() && !over;
     const waits = [...c.questions.values()].some((q) => !q.done);
-    // Working, or a question waiting: the screen says what it is about to do.
-    // Not once the session is over: the card above the composer says why.
-    strip.hidden = !working && !(waits && !over);
+    // Working, as the Inbox says it too (a subagent or a background process
+    // the agent waits on, with no turn running), or a question waiting: the
+    // screen says what it is about to do. Not once the session is over: the
+    // card above the composer says why.
+    const busy = working || (meta().session?.state === 'working' && !over);
+    strip.hidden = !busy && !(waits && !over);
     strip.classList.toggle('waits', waits);
     const mark = waits ? 'needs' : 'working';
     if (stripIcon.dataset.mark !== mark) {
