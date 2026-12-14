@@ -21,7 +21,7 @@ use crate::paths::Paths;
 /// How long a liveness probe waits for the server's `hello` reply before
 /// treating the endpoint record as stale (for example, an unrelated process
 /// reusing the loopback port recorded in Windows' `server.port`).
-const PROBE_DEADLINE: Duration = Duration::from_secs(1);
+const PROBE_DEADLINE: Duration = Duration::from_secs(3);
 
 #[cfg(unix)]
 pub type LocalStream = std::os::unix::net::UnixStream;
