@@ -5,6 +5,7 @@
 //! machine's folder there, read-only ([`FileTreeView::follow_files`]).
 
 use crate::shared::button::ActionButton;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -2238,13 +2239,23 @@ impl FileTreeView {
         // The terminals installed here may have changed since they were last
         // found (one installed, or removed): look again off the main thread,
         // so the open action resolves the saved choice against what is here
-        // now, the same list Configuration shows.
+        // now, the same list Configuration shows. The menu's label and click
+        // read the same target slot; when the refresh lands it replaces the
+        // target in one step, so they never disagree and a removed terminal is
+        // replaced by the fallback instead of staying offered.
+        let target = Rc::new(RefCell::new(
+            crate::features::terminal::apps::MenuTarget::discovered(cx),
+        ));
+        let refreshed = target.clone();
         cx.spawn(async move |cx| {
             let found = cx
                 .background_executor()
                 .spawn(async { terminal_apps::detect() })
                 .await;
-            cx.update(|cx| crate::features::terminal::apps::store(found, cx));
+            cx.update(|cx| {
+                crate::features::terminal::apps::finish_menu_refresh(found, &refreshed, cx);
+                cx.refresh_windows();
+            });
         })
         .detach();
         // A folder opens in the terminal application Configuration chose, or
@@ -2252,27 +2263,38 @@ impl FileTreeView {
         // the editors above it. The name shown and the application the click
         // opens come from the same resolution, so a later detection cannot
         // make the menu say one application and launch another.
-        let terminal = crate::features::terminal::apps::MenuTarget::discovered(cx);
-        let has_open_in = !self.ides.is_empty() || terminal.is_some();
-        let menu = match terminal {
-            Some(target) => {
-                let root = root.clone();
-                let could_not_open = could_not_open.clone();
-                let name = target.name();
-                menu.item(
-                    PopupMenuItem::new(format!("{open_in} {name}"))
-                        .icon(Icon::new(IconName::Terminal))
-                        .on_click(move |_, window, cx| {
-                            if let Err(err) = target.open(&root, cx) {
-                                window.push_notification(
-                                    Notification::error(format!("{could_not_open} {name}: {err}")),
-                                    cx,
-                                );
-                            }
-                        }),
-                )
-            }
-            None => menu,
+        let has_terminal = target.borrow().is_some();
+        let has_open_in = !self.ides.is_empty() || has_terminal;
+        let menu = if has_terminal {
+            let root = root.clone();
+            let could_not_open = could_not_open.clone();
+            let label_slot = target.clone();
+            let click_slot = target;
+            let open_in = open_in.clone();
+            menu.item(
+                PopupMenuItem::element(move |_, _| {
+                    let label = match label_slot.borrow().as_ref() {
+                        Some(target) => format!("{open_in} {}", target.name()),
+                        None => open_in.clone(),
+                    };
+                    div().flex_1().min_w_0().truncate().child(label)
+                })
+                .icon(Icon::new(IconName::Terminal))
+                .on_click(move |_, window, cx| {
+                    let Some(target) = click_slot.borrow().clone() else {
+                        return;
+                    };
+                    let name = target.name();
+                    if let Err(err) = target.open(&root, cx) {
+                        window.push_notification(
+                            Notification::error(format!("{could_not_open} {name}: {err}")),
+                            cx,
+                        );
+                    }
+                }),
+            )
+        } else {
+            menu
         };
         // "Show ignored files" keeps its own group below the "Open in …" items.
         let menu = if has_open_in { menu.separator() } else { menu };

@@ -127,9 +127,8 @@ fn set_chosen_at(
     choice: Option<&Choice>,
     cx: &mut App,
 ) -> std::io::Result<()> {
-    if let Some(path) = path {
-        crate::shared::themes::write_key(path, KEY, terminals::choice_json(choice))?;
-    }
+    let path = path.ok_or_else(|| std::io::Error::other("no data folder"))?;
+    crate::shared::themes::write_key(path, KEY, terminals::choice_json(choice))?;
     cx.set_global(Saved {
         choice: choice.cloned(),
     });
@@ -228,6 +227,15 @@ mod tests {
         cx.update(|cx| {
             gpui_kit::init(cx);
             choose_for_test(Some(&Choice::Catalog(zsh)), cx);
+            assert!(
+                set_chosen_at(None, Some(&Choice::Catalog(fish)), cx).is_err(),
+                "a missing settings path reported success"
+            );
+            assert_eq!(
+                chosen(cx),
+                Some(&Choice::Catalog(zsh)),
+                "a missing settings path changed the chosen shell"
+            );
             assert!(
                 set_chosen_at(Some(&path), Some(&Choice::Catalog(fish)), cx).is_err(),
                 "an unwritable settings file reported success"

@@ -31,9 +31,9 @@ pub fn locate(shell: &'static Shell) -> Option<Installed> {
     Some(Installed { shell, path })
 }
 
-/// Whether `path` is a program this computer can start: a file, and on Unix
-/// one the current user may execute, on Windows one with an executable
-/// extension.
+/// Whether `path` is a program this computer can start directly: a file, and
+/// on Unix one the current user may execute, on Windows one with a native
+/// executable extension the PTY launcher can run.
 #[cfg(unix)]
 fn executable(path: &Path) -> bool {
     path.is_file() && unix::may_execute(path)
@@ -106,6 +106,13 @@ mod unix {
         mode & 0o001 != 0
     }
 
+    /// Whether the effective user is root (who may execute any file with an
+    /// execute bit, whatever its class).
+    pub(super) fn effective_root() -> bool {
+        // SAFETY: `geteuid` takes no arguments and cannot fail.
+        unsafe { geteuid() == 0 }
+    }
+
     fn groups() -> Vec<u32> {
         // SAFETY: `getgroups(0, null)` queries the count; the second call
         // writes at most that many gids into our buffer.
@@ -123,33 +130,27 @@ mod unix {
     }
 }
 
-/// Executable forms on Windows: a file whose extension the launcher can run
-/// (`PATHEXT`, or the system defaults), never an ordinary file such as
-/// `notes.txt`.
+/// Executable forms on Windows: a file whose extension the PTY launcher can
+/// start directly with `CreateProcessW`. Batch and interpreter scripts
+/// (`.cmd`, `.bat`, `.py`, `.vbs`, ...) need their interpreter, so a program
+/// must be a native executable (`.exe`, `.com`), never `PATHEXT`-only or an
+/// ordinary file such as `notes.txt`.
 #[cfg(windows)]
 mod windows {
     use std::path::Path;
 
-    const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+    const DIRECT_EXTENSIONS: &[&str] = &[".exe", ".com"];
 
     pub(super) fn executable(path: &Path) -> bool {
-        let pathext = std::env::var("PATHEXT").unwrap_or_default();
-        executable_extension(path, &pathext)
+        executable_extension(path)
     }
 
-    fn executable_extension(path: &Path, pathext: &str) -> bool {
+    fn executable_extension(path: &Path) -> bool {
         let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else {
             return false;
         };
         let extension = format!(".{}", extension.to_ascii_lowercase());
-        let pathext = if pathext.trim().is_empty() {
-            DEFAULT_PATHEXT
-        } else {
-            pathext
-        };
-        pathext
-            .split(';')
-            .any(|entry| entry.trim().to_ascii_lowercase() == extension)
+        DIRECT_EXTENSIONS.contains(&extension.as_str())
     }
 
     #[cfg(test)]
@@ -159,45 +160,31 @@ mod windows {
         use super::executable_extension;
 
         #[test]
-        fn only_executable_extensions_are_accepted() {
-            let pathext = ".COM;.EXE;.BAT;.CMD";
-            assert!(executable_extension(
-                Path::new(r"C:\Tools\shell.exe"),
-                pathext
-            ));
-            assert!(executable_extension(
-                Path::new(r"C:\Tools\SHELL.EXE"),
-                pathext
-            ));
-            assert!(executable_extension(
-                Path::new(r"C:\Tools\shell.cmd"),
-                pathext
-            ));
-            assert!(executable_extension(
-                Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe"),
-                pathext
-            ));
-            assert!(!executable_extension(
-                Path::new(r"C:\Tools\notes.txt"),
-                pathext
-            ));
-            assert!(!executable_extension(Path::new(r"C:\Tools\shell"), pathext));
-        }
-
-        /// A machine with no `PATHEXT` (or only blanks) uses the system
-        /// default executable extensions.
-        #[test]
-        fn an_empty_or_blank_pathext_falls_back_to_the_default_list() {
-            for pathext in ["", "   ", "\t "] {
-                assert!(executable_extension(
-                    Path::new(r"C:\Tools\shell.exe"),
-                    pathext
-                ));
-                assert!(!executable_extension(
-                    Path::new(r"C:\Tools\notes.txt"),
-                    pathext
-                ));
-            }
+        fn only_directly_launchable_extensions_are_accepted() {
+            assert!(executable_extension(Path::new(r"C:\Tools\shell.exe")));
+            assert!(executable_extension(Path::new(r"C:\Tools\SHELL.EXE")));
+            assert!(executable_extension(Path::new(r"C:\Tools\shell.com")));
+            assert!(executable_extension(Path::new(
+                r"C:\Program Files\PowerShell\7\pwsh.exe"
+            )));
+            assert!(!executable_extension(Path::new(r"C:\Tools\notes.txt")));
+            assert!(!executable_extension(Path::new(r"C:\Tools\shell")));
+            assert!(
+                !executable_extension(Path::new(r"C:\Tools\script.cmd")),
+                "a cmd script needs cmd.exe"
+            );
+            assert!(
+                !executable_extension(Path::new(r"C:\Tools\script.bat")),
+                "a batch script needs cmd.exe"
+            );
+            assert!(
+                !executable_extension(Path::new(r"C:\Tools\script.py")),
+                "a Python script needs its interpreter"
+            );
+            assert!(
+                !executable_extension(Path::new(r"C:\Tools\script.vbs")),
+                "a VBScript needs its interpreter"
+            );
         }
     }
 }
@@ -279,7 +266,10 @@ mod tests {
             "an ordinary file was taken for a shell"
         );
         assert!(program(&shell.to_string_lossy()).is_some());
-        assert!(program(&batch.to_string_lossy()).is_some());
+        assert!(
+            program(&batch.to_string_lossy()).is_none(),
+            "a batch script was taken for a shell the PTY launcher cannot start"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -304,21 +294,29 @@ mod tests {
         }
         std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::set_permissions(&runnable, std::fs::Permissions::from_mode(0o700)).unwrap();
-        // The owner has no execute bit although others do: its owner cannot
-        // start it, so it is not a program here.
+        // The owner has no execute bit although others do: its non-root
+        // owner cannot start it, so it is not a program there; root may
+        // execute any file with an execute bit, so the filesystem
+        // assertions account for the effective user.
         std::fs::set_permissions(&owner_may_not, std::fs::Permissions::from_mode(0o601)).unwrap();
+        let root = unix::effective_root();
         assert!(
             !executable(&plain),
             "a file nobody may run was taken for a program"
         );
         assert!(executable(&runnable));
-        assert!(
-            !executable(&owner_may_not),
-            "others may execute it, but its owner may not"
+        assert_eq!(
+            executable(&owner_may_not),
+            root,
+            "only root may execute a 0601 file it owns"
         );
         assert!(program(&plain.to_string_lossy()).is_none());
         assert!(program(&runnable.to_string_lossy()).is_some());
-        assert!(program(&owner_may_not.to_string_lossy()).is_none());
+        assert_eq!(
+            program(&owner_may_not.to_string_lossy()).is_some(),
+            root,
+            "only root may choose a 0601 file as a program"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

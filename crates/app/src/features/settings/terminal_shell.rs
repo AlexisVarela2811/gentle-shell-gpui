@@ -216,7 +216,7 @@ impl TerminalChoices {
         self.row_focus
             .borrow_mut()
             .entry(key)
-            .or_insert_with(|| cx.focus_handle())
+            .or_insert_with(|| selectable_row_focus(cx))
             .clone()
     }
 
@@ -599,6 +599,11 @@ fn choice_row(id: impl Into<ElementId>, selected: bool, label: String) -> Statef
     .border_color(transparent_black())
 }
 
+/// The focus handle of a selectable row, made a tab stop so Tab reaches it.
+fn selectable_row_focus(cx: &App) -> FocusHandle {
+    cx.focus_handle().tab_stop(true)
+}
+
 /// A clickable choice row: focusable from the keyboard, with a visible focus
 /// ring; Enter and Space activate its click like any GPUI control.
 fn selectable_choice_row(
@@ -648,7 +653,7 @@ mod tests {
 
     use super::{
         Completions, Requests, Saved, Warning, empty_shells_note, probe_is_current,
-        selectable_choice_row, stored_program,
+        selectable_choice_row, selectable_row_focus, stored_program,
     };
 
     fn custom(program: &str) -> Choice {
@@ -964,22 +969,27 @@ mod tests {
         assert_eq!(state.chosen, Some(choice), "unchanged");
     }
 
-    /// A selectable choice row is a focusable control: Enter and Space pick
-    /// it from the keyboard, not just a click.
+    /// A selectable choice row is reached with Tab and activates with Enter
+    /// or Space from the keyboard, not just a click.
     #[gpui::test]
-    fn a_selectable_choice_row_is_keyboard_focusable_and_activates(cx: &mut TestAppContext) {
+    fn a_selectable_choice_row_is_reached_by_tab_and_activates(cx: &mut TestAppContext) {
         struct Host {
-            focus: FocusHandle,
-            clicks: Rc<RefCell<usize>>,
+            first: FocusHandle,
+            second: FocusHandle,
+            clicks: Rc<RefCell<Vec<usize>>>,
         }
 
         impl Render for Host {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let clicks = self.clicks.clone();
-                div().size_full().child(
-                    selectable_choice_row("row", false, "zsh".to_string(), &self.focus)
-                        .on_click(move |_, _, _| *clicks.borrow_mut() += 1),
-                )
+                let row = |ix: usize, label: &str, focus: &FocusHandle| {
+                    let clicks = self.clicks.clone();
+                    selectable_choice_row(("row", ix), false, label.to_string(), focus)
+                        .on_click(move |_, _, _| clicks.borrow_mut().push(ix))
+                };
+                div()
+                    .size_full()
+                    .child(row(0, "zsh", &self.first))
+                    .child(row(1, "fish", &self.second))
             }
         }
 
@@ -996,20 +1006,26 @@ mod tests {
         }
 
         cx.update(gpui_kit::init);
-        let focus = cx.update(|cx| cx.focus_handle());
-        let clicks = Rc::new(RefCell::new(0));
+        let (first, second) = cx.update(|cx| (selectable_row_focus(cx), selectable_row_focus(cx)));
+        let clicks = Rc::new(RefCell::new(Vec::new()));
         let (_host, vcx) = cx.add_window_view(|_, _| Host {
-            focus: focus.clone(),
+            first,
+            second,
             clicks: clicks.clone(),
         });
-        vcx.update(|window, cx| window.focus(&focus, cx));
         vcx.run_until_parked();
         vcx.update(|window, cx| {
             let _ = window.draw(cx);
         });
+        vcx.update(|window, cx| window.focus_next(cx));
         press(vcx, "enter");
-        assert_eq!(*clicks.borrow(), 1, "Enter activates the focused row");
+        assert_eq!(*clicks.borrow(), vec![0], "Tab reaches the first row");
+        vcx.update(|window, cx| window.focus_next(cx));
         press(vcx, "space");
-        assert_eq!(*clicks.borrow(), 2, "Space activates the focused row");
+        assert_eq!(
+            *clicks.borrow(),
+            vec![0, 1],
+            "Tab reaches the second row and Space activates it"
+        );
     }
 }

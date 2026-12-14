@@ -253,44 +253,69 @@ fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
 /// startup output switches bracketed paste on: writing them the moment the
 /// PTY spawns, before that output is read, would see the mode off and turn
 /// every line into Return. A shell's prompt and bracketed-paste enable
-/// normally arrive in the first output batch or two; after four wakeups
+/// normally arrive in the first output batch or two; after this deadline
 /// without it, a shell that never asks (cmd, PowerShell, some sh) still
-/// receives the paste, encoded for the mode it left on, once.
-const STARTUP_PASTE_WAKEUPS: u8 = 4;
+/// receives the paste, encoded for the mode it left on, once. A silent shell
+/// gets no wakeups, so the fallback is elapsed time, not a wakeup count.
+const STARTUP_PASTE_FALLBACK: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Pastes buffered during the chosen shell's lookup, in arrival order, held
-/// until the term's startup output says whether it wants bracketed paste.
+/// Pastes buffered during the chosen shell's lookup and everything that
+/// arrived after a still-deferred one, in arrival order, held until the
+/// term's startup output says whether it wants bracketed paste.
 #[derive(Default)]
 struct StartupPastes {
-    texts: Vec<String>,
-    wakeups: u8,
+    items: Vec<PendingItem>,
+    deadline: Option<Instant>,
 }
 
 impl StartupPastes {
-    fn push(&mut self, text: String) {
-        self.texts.push(text);
+    fn push_paste(&mut self, text: String, now: Instant) {
+        if self.deadline.is_none() {
+            self.deadline = Some(now + STARTUP_PASTE_FALLBACK);
+        }
+        self.items.push(PendingItem::Paste(text));
+    }
+
+    fn push_input(&mut self, bytes: Vec<u8>) {
+        self.items.push(PendingItem::Input(bytes));
     }
 
     fn is_empty(&self) -> bool {
-        self.texts.is_empty()
+        self.items.is_empty()
     }
 
-    /// The pastes to write on this wakeup, encoded for `mode`, in arrival
-    /// order: none until bracketed paste is on or the bounded fallback has
-    /// passed, then each held paste once.
-    fn take_ready(&mut self, mode: TermMode) -> Vec<Vec<u8>> {
-        if self.texts.is_empty() {
+    fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// The shell exited before the queue drained: nothing will read it.
+    fn discard(&mut self) {
+        self.items.clear();
+        self.deadline = None;
+    }
+
+    /// Everything queued on this wakeup or deadline, encoded for `mode`, in
+    /// arrival order: none until bracketed paste is on or the deadline has
+    /// passed, then each once.
+    fn take_ready(&mut self, mode: TermMode, now: Instant) -> Vec<Vec<u8>> {
+        if self.items.is_empty() {
             return Vec::new();
         }
-        self.wakeups = self.wakeups.saturating_add(1);
         let bracketed = mode.contains(TermMode::BRACKETED_PASTE);
-        if !bracketed && self.wakeups < STARTUP_PASTE_WAKEUPS {
+        let expired = self.deadline.is_some_and(|deadline| now >= deadline);
+        if !bracketed && !expired {
             return Vec::new();
         }
-        self.wakeups = 0;
-        std::mem::take(&mut self.texts)
-            .iter()
-            .map(|text| paste_bytes(text, bracketed))
+        self.deadline = None;
+        std::mem::take(&mut self.items)
+            .into_iter()
+            .filter_map(|item| match item {
+                PendingItem::Input(bytes) => (!bytes.is_empty()).then_some(bytes),
+                PendingItem::Paste(text) => Some(paste_bytes(&text, bracketed)),
+                // Dropped paths are escaped to a paste before they join the
+                // deferred queue.
+                PendingItem::Paths(_) => None,
+            })
             .collect()
     }
 }
@@ -349,8 +374,9 @@ pub struct TerminalView {
     /// chosen shell's lookup was still off the main thread), in order: sent
     /// once [`Self::start_pty`] starts the shell.
     pending: Pending,
-    /// Pastes that arrived with them, held until the shell's startup output
-    /// has switched bracketed paste on (or the bounded fallback passed).
+    /// Pastes that arrived with them (and any input after a still-deferred
+    /// paste), held in order until the shell's startup output has switched
+    /// bracketed paste on (or the elapsed-time fallback passed).
     startup_pastes: StartupPastes,
 }
 
@@ -684,12 +710,28 @@ impl TerminalView {
                 // Pastes are held until the shell's startup output has set
                 // its bracketed-paste mode; before that the term mode still
                 // reads off and each line would become a Return keypress.
+                // From the first deferred paste onward, later input and
+                // dropped paths queue behind it so nothing overtakes it.
+                let now = cx.background_executor().now();
                 for item in self.pending.take() {
                     match item {
                         PendingItem::Input(bytes) => self.write(bytes),
-                        PendingItem::Paste(text) => self.startup_pastes.push(text),
+                        PendingItem::Paste(text) => self.startup_pastes.push_paste(text, now),
                         PendingItem::Paths(paths) => self.paste_dropped(&paths, cx),
                     }
+                }
+                if let Some(deadline) = self.startup_pastes.deadline() {
+                    let wait = deadline.saturating_duration_since(cx.background_executor().now());
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(wait).await;
+                        let _ = this.update(cx, |this, cx| {
+                            if !this.startup_pastes.is_empty() {
+                                this.flush_startup_pastes(cx);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
                 }
             }
             Err(err) => {
@@ -1013,6 +1055,21 @@ impl TerminalView {
         if bytes.is_empty() {
             return;
         }
+        // A still-deferred startup paste keeps everything after it queued
+        // behind it in arrival order.
+        if !self.startup_pastes.is_empty() {
+            self.startup_pastes.push_input(bytes.into_owned());
+            return;
+        }
+        self.write_now(bytes);
+    }
+
+    /// Sends `bytes` to the shell now, bypassing the deferred startup queue.
+    fn write_now(&mut self, bytes: impl Into<Cow<'static, [u8]>>) {
+        let bytes = bytes.into();
+        if bytes.is_empty() {
+            return;
+        }
         match self.sink() {
             Sink::Pty => {
                 if let Some(pty) = &self.pty {
@@ -1116,26 +1173,29 @@ impl TerminalView {
                     .read_from_clipboard()
                     .and_then(|item| item.text())
                     .unwrap_or_default();
-                self.write(format(&text).into_bytes());
+                // A reply the shell asked for goes out now, never queued
+                // behind a startup paste held for the shell's mode.
+                self.write_now(format(&text).into_bytes());
             }
             TermEvent::ColorRequest(index, format) => {
                 let rgb = colors::for_index(index, self.term.lock().colors());
-                self.write(format(rgb).into_bytes());
+                self.write_now(format(rgb).into_bytes());
             }
-            TermEvent::PtyWrite(text) => self.write(text.into_bytes()),
+            TermEvent::PtyWrite(text) => self.write_now(text.into_bytes()),
             TermEvent::TextAreaSizeRequest(format) => {
                 let size = self.geometry.borrow().window_size();
-                self.write(format(size).into_bytes());
+                self.write_now(format(size).into_bytes());
             }
             TermEvent::ChildExit(_) | TermEvent::Exit => {
                 if !self.exited {
                     self.exited = true;
+                    self.startup_pastes.discard();
                     cx.emit(TerminalEvent::Exited);
                 }
             }
             TermEvent::Wakeup => {
                 self.tell_shell_wrote(cx);
-                self.flush_startup_pastes();
+                self.flush_startup_pastes(cx);
             }
             TermEvent::Bell | TermEvent::MouseCursorDirty | TermEvent::CursorBlinkingChange => {}
         }
@@ -1205,6 +1265,9 @@ impl TerminalView {
         }
         if self.sink() == Sink::Buffer {
             self.pending.push_paste(text.to_string());
+        } else if !self.startup_pastes.is_empty() {
+            let now = cx.background_executor().now();
+            self.startup_pastes.push_paste(text.to_string(), now);
         } else {
             let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
             self.write(paste_bytes(text, bracketed));
@@ -1212,16 +1275,17 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// Writes the pastes that waited for the shell's lookup once its startup
-    /// output has switched bracketed paste on (or the bounded fallback has
-    /// passed), each encoded for the mode in effect, in arrival order.
-    fn flush_startup_pastes(&mut self) {
+    /// Writes what waited behind a deferred startup paste once its startup
+    /// output has switched bracketed paste on (or the elapsed-time fallback
+    /// has passed), each encoded for the mode in effect, in arrival order.
+    fn flush_startup_pastes(&mut self, cx: &mut Context<Self>) {
         if self.startup_pastes.is_empty() {
             return;
         }
         let mode = *self.term.lock().mode();
-        for bytes in self.startup_pastes.take_ready(mode) {
-            self.write(bytes);
+        let now = cx.background_executor().now();
+        for bytes in self.startup_pastes.take_ready(mode, now) {
+            self.write_now(bytes);
         }
     }
 
@@ -2612,14 +2676,16 @@ mod tests {
     fn a_buffered_paste_waits_for_bracketed_paste_before_it_is_encoded() {
         use super::{Pending, PendingItem, StartupPastes, paste_bytes};
         use alacritty_terminal::term::TermMode;
+        use std::time::Instant;
 
+        let start = Instant::now();
         let mut pending = Pending::default();
         pending.push_paste("one\ntwo".to_string());
         pending.push_paste("three\nfour".to_string());
         let mut pastes = StartupPastes::default();
         for item in pending.take() {
             match item {
-                PendingItem::Paste(text) => pastes.push(text),
+                PendingItem::Paste(text) => pastes.push_paste(text, start),
                 other => panic!("expected only pastes, got {other:?}"),
             }
         }
@@ -2627,7 +2693,7 @@ mod tests {
         let term = term_with(b"\x1b[?2004h");
         let mode = *term.mode();
         assert!(mode.contains(TermMode::BRACKETED_PASTE));
-        let flushed = pastes.take_ready(mode);
+        let flushed = pastes.take_ready(mode, start);
         assert_eq!(flushed.len(), 2, "both pastes, in arrival order");
         assert_eq!(flushed[0], paste_bytes("one\ntwo", true));
         assert_eq!(flushed[1], paste_bytes("three\nfour", true));
@@ -2639,34 +2705,93 @@ mod tests {
             "lines stay inside the bracket"
         );
         assert!(!wrapped.contains('\r'), "no line became a Return press");
-        assert!(pastes.take_ready(mode).is_empty(), "sent once");
+        assert!(pastes.take_ready(mode, start).is_empty(), "sent once");
     }
 
     /// A shell that never switches bracketed paste on still gets its
-    /// buffered paste once the small bounded fallback has passed, encoded
+    /// buffered paste once the elapsed-time fallback has passed, encoded
     /// for the mode it left on, and exactly once.
     #[test]
     fn a_buffered_paste_is_delivered_after_the_bounded_fallback() {
-        use super::{STARTUP_PASTE_WAKEUPS, StartupPastes, paste_bytes};
+        use super::{STARTUP_PASTE_FALLBACK, StartupPastes, paste_bytes};
         use alacritty_terminal::term::TermMode;
+        use std::time::{Duration, Instant};
 
+        let start = Instant::now();
         let mut pastes = StartupPastes::default();
-        pastes.push("one\ntwo".to_string());
+        pastes.push_paste("one\ntwo".to_string(), start);
         let term = term_with(b"prompt$ ");
         let mode = *term.mode();
         assert!(!mode.contains(TermMode::BRACKETED_PASTE));
-        for _ in 1..STARTUP_PASTE_WAKEUPS {
-            assert!(
-                pastes.take_ready(mode).is_empty(),
-                "held before the bound is reached"
-            );
-        }
-        assert_eq!(
-            pastes.take_ready(mode),
-            vec![paste_bytes("one\ntwo", false)],
-            "delivered once at the bound"
+        assert!(pastes.take_ready(mode, start).is_empty(), "held at once");
+        assert!(
+            pastes
+                .take_ready(
+                    mode,
+                    start + STARTUP_PASTE_FALLBACK - Duration::from_millis(1)
+                )
+                .is_empty(),
+            "held before the deadline"
         );
-        assert!(pastes.take_ready(mode).is_empty(), "delivered only once");
+        assert_eq!(
+            pastes.take_ready(mode, start + STARTUP_PASTE_FALLBACK),
+            vec![paste_bytes("one\ntwo", false)],
+            "delivered once at the deadline"
+        );
+        assert!(
+            pastes
+                .take_ready(mode, start + STARTUP_PASTE_FALLBACK)
+                .is_empty(),
+            "delivered only once"
+        );
+    }
+
+    /// Input and later pastes that arrive after a deferred startup paste
+    /// wait behind it, and drain in arrival order once it is ready.
+    #[test]
+    fn input_after_a_deferred_paste_stays_behind_it_in_arrival_order() {
+        use super::{StartupPastes, paste_bytes};
+        use alacritty_terminal::term::TermMode;
+        use std::time::Instant;
+
+        let start = Instant::now();
+        let mut pastes = StartupPastes::default();
+        pastes.push_paste("one\ntwo".to_string(), start);
+        pastes.push_input(b"\r".to_vec());
+        pastes.push_paste("three\nfour".to_string(), start);
+        let term = term_with(b"\x1b[?2004h");
+        let mode = *term.mode();
+        assert!(mode.contains(TermMode::BRACKETED_PASTE));
+        assert_eq!(
+            pastes.take_ready(mode, start),
+            vec![
+                paste_bytes("one\ntwo", true),
+                b"\r".to_vec(),
+                paste_bytes("three\nfour", true),
+            ],
+            "the paste is drained before the input that followed it"
+        );
+    }
+
+    /// A deferred startup paste is discarded when the shell exits before it
+    /// is drained, so it is never sent to a dead PTY.
+    #[test]
+    fn a_deferred_paste_is_discarded_when_the_shell_exits_first() {
+        use super::{STARTUP_PASTE_FALLBACK, StartupPastes};
+        use std::time::Instant;
+
+        let start = Instant::now();
+        let mut pastes = StartupPastes::default();
+        pastes.push_paste("one\ntwo".to_string(), start);
+        pastes.discard();
+        let term = term_with(b"prompt$ ");
+        let mode = *term.mode();
+        assert!(
+            pastes
+                .take_ready(mode, start + STARTUP_PASTE_FALLBACK)
+                .is_empty(),
+            "the exited shell's paste was still delivered"
+        );
     }
 
     /// Input given while the chosen shell's lookup is off the main thread is

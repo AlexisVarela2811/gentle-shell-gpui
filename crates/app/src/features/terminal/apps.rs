@@ -4,6 +4,7 @@
 //! applications themselves are `gentle_core::terminal_apps`; what is
 //! installed, `platform::terminal_apps`.
 
+use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -47,9 +48,8 @@ fn set_chosen_at(
     app: Option<&'static TerminalApp>,
     cx: &mut App,
 ) -> std::io::Result<()> {
-    if let Some(path) = path {
-        crate::shared::themes::write_key(path, KEY, terminal_apps::choice_json(app))?;
-    }
+    let path = path.ok_or_else(|| std::io::Error::other("no data folder"))?;
+    crate::shared::themes::write_key(path, KEY, terminal_apps::choice_json(app))?;
     cx.set_global(Choice { app });
     Ok(())
 }
@@ -120,6 +120,18 @@ impl MenuTarget {
     pub fn open(&self, folder: &Path, cx: &App) -> anyhow::Result<&'static str> {
         open(std::slice::from_ref(&self.installed), folder, cx)
     }
+}
+
+/// Share the completed discovery for an open Files menu: replace the stored
+/// list and the menu's target in one step, so its label and click stay
+/// resolved from the same refreshed application.
+pub fn finish_menu_refresh(
+    found: Vec<Installed>,
+    slot: &Rc<RefCell<Option<MenuTarget>>>,
+    cx: &mut App,
+) {
+    store(found.clone(), cx);
+    *slot.borrow_mut() = MenuTarget::of(&found, cx);
 }
 
 #[cfg(test)]
@@ -201,6 +213,36 @@ mod tests {
         assert_eq!(fresh.name(), "Hyper");
     }
 
+    /// The Files menu's entry comes from the completed refresh, so a terminal
+    /// removed before the refresh is replaced by the fallback for both its
+    /// label and its click.
+    #[gpui::test]
+    fn a_menu_target_is_updated_from_the_completed_refresh(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            store(vec![installed("tabby")], cx);
+            cx.set_global(Choice {
+                app: Some(app("tabby")),
+            });
+            let target = Rc::new(RefCell::new(MenuTarget::discovered(cx)));
+            assert_eq!(target.borrow().as_ref().unwrap().name(), "Tabby");
+
+            finish_menu_refresh(vec![installed("hyper")], &target, cx);
+            let refreshed = target.borrow();
+            let refreshed = refreshed.as_ref().unwrap();
+            assert_eq!(
+                refreshed.name(),
+                "Hyper",
+                "the refresh replaced the removed terminal with the fallback"
+            );
+            assert_eq!(
+                refreshed.installed.app.id, "hyper",
+                "the label and click target still name the same application"
+            );
+            assert_eq!(ids(&discovered(cx).unwrap()), ["hyper"]);
+        });
+    }
+
     /// A terminal application choice that cannot be written keeps the
     /// previous one instead of appearing selected.
     #[gpui::test]
@@ -222,6 +264,15 @@ mod tests {
             cx.set_global(Choice {
                 app: Some(app("tabby")),
             });
+            assert!(
+                set_chosen_at(None, Some(app("hyper")), cx).is_err(),
+                "a missing settings path reported success"
+            );
+            assert_eq!(
+                chosen(cx).map(|chosen| chosen.id),
+                Some("tabby"),
+                "a missing settings path changed the chosen application"
+            );
             assert!(
                 set_chosen_at(Some(&path), Some(app("hyper")), cx).is_err(),
                 "an unwritable settings file reported success"
