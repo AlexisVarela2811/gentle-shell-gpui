@@ -50,7 +50,7 @@ const SSH_SESSION_ENV: [&str; 4] = [
 /// listens once this returns.
 pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
     paths.create()?;
-    if local::connect(paths).is_ok() {
+    if local::answers(paths) {
         return Ok(false);
     }
     let log = std::fs::OpenOptions::new()
@@ -72,7 +72,7 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
     let mut child = spawn_detached(&mut command).context("could not start the server")?;
     let until = Instant::now() + ANSWER_DEADLINE;
     while Instant::now() < until {
-        if local::connect(paths).is_ok() {
+        if local::answers(paths) {
             return Ok(true);
         }
         if let Some(status) = child.try_wait()? {
@@ -152,7 +152,7 @@ pub fn stop(paths: &Paths) -> Result<()> {
     };
     connection.send(&json!({"type": "stop_server"}))?;
     let until = Instant::now() + ANSWER_DEADLINE;
-    while local::connect(paths).is_ok() {
+    while local::answers(paths) {
         if Instant::now() >= until {
             bail!("the server did not stop within {ANSWER_DEADLINE:?}");
         }
@@ -332,7 +332,7 @@ pub fn join(socket: local::LocalStream) -> Result<Connection> {
 /// would keep the endpoint.
 pub fn install(paths: &Paths, options: &Options) -> Result<()> {
     let exe = dunce_exe()?;
-    if local::connect(paths).is_ok() {
+    if local::answers(paths) {
         stop(paths)?;
     }
     paths.create()?;
@@ -370,7 +370,7 @@ pub fn uninstall(paths: &Paths) -> Result<()> {
         Some(what) => println!("removed {what}"),
         None => println!("no service installed"),
     }
-    if local::connect(paths).is_ok() {
+    if local::answers(paths) {
         stop(paths)?;
     }
     Ok(())

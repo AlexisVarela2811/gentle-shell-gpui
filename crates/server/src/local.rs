@@ -11,11 +11,17 @@
 
 use std::io::Write as _;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use pi_rpc::remote::Stream;
+use pi_rpc::remote::{Connection, Stream, plain};
 
 use crate::paths::Paths;
+
+/// How long a liveness probe waits for the server's `hello` reply before
+/// treating the endpoint record as stale (for example, an unrelated process
+/// reusing the loopback port recorded in Windows' `server.port`).
+const PROBE_DEADLINE: Duration = Duration::from_secs(1);
 
 #[cfg(unix)]
 pub type LocalStream = std::os::unix::net::UnixStream;
@@ -37,7 +43,7 @@ impl Listener {
     /// Listen at `paths`' endpoint, replacing one a server that is gone left
     /// behind; refused while a server answers there.
     pub fn bind(paths: &Paths) -> Result<Self> {
-        if connect(paths).is_ok() {
+        if answers(paths) {
             bail!("a server already listens at {}", paths.endpoint.display());
         }
         let _ = std::fs::remove_file(&paths.endpoint);
@@ -106,6 +112,20 @@ pub fn connect(paths: &Paths) -> std::io::Result<LocalStream> {
         stream.write_all(format!("{line}\n").as_bytes())?;
         Ok(stream)
     }
+}
+
+/// Whether a Gentle Shell server actually answers `hello` at `paths`'
+/// endpoint. A bare TCP connect is not enough on Windows: after a server
+/// exits leaving `server.port` behind, an unrelated process can reuse that
+/// loopback port and accept TCP connections without speaking our protocol.
+pub fn answers(paths: &Paths) -> bool {
+    let Ok(stream) = connect(paths) else {
+        return false;
+    };
+    let Ok(connection) = Connection::plain(relay_stream(stream), "local".into()) else {
+        return false;
+    };
+    matches!(plain::greet(&connection, PROBE_DEADLINE), Ok(Some(_)))
 }
 
 /// The relay's stream over a local connection.
@@ -195,6 +215,32 @@ mod tests {
         assert_eq!(read_endpoint(&file).unwrap(), (4242, "ab".to_string()));
         write_atomically(&file, br#"{"port":70000,"token":"ab"}"#).unwrap();
         assert!(read_endpoint(&file).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn bind_replaces_stale_port_owned_by_unrelated_listener() {
+        let dir = std::env::temp_dir().join(format!("gss-stale-bind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::in_dir(&dir);
+
+        let unrelated = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let stale_port = unrelated.local_addr().unwrap().port();
+        let record = serde_json::json!({"port": stale_port, "token": "stale"});
+        write_atomically(&paths.endpoint, record.to_string().as_bytes()).unwrap();
+
+        assert!(
+            !answers(&paths),
+            "an unrelated TCP listener must not count as a running server"
+        );
+        let listener = Listener::bind(&paths).expect("bind replaces stale server.port");
+        let (bound_port, _) = read_endpoint(&paths.endpoint).unwrap();
+        assert_ne!(bound_port, stale_port, "new listener binds a fresh port");
+
+        drop(listener);
+        drop(unrelated);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

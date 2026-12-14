@@ -36,33 +36,42 @@ pub fn stdio(paths: &Paths) -> Result<()> {
 /// Join the account's server, starting it in the background when none
 /// answers (`stdio`, `rpc`).
 pub fn reach(paths: &Paths) -> Result<LocalStream> {
-    match local::connect(paths) {
-        Ok(socket) => Ok(socket),
-        Err(_) => {
-            // A server SSH starts on demand listens on its endpoint only.
-            service::start(paths, &Options::default())?;
-            wait_for(paths, START_DEADLINE)
-        }
+    if local::answers(paths)
+        && let Ok(socket) = local::connect(paths)
+    {
+        return Ok(socket);
     }
+    // A server SSH starts on demand listens on its endpoint only.
+    service::start(paths, &Options::default())?;
+    wait_for(paths, START_DEADLINE)
 }
 
 /// Connect to the server once it listens, within `deadline`.
 pub fn wait_for(paths: &Paths, deadline: Duration) -> Result<LocalStream> {
     let until = Instant::now() + deadline;
     loop {
-        match local::connect(paths) {
-            Ok(socket) => return Ok(socket),
-            Err(error) if Instant::now() >= until => {
-                return Err(error).with_context(|| {
-                    format!(
-                        "the server did not start listening at {}; see {}",
-                        paths.endpoint.display(),
-                        paths.log.display()
-                    )
-                });
+        if local::answers(paths) {
+            match local::connect(paths) {
+                Ok(socket) => return Ok(socket),
+                Err(error) if Instant::now() >= until => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "the server did not start listening at {}; see {}",
+                            paths.endpoint.display(),
+                            paths.log.display()
+                        )
+                    });
+                }
+                Err(_) => {}
             }
-            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        } else if Instant::now() >= until {
+            anyhow::bail!(
+                "the server did not start listening at {}; see {}",
+                paths.endpoint.display(),
+                paths.log.display()
+            );
         }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
