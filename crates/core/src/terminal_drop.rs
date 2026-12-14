@@ -90,13 +90,31 @@ fn ansi_c_body(path: &str, out: &mut String) {
     }
 }
 
-/// xonsh reads a Python string literal: `'...'` with `\` and `'` escaped,
-/// which is the ANSI-C body without the `$` prefix. It expands nothing in
-/// there.
+/// xonsh reads a Python string literal. In subprocess mode it expands
+/// `$NAME` (and a leading `~`) in every non-raw string, single quotes
+/// included, so the path is a raw string: verbatim, with nothing to expand
+/// and no escape to write. A raw string cannot spell a control character (a
+/// raw line end would reach the prompt as Return), hold a quote of both
+/// kinds, or end in an odd number of backslashes; such a path is one Python
+/// expression
+/// instead, which xonsh passes as a single argument and does not expand
+/// either.
 fn quote_xonsh(path: &str, out: &mut String) {
-    out.push('\'');
-    ansi_c_body(path, out);
-    out.push('\'');
+    let trailing_backslashes = path.chars().rev().take_while(|&ch| ch == '\\').count();
+    let raw = !path.chars().any(char::is_control)
+        && trailing_backslashes % 2 == 0
+        && !(path.contains('\'') && path.contains('"'));
+    if raw {
+        let quote = if path.contains('\'') { '"' } else { '\'' };
+        out.push('r');
+        out.push(quote);
+        out.push_str(path);
+        out.push(quote);
+    } else {
+        out.push_str("@('");
+        ansi_c_body(path, out);
+        out.push_str("')");
+    }
 }
 
 /// fish reads `'...'` literally, escaping only `'` and `\`, and has no
@@ -190,30 +208,31 @@ fn quote_nu(path: &str, out: &mut String) {
     out.push('"');
 }
 
-/// tcsh reads `'...'` verbatim (`$`, backtick and `!` are literal inside,
-/// unlike its double quotes) and has no escape in there: a `'` closes the
-/// quote, is escaped outside, and the quote reopens.
+/// tcsh reads `'...'` verbatim (`$` and backtick are literal inside, unlike
+/// its double quotes) and has no escape in there: a `'` closes the quote, is
+/// escaped outside, and the quote reopens. History substitution is the
+/// exception: tcsh expands `!` even inside single quotes, and reads a `\!`
+/// as the `!` itself.
 fn quote_tcsh(path: &str, out: &mut String) {
     out.push('\'');
     for ch in path.chars() {
-        if ch == '\'' {
-            out.push_str(r"'\''");
-        } else {
-            out.push(ch);
+        match ch {
+            '\'' => out.push_str(r"'\''"),
+            '!' => out.push_str(r"\!"),
+            ch => out.push(ch),
         }
     }
     out.push('\'');
 }
 
-/// Elvish reads `"..."` with `\` escapes; `$` is escaped so no variable
-/// expands, and a control character is written as its escape.
+/// Elvish reads `"..."` with `\` escapes and no interpolation (`"$x"` is the
+/// `$x` itself), so a control character is written as its escape.
 fn quote_elvish(path: &str, out: &mut String) {
     out.push('"');
     for ch in path.chars() {
         match ch {
             '\\' => out.push_str(r"\\"),
             '"' => out.push_str(r#"\""#),
-            '$' => out.push_str(r"\$"),
             '\n' => out.push_str(r"\n"),
             '\r' => out.push_str(r"\r"),
             '\t' => out.push_str(r"\t"),
@@ -432,26 +451,103 @@ mod tests {
     #[test]
     fn the_other_dialects_quote_by_their_own_rules() {
         let path = "/tmp/it's $x\tb";
-        // A Python string literal; `$` is literal in there.
+        // xonsh expands `$NAME` in every non-raw subprocess string, single
+        // quotes included: the literal is raw, and a path a raw string can't
+        // hold is one Python expression, which xonsh does not expand either.
         assert_eq!(
             dropped_paths(&[path], Quoting::Xonsh).as_deref(),
-            Some(r"'/tmp/it\'s $x\tb' ")
+            Some(r#"@('/tmp/it\'s $x\tb') "#)
         );
-        // tcsh single quotes are verbatim but hold no `'`; a tab is refused
-        // (see the control-character test).
+        // tcsh single quotes are verbatim but hold no `'`, and a tab is
+        // refused (see the control-character test).
         assert_eq!(
             dropped_paths(&["/tmp/it's $x b"], Quoting::Tcsh).as_deref(),
             Some("'/tmp/it'\\''s $x b' ")
         );
-        // `"…"` with `\` escapes; `$` is escaped so nothing expands.
+        // `"…"` with `\` escapes; `$` is not interpolated there, so it is
+        // left as itself (Elvish has no `\$` escape: it is a parse error).
         assert_eq!(
             dropped_paths(&[path], Quoting::Elvish).as_deref(),
-            Some(r#""/tmp/it's \$x\tb" "#)
+            Some(r#""/tmp/it's $x\tb" "#)
         );
         // Nushell's `"…"` doesn't expand `$`, and escapes the tab.
         assert_eq!(
             dropped_paths(&[path], Quoting::Nu).as_deref(),
             Some(r#""/tmp/it's $x\tb" "#)
+        );
+    }
+
+    /// Elvish double-quoted strings do not interpolate `$`, and `\$` is not
+    /// one of its escapes: writing it is a parse error at the prompt.
+    #[test]
+    fn an_elvish_dollar_sign_is_left_as_itself() {
+        assert_eq!(
+            dropped_paths(&["/tmp/$x"], Quoting::Elvish).as_deref(),
+            Some("\"/tmp/$x\" ")
+        );
+        assert_eq!(
+            dropped_paths(&["/tmp/$HOME/a\\b"], Quoting::Elvish).as_deref(),
+            Some(r#""/tmp/$HOME/a\\b" "#)
+        );
+    }
+
+    /// xonsh expands `$NAME` (and a leading `~`) in every non-raw subprocess
+    /// string, single quotes included, so a dropped path is a raw string:
+    /// verbatim, nothing to expand. A path a raw string cannot hold — a
+    /// control character, both quote kinds, or a trailing backslash — is one
+    /// Python expression instead, which xonsh does not expand either.
+    #[test]
+    fn a_xonsh_path_is_a_raw_string_so_nothing_expands() {
+        assert_eq!(
+            dropped_paths(&["/tmp/$HOME/file"], Quoting::Xonsh).as_deref(),
+            Some(r"r'/tmp/$HOME/file' ")
+        );
+        assert_eq!(
+            dropped_paths(&["/tmp/~/file"], Quoting::Xonsh).as_deref(),
+            Some(r"r'/tmp/~/file' ")
+        );
+        assert_eq!(
+            dropped_paths(&["/tmp/a\\b"], Quoting::Xonsh).as_deref(),
+            Some(r"r'/tmp/a\b' ")
+        );
+        // A raw string cannot hold the quote that delimits it: the other one
+        // delimits it instead.
+        assert_eq!(
+            dropped_paths(&["/tmp/it's a folder"], Quoting::Xonsh).as_deref(),
+            Some("r\"/tmp/it's a folder\" ")
+        );
+        // Escaped, so no raw control character is typed and `$` still never
+        // expands.
+        assert_eq!(
+            dropped_paths(&["/tmp/$x\tb"], Quoting::Xonsh).as_deref(),
+            Some(r#"@('/tmp/$x\tb') "#)
+        );
+        assert_eq!(
+            dropped_paths(&["/tmp/a\\"], Quoting::Xonsh).as_deref(),
+            Some(r"@('/tmp/a\\') ")
+        );
+        assert_eq!(
+            dropped_paths(&["/tmp/a\"'b"], Quoting::Xonsh).as_deref(),
+            Some(r#"@('/tmp/a"\'b') "#)
+        );
+    }
+
+    /// tcsh expands history even inside single quotes (`!` is special in
+    /// there), so each `!` is escaped with a backslash, which tcsh's history
+    /// pass reads as itself; a backslash the path holds is kept.
+    #[test]
+    fn a_tcsh_path_escapes_history_bang() {
+        assert_eq!(
+            dropped_paths(&["/tmp/!missing"], Quoting::Tcsh).as_deref(),
+            Some(r"'/tmp/\!missing' ")
+        );
+        assert_eq!(
+            dropped_paths(&["/tmp/a\\!b"], Quoting::Tcsh).as_deref(),
+            Some(r"'/tmp/a\\!b' ")
+        );
+        assert_eq!(
+            dropped_paths(&["/tmp/!!"], Quoting::Tcsh).as_deref(),
+            Some(r"'/tmp/\!\!' ")
         );
     }
 }

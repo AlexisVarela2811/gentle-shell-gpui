@@ -35,12 +35,15 @@ pub enum Quoting {
     Cmd,
     /// Nushell: `"…"` with `\` escapes (`$"…"` is the interpolating one).
     Nu,
-    /// tcsh: `'…'` verbatim (`$`, backtick and `!` are literal inside), `'`
-    /// closed and escaped; a path holding a control character is refused.
+    /// tcsh: `'…'` verbatim (`$` and backtick are literal inside), history
+    /// `!` escaped with `\`, `'` closed and escaped; a path holding a control
+    /// character is refused.
     Tcsh,
-    /// Elvish: `"…"` with `\` escapes, `$` included.
+    /// Elvish: `"…"` with `\` escapes; `$` is not interpolated there.
     Elvish,
-    /// xonsh: a Python `'…'` literal, `\` and `'` escaped.
+    /// xonsh: a raw Python `r'…'` literal (`$NAME` expands in every non-raw
+    /// subprocess string); a path a raw string cannot hold is one `@('…')`
+    /// Python expression.
     Xonsh,
 }
 
