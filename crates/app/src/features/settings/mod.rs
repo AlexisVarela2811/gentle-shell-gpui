@@ -326,7 +326,7 @@ impl SettingsView {
             tower: tower::Tower::default(),
             devices: devices::Devices::default(),
             browsers: browser::Browsers::default(),
-            terminal_choices: terminal_shell::TerminalChoices::default(),
+            terminal_choices: terminal_shell::TerminalChoices::new(window, cx),
             engram: upgrade::EngramUpdate::default(),
             theme_share: theme::ThemeShare::new(window, cx),
             theme_search,

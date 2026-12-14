@@ -3,7 +3,7 @@
 //! (the app's `settings.json` key [`KEY`]). The shells themselves are
 //! `gentle_core::terminals`; what is installed here, `platform::terminals`.
 
-use gentle_core::terminals::{self, KEY, Shell};
+use gentle_core::terminals::{self, Choice, KEY, Quoting};
 use gpui_kit::{App, Global};
 
 /// A shell of this computer, ready to run.
@@ -11,17 +11,27 @@ use gpui_kit::{App, Global};
 pub struct LocalShell {
     program: String,
     args: Vec<String>,
-    /// Whether it reads POSIX sh syntax: a path dropped on the pane is
-    /// escaped for it (`gentle_core::terminal_drop`).
-    posix: bool,
+    /// How a path dropped on the pane is escaped for it
+    /// (`gentle_core::terminal_drop`).
+    quoting: Quoting,
 }
 
 impl LocalShell {
+    /// A shell whose quoting comes from the program's name through the
+    /// catalog (`login_shell_quoting`), falling back to `posix`: sh syntax
+    /// when it is true, cmd's quoting when it is false.
     pub fn new(program: impl Into<String>, args: Vec<String>, posix: bool) -> Self {
+        let program = program.into();
+        let quoting = login_shell_quoting(&program, posix);
+        Self::with_quoting(program, args, quoting)
+    }
+
+    /// A shell of a catalogued dialect ([`Quoting`]).
+    pub fn with_quoting(program: impl Into<String>, args: Vec<String>, quoting: Quoting) -> Self {
         Self {
             program: program.into(),
             args,
-            posix,
+            quoting,
         }
     }
 
@@ -33,9 +43,16 @@ impl LocalShell {
         &self.args
     }
 
-    pub fn posix(&self) -> bool {
-        self.posix
+    pub fn quoting(&self) -> Quoting {
+        self.quoting
     }
+}
+
+/// How a dropped path is escaped for the login shell `program` names: its
+/// catalogued dialect, else sh syntax on Unix and cmd's quoting on Windows
+/// (the shell a computer there hands a pane).
+fn login_shell_quoting(program: &str, unix: bool) -> Quoting {
+    terminals::custom_quoting(program, unix)
 }
 
 /// The login shell this computer hands a pane when nothing is chosen.
@@ -63,48 +80,77 @@ pub fn login_shell() -> LocalShell {
     LocalShell::new(program, Vec::new(), false)
 }
 
-#[derive(Clone, Copy, Default)]
-struct Choice {
+#[derive(Clone, Default)]
+struct Saved {
     /// `None`: the system's login shell.
-    shell: Option<&'static Shell>,
+    choice: Option<Choice>,
 }
 
-impl Global for Choice {}
+impl Global for Saved {}
 
-fn read() -> Option<&'static Shell> {
+fn read() -> Option<Choice> {
     let path = crate::shared::themes::store_path()?;
     crate::shared::themes::read_key(&path, KEY).and_then(|value| terminals::choice(&value))
 }
 
+/// Set the chosen shell in memory only (a test): the settings file is not
+/// touched.
+#[cfg(test)]
+pub(crate) fn choose_for_test(choice: Option<&Choice>, cx: &mut App) {
+    cx.set_global(Saved {
+        choice: choice.cloned(),
+    });
+}
+
 /// Read the saved choice.
 pub fn init(cx: &mut App) {
-    cx.set_global(Choice { shell: read() });
+    cx.set_global(Saved { choice: read() });
 }
 
 /// The shell the user picked; `None` is the system's login shell.
-pub fn chosen(cx: &App) -> Option<&'static Shell> {
-    cx.try_global::<Choice>().and_then(|choice| choice.shell)
+pub fn chosen(cx: &App) -> Option<&Choice> {
+    cx.try_global::<Saved>()
+        .and_then(|saved| saved.choice.as_ref())
 }
 
-pub fn set_chosen(shell: Option<&'static Shell>, cx: &mut App) {
-    cx.set_global(Choice { shell });
+pub fn set_chosen(choice: Option<&Choice>, cx: &mut App) {
+    cx.set_global(Saved {
+        choice: choice.cloned(),
+    });
     if let Some(path) = crate::shared::themes::store_path()
         && let Err(err) =
-            crate::shared::themes::write_key(&path, KEY, terminals::choice_json(shell))
+            crate::shared::themes::write_key(&path, KEY, terminals::choice_json(choice))
     {
         eprintln!("gentle-shell-gpui: could not save the terminal shell: {err}");
     }
 }
 
-/// The shell a pane of this computer runs: the chosen one while it is
-/// installed here, the login shell otherwise.
-pub fn local_shell(cx: &App) -> LocalShell {
-    chosen(cx)
-        .and_then(crate::platform::terminals::locate)
-        .map_or_else(login_shell, |installed| {
-            let (program, args) = installed.shell.argv(&installed.path);
-            LocalShell::new(program, args, installed.shell.posix)
-        })
+/// The shell `choice` names: the chosen one while it is installed here, the
+/// login shell otherwise. Reads the disk and may run the login shell once
+/// for the PATH: call it off the main thread (`TerminalView::new`).
+pub fn resolve(choice: Option<&Choice>) -> LocalShell {
+    let Some(choice) = choice else {
+        return login_shell();
+    };
+    match choice {
+        Choice::Catalog(shell) => {
+            crate::platform::terminals::locate(shell).map_or_else(login_shell, |installed| {
+                let (program, args) = installed.shell.argv(&installed.path);
+                LocalShell::with_quoting(program, args, installed.shell.quoting)
+            })
+        }
+        Choice::Custom(custom) => {
+            crate::platform::terminals::program(&custom.program).map_or_else(login_shell, |path| {
+                LocalShell::with_quoting(
+                    path.to_string_lossy().into_owned(),
+                    custom.args.clone(),
+                    // A typed `pwsh -NoLogo` is PowerShell, whatever the
+                    // sh toggle says.
+                    terminals::custom_quoting(&custom.program, custom.posix),
+                )
+            })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -114,17 +160,44 @@ mod tests {
 
     #[test]
     fn nothing_chosen_keeps_the_login_shell_of_this_computer() {
-        assert!(login_shell().posix() || cfg!(windows));
+        assert_eq!(
+            login_shell().quoting(),
+            super::login_shell_quoting(login_shell().program(), cfg!(unix))
+        );
         assert!(!login_shell().program().is_empty());
+    }
+
+    /// The login shell is quoted for the program it names: PowerShell is not
+    /// cmd (double quotes would expand `$(...)`), fish is not sh (`$'…'` is
+    /// invalid there), and a program the catalog doesn't know keeps the
+    /// platform's shell.
+    #[test]
+    fn a_login_shell_is_quoted_for_the_program_it_names() {
+        assert_eq!(
+            super::login_shell_quoting("powershell.exe", false),
+            Quoting::PowerShell
+        );
+        assert_eq!(super::login_shell_quoting("cmd.exe", false), Quoting::Cmd);
+        assert_eq!(
+            super::login_shell_quoting("/opt/homebrew/bin/fish", true),
+            Quoting::Fish
+        );
+        assert_eq!(
+            super::login_shell_quoting("/usr/local/bin/pwsh", true),
+            Quoting::PowerShell
+        );
+        assert_eq!(super::login_shell_quoting("/bin/zsh", true), Quoting::Sh);
     }
 
     #[test]
     fn a_catalogued_shell_starts_with_its_own_arguments() {
-        let shell = terminals::choice(&json!("zsh")).unwrap();
+        let Some(Choice::Catalog(shell)) = terminals::choice(&json!("zsh")) else {
+            panic!("zsh is in the catalog");
+        };
         let (program, args) = shell.argv(std::path::Path::new("/bin/zsh"));
-        let local = LocalShell::new(program, args, shell.posix);
+        let local = LocalShell::with_quoting(program, args, shell.quoting);
         assert_eq!(local.program(), "/bin/zsh");
         assert_eq!(local.args(), ["-l"]);
-        assert!(local.posix());
+        assert_eq!(local.quoting(), Quoting::Sh);
     }
 }

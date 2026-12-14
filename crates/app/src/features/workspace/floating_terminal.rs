@@ -25,8 +25,10 @@ impl Workspace {
         if let Some(float) = self.floating_terminal.as_mut()
             && float.return_to.take().is_some()
         {
-            // A spawn error has no session to keep. Retry on the next open.
-            if !float.view.read(cx).has_pty() {
+            // A spawn error has no session to keep: retry on the next open. A
+            // pane still waiting for its chosen shell's lookup to land keeps
+            // its session (the lookup is about to start its PTY).
+            if !float.view.read(cx).has_pty() && float.view.read(cx).start_failed() {
                 self.floating_terminal = None;
             }
             cx.notify();
@@ -145,5 +147,44 @@ impl Workspace {
                     ),
             ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::features::terminal::shell;
+    use crate::features::workspace::ToggleFloatingTerminal;
+    use crate::features::workspace::tab_panel::tests::with_workspace;
+    use gentle_core::terminals::{Choice, SHELLS};
+    use gpui_kit::TestAppContext;
+
+    /// A floating pane still waiting for its chosen shell's lookup is not a
+    /// spawn failure: dismissing the presentation keeps it, so the lookup can
+    /// still start its PTY. A pane whose shell failed to start has no session
+    /// and is dropped.
+    #[gpui::test]
+    fn dismissing_keeps_a_floating_pane_waiting_for_its_chosen_shell(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        with_workspace(cx, vec![], 0, |ws, window, cx| {
+            // A catalogued shell that isn't installed here still makes the
+            // pane's lookup go off the main thread: it has no PTY yet.
+            let zsh = SHELLS.iter().find(|shell| shell.id == "zsh").unwrap();
+            shell::choose_for_test(Some(&Choice::Catalog(zsh)), cx);
+            ws.on_toggle_floating_terminal(&ToggleFloatingTerminal, window, cx);
+            let view = ws.floating_terminal.as_ref().unwrap().view.clone();
+            assert!(
+                !view.read(cx).has_pty(),
+                "the chosen shell is looked up off the main thread"
+            );
+            assert!(
+                !view.read(cx).start_failed(),
+                "a pending pane is not a failure"
+            );
+            ws.dismiss_floating_terminal(cx);
+            assert!(
+                ws.floating_terminal.is_some(),
+                "a pending pane was dropped as if its shell had failed"
+            );
+        });
     }
 }
