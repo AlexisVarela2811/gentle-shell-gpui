@@ -107,7 +107,10 @@ mod unix {
     }
 
     /// Whether the effective user is root (who may execute any file with an
-    /// execute bit, whatever its class).
+    /// execute bit, whatever its class). Only the tests need it: what a
+    /// normal build decides is [`may_execute`], so this is compiled for
+    /// tests alone and a Unix build is not warned about dead code.
+    #[cfg(test)]
     pub(super) fn effective_root() -> bool {
         // SAFETY: `geteuid` takes no arguments and cannot fail.
         unsafe { geteuid() == 0 }

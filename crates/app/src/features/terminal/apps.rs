@@ -4,7 +4,6 @@
 //! applications themselves are `gentle_core::terminal_apps`; what is
 //! installed, `platform::terminal_apps`.
 
-use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -122,18 +121,6 @@ impl MenuTarget {
     }
 }
 
-/// Share the completed discovery for an open Files menu: replace the stored
-/// list and the menu's target in one step, so its label and click stay
-/// resolved from the same refreshed application.
-pub fn finish_menu_refresh(
-    found: Vec<Installed>,
-    slot: &Rc<RefCell<Option<MenuTarget>>>,
-    cx: &mut App,
-) {
-    store(found.clone(), cx);
-    *slot.borrow_mut() = MenuTarget::of(&found, cx);
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -224,12 +211,10 @@ mod tests {
             cx.set_global(Choice {
                 app: Some(app("tabby")),
             });
-            let target = Rc::new(RefCell::new(MenuTarget::discovered(cx)));
-            assert_eq!(target.borrow().as_ref().unwrap().name(), "Tabby");
+            assert_eq!(MenuTarget::discovered(cx).unwrap().name(), "Tabby");
 
-            finish_menu_refresh(vec![installed("hyper")], &target, cx);
-            let refreshed = target.borrow();
-            let refreshed = refreshed.as_ref().unwrap();
+            store(vec![installed("hyper")], cx);
+            let refreshed = MenuTarget::discovered(cx).unwrap();
             assert_eq!(
                 refreshed.name(),
                 "Hyper",
@@ -240,6 +225,31 @@ mod tests {
                 "the label and click target still name the same application"
             );
             assert_eq!(ids(&discovered(cx).unwrap()), ["hyper"]);
+        });
+    }
+
+    /// The last terminal application removed by a completed discovery leaves
+    /// no target for the Files menu to name or open, so the menu has no entry
+    /// that would open nothing; one found after none gives it a target again.
+    #[gpui::test]
+    fn a_completed_discovery_with_no_terminal_leaves_no_menu_target(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            store(vec![installed("tabby")], cx);
+            assert!(MenuTarget::discovered(cx).is_some());
+
+            store(vec![], cx);
+            assert!(
+                MenuTarget::discovered(cx).is_none(),
+                "the last terminal removed still named a menu target"
+            );
+
+            store(vec![installed("hyper")], cx);
+            assert_eq!(
+                MenuTarget::discovered(cx).unwrap().name(),
+                "Hyper",
+                "a terminal found after none is offered"
+            );
         });
     }
 

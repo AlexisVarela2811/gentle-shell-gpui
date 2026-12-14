@@ -5,7 +5,6 @@
 //! machine's folder there, read-only ([`FileTreeView::follow_files`]).
 
 use crate::shared::button::ActionButton;
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -2170,6 +2169,76 @@ impl FileTreeView {
         )
     }
 
+    /// The ⋯ menu's "Open in <application>" item for the terminal
+    /// application Configuration chose, or else the first one found here, in
+    /// the same "Open in …" group as the editors above it; `None` when no
+    /// application is installed to open a folder in, so no entry is offered
+    /// that opens nothing.
+    ///
+    /// A labelled menu item, not a custom element: a screen reader reads the
+    /// visible name as the item's accessible label. The name shown and the
+    /// application the click opens come from the same resolved target.
+    fn terminal_app_item(
+        open_in: &str,
+        could_not_open: &str,
+        target: Option<crate::features::terminal::apps::MenuTarget>,
+        root: &Path,
+    ) -> Option<PopupMenuItem> {
+        let target = target?;
+        let label = format!("{open_in} {}", target.name());
+        let root = root.to_path_buf();
+        let could_not_open = could_not_open.to_string();
+        Some(
+            PopupMenuItem::new(label)
+                .icon(Icon::new(IconName::Terminal))
+                .on_click(move |_, window, cx| {
+                    let name = target.name();
+                    if let Err(err) = target.open(&root, cx) {
+                        window.push_notification(
+                            Notification::error(format!("{could_not_open} {name}: {err}")),
+                            cx,
+                        );
+                    }
+                }),
+        )
+    }
+
+    /// Looks again for the terminal applications installed here, off the main
+    /// thread, so the open action resolves the saved choice against what is
+    /// here now, the same list Configuration shows. When the discovery lands
+    /// the open menu is rebuilt from it, so its "Open in …" entry appears
+    /// when one is found and is gone when the last one is removed, instead of
+    /// staying as an enabled item that opens nothing. `detect` is a
+    /// parameter so a test can decide what is found.
+    fn refresh_more_menu(
+        tree: WeakEntity<Self>,
+        window: &Window,
+        cx: &mut Context<PopupMenu>,
+        detect: impl FnOnce() -> Vec<terminal_apps::Installed> + Send + 'static,
+    ) {
+        cx.spawn_in(window, async move |menu, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move { detect() })
+                .await;
+            let _ = cx.update(|_, cx| {
+                crate::features::terminal::apps::store(found, cx);
+            });
+            // Rebuilt only while the menu is still open: one dismissed (or a
+            // window closed) meanwhile has nothing to update.
+            let _ = menu.update_in(cx, |menu, window, cx| {
+                menu.rebuild(window, cx, |menu, window, cx| match tree.upgrade() {
+                    Some(view) => {
+                        view.read(cx)
+                            .more_menu(menu, tree.clone(), cx, window.rem_size())
+                    }
+                    None => menu,
+                });
+            });
+        })
+        .detach();
+    }
+
     /// The ⋯ menu: view options for the whole tree.
     fn more_menu(
         &self,
@@ -2236,65 +2305,19 @@ impl FileTreeView {
                     }),
             )
         });
-        // The terminals installed here may have changed since they were last
-        // found (one installed, or removed): look again off the main thread,
-        // so the open action resolves the saved choice against what is here
-        // now, the same list Configuration shows. The menu's label and click
-        // read the same target slot; when the refresh lands it replaces the
-        // target in one step, so they never disagree and a removed terminal is
-        // replaced by the fallback instead of staying offered.
-        let target = Rc::new(RefCell::new(
-            crate::features::terminal::apps::MenuTarget::discovered(cx),
-        ));
-        let refreshed = target.clone();
-        cx.spawn(async move |cx| {
-            let found = cx
-                .background_executor()
-                .spawn(async { terminal_apps::detect() })
-                .await;
-            cx.update(|cx| {
-                crate::features::terminal::apps::finish_menu_refresh(found, &refreshed, cx);
-                cx.refresh_windows();
-            });
-        })
-        .detach();
         // A folder opens in the terminal application Configuration chose, or
         // else the first one found here, in the same "Open in …" group as
-        // the editors above it. The name shown and the application the click
-        // opens come from the same resolution, so a later detection cannot
-        // make the menu say one application and launch another.
-        let has_terminal = target.borrow().is_some();
-        let has_open_in = !self.ides.is_empty() || has_terminal;
-        let menu = if has_terminal {
-            let root = root.clone();
-            let could_not_open = could_not_open.clone();
-            let label_slot = target.clone();
-            let click_slot = target;
-            let open_in = open_in.clone();
-            menu.item(
-                PopupMenuItem::element(move |_, _| {
-                    let label = match label_slot.borrow().as_ref() {
-                        Some(target) => format!("{open_in} {}", target.name()),
-                        None => open_in.clone(),
-                    };
-                    div().flex_1().min_w_0().truncate().child(label)
-                })
-                .icon(Icon::new(IconName::Terminal))
-                .on_click(move |_, window, cx| {
-                    let Some(target) = click_slot.borrow().clone() else {
-                        return;
-                    };
-                    let name = target.name();
-                    if let Err(err) = target.open(&root, cx) {
-                        window.push_notification(
-                            Notification::error(format!("{could_not_open} {name}: {err}")),
-                            cx,
-                        );
-                    }
-                }),
-            )
-        } else {
-            menu
+        // the editors above it.
+        let item = Self::terminal_app_item(
+            &open_in,
+            &could_not_open,
+            crate::features::terminal::apps::MenuTarget::discovered(cx),
+            &root,
+        );
+        let has_open_in = !self.ides.is_empty() || item.is_some();
+        let menu = match item {
+            Some(item) => menu.item(item),
+            None => menu,
         };
         // "Show ignored files" keeps its own group below the "Open in …" items.
         let menu = if has_open_in { menu.separator() } else { menu };
@@ -2421,13 +2444,24 @@ impl Render for FileTreeView {
                         language::text(cx, "files.tree.more"),
                     )
                     .dropdown_menu(move |menu, window, cx| {
-                        match tree.upgrade() {
-                            Some(view) => {
-                                view.read(cx)
-                                    .more_menu(menu, tree.clone(), cx, window.rem_size())
-                            }
-                            None => menu,
+                        let Some(view) = tree.upgrade() else {
+                            return menu;
+                        };
+                        let menu =
+                            view.read(cx)
+                                .more_menu(menu, tree.clone(), cx, window.rem_size());
+                        // Another machine's folder has no terminal
+                        // applications of this computer to look for.
+                        let local = view.read(cx).there.is_none();
+                        if local {
+                            Self::refresh_more_menu(
+                                tree.clone(),
+                                window,
+                                cx,
+                                terminal_apps::detect,
+                            );
                         }
+                        menu
                     }),
                 )
             });
@@ -3558,5 +3592,158 @@ mod remote_tests {
         tree.update(cx, |tree, cx| tree.follow_files(None, cx));
         assert_eq!(rows(&tree, cx), here, "as it was left");
         let _ = std::fs::remove_dir_all(&local);
+    }
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use std::cell::Cell;
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+
+    use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+
+    use super::FileTreeView;
+    use crate::features::terminal::apps::{self, MenuTarget};
+    use crate::platform::terminal_apps::Installed;
+
+    fn installed(id: &str) -> Installed {
+        let app = gentle_core::terminal_apps::APPS
+            .iter()
+            .find(|app| app.id == id)
+            .unwrap();
+        Installed {
+            app,
+            path: PathBuf::from(format!("/usr/bin/{id}")),
+        }
+    }
+
+    /// The ⋯ menu's "Open in <application>" entry is a labelled menu item —
+    /// a custom element has no accessible name — naming the application its
+    /// click opens.
+    #[gpui::test]
+    fn the_open_in_terminal_item_is_a_labelled_item_naming_its_app(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            apps::store(vec![installed("tabby")], cx);
+            let item = FileTreeView::terminal_app_item(
+                "Open in",
+                "Could not open",
+                MenuTarget::discovered(cx),
+                Path::new("/tmp"),
+            );
+            match item {
+                Some(PopupMenuItem::Item {
+                    label, disabled, ..
+                }) => {
+                    assert_eq!(label, "Open in Tabby");
+                    assert!(!disabled, "the entry is offered, not disabled");
+                }
+                Some(_) => panic!(
+                    "the entry is not a labelled menu item: a screen reader has no name for it"
+                ),
+                None => panic!("no entry for the terminal application installed here"),
+            }
+        });
+    }
+
+    /// A discovery that finds no terminal application leaves no entry to
+    /// build, rather than one that names nothing and opens nothing.
+    #[gpui::test]
+    fn no_terminal_application_installed_leaves_no_menu_entry(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            apps::store(vec![], cx);
+            assert!(
+                FileTreeView::terminal_app_item(
+                    "Open in",
+                    "Could not open",
+                    MenuTarget::discovered(cx),
+                    Path::new("/tmp"),
+                )
+                .is_none(),
+                "an entry was built although no terminal application is installed"
+            );
+        });
+    }
+
+    /// The terminals installed here may have changed since they were last
+    /// found: when the discovery lands the open ⋯ menu is rebuilt from it,
+    /// so its "Open in …" entry appears when one is found and is gone when
+    /// the last one is removed.
+    #[gpui::test]
+    fn a_completed_discovery_rebuilds_the_open_menu(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            cx.set_global(super::ShowIgnored {
+                value: false,
+                path: None,
+            });
+            apps::store(vec![installed("tabby")], cx);
+        });
+        let dir = std::env::temp_dir().join(format!(
+            "gs-tree-menu-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tree, cx) =
+            cx.add_window_view(|window, cx| FileTreeView::new(dir.clone(), window, cx));
+        let menu = cx.update(|window, cx| {
+            let tree = tree.clone();
+            PopupMenu::build(window, cx, move |menu, window, cx| {
+                tree.read(cx)
+                    .more_menu(menu, tree.downgrade(), cx, window.rem_size())
+            })
+        });
+        let rebuilt = Rc::new(Cell::new(0));
+        let count = rebuilt.clone();
+        let _watching =
+            cx.update(|_, cx| cx.observe(&menu, move |_, _| count.set(count.get() + 1)));
+        let refresh = |cx: &mut VisualTestContext,
+                       tree: &Entity<FileTreeView>,
+                       menu: &Entity<PopupMenu>,
+                       found: Vec<Installed>| {
+            cx.update(|window, cx| {
+                menu.update(cx, |_, cx| {
+                    FileTreeView::refresh_more_menu(tree.downgrade(), window, cx, move || found);
+                })
+            });
+            cx.run_until_parked();
+        };
+
+        // The last terminal removed by the completed discovery: the open menu
+        // is rebuilt without the entry.
+        refresh(cx, &tree, &menu, Vec::new());
+        assert_eq!(
+            rebuilt.get(),
+            1,
+            "the open menu was not rebuilt from the completed discovery"
+        );
+        cx.update(|_, cx| {
+            assert!(
+                MenuTarget::discovered(cx).is_none(),
+                "the removed terminal is still offered"
+            );
+        });
+
+        // And one found after none is added: the open menu is rebuilt again.
+        refresh(cx, &tree, &menu, vec![installed("hyper")]);
+        assert_eq!(
+            rebuilt.get(),
+            2,
+            "the open menu was not rebuilt for the terminal found"
+        );
+        cx.update(|_, cx| {
+            assert_eq!(
+                MenuTarget::discovered(cx).unwrap().name(),
+                "Hyper",
+                "the terminal found after none is offered"
+            );
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
