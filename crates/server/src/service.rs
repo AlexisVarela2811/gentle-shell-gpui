@@ -84,7 +84,7 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    bridge::wait_for(paths, Duration::ZERO).map(|_| true)
+    bridge::wait_for(paths, Duration::from_millis(250)).map(|_| true)
 }
 
 /// Start `command` so that it outlives what started it: an SSH session or a
