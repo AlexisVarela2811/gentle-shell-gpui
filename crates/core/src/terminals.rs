@@ -246,7 +246,6 @@ pub const SHELLS: &[Shell] = &[
         windows: &[
             Spot::Path(Base::ProgramFiles, "Git/bin/bash.exe"),
             Spot::Path(Base::LocalAppData, "Programs/Git/bin/bash.exe"),
-            Spot::Command("bash.exe"),
         ],
         linux: &[],
     },
@@ -467,6 +466,22 @@ mod tests {
         assert_eq!(quoting("tcsh"), Quoting::Tcsh);
         assert_eq!(quoting("elvish"), Quoting::Elvish);
         assert_eq!(quoting("xonsh"), Quoting::Xonsh);
+    }
+
+    /// Git Bash is only looked for where Git for Windows installs: a bare
+    /// `bash.exe` on the PATH may be WSL's launcher, which is no Git Bash.
+    #[test]
+    fn git_bash_is_only_looked_for_where_git_for_windows_installs() {
+        let git_bash = SHELLS.iter().find(|shell| shell.id == "git-bash").unwrap();
+        let lookups = git_bash.lookups(Os::Windows);
+        assert!(!lookups.is_empty());
+        assert!(
+            lookups.iter().all(|lookup| match lookup {
+                Lookup::Path(_, path) => path.ends_with("Git/bin/bash.exe"),
+                Lookup::Command(name) => panic!("a bare {name} may be WSL's bash"),
+            }),
+            "{lookups:?}"
+        );
     }
 
     /// A typed program is quoted for the shell its name names: `pwsh

@@ -240,8 +240,6 @@ pub struct FileTreeView {
     refs: Entity<RefsView>,
     /// Code editors installed here, for the ⋯ menu's "Open in …".
     ides: Rc<Vec<ides::Installed>>,
-    /// Terminal applications installed here, for the same menu's terminal.
-    term_apps: Rc<Vec<terminal_apps::Installed>>,
     /// Resolving the work tree a focused tab's folder is in ([`Self::follow_cwd`]).
     _follow: Task<()>,
     /// The other worktree of the root's repository the focused tab works
@@ -390,7 +388,6 @@ impl FileTreeView {
             changes,
             refs,
             ides: Rc::default(),
-            term_apps: Rc::default(),
             _follow: Task::ready(()),
             followed: None,
             unavailable: None,
@@ -420,7 +417,9 @@ impl FileTreeView {
                 .background_executor()
                 .spawn(async { terminal_apps::detect() })
                 .await;
-            let _ = this.update(cx, |this, _| this.term_apps = Rc::new(found));
+            let _ = this.update(cx, |_, cx| {
+                crate::features::terminal::apps::store(found, cx);
+            });
         })
         .detach();
         this._poll = cx.spawn_in(window, async move |this, cx| {
@@ -2236,25 +2235,35 @@ impl FileTreeView {
                     }),
             )
         });
-        let menu = if self.ides.is_empty() {
-            menu
-        } else {
-            menu.separator()
-        };
+        // The terminals installed here may have changed since they were last
+        // found (one installed, or removed): look again off the main thread,
+        // so the open action resolves the saved choice against what is here
+        // now, the same list Configuration shows.
+        cx.spawn(async move |cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async { terminal_apps::detect() })
+                .await;
+            cx.update(|cx| crate::features::terminal::apps::store(found, cx));
+        })
+        .detach();
         // A folder opens in the terminal application Configuration chose, or
-        // else the first one found here.
-        let menu = match crate::features::terminal::apps::resolve(&self.term_apps, cx) {
+        // else the first one found here, in the same "Open in …" group as
+        // the editors above it.
+        let terminal = crate::features::terminal::apps::discovered(cx)
+            .and_then(|found| crate::features::terminal::apps::resolve(&found, cx));
+        let has_open_in = !self.ides.is_empty() || terminal.is_some();
+        let menu = match terminal {
             Some(installed) => {
-                let apps = self.term_apps.clone();
                 let root = root.clone();
                 let could_not_open = could_not_open.clone();
                 let name = installed.app.name;
-                menu.separator().item(
+                menu.item(
                     PopupMenuItem::new(format!("{open_in} {name}"))
                         .icon(Icon::new(IconName::Terminal))
                         .on_click(move |_, window, cx| {
                             if let Err(err) =
-                                crate::features::terminal::apps::open(&apps, &root, cx)
+                                crate::features::terminal::apps::open_discovered(&root, cx)
                             {
                                 window.push_notification(
                                     Notification::error(format!("{could_not_open} {name}: {err}")),
@@ -2266,6 +2275,8 @@ impl FileTreeView {
             }
             None => menu,
         };
+        // "Show ignored files" keeps its own group below the "Open in …" items.
+        let menu = if has_open_in { menu.separator() } else { menu };
         menu.item(
             PopupMenuItem::new(language::text(cx, "files.tree.show_ignored"))
                 .checked(self.show_ignored)

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::ides::{Base, Lookup, Os, Spot, app_lookups};
+use crate::ides::{Base, Lookup, MAC_SYSTEM_APP_DIRS, Os, Spot, app_lookups, mac_lookups};
 
 /// Key of the app's `settings.json` for the chosen [`TerminalApp::id`].
 pub const KEY: &str = "externalTerminal";
@@ -35,7 +35,13 @@ pub struct TerminalApp {
 impl TerminalApp {
     /// Where to look on `os`, most preferred first; the first hit is used.
     pub fn lookups(&self, os: Os) -> Vec<Lookup> {
-        app_lookups(os, self.mac, self.windows, self.linux)
+        let mut lookups = app_lookups(os, self.mac, self.windows, self.linux);
+        // The terminal the system ships is in `Utilities` (or `CoreServices`
+        // before it), not among the usual app folders.
+        if os == Os::Mac {
+            lookups.extend(mac_lookups(self.mac, &MAC_SYSTEM_APP_DIRS));
+        }
+        lookups
     }
 }
 
@@ -119,7 +125,8 @@ pub const APPS: &[TerminalApp] = &[
         mac: &["Hyper.app"],
         windows: &[],
         linux: &[Spot::Command("hyper")],
-        folder_args: &[],
+        // Hyper reads an absolute `argv[1]` as the folder to open in.
+        folder_args: &[DIR],
     },
     TerminalApp {
         id: "tabby",
@@ -127,7 +134,8 @@ pub const APPS: &[TerminalApp] = &[
         mac: &["Tabby.app"],
         windows: &[Spot::Command("tabby.exe")],
         linux: &[Spot::Command("tabby")],
-        folder_args: &[],
+        // `tabby open <folder>` opens a tab in that folder.
+        folder_args: &["open", DIR],
     },
     TerminalApp {
         id: "gnome-terminal",
@@ -314,6 +322,74 @@ mod tests {
             vec![
                 OsString::from("-a"),
                 OsString::from("/Applications/iTerm.app"),
+                OsString::from("/w")
+            ]
+        );
+    }
+
+    /// A Mac that ships only Terminal.app has it in the system's Utilities
+    /// folder, not in any of the usual app folders: it must still be found.
+    #[test]
+    fn mac_system_apps_are_found_in_the_utilities_folders() {
+        let terminal = APPS.iter().find(|app| app.id == "terminal").unwrap();
+        let lookups = terminal.lookups(Os::Mac);
+        assert!(
+            lookups.contains(&Lookup::Path(
+                Base::Root,
+                "Applications/Utilities/Terminal.app".into()
+            )),
+            "{lookups:?}"
+        );
+        assert!(
+            lookups.contains(&Lookup::Path(
+                Base::Root,
+                "System/Applications/Utilities/Terminal.app".into()
+            )),
+            "{lookups:?}"
+        );
+        assert!(
+            lookups.contains(&Lookup::Path(
+                Base::Root,
+                "System/Library/CoreServices/Applications/Terminal.app".into()
+            )),
+            "{lookups:?}"
+        );
+        // Third-party bundles still come from the usual app folders first.
+        let iterm = APPS.iter().find(|app| app.id == "iterm").unwrap();
+        assert_eq!(
+            iterm.lookups(Os::Mac)[0],
+            Lookup::Path(Base::Root, "Applications/iTerm.app".into())
+        );
+    }
+
+    /// Hyper and Tabby read the folder from their own arguments, not from the
+    /// child's working directory: Hyper reads argv[1], Tabby's `open`
+    /// subcommand opens a tab there.
+    #[test]
+    fn hyper_and_tabby_open_the_folder_through_their_own_arguments() {
+        let hyper = APPS.iter().find(|app| app.id == "hyper").unwrap();
+        let (program, args) = launch(
+            Path::new("/usr/bin/hyper"),
+            Path::new("/tmp/a folder"),
+            hyper,
+        );
+        assert_eq!(program, Path::new("/usr/bin/hyper"));
+        assert_eq!(args, vec![OsString::from("/tmp/a folder")]);
+        let tabby = APPS.iter().find(|app| app.id == "tabby").unwrap();
+        let (program, args) = launch(Path::new(r"C:\tabby.exe"), Path::new(r"C:\work"), tabby);
+        assert_eq!(program, Path::new(r"C:\tabby.exe"));
+        assert_eq!(
+            args,
+            vec![OsString::from("open"), OsString::from(r"C:\work")]
+        );
+        // A macOS bundle still opens through `open -a`, its arguments unused.
+        let (program, args) = launch(Path::new("/Applications/Hyper.app"), Path::new("/w"), hyper);
+        assert_eq!(program, Path::new("/usr/bin/open"));
+        assert_eq!(
+            args,
+            vec![
+                OsString::from("-a"),
+                OsString::from("/Applications/Hyper.app"),
                 OsString::from("/w")
             ]
         );

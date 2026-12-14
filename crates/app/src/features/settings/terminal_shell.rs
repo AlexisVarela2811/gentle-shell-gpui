@@ -216,6 +216,9 @@ impl SettingsView {
             let _ = this.update(cx, |this, cx| {
                 this.terminal_choices.shells =
                     Some(shells.into_iter().map(|found| found.shell).collect());
+                // The Files tree's `...` menu resolves against the same list:
+                // share the fresh detection so it sees what Configuration does.
+                apps::store(apps.clone(), cx);
                 this.terminal_choices.apps = Some(apps);
                 // The answer is about the program the probe started with: a
                 // save made while it ran is newer, and would show an

@@ -75,6 +75,17 @@ const MAC_APP_DIRS: [(Base, &str); 4] = [
     (Base::Root, "Applications/Setapp"),
 ];
 
+/// The folders the system's own apps live in, besides the usual app folders:
+/// `Terminal.app` is in `Applications/Utilities` and, since macOS 11, in
+/// `System/Applications/Utilities`; older system apps live under
+/// `CoreServices`. Only the terminal applications look there
+/// (`crate::terminal_apps`).
+pub const MAC_SYSTEM_APP_DIRS: [(Base, &str); 3] = [
+    (Base::Root, "Applications/Utilities"),
+    (Base::Root, "System/Applications/Utilities"),
+    (Base::Root, "System/Library/CoreServices/Applications"),
+];
+
 impl Ide {
     /// Where to look on `os`, most preferred first; the first hit is used.
     pub fn lookups(&self, os: Os) -> Vec<Lookup> {
@@ -88,20 +99,21 @@ impl Ide {
 /// (`crate::web_browsers`).
 pub fn app_lookups(os: Os, mac: &[&'static str], windows: &[Spot], linux: &[Spot]) -> Vec<Lookup> {
     let spots = match os {
-        Os::Mac => {
-            return mac
-                .iter()
-                .flat_map(|app| {
-                    MAC_APP_DIRS
-                        .iter()
-                        .map(move |(base, dir)| Lookup::Path(*base, format!("{dir}/{app}")))
-                })
-                .collect();
-        }
+        Os::Mac => return mac_lookups(mac, &MAC_APP_DIRS),
         Os::Windows => windows,
         Os::Linux => linux,
     };
     spot_lookups(spots)
+}
+
+/// Every app bundle `mac` names in each of `dirs`, most preferred first.
+pub fn mac_lookups(mac: &[&'static str], dirs: &[(Base, &str)]) -> Vec<Lookup> {
+    mac.iter()
+        .flat_map(|app| {
+            dirs.iter()
+                .map(move |(base, dir)| Lookup::Path(*base, format!("{dir}/{app}")))
+        })
+        .collect()
 }
 
 /// Every place these spots name, most preferred first: a Flatpak app's two
@@ -477,6 +489,24 @@ mod tests {
         )));
         let xcode = IDES.iter().find(|i| i.name == "Xcode").unwrap();
         assert!(xcode.lookups(Os::Linux).is_empty());
+    }
+
+    /// Editors keep to the usual app folders: the system Utilities folders
+    /// are for the apps the system ships there (`crate::terminal_apps`).
+    #[test]
+    fn mac_editor_lookups_do_not_search_the_system_utilities_folders() {
+        for ide in IDES {
+            for lookup in ide.lookups(Os::Mac) {
+                let Lookup::Path(base, path) = lookup else {
+                    continue;
+                };
+                assert!(
+                    !path.contains("Utilities") && !path.contains("CoreServices"),
+                    "{}: {base:?} {path}",
+                    ide.name
+                );
+            }
+        }
     }
 
     #[test]
