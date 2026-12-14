@@ -235,7 +235,14 @@ mod tests {
             std::thread::current().id()
         )));
         std::fs::create_dir_all(&scratch.0).unwrap();
-        let program = scratch.0.join("not-a-shell");
+        // On Windows the path must carry an executable extension to be taken
+        // for a program, so it is a .exe holding bytes that are not one: the
+        // lookup lands on it and the spawn fails.
+        let program = scratch.0.join(if cfg!(windows) {
+            "not-a-shell.exe"
+        } else {
+            "not-a-shell"
+        });
         std::fs::write(&program, "#!/nonexistent-interpreter\n").unwrap();
         #[cfg(unix)]
         {

@@ -3,6 +3,8 @@
 //! (the app's `settings.json` key [`KEY`]). The shells themselves are
 //! `gentle_core::terminals`; what is installed here, `platform::terminals`.
 
+use std::path::Path;
+
 use gentle_core::terminals::{self, Choice, KEY, Quoting};
 use gpui_kit::{App, Global};
 
@@ -113,16 +115,25 @@ pub fn chosen(cx: &App) -> Option<&Choice> {
         .and_then(|saved| saved.choice.as_ref())
 }
 
-pub fn set_chosen(choice: Option<&Choice>, cx: &mut App) {
+/// Save `choice` and make it the shell in memory: the write happens first,
+/// so a choice that cannot be saved leaves the previous one in place.
+pub fn set_chosen(choice: Option<&Choice>, cx: &mut App) -> std::io::Result<()> {
+    let path = crate::shared::themes::store_path();
+    set_chosen_at(path.as_deref(), choice, cx)
+}
+
+fn set_chosen_at(
+    path: Option<&Path>,
+    choice: Option<&Choice>,
+    cx: &mut App,
+) -> std::io::Result<()> {
+    if let Some(path) = path {
+        crate::shared::themes::write_key(path, KEY, terminals::choice_json(choice))?;
+    }
     cx.set_global(Saved {
         choice: choice.cloned(),
     });
-    if let Some(path) = crate::shared::themes::store_path()
-        && let Err(err) =
-            crate::shared::themes::write_key(&path, KEY, terminals::choice_json(choice))
-    {
-        eprintln!("gentle-shell-gpui: could not save the terminal shell: {err}");
-    }
+    Ok(())
 }
 
 /// The shell `choice` names: the chosen one while it is installed here, the
@@ -187,6 +198,55 @@ mod tests {
             Quoting::PowerShell
         );
         assert_eq!(super::login_shell_quoting("/bin/zsh", true), Quoting::Sh);
+    }
+
+    /// A choice that cannot be written leaves the previous one in place so
+    /// what the settings show is what a restart reads back.
+    #[gpui::test]
+    fn a_choice_that_cannot_be_saved_leaves_the_previous_one(cx: &mut gpui_kit::TestAppContext) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "gentle-terminal-shell-choice-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        // Unreadable settings refuse the write, as a read-only folder would.
+        std::fs::write(&path, "not json").unwrap();
+        let zsh = terminals::SHELLS
+            .iter()
+            .find(|shell| shell.id == "zsh")
+            .unwrap();
+        let fish = terminals::SHELLS
+            .iter()
+            .find(|shell| shell.id == "fish")
+            .unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            choose_for_test(Some(&Choice::Catalog(zsh)), cx);
+            assert!(
+                set_chosen_at(Some(&path), Some(&Choice::Catalog(fish)), cx).is_err(),
+                "an unwritable settings file reported success"
+            );
+            assert_eq!(
+                chosen(cx),
+                Some(&Choice::Catalog(zsh)),
+                "a failed write changed the chosen shell"
+            );
+        });
+
+        std::fs::remove_file(&path).unwrap();
+        cx.update(|cx| {
+            set_chosen_at(Some(&path), Some(&Choice::Catalog(fish)), cx).unwrap();
+            assert_eq!(chosen(cx), Some(&Choice::Catalog(fish)));
+        });
+        let saved = crate::shared::themes::read_key(&path, KEY).unwrap();
+        assert_eq!(saved, json!("fish"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

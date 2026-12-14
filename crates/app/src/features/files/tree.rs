@@ -2249,22 +2249,21 @@ impl FileTreeView {
         .detach();
         // A folder opens in the terminal application Configuration chose, or
         // else the first one found here, in the same "Open in …" group as
-        // the editors above it.
-        let terminal = crate::features::terminal::apps::discovered(cx)
-            .and_then(|found| crate::features::terminal::apps::resolve(&found, cx));
+        // the editors above it. The name shown and the application the click
+        // opens come from the same resolution, so a later detection cannot
+        // make the menu say one application and launch another.
+        let terminal = crate::features::terminal::apps::MenuTarget::discovered(cx);
         let has_open_in = !self.ides.is_empty() || terminal.is_some();
         let menu = match terminal {
-            Some(installed) => {
+            Some(target) => {
                 let root = root.clone();
                 let could_not_open = could_not_open.clone();
-                let name = installed.app.name;
+                let name = target.name();
                 menu.item(
                     PopupMenuItem::new(format!("{open_in} {name}"))
                         .icon(Icon::new(IconName::Terminal))
                         .on_click(move |_, window, cx| {
-                            if let Err(err) =
-                                crate::features::terminal::apps::open_discovered(&root, cx)
-                            {
+                            if let Err(err) = target.open(&root, cx) {
                                 window.push_notification(
                                     Notification::error(format!("{could_not_open} {name}: {err}")),
                                     cx,

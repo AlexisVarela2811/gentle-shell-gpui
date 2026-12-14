@@ -35,14 +35,23 @@ pub fn chosen(cx: &App) -> Option<&'static TerminalApp> {
     cx.try_global::<Choice>().and_then(|choice| choice.app)
 }
 
-pub fn set_chosen(app: Option<&'static TerminalApp>, cx: &mut App) {
-    cx.set_global(Choice { app });
-    if let Some(path) = crate::shared::themes::store_path()
-        && let Err(err) =
-            crate::shared::themes::write_key(&path, KEY, terminal_apps::choice_json(app))
-    {
-        eprintln!("gentle-shell-gpui: could not save the terminal application: {err}");
+/// Save `app` and make it the chosen application: the write happens first,
+/// so a choice that cannot be saved leaves the previous one in place.
+pub fn set_chosen(app: Option<&'static TerminalApp>, cx: &mut App) -> std::io::Result<()> {
+    let path = crate::shared::themes::store_path();
+    set_chosen_at(path.as_deref(), app, cx)
+}
+
+fn set_chosen_at(
+    path: Option<&Path>,
+    app: Option<&'static TerminalApp>,
+    cx: &mut App,
+) -> std::io::Result<()> {
+    if let Some(path) = path {
+        crate::shared::themes::write_key(path, KEY, terminal_apps::choice_json(app))?;
     }
+    cx.set_global(Choice { app });
+    Ok(())
 }
 
 /// The terminal applications last found on this computer, shared by the
@@ -86,11 +95,31 @@ pub fn open(found: &[Installed], folder: &Path, cx: &App) -> anyhow::Result<&'st
     Ok(installed.app.name)
 }
 
-/// Open `folder` in [`resolve`]'s application among the ones last [`store`]d,
-/// answering its name.
-pub fn open_discovered(folder: &Path, cx: &App) -> anyhow::Result<&'static str> {
-    let found = discovered(cx).unwrap_or_default();
-    open(&found, folder, cx)
+/// The application a menu names and opens: resolved once, so the name shown
+/// and the application a click starts stay the same even if discovery
+/// replaces the shared list meanwhile, falling back to the freshly detected
+/// list's first application when the saved choice is not there.
+#[derive(Clone)]
+pub struct MenuTarget {
+    installed: Installed,
+}
+
+impl MenuTarget {
+    pub fn of(found: &[Installed], cx: &App) -> Option<Self> {
+        resolve(found, cx).map(|installed| Self { installed })
+    }
+
+    pub fn discovered(cx: &App) -> Option<Self> {
+        Self::of(&discovered(cx).unwrap_or_default(), cx)
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.installed.app.name
+    }
+
+    pub fn open(&self, folder: &Path, cx: &App) -> anyhow::Result<&'static str> {
+        open(std::slice::from_ref(&self.installed), folder, cx)
+    }
 }
 
 #[cfg(test)]
@@ -141,5 +170,76 @@ mod tests {
             let found = discovered(cx).unwrap();
             assert_eq!(resolve(&found, cx).unwrap().app.id, "hyper");
         });
+    }
+
+    /// A menu entry names and opens the same application even if discovery
+    /// replaces the shared list before the click, while a newly resolved menu
+    /// still falls back to the freshly detected one.
+    #[gpui::test]
+    fn a_menu_target_keeps_the_app_it_named_when_the_shared_list_changes(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            store(vec![installed("tabby")], cx);
+            cx.set_global(Choice {
+                app: Some(app("tabby")),
+            });
+        });
+        let target = cx.update(|cx| MenuTarget::discovered(cx)).unwrap();
+        assert_eq!(target.name(), "Tabby");
+
+        // Tabby removed before the click: the list is replaced by Hyper.
+        cx.update(|cx| store(vec![installed("hyper")], cx));
+        assert_eq!(target.name(), "Tabby", "the menu name stayed");
+        assert_eq!(
+            target.installed.app.id, "tabby",
+            "the menu and its click now disagree on the application"
+        );
+        assert_eq!(target.installed.path, PathBuf::from("/usr/bin/tabby"));
+
+        // A menu built from the fresh list still falls back to it.
+        let fresh = cx.update(|cx| MenuTarget::discovered(cx)).unwrap();
+        assert_eq!(fresh.name(), "Hyper");
+    }
+
+    /// A terminal application choice that cannot be written keeps the
+    /// previous one instead of appearing selected.
+    #[gpui::test]
+    fn a_choice_that_cannot_be_saved_leaves_the_previous_one(cx: &mut TestAppContext) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "gentle-terminal-app-choice-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "not json").unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(Choice {
+                app: Some(app("tabby")),
+            });
+            assert!(
+                set_chosen_at(Some(&path), Some(app("hyper")), cx).is_err(),
+                "an unwritable settings file reported success"
+            );
+            assert_eq!(
+                chosen(cx).map(|chosen| chosen.id),
+                Some("tabby"),
+                "a failed write changed the chosen application"
+            );
+        });
+
+        std::fs::remove_file(&path).unwrap();
+        cx.update(|cx| {
+            set_chosen_at(Some(&path), Some(app("hyper")), cx).unwrap();
+            assert_eq!(chosen(cx).map(|chosen| chosen.id), Some("hyper"));
+        });
+        let saved = crate::shared::themes::read_key(&path, KEY).unwrap();
+        assert_eq!(saved, serde_json::json!("hyper"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

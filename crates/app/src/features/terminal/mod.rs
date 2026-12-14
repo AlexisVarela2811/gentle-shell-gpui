@@ -208,8 +208,11 @@ struct Pending {
 /// One thing a pane was given before its shell started.
 #[derive(Debug, PartialEq, Eq)]
 enum PendingItem {
-    /// Keystrokes or a paste: the bytes the shell reads.
+    /// Keystrokes: the bytes the shell reads.
     Input(Vec<u8>),
+    /// Pasted text, kept as text until it is written so the bracketed-paste
+    /// mode in effect at flush time decides its encoding.
+    Paste(String),
     /// Dropped paths, not yet escaped: the shell's dialect isn't known until
     /// its lookup lands.
     Paths(Vec<PathBuf>),
@@ -220,6 +223,10 @@ impl Pending {
         self.items.push(PendingItem::Input(bytes));
     }
 
+    fn push_paste(&mut self, text: String) {
+        self.items.push(PendingItem::Paste(text));
+    }
+
     fn push_paths(&mut self, paths: Vec<PathBuf>) {
         self.items.push(PendingItem::Paths(paths));
     }
@@ -227,6 +234,64 @@ impl Pending {
     /// Everything waiting, in order; the buffer is empty afterwards.
     fn take(&mut self) -> Vec<PendingItem> {
         std::mem::take(&mut self.items)
+    }
+}
+
+/// `text` encoded as a paste: bracketed when the program asked for it,
+/// otherwise with its line ends as the Return key.
+fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    if bracketed {
+        // Strip ESC so pasted text cannot end the bracket early.
+        let body = text.replace('\x1b', "");
+        format!("\x1b[200~{body}\x1b[201~").into_bytes()
+    } else {
+        text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+    }
+}
+
+/// Pastes that waited for the chosen shell's lookup are held until its
+/// startup output switches bracketed paste on: writing them the moment the
+/// PTY spawns, before that output is read, would see the mode off and turn
+/// every line into Return. A shell's prompt and bracketed-paste enable
+/// normally arrive in the first output batch or two; after four wakeups
+/// without it, a shell that never asks (cmd, PowerShell, some sh) still
+/// receives the paste, encoded for the mode it left on, once.
+const STARTUP_PASTE_WAKEUPS: u8 = 4;
+
+/// Pastes buffered during the chosen shell's lookup, in arrival order, held
+/// until the term's startup output says whether it wants bracketed paste.
+#[derive(Default)]
+struct StartupPastes {
+    texts: Vec<String>,
+    wakeups: u8,
+}
+
+impl StartupPastes {
+    fn push(&mut self, text: String) {
+        self.texts.push(text);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.texts.is_empty()
+    }
+
+    /// The pastes to write on this wakeup, encoded for `mode`, in arrival
+    /// order: none until bracketed paste is on or the bounded fallback has
+    /// passed, then each held paste once.
+    fn take_ready(&mut self, mode: TermMode) -> Vec<Vec<u8>> {
+        if self.texts.is_empty() {
+            return Vec::new();
+        }
+        self.wakeups = self.wakeups.saturating_add(1);
+        let bracketed = mode.contains(TermMode::BRACKETED_PASTE);
+        if !bracketed && self.wakeups < STARTUP_PASTE_WAKEUPS {
+            return Vec::new();
+        }
+        self.wakeups = 0;
+        std::mem::take(&mut self.texts)
+            .iter()
+            .map(|text| paste_bytes(text, bracketed))
+            .collect()
     }
 }
 
@@ -284,6 +349,9 @@ pub struct TerminalView {
     /// chosen shell's lookup was still off the main thread), in order: sent
     /// once [`Self::start_pty`] starts the shell.
     pending: Pending,
+    /// Pastes that arrived with them, held until the shell's startup output
+    /// has switched bracketed paste on (or the bounded fallback passed).
+    startup_pastes: StartupPastes,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -582,6 +650,7 @@ impl TerminalView {
             stream_pace: Default::default(),
             quoting,
             pending: Pending::default(),
+            startup_pastes: StartupPastes::default(),
         }
     }
 
@@ -612,9 +681,13 @@ impl TerminalView {
                 self.shell = shell;
                 // What arrived while the lookup ran is sent now, in order: a
                 // dropped path is escaped for the dialect just learned.
+                // Pastes are held until the shell's startup output has set
+                // its bracketed-paste mode; before that the term mode still
+                // reads off and each line would become a Return keypress.
                 for item in self.pending.take() {
                     match item {
                         PendingItem::Input(bytes) => self.write(bytes),
+                        PendingItem::Paste(text) => self.startup_pastes.push(text),
                         PendingItem::Paths(paths) => self.paste_dropped(&paths, cx),
                     }
                 }
@@ -1002,15 +1075,24 @@ impl TerminalView {
         .detach();
     }
 
-    /// User input: jump back to the live screen, drop the selection, send.
-    fn input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+    /// Prepare the terminal for user input: jump back to the live screen
+    /// and drop the selection. False once the shell exited.
+    fn begin_input(&mut self) -> bool {
         if self.exited {
-            return;
+            return false;
         }
         {
             let mut term = self.term.lock();
             term.scroll_display(Scroll::Bottom);
             term.selection = None;
+        }
+        true
+    }
+
+    /// User input: jump back to the live screen, drop the selection, send.
+    fn input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if !self.begin_input() {
+            return;
         }
         self.write(bytes);
         cx.notify();
@@ -1051,7 +1133,10 @@ impl TerminalView {
                     cx.emit(TerminalEvent::Exited);
                 }
             }
-            TermEvent::Wakeup => self.tell_shell_wrote(cx),
+            TermEvent::Wakeup => {
+                self.tell_shell_wrote(cx);
+                self.flush_startup_pastes();
+            }
             TermEvent::Bell | TermEvent::MouseCursorDirty | TermEvent::CursorBlinkingChange => {}
         }
     }
@@ -1111,17 +1196,33 @@ impl TerminalView {
     }
 
     /// `text` to the shell as a paste: bracketed when the program asked for
-    /// it, otherwise with its line ends as the Return key.
+    /// it, otherwise with its line ends as the Return key. While the shell's
+    /// lookup is pending the text waits as text and is encoded when it is
+    /// written, with the mode in effect then.
     fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
-        let bytes = if bracketed {
-            // Strip ESC so pasted text cannot end the bracket early.
-            let body = text.replace('\x1b', "");
-            format!("\x1b[200~{body}\x1b[201~").into_bytes()
+        if !self.begin_input() {
+            return;
+        }
+        if self.sink() == Sink::Buffer {
+            self.pending.push_paste(text.to_string());
         } else {
-            text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
-        };
-        self.input(bytes, cx);
+            let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+            self.write(paste_bytes(text, bracketed));
+        }
+        cx.notify();
+    }
+
+    /// Writes the pastes that waited for the shell's lookup once its startup
+    /// output has switched bracketed paste on (or the bounded fallback has
+    /// passed), each encoded for the mode in effect, in arrival order.
+    fn flush_startup_pastes(&mut self) {
+        if self.startup_pastes.is_empty() {
+            return;
+        }
+        let mode = *self.term.lock().mode();
+        for bytes in self.startup_pastes.take_ready(mode) {
+            self.write(bytes);
+        }
     }
 
     /// Any key but Ctrl+C drops a first Ctrl+C waiting for its second.
@@ -2473,6 +2574,99 @@ mod tests {
             geometry.cell_at(point(px(0.), px(0.))),
             (0, 0, Side::Left)
         ));
+    }
+
+    /// A paste queued during the shell lookup keeps its text and is encoded
+    /// when it is flushed, with the bracketed-paste mode in effect then.
+    #[test]
+    fn a_paste_buffered_for_the_shell_lookup_is_encoded_when_it_is_flushed() {
+        use super::{Pending, PendingItem, paste_bytes};
+
+        let mut pending = Pending::default();
+        pending.push_paste("one\ntwo".to_string());
+        pending.push_input(b"x".to_vec());
+        assert_eq!(
+            pending.take(),
+            vec![
+                PendingItem::Paste("one\ntwo".to_string()),
+                PendingItem::Input(b"x".to_vec()),
+            ]
+        );
+
+        let bracketed = paste_bytes("one\ntwo", true);
+        assert!(bracketed.starts_with(b"\x1b[200~"));
+        assert!(bracketed.ends_with(b"\x1b[201~"));
+        assert!(
+            std::str::from_utf8(&bracketed)
+                .unwrap()
+                .contains("one\ntwo"),
+            "the whole paste stays inside the bracket"
+        );
+        assert_eq!(paste_bytes("one\r\ntwo\n", false), b"one\rtwo\r");
+    }
+
+    /// A multi-line paste buffered while the chosen shell was looked up
+    /// waits for the shell's startup output to switch bracketed paste on, so
+    /// its lines stay inside the bracket instead of becoming Return presses.
+    #[test]
+    fn a_buffered_paste_waits_for_bracketed_paste_before_it_is_encoded() {
+        use super::{Pending, PendingItem, StartupPastes, paste_bytes};
+        use alacritty_terminal::term::TermMode;
+
+        let mut pending = Pending::default();
+        pending.push_paste("one\ntwo".to_string());
+        pending.push_paste("three\nfour".to_string());
+        let mut pastes = StartupPastes::default();
+        for item in pending.take() {
+            match item {
+                PendingItem::Paste(text) => pastes.push(text),
+                other => panic!("expected only pastes, got {other:?}"),
+            }
+        }
+
+        let term = term_with(b"\x1b[?2004h");
+        let mode = *term.mode();
+        assert!(mode.contains(TermMode::BRACKETED_PASTE));
+        let flushed = pastes.take_ready(mode);
+        assert_eq!(flushed.len(), 2, "both pastes, in arrival order");
+        assert_eq!(flushed[0], paste_bytes("one\ntwo", true));
+        assert_eq!(flushed[1], paste_bytes("three\nfour", true));
+        let wrapped = String::from_utf8(flushed[0].clone()).unwrap();
+        assert!(wrapped.starts_with("\x1b[200~"));
+        assert!(wrapped.ends_with("\x1b[201~"));
+        assert!(
+            wrapped.contains("one\ntwo"),
+            "lines stay inside the bracket"
+        );
+        assert!(!wrapped.contains('\r'), "no line became a Return press");
+        assert!(pastes.take_ready(mode).is_empty(), "sent once");
+    }
+
+    /// A shell that never switches bracketed paste on still gets its
+    /// buffered paste once the small bounded fallback has passed, encoded
+    /// for the mode it left on, and exactly once.
+    #[test]
+    fn a_buffered_paste_is_delivered_after_the_bounded_fallback() {
+        use super::{STARTUP_PASTE_WAKEUPS, StartupPastes, paste_bytes};
+        use alacritty_terminal::term::TermMode;
+
+        let mut pastes = StartupPastes::default();
+        pastes.push("one\ntwo".to_string());
+        let term = term_with(b"prompt$ ");
+        let mode = *term.mode();
+        assert!(!mode.contains(TermMode::BRACKETED_PASTE));
+        for _ in 1..STARTUP_PASTE_WAKEUPS {
+            assert!(
+                pastes.take_ready(mode).is_empty(),
+                "held before the bound is reached"
+            );
+        }
+        assert_eq!(
+            pastes.take_ready(mode),
+            vec![paste_bytes("one\ntwo", false)],
+            "delivered once at the bound"
+        );
+        assert!(pastes.take_ready(mode).is_empty(), "delivered only once");
     }
 
     /// Input given while the chosen shell's lookup is off the main thread is

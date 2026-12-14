@@ -32,17 +32,173 @@ pub fn locate(shell: &'static Shell) -> Option<Installed> {
 }
 
 /// Whether `path` is a program this computer can start: a file, and on Unix
-/// one it may execute.
+/// one the current user may execute, on Windows one with an executable
+/// extension.
+#[cfg(unix)]
 fn executable(path: &Path) -> bool {
-    let is_file = path.is_file();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        is_file && std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    path.is_file() && unix::may_execute(path)
+}
+
+#[cfg(windows)]
+fn executable(path: &Path) -> bool {
+    path.is_file() && windows::executable(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn executable(path: &Path) -> bool {
+    path.is_file()
+}
+
+/// Whether `name` is a path (holds a separator) rather than a bare program
+/// name to look up on the PATH.
+pub(crate) fn is_path(name: &str) -> bool {
+    name.contains(['/', '\\'])
+}
+
+/// Execute permission for the effective user on Unix.
+#[cfg(unix)]
+mod unix {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::Path;
+
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+        fn getegid() -> u32;
+        fn getgroups(size: i32, list: *mut u32) -> i32;
     }
-    #[cfg(not(unix))]
-    {
-        is_file
+
+    /// Whether the effective user may execute `path`: only the class that
+    /// matches the effective user (owner, group including the supplementary
+    /// groups, or other) decides, so a `0601` file owned by the user is not
+    /// executable here even though others may run it.
+    pub(super) fn may_execute(path: &Path) -> bool {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if !meta.file_type().is_file() {
+            return false;
+        }
+        // SAFETY: `geteuid` and `getegid` take no arguments and cannot fail.
+        let (euid, egid) = unsafe { (geteuid(), getegid()) };
+        let groups = groups();
+        may_execute_for(meta.uid(), meta.gid(), meta.mode(), euid, egid, &groups)
+    }
+
+    /// The permission decision of [`may_execute`] for one file metadata.
+    pub(super) fn may_execute_for(
+        file_uid: u32,
+        file_gid: u32,
+        mode: u32,
+        euid: u32,
+        egid: u32,
+        groups: &[u32],
+    ) -> bool {
+        if euid == 0 {
+            // Root may execute any file that has some execute bit set.
+            return mode & 0o111 != 0;
+        }
+        if file_uid == euid {
+            return mode & 0o100 != 0;
+        }
+        if file_gid == egid || groups.contains(&file_gid) {
+            return mode & 0o010 != 0;
+        }
+        mode & 0o001 != 0
+    }
+
+    fn groups() -> Vec<u32> {
+        // SAFETY: `getgroups(0, null)` queries the count; the second call
+        // writes at most that many gids into our buffer.
+        let count = unsafe { getgroups(0, std::ptr::null_mut()) };
+        if count <= 0 {
+            return Vec::new();
+        }
+        let mut groups = vec![0u32; count as usize];
+        let written = unsafe { getgroups(count, groups.as_mut_ptr()) };
+        if written <= 0 {
+            return Vec::new();
+        }
+        groups.truncate(written as usize);
+        groups
+    }
+}
+
+/// Executable forms on Windows: a file whose extension the launcher can run
+/// (`PATHEXT`, or the system defaults), never an ordinary file such as
+/// `notes.txt`.
+#[cfg(windows)]
+mod windows {
+    use std::path::Path;
+
+    const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+
+    pub(super) fn executable(path: &Path) -> bool {
+        let pathext = std::env::var("PATHEXT").unwrap_or_default();
+        executable_extension(path, &pathext)
+    }
+
+    fn executable_extension(path: &Path, pathext: &str) -> bool {
+        let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else {
+            return false;
+        };
+        let extension = format!(".{}", extension.to_ascii_lowercase());
+        let pathext = if pathext.trim().is_empty() {
+            DEFAULT_PATHEXT
+        } else {
+            pathext
+        };
+        pathext
+            .split(';')
+            .any(|entry| entry.trim().to_ascii_lowercase() == extension)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::path::Path;
+
+        use super::executable_extension;
+
+        #[test]
+        fn only_executable_extensions_are_accepted() {
+            let pathext = ".COM;.EXE;.BAT;.CMD";
+            assert!(executable_extension(
+                Path::new(r"C:\Tools\shell.exe"),
+                pathext
+            ));
+            assert!(executable_extension(
+                Path::new(r"C:\Tools\SHELL.EXE"),
+                pathext
+            ));
+            assert!(executable_extension(
+                Path::new(r"C:\Tools\shell.cmd"),
+                pathext
+            ));
+            assert!(executable_extension(
+                Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+                pathext
+            ));
+            assert!(!executable_extension(
+                Path::new(r"C:\Tools\notes.txt"),
+                pathext
+            ));
+            assert!(!executable_extension(Path::new(r"C:\Tools\shell"), pathext));
+        }
+
+        /// A machine with no `PATHEXT` (or only blanks) uses the system
+        /// default executable extensions.
+        #[test]
+        fn an_empty_or_blank_pathext_falls_back_to_the_default_list() {
+            for pathext in ["", "   ", "\t "] {
+                assert!(executable_extension(
+                    Path::new(r"C:\Tools\shell.exe"),
+                    pathext
+                ));
+                assert!(!executable_extension(
+                    Path::new(r"C:\Tools\notes.txt"),
+                    pathext
+                ));
+            }
+        }
     }
 }
 
@@ -57,7 +213,7 @@ pub fn detect() -> Vec<Installed> {
 /// as an absolute path so that a pane in another folder starts this same
 /// program. Off the main thread, like [`locate`].
 pub fn program(name: &str) -> Option<PathBuf> {
-    let path = if name.contains(['/', '\\']) {
+    let path = if is_path(name) {
         PathBuf::from(name)
     } else {
         pi_rpc::find_program(name)?
@@ -83,10 +239,12 @@ mod tests {
         assert!(program("gentle-shell-no-such-program").is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_relative_path_is_answered_absolute() {
         // Cargo runs this test in the crate's folder, which is two folders
-        // under the repository's: a script anyone may run.
+        // under the repository's: a script anyone may run. A `.sh` script is
+        // not a Windows executable, so this is Unix-only.
         let found = program("../../scripts/credits.sh").expect("the script is here and runnable");
         assert!(found.is_absolute(), "{found:?}");
         assert!(found.ends_with("scripts/credits.sh"));
@@ -97,6 +255,32 @@ mod tests {
     fn a_folder_is_not_a_program() {
         assert!(!executable(Path::new(env!("CARGO_MANIFEST_DIR"))));
         assert!(executable(&std::env::current_exe().unwrap()));
+    }
+
+    /// An ordinary file such as `notes.txt` is not a Windows executable:
+    /// ConPTY cannot start it as a shell.
+    #[cfg(windows)]
+    #[test]
+    fn an_ordinary_windows_file_is_not_a_program() {
+        let dir = std::env::temp_dir().join(format!(
+            "gentle-terminals-windows-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let notes = dir.join("notes.txt");
+        let shell = dir.join("my-shell.exe");
+        let batch = dir.join("my-shell.cmd");
+        for path in [&notes, &shell, &batch] {
+            std::fs::write(path, "x").unwrap();
+        }
+        assert!(
+            program(&notes.to_string_lossy()).is_none(),
+            "an ordinary file was taken for a shell"
+        );
+        assert!(program(&shell.to_string_lossy()).is_some());
+        assert!(program(&batch.to_string_lossy()).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A chosen program nobody may run is refused: saved as the shell, it
@@ -114,18 +298,52 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let plain = dir.join("plain-file");
         let runnable = dir.join("runnable-file");
-        for path in [&plain, &runnable] {
+        let owner_may_not = dir.join("owner-may-not-run");
+        for path in [&plain, &runnable, &owner_may_not] {
             std::fs::write(path, "#!/bin/sh\n").unwrap();
         }
         std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::set_permissions(&runnable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // The owner has no execute bit although others do: its owner cannot
+        // start it, so it is not a program here.
+        std::fs::set_permissions(&owner_may_not, std::fs::Permissions::from_mode(0o601)).unwrap();
         assert!(
             !executable(&plain),
             "a file nobody may run was taken for a program"
         );
         assert!(executable(&runnable));
+        assert!(
+            !executable(&owner_may_not),
+            "others may execute it, but its owner may not"
+        );
         assert!(program(&plain.to_string_lossy()).is_none());
         assert!(program(&runnable.to_string_lossy()).is_some());
+        assert!(program(&owner_may_not.to_string_lossy()).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The execute bit is chosen by the class the effective user belongs to:
+    /// an owner without `x` cannot run a file just because others may.
+    #[cfg(unix)]
+    #[test]
+    fn execute_permission_applies_to_the_current_users_class() {
+        let may = unix::may_execute_for;
+        assert!(may(1000, 2000, 0o700, 1000, 2000, &[]));
+        assert!(may(1000, 2000, 0o100, 1000, 2000, &[]));
+        assert!(
+            !may(1000, 2000, 0o601, 1000, 2000, &[]),
+            "the owner cannot execute a 0601 file"
+        );
+        assert!(
+            !may(1000, 2000, 0o010, 1000, 2000, &[]),
+            "the owner class decides, even with the group bit set"
+        );
+        assert!(may(1001, 2000, 0o010, 1000, 2000, &[]));
+        assert!(!may(1001, 2000, 0o010, 1000, 3000, &[]));
+        assert!(may(1001, 2000, 0o010, 1000, 3000, &[2000]));
+        assert!(may(1001, 2000, 0o001, 1000, 3000, &[]));
+        assert!(!may(1001, 2000, 0o100, 1000, 3000, &[]));
+        assert!(may(1001, 2000, 0o001, 0, 0, &[]));
+        assert!(!may(1001, 2000, 0o000, 0, 0, &[]));
     }
 }
