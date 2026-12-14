@@ -17,7 +17,8 @@ use serde_json::{Map, Value, json};
 
 use super::env::{Env, discover_agents};
 use super::files::{
-    RoutingRead, global_effective, read_optional, read_saved_routing, unique_token, write_atomic,
+    RoutingRead, StoreRead, global_effective, read_optional, read_saved_routing, read_store,
+    unique_token, write_atomic,
 };
 use super::pins::{read_pin_status, write_pin};
 
@@ -417,16 +418,45 @@ pub struct DefaultOutcome {
     pub orchestrator: Option<RouteEntry>,
 }
 
-/// The guarded global apply: claim the profile in the store, write
+/// Restore only the `active` marker in `profiles.json` on rollback, re-reading
+/// the file so unrelated profile changes saved in another session survive.
+fn restore_active_marker(
+    path: &Path,
+    previous_active: Option<&str>,
+    fallback: &ProfilesFile,
+) -> io::Result<()> {
+    let mut restored = match read_store(path) {
+        StoreRead::Valid(current, _) => current,
+        _ => fallback.clone(),
+    };
+    restored.active = previous_active
+        .filter(|name| restored.has(name))
+        .map(str::to_string);
+    write_atomic(path, &serialize_profiles(&restored))
+}
+
+/// The guarded global apply: re-read `profiles.json` before claiming the
+/// active profile (so unrelated edits from another session survive), write
 /// `models.json`, materialize agent routes, then Pi's settings; anything that
 /// fails after the claim restores the previous claim and routing.
 pub fn make_default(env: &Env, file: &ProfilesFile, name: &str) -> Result<DefaultOutcome, String> {
-    let config = file
+    let profiles_path = env.profiles_path();
+    let disk_file = match read_store(&profiles_path) {
+        StoreRead::Valid(current, _) => current,
+        StoreRead::Missing => file.clone(),
+        StoreRead::Invalid => {
+            return Err(format!(
+                "Could not update {}: file is invalid JSON or not a profiles file",
+                profiles_path.display()
+            ));
+        }
+    };
+    let config = disk_file
         .get(name)
         .cloned()
         .ok_or_else(|| format!("Profile does not exist: {name}."))?;
     let pin = read_pin_status(&env.cwd);
-    if let Some((layer, profile, path)) = evaluate_pin(pin.as_ref(), file).winner {
+    if let Some((layer, profile, path)) = evaluate_pin(pin.as_ref(), &disk_file).winner {
         let local = pin
             .as_ref()
             .map(|p| p.local_path.clone())
@@ -448,17 +478,21 @@ pub fn make_default(env: &Env, file: &ProfilesFile, name: &str) -> Result<Defaul
             ));
         }
         return Ok(DefaultOutcome {
-            file: file.clone(),
+            file: disk_file,
             message,
             orchestrator: None,
         });
     }
-    let profiles_path = env.profiles_path();
-    let claimed = set_active(file, name)?;
+    let previous_active_name = disk_file.active.clone();
+    let claimed = set_active(&disk_file, name)?;
     write_atomic(&profiles_path, &serialize_profiles(&claimed))
         .map_err(|e| format!("Could not update {}: {e}", profiles_path.display()))?;
     let agents = discover_agents(env);
-    let previous_active = file.active.as_deref().and_then(|a| file.get(a)).cloned();
+    let previous_active = disk_file
+        .active
+        .as_deref()
+        .and_then(|a| disk_file.get(a))
+        .cloned();
     let models_path = env.models_path();
     let settings_path = env.settings_path();
     // Pi's settings are the last write, so a failure before them never has
@@ -472,7 +506,9 @@ pub fn make_default(env: &Env, file: &ProfilesFile, name: &str) -> Result<Defaul
                 restored.push("routing");
             }
         }
-        if write_atomic(&profiles_path, &serialize_profiles(file)).is_ok() {
+        if restore_active_marker(&profiles_path, previous_active_name.as_deref(), &disk_file)
+            .is_ok()
+        {
             restored.push("active marker");
         }
         let restored = if restored.is_empty() {
@@ -531,7 +567,7 @@ pub fn make_default(env: &Env, file: &ProfilesFile, name: &str) -> Result<Defaul
             Ok(SettingsWrite::Unchanged) => {}
         }
     }
-    let eval = evaluate_pin(read_pin_status(&env.cwd).as_ref(), file);
+    let eval = evaluate_pin(read_pin_status(&env.cwd).as_ref(), &claimed);
     if !eval.stale.is_empty() || !eval.invalid.is_empty() {
         message.push_str(" This repository also has a pin layer that does not resolve; the global routing governs its subagents until the pin is fixed.");
     }

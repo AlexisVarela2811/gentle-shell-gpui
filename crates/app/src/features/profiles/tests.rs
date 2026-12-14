@@ -5,9 +5,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use gentle_core::profiles::{
-    AccountsProblem, AgentSource, PinRead, PinStatus, RouteEntry, Routing, assignment_names,
-    assignment_names_of, bootstrap_profiles, create_profile, evaluate_pin, serialize_profiles,
-    update_frontmatter_routing,
+    AccountsProblem, AgentSource, OrchestratorMode, PinRead, PinStatus, RouteEntry, Routing,
+    assignment_names, assignment_names_of, bootstrap_profiles, create_profile, evaluate_pin,
+    serialize_profiles, set_controlled_engineering, set_orchestrator_mode,
+    update_frontmatter_routing, update_profile,
 };
 use pi_rpc::desktop_rpc::{
     AgentDefinitions, ApplyProfileOutcome, ApplyProfileResult, ConfigErrorCode, ConfigLayer,
@@ -27,9 +28,10 @@ use super::env::{
     ProfileApply, Remote, SCREEN_STORES, discover_agents, uncovered_agents,
 };
 use super::files::{
-    RpcLoad, StoreRead, fallbacks_write, files_job_start, follow_fallbacks, followed_fallbacks,
-    orchestrator_route, profiles_write, read_claude_accounts, read_store, reported_names, rpc_load,
-    seed_profiles, unique_token, write_atomic,
+    DiskWriteError, ProfileEdit, RpcLoad, StoreRead, fallbacks_write, files_job_start,
+    follow_fallbacks, followed_fallbacks, orchestrator_route, profiles_write, read_claude_accounts,
+    read_store, reported_names, rpc_load, seed_profiles, unique_token, update_profiles_on_disk,
+    write_atomic,
 };
 use super::pins::{
     local_pin_write, pin_status_at, renamed_pin_write, repo_pin_write, rpc_pin_status, write_pin,
@@ -1865,4 +1867,286 @@ fn export_opens_in_the_config_home_here_and_the_home_folder_only_for_a_remote_ta
     assert_eq!(export_folder(None, false, home()), None, "not resolved yet");
     assert_eq!(export_folder(None, true, home()), home());
     assert_eq!(export_folder(None, true, None), None);
+}
+
+#[test]
+fn direct_save_preserves_changes_to_other_profiles_saved_on_disk() {
+    let scratch = Scratch::new("reread-save");
+    let path = scratch.0.join("profiles.json");
+    let team_old = Routing(vec![(
+        "orchestrator".into(),
+        entry(Some("openai/gpt-5"), Some("low"), None),
+    )]);
+    let fast_old = Routing(vec![(
+        "orchestrator".into(),
+        entry(Some("anthropic/haiku"), Some("low"), None),
+    )]);
+    let base = create_profile(&bootstrap_profiles(&Routing::default()), "team", team_old).unwrap();
+    let base = create_profile(&base, "fast", fast_old).unwrap();
+    write_atomic(&path, &serialize_profiles(&base)).unwrap();
+
+    // Terminal session updates `team` and its workflow while gpui still holds `base`.
+    let team_new = Routing(vec![(
+        "orchestrator".into(),
+        entry(Some("openai/gpt-6-sol"), Some("high"), None),
+    )]);
+    let on_disk = update_profile(&base, "team", team_new.clone()).unwrap();
+    let on_disk =
+        set_orchestrator_mode(&on_disk, "team", OrchestratorMode::FullDelegation).unwrap();
+    let on_disk = set_controlled_engineering(&on_disk, "team", true).unwrap();
+    write_atomic(&path, &serialize_profiles(&on_disk)).unwrap();
+
+    // gpui saves edits to `fast` from its older `base`.
+    let fast_new = Routing(vec![(
+        "orchestrator".into(),
+        entry(Some("anthropic/sonnet"), Some("medium"), None),
+    )]);
+    let merged = update_profiles_on_disk(
+        &path,
+        &base,
+        &ProfileEdit::Save {
+            name: "fast".into(),
+            config: fast_new.clone(),
+            mode: OrchestratorMode::Organic,
+            controlled: false,
+        },
+    )
+    .unwrap();
+
+    let StoreRead::Valid(stored, _) = read_store(&path) else {
+        panic!("expected valid profiles.json");
+    };
+    assert_eq!(merged, stored);
+    assert_eq!(stored.get("team"), Some(&team_new));
+    assert_eq!(
+        stored.orchestrator_mode("team"),
+        OrchestratorMode::FullDelegation
+    );
+    assert!(stored.controlled_engineering("team"));
+    assert_eq!(stored.get("fast"), Some(&fast_new));
+}
+
+#[test]
+fn direct_save_delete_and_import_reject_when_same_profile_changed_on_disk() {
+    let scratch = Scratch::new("reread-conflict");
+    let path = scratch.0.join("profiles.json");
+    let team_old = Routing(vec![(
+        "orchestrator".into(),
+        entry(Some("openai/gpt-5"), Some("low"), None),
+    )]);
+    let base = create_profile(&bootstrap_profiles(&Routing::default()), "team", team_old).unwrap();
+    write_atomic(&path, &serialize_profiles(&base)).unwrap();
+
+    // Terminal session edits `team` in the meantime.
+    let team_new = Routing(vec![(
+        "orchestrator".into(),
+        entry(Some("openai/gpt-6-sol"), Some("high"), None),
+    )]);
+    let on_disk = update_profile(&base, "team", team_new.clone()).unwrap();
+    let disk_text = serialize_profiles(&on_disk);
+    write_atomic(&path, &disk_text).unwrap();
+
+    let gpui_edit = Routing(vec![(
+        "orchestrator".into(),
+        entry(Some("anthropic/opus"), Some("max"), None),
+    )]);
+    for edit in [
+        ProfileEdit::Save {
+            name: "team".into(),
+            config: gpui_edit.clone(),
+            mode: OrchestratorMode::Organic,
+            controlled: false,
+        },
+        ProfileEdit::Delete {
+            name: "team".into(),
+        },
+        ProfileEdit::Import {
+            name: "team".into(),
+            config: gpui_edit,
+        },
+        ProfileEdit::Rename {
+            from: "team".into(),
+            to: "team-renamed".into(),
+        },
+        ProfileEdit::Duplicate {
+            from: "team".into(),
+            to: "team-copy".into(),
+        },
+    ] {
+        let Err(DiskWriteError::Conflict { latest }) = update_profiles_on_disk(&path, &base, &edit)
+        else {
+            panic!("expected conflict for {edit:?}");
+        };
+        assert_eq!(latest.get("team"), Some(&team_new));
+        assert_eq!(fs::read_to_string(&path).unwrap(), disk_text);
+    }
+
+    // Creating a profile that another session already created, or deleting one
+    // that another session just made active, also reports Conflict with latest.
+    let mut active_team = base.clone();
+    active_team.active = Some("team".into());
+    let active_team = create_profile(&active_team, "other", Routing::default()).unwrap();
+    write_atomic(&path, &serialize_profiles(&active_team)).unwrap();
+
+    assert!(matches!(
+        update_profiles_on_disk(
+            &path,
+            &base,
+            &ProfileEdit::Create {
+                name: "other".into(),
+                config: Routing::default(),
+            },
+        ),
+        Err(DiskWriteError::Conflict { latest }) if latest.has("other")
+    ));
+    assert!(matches!(
+        update_profiles_on_disk(
+            &path,
+            &base,
+            &ProfileEdit::Delete {
+                name: "team".into(),
+            },
+        ),
+        Err(DiskWriteError::Conflict { latest }) if latest.active.as_deref() == Some("team")
+    ));
+}
+
+#[test]
+fn direct_create_duplicate_rename_and_corrupt_file_preserve_external_changes() {
+    let scratch = Scratch::new("reread-ops");
+    let path = scratch.0.join("profiles.json");
+    let base = create_profile(
+        &bootstrap_profiles(&Routing::default()),
+        "fast",
+        Routing(vec![(
+            "worker".into(),
+            entry(Some("anthropic/haiku"), None, None),
+        )]),
+    )
+    .unwrap();
+    write_atomic(&path, &serialize_profiles(&base)).unwrap();
+
+    // Terminal adds `extra` while gpui still holds `base`.
+    let extra = Routing(vec![(
+        "orchestrator".into(),
+        entry(Some("openai/gpt-6-sol"), Some("high"), None),
+    )]);
+    let on_disk = create_profile(&base, "extra", extra.clone()).unwrap();
+    write_atomic(&path, &serialize_profiles(&on_disk)).unwrap();
+
+    let after_create = update_profiles_on_disk(
+        &path,
+        &base,
+        &ProfileEdit::Create {
+            name: "fresh".into(),
+            config: Routing::default(),
+        },
+    )
+    .unwrap();
+    assert_eq!(after_create.get("extra"), Some(&extra));
+    assert!(after_create.has("fresh"));
+
+    let after_dup = update_profiles_on_disk(
+        &path,
+        &base,
+        &ProfileEdit::Duplicate {
+            from: "fast".into(),
+            to: "fast-copy".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(after_dup.get("extra"), Some(&extra));
+    assert!(after_dup.has("fast-copy"));
+
+    // Terminal edits `extra` again before gpui renames `fast-copy` -> `fast-v2`.
+    let extra_v2 = Routing(vec![(
+        "orchestrator".into(),
+        entry(Some("anthropic/opus"), Some("max"), None),
+    )]);
+    let on_disk_v2 = update_profile(&after_dup, "extra", extra_v2.clone()).unwrap();
+    write_atomic(&path, &serialize_profiles(&on_disk_v2)).unwrap();
+
+    let after_rename = update_profiles_on_disk(
+        &path,
+        &after_dup,
+        &ProfileEdit::Rename {
+            from: "fast-copy".into(),
+            to: "fast-v2".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(after_rename.get("extra"), Some(&extra_v2));
+    assert!(!after_rename.has("fast-copy"));
+    assert!(after_rename.has("fast-v2"));
+
+    // A corrupt profiles.json on disk is never overwritten.
+    fs::write(&path, "{broken").unwrap();
+    assert!(matches!(
+        update_profiles_on_disk(
+            &path,
+            &base,
+            &ProfileEdit::Create {
+                name: "other".into(),
+                config: Routing::default(),
+            },
+        ),
+        Err(DiskWriteError::Failed(_))
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{broken");
+}
+
+#[test]
+fn make_default_and_rollback_preserve_other_profiles_edited_on_disk() {
+    let scratch = Scratch::new("reread-default");
+    let env = scratch.env();
+    fs::create_dir_all(&env.cwd).unwrap();
+    scratch.write("agent/settings.json", r#"{"theme":"x"}"#);
+
+    let team_old = Routing(vec![(
+        "orchestrator".into(),
+        entry(Some("openai/gpt-5"), Some("low"), None),
+    )]);
+    let fast = Routing(vec![(
+        "orchestrator".into(),
+        entry(Some("openai/gpt-6-sol"), Some("high"), None),
+    )]);
+    let stale = create_profile(&bootstrap_profiles(&Routing::default()), "team", team_old).unwrap();
+    let mut stale = create_profile(&stale, "fast", fast).unwrap();
+    stale.active = Some("current".into());
+    write_atomic(&env.profiles_path(), &serialize_profiles(&stale)).unwrap();
+
+    // Terminal updates `team` in profiles.json before gpui runs Make default on `fast`.
+    let team_new = Routing(vec![(
+        "orchestrator".into(),
+        entry(Some("anthropic/opus"), Some("max"), None),
+    )]);
+    let on_disk = update_profile(&stale, "team", team_new.clone()).unwrap();
+    write_atomic(&env.profiles_path(), &serialize_profiles(&on_disk)).unwrap();
+
+    let outcome = make_default(&env, &stale, "fast").unwrap();
+    assert_eq!(outcome.file.active.as_deref(), Some("fast"));
+    assert_eq!(outcome.file.get("team"), Some(&team_new));
+    let StoreRead::Valid(stored, _) = read_store(&env.profiles_path()) else {
+        panic!("expected valid profiles.json");
+    };
+    assert_eq!(stored.active.as_deref(), Some("fast"));
+    assert_eq!(stored.get("team"), Some(&team_new));
+
+    // Rollback case: break settings.json so apply_orchestrator_settings fails
+    // after claiming `active`; reverting must restore the previous active
+    // marker without reverting `team` back to `stale`.
+    let team_v3 = Routing(vec![(
+        "orchestrator".into(),
+        entry(Some("anthropic/sonnet"), Some("medium"), None),
+    )]);
+    let on_disk_v3 = update_profile(&stored, "team", team_v3.clone()).unwrap();
+    write_atomic(&env.profiles_path(), &serialize_profiles(&on_disk_v3)).unwrap();
+    scratch.write("agent/settings.json", "{broken");
+
+    assert!(make_default(&env, &stale, "team").is_err());
+    let StoreRead::Valid(after_rollback, _) = read_store(&env.profiles_path()) else {
+        panic!("expected valid profiles.json after rollback");
+    };
+    assert_eq!(after_rollback.active.as_deref(), Some("fast"));
+    assert_eq!(after_rollback.get("team"), Some(&team_v3));
 }
