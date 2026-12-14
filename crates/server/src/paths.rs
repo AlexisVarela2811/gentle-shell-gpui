@@ -53,6 +53,11 @@ impl Paths {
         }
     }
 
+    /// Exclusive lock file held by the running server for its lifetime.
+    pub fn lock(&self) -> PathBuf {
+        self.dir.join("server.lock")
+    }
+
     /// The private bot definitions owned by this server.
     pub fn bots(&self) -> PathBuf {
         self.dir.join("bots.json")

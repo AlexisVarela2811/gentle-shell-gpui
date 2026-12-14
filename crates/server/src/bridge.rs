@@ -50,7 +50,8 @@ pub fn reach(paths: &Paths) -> Result<LocalStream> {
 pub fn wait_for(paths: &Paths, deadline: Duration) -> Result<LocalStream> {
     let until = Instant::now() + deadline;
     loop {
-        if local::answers(paths) {
+        let remaining = until.saturating_duration_since(Instant::now());
+        if local::answers_within(paths, remaining) {
             match local::connect(paths) {
                 Ok(socket) => return Ok(socket),
                 Err(error) if Instant::now() >= until => {

@@ -28,7 +28,8 @@ pub type LocalStream = std::os::unix::net::UnixStream;
 #[cfg(not(unix))]
 pub type LocalStream = std::net::TcpStream;
 
-/// The listening endpoint; dropping it removes its socket or port file.
+/// The listening endpoint; dropping it removes its socket or port file
+/// before releasing the state-directory lock.
 pub struct Listener {
     #[cfg(unix)]
     inner: std::os::unix::net::UnixListener,
@@ -37,12 +38,33 @@ pub struct Listener {
     /// What clients must present first (Windows).
     token: Option<String>,
     endpoint: std::path::PathBuf,
+    /// Exclusive OS lock held for the server's lifetime (kept last so it is
+    /// released after `Drop` removes the endpoint file).
+    _lock: std::fs::File,
 }
 
 impl Listener {
     /// Listen at `paths`' endpoint, replacing one a server that is gone left
-    /// behind; refused while a server answers there.
+    /// behind; refused while another server owns the state directory or
+    /// answers there.
     pub fn bind(paths: &Paths) -> Result<Self> {
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(paths.lock())
+            .with_context(|| format!("could not open {}", paths.lock().display()))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                bail!("a server already listens at {}", paths.endpoint.display());
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error)
+                    .with_context(|| format!("could not lock {}", paths.lock().display()));
+            }
+        }
         if answers(paths) {
             bail!("a server already listens at {}", paths.endpoint.display());
         }
@@ -55,6 +77,7 @@ impl Listener {
                 inner,
                 token: None,
                 endpoint: paths.endpoint.clone(),
+                _lock: lock,
             })
         }
         #[cfg(not(unix))]
@@ -68,6 +91,7 @@ impl Listener {
                 inner,
                 token: Some(token),
                 endpoint: paths.endpoint.clone(),
+                _lock: lock,
             })
         }
     }
@@ -114,18 +138,41 @@ pub fn connect(paths: &Paths) -> std::io::Result<LocalStream> {
     }
 }
 
+/// Whether a server currently holds the state directory's exclusive lock
+/// (including while it is still restoring sessions before entering `accept`).
+pub fn lock_held(paths: &Paths) -> bool {
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(paths.lock())
+    else {
+        return false;
+    };
+    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+}
+
 /// Whether a Gentle Shell server actually answers `hello` at `paths`'
 /// endpoint. A bare TCP connect is not enough on Windows: after a server
 /// exits leaving `server.port` behind, an unrelated process can reuse that
 /// loopback port and accept TCP connections without speaking our protocol.
 pub fn answers(paths: &Paths) -> bool {
+    answers_within(paths, PROBE_DEADLINE)
+}
+
+/// Like [`answers`], bounded to `deadline` (capped at [`PROBE_DEADLINE`]).
+/// Returns `false` immediately when `deadline` is zero.
+pub fn answers_within(paths: &Paths, deadline: Duration) -> bool {
+    let budget = deadline.min(PROBE_DEADLINE);
+    if budget.is_zero() {
+        return false;
+    }
     let Ok(stream) = connect(paths) else {
         return false;
     };
     let Ok(connection) = Connection::plain(relay_stream(stream), "local".into()) else {
         return false;
     };
-    matches!(plain::greet(&connection, PROBE_DEADLINE), Ok(Some(_)))
+    matches!(plain::greet(&connection, budget), Ok(Some(_)))
 }
 
 /// The relay's stream over a local connection.
@@ -241,6 +288,50 @@ mod tests {
 
         drop(listener);
         drop(unrelated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_refuses_to_replace_a_listener_that_has_not_started_accepting_yet() {
+        let dir = std::env::temp_dir().join(format!("gss-lock-bind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::in_dir(&dir);
+
+        let first = Listener::bind(&paths).expect("first bind acquires the lock");
+        assert!(lock_held(&paths));
+        assert!(
+            Listener::bind(&paths).is_err(),
+            "a second bind must not displace an active listener while it is still starting"
+        );
+        assert!(
+            paths.endpoint.exists(),
+            "the first listener's endpoint must remain intact"
+        );
+
+        drop(first);
+        assert!(!lock_held(&paths));
+        let second = Listener::bind(&paths).expect("bind succeeds after the first listener drops");
+        drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn answers_within_zero_returns_immediately_against_a_silent_listener() {
+        let dir = std::env::temp_dir().join(format!("gss-zero-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::in_dir(&dir);
+
+        let first = Listener::bind(&paths).expect("bind silent listener");
+        let started = std::time::Instant::now();
+        assert!(!answers_within(&paths, Duration::ZERO));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "zero-budget probe must not wait for PROBE_DEADLINE"
+        );
+
+        drop(first);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
