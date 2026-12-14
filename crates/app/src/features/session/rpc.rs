@@ -1160,7 +1160,7 @@ impl SessionView {
 
     /// Re-read the model, thinking level and default after a profile apply
     /// or a model or thinking-level command.
-    fn refresh_model(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_model(&mut self, cx: &mut Context<Self>) {
         self.request(json!({"type": "get_state"}), cx, |this, result, _| {
             this.models.provisional = Provisional::Off;
             if let Some(state) = this.report(result) {

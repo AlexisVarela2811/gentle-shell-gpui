@@ -449,6 +449,7 @@ The window's model picker sends `set_model` and `set_thinking_level` with `Sessi
 | `compaction_start` / `compaction_end` | Compaction state; refreshes stats |
 | `session_info_changed` | Session name |
 | `thinking_level_changed` | Effort level |
+| `message_start` / `message_end` from another assistant model | Model chip: re-reads `get_state` when the assistant message names a different provider/model (a model changed outside the app, e.g. an extension fallback) |
 | `bash_execution_update` | Live output of the active `!cmd` |
 | `tool_execution_start` | ODD phase (`gentle_state::infer_phase`); job label for `bash_background` / `monitor`; device launches and device commands of `bash` / `bash_background` → `SessionEvent::Device` / `DeviceCommand` |
 | `tool_execution_end` | Task list (`todo`), jobs (`details.gentleJobs`), `gentle_design` canvas → `SessionEvent::DesignCanvas` (unless `design_canvas` events are the source, see Design canvas) |
