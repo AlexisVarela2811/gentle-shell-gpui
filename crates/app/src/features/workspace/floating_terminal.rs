@@ -12,6 +12,17 @@ pub(super) struct FloatingTerminal {
     _subscription: Subscription,
 }
 
+impl FloatingTerminal {
+    /// Whether the pane's shell failed to start: it has no session to keep,
+    /// so the next open makes a fresh one instead of showing the old error. A
+    /// pane still waiting for its chosen shell's lookup to land is not a
+    /// failure, and a running one has its PTY.
+    fn start_failed(&self, cx: &App) -> bool {
+        let view = self.view.read(cx);
+        !view.has_pty() && view.start_failed()
+    }
+}
+
 impl Workspace {
     pub(crate) fn floating_terminal_visible(&self) -> bool {
         self.floating_terminal
@@ -28,7 +39,7 @@ impl Workspace {
             // A spawn error has no session to keep: retry on the next open. A
             // pane still waiting for its chosen shell's lookup to land keeps
             // its session (the lookup is about to start its PTY).
-            if !float.view.read(cx).has_pty() && float.view.read(cx).start_failed() {
+            if float.start_failed(cx) {
                 self.floating_terminal = None;
             }
             cx.notify();
@@ -72,6 +83,16 @@ impl Workspace {
         self.cancel_leader(window, cx);
         self.sync_pane_mode(true, window, cx);
         self.sync_tab_list(false, window, cx);
+        // A startup failure that landed while the pane was hidden has nothing
+        // to show: discard it so this open retries the shell. A pane waiting
+        // for its chosen shell's lookup, or running in its PTY, is kept.
+        if self
+            .floating_terminal
+            .as_ref()
+            .is_some_and(|f| f.start_failed(cx))
+        {
+            self.floating_terminal = None;
+        }
         if self.floating_terminal.is_none() {
             let cwd = self.active_cwd(cx);
             let view = cx.new(|cx| TerminalView::new_local(cwd, window, cx));
@@ -153,10 +174,12 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use crate::features::terminal::shell;
-    use crate::features::workspace::ToggleFloatingTerminal;
     use crate::features::workspace::tab_panel::tests::with_workspace;
-    use gentle_core::terminals::{Choice, SHELLS};
-    use gpui_kit::TestAppContext;
+    use crate::features::workspace::{ToggleFloatingTerminal, Workspace};
+    use gentle_core::terminals::{Choice, Custom, SHELLS};
+    use gpui_kit::{AnyWindowHandle, Entity, TestAppContext, VisualTestContext};
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     /// A floating pane still waiting for its chosen shell's lookup is not a
     /// spawn failure: dismissing the presentation keeps it, so the lookup can
@@ -185,6 +208,89 @@ mod tests {
                 ws.floating_terminal.is_some(),
                 "a pending pane was dropped as if its shell had failed"
             );
+        });
+    }
+
+    /// A folder outside the worktree for the test's file, removed when the
+    /// test ends.
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A pane whose chosen shell fails to start while the pane is hidden has
+    /// no session to keep either: reopening retries startup instead of
+    /// showing the old error again.
+    #[gpui::test]
+    fn reopening_retries_a_pane_whose_shell_failed_while_hidden(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        // A file the lookup finds (so the lookup lands on it) that this
+        // computer cannot start as a shell: the pane's startup fails.
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-floating-failed-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let program = scratch.0.join("not-a-shell");
+        std::fs::write(&program, "#!/nonexistent-interpreter\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let choice = Choice::Custom(Custom {
+            program: program.to_string_lossy().into_owned(),
+            args: vec![],
+            posix: true,
+        });
+        cx.update(|cx| shell::choose_for_test(Some(&choice), cx));
+        let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Rc::default();
+        let window_slot: Rc<RefCell<Option<AnyWindowHandle>>> = Rc::default();
+        let (found, handle) = (slot.clone(), window_slot.clone());
+        with_workspace(cx, vec![], 0, move |_, window, cx| {
+            *found.borrow_mut() = Some(cx.entity());
+            *handle.borrow_mut() = Some(window.window_handle());
+        });
+        let ws = slot.borrow_mut().take().unwrap();
+        let handle = window_slot.borrow_mut().take().unwrap();
+        let mut cx = VisualTestContext::from_window(handle, cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_toggle_floating_terminal(&ToggleFloatingTerminal, window, cx);
+                let view = ws.floating_terminal.as_ref().unwrap().view.clone();
+                assert!(
+                    !view.read(cx).has_pty() && !view.read(cx).start_failed(),
+                    "the chosen shell is looked up off the main thread"
+                );
+                ws.dismiss_floating_terminal(cx);
+                assert!(
+                    ws.floating_terminal.is_some(),
+                    "a pending pane is kept while hidden"
+                );
+            });
+        });
+        // The lookup lands and the spawn fails while the pane is hidden.
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                let hidden = ws.floating_terminal.as_ref().unwrap().view.clone();
+                assert!(
+                    hidden.read(cx).start_failed(),
+                    "the shell failed to start while the pane was hidden"
+                );
+                ws.on_toggle_floating_terminal(&ToggleFloatingTerminal, window, cx);
+                let reopened = ws.floating_terminal.as_ref().unwrap().view.clone();
+                assert!(
+                    !reopened.read(cx).start_failed(),
+                    "reopening showed the old startup error instead of retrying"
+                );
+                assert_ne!(reopened, hidden, "the failed pane was reused");
+                assert!(ws.floating_terminal_visible());
+            });
         });
     }
 }
