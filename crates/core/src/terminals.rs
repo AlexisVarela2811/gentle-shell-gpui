@@ -1,7 +1,7 @@
 //! The shells a terminal pane can run, and the one the user chose: the
 //! catalog of shells the app looks for, where each one installs per OS, what
-//! starts it as a login shell and whether it reads sh syntax, plus the app's
-//! `settings.json` key [`KEY`]. Looking on disk and running the shell is the
+//! starts it as a login shell and how a dropped path is escaped for it, plus
+//! the app's `settings.json` key [`KEY`]. Looking on disk and running the shell is the
 //! app's job (`platform/terminals.rs`, `features/terminal/shell.rs`).
 
 use std::path::Path;
@@ -16,6 +16,34 @@ use crate::ides::{Base, Lookup, Os, Spot, spot_lookups};
 /// system's login shell.
 pub const KEY: &str = "terminalShell";
 
+/// How a path dropped on a pane is escaped for a shell: each shell reads its
+/// own quoting (`crate::terminal_drop`). Every shell of [`SHELLS`] says which
+/// one it reads, so a new entry has to choose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quoting {
+    /// sh syntax (sh, bash, zsh, ksh, Git Bash): a backslash before each
+    /// special character, `$'…'` for control characters.
+    Sh,
+    /// fish: `'…'` with only `'` and `\` escaped, a control character written
+    /// as fish's own escape outside the quotes. fish has no `$'…'`.
+    Fish,
+    /// PowerShell: a single-quoted verbatim string, `'` doubled; `$` never
+    /// expands there.
+    PowerShell,
+    /// cmd: double quotes around a name that needs them; a path holding a
+    /// control character is refused (cmd cannot write one literally).
+    Cmd,
+    /// Nushell: `"…"` with `\` escapes (`$"…"` is the interpolating one).
+    Nu,
+    /// tcsh: `'…'` verbatim (`$`, backtick and `!` are literal inside), `'`
+    /// closed and escaped; a path holding a control character is refused.
+    Tcsh,
+    /// Elvish: `"…"` with `\` escapes, `$` included.
+    Elvish,
+    /// xonsh: a Python `'…'` literal, `\` and `'` escaped.
+    Xonsh,
+}
+
 /// A shell a terminal pane can run.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Shell {
@@ -25,9 +53,9 @@ pub struct Shell {
     /// The arguments that start it as a login shell (none when it has no
     /// such flag, and then it starts the way it always does).
     pub login_args: &'static [&'static str],
-    /// Whether it accepts sh-style quoting: a path dropped on the pane is
-    /// escaped for it (`crate::terminal_drop`).
-    pub posix: bool,
+    /// How a path dropped on the pane is escaped for it
+    /// (`crate::terminal_drop`).
+    pub quoting: Quoting,
     mac: &'static [Spot],
     windows: &'static [Spot],
     linux: &'static [Spot],
@@ -49,6 +77,50 @@ impl Shell {
         let args = self.login_args.iter().map(|arg| arg.to_string()).collect();
         (program, args)
     }
+
+    /// Whether `name` (a bare file name) is this shell's program: any command
+    /// or path its catalog entries name, `.exe` aside.
+    fn is_program(&self, name: &str) -> bool {
+        [Os::Mac, Os::Windows, Os::Linux]
+            .into_iter()
+            .flat_map(|os| self.lookups(os))
+            .any(|lookup| {
+                let named = match lookup {
+                    Lookup::Command(command) => command.to_string(),
+                    Lookup::Path(_, path) => path,
+                };
+                program_name(&named) == name
+            })
+    }
+}
+
+/// `program`'s file name, without `.exe` and in lower case, so a typed
+/// `C:\…\pwsh.exe` and a catalog's `pwsh` compare equal.
+fn program_name(program: &str) -> String {
+    let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let lower = base.to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+}
+
+/// The quoting of the catalogued shell `program` names, when the catalog
+/// knows it: a typed `pwsh -NoLogo` runs PowerShell, so a path dropped on
+/// its pane is escaped the way PowerShell reads it, whatever the sh toggle
+/// says.
+pub fn quoting_of(program: &str) -> Option<Quoting> {
+    let name = program_name(program);
+    SHELLS
+        .iter()
+        .find(|shell| shell.is_program(&name))
+        .map(|shell| shell.quoting)
+}
+
+/// How a dropped path is escaped for a program the catalog doesn't name:
+/// the dialect of the catalogued shell its name matches, else the user's sh
+/// toggle. An unknown program keeps the Windows quoting when the toggle is
+/// off: it may be a Windows shell, which reads double quotes and takes sh
+/// escapes literally.
+pub fn custom_quoting(program: &str, posix: bool) -> Quoting {
+    quoting_of(program).unwrap_or(if posix { Quoting::Sh } else { Quoting::Cmd })
 }
 
 /// The shells the app looks for, in the order Configuration lists them.
@@ -57,7 +129,7 @@ pub const SHELLS: &[Shell] = &[
         id: "zsh",
         name: "zsh",
         login_args: &["-l"],
-        posix: true,
+        quoting: Quoting::Sh,
         mac: &[Spot::Path(Base::Root, "bin/zsh"), Spot::Command("zsh")],
         windows: &[],
         linux: &[Spot::Path(Base::Root, "bin/zsh"), Spot::Command("zsh")],
@@ -66,7 +138,7 @@ pub const SHELLS: &[Shell] = &[
         id: "bash",
         name: "bash",
         login_args: &["-l"],
-        posix: true,
+        quoting: Quoting::Sh,
         mac: &[Spot::Path(Base::Root, "bin/bash"), Spot::Command("bash")],
         windows: &[],
         linux: &[Spot::Path(Base::Root, "bin/bash"), Spot::Command("bash")],
@@ -75,7 +147,7 @@ pub const SHELLS: &[Shell] = &[
         id: "fish",
         name: "fish",
         login_args: &["-l"],
-        posix: true,
+        quoting: Quoting::Fish,
         mac: &[
             Spot::Command("fish"),
             Spot::Path(Base::Root, "opt/homebrew/bin/fish"),
@@ -91,7 +163,7 @@ pub const SHELLS: &[Shell] = &[
         id: "nu",
         name: "Nushell",
         login_args: &["--login"],
-        posix: false,
+        quoting: Quoting::Nu,
         mac: &[Spot::Command("nu")],
         windows: &[Spot::Command("nu.exe")],
         linux: &[Spot::Command("nu")],
@@ -100,7 +172,7 @@ pub const SHELLS: &[Shell] = &[
         id: "ksh",
         name: "ksh",
         login_args: &["-l"],
-        posix: true,
+        quoting: Quoting::Sh,
         mac: &[Spot::Path(Base::Root, "bin/ksh")],
         windows: &[],
         linux: &[Spot::Command("ksh"), Spot::Path(Base::Root, "bin/ksh")],
@@ -109,7 +181,7 @@ pub const SHELLS: &[Shell] = &[
         id: "tcsh",
         name: "tcsh",
         login_args: &["-l"],
-        posix: false,
+        quoting: Quoting::Tcsh,
         mac: &[Spot::Path(Base::Root, "bin/tcsh")],
         windows: &[],
         linux: &[Spot::Command("tcsh")],
@@ -118,7 +190,7 @@ pub const SHELLS: &[Shell] = &[
         id: "elvish",
         name: "Elvish",
         login_args: &[],
-        posix: false,
+        quoting: Quoting::Elvish,
         mac: &[Spot::Command("elvish")],
         windows: &[],
         linux: &[Spot::Command("elvish")],
@@ -127,7 +199,7 @@ pub const SHELLS: &[Shell] = &[
         id: "xonsh",
         name: "xonsh",
         login_args: &[],
-        posix: false,
+        quoting: Quoting::Xonsh,
         mac: &[Spot::Command("xonsh")],
         windows: &[],
         linux: &[Spot::Command("xonsh")],
@@ -136,7 +208,7 @@ pub const SHELLS: &[Shell] = &[
         id: "pwsh",
         name: "PowerShell",
         login_args: &[],
-        posix: false,
+        quoting: Quoting::PowerShell,
         mac: &[
             Spot::Command("pwsh"),
             Spot::Path(Base::Root, "usr/local/bin/pwsh"),
@@ -151,7 +223,7 @@ pub const SHELLS: &[Shell] = &[
         id: "powershell",
         name: "Windows PowerShell",
         login_args: &[],
-        posix: false,
+        quoting: Quoting::PowerShell,
         mac: &[],
         windows: &[Spot::Command("powershell.exe")],
         linux: &[],
@@ -160,7 +232,7 @@ pub const SHELLS: &[Shell] = &[
         id: "cmd",
         name: "Command Prompt",
         login_args: &[],
-        posix: false,
+        quoting: Quoting::Cmd,
         mac: &[],
         windows: &[Spot::Command("cmd.exe")],
         linux: &[],
@@ -169,7 +241,7 @@ pub const SHELLS: &[Shell] = &[
         id: "git-bash",
         name: "Git Bash",
         login_args: &["-l"],
-        posix: true,
+        quoting: Quoting::Sh,
         mac: &[],
         windows: &[
             Spot::Path(Base::ProgramFiles, "Git/bin/bash.exe"),
@@ -379,11 +451,44 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_path_is_escaped_for_the_shell_that_reads_it() {
-        let posix = |id: &str| SHELLS.iter().find(|shell| shell.id == id).unwrap().posix;
+    fn every_shell_says_which_quoting_a_dropped_path_gets() {
+        let quoting = |id: &str| SHELLS.iter().find(|shell| shell.id == id).unwrap().quoting;
         // sh syntax, on Windows too (Git Bash).
-        assert!(posix("zsh") && posix("bash") && posix("fish") && posix("git-bash"));
-        // Their own syntax: a dropped path must not be quoted as sh.
-        assert!(!posix("cmd") && !posix("powershell") && !posix("pwsh") && !posix("nu"));
+        for id in ["zsh", "bash", "ksh", "git-bash"] {
+            assert_eq!(quoting(id), Quoting::Sh, "{id}");
+        }
+        // Their own syntax: a dropped path must not be quoted as sh, and
+        // PowerShell on Linux or macOS must not get Windows quoting either.
+        assert_eq!(quoting("fish"), Quoting::Fish);
+        assert_eq!(quoting("pwsh"), Quoting::PowerShell);
+        assert_eq!(quoting("powershell"), Quoting::PowerShell);
+        assert_eq!(quoting("cmd"), Quoting::Cmd);
+        assert_eq!(quoting("nu"), Quoting::Nu);
+        assert_eq!(quoting("tcsh"), Quoting::Tcsh);
+        assert_eq!(quoting("elvish"), Quoting::Elvish);
+        assert_eq!(quoting("xonsh"), Quoting::Xonsh);
+    }
+
+    /// A typed program is quoted for the shell its name names: `pwsh
+    /// -NoLogo` runs PowerShell, so a dropped path is PowerShell's, not
+    /// sh's or Windows'. A name the catalog doesn't know keeps the toggle.
+    #[test]
+    fn a_typed_program_is_quoted_for_the_shell_it_names() {
+        assert_eq!(custom_quoting("pwsh", false), Quoting::PowerShell);
+        assert_eq!(custom_quoting("pwsh", true), Quoting::PowerShell);
+        assert_eq!(custom_quoting("/usr/local/bin/fish", true), Quoting::Fish);
+        assert_eq!(
+            custom_quoting(
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                false
+            ),
+            Quoting::PowerShell
+        );
+        assert_eq!(
+            custom_quoting(r"C:\Program Files\Git\bin\bash.exe", false),
+            Quoting::Sh
+        );
+        assert_eq!(custom_quoting("my-own-shell", true), Quoting::Sh);
+        assert_eq!(custom_quoting("/opt/own/shell", false), Quoting::Cmd);
     }
 }

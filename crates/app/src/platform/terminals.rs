@@ -2,7 +2,7 @@
 //! `gentle_core::terminals`; the places are probed like the editors'
 //! (`platform::ides`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gentle_core::ides::Os;
 use gentle_core::terminals::{SHELLS, Shell};
@@ -20,8 +20,30 @@ pub struct Installed {
 /// Where `shell` is installed here, if it is. Reads the disk and may run the
 /// login shell once for the PATH: call it off the main thread.
 pub fn locate(shell: &'static Shell) -> Option<Installed> {
-    let path = shell.lookups(Os::CURRENT).iter().find_map(find)?;
+    // A file nobody here may run is skipped, so a later place it installs
+    // in, or the login shell, is used instead of a pane that fails with
+    // EACCES.
+    let path = shell
+        .lookups(Os::CURRENT)
+        .iter()
+        .filter_map(find)
+        .find(|path| executable(path))?;
     Some(Installed { shell, path })
+}
+
+/// Whether `path` is a program this computer can start: a file, and on Unix
+/// one it may execute.
+fn executable(path: &Path) -> bool {
+    let is_file = path.is_file();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        is_file && std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        is_file
+    }
 }
 
 /// Every catalogued shell present here, in catalog order. Off the main
@@ -40,7 +62,7 @@ pub fn program(name: &str) -> Option<PathBuf> {
     } else {
         pi_rpc::find_program(name)?
     };
-    if !path.is_file() {
+    if !executable(&path) {
         return None;
     }
     std::path::absolute(path).ok()
@@ -63,10 +85,47 @@ mod tests {
 
     #[test]
     fn a_relative_path_is_answered_absolute() {
-        // Cargo runs this test in the crate's folder, where this file is.
-        let found = program("./Cargo.toml").expect("this crate's Cargo.toml is here");
+        // Cargo runs this test in the crate's folder, which is two folders
+        // under the repository's: a script anyone may run.
+        let found = program("../../scripts/credits.sh").expect("the script is here and runnable");
         assert!(found.is_absolute(), "{found:?}");
-        assert!(found.ends_with("Cargo.toml"));
+        assert!(found.ends_with("scripts/credits.sh"));
         assert!(program("./no-such-file").is_none());
+    }
+
+    #[test]
+    fn a_folder_is_not_a_program() {
+        assert!(!executable(Path::new(env!("CARGO_MANIFEST_DIR"))));
+        assert!(executable(&std::env::current_exe().unwrap()));
+    }
+
+    /// A chosen program nobody may run is refused: saved as the shell, it
+    /// would fail every pane with EACCES instead of the login shell running.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_file_that_may_run_is_a_program() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gentle-terminals-exec-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("plain-file");
+        let runnable = dir.join("runnable-file");
+        for path in [&plain, &runnable] {
+            std::fs::write(path, "#!/bin/sh\n").unwrap();
+        }
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&runnable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            !executable(&plain),
+            "a file nobody may run was taken for a program"
+        );
+        assert!(executable(&runnable));
+        assert!(program(&plain.to_string_lossy()).is_none());
+        assert!(program(&runnable.to_string_lossy()).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
