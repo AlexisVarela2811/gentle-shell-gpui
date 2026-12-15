@@ -50,6 +50,8 @@ const SSH_SESSION_ENV: [&str; 4] = [
 /// listens once this returns.
 pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
     paths.create()?;
+    #[cfg(not(unix))]
+    let stale_endpoint = std::fs::read(&paths.endpoint).ok();
     if local::lock_held(paths) || local::answers(paths) {
         return Ok(false);
     }
@@ -69,8 +71,6 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
     for name in SSH_SESSION_ENV {
         command.env_remove(name);
     }
-    #[cfg(not(unix))]
-    let stale_endpoint = std::fs::read(&paths.endpoint).ok();
     let mut child = spawn_detached(&mut command).context("could not start the server")?;
     let endpoint_replaced = || -> bool {
         #[cfg(not(unix))]
@@ -79,27 +79,48 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
         }
         true
     };
+    let mut exited = None;
     let until = Instant::now() + ANSWER_DEADLINE;
     while Instant::now() < until {
-        if let Some(status) = child.try_wait()? {
+        if local::lock_held(paths) && endpoint_replaced() && local::connect(paths).is_ok() {
+            return Ok(exited.is_none());
+        }
+        if exited.is_none() {
+            exited = child.try_wait()?;
+        }
+        if let Some(status) = exited
+            && !local::lock_held(paths)
+        {
             bail!(
                 "the server stopped at once ({status}); see {}",
                 paths.log.display()
             );
         }
-        if local::lock_held(paths) && endpoint_replaced() && local::connect(paths).is_ok() {
-            return Ok(true);
-        }
         std::thread::sleep(Duration::from_millis(50));
     }
     if !endpoint_replaced() {
+        if let Some(status) = exited {
+            bail!(
+                "the server stopped at once ({status}); see {}",
+                paths.log.display()
+            );
+        }
         bail!(
             "the server did not start listening at {}; see {}",
             paths.endpoint.display(),
             paths.log.display()
         );
     }
-    bridge::wait_for(paths, Duration::from_millis(250)).map(|_| true)
+    match bridge::wait_for(paths, Duration::from_millis(250)) {
+        Ok(_) => Ok(exited.is_none()),
+        Err(error) => match exited {
+            Some(status) => bail!(
+                "the server stopped at once ({status}); see {}",
+                paths.log.display()
+            ),
+            None => Err(error),
+        },
+    }
 }
 
 /// Start `command` so that it outlives what started it: an SSH session or a
