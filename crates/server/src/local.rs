@@ -52,48 +52,56 @@ impl Listener {
     /// behind; refused while another server owns the state directory or
     /// answers there.
     pub fn bind(paths: &Paths) -> Result<Self> {
+        Self::bind_inner(paths, || {})
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bind_with_hook(paths: &Paths, before_publish: impl FnOnce()) -> Result<Self> {
+        Self::bind_inner(paths, before_publish)
+    }
+
+    fn bind_inner(paths: &Paths, before_publish: impl FnOnce()) -> Result<Self> {
         if lock_held(paths) || answers(paths) {
             bail!("a server already listens at {}", paths.endpoint.display());
         }
+        let bind_lock = open_lock_file(&paths.bind_lock())?;
+        acquire_exclusive_lock(&bind_lock, &paths.bind_lock(), paths)?;
+        if lock_held(paths) {
+            bail!("a server already listens at {}", paths.endpoint.display());
+        }
+        before_publish();
+        #[cfg(unix)]
+        let (inner, token) = {
+            let _ = std::fs::remove_file(&paths.endpoint);
+            let inner = std::os::unix::net::UnixListener::bind(&paths.endpoint)
+                .with_context(|| format!("could not listen on {}", paths.endpoint.display()))?;
+            (inner, None)
+        };
         #[cfg(not(unix))]
-        let (inner, token, mut staged) = {
+        let (inner, token) = {
             let inner = std::net::TcpListener::bind(("127.0.0.1", 0))
                 .context("could not listen on a loopback port")?;
             let token = token()?;
             let record = serde_json::json!({"port": inner.local_addr()?.port(), "token": token});
-            let staged = StagedFile::create(&paths.endpoint, record.to_string().as_bytes())?;
-            (inner, token, staged)
+            StagedFile::create(&paths.endpoint, record.to_string().as_bytes())?
+                .publish(&paths.endpoint)?;
+            (inner, Some(token))
         };
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(paths.lock())
-            .with_context(|| format!("could not open {}", paths.lock().display()))?;
-        acquire_exclusive_lock(&lock, paths)?;
-        #[cfg(unix)]
+        let lock = match open_lock_file(&paths.lock())
+            .and_then(|file| acquire_exclusive_lock(&file, &paths.lock(), paths).map(|()| file))
         {
-            let _ = std::fs::remove_file(&paths.endpoint);
-            let inner = std::os::unix::net::UnixListener::bind(&paths.endpoint)
-                .with_context(|| format!("could not listen on {}", paths.endpoint.display()))?;
-            Ok(Self {
-                inner,
-                token: None,
-                endpoint: paths.endpoint.clone(),
-                _lock: lock,
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            staged.publish(&paths.endpoint)?;
-            Ok(Self {
-                inner,
-                token: Some(token),
-                endpoint: paths.endpoint.clone(),
-                _lock: lock,
-            })
-        }
+            Ok(lock) => lock,
+            Err(error) => {
+                let _ = std::fs::remove_file(&paths.endpoint);
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            inner,
+            token,
+            endpoint: paths.endpoint.clone(),
+            _lock: lock,
+        })
     }
 
     pub fn accept(&self) -> std::io::Result<LocalStream> {
@@ -138,9 +146,19 @@ pub fn connect(paths: &Paths) -> std::io::Result<LocalStream> {
     }
 }
 
-/// Acquire the exclusive lifetime lock, retrying briefly so a transient
-/// shared probe in [`lock_held`] never aborts a real startup.
-fn acquire_exclusive_lock(file: &std::fs::File, paths: &Paths) -> Result<()> {
+fn open_lock_file(path: &Path) -> Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("could not open {}", path.display()))
+}
+
+/// Acquire an exclusive lock on `file`, retrying briefly so a transient shared
+/// probe in [`lock_held`] or [`bind_in_progress`] never aborts a real startup.
+fn acquire_exclusive_lock(file: &std::fs::File, lock_path: &Path, paths: &Paths) -> Result<()> {
     let until = std::time::Instant::now() + LOCK_RETRY_DEADLINE;
     loop {
         match file.try_lock() {
@@ -153,19 +171,17 @@ fn acquire_exclusive_lock(file: &std::fs::File, paths: &Paths) -> Result<()> {
             }
             Err(std::fs::TryLockError::Error(error)) => {
                 return Err(error)
-                    .with_context(|| format!("could not lock {}", paths.lock().display()));
+                    .with_context(|| format!("could not lock {}", lock_path.display()));
             }
         }
     }
 }
 
-/// Whether a server currently holds the state directory's exclusive lock
-/// (including while it is still restoring sessions before entering `accept`).
-pub fn lock_held(paths: &Paths) -> bool {
+fn file_lock_held(path: &Path) -> bool {
     let Ok(file) = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(paths.lock())
+        .open(path)
     else {
         return false;
     };
@@ -173,6 +189,19 @@ pub fn lock_held(paths: &Paths) -> bool {
         file.try_lock_shared(),
         Err(std::fs::TryLockError::WouldBlock)
     )
+}
+
+/// Whether a server currently holds the published-endpoint lifetime lock
+/// (acquired only after `paths.endpoint` is published, and held while it
+/// restores sessions before entering `accept`).
+pub fn lock_held(paths: &Paths) -> bool {
+    file_lock_held(&paths.lock())
+}
+
+/// Whether another process is currently inside `Listener::bind` publishing an
+/// endpoint.
+pub fn bind_in_progress(paths: &Paths) -> bool {
+    file_lock_held(&paths.bind_lock())
 }
 
 /// Whether a Gentle Shell server actually answers `hello` at `paths`'

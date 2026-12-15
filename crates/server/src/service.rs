@@ -50,8 +50,6 @@ const SSH_SESSION_ENV: [&str; 4] = [
 /// listens once this returns.
 pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
     paths.create()?;
-    #[cfg(not(unix))]
-    let stale_endpoint = std::fs::read(&paths.endpoint).ok();
     if local::lock_held(paths) || local::answers(paths) {
         return Ok(false);
     }
@@ -72,17 +70,10 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
         command.env_remove(name);
     }
     let mut child = spawn_detached(&mut command).context("could not start the server")?;
-    let endpoint_replaced = || -> bool {
-        #[cfg(not(unix))]
-        if let Some(stale) = &stale_endpoint {
-            return std::fs::read(&paths.endpoint).ok().as_deref() != Some(stale.as_slice());
-        }
-        true
-    };
     let mut exited = None;
     let until = Instant::now() + ANSWER_DEADLINE;
     while Instant::now() < until {
-        if local::lock_held(paths) && endpoint_replaced() && local::connect(paths).is_ok() {
+        if local::lock_held(paths) && local::connect(paths).is_ok() {
             return Ok(exited.is_none());
         }
         if exited.is_none() {
@@ -90,6 +81,7 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
         }
         if let Some(status) = exited
             && !local::lock_held(paths)
+            && !local::bind_in_progress(paths)
         {
             bail!(
                 "the server stopped at once ({status}); see {}",
@@ -97,19 +89,6 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
             );
         }
         std::thread::sleep(Duration::from_millis(50));
-    }
-    if !endpoint_replaced() {
-        if let Some(status) = exited {
-            bail!(
-                "the server stopped at once ({status}); see {}",
-                paths.log.display()
-            );
-        }
-        bail!(
-            "the server did not start listening at {}; see {}",
-            paths.endpoint.display(),
-            paths.log.display()
-        );
     }
     match bridge::wait_for(paths, Duration::from_millis(250)) {
         Ok(_) => Ok(exited.is_none()),

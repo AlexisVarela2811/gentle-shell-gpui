@@ -53,9 +53,16 @@ impl Paths {
         }
     }
 
-    /// Exclusive lock file held by the running server for its lifetime.
+    /// Exclusive lock file held by the running server for its lifetime after
+    /// its endpoint is published.
     pub fn lock(&self) -> PathBuf {
         self.dir.join("server.lock")
+    }
+
+    /// Exclusive lock file held only while `Listener::bind` publishes the
+    /// endpoint and acquires `server.lock`.
+    pub fn bind_lock(&self) -> PathBuf {
+        self.dir.join("server.bind.lock")
     }
 
     /// The private bot definitions owned by this server.

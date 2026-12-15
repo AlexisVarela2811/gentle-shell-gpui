@@ -126,4 +126,70 @@ mod tests {
         drop(listener);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn wait_for_ignores_stale_endpoint_while_bind_is_paused_before_publish() {
+        use std::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!("gss-bind-pause-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::in_dir(&dir);
+
+        #[cfg(not(unix))]
+        let (unrelated, stale_port) = {
+            let unrelated = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let stale_port = unrelated.local_addr().unwrap().port();
+            let record = serde_json::json!({"port": stale_port, "token": "stale"});
+            std::fs::write(&paths.endpoint, record.to_string()).unwrap();
+            (unrelated, stale_port)
+        };
+
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let bind_paths = paths.clone();
+        let publisher = std::thread::spawn(move || {
+            local::Listener::bind_with_hook(&bind_paths, move || {
+                paused_tx.send(()).unwrap();
+                resume_rx.recv().unwrap();
+            })
+        });
+
+        paused_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(local::bind_in_progress(&paths));
+        assert!(
+            !local::lock_held(&paths),
+            "lifetime lock must not be held before the replacement endpoint is published"
+        );
+        assert!(
+            wait_for(&paths, Duration::from_millis(50)).is_err(),
+            "wait_for must not connect through a stale endpoint while bind is still publishing"
+        );
+        assert!(
+            local::Listener::bind(&paths).is_err(),
+            "a concurrent bind must be serialized while the first publisher holds bind.lock"
+        );
+
+        resume_tx.send(()).unwrap();
+        let listener = publisher
+            .join()
+            .unwrap()
+            .expect("publisher completes binding");
+        assert!(local::lock_held(&paths));
+        assert!(!local::bind_in_progress(&paths));
+
+        let stream = wait_for(&paths, Duration::from_secs(1))
+            .expect("wait_for connects immediately once the replacement endpoint is published");
+        #[cfg(not(unix))]
+        assert_ne!(
+            stream.peer_addr().unwrap().port(),
+            stale_port,
+            "connected stream must reach the replacement listener, not the stale port"
+        );
+        drop(stream);
+        drop(listener);
+        #[cfg(not(unix))]
+        drop(unrelated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
