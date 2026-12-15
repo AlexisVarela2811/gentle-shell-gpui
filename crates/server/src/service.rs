@@ -73,7 +73,9 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
     let until = Instant::now() + ANSWER_DEADLINE;
     while Instant::now() < until {
         let remaining = until.saturating_duration_since(Instant::now());
-        if local::answers_within(paths, remaining) {
+        if (local::lock_held(paths) && local::connect(paths).is_ok())
+            || local::answers_within(paths, remaining)
+        {
             return Ok(true);
         }
         if let Some(status) = child.try_wait()? {

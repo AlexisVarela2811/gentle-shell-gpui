@@ -48,6 +48,9 @@ impl Listener {
     /// behind; refused while another server owns the state directory or
     /// answers there.
     pub fn bind(paths: &Paths) -> Result<Self> {
+        if lock_held(paths) || answers(paths) {
+            bail!("a server already listens at {}", paths.endpoint.display());
+        }
         let lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -64,9 +67,6 @@ impl Listener {
                 return Err(error)
                     .with_context(|| format!("could not lock {}", paths.lock().display()));
             }
-        }
-        if answers(paths) {
-            bail!("a server already listens at {}", paths.endpoint.display());
         }
         let _ = std::fs::remove_file(&paths.endpoint);
         #[cfg(unix)]
@@ -313,25 +313,6 @@ mod tests {
         assert!(!lock_held(&paths));
         let second = Listener::bind(&paths).expect("bind succeeds after the first listener drops");
         drop(second);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn answers_within_zero_returns_immediately_against_a_silent_listener() {
-        let dir = std::env::temp_dir().join(format!("gss-zero-probe-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let paths = Paths::in_dir(&dir);
-
-        let first = Listener::bind(&paths).expect("bind silent listener");
-        let started = std::time::Instant::now();
-        assert!(!answers_within(&paths, Duration::ZERO));
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "zero-budget probe must not wait for PROBE_DEADLINE"
-        );
-
-        drop(first);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

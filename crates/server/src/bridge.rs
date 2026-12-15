@@ -36,7 +36,7 @@ pub fn stdio(paths: &Paths) -> Result<()> {
 /// Join the account's server, starting it in the background when none
 /// answers (`stdio`, `rpc`).
 pub fn reach(paths: &Paths) -> Result<LocalStream> {
-    if local::answers(paths)
+    if (local::lock_held(paths) || local::answers(paths))
         && let Ok(socket) = local::connect(paths)
     {
         return Ok(socket);
@@ -51,7 +51,7 @@ pub fn wait_for(paths: &Paths, deadline: Duration) -> Result<LocalStream> {
     let until = Instant::now() + deadline;
     loop {
         let remaining = until.saturating_duration_since(Instant::now());
-        if local::answers_within(paths, remaining) {
+        if local::lock_held(paths) || local::answers_within(paths, remaining) {
             match local::connect(paths) {
                 Ok(socket) => return Ok(socket),
                 Err(error) if Instant::now() >= until => {
@@ -89,5 +89,41 @@ fn copy(from: &mut impl Read, to: &mut impl Write) -> std::io::Result<()> {
         };
         to.write_all(&chunk[..read])?;
         to.flush()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locked_listener_accepts_connect_before_answering_hello() {
+        let dir = std::env::temp_dir().join(format!("gss-restore-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::in_dir(&dir);
+
+        // Simulate a server that has bound its endpoint and acquired its
+        // lifetime lock, but has not entered `accept()` yet (e.g. still
+        // running `server.restore()`).
+        let listener = local::Listener::bind(&paths).expect("bind locked listener");
+        let started = Instant::now();
+        let stream = wait_for(&paths, Duration::from_secs(1))
+            .expect("wait_for connects to a locked listener without waiting for hello");
+        drop(stream);
+        let stream = reach(&paths)
+            .expect("reach connects to a locked listener without spawning another server");
+        drop(stream);
+        assert!(
+            !service::start(&paths, &Options::default()).expect("start sees locked server"),
+            "start must treat a locked restoring server as already running"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "lock-first checks must not block on hello probes"
+        );
+
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
