@@ -32,6 +32,7 @@ mod activity;
 mod cards;
 mod composer;
 mod dialogs;
+mod editor_keys;
 mod effort;
 mod history_picker;
 mod links;
@@ -49,6 +50,7 @@ mod todo_board;
 mod todo_island;
 pub(super) mod todo_styles;
 mod transcript_list;
+mod voice;
 
 pub(super) use activity::parse_rate_limit;
 pub(super) use cards::{custom_markdown, markdown_custom};
@@ -1390,6 +1392,9 @@ impl SessionView {
                 if let Some(error) = error {
                     column = column.child(notice_card(NoticeLevel::Error, error));
                 }
+                if let Some(hint) = self.balance_hint(ix, cx) {
+                    column = column.child(hint);
+                }
                 if !*streaming && has_text {
                     column = column
                         .group("assistant")
@@ -1442,8 +1447,44 @@ impl SessionView {
                 };
                 self.render_command_output(ix, command, notices, lines, cx)
             }
-            Item::Notice { level, text } => notice_card(*level, text).into_any_element(),
+            Item::Notice { level, text } => match self.balance_hint(ix, cx) {
+                Some(hint) => v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(notice_card(*level, text))
+                    .child(hint)
+                    .into_any_element(),
+                None => notice_card(*level, text).into_any_element(),
+            },
         }
+    }
+
+    /// Under a request that failed with Z.AI's balance error (code 1113),
+    /// what it means in plain words: the endpoint answered, so the key has no
+    /// plan or balance there. Once per failure: an attempt that is retried
+    /// (the next item repeats the error) leaves it to the last word.
+    fn balance_hint(&self, ix: usize, cx: &App) -> Option<Div> {
+        use gentle_core::provider_region::is_balance_error;
+        let items = &self.transcript.items;
+        let failed = match items.get(ix)? {
+            Item::Assistant {
+                error: Some(error), ..
+            } => is_balance_error(error),
+            Item::Notice {
+                level: NoticeLevel::Error,
+                text,
+            } => is_balance_error(text),
+            _ => false,
+        };
+        let retried =
+            matches!(items.get(ix + 1), Some(Item::Notice { text, .. }) if is_balance_error(text));
+        (failed && !retried).then(|| {
+            notice_card(
+                NoticeLevel::Info,
+                &language::text(cx, "session.view.balance_hint"),
+            )
+            .debug_selector(move || format!("balance-hint-{ix}"))
+        })
     }
 
     /// How far answer `ix` has settled: 0 while the agent writes, rising
@@ -2813,6 +2854,7 @@ impl Render for SessionView {
             .on_action(cx.listener(Self::abort))
             .on_action(cx.listener(Self::on_stop))
             .on_action(cx.listener(Self::toggle_agents))
+            .on_action(cx.listener(Self::on_toggle_voice))
             .capture_action(cx.listener(Self::copy_selection))
             .capture_key_down(cx.listener(Self::on_dialog_key))
             .capture_key_up(cx.listener(Self::on_key_up))
@@ -3952,6 +3994,7 @@ fn working_indicator(
         .items_center()
         .child(slots.slot(key, move || {
             h_flex()
+                .debug_selector(|| "working-indicator".into())
                 .gap_2()
                 .items_center()
                 .child(ui::pulse(

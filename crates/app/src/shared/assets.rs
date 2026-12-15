@@ -53,6 +53,8 @@ gpui_kit::assets::icon_assets!(
         X,
         Zap,
         Paperclip,
+        // Configuration → Agent UI.
+        Shapes,
         // Configuration → Water reminder.
         Droplets,
         // Configuration → Keyboard.
@@ -107,6 +109,8 @@ gpui_kit::assets::icon_assets!(
         Music,
         SkipForward,
         Volume2,
+        // Composer voice dictation: the recording stop glyph.
+        CircleStop,
         Square,
         // The device panel.
         Apple,
@@ -134,6 +138,7 @@ gpui_kit::assets::icon_assets!(
         Table,
         ClipboardList,
         ListChecks,
+        CheckCheck,
         SquareKanban,
         ChartColumn,
         GripVertical,
@@ -374,5 +379,52 @@ impl AssetSource for AppAssets {
         paths.sort();
         paths.dedup();
         Ok(paths)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::AssetSource;
+
+    /// Every glyph the composer's voice states render must be embedded: a
+    /// name outside the asset sets compiles but paints an empty button.
+    #[test]
+    fn voice_state_icons_are_embedded() {
+        for path in [
+            "icons/mic.svg",
+            "icons/circle-stop.svg",
+            "icons/loader-circle.svg",
+            "icons/download.svg",
+            "icons/check.svg",
+        ] {
+            let bytes = AppAssets
+                .load(path)
+                .unwrap_or_else(|error| panic!("{path} is not embedded: {error}"));
+            assert!(
+                bytes.is_some(),
+                "{path} must be embedded for the voice states"
+            );
+        }
+    }
+
+    #[test]
+    fn review_accept_all_icon_is_bundled() {
+        let path = gpui_kit::assets::IconName::CheckCheck.path();
+        let svg = AppAssets
+            .load(&path)
+            .unwrap()
+            .expect("Accept all icon is bundled");
+        assert!(std::str::from_utf8(&svg).unwrap().contains("<svg"));
+    }
+
+    #[test]
+    fn agent_ui_shapes_icon_is_bundled() {
+        let path = gpui_kit::assets::IconName::Shapes.path();
+        let svg = AppAssets
+            .load(&path)
+            .unwrap()
+            .expect("Agent UI icon is bundled");
+        assert!(std::str::from_utf8(&svg).unwrap().contains("<svg"));
     }
 }
