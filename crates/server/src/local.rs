@@ -56,12 +56,12 @@ impl Listener {
             bail!("a server already listens at {}", paths.endpoint.display());
         }
         #[cfg(not(unix))]
-        let (inner, token, staged) = {
+        let (inner, token, mut staged) = {
             let inner = std::net::TcpListener::bind(("127.0.0.1", 0))
                 .context("could not listen on a loopback port")?;
             let token = token()?;
             let record = serde_json::json!({"port": inner.local_addr()?.port(), "token": token});
-            let staged = stage_endpoint(&paths.endpoint, record.to_string().as_bytes())?;
+            let staged = StagedFile::create(&paths.endpoint, record.to_string().as_bytes())?;
             (inner, token, staged)
         };
         let lock = std::fs::OpenOptions::new()
@@ -70,20 +70,8 @@ impl Listener {
             .read(true)
             .write(true)
             .open(paths.lock())
-            .with_context(|| format!("could not open {}", paths.lock().display()));
-        let lock = match lock {
-            Ok(lock) => lock,
-            Err(error) => {
-                #[cfg(not(unix))]
-                let _ = std::fs::remove_file(&staged);
-                return Err(error);
-            }
-        };
-        if let Err(error) = acquire_exclusive_lock(&lock, paths) {
-            #[cfg(not(unix))]
-            let _ = std::fs::remove_file(&staged);
-            return Err(error);
-        }
+            .with_context(|| format!("could not open {}", paths.lock().display()))?;
+        acquire_exclusive_lock(&lock, paths)?;
         #[cfg(unix)]
         {
             let _ = std::fs::remove_file(&paths.endpoint);
@@ -98,11 +86,7 @@ impl Listener {
         }
         #[cfg(not(unix))]
         {
-            if let Err(error) = std::fs::rename(&staged, &paths.endpoint) {
-                let _ = std::fs::remove_file(&staged);
-                return Err(error)
-                    .with_context(|| format!("could not write {}", paths.endpoint.display()));
-            }
+            staged.publish(&paths.endpoint)?;
             Ok(Self {
                 inner,
                 token: Some(token),
@@ -261,30 +245,47 @@ pub fn token() -> Result<String> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Write and sync `bytes` into a sibling temporary file so callers can
-/// publish it with a single `rename` after acquiring `server.lock`.
+/// Temporary sibling file removed on drop unless published via `rename`.
 #[cfg_attr(unix, allow(dead_code))]
-fn stage_endpoint(file: &Path, bytes: &[u8]) -> Result<std::path::PathBuf> {
-    let temp = file.with_extension(format!("tmp-{}", std::process::id()));
-    let written = std::fs::File::create(&temp)
-        .and_then(|mut out| out.write_all(bytes).and_then(|()| out.sync_all()));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temp);
+struct StagedFile(Option<std::path::PathBuf>);
+
+#[cfg_attr(unix, allow(dead_code))]
+impl StagedFile {
+    fn create(target: &Path, bytes: &[u8]) -> Result<Self> {
+        let temp = target.with_extension(format!("tmp-{}", std::process::id()));
+        let written = std::fs::File::create(&temp)
+            .and_then(|mut out| out.write_all(bytes).and_then(|()| out.sync_all()));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        written.with_context(|| format!("could not write {}", target.display()))?;
+        Ok(Self(Some(temp)))
     }
-    written.with_context(|| format!("could not write {}", file.display()))?;
-    Ok(temp)
+
+    fn publish(&mut self, target: &Path) -> Result<()> {
+        let Some(temp) = self.0.as_ref() else {
+            return Ok(());
+        };
+        std::fs::rename(temp, target)
+            .with_context(|| format!("could not write {}", target.display()))?;
+        self.0 = None;
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if let Some(temp) = self.0.take() {
+            let _ = std::fs::remove_file(temp);
+        }
+    }
 }
 
 /// Write `bytes` to `file` through a temporary file renamed over it, so a
 /// client never reads half of it.
 #[cfg(test)]
 fn write_atomically(file: &Path, bytes: &[u8]) -> Result<()> {
-    let temp = stage_endpoint(file, bytes)?;
-    let renamed = std::fs::rename(&temp, file);
-    if renamed.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    renamed.with_context(|| format!("could not write {}", file.display()))
+    StagedFile::create(file, bytes)?.publish(file)
 }
 
 #[cfg(test)]
