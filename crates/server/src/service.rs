@@ -69,22 +69,35 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
     for name in SSH_SESSION_ENV {
         command.env_remove(name);
     }
+    #[cfg(not(unix))]
+    let stale_endpoint = std::fs::read(&paths.endpoint).ok();
     let mut child = spawn_detached(&mut command).context("could not start the server")?;
+    let endpoint_replaced = || -> bool {
+        #[cfg(not(unix))]
+        if let Some(stale) = &stale_endpoint {
+            return std::fs::read(&paths.endpoint).ok().as_deref() != Some(stale.as_slice());
+        }
+        true
+    };
     let until = Instant::now() + ANSWER_DEADLINE;
     while Instant::now() < until {
-        let remaining = until.saturating_duration_since(Instant::now());
-        if (local::lock_held(paths) && local::connect(paths).is_ok())
-            || local::answers_within(paths, remaining)
-        {
-            return Ok(true);
-        }
         if let Some(status) = child.try_wait()? {
             bail!(
                 "the server stopped at once ({status}); see {}",
                 paths.log.display()
             );
         }
+        if local::lock_held(paths) && endpoint_replaced() && local::connect(paths).is_ok() {
+            return Ok(true);
+        }
         std::thread::sleep(Duration::from_millis(50));
+    }
+    if !endpoint_replaced() {
+        bail!(
+            "the server did not start listening at {}; see {}",
+            paths.endpoint.display(),
+            paths.log.display()
+        );
     }
     bridge::wait_for(paths, Duration::from_millis(250)).map(|_| true)
 }
@@ -155,7 +168,7 @@ pub fn stop(paths: &Paths) -> Result<()> {
     };
     connection.send(&json!({"type": "stop_server"}))?;
     let until = Instant::now() + ANSWER_DEADLINE;
-    while local::connect(paths).is_ok() {
+    while local::connect(paths).is_ok() || local::lock_held(paths) {
         if Instant::now() >= until {
             bail!("the server did not stop within {ANSWER_DEADLINE:?}");
         }

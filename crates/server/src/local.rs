@@ -23,6 +23,10 @@ use crate::paths::Paths;
 /// reusing the loopback port recorded in Windows' `server.port`).
 const PROBE_DEADLINE: Duration = Duration::from_secs(3);
 
+/// How long [`Listener::bind`] retries acquiring the exclusive lock so a
+/// transient shared probe from [`lock_held`] never aborts a real startup.
+const LOCK_RETRY_DEADLINE: Duration = Duration::from_millis(50);
+
 #[cfg(unix)]
 pub type LocalStream = std::os::unix::net::UnixStream;
 #[cfg(not(unix))]
@@ -51,26 +55,38 @@ impl Listener {
         if lock_held(paths) || answers(paths) {
             bail!("a server already listens at {}", paths.endpoint.display());
         }
+        #[cfg(not(unix))]
+        let (inner, token, staged) = {
+            let inner = std::net::TcpListener::bind(("127.0.0.1", 0))
+                .context("could not listen on a loopback port")?;
+            let token = token()?;
+            let record = serde_json::json!({"port": inner.local_addr()?.port(), "token": token});
+            let staged = stage_endpoint(&paths.endpoint, record.to_string().as_bytes())?;
+            (inner, token, staged)
+        };
         let lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
             .open(paths.lock())
-            .with_context(|| format!("could not open {}", paths.lock().display()))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                bail!("a server already listens at {}", paths.endpoint.display());
+            .with_context(|| format!("could not open {}", paths.lock().display()));
+        let lock = match lock {
+            Ok(lock) => lock,
+            Err(error) => {
+                #[cfg(not(unix))]
+                let _ = std::fs::remove_file(&staged);
+                return Err(error);
             }
-            Err(std::fs::TryLockError::Error(error)) => {
-                return Err(error)
-                    .with_context(|| format!("could not lock {}", paths.lock().display()));
-            }
+        };
+        if let Err(error) = acquire_exclusive_lock(&lock, paths) {
+            #[cfg(not(unix))]
+            let _ = std::fs::remove_file(&staged);
+            return Err(error);
         }
-        let _ = std::fs::remove_file(&paths.endpoint);
         #[cfg(unix)]
         {
+            let _ = std::fs::remove_file(&paths.endpoint);
             let inner = std::os::unix::net::UnixListener::bind(&paths.endpoint)
                 .with_context(|| format!("could not listen on {}", paths.endpoint.display()))?;
             Ok(Self {
@@ -82,11 +98,11 @@ impl Listener {
         }
         #[cfg(not(unix))]
         {
-            let inner = std::net::TcpListener::bind(("127.0.0.1", 0))
-                .context("could not listen on a loopback port")?;
-            let token = token()?;
-            let record = serde_json::json!({"port": inner.local_addr()?.port(), "token": token});
-            write_atomically(&paths.endpoint, record.to_string().as_bytes())?;
+            if let Err(error) = std::fs::rename(&staged, &paths.endpoint) {
+                let _ = std::fs::remove_file(&staged);
+                return Err(error)
+                    .with_context(|| format!("could not write {}", paths.endpoint.display()));
+            }
             Ok(Self {
                 inner,
                 token: Some(token),
@@ -135,6 +151,27 @@ pub fn connect(paths: &Paths) -> std::io::Result<LocalStream> {
         let line = serde_json::json!({"type": "local", "token": token});
         stream.write_all(format!("{line}\n").as_bytes())?;
         Ok(stream)
+    }
+}
+
+/// Acquire the exclusive lifetime lock, retrying briefly so a transient
+/// shared probe in [`lock_held`] never aborts a real startup.
+fn acquire_exclusive_lock(file: &std::fs::File, paths: &Paths) -> Result<()> {
+    let until = std::time::Instant::now() + LOCK_RETRY_DEADLINE;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                bail!("a server already listens at {}", paths.endpoint.display());
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error)
+                    .with_context(|| format!("could not lock {}", paths.lock().display()));
+            }
+        }
     }
 }
 
@@ -224,18 +261,30 @@ pub fn token() -> Result<String> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Write `bytes` to `file` through a temporary file renamed over it, so a
-/// client never reads half of it.
+/// Write and sync `bytes` into a sibling temporary file so callers can
+/// publish it with a single `rename` after acquiring `server.lock`.
 #[cfg_attr(unix, allow(dead_code))]
-fn write_atomically(file: &Path, bytes: &[u8]) -> Result<()> {
+fn stage_endpoint(file: &Path, bytes: &[u8]) -> Result<std::path::PathBuf> {
     let temp = file.with_extension(format!("tmp-{}", std::process::id()));
     let written = std::fs::File::create(&temp)
-        .and_then(|mut out| out.write_all(bytes).and_then(|()| out.sync_all()))
-        .and_then(|()| std::fs::rename(&temp, file));
+        .and_then(|mut out| out.write_all(bytes).and_then(|()| out.sync_all()));
     if written.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
-    written.with_context(|| format!("could not write {}", file.display()))
+    written.with_context(|| format!("could not write {}", file.display()))?;
+    Ok(temp)
+}
+
+/// Write `bytes` to `file` through a temporary file renamed over it, so a
+/// client never reads half of it.
+#[cfg(test)]
+fn write_atomically(file: &Path, bytes: &[u8]) -> Result<()> {
+    let temp = stage_endpoint(file, bytes)?;
+    let renamed = std::fs::rename(&temp, file);
+    if renamed.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    renamed.with_context(|| format!("could not write {}", file.display()))
 }
 
 #[cfg(test)]
@@ -316,6 +365,38 @@ mod tests {
         assert!(!lock_held(&paths));
         let second = Listener::bind(&paths).expect("bind succeeds after the first listener drops");
         drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_succeeds_during_concurrent_lock_held_polling() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("gss-lock-poll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::in_dir(&dir);
+        // Pre-create server.lock as left behind by a previous run.
+        std::fs::File::create(paths.lock()).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_poller = stop.clone();
+        let poll_paths = paths.clone();
+        let poller = std::thread::spawn(move || {
+            while !stop_poller.load(Ordering::Relaxed) {
+                let _ = lock_held(&poll_paths);
+            }
+        });
+
+        for _ in 0..10 {
+            let listener =
+                Listener::bind(&paths).expect("transient lock_held probes must not abort bind");
+            drop(listener);
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        poller.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
