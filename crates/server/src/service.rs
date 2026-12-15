@@ -45,6 +45,20 @@ const SSH_SESSION_ENV: [&str; 4] = [
     "SSH_ORIGINAL_COMMAND",
 ];
 
+/// The agent an SSH session forwards (`ForwardAgent`): another machine's
+/// keys, and a socket that is gone once that session ends. A server started
+/// from inside an SSH session never keeps it, so its sessions don't sign with
+/// the client's keys and then fail on a dead socket (issue #1081); one started
+/// locally keeps the user's own agent.
+const FORWARDED_AGENT: &str = "SSH_AUTH_SOCK";
+
+/// Whether the process starting the server runs inside an SSH session.
+fn inside_ssh(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    ["SSH_CONNECTION", "SSH_CLIENT"]
+        .into_iter()
+        .any(|name| var(name).is_some_and(|value| !value.is_empty()))
+}
+
 /// Start a server with `options` in the background unless one answers at
 /// the endpoint (whatever its options). `true` when this started one; it
 /// listens once this returns.
@@ -66,6 +80,9 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
+    if inside_ssh(|name| std::env::var_os(name)) {
+        command.env_remove(FORWARDED_AGENT);
+    }
     for name in SSH_SESSION_ENV {
         command.env_remove(name);
     }

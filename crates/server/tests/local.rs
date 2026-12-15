@@ -650,17 +650,54 @@ fn closing_a_terminal_leaves_other_sessions_alone() {
 
 /// A server that `stdio` run over SSH starts on demand keeps none of that SSH
 /// session's environment, so its sessions don't believe they run over SSH
-/// (issue #1042).
+/// (issue #1042) and don't use the agent it forwarded (issue #1081).
 #[cfg(unix)]
 #[test]
 fn a_server_started_by_stdio_over_ssh_keeps_no_ssh_environment() {
-    let state = State::new("ssh-env");
+    let output = server_shell_env(
+        "ssh-env",
+        &[
+            ("SSH_CLIENT", "203.0.113.7 51234 22"),
+            ("SSH_CONNECTION", "203.0.113.7 51234 198.51.100.2 22"),
+            ("SSH_TTY", "/dev/pts/9"),
+            ("SSH_AUTH_SOCK", "/tmp/ssh-forwarded/agent.1234"),
+        ],
+    );
+    assert!(
+        output.contains("ENV[|||]"),
+        "the server's shell sees SSH_*: {output:?}"
+    );
+}
+
+/// A server started outside SSH keeps the user's own agent (issue #1081).
+#[cfg(unix)]
+#[test]
+fn a_server_started_locally_keeps_the_users_own_agent() {
+    let output = server_shell_env("own-agent", &[("SSH_AUTH_SOCK", "/tmp/own-agent.sock")]);
+    assert!(
+        output.contains("ENV[|||/tmp/own-agent.sock]"),
+        "the server's shell lost the user's agent: {output:?}"
+    );
+}
+
+/// What a terminal of a server that `stdio` started with `vars` (and no other
+/// SSH variable) prints for them: `ENV[client|connection|tty|agent]`.
+#[cfg(unix)]
+fn server_shell_env(name: &str, vars: &[(&str, &str)]) -> String {
+    let state = State::new(name);
     std::fs::create_dir(&state.0).unwrap();
-    let bridge = state
-        .command("stdio")
-        .env("SSH_CLIENT", "203.0.113.7 51234 22")
-        .env("SSH_CONNECTION", "203.0.113.7 51234 198.51.100.2 22")
-        .env("SSH_TTY", "/dev/pts/9")
+    let mut command = state.command("stdio");
+    for var in [
+        "SSH_CLIENT",
+        "SSH_CONNECTION",
+        "SSH_TTY",
+        "SSH_ORIGINAL_COMMAND",
+        "SSH_AUTH_SOCK",
+    ] {
+        command.env_remove(var);
+    }
+    command.envs(vars.iter().copied());
+    let bridge = command
         .env("SHELL", "/bin/sh")
         .env("HOME", &state.0)
         .env_remove("ENV")
@@ -678,13 +715,9 @@ fn a_server_started_by_stdio_over_ssh_keeps_no_ssh_environment() {
         .as_str()
         .expect("terminal id")
         .to_string();
-    let output = until_exit(
+    until_exit(
         &client,
         &terminal,
-        "printf 'ENV[%s|%s|%s]\\n' \"$SSH_CLIENT\" \"$SSH_CONNECTION\" \"$SSH_TTY\"; exit\n",
-    );
-    assert!(
-        output.contains("ENV[||]"),
-        "the server's shell sees SSH_*: {output:?}"
-    );
+        "printf 'ENV[%s|%s|%s|%s]\\n' \"$SSH_CLIENT\" \"$SSH_CONNECTION\" \"$SSH_TTY\" \"$SSH_AUTH_SOCK\"; exit\n",
+    )
 }
