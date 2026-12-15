@@ -148,7 +148,10 @@ pub fn lock_held(paths: &Paths) -> bool {
     else {
         return false;
     };
-    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+    matches!(
+        file.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    )
 }
 
 /// Whether a Gentle Shell server actually answers `hello` at `paths`'
