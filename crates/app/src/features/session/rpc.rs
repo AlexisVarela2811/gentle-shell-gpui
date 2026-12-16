@@ -642,17 +642,18 @@ impl SessionView {
     }
 
     /// Ask the server for the whole-account subscription usage once (the Usage
-    /// screen opened). Idempotent: a later call is a no-op.
+    /// screen opened), and send a refresh that waited for the request slot.
     pub(crate) fn subscription_seed(&mut self, cx: &mut Context<Self>) {
         let applied = self.desktop.subscription_seed();
         self.send_desktop(applied.sends, cx);
     }
 
     /// Refresh the whole-account subscription usage (the Usage screen's
-    /// refresh button).
+    /// refresh button). It waits while another request is in flight; a
+    /// failure is reported, never dropped.
     pub(crate) fn subscription_refresh(&mut self, cx: &mut Context<Self>) {
         let applied = self.desktop.subscription_refresh();
-        self.send_desktop(applied.sends, cx);
+        self.apply_subscription(applied, cx);
     }
 
     /// Reset the Gentle Desktop channel when the conversation changes on the

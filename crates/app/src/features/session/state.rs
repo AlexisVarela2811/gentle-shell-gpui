@@ -3124,6 +3124,9 @@ pub(in crate::features::session) mod desktop {
             seeded: bool,
             /// A get/refresh request issued by this slice is in flight.
             pending: bool,
+            /// A refresh was asked while another request held the session's
+            /// single slot; the next [`Self::seed`] poll sends it.
+            refresh_wanted: bool,
             /// The last failure, cleared by a successful answer.
             report: Option<Report>,
             /// Bumped per request, so an old timer cannot drop a newer one.
@@ -3143,6 +3146,7 @@ pub(in crate::features::session) mod desktop {
                     providers: Vec::new(),
                     seeded: false,
                     pending: false,
+                    refresh_wanted: false,
                     report: None,
                     generation: 0,
                 }
@@ -3169,7 +3173,7 @@ pub(in crate::features::session) mod desktop {
                     providers: self.providers.clone(),
                     legacy: self.legacy(),
                     not_ready: self.capabilities.is_none(),
-                    pending: self.pending,
+                    pending: self.pending || self.refresh_wanted,
                     error: self
                         .report
                         .as_ref()
@@ -3198,13 +3202,18 @@ pub(in crate::features::session) mod desktop {
 
             /// Ask the server for the whole-account snapshot once per backend.
             /// It waits for any in-flight request, so the probe and the other
-            /// slices never issue two requests at once.
+            /// slices never issue two requests at once. Once seeded, it sends a
+            /// refresh that had to wait for the slot.
             pub(in crate::features::session) fn seed(
                 &mut self,
                 session: &mut DesktopSession,
             ) -> Applied {
                 if self.seeded {
-                    return Applied::default();
+                    if !self.refresh_wanted || session.pending().is_some() {
+                        return Applied::default();
+                    }
+                    self.refresh_wanted = false;
+                    return self.issue(session, DesktopMethod::RefreshSubscriptionUsage);
                 }
                 let Some(capabilities) = &self.capabilities else {
                     return Applied {
@@ -3234,10 +3243,21 @@ pub(in crate::features::session) mod desktop {
             }
 
             /// Refresh the whole-account snapshot (`refresh_subscription_usage`).
+            /// While another request holds the session's single slot, the
+            /// refresh waits for it (sent by the next [`Self::seed`] poll)
+            /// instead of failing with `RequestInFlight`.
             pub(in crate::features::session) fn refresh(
                 &mut self,
                 session: &mut DesktopSession,
             ) -> Applied {
+                let supported = self.capabilities.as_ref().is_some_and(|capabilities| {
+                    capabilities.supports(DesktopMethod::RefreshSubscriptionUsage)
+                });
+                if supported && session.pending().is_some() {
+                    self.refresh_wanted = true;
+                    return Applied::default();
+                }
+                self.refresh_wanted = false;
                 self.issue(session, DesktopMethod::RefreshSubscriptionUsage)
             }
 
@@ -3371,6 +3391,7 @@ pub(in crate::features::session) mod desktop {
                 self.providers.clear();
                 self.seeded = false;
                 self.pending = false;
+                self.refresh_wanted = false;
                 self.report = None;
                 self.generation += 1;
             }
@@ -6502,6 +6523,66 @@ mod tests {
     }
 
     #[test]
+    fn subscription_refresh_waits_for_another_request_instead_of_being_dropped() {
+        let (mut subscription, mut session) = subscription_ready(&[]);
+        let provider = |fetched_at: u64| {
+            json!([
+                {"provider": "claude", "status": "ok", "fetchedAt": fetched_at, "limits": []},
+                {"provider": "codex", "status": "ok", "fetchedAt": fetched_at, "limits": []},
+            ])
+        };
+        let seeded = subscription.seed(&mut session);
+        let id = seeded.sends[0].request.request_id().to_string();
+        subscription.apply(
+            &mut session,
+            &desktop_widget(usage_response_lines(&id, provider(1788600000000))),
+        );
+        assert_eq!(subscription.snapshot().providers.len(), 2);
+
+        // Another Desktop slice holds the shared request slot when the user
+        // presses Refresh: nothing can be sent yet, but nothing is lost either.
+        let other = session.issue(DesktopMethod::GetSnapshot).unwrap();
+        let refreshed = subscription.refresh(&mut session);
+        assert!(refreshed.sends.is_empty());
+        assert!(refreshed.report.is_none());
+        assert!(subscription.snapshot().pending);
+        assert!(subscription.snapshot().error.is_none());
+        // Still busy: polling again does not send it early.
+        assert!(subscription.seed(&mut session).sends.is_empty());
+
+        // The other request settles; the next poll (the same one that resumes
+        // a deferred seed) sends the refresh exactly once.
+        session
+            .accept(&desktop_widget(snapshot_lines(other.request_id(), 4)))
+            .unwrap();
+        let resumed = subscription.seed(&mut session);
+        assert_eq!(resumed.sends.len(), 1);
+        assert_eq!(
+            resumed.sends[0].request.method(),
+            DesktopMethod::RefreshSubscriptionUsage
+        );
+        assert!(subscription.seed(&mut session).sends.is_empty());
+
+        // Its answer reaches the snapshot the Usage screen renders.
+        let id = resumed.sends[0].request.request_id().to_string();
+        let applied = subscription.apply(
+            &mut session,
+            &desktop_widget(usage_response_lines(&id, provider(1788600060000))),
+        );
+        assert!(applied.report.is_none());
+        let snapshot = subscription.snapshot();
+        assert!(!snapshot.pending);
+        assert_eq!(snapshot.providers.len(), 2);
+        assert!(
+            snapshot
+                .providers
+                .iter()
+                .all(|provider| provider.fetched_at == Some(1788600060000.0))
+        );
+        assert!(subscription.seed(&mut session).sends.is_empty());
+    }
+
+    #[test]
     fn subscription_decodes_every_status_into_the_snapshot() {
         for status in UsageStatus::ALL {
             let (mut subscription, mut session) = subscription_ready(&[]);
@@ -6803,17 +6884,20 @@ mod tests {
     }
 
     #[test]
-    fn subscription_refuses_a_second_request_while_one_is_in_flight() {
+    fn subscription_never_issues_a_second_request_while_one_is_in_flight() {
         let (mut subscription, mut session) = subscription_ready(&[]);
         let seeded = subscription.seed(&mut session);
         assert_eq!(seeded.sends.len(), 1);
 
+        // A refresh waits for the slot instead of failing.
         let second = subscription.refresh(&mut session);
         assert!(second.sends.is_empty());
-        assert!(matches!(
-            second.report,
-            Some(SubscriptionReport::Failure(_))
-        ));
+        assert!(second.report.is_none());
+
+        // A direct get is still refused.
+        let third = subscription.get(&mut session);
+        assert!(third.sends.is_empty());
+        assert!(matches!(third.report, Some(SubscriptionReport::Failure(_))));
     }
 
     #[test]
