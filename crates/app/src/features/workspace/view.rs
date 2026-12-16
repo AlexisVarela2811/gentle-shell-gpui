@@ -1555,6 +1555,15 @@ exec /bin/cat >/dev/null
         let focus = workspace.read_with(&cx, |workspace, _| workspace.focus.clone());
         cx.update(|window, _| assert!(focus.is_focused(window)));
 
+        // Drop focus before the switch: workspace A's first frame leaves the
+        // root handle focused on its own, so without this the post-switch
+        // assertion would also hold on that leftover focus and say nothing
+        // about the empty workspace B.
+        cx.update(|window, cx| {
+            window.blur(cx);
+            assert!(!focus.is_focused(window));
+        });
+
         // Switch to the empty workspace B through the real entry path: no
         // manual `focus_active` call, exactly what the app does.
         cx.update(|window, cx| {
