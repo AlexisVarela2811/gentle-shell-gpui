@@ -685,6 +685,29 @@ fn run(program: &str, args: &[&str]) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// Issue #1081: SSH_CONNECTION or SSH_CLIENT, non-empty, marks the
+    /// starting process as inside an SSH session; an empty one, SSH_TTY alone
+    /// or none at all doesn't.
+    #[test]
+    fn an_ssh_session_is_told_by_ssh_connection_or_ssh_client() {
+        let with = |vars: &'static [(&'static str, &'static str)]| {
+            inside_ssh(move |name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| std::ffi::OsString::from(value))
+            })
+        };
+        assert!(with(&[(
+            "SSH_CONNECTION",
+            "203.0.113.7 51234 198.51.100.2 22"
+        )]));
+        assert!(with(&[("SSH_CLIENT", "203.0.113.7 51234 22")]));
+        assert!(!with(&[("SSH_CONNECTION", ""), ("SSH_CLIENT", "")]));
+        assert!(!with(&[("SSH_TTY", "/dev/pts/9")]));
+        assert!(!with(&[("SSH_AUTH_SOCK", "/tmp/own-agent.sock")]));
+        assert!(!with(&[]));
+    }
+
     fn options() -> Options {
         Options {
             tailnet: Some(47471),
