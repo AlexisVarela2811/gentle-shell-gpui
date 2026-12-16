@@ -18,8 +18,9 @@ use crate::features::remote::{
 use crate::features::terminal::{INITIAL_GRID, TerminalView};
 use gentle_core::remote_machines::{self as machines, Placement, SessionStatus, Tone};
 
-/// Whether folders compare without case: the file system doesn't tell
-/// `Repo` from `repo` apart.
+/// Whether this computer's folders compare without case: its own file
+/// system doesn't tell `Repo` from `repo` apart. Another machine's folders
+/// compare as its own system says (`Machine::ignore_case`).
 const IGNORE_CASE: bool = cfg!(any(windows, target_os = "macos"));
 
 /// One of this machine's sessions no tab holds, as the sidebar lists it.
@@ -64,6 +65,7 @@ type Listed = (
     Vec<TerminalInfo>,
     bool,
     Option<String>,
+    bool,
 );
 
 impl Workspace {
@@ -114,10 +116,13 @@ impl Workspace {
             .filter(|machine| machines::in_machines(&machine.saved))
             .filter_map(|machine| {
                 let named = found(&machine.saved.name);
+                let ignore_case = machine.ignore_case();
                 let sessions: Vec<_> = machine
                     .sessions
                     .iter()
-                    .filter(|info| named || found(&info.title))
+                    .filter(|info| {
+                        named || found(&info.title) || info.cwd.as_deref().is_some_and(found)
+                    })
                     .map(|info| ListedSession {
                         id: info.id.clone(),
                         title: info.title.clone(),
@@ -177,6 +182,7 @@ impl Workspace {
                             .terminals_error
                             .clone()
                             .filter(|_| machine.supports_terminals()),
+                        ignore_case,
                     )
                 })
             })
@@ -208,6 +214,7 @@ impl Workspace {
                 detached,
                 has_terminals,
                 terminals_error,
+                ignore_case,
             ),
         ) in machines.into_iter().enumerate()
         {
@@ -238,15 +245,27 @@ impl Workspace {
                     .into_iter()
                     .map(|session| (session.cwd.clone(), session))
                     .collect(),
-                IGNORE_CASE,
+                ignore_case,
             );
             let searching = !query.is_empty();
             for (n, group) in folders.into_iter().enumerate() {
                 let key = format!("{}\u{1}{}", saved.fingerprint, group.folder.key);
                 let folder_open = searching || !self.remote_closed.contains(&key);
                 let count = group.sessions.len();
-                guide =
-                    guide.child(self.remote_folder_row(key, &group.folder, count, folder_open, cx));
+                let tone = machines::folder_tone(
+                    group
+                        .sessions
+                        .iter()
+                        .filter_map(|session| session.status.as_ref().map(|status| status.tone)),
+                );
+                guide = guide.child(self.remote_folder_row(
+                    key,
+                    &group.folder,
+                    count,
+                    folder_open,
+                    tone,
+                    cx,
+                ));
                 if !folder_open {
                     continue;
                 }
@@ -504,10 +523,19 @@ impl Workspace {
         folder: &machines::Folder,
         sessions: usize,
         open: bool,
+        tone: Option<Tone>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let tip: SharedString = folder.path.clone().into();
         let toggle = key.clone();
+        // Folded, its sessions' most urgent state stays visible on the row.
+        let indicator = match tone.filter(|_| !open) {
+            Some(Tone::Working) => super::expanded_agent_status(true, false, cx.reduce_motion()),
+            Some(Tone::Waiting) => super::expanded_agent_status(false, true, cx.reduce_motion()),
+            Some(Tone::Error) => Some(super::failed_agent_status()),
+            Some(Tone::Asleep) => Some(super::asleep_agent_status()),
+            Some(Tone::Quiet) | None => None,
+        };
         h_flex()
             .id(SharedString::from(format!("sidebar-remote-folder-{key}")))
             .flex_none()
@@ -547,6 +575,7 @@ impl Workspace {
                     .text_color(ui::muted())
                     .child(folder.name.clone()),
             )
+            .when_some(indicator, |d, indicator| d.child(indicator))
             .child(
                 div()
                     .flex_none()

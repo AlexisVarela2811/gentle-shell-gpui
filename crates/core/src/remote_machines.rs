@@ -171,9 +171,21 @@ pub struct Folder {
     pub name: String,
 }
 
+/// Whether a machine's folders compare without case: its own file system,
+/// told by the system its server's `hello` names (`"windows"`, `"macos"`,
+/// `"linux"`, as [`std::env::consts::OS`] spells them). Nothing said: as
+/// this computer's file system does.
+pub fn ignore_case(os: Option<&str>) -> bool {
+    match os {
+        Some("windows") | Some("macos") => true,
+        Some(_) => false,
+        None => cfg!(any(windows, target_os = "macos")),
+    }
+}
+
 /// The folder `cwd` names on its own machine (`None` when it names none a
 /// row could show, as a bare root does). `ignore_case`: the file system
-/// doesn't tell `Repo` from `repo` apart.
+/// doesn't tell `Repo` from `repo` apart ([`ignore_case`]).
 pub fn folder(cwd: &str, ignore_case: bool) -> Option<Folder> {
     let path = crate::paths::normalize(cwd);
     let name = path.rsplit('/').next().unwrap_or_default().to_string();
@@ -193,6 +205,19 @@ pub fn folder(cwd: &str, ignore_case: bool) -> Option<Folder> {
 pub struct FolderGroup<T> {
     pub folder: Folder,
     pub sessions: Vec<T>,
+}
+
+/// The tone a folded folder's row shows for its sessions: the most urgent
+/// one any of them is in — a failure, then someone waiting, then work
+/// going, then one asleep — so folding never hides that state.
+pub fn folder_tone(tones: impl IntoIterator<Item = Tone>) -> Option<Tone> {
+    tones.into_iter().min_by_key(|tone| match tone {
+        Tone::Error => 0,
+        Tone::Waiting => 1,
+        Tone::Working => 2,
+        Tone::Asleep => 3,
+        Tone::Quiet => 4,
+    })
 }
 
 /// `sessions` (each one's folder, as its server lists it, with what the
@@ -1362,6 +1387,47 @@ mod tests {
         let (groups, _) = group_by_folder(sessions, true);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].folder.name, "Site");
+    }
+
+    #[test]
+    fn a_machine_s_own_os_decides_whether_its_folders_compare_without_case() {
+        // A Windows server's `C:\Work` and `c:\work` are one folder, seen
+        // from a Linux client too; a Linux server keeps `/srv/App` and
+        // `/srv/app` apart, seen from a macOS client too.
+        let windows = vec![
+            (Some(r"C:\Work\Site".to_string()), "a"),
+            (Some("c:/work/site".to_string()), "b"),
+        ];
+        let (groups, _) = group_by_folder(windows, ignore_case(Some("windows")));
+        assert_eq!(groups.len(), 1);
+        assert!(ignore_case(Some("macos")));
+        assert!(!ignore_case(Some("linux")));
+        let linux = vec![
+            (Some("/srv/App".to_string()), "a"),
+            (Some("/srv/app".to_string()), "b"),
+        ];
+        let (groups, _) = group_by_folder(linux, ignore_case(Some("linux")));
+        assert_eq!(groups.len(), 2);
+        // Nothing said: as this computer's file system does.
+        assert_eq!(ignore_case(None), cfg!(any(windows, target_os = "macos")));
+    }
+
+    #[test]
+    fn a_folded_folder_shows_the_most_urgent_tone_of_its_sessions() {
+        assert_eq!(folder_tone([]), None);
+        assert_eq!(folder_tone([Tone::Quiet, Tone::Asleep]), Some(Tone::Asleep));
+        assert_eq!(
+            folder_tone([Tone::Asleep, Tone::Working, Tone::Quiet]),
+            Some(Tone::Working)
+        );
+        assert_eq!(
+            folder_tone([Tone::Working, Tone::Waiting, Tone::Asleep]),
+            Some(Tone::Waiting)
+        );
+        assert_eq!(
+            folder_tone([Tone::Waiting, Tone::Error, Tone::Working]),
+            Some(Tone::Error)
+        );
     }
 
     #[test]
