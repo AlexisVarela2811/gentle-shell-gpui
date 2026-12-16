@@ -19,7 +19,7 @@ use pi_rpc::desktop_rpc::{
     ProfileNoteLevel,
 };
 
-use super::apply::{make_default, plan_make_default};
+use super::apply::{DefaultPlan, MakeDefaultOutcome, make_default, plan_make_default};
 use super::env::{ApplyAnswer, ConfigOutcome, ProfileApply};
 use super::files::{
     DiskWriteError, ProfileEdit, apply_profile_edit, fallbacks_write, files_job_start,
@@ -418,7 +418,7 @@ impl ProfilesView {
         });
     }
 
-    pub(super) fn make_default(&mut self, name: String, cx: &mut Context<Self>) {
+    pub(super) fn make_default(&mut self, plan: DefaultPlan, cx: &mut Context<Self>) {
         let Some(env) = self.env.clone() else { return };
         // Make default writes profiles.json itself, so on the RPC path it
         // must not race the Shell's writer in either direction: it starts
@@ -438,7 +438,7 @@ impl ProfilesView {
         self.run_io(
             cx,
             move || {
-                let outcome = make_default(&env, &file, &name);
+                let outcome = make_default(&env, &file, &plan);
                 (
                     outcome,
                     read_pin_status(&env.cwd),
@@ -466,7 +466,7 @@ impl ProfilesView {
                 }
                 this.pi_default = pi_default;
                 match outcome {
-                    Ok(outcome) => {
+                    Ok(MakeDefaultOutcome::Applied(outcome)) => {
                         this.adopt_disk_file(outcome.file);
                         this.say(outcome.message, Tone::Good);
                         cx.emit(ProfilesEvent::Changed);
@@ -478,6 +478,11 @@ impl ProfilesView {
                                 thinking: entry.thinking,
                             });
                         }
+                    }
+                    Ok(MakeDefaultOutcome::Reconfirm { file, plan, notice }) => {
+                        this.adopt_disk_file(file);
+                        this.say(notice, Tone::Info);
+                        this.confirm = Some(Confirm::MakeDefault(plan));
                     }
                     Err(error) => {
                         this.say(error, Tone::Bad);

@@ -315,6 +315,8 @@ pub struct DefaultPlan {
     pub lines: Vec<String>,
     /// A winning pin makes the apply repo-scoped: only the clone pin moves.
     pub pinned: bool,
+    /// The target profile routing the user confirmed when this plan was built.
+    pub confirmed_config: Routing,
 }
 
 pub fn plan_make_default(
@@ -334,6 +336,7 @@ pub fn plan_make_default(
                 "Make default re-pins this clone instead: no global routing, settings.json or active marker is written.".into(),
             ],
             pinned: true,
+            confirmed_config: config.clone(),
         };
     }
     let orchestrator = config.orchestrator();
@@ -361,6 +364,7 @@ pub fn plan_make_default(
             title,
             lines: vec![line],
             pinned: false,
+            confirmed_config: config.clone(),
         };
     }
     let effects = if orchestrator.is_some() {
@@ -407,6 +411,7 @@ pub fn plan_make_default(
         title: format!("Apply profile \"{name}\"?"),
         lines,
         pinned: false,
+        confirmed_config: config.clone(),
     }
 }
 
@@ -416,6 +421,18 @@ pub struct DefaultOutcome {
     pub message: String,
     /// The orchestrator the live session should switch to (no pin won).
     pub orchestrator: Option<RouteEntry>,
+}
+
+#[derive(Debug)]
+pub enum MakeDefaultOutcome {
+    Applied(DefaultOutcome),
+    /// `profiles.json` or the active pin changed since confirmation; no writes
+    /// were made. Adopt `file` and reopen confirmation with `plan`.
+    Reconfirm {
+        file: ProfilesFile,
+        plan: DefaultPlan,
+        notice: String,
+    },
 }
 
 /// Restore only the `active` marker in `profiles.json` on rollback, re-reading
@@ -439,7 +456,12 @@ fn restore_active_marker(
 /// active profile (so unrelated edits from another session survive), write
 /// `models.json`, materialize agent routes, then Pi's settings; anything that
 /// fails after the claim restores the previous claim and routing.
-pub fn make_default(env: &Env, file: &ProfilesFile, name: &str) -> Result<DefaultOutcome, String> {
+pub fn make_default(
+    env: &Env,
+    file: &ProfilesFile,
+    plan: &DefaultPlan,
+) -> Result<MakeDefaultOutcome, String> {
+    let name = plan.name.as_str();
     let profiles_path = env.profiles_path();
     let disk_file = match read_store(&profiles_path) {
         StoreRead::Valid(current, _) => current,
@@ -456,7 +478,28 @@ pub fn make_default(env: &Env, file: &ProfilesFile, name: &str) -> Result<Defaul
         .cloned()
         .ok_or_else(|| format!("Profile does not exist: {name}."))?;
     let pin = read_pin_status(&env.cwd);
-    if let Some((layer, profile, path)) = evaluate_pin(pin.as_ref(), &disk_file).winner {
+    let winner = evaluate_pin(pin.as_ref(), &disk_file).winner;
+    let pinned_now = winner.is_some();
+    if pinned_now != plan.pinned
+        || (!pinned_now && normalized_json(&config) != normalized_json(&plan.confirmed_config))
+    {
+        let fresh_plan = plan_make_default(env, &disk_file, name, &config);
+        let notice = if pinned_now != plan.pinned {
+            format!(
+                "Profile scope changed on disk since confirmation; review the updated action for \"{name}\"."
+            )
+        } else {
+            format!(
+                "Profile \"{name}\" changed on disk since confirmation; review the updated routes before applying."
+            )
+        };
+        return Ok(MakeDefaultOutcome::Reconfirm {
+            file: disk_file,
+            plan: fresh_plan,
+            notice,
+        });
+    }
+    if let Some((layer, profile, path)) = winner {
         let local = pin
             .as_ref()
             .map(|p| p.local_path.clone())
@@ -477,31 +520,39 @@ pub fn make_default(env: &Env, file: &ProfilesFile, name: &str) -> Result<Defaul
                 path.display()
             ));
         }
-        return Ok(DefaultOutcome {
+        return Ok(MakeDefaultOutcome::Applied(DefaultOutcome {
             file: disk_file,
             message,
             orchestrator: None,
-        });
+        }));
     }
+    let agents = discover_agents(env);
+    let previous_applied = match read_saved_routing(env) {
+        RoutingRead::Valid(saved) => {
+            let materialized = global_effective(env, &agents, saved.clone());
+            Some((saved, materialized))
+        }
+        RoutingRead::Missing | RoutingRead::Invalid => None,
+    };
     let previous_active_name = disk_file.active.clone();
     let claimed = set_active(&disk_file, name)?;
     write_atomic(&profiles_path, &serialize_profiles(&claimed))
         .map_err(|e| format!("Could not update {}: {e}", profiles_path.display()))?;
-    let agents = discover_agents(env);
-    let previous_active = disk_file
-        .active
-        .as_deref()
-        .and_then(|a| disk_file.get(a))
-        .cloned();
     let models_path = env.models_path();
     let settings_path = env.settings_path();
     // Pi's settings are the last write, so a failure before them never has
     // settings to restore.
     let revert = |routing_written: bool, error: String| -> String {
         let mut restored = Vec::new();
-        if routing_written && let Some(previous) = &previous_active {
-            let ok = write_atomic(&models_path, &pretty(&normalized_json(previous))).is_ok()
-                && apply_routing(env, &agents, &with_omitted_cleared(&agents, previous)).is_ok();
+        if routing_written && let Some((previous_models, previous_materialized)) = &previous_applied
+        {
+            let ok = write_atomic(&models_path, &pretty(&normalized_json(previous_models))).is_ok()
+                && apply_routing(
+                    env,
+                    &agents,
+                    &with_omitted_cleared(&agents, previous_materialized),
+                )
+                .is_ok();
             if ok {
                 restored.push("routing");
             }
@@ -516,9 +567,9 @@ pub fn make_default(env: &Env, file: &ProfilesFile, name: &str) -> Result<Defaul
         } else {
             restored.join(" and ")
         };
-        let unresolved = if routing_written && previous_active.is_none() {
+        let unresolved = if routing_written && previous_applied.is_none() {
             format!(
-                " {} still holds this profile's routing because no previously active profile was recorded to restore.",
+                " {} still holds this profile's routing because no previously applied routing was found to restore.",
                 models_path.display()
             )
         } else {
@@ -571,9 +622,9 @@ pub fn make_default(env: &Env, file: &ProfilesFile, name: &str) -> Result<Defaul
     if !eval.stale.is_empty() || !eval.invalid.is_empty() {
         message.push_str(" This repository also has a pin layer that does not resolve; the global routing governs its subagents until the pin is fixed.");
     }
-    Ok(DefaultOutcome {
+    Ok(MakeDefaultOutcome::Applied(DefaultOutcome {
         file: claimed,
         message,
         orchestrator,
-    })
+    }))
 }

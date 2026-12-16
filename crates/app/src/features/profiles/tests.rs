@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use gentle_core::profiles::{
     AccountsProblem, AgentSource, OrchestratorMode, PinRead, PinStatus, RouteEntry, Routing,
-    assignment_names, assignment_names_of, bootstrap_profiles, create_profile, evaluate_pin,
-    serialize_profiles, set_controlled_engineering, set_orchestrator_mode,
+    assignment_names, assignment_names_of, bootstrap_profiles, create_profile, delete_profile,
+    evaluate_pin, serialize_profiles, set_controlled_engineering, set_orchestrator_mode,
     update_frontmatter_routing, update_profile,
 };
 use pi_rpc::desktop_rpc::{
@@ -21,7 +21,8 @@ use serde_json::{Value, json};
 
 use super::actions::{export_folder, missing_sign_in, notes_besides};
 use super::apply::{
-    SettingsWrite, apply_orchestrator_settings, make_default, sha256_hex, update_managed_ownership,
+    MakeDefaultOutcome, SettingsWrite, apply_orchestrator_settings, make_default,
+    plan_make_default, sha256_hex, update_managed_ownership,
 };
 use super::env::{
     ApplyAnswer, ConfigChange, ConfigFailure, ConfigOutcome, ConfigPort, ConfigTicket, Env, Landed,
@@ -268,8 +269,16 @@ fn make_default_writes_store_routing_agents_and_settings() {
             entry(Some("anthropic/opus"), Some("max"), None),
         ),
     ]);
-    let file = create_profile(&bootstrap_profiles(&Routing::default()), "deep", config).unwrap();
-    let outcome = make_default(&env, &file, "deep").unwrap();
+    let file = create_profile(
+        &bootstrap_profiles(&Routing::default()),
+        "deep",
+        config.clone(),
+    )
+    .unwrap();
+    let plan = plan_make_default(&env, &file, "deep", &config);
+    let MakeDefaultOutcome::Applied(outcome) = make_default(&env, &file, &plan).unwrap() else {
+        panic!("expected Applied outcome");
+    };
     assert_eq!(outcome.file.active.as_deref(), Some("deep"));
     assert_eq!(
         outcome.orchestrator,
@@ -2123,7 +2132,11 @@ fn make_default_and_rollback_preserve_other_profiles_edited_on_disk() {
     let on_disk = update_profile(&stale, "team", team_new.clone()).unwrap();
     write_atomic(&env.profiles_path(), &serialize_profiles(&on_disk)).unwrap();
 
-    let outcome = make_default(&env, &stale, "fast").unwrap();
+    let fast_plan = plan_make_default(&env, &stale, "fast", stale.get("fast").unwrap());
+    let MakeDefaultOutcome::Applied(outcome) = make_default(&env, &stale, &fast_plan).unwrap()
+    else {
+        panic!("expected Applied outcome");
+    };
     assert_eq!(outcome.file.active.as_deref(), Some("fast"));
     assert_eq!(outcome.file.get("team"), Some(&team_new));
     let StoreRead::Valid(stored, _) = read_store(&env.profiles_path()) else {
@@ -2143,10 +2156,252 @@ fn make_default_and_rollback_preserve_other_profiles_edited_on_disk() {
     write_atomic(&env.profiles_path(), &serialize_profiles(&on_disk_v3)).unwrap();
     scratch.write("agent/settings.json", "{broken");
 
-    assert!(make_default(&env, &stale, "team").is_err());
+    let team_plan = plan_make_default(&env, &on_disk_v3, "team", &team_v3);
+    assert!(make_default(&env, &stale, &team_plan).is_err());
     let StoreRead::Valid(after_rollback, _) = read_store(&env.profiles_path()) else {
         panic!("expected valid profiles.json after rollback");
     };
     assert_eq!(after_rollback.active.as_deref(), Some("fast"));
     assert_eq!(after_rollback.get("team"), Some(&team_v3));
+}
+
+#[test]
+fn make_default_reconfirms_when_target_profile_changed_on_disk() {
+    let scratch = Scratch::new("reconfirm-routing");
+    let env = scratch.env();
+    fs::create_dir_all(&env.cwd).unwrap();
+    scratch.write("agent/settings.json", r#"{"theme":"x"}"#);
+
+    let worker_v1 = Routing(vec![(
+        "worker".into(),
+        entry(Some("anthropic/opus"), Some("max"), None),
+    )]);
+    let screen = create_profile(
+        &bootstrap_profiles(&Routing::default()),
+        "team",
+        worker_v1.clone(),
+    )
+    .unwrap();
+    write_atomic(&env.profiles_path(), &serialize_profiles(&screen)).unwrap();
+
+    // Confirmation is planned while `team` still has worker routes.
+    let plan = plan_make_default(&env, &screen, "team", &worker_v1);
+    assert!(!plan.pinned);
+
+    // Another session empties `team` before the user clicks Apply.
+    let emptied = update_profile(&screen, "team", Routing::default()).unwrap();
+    write_atomic(&env.profiles_path(), &serialize_profiles(&emptied)).unwrap();
+
+    let MakeDefaultOutcome::Reconfirm {
+        file,
+        plan: refreshed,
+        ..
+    } = make_default(&env, &screen, &plan).unwrap()
+    else {
+        panic!("expected Reconfirm when target profile routing changed on disk");
+    };
+    assert_eq!(file.get("team"), Some(&Routing::default()));
+    assert_eq!(refreshed.confirmed_config, Routing::default());
+    assert!(
+        !env.models_path().exists(),
+        "no models.json written before reconfirm"
+    );
+    let StoreRead::Valid(stored, _) = read_store(&env.profiles_path()) else {
+        panic!("expected valid profiles.json");
+    };
+    assert_eq!(
+        stored.active, screen.active,
+        "active marker untouched before reconfirm"
+    );
+
+    // Re-running with the refreshed plan applies cleanly.
+    let MakeDefaultOutcome::Applied(outcome) = make_default(&env, &file, &refreshed).unwrap()
+    else {
+        panic!("expected Applied after reconfirmation");
+    };
+    assert_eq!(outcome.file.active.as_deref(), Some("team"));
+}
+
+#[test]
+fn make_default_reconfirms_when_repo_scoped_plan_becomes_global() {
+    let scratch = Scratch::new("reconfirm-scope");
+    let env = scratch.env();
+    fs::create_dir_all(&env.cwd).unwrap();
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&env.cwd)
+        .status()
+        .unwrap();
+    assert!(init.success(), "git init failed");
+    scratch.write("agent/settings.json", r#"{"theme":"x"}"#);
+
+    let fast = Routing(vec![(
+        "orchestrator".into(),
+        entry(Some("openai/gpt-6-sol"), Some("high"), None),
+    )]);
+    let screen = create_profile(
+        &bootstrap_profiles(&Routing::default()),
+        "team",
+        Routing::default(),
+    )
+    .unwrap();
+    let screen = create_profile(&screen, "fast", fast.clone()).unwrap();
+    write_atomic(&env.profiles_path(), &serialize_profiles(&screen)).unwrap();
+
+    // Local pin names `team`, so planning produces a repo-scoped confirmation.
+    let local_pin = env
+        .cwd
+        .join(".git")
+        .join("gentle-ai")
+        .join("profile-pin.json");
+    write_pin(&local_pin, "team").unwrap();
+    let plan = plan_make_default(&env, &screen, "fast", &fast);
+    assert!(plan.pinned, "expected clone-only confirmation");
+
+    // Another session deletes `team`, turning the local pin stale.
+    let without_team = delete_profile(&screen, "team").unwrap();
+    write_atomic(&env.profiles_path(), &serialize_profiles(&without_team)).unwrap();
+
+    let MakeDefaultOutcome::Reconfirm {
+        file,
+        plan: refreshed,
+        ..
+    } = make_default(&env, &screen, &plan).unwrap()
+    else {
+        panic!("expected Reconfirm when scope changed from repo-scoped to global");
+    };
+    assert!(
+        !refreshed.pinned,
+        "refreshed plan must reflect global scope"
+    );
+    assert_eq!(file.get("team"), None);
+    assert!(!env.models_path().exists(), "no global models.json written");
+    assert_eq!(
+        fs::read_to_string(env.settings_path()).unwrap(),
+        r#"{"theme":"x"}"#,
+        "settings.json untouched"
+    );
+    let StoreRead::Valid(stored, _) = read_store(&env.profiles_path()) else {
+        panic!("expected valid profiles.json");
+    };
+    assert_eq!(
+        stored.active, screen.active,
+        "global active marker untouched"
+    );
+}
+
+#[test]
+fn make_default_rollback_restores_applied_routing_not_unapplied_disk_definition() {
+    let scratch = Scratch::new("rollback-applied");
+    let env = scratch.env();
+    fs::create_dir_all(&env.cwd).unwrap();
+    let worker = scratch.write(
+        "agent/agents/worker.md",
+        "---\nname: worker\ndescription: w\nmodel: old/model\n---\nbody\n",
+    );
+    scratch.write("agent/settings.json", r#"{"theme":"x"}"#);
+
+    let routing_a = Routing(vec![(
+        "worker".into(),
+        entry(Some("anthropic/sonnet"), Some("medium"), None),
+    )]);
+    let routing_b = Routing(vec![(
+        "worker".into(),
+        entry(Some("openai/gpt-5"), Some("low"), None),
+    )]);
+    let fast = Routing(vec![
+        (
+            "orchestrator".into(),
+            entry(Some("openai/gpt-6-sol"), Some("high"), None),
+        ),
+        (
+            "worker".into(),
+            entry(Some("anthropic/opus"), Some("max"), None),
+        ),
+    ]);
+    let file = create_profile(
+        &bootstrap_profiles(&Routing::default()),
+        "team",
+        routing_a.clone(),
+    )
+    .unwrap();
+    let file = create_profile(&file, "fast", fast.clone()).unwrap();
+    write_atomic(&env.profiles_path(), &serialize_profiles(&file)).unwrap();
+
+    // Apply `team` with routing A so models.json and worker.md hold A.
+    let plan_team = plan_make_default(&env, &file, "team", &routing_a);
+    let MakeDefaultOutcome::Applied(applied_team) = make_default(&env, &file, &plan_team).unwrap()
+    else {
+        panic!("expected Applied for team");
+    };
+
+    // Save routing B for `team` on disk WITHOUT applying it.
+    let saved_b = update_profile(&applied_team.file, "team", routing_b.clone()).unwrap();
+    write_atomic(&env.profiles_path(), &serialize_profiles(&saved_b)).unwrap();
+
+    // Break settings.json and try to make `fast` default -> rollback triggers.
+    scratch.write("agent/settings.json", "{broken");
+    let plan_fast = plan_make_default(&env, &saved_b, "fast", &fast);
+    let err = make_default(&env, &saved_b, &plan_fast).unwrap_err();
+    assert!(err.contains("Restored: routing and active marker"), "{err}");
+
+    // Rollback must restore routing A (actually applied), NOT routing B.
+    let models: Value =
+        serde_json::from_str(&fs::read_to_string(env.models_path()).unwrap()).unwrap();
+    assert_eq!(
+        models["worker"],
+        json!({"model": "anthropic/sonnet", "thinking": "medium"})
+    );
+    assert_eq!(
+        fs::read_to_string(&worker).unwrap(),
+        "---\nname: worker\ndescription: w\nmodel: anthropic/sonnet\nthinking: medium\n---\nbody\n"
+    );
+    let StoreRead::Valid(stored, _) = read_store(&env.profiles_path()) else {
+        panic!("expected valid profiles.json");
+    };
+    assert_eq!(stored.active.as_deref(), Some("team"));
+    assert_eq!(
+        stored.get("team"),
+        Some(&routing_b),
+        "unapplied disk edit survives"
+    );
+}
+
+#[test]
+fn make_default_rollback_without_prior_models_json_restores_only_active_marker() {
+    let scratch = Scratch::new("rollback-no-models");
+    let env = scratch.env();
+    fs::create_dir_all(&env.cwd).unwrap();
+    scratch.write("agent/settings.json", "{broken");
+
+    let unapplied_team = Routing(vec![(
+        "worker".into(),
+        entry(Some("openai/gpt-5"), Some("low"), None),
+    )]);
+    let fast = Routing(vec![(
+        "orchestrator".into(),
+        entry(Some("openai/gpt-6-sol"), Some("high"), None),
+    )]);
+    let mut file = create_profile(
+        &bootstrap_profiles(&Routing::default()),
+        "team",
+        unapplied_team,
+    )
+    .unwrap();
+    file = create_profile(&file, "fast", fast.clone()).unwrap();
+    file.active = Some("team".into());
+    write_atomic(&env.profiles_path(), &serialize_profiles(&file)).unwrap();
+
+    // Note: no models.json exists yet.
+    let plan_fast = plan_make_default(&env, &file, "fast", &fast);
+    let err = make_default(&env, &file, &plan_fast).unwrap_err();
+    assert!(err.contains("Restored: active marker."), "{err}");
+    assert!(
+        err.contains("no previously applied routing was found to restore"),
+        "{err}"
+    );
+    let StoreRead::Valid(stored, _) = read_store(&env.profiles_path()) else {
+        panic!("expected valid profiles.json");
+    };
+    assert_eq!(stored.active.as_deref(), Some("team"));
 }
