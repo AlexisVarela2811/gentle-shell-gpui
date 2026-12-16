@@ -264,7 +264,7 @@ fn a_prompt_from_a_remote_tab_reaches_the_host_and_its_answer_comes_back(cx: &mu
     let answer = std::rc::Rc::new(std::cell::RefCell::new(None));
     tab.update(cx, |tab, cx| {
         let answer = answer.clone();
-        tab.run_extension_command("handled".into(), cx, move |result, _| {
+        tab.run_extension_command("handled".into(), cx, move |result, _, _| {
             *answer.borrow_mut() = Some(result);
         });
     });
