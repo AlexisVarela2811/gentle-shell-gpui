@@ -607,6 +607,31 @@ fn session_stop_details(via: Option<Via>, session: &Session) -> (Option<i32>, Ve
     stop_details(via, &session.stderr_tail, session.exit_code)
 }
 
+/// A refused client message: why, and for a stopped agent's attach refusal
+/// its exit code and last stderr lines, already passed through
+/// [`stop_details`], from the same state snapshot as the reason.
+struct Refusal {
+    reason: String,
+    exit_code: Option<i32>,
+    stderr: Vec<String>,
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            exit_code: None,
+            stderr: Vec::new(),
+        }
+    }
+}
+
+impl From<&str> for Refusal {
+    fn from(reason: &str) -> Self {
+        reason.to_string().into()
+    }
+}
+
 #[derive(Default)]
 struct State {
     sessions: Vec<Session>,
@@ -1164,6 +1189,20 @@ impl State {
 
     fn session(&mut self, id: &str) -> Option<&mut Session> {
         self.sessions.iter_mut().find(|session| session.id == id)
+    }
+
+    /// Why client `via` may not attach to `id` because its agent stopped,
+    /// with its stop details from this same snapshot; nothing when the
+    /// session is unknown or its agent didn't stop.
+    fn stopped_refusal(&self, via: Option<Via>, id: &str) -> Option<Refusal> {
+        let session = self.sessions.iter().find(|session| session.id == id)?;
+        let why = session.ended.as_deref()?;
+        let (exit_code, stderr) = stop_details(via, &session.stderr_tail, session.exit_code);
+        Some(Refusal {
+            reason: format!("that session's agent stopped: {why}"),
+            exit_code,
+            stderr,
+        })
     }
 
     fn sessions(&self) -> Value {
@@ -2074,17 +2113,6 @@ impl Server {
         }
     }
 
-    /// [`stop_details`] of stopped session `id` for client `number`, or
-    /// nothing when it didn't stop or the client is unknown.
-    fn stop_details_for(&self, number: u64, id: &str) -> (Option<i32>, Vec<String>) {
-        let mut state = self.state.lock().unwrap();
-        let via = state.client(number).map(|client| client.via);
-        match state.session(id) {
-            Some(session) => session_stop_details(via, session),
-            None => (None, Vec::new()),
-        }
-    }
-
     /// Act on one message from client `number` and answer it: an error, and
     /// nothing changed, when it is malformed or can't be done. `false` once
     /// the client is gone.
@@ -2093,24 +2121,19 @@ impl Server {
             return false;
         }
         let parsed = DeviceMessage::parse(message);
-        let attached = match &parsed {
-            Ok(DeviceMessage::Attach { session, .. }) => Some(session.clone()),
-            _ => None,
-        };
         let reply = match parsed {
             Ok(parsed) => self.act(number, parsed),
-            Err(reason) => Err(reason),
+            Err(reason) => Err(reason.into()),
         };
         let reply = match reply {
             Ok(None) => return true,
             Ok(Some(reply)) => reply,
-            Err(reason) => {
-                let (code, stderr) = attached
-                    .as_deref()
-                    .map(|session| self.stop_details_for(number, session))
-                    .unwrap_or((None, Vec::new()));
-                wire::error_with_details(message, &reason, code, &stderr)
-            }
+            Err(refusal) => wire::error_with_details(
+                message,
+                &refusal.reason,
+                refusal.exit_code,
+                &refusal.stderr,
+            ),
         };
         if let Some(client) = self.state.lock().unwrap().client(number) {
             let _ = client.connection.send(&reply);
@@ -2118,7 +2141,11 @@ impl Server {
         true
     }
 
-    fn act(self: &Arc<Self>, number: u64, message: DeviceMessage) -> Result<Option<Value>, String> {
+    fn act(
+        self: &Arc<Self>,
+        number: u64,
+        message: DeviceMessage,
+    ) -> Result<Option<Value>, Refusal> {
         // How an agent starts is for this machine's own programs to choose.
         let via = || {
             let mut state = self.state.lock().unwrap();
@@ -2394,7 +2421,9 @@ impl Server {
                         .client(number)
                         .map(|client| client.connection.clone())
                         .ok_or("terminal connection is closed")?;
-                    return terminals.act(number, &connection, message);
+                    return terminals
+                        .act(number, &connection, message)
+                        .map_err(Refusal::from);
                 }
                 Err("terminal sessions are unavailable".into())
             }
@@ -2444,7 +2473,9 @@ impl Server {
                 resume,
             } => {
                 choose(&launch, &resume)?;
-                self.restart(&session, &cwd, launch, resume).map(|()| None)
+                self.restart(&session, &cwd, launch, resume)
+                    .map(|()| None)
+                    .map_err(Refusal::from)
             }
             DeviceMessage::Browse { id, path } => {
                 let (path, entries) = browse(&path)?;
@@ -2504,7 +2535,9 @@ impl Server {
                 session,
                 history_paging,
             } => self.attach(number, session, history_paging).map(|()| None),
-            DeviceMessage::Detach { session } => self.detach(number, &session),
+            DeviceMessage::Detach { session } => {
+                self.detach(number, &session).map_err(Refusal::from)
+            }
             DeviceMessage::Request {
                 session,
                 id,
@@ -2590,6 +2623,7 @@ impl Server {
                 self.request(number, &session, id, pure_read, |tag| {
                     wire::tagged_command(command, tag)
                 })
+                .map_err(Refusal::from)
             }
             // Tagged with the attachment, so its answer reaches only it.
             DeviceMessage::Desktop {
@@ -2597,9 +2631,11 @@ impl Server {
                 id,
                 payload,
                 pure_read,
-            } => self.request(number, &session, id, pure_read, |tag| {
-                wire::desktop_command(&payload, tag)
-            }),
+            } => self
+                .request(number, &session, id, pure_read, |tag| {
+                    wire::desktop_command(&payload, tag)
+                })
+                .map_err(Refusal::from),
             DeviceMessage::Answer {
                 session,
                 id,
@@ -2632,7 +2668,8 @@ impl Server {
                     answer_fits(found, &id, &answer)?;
                     serial
                 };
-                self.wake_locked(&session)?;
+                self.wake_locked(number, &session)
+                    .map_err(|refusal| refusal.reason)?;
                 let mut state = self.state.lock().unwrap();
                 state
                     .attachment(number, &session)
@@ -2667,6 +2704,7 @@ impl Server {
             DeviceMessage::MakeHost { machines } => {
                 owner("make this machine the host")?;
                 self.change_role(|role| role.make_host(machines))
+                    .map_err(Refusal::from)
             }
             DeviceMessage::FirstHostApply { id, key, machines } => {
                 only_here("recover a first-host promotion")?;
@@ -2728,10 +2766,12 @@ impl Server {
             DeviceMessage::PutMachines { machines } => {
                 owner("change the machine list")?;
                 self.change_role(|role| role.put(machines))
+                    .map_err(Refusal::from)
             }
             DeviceMessage::StepDown { host } => {
                 owner("change which machine is the host")?;
                 self.change_role(|role| role.step_down(host))
+                    .map_err(Refusal::from)
             }
             // An ntfy topic's URL is as good as a password: read only by
             // whoever may change it.
@@ -2777,7 +2817,7 @@ impl Server {
                     }
                 })
                 .map(|()| None)
-                .map_err(|error| format!("could not read Engram: {error}"))
+                .map_err(|error| Refusal::from(format!("could not read Engram: {error}")))
             }
             // This machine's files are its owner's too: listed and read,
             // never written, on a thread of their own.
@@ -2796,7 +2836,7 @@ impl Server {
                     }
                 })
                 .map(|()| None)
-                .map_err(|error| format!("could not list it: {error}"))
+                .map_err(|error| Refusal::from(format!("could not list it: {error}")))
             }
             DeviceMessage::FsRead { id, path, limit } => {
                 if !via().is_some_and(Via::runs_programs) {
@@ -2809,7 +2849,7 @@ impl Server {
                     }
                 })
                 .map(|()| None)
-                .map_err(|error| format!("could not read it: {error}"))
+                .map_err(|error| Refusal::from(format!("could not read it: {error}")))
             }
             // Signing in to a provider here writes this machine's
             // credentials: the owner's, as running a program here is.
@@ -2824,19 +2864,28 @@ impl Server {
                     .client(number)
                     .map(|client| client.connection.clone())
                     .ok_or("the client's connection is closed")?;
-                self.logins.open(number, &id, connection).map(|()| None)
+                self.logins
+                    .open(number, &id, connection)
+                    .map(|()| None)
+                    .map_err(Refusal::from)
             }
             DeviceMessage::LoginInput { id, request } => {
                 if !via().is_some_and(Via::runs_programs) {
                     return Err(NOT_OWNER_LOGIN.into());
                 }
-                self.logins.input(number, &id, &request).map(|()| None)
+                self.logins
+                    .input(number, &id, &request)
+                    .map(|()| None)
+                    .map_err(Refusal::from)
             }
             DeviceMessage::LoginClose { id } => {
                 if !via().is_some_and(Via::runs_programs) {
                     return Err(NOT_OWNER_LOGIN.into());
                 }
-                self.logins.close(number, &id).map(|()| None)
+                self.logins
+                    .close(number, &id)
+                    .map(|()| None)
+                    .map_err(Refusal::from)
             }
             // Sent on a thread of its own: a slow service holds up nothing
             // else this client asked for.
@@ -3014,7 +3063,8 @@ impl Server {
             .number;
         let command = command(serial)?;
         let history = (command["type"] == "get_messages").then(|| self.next());
-        self.wake_locked(session)?;
+        self.wake_locked(number, session)
+            .map_err(|refusal| refusal.reason)?;
         let mut state = self.state.lock().unwrap();
         // A wake can detach a client if its forwarder could not be started.
         let pending = state
@@ -3062,21 +3112,24 @@ impl Server {
     /// any; awake, nothing happens. The caller holds its wake lock
     /// ([`Self::wake_gate`]), so however many clients wake it at once, one
     /// agent starts, and no hibernate meets the start halfway.
-    fn wake_locked(self: &Arc<Self>, id: &str) -> Result<(), String> {
+    fn wake_locked(self: &Arc<Self>, number: u64, id: &str) -> Result<(), Refusal> {
         let (cwd, launch, bot, resume) = {
-            let state = self.state.lock().unwrap();
-            let session = state
+            let mut state = self.state.lock().unwrap();
+            let via = state.client(number).map(|client| client.via);
+            let awake = state
                 .sessions
                 .iter()
                 .find(|session| session.id == id)
-                .ok_or(NO_SESSION)?;
+                .ok_or(NO_SESSION)?
+                .awake();
             // Started while this waited for the lock.
-            if session.awake() {
+            if awake {
                 return Ok(());
             }
-            if let Some(why) = &session.ended {
-                return Err(format!("that session's agent stopped: {why}"));
+            if let Some(refusal) = state.stopped_refusal(via, id) {
+                return Err(refusal);
             }
+            let session = state.session(id).ok_or(NO_SESSION)?;
             if session.closing {
                 return Err("that session is closing".into());
             }
@@ -4155,20 +4208,20 @@ impl Server {
         number: u64,
         session: String,
         history_paging: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), Refusal> {
         // Its wake lock, held while its agent starts and this attachment is
         // made: a hibernate never slips between the two.
         let gate = self.wake_gate(&session)?;
         let _attaching = gate.lock().unwrap();
-        self.wake_locked(&session)?;
+        self.wake_locked(number, &session)?;
         let mut state = self.state.lock().unwrap();
+        let via = state.client(number).map(|client| client.via);
+        if let Some(refusal) = state.stopped_refusal(via, &session) {
+            return Err(refusal);
+        }
         let process = match state.session(&session) {
             None => return Err(NO_SESSION.into()),
-            Some(found) => match (&found.ended, &found.process) {
-                (Some(why), _) => return Err(format!("that session's agent stopped: {why}")),
-                (None, Some(process)) => process.clone(),
-                (None, None) => return Err("that session hibernated".into()),
-            },
+            Some(found) => found.process.clone().ok_or("that session hibernated")?,
         };
         let client = state.client(number).ok_or(NOT_ATTACHED)?;
         if client.attached.iter().any(|a| a.session == session) {
@@ -4221,7 +4274,7 @@ impl Server {
                 server.ended(number, serial, end);
             })
             .map(|_| ())
-            .map_err(|err| err.to_string())
+            .map_err(|err| Refusal::from(err.to_string()))
     }
 
     /// Attachment `serial` of client `number` stopped forwarding: a client
@@ -4697,10 +4750,68 @@ mod tests {
         }
         // A client whose via can no longer be resolved gets the code, no
         // lines.
+        let refusal = server
+            .state
+            .lock()
+            .unwrap()
+            .stopped_refusal(None, "work")
+            .unwrap();
+        assert_eq!(refusal.reason, reason);
+        assert_eq!(refusal.exit_code, Some(3));
+        assert!(refusal.stderr.is_empty());
+    }
+
+    #[test]
+    fn stopped_refusal_pairs_reason_and_details_from_one_snapshot() {
+        let lines = vec!["first line".to_string(), "second line".to_string()];
+        let server = stopped_agent_server("stop-refusal-snapshot", "work", &lines, 3);
+        let mut state = server.state.lock().unwrap();
+
+        // Owner: unchanged reason with its exit code and lines from this
+        // snapshot.
+        let owner = state.stopped_refusal(Some(Via::Local), "work").unwrap();
         assert_eq!(
-            server.stop_details_for(u64::MAX, "work"),
-            (Some(3), Vec::new())
+            owner.reason,
+            "that session's agent stopped: the agent exited with code 3"
         );
+        assert_eq!(owner.exit_code, Some(3));
+        assert_eq!(owner.stderr, lines);
+
+        // Non-owner: same reason and code, no lines.
+        let other = state
+            .stopped_refusal(Some(Via::Tailnet { owner: false }), "work")
+            .unwrap();
+        assert_eq!(other.reason, owner.reason);
+        assert_eq!(other.exit_code, Some(3));
+        assert!(other.stderr.is_empty());
+
+        // Unknown or not stopped: no refusal, hence no details.
+        assert!(state.stopped_refusal(Some(Via::Local), "missing").is_none());
+
+        // Restarted: ended cleared and tail/code reset, so the old reason is
+        // never paired with the new run's details.
+        {
+            let session = state.session("work").unwrap();
+            session.ended = None;
+            session.stderr_tail = StderrTail::new();
+            session.exit_code = None;
+        }
+        assert!(state.stopped_refusal(Some(Via::Local), "work").is_none());
+
+        // A later stop with another code and lines pairs its own snapshot.
+        {
+            let session = state.session("work").unwrap();
+            session.ended = Some("the agent exited with code 7".into());
+            session.stderr_tail.push("new line");
+            session.exit_code = Some(7);
+        }
+        let again = state.stopped_refusal(Some(Via::Local), "work").unwrap();
+        assert_eq!(
+            again.reason,
+            "that session's agent stopped: the agent exited with code 7"
+        );
+        assert_eq!(again.exit_code, Some(7));
+        assert_eq!(again.stderr, vec!["new line".to_string()]);
     }
 
     #[test]
