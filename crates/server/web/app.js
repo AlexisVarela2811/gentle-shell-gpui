@@ -1571,12 +1571,17 @@ export function conversation(machineId, sessionId) {
   // (to its very start, #1338), and reading that as the reader scrolling up
   // would stop it following its end. Such a scroll puts the transcript back.
   // A drag that began before the resize is still the reader's, and so is the
-  // momentum after the finger lifts (touchedAt moves to the lift).
+  // momentum after the finger lifts (touchedAt moves to the lift). A finger's
+  // drag lasts from touchstart to touchend: the browser cancels its pointer
+  // (pointercancel) as soon as the native pan takes over, with the finger still
+  // down, so pointer events only track a mouse or a pen.
   for (const name of ['touchstart', 'wheel', 'pointerdown', 'keydown', 'touchend', 'touchcancel', 'pointerup', 'pointercancel']) {
     const down = name === 'touchstart' || name === 'pointerdown';
     const up = name.endsWith('end') || name.endsWith('up') || name.endsWith('cancel');
-    tx.addEventListener(name, () => {
+    const pointer = name.startsWith('pointer');
+    tx.addEventListener(name, (e) => {
       touchedAt = Date.now();
+      if (pointer && e?.pointerType === 'touch') return;
       if (down) dragging = true;
       else if (up) dragging = false;
     }, { passive: true });

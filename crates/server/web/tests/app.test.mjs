@@ -321,7 +321,7 @@ class FakeElement extends FakeNode {
   get hidden() { return this.attrs.has('hidden'); }
   set hidden(on) { if (on) this.attrs.set('hidden', ''); else this.attrs.delete('hidden'); }
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
-  fire(type) { return Promise.all((this.listeners[type] || []).map((fn) => fn({ type, currentTarget: this, preventDefault() {} }))); }
+  fire(type, extra = {}) { return Promise.all((this.listeners[type] || []).map((fn) => fn({ type, currentTarget: this, preventDefault() {}, ...extra }))); }
   click() { return this.fire('click'); }
   focus() { document.activeElement = this; }
   set textContent(value) { this.replaceChildren(value); }
@@ -1720,8 +1720,12 @@ test('a drag that began before a resize keeps scrolling, and its momentum too', 
   });
   resize();
   t.mock.timers.tick(1000);
-  // The reader starts dragging up; a question card then shrinks the transcript.
+  // The reader starts dragging up; as the native pan takes over, the browser
+  // cancels the finger's pointer while it stays down. A question card then
+  // shrinks the transcript.
+  await tx.fire('pointerdown', { pointerType: 'touch' });
   await tx.fire('touchstart');
+  await tx.fire('pointercancel', { pointerType: 'touch' });
   tx.scrollTop = 2000;
   await tx.fire('scroll');
   t.mock.timers.tick(50);
