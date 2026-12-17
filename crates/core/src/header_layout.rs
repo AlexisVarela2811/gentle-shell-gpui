@@ -41,9 +41,26 @@ pub fn label_width(label: &str, padding: f32) -> f32 {
     label.chars().count() as f32 * LABEL_CHAR + padding
 }
 
+/// Estimated advance of one character of a stat's monospaced value
+/// (`ui::code_rems(14.)`, about 0.6 em), in px at 100 %.
+const STAT_VALUE_CHAR: f32 = 8.4;
+
+/// The narrowest content width a stat row gets in the agent detail pane: the
+/// pane's 240 px minimum less its 40 px of padding, in px at 100 %.
+pub const STAT_ROW_MIN: f32 = 200.;
+
+/// The width a stat card needs to show both `label` and `value` on one line:
+/// the wider of the two estimates plus the box's horizontal `padding`, capped
+/// at the narrowest row the pane gives it, so a value longer than that
+/// truncates inside the pane instead of widening the card past it.
+pub fn stat_width(label: &str, value: &str, padding: f32) -> f32 {
+    let value = value.chars().count() as f32 * STAT_VALUE_CHAR + padding;
+    label_width(label, padding).max(value).min(STAT_ROW_MIN)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{HeaderBudget, label_width, needs_action_row};
+    use super::{HeaderBudget, STAT_ROW_MIN, label_width, needs_action_row, stat_width};
     use crate::locale::Catalog;
 
     #[test]
@@ -92,5 +109,25 @@ mod tests {
         };
         assert!(row("en") <= 200.);
         assert!(row("es") > 200.);
+    }
+
+    #[test]
+    fn a_stat_card_keeps_its_value_whole_and_caps_at_the_narrowest_row() {
+        // A duration is longer than its label: the card's minimum follows the
+        // value, so the detail panel reads "2m18s" instead of "2m1…".
+        let time = stat_width("TIME", "2m18s", 24.);
+        assert!(
+            time >= 5. * 8.4 + 24. - 0.01,
+            "the whole duration fits: {time}"
+        );
+        assert!(time > label_width("TIME", 24.));
+        // A value shorter than its label leaves the minimum where it was.
+        assert_eq!(stat_width("TURNS", "3", 24.), label_width("TURNS", 24.));
+        // A model id longer than the narrowest row is capped there: it
+        // truncates inside the pane instead of widening the card past it.
+        let long = "anthropic/claude-sonnet-4-5-20250929-openrouter";
+        assert_eq!(stat_width("MODEL", long, 24.), STAT_ROW_MIN);
+        // A model id that fits the narrowest row keeps the room it needs.
+        assert!(stat_width("MODEL", "claude-sonnet-4", 24.) > label_width("MODEL", 24.));
     }
 }
