@@ -4021,7 +4021,7 @@ impl Server {
                     // wrote before it exited; take them until it closes,
                     // briefly in case something it left holds stderr open.
                     let until = Instant::now() + Duration::from_millis(50);
-                    loop {
+                    'drain: loop {
                         while let Ok(item) = incoming.try_recv() {
                             if let Incoming::Stderr(line) = item {
                                 eprintln!("session {id}: {line}");
@@ -4029,6 +4029,9 @@ impl Server {
                                 if let Some(session) = state.live(id, generation) {
                                     session.stderr_tail.push(&line);
                                 }
+                            }
+                            if Instant::now() >= until {
+                                break 'drain;
                             }
                         }
                         if incoming.is_closed() || Instant::now() >= until {
@@ -5010,6 +5013,31 @@ mod tests {
         assert_eq!(session.activity, Activity::Error);
         assert!(session.work.pending.is_empty());
         assert!(session.work.records.is_none());
+    }
+
+    #[test]
+    fn exit_drain_stops_at_its_deadline_while_stderr_keeps_arriving() {
+        #[cfg(unix)]
+        let server = test_server("exit-drain", None);
+        #[cfg(not(unix))]
+        let server = test_server("exit-drain");
+        let (send, incoming) = async_channel::bounded(100_001);
+        send.try_send(Incoming::Exited(Some(1))).unwrap();
+        for _ in 0..100_000 {
+            send.try_send(Incoming::Stderr(String::new())).unwrap();
+        }
+        let flood = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_millis(250);
+            while Instant::now() < until && !send.is_closed() {
+                let _ = send.try_send(Incoming::Stderr(String::new()));
+            }
+        });
+        let started = Instant::now();
+        server.follow("work", 0, &incoming);
+        let elapsed = started.elapsed();
+        drop(incoming);
+        flood.join().unwrap();
+        assert!(elapsed < Duration::from_millis(200), "{elapsed:?}");
     }
 
     #[cfg(unix)]
