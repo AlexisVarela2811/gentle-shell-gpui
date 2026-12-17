@@ -1177,6 +1177,33 @@ impl SessionView {
             })
     }
 
+    /// The stopped card's title and body: the exit code (or "unknown"),
+    /// then the agent's last stderr lines.
+    pub(super) fn stopped_card_text(&self, cx: &App) -> Option<(String, String)> {
+        let BackendStatus::Exited(code) = &self.backend.status else {
+            return None;
+        };
+        let exit = language::text(cx, "session.view.exit_code");
+        let code = code.map_or_else(
+            || language::text(cx, "session.view.unknown"),
+            |c| c.to_string(),
+        );
+        let stderr = self
+            .backend
+            .stderr
+            .iter()
+            .rev()
+            .take(12)
+            .rev()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some((
+            language::text(cx, "session.view.stopped"),
+            format!("{exit} {code}.\n{stderr}"),
+        ))
+    }
+
     fn render_backend_state(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         // A backend that couldn't start is tried again; one that stopped is
         // restarted on the tab's conversation.
@@ -1222,27 +1249,7 @@ impl SessionView {
                 language::text(cx, "session.view.could_not_start"),
                 error.clone(),
             ),
-            BackendStatus::Exited(code) => {
-                let exit = language::text(cx, "session.view.exit_code");
-                let code = code.map_or_else(
-                    || language::text(cx, "session.view.unknown"),
-                    |c| c.to_string(),
-                );
-                let stderr = self
-                    .backend
-                    .stderr
-                    .iter()
-                    .rev()
-                    .take(12)
-                    .rev()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                (
-                    language::text(cx, "session.view.stopped"),
-                    format!("{exit} {code}.\n{stderr}"),
-                )
-            }
+            BackendStatus::Exited(_) => self.stopped_card_text(cx).expect("the backend is Exited"),
         };
         Some(
             ui::card()

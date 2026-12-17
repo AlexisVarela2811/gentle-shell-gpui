@@ -8429,6 +8429,42 @@ fn a_dropped_record_warns_without_stopping_the_tab(cx: &mut TestAppContext) {
     });
 }
 
+/// A tab whose agent stopped shows its exit code and the last stderr lines
+/// it was sent; without a code, the card says it is unknown.
+#[gpui::test]
+fn a_stopped_tab_shows_the_exit_code_and_last_stderr_lines(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [
+                Incoming::Stderr("first line".into()),
+                Incoming::Stderr("second line".into()),
+                Incoming::Exited(Some(7)),
+            ],
+            window,
+            cx,
+        );
+    });
+    let (title, body) = view
+        .read_with(cx, |view, cx| view.stopped_card_text(cx))
+        .expect("the card is drawn");
+    assert_eq!(title, "gentle-shell stopped");
+    assert_eq!(body, "Exit code 7.\nfirst line\nsecond line");
+    assert!(!body.contains("unknown"), "{body}");
+
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([Incoming::Exited(None)], window, cx);
+    });
+    let (title, body) = view
+        .read_with(cx, |view, cx| view.stopped_card_text(cx))
+        .expect("the card is drawn");
+    assert_eq!(title, "gentle-shell stopped");
+    assert!(body.starts_with("Exit code unknown.\n"), "{body}");
+    assert!(!body.contains("Exit code 7."), "{body}");
+}
+
 /// A snapshot onto a tab that already shows its conversation (a remote tab
 /// brought up to date after it fell behind, or after a reconnect) continues
 /// that view: the scroll, the cards and code opened, and the composer's
