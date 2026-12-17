@@ -79,6 +79,20 @@ pub struct SavedWorkspace {
     pub project_group: Option<String>,
 }
 
+/// A workspace on another machine, added by hand under it in the sidebar's
+/// Machines: a folder there that lists that machine's sessions running in
+/// it and starts new ones there. It has no tabs of its own.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedMachineWorkspace {
+    /// The machine's key (its fingerprint) in the machine list.
+    pub machine: String,
+    pub name: String,
+    /// The folder as that machine spells it: absolute, forward slashes.
+    pub root: String,
+    #[serde(default = "shown")]
+    pub sidebar_expanded: bool,
+}
+
 /// How a workspace's badge looks: an icon in place of its initials, and a
 /// theme color in place of the one its name picks. Either can be left unset.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -359,6 +373,9 @@ pub struct SavedState {
     pub collapsed_project_groups: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_groups: Vec<ProjectGroupStyle>,
+    /// Workspaces added by hand on other machines, in their sidebar order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machine_workspaces: Vec<SavedMachineWorkspace>,
 }
 
 // Read both spellings independently so a mixed-version file is not rejected
@@ -391,6 +408,8 @@ struct SavedStateOnDisk {
     collapsed_project_groups: Vec<String>,
     #[serde(default)]
     project_groups: Vec<ProjectGroupStyle>,
+    #[serde(default)]
+    machine_workspaces: Vec<SavedMachineWorkspace>,
 }
 
 impl From<SavedStateOnDisk> for SavedState {
@@ -412,6 +431,7 @@ impl From<SavedStateOnDisk> for SavedState {
             recent_folders: state.recent_folders,
             collapsed_project_groups: state.collapsed_project_groups,
             project_groups: state.project_groups,
+            machine_workspaces: state.machine_workspaces,
         }
     }
 }
@@ -441,6 +461,7 @@ impl Default for SavedState {
             recent_folders: Vec::new(),
             collapsed_project_groups: Vec::new(),
             project_groups: Vec::new(),
+            machine_workspaces: Vec::new(),
         }
     }
 }

@@ -754,6 +754,36 @@ mod tests {
         );
     }
 
+    /// Another machine's sessions list under the innermost of its own
+    /// workspaces holding their folder, its case and whole names counting;
+    /// one outside them all, or that doesn't say where it runs, stays in the
+    /// machine's own list.
+    #[test]
+    fn a_machine_session_lists_under_the_innermost_machine_workspace_holding_it() {
+        let roots = ["/a/b", "/a/b/c", "/srv"];
+        let sessions = [
+            ("inside", Some("/a/b/src")),
+            ("root", Some("/a/b")),
+            ("nested", Some("/a/b/c/d")),
+            ("sibling", Some("/a/bc")),
+            ("case", Some("/A/b/src")),
+            ("outside", Some("/tmp")),
+            ("unsaid", None),
+        ];
+        assert_eq!(
+            place_sessions(&sessions, &[], &roots, false),
+            [
+                Placement::Workspace(0),
+                Placement::Workspace(0),
+                Placement::Workspace(1),
+                Placement::Elsewhere,
+                Placement::Elsewhere,
+                Placement::Elsewhere,
+                Placement::Elsewhere,
+            ]
+        );
+    }
+
     #[test]
     fn closing_its_tab_leaves_the_session_detached_where_it_can_be_stopped() {
         let sessions = [("a", Some("/code/app")), ("b", None)];

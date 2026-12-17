@@ -714,6 +714,8 @@ pub struct Workspace {
     group_logos: badge::GroupLogos,
     /// The inline rename field of a project group being renamed.
     group_rename: Option<menu::GroupRename>,
+    /// Workspaces added by hand on other machines; saved with the others.
+    machine_spaces: sidebars::MachineSpaces,
     /// gentle-stream, behind the title bar's ♪ button.
     music: Entity<Music>,
     /// Simulators and emulators, docked at the right or floating.
@@ -937,6 +939,7 @@ impl Workspace {
             group_logos: badge::GroupLogos::restored(&saved.project_groups),
             project_group_styles: saved.project_groups,
             group_rename: None,
+            machine_spaces: sidebars::MachineSpaces::restored(saved.machine_workspaces),
             music,
             devices,
             focus: cx.focus_handle(),

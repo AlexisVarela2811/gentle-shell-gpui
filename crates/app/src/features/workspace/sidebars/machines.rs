@@ -200,7 +200,17 @@ impl Workspace {
                 .border_l_1()
                 .border_color(ui::border().opacity(0.6))
                 .gap_px();
-            if sessions.is_empty() && !has_terminals && connection == MachineState::Connected {
+            // Its workspaces first, each with the sessions inside it.
+            let named = (query.as_str(), found(&saved.name));
+            let (spaces, sessions) =
+                self.machine_space_rows(ix, &saved, &connection, sessions, named, cx);
+            let has_spaces = !spaces.is_empty();
+            guide = guide.children(spaces);
+            if sessions.is_empty()
+                && !has_terminals
+                && !has_spaces
+                && connection == MachineState::Connected
+            {
                 guide = guide.child(
                     Self::quiet_row(
                         language::text(cx, "workspace.sidebar.no_sessions"),
@@ -514,6 +524,7 @@ impl Workspace {
         };
         let can_start = *connection == MachineState::Connected;
         let fingerprint = saved.fingerprint.clone();
+        let machine_name = saved.name.clone();
         h_flex()
             .id(("sidebar-machine", ix))
             .role(Role::Button)
@@ -661,6 +672,12 @@ impl Workspace {
                                                 },
                                             ),
                                         )
+                                        .item(Self::add_machine_space_item(
+                                            weak.clone(),
+                                            fingerprint.clone(),
+                                            machine_name.clone(),
+                                            cx,
+                                        ))
                                 })
                                 .on_open_change(|open, window, cx| {
                                     crate::features::browser::popover_open(
@@ -814,7 +831,7 @@ impl Workspace {
     /// stopped). A click shows that tab, or opens one; its × ends the
     /// session on that machine. One of this machine's, detached (`folder`:
     /// where it runs), shows it has no tab.
-    fn remote_session_row(
+    pub(super) fn remote_session_row(
         &self,
         key: String,
         at: SessionRef,
@@ -865,8 +882,10 @@ impl Workspace {
         }
         .into();
         let (machine, session) = (at.machine.clone(), at.session.clone());
+        let selector = format!("sidebar-remote-session-{key}");
         h_flex()
             .id(SharedString::from(format!("sidebar-remote-session-{key}")))
+            .debug_selector(move || selector.clone())
             .role(Role::Button)
             .aria_label(title.clone())
             .aria_toggled(shown.into())

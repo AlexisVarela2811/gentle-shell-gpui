@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use super::store::{load_from, save_to};
 use super::{
-    Badge, BadgeColor, BadgeIcon, ProjectGroupStyle, SavedPane, SavedState, SavedTab,
-    SavedWorkspace, TabLayout, TabStamps, VERSION,
+    Badge, BadgeColor, BadgeIcon, ProjectGroupStyle, SavedMachineWorkspace, SavedPane, SavedState,
+    SavedTab, SavedWorkspace, TabLayout, TabStamps, VERSION,
 };
 use crate::shared::pane::{PaneKind, PaneTree, SplitAxis};
 
@@ -90,6 +90,7 @@ fn sample() -> SavedState {
         recent_folders: vec![PathBuf::from("/tmp/deleted"), PathBuf::from("/tmp/project")],
         collapsed_project_groups: Vec::new(),
         project_groups: Vec::new(),
+        machine_workspaces: Vec::new(),
     }
 }
 
@@ -112,6 +113,53 @@ fn recent_folders_are_optional() {
     assert_eq!(old.workspaces, state.workspaces);
     let empty = serde_json::to_value(SavedState::default()).unwrap();
     assert!(empty.get("recent_folders").is_none());
+}
+
+/// Workspaces on another machine round-trip in order, each with its machine,
+/// name, folder as that machine spells it and fold; a file from before them
+/// loads with none and keeps its workspaces, and an empty list stays out of
+/// the file.
+#[test]
+fn machine_workspaces_are_optional() {
+    let mut state = sample();
+    state.machine_workspaces = vec![
+        SavedMachineWorkspace {
+            machine: "SHA256:wsl".into(),
+            name: "app".into(),
+            root: "/home/me/code/app".into(),
+            sidebar_expanded: true,
+        },
+        SavedMachineWorkspace {
+            machine: "SHA256:box".into(),
+            name: "site".into(),
+            root: "C:/Work/Site".into(),
+            sidebar_expanded: false,
+        },
+    ];
+    let json = serde_json::to_value(&state).unwrap();
+    assert_eq!(
+        json["machine_workspaces"],
+        serde_json::json!([
+            {"machine": "SHA256:wsl", "name": "app", "root": "/home/me/code/app", "sidebar_expanded": true},
+            {"machine": "SHA256:box", "name": "site", "root": "C:/Work/Site", "sidebar_expanded": false},
+        ])
+    );
+    let back: SavedState = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(back, state);
+    // A machine workspace saved without its fold shows expanded.
+    let unfolded: SavedMachineWorkspace = serde_json::from_value(
+        serde_json::json!({"machine": "SHA256:wsl", "name": "app", "root": "/a"}),
+    )
+    .unwrap();
+    assert!(unfolded.sidebar_expanded);
+    let mut legacy = json;
+    legacy.as_object_mut().unwrap().remove("machine_workspaces");
+    let old: SavedState = serde_json::from_value(legacy).unwrap();
+    assert!(old.machine_workspaces.is_empty());
+    assert_eq!(old.workspaces, state.workspaces);
+    let empty = serde_json::to_value(sample()).unwrap();
+    assert!(empty.get("machine_workspaces").is_none());
+    assert!(SavedState::default().machine_workspaces.is_empty());
 }
 
 /// An icon or color saved by a newer build reads as unset, keeping the rest

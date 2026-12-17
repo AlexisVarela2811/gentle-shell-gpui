@@ -561,6 +561,7 @@ mod tests {
                     project_group_styles: Vec::new(),
                     group_logos: Default::default(),
                     group_rename: None,
+                    machine_spaces: Default::default(),
                     music: cx.new(|cx| Music::new(window, cx)),
                     devices: cx.new(DevicePanel::new),
                     focus: cx.focus_handle(),

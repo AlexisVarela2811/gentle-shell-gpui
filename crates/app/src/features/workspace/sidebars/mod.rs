@@ -13,11 +13,13 @@ mod accordion;
 mod bots;
 mod compact;
 mod keys;
+mod machine_spaces;
 mod machines;
 mod parts;
 
 pub use keys::bind_keys;
 pub(super) use keys::{TabList, TabListKind};
+pub(super) use machine_spaces::MachineSpaces;
 
 /// One tab as the sidebar draws it.
 #[derive(Clone)]

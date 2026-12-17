@@ -102,6 +102,8 @@ Each project's badge shows its initials or an icon you choose, in a color from t
 
 ---
 
+With another machine added (Configuration → Remote access), the vertical sidebar lists it under **Machines**, with its sessions. Its **+** → **Add workspace…** opens the folder picker on that machine and adds the folder as a workspace under it, named after the folder: it stays there with no session and while the machine is unreachable, its own **+** starts a session there in that folder, and the machine's sessions running inside it list under it (the innermost, when they nest), the rest under the machine as before. Click it to fold its sessions; right-click it to **Rename** it or **Remove from the sidebar**, which only forgets it here: no file there changes and no session stops. Machine workspaces are saved with the others.
+
 ### `gsd` and the folder explorer (⌘O) — Open any folder, fast
 
 `gsd` in a terminal opens the folder you're in as a workspace, like `gs` opens Gentle Shell there; `gsd <folder>` opens that folder. To add a tab instead, type `gsd t` for a terminal or `gsd a` for an agent. Both use the current folder’s workspace, creating it with just that tab if needed. They start Desktop if it isn’t running and wait until the tab opens, so your shell receives any error. To open a folder literally named `t`, `a`, or `workspace`, use `gsd ./t`, `gsd ./a`, or `gsd ./workspace`.

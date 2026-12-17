@@ -1,0 +1,823 @@
+//! Workspaces on another machine, added by hand under its row in Machines:
+//! a folder there whose `+` starts a session in it, and under which that
+//! machine's sessions running inside it list (the innermost one, when they
+//! nest). They stay while they hold no session and while the machine is
+//! away; removing one only forgets it here.
+
+use super::parts::ROW;
+use super::*;
+use crate::features::explorer::{ExplorerEvent, ExplorerView};
+use crate::features::remote::{self, MachineState, SavedMachine, SessionRef};
+use crate::features::workspaces::{SavedMachineWorkspace, unique_name};
+use gentle_core::remote_machines::{self as machines, Placement, SessionStatus};
+
+/// A machine's session as Machines lists it: its id, title and status.
+pub(super) type Listed = (String, String, Option<SessionStatus>);
+
+/// The workspaces on other machines, in their sidebar order, and the one
+/// being renamed.
+#[derive(Default)]
+pub(in super::super) struct MachineSpaces {
+    pub list: Vec<SavedMachineWorkspace>,
+    rename: Option<Rename>,
+}
+
+/// The inline name field of a machine workspace being renamed.
+struct Rename {
+    machine: String,
+    root: String,
+    input: Entity<InputState>,
+    _subscription: Subscription,
+}
+
+/// A folder as its machine spells it, without a trailing slash (`/` stays).
+fn folder(root: &str) -> &str {
+    match root.trim_end_matches('/') {
+        "" => &root[..root.len().min(1)],
+        trimmed => trimmed,
+    }
+}
+
+impl MachineSpaces {
+    pub fn restored(list: Vec<SavedMachineWorkspace>) -> Self {
+        Self { list, rename: None }
+    }
+
+    /// Add `root` on `machine`, named after its last folder and unique
+    /// among that machine's workspaces. A folder already added there adds
+    /// nothing: false.
+    pub fn add(&mut self, machine: &str, root: &str) -> bool {
+        let root = folder(root.trim());
+        if root.is_empty() || self.position(machine, root).is_some() {
+            return false;
+        }
+        let base = root.rsplit('/').next().unwrap_or_default();
+        let name = unique_name(self.names(machine, None), base);
+        self.list.push(SavedMachineWorkspace {
+            machine: machine.to_owned(),
+            name,
+            root: root.to_owned(),
+            sidebar_expanded: true,
+        });
+        true
+    }
+
+    /// Forget the workspace at `root` on `machine`; its folder and
+    /// sessions stay as they are.
+    pub fn remove(&mut self, machine: &str, root: &str) -> bool {
+        let before = self.list.len();
+        self.list
+            .retain(|space| !(space.machine == machine && space.root == root));
+        self.list.len() != before
+    }
+
+    /// Call the workspace at `root` on `machine` `name`, kept unique among
+    /// that machine's others. An empty name changes nothing.
+    pub fn rename(&mut self, machine: &str, root: &str, name: &str) -> bool {
+        let name = name.trim();
+        let Some(index) = self.position(machine, root) else {
+            return false;
+        };
+        if name.is_empty() || self.list[index].name == name {
+            return false;
+        }
+        let name = unique_name(self.names(machine, Some(index)), name);
+        self.list[index].name = name;
+        true
+    }
+
+    fn position(&self, machine: &str, root: &str) -> Option<usize> {
+        self.list
+            .iter()
+            .position(|space| space.machine == machine && space.root == root)
+    }
+
+    /// The names of `machine`'s workspaces but the one at `except`.
+    fn names<'a>(
+        &'a self,
+        machine: &'a str,
+        except: Option<usize>,
+    ) -> impl Iterator<Item = &'a str> + Clone + 'a {
+        self.list
+            .iter()
+            .enumerate()
+            .filter(move |(index, space)| space.machine == machine && Some(*index) != except)
+            .map(|(_, space)| space.name.as_str())
+    }
+}
+
+impl Workspace {
+    /// The "Add workspace…" item of a connected machine's `+` menu: pick a
+    /// folder there.
+    pub(super) fn add_machine_space_item(
+        weak: WeakEntity<Self>,
+        machine: String,
+        name: String,
+        cx: &App,
+    ) -> PopupMenuItem {
+        let label = language::text(cx, "workspace.machines.add_workspace");
+        let detail = language::text(cx, "workspace.machines.add_workspace_detail");
+        PopupMenuItem::element(move |_, _| {
+            super::super::view::menu_row(IconName::FolderPlus, label.clone(), detail.clone(), None)
+        })
+        .on_click(move |_, window, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.pick_machine_space(machine.clone(), name.clone(), window, cx)
+            });
+        })
+    }
+
+    /// The explorer on `machine`, to pick a folder there as a workspace.
+    fn pick_machine_space(
+        &mut self,
+        machine: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view =
+            cx.new(|cx| ExplorerView::remote(machine.clone(), name, None, window, cx).picking());
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            move |this, _, event: &ExplorerEvent, window, cx| match event {
+                ExplorerEvent::Pick(picked) => {
+                    this.close_overlay(window, cx);
+                    let root = crate::features::explorer::remote_path(picked);
+                    this.add_machine_space(&machine, &root, cx);
+                }
+                ExplorerEvent::Close => this.close_overlay(window, cx),
+                _ => {}
+            },
+        );
+        self.show_overlay(Overlay::Explorer(view), subscription, window, cx);
+    }
+
+    /// Add `root` on `machine` as a workspace, once.
+    pub(super) fn add_machine_space(&mut self, machine: &str, root: &str, cx: &mut Context<Self>) {
+        if self.machine_spaces.add(machine, root) {
+            self.schedule_save(cx);
+            cx.notify();
+        }
+    }
+
+    fn remove_machine_space(&mut self, machine: &str, root: &str, cx: &mut Context<Self>) {
+        if self.machine_spaces.remove(machine, root) {
+            self.schedule_save(cx);
+            cx.notify();
+        }
+    }
+
+    fn toggle_machine_space(&mut self, machine: &str, root: &str, cx: &mut Context<Self>) {
+        if let Some(index) = self.machine_spaces.position(machine, root) {
+            let space = &mut self.machine_spaces.list[index];
+            space.sidebar_expanded = !space.sidebar_expanded;
+            self.schedule_save(cx);
+            cx.notify();
+        }
+    }
+
+    /// Under machine `saved` (row `ix`), its workspaces, each with the
+    /// `sessions` running inside its folder, and the sessions none holds,
+    /// for the machine's own list. While searching (`query`, and the
+    /// machine's name doesn't match: `!named`), a workspace shows when its
+    /// name or one of its sessions matches.
+    pub(super) fn machine_space_rows(
+        &self,
+        ix: usize,
+        saved: &SavedMachine,
+        connection: &MachineState,
+        sessions: Vec<Listed>,
+        (query, named): (&str, bool),
+        cx: &mut Context<Self>,
+    ) -> (Vec<AnyElement>, Vec<Listed>) {
+        let spaces: Vec<SavedMachineWorkspace> = self
+            .machine_spaces
+            .list
+            .iter()
+            .filter(|space| space.machine == saved.fingerprint)
+            .cloned()
+            .collect();
+        if spaces.is_empty() {
+            return (Vec::new(), sessions);
+        }
+        let placed = self.place_in_machine_spaces(&saved.fingerprint, &spaces, &sessions, cx);
+        let mut nested: Vec<Vec<Listed>> = vec![Vec::new(); spaces.len()];
+        let mut flat = Vec::new();
+        for (session, placement) in sessions.into_iter().zip(placed) {
+            match placement {
+                Placement::Workspace(index) => nested[index].push(session),
+                _ => flat.push(session),
+            }
+        }
+        let connected = *connection == MachineState::Connected;
+        let rows = spaces
+            .into_iter()
+            .zip(nested)
+            .enumerate()
+            .filter(|(_, (space, inside))| {
+                query.is_empty()
+                    || named
+                    || !inside.is_empty()
+                    || space.name.to_lowercase().contains(query)
+            })
+            .map(|(w, (space, inside))| {
+                self.machine_space_row(ix, w, saved, space, inside, connected, cx)
+            })
+            .collect();
+        (rows, flat)
+    }
+
+    /// Where each of `machine`'s `sessions` lists among its workspaces
+    /// `spaces`: under the innermost one whose folder holds the session's.
+    /// A remote machine's folders compare with their case.
+    fn place_in_machine_spaces(
+        &self,
+        machine: &str,
+        spaces: &[SavedMachineWorkspace],
+        sessions: &[Listed],
+        cx: &App,
+    ) -> Vec<Placement> {
+        let listed = remote::get(cx).and_then(|state| {
+            state
+                .machines()
+                .iter()
+                .find(|entry| entry.saved.fingerprint == machine)
+        });
+        let cwd = |id: &str| {
+            listed?
+                .sessions
+                .iter()
+                .find(|info| info.id == id)?
+                .cwd
+                .as_deref()
+        };
+        let sessions: Vec<(&str, Option<&str>)> = sessions
+            .iter()
+            .map(|(id, _, _)| (id.as_str(), cwd(id)))
+            .collect();
+        let roots: Vec<&str> = spaces.iter().map(|space| space.root.as_str()).collect();
+        machines::place_sessions(&sessions, &[], &roots, false)
+    }
+
+    /// A machine workspace as a 26 px row, like a local one's: chevron,
+    /// icon, name and session count, and while its machine is connected a
+    /// `+` that starts a session in its folder. A click folds it; a right
+    /// click opens its menu (Rename, Remove). Its sessions follow, unless
+    /// folded.
+    #[allow(clippy::too_many_arguments)]
+    fn machine_space_row(
+        &self,
+        ix: usize,
+        w: usize,
+        saved: &SavedMachine,
+        space: SavedMachineWorkspace,
+        inside: Vec<Listed>,
+        connected: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let open = space.sidebar_expanded;
+        let renaming = self
+            .machine_spaces
+            .rename
+            .as_ref()
+            .is_some_and(|rename| rename.machine == space.machine && rename.root == space.root);
+        let tip: SharedString = format!("{} · {}", space.name, space.root).into();
+        let fold_label =
+            language::text(cx, "workspace.machines.toggle_sessions").replace("{}", &space.name);
+        let (machine, root) = (space.machine.clone(), space.root.clone());
+        let row = h_flex()
+            .id(SharedString::from(format!("machine-workspace-{ix}-{w}")))
+            .role(Role::Button)
+            .aria_label(fold_label)
+            .aria_expanded(open)
+            .debug_selector(move || format!("machine-workspace-{ix}-{w}"))
+            .flex_none()
+            .w_full()
+            .h(rems(ROW / 16.))
+            .pl(rems(4. / 16.))
+            .pr_2()
+            .gap_1p5()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|d| d.bg(ui::surface_hover()))
+            .when(!self.popups_open(), |d| {
+                d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            })
+            .when(!renaming, |d| {
+                let (machine, root) = (machine.clone(), root.clone());
+                d.on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.toggle_machine_space(&machine, &root, cx)
+                    }),
+                )
+            })
+            .on_mouse_down(MouseButton::Right, {
+                let (machine, root) = (machine.clone(), root.clone());
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_machine_space_menu(&machine, &root, event.position, window, cx);
+                })
+            })
+            .child(
+                h_flex().flex_none().h(rems(ROW / 16.)).px_1().child(
+                    Icon::new(if open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .xsmall()
+                    .text_color(ui::faint()),
+                ),
+            )
+            .child(Icon::new(IconName::Folder).xsmall().text_color(ui::muted()))
+            .map(|d| {
+                if renaming {
+                    d.child(self.machine_space_rename_input(cx))
+                } else {
+                    d.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(rems(ui::SIDEBAR_TEXT_SIZE / 16.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ui::muted())
+                            .child(space.name.clone()),
+                    )
+                }
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(ui::mono())
+                    .text_size(ui::code_rems(ui::SIDEBAR_METADATA_SIZE))
+                    .text_color(ui::faint())
+                    .child(inside.len().to_string()),
+            )
+            .when(connected, |d| {
+                let new_label = language::text(cx, "workspace.machines.workspace_new_session");
+                let tip = new_label.clone();
+                let (machine, root) = (machine.clone(), root.clone());
+                d.child(
+                    h_flex()
+                        .id(SharedString::from(format!(
+                            "machine-workspace-new-session-{ix}-{w}"
+                        )))
+                        .role(Role::Button)
+                        .aria_label(new_label)
+                        .debug_selector(move || format!("machine-workspace-new-session-{ix}-{w}"))
+                        .flex_none()
+                        .size(rems(22. / 16.))
+                        .justify_center()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(ui::surface_hover()))
+                        .when(!self.popups_open(), |d| {
+                            d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            cx.stop_propagation();
+                            if let Err(why) = remote::open_session(&machine, &root, cx) {
+                                window.push_notification(Notification::warning(why), cx);
+                            }
+                        }))
+                        .child(Icon::new(IconName::Plus).xsmall().text_color(ui::muted()))
+                        .test_support(),
+                )
+            })
+            .test_support();
+        let mut guide = v_flex()
+            .flex_none()
+            .ml(rems(10. / 16.))
+            .pl(rems(4. / 16.))
+            .border_l_1()
+            .border_color(ui::border().opacity(0.6))
+            .gap_px();
+        if open {
+            for (n, (id, title, status)) in inside.into_iter().enumerate() {
+                let at = SessionRef {
+                    machine: saved.fingerprint.clone(),
+                    machine_name: saved.name.clone(),
+                    session: id,
+                    title,
+                };
+                guide = guide.child(self.remote_session_row(
+                    format!("{ix}-w{w}-{n}"),
+                    at,
+                    status,
+                    None,
+                    cx,
+                ));
+            }
+        }
+        v_flex().gap_px().child(row).child(guide).into_any_element()
+    }
+
+    /// The menu of the machine workspace at `root` on `machine`.
+    fn open_machine_space_menu(
+        &mut self,
+        machine: &str,
+        root: &str,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.entity().downgrade();
+        let (machine, root) = (machine.to_owned(), root.to_owned());
+        self.open_owned_menu(
+            "machine-workspace-menu",
+            position,
+            move |menu, window, cx| {
+                let (rename, remove) = (weak.clone(), weak);
+                let (rename_at, remove_at) = ((machine.clone(), root.clone()), (machine, root));
+                menu.min_w(rems(220. / 16.).to_pixels(window.rem_size()))
+                    .item(
+                        PopupMenuItem::new(language::text(cx, "workspace.menu.rename"))
+                            .icon(Icon::new(IconName::Pencil))
+                            .on_click(move |_, window, cx| {
+                                let _ = rename.update(cx, |this, cx| {
+                                    this.start_machine_space_rename(
+                                        &rename_at.0,
+                                        &rename_at.1,
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(language::text(
+                            cx,
+                            "workspace.machines.workspace_remove",
+                        ))
+                        .icon(Icon::new(IconName::X))
+                        .on_click(move |_, _, cx| {
+                            let _ = remove.update(cx, |this, cx| {
+                                this.remove_machine_space(&remove_at.0, &remove_at.1, cx)
+                            });
+                        }),
+                    )
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn start_machine_space_rename(
+        &mut self,
+        machine: &str,
+        root: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.machine_spaces.position(machine, root) else {
+            return;
+        };
+        self.finish_machine_space_rename(false, window, cx);
+        let name = self.machine_spaces.list[index].name.clone();
+        let len = name.len();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
+        let subscription = cx.subscribe_in(
+            &input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                    this.finish_machine_space_rename(true, window, cx)
+                }
+                _ => {}
+            },
+        );
+        input.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_selected_range(0..len, cx);
+        });
+        self.machine_spaces.rename = Some(Rename {
+            machine: machine.to_owned(),
+            root: root.to_owned(),
+            input,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    fn cancel_machine_space_rename(
+        &mut self,
+        _: &Escape,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_machine_space_rename(false, window, cx);
+    }
+
+    /// Close the name field; with `commit`, a non-empty name applies.
+    fn finish_machine_space_rename(
+        &mut self,
+        commit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rename) = self.machine_spaces.rename.take() else {
+            return;
+        };
+        let focused = rename.input.focus_handle(cx).is_focused(window);
+        let name = rename.input.read(cx).value().to_string();
+        cx.notify();
+        if focused {
+            self.focus_active(window, cx);
+        }
+        if commit
+            && self
+                .machine_spaces
+                .rename(&rename.machine, &rename.root, &name)
+        {
+            self.schedule_save(cx);
+        }
+    }
+
+    fn machine_space_rename_input(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(rename) = self.machine_spaces.rename.as_ref() else {
+            return div().into_any_element();
+        };
+        div()
+            .flex_1()
+            .min_w_0()
+            .h(rems(20. / 16.))
+            .px_1()
+            .rounded_md()
+            .bg(ui::well())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_action(cx.listener(Self::cancel_machine_space_rename))
+            .child(Input::new(&rename.input).appearance(false).xsmall())
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::MachineSpaces;
+
+    /// A folder is named after its last folder, unique on its machine (not
+    /// across machines); the same folder twice on one machine adds nothing.
+    #[test]
+    fn adding_names_after_the_folder_and_keeps_each_folder_once() {
+        let mut spaces = MachineSpaces::default();
+        assert!(spaces.add("wsl", "/home/me/code/app"));
+        assert!(spaces.add("wsl", "/srv/app/"));
+        assert!(!spaces.add("wsl", "/home/me/code/app/"));
+        assert!(spaces.add("box", "/home/me/code/app"));
+        assert!(!spaces.add("box", "  "));
+        let listed: Vec<_> = spaces
+            .list
+            .iter()
+            .map(|s| (s.machine.as_str(), s.name.as_str(), s.root.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("wsl", "app", "/home/me/code/app"),
+                ("wsl", "app 2", "/srv/app"),
+                ("box", "app", "/home/me/code/app"),
+            ]
+        );
+        // The root folder itself keeps its slash.
+        assert!(spaces.add("wsl", "/"));
+        assert_eq!(spaces.list[3].root, "/");
+        assert!(spaces.list.iter().all(|s| s.sidebar_expanded));
+    }
+
+    /// Renaming keeps names unique on the machine and ignores an empty
+    /// name; removing forgets only that workspace.
+    #[test]
+    fn renaming_stays_unique_and_removing_forgets_only_that_one() {
+        let mut spaces = MachineSpaces::default();
+        spaces.add("wsl", "/a/app");
+        spaces.add("wsl", "/a/site");
+        spaces.add("box", "/a/web");
+        assert!(spaces.rename("wsl", "/a/site", "web"));
+        assert!(spaces.rename("wsl", "/a/app", "web"));
+        assert!(!spaces.rename("wsl", "/a/app", "  "));
+        assert!(!spaces.rename("wsl", "/a/missing", "x"));
+        let names: Vec<_> = spaces.list.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["web 2", "web", "web"]);
+        assert!(spaces.remove("wsl", "/a/app"));
+        assert!(!spaces.remove("wsl", "/a/app"));
+        let left: Vec<_> = spaces.list.iter().map(|s| s.root.as_str()).collect();
+        assert_eq!(left, ["/a/site", "/a/web"]);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use gpui_kit::{TestAppContext, VisualTestContext};
+    use pi_rpc::remote::relay::SessionInfo;
+
+    use super::super::super::render::tests::drawn_workspace;
+    use super::super::super::{Space, TabLayout, Workspace};
+    use super::{SavedMachine, remote};
+    use gentle_core::remote_machines::SshAddress;
+    use gpui_kit::Entity;
+
+    /// Remote access's files for a test, removed after.
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn listed(id: &str, cwd: Option<&str>) -> SessionInfo {
+        SessionInfo {
+            cwd: cwd.map(str::to_string),
+            ..SessionInfo::named(id, id)
+        }
+    }
+
+    /// A vertical sidebar with machine `box` connected and listing
+    /// `sessions`; what `box` is sent arrives on the receiver.
+    fn served(
+        cx: &mut TestAppContext,
+        name: &str,
+        sessions: Vec<SessionInfo>,
+    ) -> (
+        Entity<Workspace>,
+        VisualTestContext,
+        SavedMachine,
+        Scratch,
+        std::sync::mpsc::Receiver<serde_json::Value>,
+    ) {
+        use std::io::BufRead as _;
+
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-machine-spaces-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let (workspace, mut cx) =
+            drawn_workspace(cx, Space::new("app".into(), scratch.0.clone()), 1280., 1.);
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection =
+            pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Unix(ours), "box".into())
+                .unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(theirs).lines() {
+                let Ok(line) = line else { break };
+                if let Ok(message) = serde_json::from_str(&line) {
+                    let _ = sent.send(message);
+                }
+            }
+        });
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("ssh://me@box").unwrap());
+        let hello = pi_rpc::remote::plain::hello();
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        cx.update(|_, cx| {
+            remote::load(Some(store), Some(dir), false, cx);
+            remote::serve_machine(saved.clone(), connection, &hello, sessions, cx);
+            workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Vertical, cx));
+        });
+        (workspace, cx, saved, scratch, received)
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    /// A machine workspace lists under its machine even with no session;
+    /// a session running inside one lists under the innermost, and only
+    /// there; the rest stay in the machine's own list. Its `+` opens a
+    /// session in its folder there, and the saved state carries it.
+    #[gpui_kit::test]
+    fn a_machine_workspace_lists_the_sessions_inside_it_under_its_machine(cx: &mut TestAppContext) {
+        let sessions = vec![
+            listed("inside", Some("/srv/app/src")),
+            listed("deeper", Some("/srv/app/web/ui")),
+            listed("sibling", Some("/srv/apps")),
+            listed("unsaid", None),
+        ];
+        let (workspace, mut cx, saved, _scratch, received) = served(cx, "nest", sessions);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                for root in ["/srv/app", "/srv/app/web", "/srv/empty"] {
+                    ws.add_machine_space(&saved.fingerprint, root, cx);
+                }
+                // The same folder again adds nothing.
+                ws.add_machine_space(&saved.fingerprint, "/srv/app/", cx);
+            })
+        });
+        draw(&mut cx);
+        for row in [
+            "machine-workspace-0-0",
+            "machine-workspace-0-1",
+            // No session there: listed all the same.
+            "machine-workspace-0-2",
+            "sidebar-remote-session-0-w0-0",
+            "sidebar-remote-session-0-w1-0",
+            // The machine's own list: the sibling folder and the unsaid one.
+            "sidebar-remote-session-0-0",
+            "sidebar-remote-session-0-1",
+        ] {
+            assert!(cx.debug_bounds(row).is_some(), "{row} isn't drawn");
+        }
+        for row in [
+            "machine-workspace-0-3",
+            "sidebar-remote-session-0-w0-1",
+            "sidebar-remote-session-0-2",
+            "machine-no-sessions",
+        ] {
+            assert!(cx.debug_bounds(row).is_none(), "{row} is drawn");
+        }
+        let nested = cx.debug_bounds("sidebar-remote-session-0-w0-0").unwrap();
+        let space = cx.debug_bounds("machine-workspace-0-0").unwrap();
+        let next = cx.debug_bounds("machine-workspace-0-1").unwrap();
+        assert!(space.origin.y < nested.origin.y && nested.origin.y < next.origin.y);
+
+        // Its +: a session in that folder, on that machine.
+        let plus = cx
+            .debug_bounds("machine-workspace-new-session-0-1")
+            .unwrap()
+            .center();
+        cx.simulate_click(plus, gpui_kit::Modifiers::none());
+        draw(&mut cx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let open = loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let message = received.recv_timeout(left).expect("no open was sent");
+            if message["type"] == "open" {
+                break message;
+            }
+        };
+        assert_eq!(open["cwd"], "/srv/app/web");
+
+        let saved_spaces = workspace.read_with(&cx, |ws, cx| ws.snapshot(cx).machine_workspaces);
+        let roots: Vec<_> = saved_spaces
+            .iter()
+            .map(|space| {
+                (
+                    space.machine.as_str(),
+                    space.name.as_str(),
+                    space.root.as_str(),
+                )
+            })
+            .collect();
+        let machine = saved.fingerprint.as_str();
+        assert_eq!(
+            roots,
+            [
+                (machine, "app", "/srv/app"),
+                (machine, "web", "/srv/app/web"),
+                (machine, "empty", "/srv/empty"),
+            ]
+        );
+
+        // Folded, its sessions hide; removed, they go back to the machine.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.toggle_machine_space(&saved.fingerprint, "/srv/app/web", cx);
+            })
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds("sidebar-remote-session-0-w1-0").is_none());
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.remove_machine_space(&saved.fingerprint, "/srv/app", cx);
+                ws.remove_machine_space(&saved.fingerprint, "/srv/app/web", cx);
+            })
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds("sidebar-remote-session-0-3").is_some());
+        assert!(cx.debug_bounds("machine-workspace-0-0").is_some());
+        assert!(cx.debug_bounds("machine-workspace-0-1").is_none());
+    }
+
+    /// A machine with no workspace of its own lists its sessions flat, in
+    /// its server's order, as before.
+    #[gpui_kit::test]
+    fn a_machine_without_workspaces_lists_its_sessions_flat(cx: &mut TestAppContext) {
+        let sessions = vec![
+            listed("one", Some("/srv/app")),
+            listed("two", Some("/srv/other")),
+            listed("three", None),
+        ];
+        let (_workspace, mut cx, _saved, _scratch, _received) = served(cx, "flat", sessions);
+        draw(&mut cx);
+        let rows: Vec<_> = [
+            "sidebar-remote-session-0-0",
+            "sidebar-remote-session-0-1",
+            "sidebar-remote-session-0-2",
+        ]
+        .into_iter()
+        .map(|row| cx.debug_bounds(row).expect(row).origin.y)
+        .collect();
+        assert!(rows.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(cx.debug_bounds("sidebar-remote-session-0-3").is_none());
+        assert!(cx.debug_bounds("machine-workspace-0-0").is_none());
+    }
+}
