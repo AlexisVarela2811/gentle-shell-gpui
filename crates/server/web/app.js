@@ -1537,8 +1537,22 @@ export function conversation(machineId, sessionId) {
     h('main', {}, tx, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
   );
   tx.append(h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading the conversation…'));
+  // Where the reader left the transcript: at its end (c.stick) or `gap` px
+  // above it, measured while it was `height` px tall.
+  let gap = 0;
+  let height = 0;
+  let resizedAt = -Infinity; // when the transcript's box last changed size
+  let touchedAt = -Infinity; // when the reader last put a finger, wheel or key on it
+  const fromEnd = () => tx.scrollHeight - tx.scrollTop - tx.clientHeight;
   const follow = () => {
     if (c.stick) tx.scrollTop = tx.scrollHeight;
+    else if (tx.clientHeight === height) gap = fromEnd(); // new lines below the reader
+  };
+  // Back where the reader was after the box changed size: at the end, or as
+  // far above it as before.
+  const hold = () => {
+    height = tx.clientHeight;
+    tx.scrollTop = c.stick ? tx.scrollHeight : tx.scrollHeight - tx.clientHeight - gap;
   };
   function reveal(first, last = first) {
     const viewport = tx.getBoundingClientRect();
@@ -1548,14 +1562,27 @@ export function conversation(machineId, sessionId) {
       ? top - viewport.top : Math.max(0, bottom - viewport.bottom);
     if (!delta) return;
     tx.scrollTop += delta;
-    c.stick = tx.scrollHeight - tx.scrollTop - tx.clientHeight < 80;
+    gap = fromEnd();
+    c.stick = gap < 80;
+  }
+  // A scroll the reader made moves the stick; one the resize made does not:
+  // while the keyboard slides, iOS clamps and resets the transcript's scroll
+  // (to its very start, #1338), and reading that as the reader scrolling up
+  // would stop it following its end. Such a scroll puts the transcript back.
+  for (const name of ['touchstart', 'wheel', 'pointerdown', 'keydown']) {
+    tx.addEventListener(name, () => { touchedAt = Date.now(); }, { passive: true });
   }
   tx.addEventListener('scroll', () => {
-    c.stick = tx.scrollHeight - tx.scrollTop - tx.clientHeight < 80;
+    const settling = Date.now() - resizedAt < 500 && touchedAt < resizedAt;
+    if (tx.clientHeight !== height || settling) return hold();
+    height = tx.clientHeight;
+    gap = fromEnd();
+    c.stick = gap < 80;
   });
-  // A question card, the keyboard or a new line resizing the transcript.
+  // A question card, the keyboard or the composer growing resizes the transcript.
   const resized = new ResizeObserver(() => {
-    follow();
+    resizedAt = Date.now();
+    hold();
     edge();
   });
   resized.observe(tx);
@@ -3835,9 +3862,40 @@ async function pushTest() {
   return 'The push service took it: it should arrive in a few seconds.';
 }
 
+// iOS ignores `interactive-widget=resizes-content`: the keyboard leaves the
+// page 100dvh tall and scrolls it up to show the composer, taking the header
+// and the top of the conversation off the screen (#1338). While the visible
+// viewport is much shorter than it has been at this width, the keyboard is
+// open: the page takes that height (`html.keyboard`, --vvh) and goes back to
+// the top. A shorter drop is the status bar's, not a keyboard; a new width is
+// the phone turning. Without visualViewport it does nothing.
+export function fitKeyboard(win = globalThis.window) {
+  const vv = win?.visualViewport;
+  if (!vv) return;
+  const root = win.document.documentElement;
+  let width = 0;
+  let tallest = 0;
+  const fit = () => {
+    if (win.innerWidth !== width) {
+      width = win.innerWidth;
+      tallest = 0;
+    }
+    tallest = Math.max(tallest, vv.height);
+    const open = tallest - vv.height > 150;
+    root.classList.toggle('keyboard', open);
+    if (open) root.style.setProperty('--vvh', `${vv.height}px`);
+    else root.style.removeProperty('--vvh');
+    if (win.scrollY || vv.offsetTop) win.scrollTo(0, 0);
+  };
+  vv.addEventListener('resize', fit);
+  vv.addEventListener('scroll', fit);
+  fit();
+}
+
 // ---------------------------------------------------------------------------
 
 function boot() {
+  fitKeyboard();
   events = openEvents();
   for (const name of ['online', 'focus']) window.addEventListener(name, reviveAll);
   document.addEventListener('visibilitychange', () => {

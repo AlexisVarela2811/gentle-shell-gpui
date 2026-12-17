@@ -176,6 +176,70 @@ test('only the lists scroll: the page stays put and the keyboard resizes the lay
   }
 });
 
+// #1338: on the iOS home screen 100% stops short of the screen's bottom, so the
+// page is 100dvh tall and the shell and the full sheet take the page's height.
+test('the shell is exactly as tall as the page that clips it', () => {
+  assert.match(rule('html'), /height: 100%; height: 100dvh/);
+  assert.match(rule('.app'), /height: 100%/);
+  assert.doesNotMatch(rule('.app'), /[dsl]?vh/);
+  assert.match(rule('.sheet-back.full .sheet'), /height: 100%/);
+  assert.doesNotMatch(rule('.sheet-back.full .sheet'), /[dsl]?vh/);
+});
+
+// #1338: iOS ignores resizes-content, so with the keyboard open the page takes
+// the visible viewport's height instead of shifting the header off the top.
+test('with the keyboard open the page fits above it and stays at the top', () => {
+  assert.match(rule('html.keyboard'), /height: var\(--vvh\)/);
+  assert.match(rule('html.keyboard body'), /height: var\(--vvh\)/);
+  assert.match(rule('html.keyboard .app'), /padding-bottom: 0/);
+
+  const listeners = {};
+  const props = new Map();
+  const classes = new Set();
+  const scrolls = [];
+  const vv = { height: 852, offsetTop: 0, addEventListener: (name, fn) => { listeners[name] = fn; } };
+  const win = {
+    innerWidth: 393,
+    scrollY: 0,
+    visualViewport: vv,
+    scrollTo: (x, y) => { scrolls.push([x, y]); win.scrollY = y; },
+    document: { documentElement: {
+      style: { setProperty: (k, v) => props.set(k, v), removeProperty: (k) => props.delete(k) },
+      classList: { toggle: (k, on) => (on ? classes.add(k) : classes.delete(k)) },
+    } },
+  };
+  app.fitKeyboard(win);
+  assert.equal(classes.has('keyboard'), false);
+  assert.equal(props.has('--vvh'), false);
+  // The status bar's height is not a keyboard: the page keeps its 100dvh.
+  vv.height = 793;
+  listeners.resize();
+  assert.equal(classes.has('keyboard'), false);
+  // The keyboard opens and iOS scrolls the page to reveal the composer.
+  vv.height = 500;
+  win.scrollY = 300;
+  listeners.resize();
+  assert.equal(classes.has('keyboard'), true);
+  assert.equal(props.get('--vvh'), '500px');
+  assert.deepEqual(scrolls.at(-1), [0, 0]);
+  vv.offsetTop = 40;
+  listeners.scroll();
+  assert.deepEqual(scrolls.at(-1), [0, 0]);
+  vv.offsetTop = 0;
+  // It closes.
+  vv.height = 852;
+  listeners.resize();
+  assert.equal(classes.has('keyboard'), false);
+  assert.equal(props.has('--vvh'), false);
+  // Turning the phone is not a keyboard either.
+  win.innerWidth = 852;
+  vv.height = 393;
+  listeners.resize();
+  assert.equal(classes.has('keyboard'), false);
+  // No visualViewport: nothing to do.
+  assert.doesNotThrow(() => app.fitKeyboard({}));
+});
+
 test('toolLine gives each tool call one short line: name, subject and result', () => {
   const lines = (n) => Array.from({ length: n }, (_, i) => `line ${i}`).join('\n');
   assert.deepEqual(
@@ -1549,6 +1613,55 @@ test('opening transcript disclosures reveals only their content; closing does no
   detail.bounds = { top: 300, bottom: 500 };
   await tool.click();
   assert.equal(tx.scrollTop, 862, 'already visible output does not move the transcript');
+});
+
+// #1338: the keyboard resizes the transcript and iOS resets its scroll on the
+// way; that is not the reader scrolling up, so it stays at the end (or as far
+// above it as the reader left it).
+test('the keyboard opening or closing keeps the transcript where the reader left it', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
+  const env = page(t, [studio([{ id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' }])]);
+  let resize = () => {};
+  globalThis.ResizeObserver = class { constructor(fn) { resize = fn; } observe() {} disconnect() {} };
+  const view = app.conversation('m', 's8');
+  env.leaves.push(() => view.leave());
+  env.sources.find((s) => s.url.startsWith('api/session')).fire('snapshot', { messages: turn, state: { isStreaming: true }, questions: [] });
+  await settle();
+  const tx = ofClass(env.root, 'tx')[0];
+  let top = 0;
+  Object.assign(tx, { scrollHeight: 3000, clientHeight: 700 });
+  Object.defineProperty(tx, 'scrollTop', {
+    get: () => top,
+    set: (v) => { top = Math.max(0, Math.min(v, tx.scrollHeight - tx.clientHeight)); },
+  });
+  resize();
+  assert.equal(tx.scrollTop, 2300, 'it starts at the end');
+  t.mock.timers.tick(1000);
+  // The keyboard opens: the transcript shrinks and iOS resets its scroll
+  // before the resize is observed, and again once it is.
+  tx.clientHeight = 400;
+  top = 0;
+  await tx.fire('scroll');
+  resize();
+  assert.equal(tx.scrollTop, 2600, 'back at the end above the keyboard');
+  top = 0;
+  await tx.fire('scroll');
+  assert.equal(tx.scrollTop, 2600, 'a reset while the keyboard settles is not the reader');
+  // The reader scrolls up 600 px from the end, then the keyboard closes.
+  t.mock.timers.tick(1000);
+  await tx.fire('touchstart');
+  tx.scrollTop = 2000;
+  await tx.fire('scroll');
+  tx.clientHeight = 700;
+  resize();
+  assert.equal(tx.scrollTop, 1700, 'still 600 px above the end');
+  // A scroll the reader makes right after a resize is theirs.
+  await tx.fire('touchstart');
+  tx.scrollTop = 2300;
+  await tx.fire('scroll');
+  tx.clientHeight = 400;
+  resize();
+  assert.equal(tx.scrollTop, 2600, 'they went back to the end, so it follows it');
 });
 
 test('one action in the composer: Stop while the agent works and nothing is typed, Send otherwise', async (t) => {
