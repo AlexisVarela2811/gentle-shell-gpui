@@ -8494,6 +8494,42 @@ fn a_stopped_tab_shows_twelve_agent_stderr_lines_and_the_reason(cx: &mut TestApp
     assert_eq!(body, expected);
 }
 
+/// Restarting a stopped tab clears the previous run's stderr, so its next
+/// stop card shows only the new run's lines.
+#[gpui::test]
+fn restarting_a_tab_clears_the_previous_runs_stderr(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        cx.set_global(super::InertTestBackend(Default::default()));
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [
+                Incoming::Stderr("first run line".into()),
+                Incoming::Stderr("second run line".into()),
+                Incoming::Exited(Some(7)),
+            ],
+            window,
+            cx,
+        );
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.restart_stopped(window, cx);
+    });
+    view.read_with(cx, |view, _| assert!(view.backend.stderr.is_empty()));
+
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([Incoming::Exited(Some(3))], window, cx);
+    });
+    let (_, body) = view
+        .read_with(cx, |view, cx| view.stopped_card_text(cx))
+        .expect("the card is drawn");
+    assert_eq!(body, "Exit code 3.\n");
+    assert!(!body.contains("run line"), "{body}");
+}
+
 /// A snapshot onto a tab that already shows its conversation (a remote tab
 /// brought up to date after it fell behind, or after a reconnect) continues
 /// that view: the scroll, the cards and code opened, and the composer's
