@@ -1754,14 +1754,16 @@ impl SessionView {
             )
         };
         // A card never squeezes its label or its value: it keeps the width
-        // the wider of the two needs on one line (capped at the narrowest
-        // row, so a long model id still truncates inside the pane) and moves
-        // to the next line of its row instead.
+        // the wider of the two needs on one line, borders included (capped at
+        // the narrowest row, so a long model id still truncates inside the
+        // pane), and moves to the next line of its row instead.
         let stat = |label: String, value: String| {
             let label = label.to_uppercase();
             ui::card()
                 .flex_1()
-                .min_w(rems(stat_width(&label, &value, 24.) / 16.))
+                .min_w(rems(
+                    stat_width(&label, &value, 26., ui::code_scale()) / 16.,
+                ))
                 .px_3()
                 .py_2()
                 .gap_0p5()
