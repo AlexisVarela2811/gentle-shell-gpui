@@ -4627,6 +4627,125 @@ mod tests {
         );
     }
 
+    /// A server whose session `id` holds a stopped agent that wrote `lines`
+    /// and exited with `code`.
+    fn stopped_agent_server(name: &str, id: &str, lines: &[String], code: i32) -> Arc<Server> {
+        #[cfg(unix)]
+        let server = test_server(name, None);
+        #[cfg(not(unix))]
+        let server = test_server(name);
+        server.restore_hibernated(
+            &Saved {
+                id: id.into(),
+                title: id.into(),
+                cwd: String::new(),
+                session_file: None,
+                launch: None,
+                bot_id: None,
+                hibernated: true,
+            },
+            PathBuf::new(),
+            None,
+        );
+        let (send, incoming) = async_channel::unbounded();
+        for line in lines {
+            send.try_send(Incoming::Stderr(line.clone())).unwrap();
+        }
+        send.try_send(Incoming::Exited(Some(code))).unwrap();
+        drop(send);
+        server.follow(id, 0, &incoming);
+        server
+    }
+
+    #[test]
+    fn a_stopped_agents_stderr_reaches_only_clients_that_may_run_programs() {
+        let lines = vec!["first line".to_string(), "second line".to_string()];
+        let server = stopped_agent_server("stop-details-via", "work", &lines, 3);
+        let reason = "that session's agent stopped: the agent exited with code 3";
+        for (via, expected) in [
+            (
+                Via::Local,
+                json!({
+                    "type": "error",
+                    "session": "work",
+                    "message": reason,
+                    "exitCode": 3,
+                    "stderr": lines.clone(),
+                }),
+            ),
+            (
+                Via::Tailnet { owner: false },
+                json!({
+                    "type": "error",
+                    "session": "work",
+                    "message": reason,
+                    "exitCode": 3,
+                }),
+            ),
+        ] {
+            let (client, _, task) = join(&server, via);
+            client.send(&wire::attach("work")).unwrap();
+            let reply = plain::first_message(&client, HELLO_DEADLINE).unwrap();
+            assert_eq!(reply, expected, "{via:?}");
+            if via == Via::Local {
+                assert_eq!(reply["stderr"], json!(lines));
+            } else {
+                assert!(reply.get("stderr").is_none(), "{via:?}: {reply}");
+            }
+            drop(client);
+            task.join().unwrap();
+        }
+        // A client whose via can no longer be resolved gets the code, no
+        // lines.
+        assert_eq!(
+            server.stop_details_for(u64::MAX, "work"),
+            (Some(3), Vec::new())
+        );
+    }
+
+    #[test]
+    fn a_long_and_busy_stderr_tail_reaches_the_owner_bounded() {
+        let lines: Vec<String> = (0..20)
+            .map(|i| format!("{i:02}{}", "x".repeat(998)))
+            .collect();
+        let server = stopped_agent_server("stop-details-tail", "work", &lines, 3);
+        let (client, _, task) = join(&server, Via::Local);
+        client.send(&wire::attach("work")).unwrap();
+        let reply = plain::first_message(&client, HELLO_DEADLINE).unwrap();
+        let stderr = reply["stderr"].as_array().expect("owner sees stderr");
+        assert!(!stderr.is_empty());
+        assert!(stderr.len() <= 12, "{} lines", stderr.len());
+        assert!(
+            stderr.iter().all(|line| line
+                .as_str()
+                .is_some_and(|line| line.chars().count() <= 240)),
+            "{stderr:?}"
+        );
+        drop(client);
+        task.join().unwrap();
+    }
+
+    #[test]
+    fn stopped_details_builders_leave_absent_fields_out() {
+        let empty: &[String] = &[];
+        let plain_detached = wire::detached("work", "the server stopped");
+        let details = wire::detached_with_details("work", "the server stopped", None, empty);
+        assert_eq!(details, plain_detached);
+        assert_eq!(
+            serde_json::to_vec(&details).unwrap(),
+            serde_json::to_vec(&plain_detached).unwrap()
+        );
+        let attach = wire::attach("work");
+        let reason = "that session's agent stopped: the agent exited with code 3";
+        let plain_error = wire::error(&attach, reason);
+        let details = wire::error_with_details(&attach, reason, None, empty);
+        assert_eq!(details, plain_error);
+        assert_eq!(
+            serde_json::to_vec(&details).unwrap(),
+            serde_json::to_vec(&plain_error).unwrap()
+        );
+    }
+
     #[test]
     fn git_owner_is_only_on_the_desktop_servers_child() {
         let mut env = vec![("EXISTING".into(), "kept".into())];
@@ -5069,6 +5188,20 @@ mod tests {
         let (peer, accepted) = std::os::unix::net::UnixStream::pair().unwrap();
         let client = Connection::plain(Stream::Unix(peer), "test".into()).unwrap();
         let accepted = Connection::plain(Stream::Unix(accepted), "test".into()).unwrap();
+        let server = server.clone();
+        let task = std::thread::spawn(move || server.admit(accepted, via, None));
+        let hello = plain::greet(&client, HELLO_DEADLINE).unwrap().unwrap();
+        (client, hello, task)
+    }
+
+    /// [`join`] over a loopback TCP pair where there are no Unix sockets.
+    #[cfg(not(unix))]
+    fn join(server: &Arc<Server>, via: Via) -> (Connection, Value, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        let client = Connection::plain(Stream::Tcp(peer), "test".into()).unwrap();
+        let accepted = Connection::plain(Stream::Tcp(accepted), "test".into()).unwrap();
         let server = server.clone();
         let task = std::thread::spawn(move || server.admit(accepted, via, None));
         let hello = plain::greet(&client, HELLO_DEADLINE).unwrap().unwrap();
