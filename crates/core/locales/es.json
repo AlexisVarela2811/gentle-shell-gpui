@@ -2433,7 +2433,7 @@
   "workspace.machines.session_open": "{}\nÁbrela como pestaña; su agente sigue ejecutándose allí",
   "workspace.machines.session_end": "Terminar \"{title}\" en {machine}: su agente se detiene",
   "workspace.machines.add_workspace": "Agregar workspace…",
-  "workspace.machines.add_workspace_detail": "Elige una carpeta en esta máquina",
+  "workspace.machines.add_workspace_detail": "Elige una carpeta en {}",
   "workspace.machines.workspace_new_session": "Sesión nueva en esta carpeta",
   "workspace.machines.workspace_remove": "Quitar de la barra lateral",
   "workspace.machines.toggle_sessions": "Mostrar u ocultar las sesiones de \"{}\"",

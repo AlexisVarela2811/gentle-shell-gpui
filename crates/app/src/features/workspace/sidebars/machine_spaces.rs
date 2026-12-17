@@ -2,14 +2,17 @@
 //! a folder there whose `+` starts a session in it, and under which that
 //! machine's sessions running inside it list (the innermost one, when they
 //! nest). They stay while they hold no session and while the machine is
-//! away; removing one only forgets it here.
+//! away; removing one only forgets it here, as does removing its machine.
+//! They reorder within their machine (Move up / Move down, or a drag).
 
 use super::parts::ROW;
 use super::*;
 use crate::features::explorer::{ExplorerEvent, ExplorerView};
 use crate::features::remote::{self, MachineState, SavedMachine, SessionRef};
 use crate::features::workspaces::{SavedMachineWorkspace, unique_name};
+use gentle_core::paths;
 use gentle_core::remote_machines::{self as machines, Placement, SessionStatus};
+use gentle_core::workspaces::reorder_workspaces;
 
 /// A machine's session as Machines lists it: its id, title and status.
 pub(super) type Listed = (String, String, Option<SessionStatus>);
@@ -30,12 +33,28 @@ struct Rename {
     _subscription: Subscription,
 }
 
-/// A folder as its machine spells it, without a trailing slash (`/` stays).
-fn folder(root: &str) -> &str {
-    match root.trim_end_matches('/') {
-        "" => &root[..root.len().min(1)],
-        trimmed => trimmed,
-    }
+/// What picking a folder as a machine workspace did.
+#[derive(Debug, PartialEq, Eq)]
+pub(in super::super) enum Added {
+    /// A new workspace, last among its machine's.
+    New,
+    /// The folder already was one there: unfolded, so it shows.
+    Existing,
+    /// Not an absolute folder (a literal `~`, a relative path): nothing.
+    Refused,
+}
+
+/// Folders on another machine compare with their case, whatever its system
+/// (as its own list of sessions shows them).
+const MACHINE_FOLDERS_IGNORE_CASE: bool = false;
+
+/// Dragged by a machine workspace's row: dropped on another of the same
+/// machine, it moves there.
+#[derive(Clone)]
+struct MachineSpaceDrag {
+    machine: String,
+    root: String,
+    name: SharedString,
 }
 
 impl MachineSpaces {
@@ -43,22 +62,93 @@ impl MachineSpaces {
         Self { list, rename: None }
     }
 
-    /// Add `root` on `machine`, named after its last folder and unique
-    /// among that machine's workspaces. A folder already added there adds
-    /// nothing: false.
-    pub fn add(&mut self, machine: &str, root: &str) -> bool {
-        let root = folder(root.trim());
-        if root.is_empty() || self.position(machine, root).is_some() {
-            return false;
+    /// Add `root` on `machine`, spelled as [`paths::absolute_folder`] does,
+    /// named after its last folder ([`paths::folder_name`]) and unique
+    /// among that machine's workspaces.
+    pub fn add(&mut self, machine: &str, root: &str) -> Added {
+        let Some(root) = paths::absolute_folder(root) else {
+            return Added::Refused;
+        };
+        if let Some(index) = self.position(machine, &root) {
+            self.list[index].sidebar_expanded = true;
+            return Added::Existing;
         }
-        let base = root.rsplit('/').next().unwrap_or_default();
-        let name = unique_name(self.names(machine, None), base);
+        let name = unique_name(self.names(machine, None), paths::folder_name(&root));
         self.list.push(SavedMachineWorkspace {
             machine: machine.to_owned(),
             name,
-            root: root.to_owned(),
+            root,
             sidebar_expanded: true,
         });
+        Added::New
+    }
+
+    /// Forget the workspaces of every machine `gone` says was forgotten.
+    pub fn forget_machines(&mut self, gone: impl Fn(&str) -> bool) -> bool {
+        let before = self.list.len();
+        self.list.retain(|space| !gone(&space.machine));
+        self.list.len() != before
+    }
+
+    /// One of `machine`'s workspaces is named so that `found` matches it.
+    pub fn named_on(&self, machine: &str, found: impl Fn(&str) -> bool) -> bool {
+        self.list
+            .iter()
+            .any(|space| space.machine == machine && found(&space.name))
+    }
+
+    /// Where the workspace at `root` sits among `machine`'s, and how many
+    /// that machine has.
+    fn place(&self, machine: &str, root: &str) -> Option<(usize, usize)> {
+        let roots: Vec<&str> = self
+            .list
+            .iter()
+            .filter(|space| space.machine == machine)
+            .map(|space| space.root.as_str())
+            .collect();
+        Some((roots.iter().position(|at| *at == root)?, roots.len()))
+    }
+
+    /// Move the workspace at `root` on `machine` one place up (or down,
+    /// `down`) among that machine's; at either end, nothing.
+    pub fn step(&mut self, machine: &str, root: &str, down: bool) -> bool {
+        let Some((at, count)) = self.place(machine, root) else {
+            return false;
+        };
+        match (down, at) {
+            (false, 0) => false,
+            (true, at) if at + 1 >= count => false,
+            (false, at) => self.reorder(machine, at, at - 1),
+            (true, at) => self.reorder(machine, at, at + 1),
+        }
+    }
+
+    /// Move the workspace at `root` on `machine` to where the one at
+    /// `onto` sits there; one of another machine's moves nothing.
+    pub fn move_onto(&mut self, machine: &str, root: &str, onto: &str) -> bool {
+        match (self.place(machine, root), self.place(machine, onto)) {
+            (Some((from, _)), Some((to, _))) => self.reorder(machine, from, to),
+            _ => false,
+        }
+    }
+
+    /// `machine`'s workspaces reordered, `from` to `to` among them
+    /// ([`reorder_workspaces`]), in the places the list gives them: the
+    /// other machines' stay where they are.
+    fn reorder(&mut self, machine: &str, from: usize, to: usize) -> bool {
+        if from == to {
+            return false;
+        }
+        let slots: Vec<usize> = (0..self.list.len())
+            .filter(|&index| self.list[index].machine == machine)
+            .collect();
+        let spaces: Vec<SavedMachineWorkspace> = slots
+            .iter()
+            .map(|&index| self.list[index].clone())
+            .collect();
+        for (slot, old) in slots.iter().zip(reorder_workspaces(slots.len(), from, to)) {
+            self.list[*slot] = spaces[old].clone();
+        }
         true
     }
 
@@ -116,7 +206,8 @@ impl Workspace {
         cx: &App,
     ) -> PopupMenuItem {
         let label = language::text(cx, "workspace.machines.add_workspace");
-        let detail = language::text(cx, "workspace.machines.add_workspace_detail");
+        let detail =
+            language::text(cx, "workspace.machines.add_workspace_detail").replace("{}", &name);
         PopupMenuItem::element(move |_, _| {
             super::super::view::menu_row(IconName::FolderPlus, label.clone(), detail.clone(), None)
         })
@@ -153,9 +244,56 @@ impl Workspace {
         self.show_overlay(Overlay::Explorer(view), subscription, window, cx);
     }
 
-    /// Add `root` on `machine` as a workspace, once.
+    /// Add `root` on `machine` as a workspace, once: picked again, the one
+    /// there unfolds.
     pub(super) fn add_machine_space(&mut self, machine: &str, root: &str, cx: &mut Context<Self>) {
-        if self.machine_spaces.add(machine, root) {
+        if self.machine_spaces.add(machine, root) != Added::Refused {
+            self.schedule_save(cx);
+            cx.notify();
+        }
+    }
+
+    /// Follow Remote access for machines removed from the list, to forget
+    /// their workspaces.
+    pub(in super::super) fn follow_machine_removals(cx: &mut Context<Self>) -> Subscription {
+        cx.observe_global::<remote::Remote>(|this, cx| this.forget_removed_machine_spaces(cx))
+    }
+
+    /// Forget the workspaces of the machines forgotten from the list; those
+    /// of one merely disconnected, or not read yet, stay.
+    fn forget_removed_machine_spaces(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = remote::get(cx) else {
+            return;
+        };
+        if self
+            .machine_spaces
+            .forget_machines(|machine| state.forgot_machine(machine))
+        {
+            self.schedule_save(cx);
+            cx.notify();
+        }
+    }
+
+    /// Move the workspace at `root` on `machine` one place up or down.
+    fn step_machine_space(
+        &mut self,
+        machine: &str,
+        root: &str,
+        down: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.machine_spaces.step(machine, root, down) {
+            self.schedule_save(cx);
+            cx.notify();
+        }
+    }
+
+    /// A machine workspace dropped on another of the same machine's rows.
+    fn drop_machine_space(&mut self, drag: &MachineSpaceDrag, onto: &str, cx: &mut Context<Self>) {
+        if self
+            .machine_spaces
+            .move_onto(&drag.machine, &drag.root, onto)
+        {
             self.schedule_save(cx);
             cx.notify();
         }
@@ -180,15 +318,15 @@ impl Workspace {
     /// Under machine `saved` (row `ix`), its workspaces, each with the
     /// `sessions` running inside its folder, and the sessions none holds,
     /// for the machine's own list. While searching (`query`, and the
-    /// machine's name doesn't match: `!named`), a workspace shows when its
-    /// name or one of its sessions matches.
+    /// machine's name doesn't match: `!machine_found`), a workspace shows
+    /// when its name or one of its sessions matches.
     pub(super) fn machine_space_rows(
         &self,
         ix: usize,
         saved: &SavedMachine,
         connection: &MachineState,
         sessions: Vec<Listed>,
-        (query, named): (&str, bool),
+        (query, machine_found): (&str, bool),
         cx: &mut Context<Self>,
     ) -> (Vec<AnyElement>, Vec<Listed>) {
         let spaces: Vec<SavedMachineWorkspace> = self
@@ -217,7 +355,7 @@ impl Workspace {
             .enumerate()
             .filter(|(_, (space, inside))| {
                 query.is_empty()
-                    || named
+                    || machine_found
                     || !inside.is_empty()
                     || space.name.to_lowercase().contains(query)
             })
@@ -257,7 +395,10 @@ impl Workspace {
             .map(|(id, _, _)| (id.as_str(), cwd(id)))
             .collect();
         let roots: Vec<&str> = spaces.iter().map(|space| space.root.as_str()).collect();
-        machines::place_sessions(&sessions, &[], &roots, false)
+        // None counts as held by a tab: another machine's sessions list
+        // under it whether a tab shows them or not (their row says which).
+        let held_by_tabs: &[&str] = &[];
+        machines::place_sessions(&sessions, held_by_tabs, &roots, MACHINE_FOLDERS_IGNORE_CASE)
     }
 
     /// A machine workspace as a 26 px row, like a local one's: chevron,
@@ -387,6 +528,27 @@ impl Workspace {
                         .test_support(),
                 )
             })
+            .on_drag(
+                MachineSpaceDrag {
+                    machine: machine.clone(),
+                    root: root.clone(),
+                    name: space.name.clone().into(),
+                },
+                |drag, _, _, cx| cx.new(|_| DragChip(drag.name.clone())),
+            )
+            .drag_over::<MachineSpaceDrag>({
+                let machine = machine.clone();
+                move |style, drag, _, _| {
+                    if drag.machine == machine {
+                        style.bg(ui::petal().opacity(0.18))
+                    } else {
+                        style
+                    }
+                }
+            })
+            .on_drop(cx.listener(move |this, drag: &MachineSpaceDrag, _, cx| {
+                this.drop_machine_space(drag, &root, cx);
+            }))
             .test_support();
         let mut guide = v_flex()
             .flex_none()
@@ -425,13 +587,18 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let weak = cx.entity().downgrade();
+        let (can_up, can_down) = self
+            .machine_spaces
+            .place(machine, root)
+            .map_or((false, false), |(at, count)| (at > 0, at + 1 < count));
         let (machine, root) = (machine.to_owned(), root.to_owned());
         self.open_owned_menu(
             "machine-workspace-menu",
             position,
             move |menu, window, cx| {
-                let (rename, remove) = (weak.clone(), weak);
+                let (rename, remove, up, down) = (weak.clone(), weak.clone(), weak.clone(), weak);
                 let (rename_at, remove_at) = ((machine.clone(), root.clone()), (machine, root));
+                let (up_at, down_at) = (rename_at.clone(), rename_at.clone());
                 menu.min_w(rems(220. / 16.).to_pixels(window.rem_size()))
                     .item(
                         PopupMenuItem::new(language::text(cx, "workspace.menu.rename"))
@@ -444,6 +611,26 @@ impl Workspace {
                                         window,
                                         cx,
                                     )
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(language::text(cx, "workspace.tabs.move_up"))
+                            .icon(Icon::new(IconName::ArrowUp))
+                            .disabled(!can_up)
+                            .on_click(move |_, _, cx| {
+                                let _ = up.update(cx, |this, cx| {
+                                    this.step_machine_space(&up_at.0, &up_at.1, false, cx)
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(language::text(cx, "workspace.tabs.move_down"))
+                            .icon(Icon::new(IconName::ArrowDown))
+                            .disabled(!can_down)
+                            .on_click(move |_, _, cx| {
+                                let _ = down.update(cx, |this, cx| {
+                                    this.step_machine_space(&down_at.0, &down_at.1, true, cx)
                                 });
                             }),
                     )
@@ -557,18 +744,26 @@ impl Workspace {
 
 #[cfg(test)]
 mod list_tests {
-    use super::MachineSpaces;
+    use super::{Added, MachineSpaces};
+
+    fn roots(spaces: &MachineSpaces) -> Vec<(&str, &str)> {
+        spaces
+            .list
+            .iter()
+            .map(|s| (s.machine.as_str(), s.root.as_str()))
+            .collect()
+    }
 
     /// A folder is named after its last folder, unique on its machine (not
     /// across machines); the same folder twice on one machine adds nothing.
     #[test]
     fn adding_names_after_the_folder_and_keeps_each_folder_once() {
         let mut spaces = MachineSpaces::default();
-        assert!(spaces.add("wsl", "/home/me/code/app"));
-        assert!(spaces.add("wsl", "/srv/app/"));
-        assert!(!spaces.add("wsl", "/home/me/code/app/"));
-        assert!(spaces.add("box", "/home/me/code/app"));
-        assert!(!spaces.add("box", "  "));
+        assert_eq!(spaces.add("wsl", "/home/me/code/app"), Added::New);
+        assert_eq!(spaces.add("wsl", "/srv/app/"), Added::New);
+        assert_eq!(spaces.add("wsl", "/home/me/code/app/"), Added::Existing);
+        assert_eq!(spaces.add("box", "/home/me/code/app"), Added::New);
+        assert_eq!(spaces.add("box", "  "), Added::Refused);
         let listed: Vec<_> = spaces
             .list
             .iter()
@@ -583,7 +778,7 @@ mod list_tests {
             ]
         );
         // The root folder itself keeps its slash.
-        assert!(spaces.add("wsl", "/"));
+        assert_eq!(spaces.add("wsl", "/"), Added::New);
         assert_eq!(spaces.list[3].root, "/");
         assert!(spaces.list.iter().all(|s| s.sidebar_expanded));
     }
@@ -606,6 +801,117 @@ mod list_tests {
         assert!(!spaces.remove("wsl", "/a/app"));
         let left: Vec<_> = spaces.list.iter().map(|s| s.root.as_str()).collect();
         assert_eq!(left, ["/a/site", "/a/web"]);
+    }
+
+    /// The same folder on two machines is two workspaces: removing one
+    /// leaves the other.
+    #[test]
+    fn removing_one_machine_leaves_the_same_folder_on_another() {
+        let mut spaces = MachineSpaces::default();
+        spaces.add("wsl", "/srv/app");
+        spaces.add("box", "/srv/app");
+        assert!(spaces.remove("wsl", "/srv/app"));
+        let left: Vec<_> = spaces
+            .list
+            .iter()
+            .map(|s| (s.machine.as_str(), s.root.as_str()))
+            .collect();
+        assert_eq!(left, [("box", "/srv/app")]);
+    }
+
+    /// The root folder is named after itself, not left nameless.
+    #[test]
+    fn the_root_folder_is_named_after_itself() {
+        let mut spaces = MachineSpaces::default();
+        spaces.add("wsl", "/");
+        spaces.add("win", r"C:\");
+        let named: Vec<_> = spaces
+            .list
+            .iter()
+            .map(|s| (s.name.as_str(), s.root.as_str()))
+            .collect();
+        assert_eq!(named, [("/", "/"), ("C:", "C:/")]);
+    }
+
+    /// A Windows server's folder is kept with forward slashes and named
+    /// after its last folder; spelled with either slash it is one folder.
+    #[test]
+    fn a_windows_folder_is_kept_with_forward_slashes() {
+        let mut spaces = MachineSpaces::default();
+        spaces.add("win", r"C:\work\app");
+        spaces.add("win", "C:/work/app/");
+        spaces.add("win", r"C:\work\app\");
+        let named: Vec<_> = spaces
+            .list
+            .iter()
+            .map(|s| (s.name.as_str(), s.root.as_str()))
+            .collect();
+        assert_eq!(named, [("app", "C:/work/app")]);
+    }
+
+    /// A folder that isn't absolute (a literal `~`, a relative path) adds
+    /// no workspace.
+    #[test]
+    fn a_folder_that_isnt_absolute_adds_nothing() {
+        let mut spaces = MachineSpaces::default();
+        for picked in ["~", "~/app", "app", ""] {
+            assert_eq!(spaces.add("wsl", picked), Added::Refused, "{picked}");
+        }
+        assert!(spaces.list.is_empty());
+    }
+
+    /// Removing a machine forgets its workspaces and no other machine's.
+    #[test]
+    fn forgetting_a_machine_drops_only_its_workspaces() {
+        let mut spaces = MachineSpaces::default();
+        spaces.add("wsl", "/srv/app");
+        spaces.add("box", "/srv/app");
+        spaces.add("wsl", "/srv/web");
+        assert!(spaces.forget_machines(|machine| machine == "wsl"));
+        assert!(!spaces.forget_machines(|machine| machine == "wsl"));
+        assert_eq!(roots(&spaces), [("box", "/srv/app")]);
+    }
+
+    /// Move up / Move down step within the workspace's machine, skipping
+    /// the other machines' and stopping at either end; those stay put.
+    #[test]
+    fn stepping_moves_within_its_machine() {
+        let mut spaces = MachineSpaces::default();
+        for (machine, root) in [("wsl", "/a"), ("box", "/x"), ("wsl", "/b"), ("wsl", "/c")] {
+            spaces.add(machine, root);
+        }
+        assert!(spaces.step("wsl", "/c", false));
+        assert_eq!(
+            roots(&spaces),
+            [("wsl", "/a"), ("box", "/x"), ("wsl", "/c"), ("wsl", "/b")]
+        );
+        assert!(spaces.step("wsl", "/a", true));
+        assert_eq!(
+            roots(&spaces),
+            [("wsl", "/c"), ("box", "/x"), ("wsl", "/a"), ("wsl", "/b")]
+        );
+        assert!(!spaces.step("wsl", "/c", false));
+        assert!(!spaces.step("wsl", "/b", true));
+        assert!(!spaces.step("box", "/x", true));
+        assert!(!spaces.step("wsl", "/missing", true));
+    }
+
+    /// Dropped on another of its machine's, a workspace takes its place;
+    /// on one of another machine's, or on itself, nothing moves.
+    #[test]
+    fn dropping_moves_onto_its_machines_workspace_only() {
+        let mut spaces = MachineSpaces::default();
+        for (machine, root) in [("wsl", "/a"), ("box", "/x"), ("wsl", "/b"), ("wsl", "/c")] {
+            spaces.add(machine, root);
+        }
+        assert!(spaces.move_onto("wsl", "/a", "/c"));
+        assert_eq!(
+            roots(&spaces),
+            [("wsl", "/b"), ("box", "/x"), ("wsl", "/c"), ("wsl", "/a")]
+        );
+        assert!(!spaces.move_onto("wsl", "/a", "/x"));
+        assert!(!spaces.move_onto("wsl", "/a", "/a"));
+        assert_eq!(spaces.list[3].name, "a");
     }
 }
 
@@ -795,6 +1101,168 @@ mod tests {
         assert!(cx.debug_bounds("sidebar-remote-session-0-3").is_some());
         assert!(cx.debug_bounds("machine-workspace-0-0").is_some());
         assert!(cx.debug_bounds("machine-workspace-0-1").is_none());
+    }
+
+    /// Removing a machine from the list forgets its workspaces, and only
+    /// its own: one of a machine not listed (not loaded yet, say) stays, as
+    /// do a listed machine's while it is merely disconnected.
+    #[gpui_kit::test]
+    fn removing_a_machine_forgets_its_workspaces(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, scratch, _received) = served(cx, "removed", Vec::new());
+        // Where the machine list is saved, for the removal to save it.
+        std::fs::create_dir_all(scratch.0.join("remote")).unwrap();
+        // As `Workspace::new` does; the test's workspace is built without it.
+        let _removals =
+            cx.update(|_, cx| workspace.update(cx, |_, cx| Workspace::follow_machine_removals(cx)));
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx);
+                ws.add_machine_space("not-loaded", "/srv/app", cx);
+            });
+            remote::set_machine_state(
+                &saved.fingerprint,
+                remote::MachineState::Unreachable("gone".into()),
+                cx,
+            );
+        });
+        draw(&mut cx);
+        let machines = |cx: &mut VisualTestContext| -> Vec<String> {
+            workspace.read_with(cx, |ws, cx| {
+                ws.snapshot(cx)
+                    .machine_workspaces
+                    .into_iter()
+                    .map(|space| space.machine)
+                    .collect()
+            })
+        };
+        assert_eq!(
+            machines(&mut cx),
+            [saved.fingerprint.clone(), "not-loaded".into()]
+        );
+        cx.update(|_, cx| remote::remove_machine(&saved.fingerprint, cx));
+        draw(&mut cx);
+        assert_eq!(machines(&mut cx), ["not-loaded".to_string()]);
+    }
+
+    /// While searching, a machine whose only match is one of its
+    /// workspaces' names still lists, with that workspace and not the
+    /// others; a workspace holding a matching session lists too.
+    #[gpui_kit::test]
+    fn searching_finds_a_machine_by_its_workspace(cx: &mut TestAppContext) {
+        let sessions = vec![listed("inside", Some("/srv/app/src"))];
+        let (workspace, mut cx, saved, _scratch, _received) = served(cx, "search", sessions);
+        let search = |query: &'static str, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.tab_search
+                        .update(cx, |state, cx| state.set_value(query, window, cx))
+                })
+            });
+            draw(cx);
+        };
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx);
+                ws.add_machine_space(&saved.fingerprint, "/srv/empty", cx);
+            })
+        });
+        search("EMPT", &mut cx);
+        assert!(cx.debug_bounds("sidebar-machine-0").is_some());
+        assert!(cx.debug_bounds("machine-workspace-0-1").is_some());
+        assert!(cx.debug_bounds("machine-workspace-0-0").is_none());
+        search("insi", &mut cx);
+        assert!(cx.debug_bounds("machine-workspace-0-0").is_some());
+        assert!(cx.debug_bounds("sidebar-remote-session-0-w0-0").is_some());
+        assert!(cx.debug_bounds("machine-workspace-0-1").is_none());
+        search("nothing-matches", &mut cx);
+        assert!(cx.debug_bounds("sidebar-machine-0").is_none());
+    }
+
+    /// A machine workspace's `+` shows only while its machine is
+    /// connected; the workspace itself stays.
+    #[gpui_kit::test]
+    fn the_plus_hides_while_the_machine_is_away(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _received) = served(cx, "away", Vec::new());
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx)
+            })
+        });
+        draw(&mut cx);
+        assert!(
+            cx.debug_bounds("machine-workspace-new-session-0-0")
+                .is_some()
+        );
+        cx.update(|_, cx| {
+            remote::set_machine_state(
+                &saved.fingerprint,
+                remote::MachineState::Unreachable("gone".into()),
+                cx,
+            );
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds("machine-workspace-0-0").is_some());
+        assert!(
+            cx.debug_bounds("machine-workspace-new-session-0-0")
+                .is_none()
+        );
+    }
+
+    /// Picking a folder that already is one of the machine's workspaces
+    /// adds nothing and unfolds that one, so it shows.
+    #[gpui_kit::test]
+    fn picking_an_added_folder_again_unfolds_it(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _received) = served(cx, "again", Vec::new());
+        let spaces = cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx);
+                ws.toggle_machine_space(&saved.fingerprint, "/srv/app", cx);
+                ws.add_machine_space(&saved.fingerprint, "/srv/app/", cx);
+                ws.machine_spaces.list.clone()
+            })
+        });
+        assert_eq!(spaces.len(), 1);
+        assert!(spaces[0].sidebar_expanded);
+    }
+
+    /// Renaming in place: Enter and leaving the field apply the name,
+    /// Escape puts the old one back.
+    #[gpui_kit::test]
+    fn renaming_applies_on_enter_or_blur_and_escape_cancels(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _received) = served(cx, "rename", Vec::new());
+        let machine = saved.fingerprint.clone();
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| ws.add_machine_space(&machine, "/srv/app", cx))
+        });
+        draw(&mut cx);
+        let type_name = |name: &'static str, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.start_machine_space_rename(&machine, "/srv/app", window, cx);
+                    let input = ws.machine_spaces.rename.as_ref().unwrap().input.clone();
+                    input.update(cx, |state, cx| state.set_value(name, window, cx));
+                })
+            });
+            draw(cx);
+        };
+        let name = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |ws, _| ws.machine_spaces.list[0].name.clone())
+        };
+        type_name("web", &mut cx);
+        cx.simulate_keystrokes("enter");
+        draw(&mut cx);
+        assert_eq!(name(&mut cx), "web");
+        type_name("site", &mut cx);
+        cx.simulate_keystrokes("escape");
+        draw(&mut cx);
+        assert_eq!(name(&mut cx), "web");
+        assert!(workspace.read_with(&cx, |ws, _| ws.machine_spaces.rename.is_none()));
+        // GPUI tells of a blur only in an active window.
+        cx.update(|window, _| window.activate_window());
+        type_name("docs", &mut cx);
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.focus.focus(window, cx)));
+        draw(&mut cx);
+        assert_eq!(name(&mut cx), "docs");
     }
 
     /// A machine with no workspace of its own lists its sessions flat, in

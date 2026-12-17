@@ -102,7 +102,11 @@ Each project's badge shows its initials or an icon you choose, in a color from t
 
 ---
 
-With another machine added (Configuration → Remote access), the vertical sidebar lists it under **Machines**, with its sessions. Its **+** → **Add workspace…** opens the folder picker on that machine and adds the folder as a workspace under it, named after the folder: it stays there with no session and while the machine is unreachable, its own **+** starts a session there in that folder, and the machine's sessions running inside it list under it (the innermost, when they nest), the rest under the machine as before. Click it to fold its sessions; right-click it to **Rename** it or **Remove from the sidebar**, which only forgets it here: no file there changes and no session stops. Machine workspaces are saved with the others.
+### Machine workspaces — Folders on another machine, in the sidebar
+
+With another machine added (Configuration → Remote access), the vertical sidebar lists it under **Machines**, with its sessions. Its **+** → **Add workspace…** opens the folder picker on that machine and adds the folder as a workspace under it, named after the folder (a folder that isn't absolute, such as `~`, adds none; one already added unfolds instead): it stays there with no session and while the machine is unreachable, its own **+** starts a session there in that folder, and the machine's sessions running inside it list under it (the innermost, when they nest), the rest under the machine as before. While searching, a machine shows when one of its workspaces' names matches. Click it to fold its sessions; drag it onto another of the same machine's, or right-click it for **Move up** / **Move down**, to reorder them; right-click it to **Rename** it or **Remove from the sidebar**, which only forgets it here: no file there changes and no session stops. Removing the machine from Remote access forgets its workspaces too. Machine workspaces are saved with the others, in their order.
+
+---
 
 ### `gsd` and the folder explorer (⌘O) — Open any folder, fast
 

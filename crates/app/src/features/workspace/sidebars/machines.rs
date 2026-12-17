@@ -129,6 +129,7 @@ impl Workspace {
                     .collect();
                 (named
                     || !sessions.is_empty()
+                    || self.machine_spaces.named_on(fingerprint, found)
                     || !matching_open.is_empty()
                     || !matching_detached.is_empty()
                     || machine
@@ -201,9 +202,9 @@ impl Workspace {
                 .border_color(ui::border().opacity(0.6))
                 .gap_px();
             // Its workspaces first, each with the sessions inside it.
-            let named = (query.as_str(), found(&saved.name));
+            let search = (query.as_str(), found(&saved.name));
             let (spaces, sessions) =
-                self.machine_space_rows(ix, &saved, &connection, sessions, named, cx);
+                self.machine_space_rows(ix, &saved, &connection, sessions, search, cx);
             let has_spaces = !spaces.is_empty();
             guide = guide.children(spaces);
             if sessions.is_empty()
@@ -884,7 +885,7 @@ impl Workspace {
         let (machine, session) = (at.machine.clone(), at.session.clone());
         let selector = format!("sidebar-remote-session-{key}");
         h_flex()
-            .id(SharedString::from(format!("sidebar-remote-session-{key}")))
+            .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
             .role(Role::Button)
             .aria_label(title.clone())

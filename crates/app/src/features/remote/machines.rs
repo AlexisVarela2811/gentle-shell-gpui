@@ -192,6 +192,9 @@ pub(super) struct Machines {
     first_host: Option<FirstHostAttempt>,
     /// Numbers `open` requests.
     opens: u64,
+    /// The machines forgotten while the app runs (removed here, or gone
+    /// from the host's list): what the app kept for them goes too.
+    pub(super) forgotten: Vec<String>,
     _adding: Task<()>,
 }
 
@@ -236,6 +239,7 @@ impl Machines {
             making: None,
             first_host: None,
             opens: 0,
+            forgotten: Vec::new(),
             _adding: Task::ready(()),
         };
         machines.host = machines
@@ -2460,6 +2464,7 @@ fn adopt(heard: Vec<Saved>, cx: &mut App) {
             for follower in machine.followers() {
                 follower.end(GONE.into());
             }
+            machines.forgotten.push(machine.saved.fingerprint.clone());
         }
     }
     machines.list.retain(listed);
@@ -3203,6 +3208,15 @@ pub(crate) fn serve_machine(
     cx.global_mut::<Remote>().machines.list.push(machine);
 }
 
+/// The machine whose key is `fingerprint` shows as `state`, whatever its
+/// connection does.
+#[cfg(test)]
+pub(crate) fn set_machine_state(fingerprint: &str, state: State, cx: &mut App) {
+    if let Some(machine) = machine(fingerprint, cx) {
+        machine.state = state;
+    }
+}
+
 /// The machine whose key is `fingerprint` loses its connection, and with
 /// `connection` has it back after its server's `hello`, read as the
 /// machine's own loop reads it until it ends.
@@ -3653,6 +3667,7 @@ pub fn remove(fingerprint: &str, cx: &mut App) {
             machines
                 .list
                 .retain(|machine| machine.saved.fingerprint != fingerprint);
+            machines.forgotten.push(fingerprint.to_owned());
         }
         Err(error) => machines.error = Some(error),
     }
