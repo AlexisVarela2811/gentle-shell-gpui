@@ -4073,25 +4073,19 @@ impl Server {
                     // The stderr reader may still hand over lines the agent
                     // wrote before it exited; take them until it closes,
                     // briefly in case something it left holds stderr open.
-                    let until = Instant::now() + Duration::from_millis(50);
-                    'drain: loop {
-                        while let Ok(item) = incoming.try_recv() {
-                            if let Incoming::Stderr(line) = item {
-                                eprintln!("session {id}: {line}");
-                                let mut state = self.state.lock().unwrap();
-                                if let Some(session) = state.live(id, generation) {
-                                    session.stderr_tail.push(&line);
-                                }
+                    let deadline = Instant::now() + Duration::from_millis(50);
+                    drain_stderr(
+                        incoming,
+                        deadline,
+                        || std::thread::sleep(Duration::from_millis(1)),
+                        |line| {
+                            eprintln!("session {id}: {line}");
+                            let mut state = self.state.lock().unwrap();
+                            if let Some(session) = state.live(id, generation) {
+                                session.stderr_tail.push(&line);
                             }
-                            if Instant::now() >= until {
-                                break 'drain;
-                            }
-                        }
-                        if incoming.is_closed() || Instant::now() >= until {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
+                        },
+                    );
                     break;
                 }
             }
@@ -4640,6 +4634,41 @@ impl Forwarder {
             std::thread::sleep(WAIT_STEP);
         }
         self.gate.send(&self.connection, &message)
+    }
+}
+
+/// Drain the stderr lines the reader still holds after the agent exited,
+/// stopping when its channel closes or `deadline` passes, so a stream that
+/// stays open never holds the exit past it.
+fn drain_stderr(
+    incoming: &async_channel::Receiver<Incoming>,
+    deadline: Instant,
+    mut wait: impl FnMut(),
+    mut on_line: impl FnMut(String),
+) {
+    loop {
+        match incoming.try_recv() {
+            Ok(Incoming::Stderr(line)) => {
+                on_line(line);
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            Ok(_) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            // Queued items always come before `Closed`; only a drained,
+            // sender-less channel ends the drain.
+            Err(async_channel::TryRecvError::Closed) => break,
+            Err(async_channel::TryRecvError::Empty) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                wait();
+            }
+        }
     }
 }
 
@@ -5243,6 +5272,64 @@ mod tests {
         assert_eq!(session.activity, Activity::Error);
         assert!(session.work.pending.is_empty());
         assert!(session.work.records.is_none());
+    }
+
+    #[test]
+    fn exit_drain_keeps_a_line_sent_before_the_channel_closes() {
+        let (send, incoming) = async_channel::unbounded();
+        let send = std::cell::RefCell::new(Some(send));
+        let waits = std::sync::atomic::AtomicUsize::new(0);
+        let mut lines = Vec::new();
+        drain_stderr(
+            &incoming,
+            Instant::now() + Duration::from_millis(50),
+            || {
+                waits.fetch_add(1, Ordering::Relaxed);
+                if let Some(send) = send.borrow_mut().take() {
+                    send.try_send(Incoming::Stderr("last words".into()))
+                        .unwrap();
+                    drop(send);
+                }
+            },
+            |line| lines.push(line),
+        );
+        assert_eq!(lines, vec!["last words".to_string()]);
+        assert_eq!(waits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn exit_drain_yields_every_queued_line_of_a_closed_channel() {
+        let (send, incoming) = async_channel::unbounded();
+        send.try_send(Incoming::Stderr("one".into())).unwrap();
+        send.try_send(Incoming::Stderr("two".into())).unwrap();
+        drop(send);
+        let waits = std::sync::atomic::AtomicUsize::new(0);
+        let mut lines = Vec::new();
+        drain_stderr(
+            &incoming,
+            Instant::now() + Duration::from_millis(50),
+            || {
+                waits.fetch_add(1, Ordering::Relaxed);
+            },
+            |line| lines.push(line),
+        );
+        assert_eq!(lines, vec!["one".to_string(), "two".to_string()]);
+        assert_eq!(waits.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn exit_drain_stops_at_its_deadline_while_the_channel_stays_open() {
+        let (_send, incoming) = async_channel::unbounded();
+        let mut lines = Vec::new();
+        let started = Instant::now();
+        drain_stderr(
+            &incoming,
+            started + Duration::from_millis(20),
+            || std::thread::sleep(Duration::from_millis(1)),
+            |line| lines.push(line),
+        );
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert!(lines.is_empty());
     }
 
     #[test]
