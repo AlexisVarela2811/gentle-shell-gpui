@@ -38,9 +38,10 @@ const AGENT_STOPPED: &str = "the session's agent stopped";
 /// applies what arrived within a time budget), so a long turn's burst of
 /// tool events never fills it while the tab keeps reading. Only a tab that
 /// stopped reading reaches it, and then it is brought up to date with a
-/// fresh snapshot instead ([`RemoteSession::resync`]). Two slots beyond it
-/// stay for a diagnostic and an exit.
-const TAB_BACKLOG: usize = 4096;
+/// fresh snapshot instead ([`RemoteSession::resync`]). Beyond it stay slots
+/// for a stopped tab's stderr tail ([`crate::stderr_tail::MAX_LINES`] lines),
+/// its reason line and its exit.
+pub(super) const TAB_BACKLOG: usize = 4096;
 
 /// A host's session followed from this computer.
 pub struct RemoteSession {
@@ -92,7 +93,8 @@ impl Link {
 impl RemoteSession {
     /// Follow the host's session `session`; the receiver gets what it sends.
     pub fn new(session: &str) -> (Arc<Self>, async_channel::Receiver<Incoming>) {
-        let (incoming, rx) = async_channel::bounded(TAB_BACKLOG + 2);
+        let (incoming, rx) =
+            async_channel::bounded(TAB_BACKLOG + 2 + crate::stderr_tail::MAX_LINES);
         let follower = Arc::new(Self {
             session: session.to_string(),
             state: Mutex::new(Link {
@@ -309,7 +311,8 @@ impl RemoteSession {
         link.following = false;
         link.disconnect();
         // Every producer holds the link lock. Only these terminal items
-        // use the reserved slots beyond the backlog.
+        // use the slots reserved beyond the backlog: at most `MAX_LINES`
+        // stderr lines, the reason and the exit.
         for line in stderr {
             let _ = self.incoming.try_send(Incoming::Stderr(line.clone()));
         }

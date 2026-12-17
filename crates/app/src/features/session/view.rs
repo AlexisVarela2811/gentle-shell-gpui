@@ -107,6 +107,9 @@ const NARROW: f32 = 520.;
 const TINY: f32 = 420.;
 /// The composer's widest width (rem-scaled, as `NARROW`).
 const COMPOSER_MAX: f32 = 720.;
+/// Stderr lines the stopped card shows: the agent's whole tail (12 lines)
+/// plus the reason line the remote relay appends after them.
+const STOPPED_CARD_STDERR_LINES: usize = 13;
 
 /// The space between the pane's sides and the composer: less in a narrow
 /// pane.
@@ -1193,7 +1196,7 @@ impl SessionView {
             .stderr
             .iter()
             .rev()
-            .take(12)
+            .take(STOPPED_CARD_STDERR_LINES)
             .rev()
             .cloned()
             .collect::<Vec<_>>()

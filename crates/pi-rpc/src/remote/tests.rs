@@ -1871,7 +1871,7 @@ mod remote_session {
         snapshot(&tab);
         // The tab reads neither the snapshot nor the warning before it falls
         // a backlog behind: the resync drops both.
-        let room = rx.capacity().expect("unbounded tab backlog") - 2;
+        let room = crate::remote::session::TAB_BACKLOG;
         for n in 0..room {
             tab.deliver(&relay::event("s", json!({"type":"message_update", "n":n})));
         }
@@ -1984,6 +1984,49 @@ mod remote_session {
     }
 
     #[test]
+    fn a_full_backlog_still_ends_the_tab_with_its_exit_code_and_stderr() {
+        let temp = TempDir::new("session-full-stop-details");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        snapshot(&tab);
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
+        let backlog = crate::remote::session::TAB_BACKLOG;
+        for n in 0..backlog {
+            tab.deliver(&relay::event("s", json!({"type":"message_update", "n":n})));
+        }
+        assert_eq!(rx.len(), backlog);
+        // The tab stops reading with a full backlog; the stop still carries
+        // its stderr tail and the terminal exit beyond the backlog.
+        let mut refusal = relay::error(&relay::attach("s"), "the agent stopped");
+        refusal["exitCode"] = json!(7);
+        refusal["stderr"] = json!((1..=12).map(|i| format!("line {i}")).collect::<Vec<_>>());
+        tab.deliver(&refusal);
+        assert!(!tab.following());
+        let mut items = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            items.push(item);
+        }
+        let tail = &items[backlog..];
+        assert_eq!(
+            tail.len(),
+            14,
+            "the full stop tail must fit beyond the backlog"
+        );
+        for i in 1..=12 {
+            let expected = format!("line {i}");
+            assert!(
+                matches!(&tail[i - 1], Incoming::Stderr(line) if line == &expected),
+                "missing stderr line {i}"
+            );
+        }
+        assert!(matches!(&tail[12],
+            Incoming::Stderr(why) if why == "The server refused this session: the agent stopped."));
+        assert!(matches!(tail[13], Incoming::Exited(Some(7))));
+    }
+
+    #[test]
     fn a_long_stderr_line_on_a_refusal_is_cut() {
         let temp = TempDir::new("session-refused-cut");
         let (_host, _listener, client, served) = both_with(&temp, LIMITS);
@@ -2016,7 +2059,7 @@ mod remote_session {
         tab.attach(client.clone());
         assert_eq!(next(&served), relay::paged_attach("s"));
         snapshot(&tab);
-        let room = rx.capacity().expect("unbounded tab backlog") - 2;
+        let room = crate::remote::session::TAB_BACKLOG;
         for n in 0..room - 1 {
             tab.deliver(&relay::event("s", json!({"type":"message_update", "n":n})));
         }
@@ -2043,7 +2086,7 @@ mod remote_session {
         assert_eq!(next(&served), relay::paged_attach("s"));
         snapshot(&tab);
         assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
-        let room = rx.capacity().expect("unbounded tab backlog") - 2;
+        let room = crate::remote::session::TAB_BACKLOG;
         for n in 0..room {
             tab.deliver(&relay::event("s", json!({"type":"message_update", "n":n})));
         }
