@@ -471,9 +471,9 @@ impl Remote {
         &self.machines.list
     }
 
-    /// The machine whose key is `fingerprint` was forgotten while the app
-    /// runs (removed, or gone from the host's list) and isn't back in the
-    /// list. One merely disconnected, or not read yet, wasn't.
+    /// The machine whose key is `fingerprint` was removed here while the
+    /// app runs and isn't back in the list. One merely disconnected, not
+    /// read yet, or gone from the host's list wasn't.
     pub fn forgot_machine(&self, fingerprint: &str) -> bool {
         self.machines
             .forgotten

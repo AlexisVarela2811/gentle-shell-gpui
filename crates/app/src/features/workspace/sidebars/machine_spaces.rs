@@ -123,9 +123,14 @@ impl MachineSpaces {
         }
     }
 
-    /// Move the workspace at `root` on `machine` to where the one at
-    /// `onto` sits there; one of another machine's moves nothing.
-    pub fn move_onto(&mut self, machine: &str, root: &str, onto: &str) -> bool {
+    /// Move the workspace at `root` on `machine` to where `onto` (a row's
+    /// machine and root) sits there; a row of another machine moves
+    /// nothing, even one whose root this machine also has.
+    pub fn move_onto(&mut self, machine: &str, root: &str, onto: (&str, &str)) -> bool {
+        let (onto_machine, onto) = onto;
+        if onto_machine != machine {
+            return false;
+        }
         match (self.place(machine, root), self.place(machine, onto)) {
             (Some((from, _)), Some((to, _))) => self.reorder(machine, from, to),
             _ => false,
@@ -289,7 +294,12 @@ impl Workspace {
     }
 
     /// A machine workspace dropped on another of the same machine's rows.
-    fn drop_machine_space(&mut self, drag: &MachineSpaceDrag, onto: &str, cx: &mut Context<Self>) {
+    fn drop_machine_space(
+        &mut self,
+        drag: &MachineSpaceDrag,
+        onto: (&str, &str),
+        cx: &mut Context<Self>,
+    ) {
         if self
             .machine_spaces
             .move_onto(&drag.machine, &drag.root, onto)
@@ -546,9 +556,12 @@ impl Workspace {
                     }
                 }
             })
-            .on_drop(cx.listener(move |this, drag: &MachineSpaceDrag, _, cx| {
-                this.drop_machine_space(drag, &root, cx);
-            }))
+            .on_drop({
+                let drop_machine = machine.clone();
+                cx.listener(move |this, drag: &MachineSpaceDrag, _, cx| {
+                    this.drop_machine_space(drag, (&drop_machine, &root), cx);
+                })
+            })
             .test_support();
         let mut guide = v_flex()
             .flex_none()
@@ -904,13 +917,17 @@ mod list_tests {
         for (machine, root) in [("wsl", "/a"), ("box", "/x"), ("wsl", "/b"), ("wsl", "/c")] {
             spaces.add(machine, root);
         }
-        assert!(spaces.move_onto("wsl", "/a", "/c"));
+        assert!(spaces.move_onto("wsl", "/a", ("wsl", "/c")));
         assert_eq!(
             roots(&spaces),
             [("wsl", "/b"), ("box", "/x"), ("wsl", "/c"), ("wsl", "/a")]
         );
-        assert!(!spaces.move_onto("wsl", "/a", "/x"));
-        assert!(!spaces.move_onto("wsl", "/a", "/a"));
+        assert!(!spaces.move_onto("wsl", "/a", ("box", "/x")));
+        assert!(!spaces.move_onto("wsl", "/a", ("wsl", "/a")));
+        // Another machine's row with a root this machine also has moves
+        // nothing either.
+        spaces.add("box", "/b");
+        assert!(!spaces.move_onto("wsl", "/a", ("box", "/b")));
         assert_eq!(spaces.list[3].name, "a");
     }
 }

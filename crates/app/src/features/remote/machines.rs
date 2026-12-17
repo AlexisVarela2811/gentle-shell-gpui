@@ -192,8 +192,9 @@ pub(super) struct Machines {
     first_host: Option<FirstHostAttempt>,
     /// Numbers `open` requests.
     opens: u64,
-    /// The machines forgotten while the app runs (removed here, or gone
-    /// from the host's list): what the app kept for them goes too.
+    /// The machines removed here while the app runs: what the app kept for
+    /// them goes too. One gone from the host's list isn't: it may come back,
+    /// and what was kept for it shows again then.
     pub(super) forgotten: Vec<String>,
     _adding: Task<()>,
 }
@@ -2464,7 +2465,6 @@ fn adopt(heard: Vec<Saved>, cx: &mut App) {
             for follower in machine.followers() {
                 follower.end(GONE.into());
             }
-            machines.forgotten.push(machine.saved.fingerprint.clone());
         }
     }
     machines.list.retain(listed);
