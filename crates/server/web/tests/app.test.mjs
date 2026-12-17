@@ -200,6 +200,7 @@ test('with the keyboard open the page fits above it and stays at the top', () =>
   const vv = { height: 852, offsetTop: 0, addEventListener: (name, fn) => { listeners[name] = fn; } };
   const win = {
     innerWidth: 393,
+    innerHeight: 852,
     scrollY: 0,
     visualViewport: vv,
     scrollTo: (x, y) => { scrolls.push([x, y]); win.scrollY = y; },
@@ -236,6 +237,43 @@ test('with the keyboard open the page fits above it and stays at the top', () =>
   vv.height = 393;
   listeners.resize();
   assert.equal(classes.has('keyboard'), false);
+  // Pinch zoom shrinks the visual viewport without a keyboard: the page keeps
+  // its height and safe area, is not scrolled, and the zoom sets no baseline.
+  win.innerWidth = 393;
+  vv.height = 852;
+  listeners.resize();
+  const before = scrolls.length;
+  vv.scale = 2;
+  vv.height = 426;
+  win.scrollY = 200;
+  listeners.resize();
+  listeners.scroll();
+  assert.equal(classes.has('keyboard'), false);
+  assert.equal(props.has('--vvh'), false);
+  assert.equal(scrolls.length, before, 'a zoomed page is not scrolled back');
+  vv.scale = 0.5;
+  vv.height = 1704;
+  listeners.resize();
+  // Back at scale 1 the keyboard is still told from the real height.
+  vv.scale = 1;
+  vv.height = 852;
+  win.scrollY = 0;
+  listeners.resize();
+  vv.height = 793;
+  listeners.resize();
+  assert.equal(classes.has('keyboard'), false, 'a zoomed-out height is no baseline');
+  vv.height = 500;
+  listeners.resize();
+  assert.equal(classes.has('keyboard'), true);
+  assert.equal(props.get('--vvh'), '500px');
+  // Zooming back out, iOS can report scale 1 with a zoomed-out height for a
+  // moment: no baseline above the page's own height, so 852 is no keyboard.
+  vv.height = 1704;
+  listeners.resize();
+  vv.height = 852;
+  listeners.resize();
+  assert.equal(classes.has('keyboard'), false, 'a stale zoomed-out height is no baseline');
+  assert.equal(props.has('--vvh'), false);
   // No visualViewport: nothing to do.
   assert.doesNotThrow(() => app.fitKeyboard({}));
 });
@@ -1662,6 +1700,54 @@ test('the keyboard opening or closing keeps the transcript where the reader left
   tx.clientHeight = 400;
   resize();
   assert.equal(tx.scrollTop, 2600, 'they went back to the end, so it follows it');
+});
+
+test('a drag that began before a resize keeps scrolling, and its momentum too', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
+  const env = page(t, [studio([{ id: 's9', state: 'working', title: 'Busy', cwd: '/work/x' }])]);
+  let resize = () => {};
+  globalThis.ResizeObserver = class { constructor(fn) { resize = fn; } observe() {} disconnect() {} };
+  const view = app.conversation('m', 's9');
+  env.leaves.push(() => view.leave());
+  env.sources.find((s) => s.url.startsWith('api/session')).fire('snapshot', { messages: turn, state: { isStreaming: true }, questions: [] });
+  await settle();
+  const tx = ofClass(env.root, 'tx')[0];
+  let top = 0;
+  Object.assign(tx, { scrollHeight: 3000, clientHeight: 700 });
+  Object.defineProperty(tx, 'scrollTop', {
+    get: () => top,
+    set: (v) => { top = Math.max(0, Math.min(v, tx.scrollHeight - tx.clientHeight)); },
+  });
+  resize();
+  t.mock.timers.tick(1000);
+  // The reader starts dragging up; a question card then shrinks the transcript.
+  await tx.fire('touchstart');
+  tx.scrollTop = 2000;
+  await tx.fire('scroll');
+  t.mock.timers.tick(50);
+  tx.clientHeight = 500;
+  resize();
+  assert.equal(tx.scrollTop, 2200, 'still 300 px above the end');
+  // The same finger keeps dragging.
+  t.mock.timers.tick(50);
+  tx.scrollTop = 1500;
+  await tx.fire('scroll');
+  assert.equal(tx.scrollTop, 1500, 'the drag is the reader’s, not the resize’s');
+  // The finger lifts and the page coasts on.
+  t.mock.timers.tick(50);
+  await tx.fire('touchend');
+  t.mock.timers.tick(50);
+  tx.scrollTop = 1200;
+  await tx.fire('scroll');
+  assert.equal(tx.scrollTop, 1200, 'momentum after the drag is the reader’s');
+  // With no finger on it, a reset right after a resize is put back (#1338).
+  t.mock.timers.tick(1000);
+  tx.clientHeight = 700;
+  resize();
+  assert.equal(tx.scrollTop, 1000, 'still 1300 px above the end');
+  top = 0;
+  await tx.fire('scroll');
+  assert.equal(tx.scrollTop, 1000, 'a reset while it settles is not the reader');
 });
 
 test('one action in the composer: Stop while the agent works and nothing is typed, Send otherwise', async (t) => {

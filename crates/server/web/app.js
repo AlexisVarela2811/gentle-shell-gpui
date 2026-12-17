@@ -1542,7 +1542,8 @@ export function conversation(machineId, sessionId) {
   let gap = 0;
   let height = 0;
   let resizedAt = -Infinity; // when the transcript's box last changed size
-  let touchedAt = -Infinity; // when the reader last put a finger, wheel or key on it
+  let touchedAt = -Infinity; // when the reader last put a finger, wheel or key on it, or lifted it
+  let dragging = false; // a finger or pointer is on it right now
   const fromEnd = () => tx.scrollHeight - tx.scrollTop - tx.clientHeight;
   const follow = () => {
     if (c.stick) tx.scrollTop = tx.scrollHeight;
@@ -1569,11 +1570,19 @@ export function conversation(machineId, sessionId) {
   // while the keyboard slides, iOS clamps and resets the transcript's scroll
   // (to its very start, #1338), and reading that as the reader scrolling up
   // would stop it following its end. Such a scroll puts the transcript back.
-  for (const name of ['touchstart', 'wheel', 'pointerdown', 'keydown']) {
-    tx.addEventListener(name, () => { touchedAt = Date.now(); }, { passive: true });
+  // A drag that began before the resize is still the reader's, and so is the
+  // momentum after the finger lifts (touchedAt moves to the lift).
+  for (const name of ['touchstart', 'wheel', 'pointerdown', 'keydown', 'touchend', 'touchcancel', 'pointerup', 'pointercancel']) {
+    const down = name === 'touchstart' || name === 'pointerdown';
+    const up = name.endsWith('end') || name.endsWith('up') || name.endsWith('cancel');
+    tx.addEventListener(name, () => {
+      touchedAt = Date.now();
+      if (down) dragging = true;
+      else if (up) dragging = false;
+    }, { passive: true });
   }
   tx.addEventListener('scroll', () => {
-    const settling = Date.now() - resizedAt < 500 && touchedAt < resizedAt;
+    const settling = Date.now() - resizedAt < 500 && !dragging && touchedAt < resizedAt;
     if (tx.clientHeight !== height || settling) return hold();
     height = tx.clientHeight;
     gap = fromEnd();
@@ -3868,7 +3877,12 @@ async function pushTest() {
 // viewport is much shorter than it has been at this width, the keyboard is
 // open: the page takes that height (`html.keyboard`, --vvh) and goes back to
 // the top. A shorter drop is the status bar's, not a keyboard; a new width is
-// the phone turning. Without visualViewport it does nothing.
+// the phone turning. Pinch zoom shrinks the visual viewport too, with no
+// keyboard: while zoomed it changes nothing (state, baseline or scroll), so a
+// keyboard already open stays fitted until the zoom ends. Zooming back out,
+// iOS can report scale 1 with a zoomed-out height for a moment, so the
+// baseline is never taller than the page's own height (innerHeight, which the
+// keyboard doesn't change on iOS). Without visualViewport it does nothing.
 export function fitKeyboard(win = globalThis.window) {
   const vv = win?.visualViewport;
   if (!vv) return;
@@ -3876,11 +3890,13 @@ export function fitKeyboard(win = globalThis.window) {
   let width = 0;
   let tallest = 0;
   const fit = () => {
+    if (vv.scale && Math.abs(vv.scale - 1) > 0.01) return;
     if (win.innerWidth !== width) {
       width = win.innerWidth;
       tallest = 0;
     }
     tallest = Math.max(tallest, vv.height);
+    if (win.innerHeight) tallest = Math.min(tallest, win.innerHeight);
     const open = tallest - vv.height > 150;
     root.classList.toggle('keyboard', open);
     if (open) root.style.setProperty('--vvh', `${vv.height}px`);
