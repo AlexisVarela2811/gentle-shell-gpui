@@ -2971,7 +2971,7 @@ fn a_tab_whose_replacement_snapshot_is_too_large_stops_with_the_reason() {
         .unwrap();
     follow(&|item| matches!(item, Incoming::Exited(_)));
     assert!(matches!(&seen[seen.len() - 2],
-        Incoming::Stderr(why) if why == "The other machine refused this session: session record exceeds the relay line limit."));
+        Incoming::Stderr(why) if why == "The server refused this session: session record exceeds the relay line limit."));
     assert!(!tab.following());
 }
 

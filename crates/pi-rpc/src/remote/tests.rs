@@ -1779,7 +1779,7 @@ mod remote_session {
         tab.deliver(&dropped);
         assert!(!tab.following());
         assert!(matches!(rx.try_recv(),
-            Ok(Incoming::Stderr(why)) if why == "The other machine refused this session: session record exceeds the relay line limit."));
+            Ok(Incoming::Stderr(why)) if why == "The server refused this session: session record exceeds the relay line limit."));
         assert!(matches!(rx.try_recv(), Ok(Incoming::Exited(None))));
     }
 
@@ -1830,8 +1830,108 @@ mod remote_session {
         ));
         assert!(!tab.following());
         assert!(matches!(rx.try_recv(),
-            Ok(Incoming::Stderr(why)) if why == "The other machine refused this session: that session hibernated."));
+            Ok(Incoming::Stderr(why)) if why == "The server refused this session: that session hibernated."));
         assert!(matches!(rx.try_recv(), Ok(Incoming::Exited(None))));
+    }
+
+    #[test]
+    fn a_refused_attach_ends_the_tab_with_the_agent_stderr_and_exit_code() {
+        let temp = TempDir::new("session-refused-details");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        let mut refusal = relay::error(&relay::attach("s"), "the agent stopped");
+        refusal["exitCode"] = json!(7);
+        refusal["stderr"] = json!(["first line", "second line"]);
+        tab.deliver(&refusal);
+        assert!(!tab.following());
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Stderr(line)) if line == "first line"));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Stderr(line)) if line == "second line"));
+        assert!(matches!(rx.try_recv(),
+            Ok(Incoming::Stderr(why)) if why == "The server refused this session: the agent stopped."));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Exited(Some(7)))));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn malformed_stop_details_on_a_refusal_are_ignored() {
+        let temp = TempDir::new("session-refused-malformed");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        let mut refusal = relay::error(&relay::attach("s"), "that session hibernated");
+        refusal["exitCode"] = json!("7");
+        refusal["stderr"] = json!("not an array");
+        tab.deliver(&refusal);
+        assert!(!tab.following());
+        assert!(matches!(rx.try_recv(),
+            Ok(Incoming::Stderr(why)) if why == "The server refused this session: that session hibernated."));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Exited(None))));
+        assert!(rx.try_recv().is_err());
+
+        // Non-string items inside the array are ignored, and a missing
+        // exitCode still ends the tab as before.
+        let temp = TempDir::new("session-refused-non-strings");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        let mut refusal = relay::error(&relay::attach("s"), "the agent stopped");
+        refusal["stderr"] = json!(["kept", 5, null, {"at": 1}, "also kept"]);
+        tab.deliver(&refusal);
+        assert!(!tab.following());
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Stderr(line)) if line == "kept"));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Stderr(line)) if line == "also kept"));
+        assert!(matches!(rx.try_recv(),
+            Ok(Incoming::Stderr(why)) if why == "The server refused this session: the agent stopped."));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Exited(None))));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_refusal_keeps_only_the_last_twelve_stderr_lines() {
+        let temp = TempDir::new("session-refused-tail");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        let mut refusal = relay::error(&relay::attach("s"), "the agent stopped");
+        refusal["stderr"] = json!((1..=20).map(|i| format!("line {i}")).collect::<Vec<_>>());
+        tab.deliver(&refusal);
+        assert!(!tab.following());
+        for i in 9..=20 {
+            let expected = format!("line {i}");
+            assert!(matches!(rx.try_recv(), Ok(Incoming::Stderr(line)) if line == expected));
+        }
+        assert!(matches!(rx.try_recv(),
+            Ok(Incoming::Stderr(why)) if why == "The server refused this session: the agent stopped."));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Exited(None))));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_long_stderr_line_on_a_refusal_is_cut() {
+        let temp = TempDir::new("session-refused-cut");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        let mut refusal = relay::error(&relay::attach("s"), "the agent stopped");
+        refusal["stderr"] = json!(["a".repeat(1000)]);
+        tab.deliver(&refusal);
+        assert!(!tab.following());
+        let Ok(Incoming::Stderr(line)) = rx.try_recv() else {
+            panic!("missing cut stderr line");
+        };
+        assert_eq!(line.chars().count(), 240);
+        assert!(line.starts_with(&"a".repeat(239)));
+        assert!(line.ends_with('…'));
+        assert!(matches!(rx.try_recv(),
+            Ok(Incoming::Stderr(why)) if why == "The server refused this session: the agent stopped."));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Exited(None))));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use super::Connection;
 use super::relay as wire;
-use crate::{Incoming, Record, Response, UiAnswer, parse_record};
+use crate::{Incoming, Record, Response, StderrTail, UiAnswer, parse_record};
 
 /// The host's snapshot of the session: `messages` and `state` as
 /// `get_messages` and `get_state` give them. Its open questions follow as
@@ -239,9 +239,12 @@ impl RemoteSession {
                 }
                 return;
             }
-            self.end_locked(
+            let (exit_code, stderr) = stop_details(message);
+            self.end_with_details_locked(
                 link,
-                format!("The other machine refused this session: {reason}."),
+                format!("The server refused this session: {reason}."),
+                exit_code,
+                &stderr,
             );
             return;
         };
@@ -262,15 +265,28 @@ impl RemoteSession {
     }
 
     fn end_locked(&self, link: &mut Link, why: String) {
+        self.end_with_details_locked(link, why, None, &[]);
+    }
+
+    fn end_with_details_locked(
+        &self,
+        link: &mut Link,
+        why: String,
+        exit_code: Option<i32>,
+        stderr: &[String],
+    ) {
         if !link.following {
             return;
         }
         link.following = false;
         link.disconnect();
         // Every producer holds the link lock. Only these terminal items
-        // use the two reserved slots; neither can encounter a full queue.
+        // use the reserved slots beyond the backlog.
+        for line in stderr {
+            let _ = self.incoming.try_send(Incoming::Stderr(line.clone()));
+        }
         let _ = self.incoming.try_send(Incoming::Stderr(why));
-        let _ = self.incoming.try_send(Incoming::Exited(None));
+        let _ = self.incoming.try_send(Incoming::Exited(exit_code));
         self.incoming.close();
     }
 
@@ -404,6 +420,21 @@ impl RemoteSession {
         self.notify_detach(&link);
         link.disconnect();
     }
+}
+
+/// The stopped agent's exit code and stderr lines a host message may carry,
+/// ignoring absent, wrongly typed and oversized values.
+fn stop_details(message: &Value) -> (Option<i32>, Vec<String>) {
+    let exit_code = message["exitCode"]
+        .as_i64()
+        .and_then(|code| i32::try_from(code).ok());
+    let mut tail = StderrTail::new();
+    for line in message["stderr"].as_array().into_iter().flatten() {
+        if let Some(line) = line.as_str() {
+            tail.push(line);
+        }
+    }
+    (exit_code, tail.lines())
 }
 
 fn is_dropped_warning(item: &Incoming) -> bool {
