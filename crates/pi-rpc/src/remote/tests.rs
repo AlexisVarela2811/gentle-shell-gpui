@@ -1603,6 +1603,78 @@ mod remote_session {
     }
 
     #[test]
+    fn an_agent_stopped_detach_before_the_snapshot_ends_the_tab_with_its_details() {
+        let temp = TempDir::new("session-stopped-before-snapshot");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        let stopped = relay::detached_with_details(
+            "s",
+            "the session's agent stopped",
+            Some(7),
+            &["first line".to_string(), "second line".to_string()],
+        );
+        tab.deliver(&stopped);
+        assert!(!tab.following());
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Stderr(line)) if line == "first line"));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Stderr(line)) if line == "second line"));
+        assert!(matches!(rx.try_recv(),
+            Ok(Incoming::Stderr(why)) if why == "The session's agent stopped: the agent exited with code 7."));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Exited(Some(7)))));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_agent_stopped_detach_without_details_before_the_snapshot_ends_the_tab() {
+        let temp = TempDir::new("session-stopped-before-snapshot-plain");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        tab.deliver(&relay::detached("s", "the session's agent stopped"));
+        assert!(!tab.following());
+        assert!(matches!(rx.try_recv(),
+            Ok(Incoming::Stderr(why)) if why == "The session's agent stopped."));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Exited(None))));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_detach_for_another_reason_before_the_snapshot_does_not_end_the_tab() {
+        let temp = TempDir::new("session-other-detach-before-snapshot");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        tab.deliver(&relay::detached("s", "the session's agent restarted"));
+        assert!(tab.following());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_agent_stopped_detach_after_the_snapshot_still_reattaches() {
+        let temp = TempDir::new("session-stopped-after-snapshot");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        snapshot(&tab);
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
+        let stopped = relay::detached_with_details(
+            "s",
+            "the session's agent stopped",
+            Some(7),
+            &["first line".to_string()],
+        );
+        tab.deliver(&stopped);
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        assert!(tab.following());
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == RECONNECTING));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn switching_to_a_closed_connection_ends_the_tab_with_the_send_error() {
         let temp = TempDir::new("session-switch-failed");
         let (host, listener, client, served) = both_with(&temp, LIMITS);

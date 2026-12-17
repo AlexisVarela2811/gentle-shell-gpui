@@ -30,6 +30,10 @@ pub const RECONNECTING: &str = "remote_reconnecting";
 /// brought the tab up to date without it.
 pub const RECORD_DROPPED: &str = "remote_record_dropped";
 
+/// The `detached` reason a host gives when a session's agent stopped on its
+/// own.
+const AGENT_STOPPED: &str = "the session's agent stopped";
+
 /// How many items a tab can have queued: many UI updates' worth (an update
 /// applies what arrived within a time budget), so a long turn's burst of
 /// tool events never fills it while the tab keeps reading. Only a tab that
@@ -57,6 +61,9 @@ struct Link {
     following: bool,
     /// Only forward session records once this attachment has its snapshot.
     snapshot: bool,
+    /// A snapshot has arrived since this connection first attached, even if
+    /// a later reattachment on it has not got one yet.
+    snapshotted: bool,
     history_paging: bool,
     /// A record was dropped and the tab has not been told: the next
     /// snapshot says so.
@@ -118,7 +125,9 @@ impl RemoteSession {
 
     /// Attach through `connection`: the host answers with a fresh snapshot.
     pub fn attach(&self, connection: Arc<Connection>) {
-        self.attach_locked(&mut self.state.lock().unwrap(), connection);
+        let mut link = self.state.lock().unwrap();
+        link.snapshotted = false;
+        self.attach_locked(&mut link, connection);
     }
 
     fn attach_locked(&self, link: &mut Link, connection: Arc<Connection>) {
@@ -160,6 +169,7 @@ impl RemoteSession {
         match kind {
             Some("snapshot") => {
                 link.snapshot = true;
+                link.snapshotted = true;
                 link.history_paging = message["historyPage"].is_object();
                 let attachment = link.attachment;
                 self.emit(
@@ -182,6 +192,24 @@ impl RemoteSession {
             }
             Some("error") => self.refused(&mut link, message),
             Some("detached") if link.stale => link.stale = false,
+            // An agent that stops before answering get_messages never sends
+            // a snapshot; its detach still explains the stop. After a
+            // reattach, a detach before the new snapshot may still belong
+            // to the previous attachment.
+            Some("detached")
+                if !link.snapshot
+                    && !link.snapshotted
+                    && message["reason"].as_str() == Some(AGENT_STOPPED) =>
+            {
+                let (exit_code, stderr) = stop_details(message);
+                let why = match exit_code {
+                    Some(code) => {
+                        format!("The session's agent stopped: the agent exited with code {code}.")
+                    }
+                    None => "The session's agent stopped.".to_string(),
+                };
+                self.end_with_details_locked(&mut link, why, exit_code, &stderr);
+            }
             // A detach names the session, not the attachment. Before the new
             // snapshot it may still belong to the previous attachment.
             _ if !link.snapshot => {}
