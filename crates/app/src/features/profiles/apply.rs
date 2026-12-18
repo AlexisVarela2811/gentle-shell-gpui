@@ -562,14 +562,15 @@ pub fn make_default(
     let revert = |routing_written: bool, error: String| -> String {
         let mut restored = Vec::new();
         if routing_written {
-            let ok = restore_bytes(&models_path, previous_models.as_deref()).is_ok()
-                && apply_routing(
-                    env,
-                    &agents,
-                    &with_omitted_cleared(&agents, &previous_materialized),
-                )
-                .is_ok();
-            if ok {
+            // Each restore runs even when the other fails.
+            let models_restored = restore_bytes(&models_path, previous_models.as_deref()).is_ok();
+            let materialized_restored = apply_routing(
+                env,
+                &agents,
+                &with_omitted_cleared(&agents, &previous_materialized),
+            )
+            .is_ok();
+            if models_restored && materialized_restored {
                 restored.push("routing");
             }
         }
