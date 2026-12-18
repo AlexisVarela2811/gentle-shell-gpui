@@ -970,6 +970,23 @@ impl ManagedInstall {
 /// into a folder with the supervisor, its manifest, its Node and its
 /// `gentle-pi`. `None` for any other launcher.
 pub(crate) fn managed_install(launcher: &Path) -> Option<ManagedInstall> {
+    let (install, files) = managed_layout(launcher)?;
+    files.iter().all(|file| file.is_file()).then_some(install)
+}
+
+/// The files gentle-ai's managed install lacks when `launcher` is its
+/// command binding (or a shim to it) and one of the files the app starts it
+/// with is gone (its supervisor, manifest, Node or `gentle-pi`'s CLI), as
+/// when its supervisor refuses every launch; `None` for any other launcher.
+pub(crate) fn missing_managed_files(launcher: &Path) -> Option<Vec<PathBuf>> {
+    let (_, files) = managed_layout(launcher)?;
+    let missing: Vec<PathBuf> = files.into_iter().filter(|file| !file.is_file()).collect();
+    (!missing.is_empty()).then_some(missing)
+}
+
+/// gentle-ai's managed install `launcher` names and the files a launch
+/// needs from it, whether they are there or not.
+fn managed_layout(launcher: &Path) -> Option<(ManagedInstall, [PathBuf; 4])> {
     let script = std::fs::read_to_string(launcher).ok()?;
     let binding = match shim_target(&script) {
         Some(target) => std::fs::read_to_string(target).ok()?,
@@ -995,10 +1012,8 @@ pub(crate) fn managed_install(launcher: &Path) -> Option<ManagedInstall> {
         agent,
         kind,
     };
-    let laid_out = [supervisor, manifest, install.node(), install.cli()]
-        .iter()
-        .all(|file| file.is_file());
-    laid_out.then_some(install)
+    let files = [supervisor, manifest, install.node(), install.cli()];
+    Some((install, files))
 }
 
 /// Validate gentle-ai's Unix `installation.json` (`userManifest`,
@@ -2740,6 +2755,23 @@ mod managed_tests {
             supervisor_root(r#""C:\i\supervisor.exe" shell launch "C:\i" gentle-shell %*"#),
             Some(PathBuf::from(r"C:\i"))
         );
+    }
+
+    /// A managed install with a file gone (#662: its supervisor refuses every
+    /// launch) is named as such, with what is gone, not as an unknown launcher.
+    #[test]
+    fn a_broken_managed_install_names_the_files_it_lacks() {
+        let layout = layout("missing");
+        let binding = layout.root.join("bin").join("gentle-shell.cmd");
+        assert_eq!(missing_managed_files(&layout.shim), None);
+        let node = layout.root.join("runtime/node/node.exe");
+        std::fs::remove_file(&node).unwrap();
+        for launcher in [&layout.shim, &binding] {
+            assert_eq!(missing_managed_files(launcher), Some(vec![node.clone()]));
+        }
+        let npm = layout.dir.join("npm-gentle-shell");
+        std::fs::write(&npm, "#!/usr/bin/env node\n").unwrap();
+        assert_eq!(missing_managed_files(&npm), None);
     }
 
     fn unix_layout(name: &str) -> Layout {

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::file_cache::Stamp;
-use crate::launch::{LaunchSpec, extra_args, find_program, launcher_script};
+use crate::launch::{LaunchSpec, extra_args, find_program, launcher_script, missing_managed_files};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Homes {
@@ -492,11 +492,25 @@ fn pi_package_with_candidates(
              which is not in a gentle-pi package{path}",
             script.display()
         ),
-        (None, None) => anyhow::anyhow!(
-            "could not locate the Pi package: the launcher {launcher} is neither a \
-             link to gentle-pi's bin/gentle-shell.mjs nor an npm, pnpm or yarn shim \
-             that runs it{path}"
-        ),
+        (None, None) => match missing_managed_files(&spec.launcher) {
+            // gentle-ai's own install, broken: say what is gone, not that
+            // the launcher is of a kind the app doesn't know.
+            Some(missing) => anyhow::anyhow!(
+                "could not locate the Pi package: the launcher {launcher} is gentle-ai's \
+                 managed Gentle Shell install, which is missing {}; repair or reinstall it \
+                 from gentle-ai",
+                missing
+                    .iter()
+                    .map(|file| file.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            None => anyhow::anyhow!(
+                "could not locate the Pi package: the launcher {launcher} is neither a \
+                 link to gentle-pi's bin/gentle-shell.mjs nor an npm, pnpm or yarn shim \
+                 that runs it{path}"
+            ),
+        },
     })
 }
 
