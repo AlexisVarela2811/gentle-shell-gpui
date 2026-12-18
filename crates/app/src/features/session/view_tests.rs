@@ -5280,6 +5280,61 @@ fn double_ctrl_c_on_the_idle_agent_closes_its_pane(cx: &mut TestAppContext) {
     assert_eq!(sent_prompts(&view, cx), 0);
 }
 
+/// A consumed composer edit, even a no-op on an empty draft, breaks the
+/// sequence of Ctrl+C presses that would otherwise close the pane.
+#[gpui::test]
+fn composer_edit_between_ctrl_c_presses_starts_over(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx);
+    });
+    let (closes, _subscription) = close_requests(&view, cx);
+    type_in_composer(&view, cx, "");
+    let end_key = if cfg!(target_os = "macos") {
+        "ctrl-k"
+    } else {
+        "ctrl-shift-k"
+    };
+    for key in ["ctrl-u", end_key] {
+        cx.simulate_keystrokes("ctrl-c");
+        release_ctrl_c(cx);
+        cx.simulate_keystrokes(key);
+        cx.simulate_keystrokes("ctrl-c");
+        assert_eq!(*closes.borrow(), 0, "{key} must prevent closure");
+        assert!(view.read_with(cx, |view, _| view.live.double_interrupt.armed().is_some()));
+        assert_eq!(composer_text(&view, cx), "");
+        release_ctrl_c(cx);
+        cx.simulate_keystrokes("ctrl-c");
+        assert_eq!(*closes.borrow(), 1, "two consecutive presses still close");
+        release_ctrl_c(cx);
+        *closes.borrow_mut() = 0;
+    }
+}
+
+/// The non-macOS delete-to-line-end shortcut breaks a pending close.
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn ctrl_shift_k_between_ctrl_c_presses_does_not_close(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx);
+    });
+    let (closes, _subscription) = close_requests(&view, cx);
+    let armed = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| view.live.double_interrupt.armed().is_some())
+    };
+    type_in_composer(&view, cx, "");
+    cx.simulate_keystrokes("ctrl-c");
+    assert!(armed(cx));
+    release_ctrl_c(cx);
+    cx.simulate_keystrokes("ctrl-shift-k");
+    assert!(!armed(cx), "the edit resets the pending interrupt");
+    cx.simulate_keystrokes("ctrl-c");
+    assert_eq!(*closes.borrow(), 0);
+    assert!(armed(cx), "the next interrupt starts a new sequence");
+    assert_eq!(composer_text(&view, cx), "");
+}
+
 /// Ctrl+C while a turn runs stops it, as Esc does, and never arms the close:
 /// the next press, the agent idle again, only shows the hint.
 #[gpui::test]

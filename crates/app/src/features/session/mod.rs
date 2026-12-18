@@ -522,8 +522,10 @@ impl SessionView {
                 let consumed = weak
                     .update(cx, |this, cx| {
                         this.escape_key(&event.keystroke, cx);
-                        this.composer_edit_key(&event.keystroke, window, cx)
-                            || this.interrupt_key(&event.keystroke, window, cx)
+                        let edited = this.composer_edit_key(&event.keystroke, window, cx);
+                        let interrupted = this.interrupt_key(&event.keystroke, edited, window, cx);
+                        edited
+                            || interrupted
                             || this.history_picker_key(&event.keystroke, window, cx)
                             || this.model_picker_key(&event.keystroke, window, cx)
                             || this.path_menu_key(&event.keystroke, window, cx)
@@ -1437,6 +1439,7 @@ impl SessionView {
     fn interrupt_key(
         &mut self,
         keystroke: &Keystroke,
+        composer_consumed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -1450,7 +1453,8 @@ impl SessionView {
             }
             return false;
         }
-        if !self.focus_handle.contains_focused(window, cx)
+        if composer_consumed
+            || !self.focus_handle.contains_focused(window, cx)
             || (cfg!(not(target_os = "macos")) && self.has_selected_text(window, cx))
         {
             return false;
