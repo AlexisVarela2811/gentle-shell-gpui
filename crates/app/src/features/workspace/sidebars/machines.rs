@@ -925,8 +925,8 @@ impl Workspace {
             .flex_none()
             .w_full()
             .h(rems(ROW / 16.))
-            .pl(rems((6. + INDENT - 14.) / 16.))
-            .pr_2()
+            // The padding a terminal's row has, so their icons line up.
+            .px_2()
             .gap_1p5()
             .rounded_md()
             .group("sidebar-remote-session")
