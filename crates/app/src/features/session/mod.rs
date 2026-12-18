@@ -54,7 +54,18 @@ pub(crate) use state::desktop::reads::{
     ReadFailure, ReadOutcome, ReadRequest, ReadSupport, ReadTicket,
 };
 
-actions!(session, [Abort, Stop, ToggleAgents, ToggleVoice]);
+actions!(
+    session,
+    [
+        Abort,
+        Stop,
+        ToggleAgents,
+        ToggleVoice,
+        DeleteToLineStart,
+        DeleteToLineEnd,
+        ClearComposer
+    ]
+);
 
 pub const CONTEXT: &str = "GentleSession";
 
@@ -502,8 +513,8 @@ impl SessionView {
             // Ctrl+C must beat Copy (Ctrl+C off macOS) unless text is
             // selected, and every other key drops its pending first press
             // (and a pending first Esc). The composer's editing chords
-            // (Ctrl+U, Ctrl+K, Ctrl+C) beat them all: what is typed is
-            // cleared before the interrupt takes the press.
+            // resolve against the keymap before the interrupt: what is typed
+            // is cleared before the interrupt takes the press.
             // The model picker's, the `@` file menu's and the `/` menu's
             // ↑/↓/Enter must beat the focused search field and composer (and
             // the `@` menu's arrows beat ↑/↓ prompt history).
@@ -1494,7 +1505,8 @@ impl SessionView {
 
     /// Copy (⌘C / Ctrl+C) ahead of the focused field and the window's own
     /// handler: text selected in the conversation goes to the clipboard with
-    /// a toast saying so. A field's selection, or none, is left to them.
+    /// a toast saying so. Fields copy their own selections; the focused
+    /// composer's copy also gets the same confirmation.
     fn copy_selection(
         &mut self,
         _: &gpui_kit::base::input::Copy,
@@ -1502,6 +1514,12 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         if self.field_has_selection(cx) {
+            if self.composer.focus_handle(cx).is_focused(window)
+                && self.composer.read(cx).is_copyable()
+            {
+                let copied = language::text(cx, "session.view.copied");
+                self.toast(Notification::success(copied), cx);
+            }
             return;
         }
         let text = gpui_kit::base::TextSelection::selected_text(window, cx);

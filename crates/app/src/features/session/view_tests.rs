@@ -5237,6 +5237,9 @@ fn release_ctrl_c(cx: &mut VisualTestContext) {
 #[gpui::test]
 fn double_ctrl_c_on_the_idle_agent_closes_its_pane(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx);
+    });
     let (closes, _subscription) = close_requests(&view, cx);
     let armed = |cx: &mut VisualTestContext| {
         view.read_with(cx, |view, _| view.live.double_interrupt.armed().is_some())
@@ -5315,7 +5318,7 @@ fn ctrl_c_while_a_turn_runs_only_stops_it(cx: &mut TestAppContext) {
 /// press. On macOS (⌘C copies) it is a press all the same.
 #[gpui::test]
 fn ctrl_c_with_text_selected_copies_off_macos(cx: &mut TestAppContext) {
-    let (view, cx) = tab(cx);
+    let (view, cx) = rooted_tab(cx);
     type_in_composer(&view, cx, "exit");
     cx.simulate_keystrokes(if cfg!(target_os = "macos") {
         "cmd-a"
@@ -5340,6 +5343,36 @@ fn ctrl_c_with_text_selected_copies_off_macos(cx: &mut TestAppContext) {
         assert!(!armed, "copying isn't a press");
         assert_eq!(clipboard, "exit");
     }
+}
+
+/// Copying selected composer text keeps the draft and confirms the copy.
+#[gpui::test]
+fn copying_composer_selection_says_so(cx: &mut TestAppContext) {
+    let (view, cx) = rooted_tab(cx);
+    cx.update(|_, cx| crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx));
+    type_in_composer(&view, cx, "hello world");
+    view.update_in(cx, |view, _, cx| {
+        view.composer
+            .update(cx, |state, cx| state.set_selected_range(0..5, cx));
+    });
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .as_deref(),
+        Some("hello")
+    );
+    assert_eq!(composer_text(&view, cx), "hello world");
+    assert!(view.read_with(cx, |view, _| view.live.double_interrupt.armed().is_none()));
+    assert_eq!(
+        warnings(cx),
+        1,
+        "copying the composer selection shows a toast"
+    );
 }
 
 /// The prompt history's search field is the agent's too: off macOS Ctrl+C

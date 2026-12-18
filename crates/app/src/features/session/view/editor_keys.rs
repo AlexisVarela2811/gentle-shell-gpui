@@ -1,29 +1,98 @@
-//! The composer's editing chords: Ctrl+U, Ctrl+K and Ctrl+C.
+//! The composer's configurable editing actions.
 
 use gpui_kit::*;
 
-use crate::features::session::SessionView;
+use crate::features::session::{ClearComposer, DeleteToLineEnd, DeleteToLineStart, SessionView};
 
 impl SessionView {
-    /// The composer's editing chords, ahead of the key bindings and the
-    /// field itself: Ctrl+U deletes to the start of the line, Ctrl+K to its
-    /// end, and Ctrl+C clears the composer — a press on an empty one falls
-    /// through to [`SessionView::interrupt_key`], which stops the turn or
-    /// closes the pane. Only plain Ctrl counts (⌘K stays the command
-    /// palette off the composer), only while the composer is focused, and
-    /// a selection is left to Copy.
+    /// Resolve against the live keymap before the interrupt and input intercept
+    /// the chord. Other bindings (including the palette) keep their priority.
     pub(in crate::features::session) fn composer_edit_key(
         &mut self,
         keystroke: &Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let m = &keystroke.modifiers;
-        let plain_ctrl = m.control && !(m.platform || m.alt || m.shift || m.function);
-        if !plain_ctrl
-            || !matches!(keystroke.key.as_str(), "u" | "k" | "c")
-            || !self.composer.focus_handle(cx).is_focused(window)
-        {
+        if !self.composer.focus_handle(cx).is_focused(window) {
+            return false;
+        }
+        let action = {
+            let map = cx.key_bindings();
+            let map = map.borrow();
+            let (bindings, pending) =
+                map.bindings_for_input(std::slice::from_ref(keystroke), &window.context_stack());
+            if pending {
+                return false;
+            }
+            let first = bindings.first().map(|binding| binding.action().name());
+            // The focused input's bindings normally outrank its session.
+            // A composer action takes precedence there, but not over other
+            // app actions; selected text is still left to Copy.
+            if first.is_some_and(|name| name.starts_with("input::")) {
+                bindings
+                    .iter()
+                    .map(|b| b.action().name())
+                    .find(|name| {
+                        [
+                            DeleteToLineStart.name(),
+                            DeleteToLineEnd.name(),
+                            ClearComposer.name(),
+                        ]
+                        .contains(name)
+                    })
+                    .or(first)
+            } else {
+                first
+            }
+        };
+        match action {
+            Some(name) if name == DeleteToLineStart.name() => self.edit_composer("u", window, cx),
+            Some(name) if name == DeleteToLineEnd.name() => self.edit_composer("k", window, cx),
+            Some(name) if name == ClearComposer.name() => self.edit_composer("c", window, cx),
+            _ => false,
+        }
+    }
+
+    pub(in crate::features::session) fn delete_to_line_start(
+        &mut self,
+        _: &DeleteToLineStart,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.edit_composer("u", window, cx) {
+            cx.propagate();
+        }
+    }
+
+    pub(in crate::features::session) fn delete_to_line_end(
+        &mut self,
+        _: &DeleteToLineEnd,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.edit_composer("k", window, cx) {
+            cx.propagate();
+        }
+    }
+
+    pub(in crate::features::session) fn clear_composer(
+        &mut self,
+        _: &ClearComposer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.edit_composer("c", window, cx) {
+            cx.propagate();
+        }
+    }
+
+    fn edit_composer(
+        &mut self,
+        operation: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.composer.focus_handle(cx).is_focused(window) {
             return false;
         }
         let (text, caret) = {
@@ -32,12 +101,11 @@ impl SessionView {
             (text, state.cursor())
         };
         let caret = caret.min(text.len());
-        match keystroke.key.as_str() {
-            // The caret's line start; nothing before it on the line.
+        match operation {
             "u" => {
                 let start = text[..caret].rfind('\n').map_or(0, |at| at + 1);
                 if start == caret {
-                    return true; // Nothing to delete; the chord is still ours.
+                    return true;
                 }
                 let text = format!("{}{}", &text[..start], &text[caret..]);
                 self.set_composer_text(text, start, window, cx);
@@ -50,15 +118,13 @@ impl SessionView {
                 let text = format!("{}{}", &text[..caret], &text[end..]);
                 self.set_composer_text(text, caret, window, cx);
             }
-            // Clear what is typed; an empty composer (or a selection to
-            // copy) leaves the press to the interrupt.
             "c" => {
                 if text.is_empty() || self.composer.read(cx).is_copyable() {
                     return false;
                 }
                 self.set_composer_text(String::new(), 0, window, cx);
             }
-            _ => unreachable!("the chords were matched above"),
+            _ => unreachable!(),
         }
         cx.notify();
         true
@@ -69,7 +135,9 @@ impl SessionView {
 mod tests {
     use std::path::PathBuf;
 
-    use gpui_kit::{Entity, Focusable, Keystroke, TestAppContext, VisualTestContext};
+    use gpui_kit::{
+        AppContext as _, Entity, Focusable, Keystroke, TestAppContext, VisualTestContext,
+    };
 
     use crate::features::session::SessionView;
 
@@ -91,13 +159,20 @@ mod tests {
     fn tab(cx: &mut TestAppContext, cwd: PathBuf) -> (Entity<SessionView>, &mut VisualTestContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
+            crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx);
             cx.set_reduce_motion(true);
         });
-        cx.add_window_view(|window, cx| {
-            let mut view = SessionView::new(cwd, None, window, cx, false);
-            view.backend.started = true;
-            view
-        })
+        let mut built = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut view = SessionView::new(cwd, None, window, cx, false);
+                view.backend.started = true;
+                view
+            });
+            built = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        (built.expect("the tab was built"), cx)
     }
 
     /// Put `text` in the composer with the caret at byte `caret`, focused as
@@ -149,12 +224,17 @@ mod tests {
         let dir = folder("ctrl-k");
         let (view, cx) = tab(cx, dir);
         type_now(&view, cx, "first\nsecond line\nthird", 8);
-        press(cx, "ctrl-k");
+        let key = if cfg!(target_os = "macos") {
+            "ctrl-k"
+        } else {
+            "ctrl-shift-k"
+        };
+        press(cx, key);
         assert_eq!(composer_text(&view, cx), "first\nse\nthird");
         assert_eq!(caret(&view, cx), 8);
 
         type_now(&view, cx, "first\nsecond", 8);
-        press(cx, "ctrl-k");
+        press(cx, key);
         assert_eq!(composer_text(&view, cx), "first\nse");
     }
 
@@ -184,6 +264,55 @@ mod tests {
         });
         press(cx, "ctrl-c");
         assert_eq!(composer_text(&view, cx), "hello world");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[gpui::test]
+    fn ctrl_k_dispatches_palette_without_editing_composer(cx: &mut TestAppContext) {
+        let dir = folder("palette");
+        let (view, cx) = tab(cx, dir);
+        let opened = std::rc::Rc::new(std::cell::Cell::new(false));
+        let observed = opened.clone();
+        cx.update(|_, cx| {
+            cx.on_action(move |_: &crate::features::workspace::OpenPalette, _| observed.set(true));
+        });
+        type_now(&view, cx, "abcdef", 3);
+        press(cx, "ctrl-k");
+        assert!(opened.get());
+        assert_eq!(composer_text(&view, cx), "abcdef");
+    }
+
+    #[gpui::test]
+    fn keyboard_changes_rebind_all_three_actions(cx: &mut TestAppContext) {
+        use gentle_core::keymap::{self, Edit};
+
+        let dir = folder("rebind");
+        let (view, cx) = tab(cx, dir);
+        let mut file = String::new();
+        for (action, key) in [
+            ("session::DeleteToLineStart", "ctrl-a"),
+            ("session::DeleteToLineEnd", "ctrl-alt-y"),
+            ("session::ClearComposer", "ctrl-alt-c"),
+        ] {
+            let defaults = cx.update(|_, cx| crate::app::live_keymap(cx).defaults);
+            file = keymap::edit(&file, action, &Edit::Change(key.into()), &defaults).unwrap();
+        }
+        cx.update(|_, cx| {
+            let messages = crate::app::bind_keys_from(keymap::parse(&file), cx);
+            assert!(messages.is_empty(), "{messages:?}");
+        });
+        type_now(&view, cx, "abcdef", 3);
+        press(cx, "ctrl-a");
+        assert_eq!(composer_text(&view, cx), "def");
+        type_now(&view, cx, "abcdef", 3);
+        press(cx, "ctrl-alt-y");
+        assert_eq!(composer_text(&view, cx), "abc");
+        type_now(&view, cx, "abcdef", 3);
+        press(cx, "ctrl-alt-c");
+        assert_eq!(composer_text(&view, cx), "");
+        type_now(&view, cx, "abcdef", 3);
+        press(cx, "ctrl-u");
+        assert_eq!(composer_text(&view, cx), "abcdef");
     }
 
     #[gpui::test]
