@@ -91,6 +91,9 @@ pub struct SavedMachineWorkspace {
     pub root: String,
     #[serde(default = "shown")]
     pub sidebar_expanded: bool,
+    /// Its badge as the person chose it, like a local workspace's.
+    #[serde(default, skip_serializing_if = "Badge::is_default")]
+    pub badge: Badge,
 }
 
 /// One of another machine's sessions or shells the person dragged onto one

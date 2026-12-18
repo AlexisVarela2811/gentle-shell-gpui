@@ -17,8 +17,69 @@ pub(super) struct OpenMenu {
     _subscription: Subscription,
 }
 
-/// What an item of a workspace's `+` menu does, once the menu closed.
+/// What an item of a workspace's `+` menu (or a machine workspace's
+/// right-click menu) does, once the menu closed.
 pub(super) type AddMenuAction = Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
+
+/// An item of a workspace's right-click menu, local or on another machine:
+/// both show it with the same label and icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SpaceMenuItem {
+    Rename,
+    ProjectGroup,
+    Badge,
+    MoveUp,
+    MoveDown,
+    NewAgentTab,
+    NewTerminalTab,
+    NewCanvasTab,
+    NewTowerTab,
+    NewWorkspace,
+    Delete,
+}
+
+impl SpaceMenuItem {
+    /// Its label and icon, with no action yet.
+    pub fn item(self, cx: &App) -> PopupMenuItem {
+        let (key, icon) = match self {
+            Self::Rename => ("workspace.menu.rename", IconName::Pencil),
+            Self::ProjectGroup => ("workspace.menu.project_group", IconName::FolderPlus),
+            Self::Badge => ("workspace.menu.badge", IconName::Palette),
+            Self::MoveUp => ("workspace.tabs.move_up", IconName::ArrowUp),
+            Self::MoveDown => ("workspace.tabs.move_down", IconName::ArrowDown),
+            Self::NewAgentTab => ("workspace.menu.new_agent_tab", IconName::Bot),
+            Self::NewTerminalTab => ("workspace.menu.new_terminal_tab", IconName::SquareTerminal),
+            Self::NewCanvasTab => ("workspace.menu.new_canvas_tab", IconName::PenTool),
+            Self::NewTowerTab => ("workspace.menu.new_tower_tab", IconName::Building2),
+            Self::NewWorkspace => ("workspace.menu.new_workspace", IconName::FolderPlus),
+            Self::Delete => ("workspace.menu.delete", IconName::Trash),
+        };
+        PopupMenuItem::new(language::text(cx, key)).icon(Icon::new(icon))
+    }
+}
+
+/// `item` doing `action` once the menu closed and its event dispatch is
+/// left (it may construct a session and its backend); without one, greyed.
+pub(super) fn deferred_item(
+    item: PopupMenuItem,
+    weak: &WeakEntity<Workspace>,
+    action: Option<AddMenuAction>,
+) -> PopupMenuItem {
+    let Some(action) = action else {
+        return item.disabled(true);
+    };
+    let weak = weak.clone();
+    item.on_click(move |_, window, cx| {
+        let action = action.clone();
+        let _ = weak.update(cx, |this, cx| {
+            this.close_menu(window, cx);
+            cx.spawn_in(window, async move |this, cx| {
+                let _ = this.update_in(cx, |this, window, cx| action(this, window, cx));
+            })
+            .detach();
+        });
+    })
+}
 
 /// The items of a workspace's `+` menu ([`Workspace::open_add_menu`]):
 /// without `terminal` New terminal isn't offered; without `resume`,
@@ -175,21 +236,7 @@ impl Workspace {
             move |menu, window, cx| {
                 let item = |key: &'static str, icon: IconName, action: Option<AddMenuAction>| {
                     let item = PopupMenuItem::new(language::text(cx, key)).icon(Icon::new(icon));
-                    let Some(action) = action else {
-                        return item.disabled(true);
-                    };
-                    let weak = weak.clone();
-                    item.on_click(move |_, window, cx| {
-                        let action = action.clone();
-                        let _ = weak.update(cx, |this, cx| {
-                            this.close_menu(window, cx);
-                            cx.spawn_in(window, async move |this, cx| {
-                                let _ =
-                                    this.update_in(cx, |this, window, cx| action(this, window, cx));
-                            })
-                            .detach();
-                        });
-                    })
+                    deferred_item(item, &weak, action)
                 };
                 let AddMenu {
                     agent,
@@ -269,8 +316,8 @@ impl Workspace {
         let menu = menu
             .min_w(rems(220. / 16.).to_pixels(window.rem_size()))
             .item(
-                PopupMenuItem::new(language::text(cx, "workspace.menu.rename"))
-                    .icon(Icon::new(IconName::Pencil))
+                SpaceMenuItem::Rename
+                    .item(cx)
                     .on_click(move |_, window, cx| {
                         let _ = rename.update(cx, |this, cx| {
                             this.start_workspace_rename(index, source, window, cx)
@@ -279,8 +326,8 @@ impl Workspace {
             );
         let menu = if source == WorkspaceMenuSource::SidebarRow {
             menu.item(
-                PopupMenuItem::new(language::text(cx, "workspace.menu.project_group"))
-                    .icon(Icon::new(IconName::FolderPlus))
+                SpaceMenuItem::ProjectGroup
+                    .item(cx)
                     .on_click(move |_, window, cx| {
                         let _ = group.update(cx, |this, cx| {
                             this.start_workspace_edit(index, source, true, window, cx);
@@ -291,8 +338,8 @@ impl Workspace {
             menu
         };
         menu.item(
-            PopupMenuItem::new(language::text(cx, "workspace.menu.badge"))
-                .icon(Icon::new(IconName::Palette))
+            SpaceMenuItem::Badge
+                .item(cx)
                 .on_click(move |_, window, cx| {
                     let _ = badge.update(cx, |this, cx| {
                         // Open the picker where the menu was.
@@ -309,8 +356,8 @@ impl Workspace {
         )
         .separator()
         .item(
-            PopupMenuItem::new(language::text(cx, "workspace.menu.new_agent_tab"))
-                .icon(Icon::new(IconName::Bot))
+            SpaceMenuItem::NewAgentTab
+                .item(cx)
                 .on_click(move |_, window, cx| {
                     let _ = agent.update(cx, |this, cx| {
                         this.switch_workspace(index, window, cx);
@@ -322,8 +369,8 @@ impl Workspace {
                 }),
         )
         .item(
-            PopupMenuItem::new(language::text(cx, "workspace.menu.new_terminal_tab"))
-                .icon(Icon::new(IconName::SquareTerminal))
+            SpaceMenuItem::NewTerminalTab
+                .item(cx)
                 .on_click(move |_, window, cx| {
                     let _ = terminal.update(cx, |this, cx| {
                         this.switch_workspace(index, window, cx);
@@ -335,8 +382,8 @@ impl Workspace {
                 }),
         )
         .item(
-            PopupMenuItem::new(language::text(cx, "workspace.menu.new_canvas_tab"))
-                .icon(Icon::new(IconName::PenTool))
+            SpaceMenuItem::NewCanvasTab
+                .item(cx)
                 .on_click(move |_, window, cx| {
                     let _ = canvas.update(cx, |this, cx| {
                         this.switch_workspace(index, window, cx);
@@ -348,8 +395,8 @@ impl Workspace {
                 }),
         )
         .item(
-            PopupMenuItem::new(language::text(cx, "workspace.menu.new_tower_tab"))
-                .icon(Icon::new(IconName::Building2))
+            SpaceMenuItem::NewTowerTab
+                .item(cx)
                 .on_click(move |_, window, cx| {
                     let _ = tower.update(cx, |this, cx| {
                         // Gentle Tower is one tab per window: an open one
@@ -365,8 +412,8 @@ impl Workspace {
         )
         .separator()
         .item(
-            PopupMenuItem::new(language::text(cx, "workspace.menu.new_workspace"))
-                .icon(Icon::new(IconName::FolderPlus))
+            SpaceMenuItem::NewWorkspace
+                .item(cx)
                 .on_click(move |_, window, cx| {
                     let _ =
                         new_space.update(cx, |this, cx| this.open_workspace_switcher(window, cx));
@@ -374,8 +421,8 @@ impl Workspace {
         )
         .separator()
         .item(
-            PopupMenuItem::new(language::text(cx, "workspace.menu.delete"))
-                .icon(Icon::new(IconName::Trash))
+            SpaceMenuItem::Delete
+                .item(cx)
                 .disabled(!can_delete)
                 .on_click(move |_, window, cx| {
                     let _ = delete.update(cx, |this, cx| {

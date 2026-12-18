@@ -5,14 +5,17 @@
 //! inside it list (the innermost one, when they nest). They stay while they hold no
 //! session and while the machine is away; removing one only forgets it
 //! here, as does removing its machine.
+//! Their right-click menu is a local workspace's, with what runs on that
+//! machine ([`space_menu`]); Badge… opens the local badge picker.
 //! They reorder within their machine (Move up / Move down, or a drag).
 //! One of the machine's sessions or shells dragged onto one of them lists
 //! there, and dragged onto the machine, in the machine's own list: that
 //! choice is saved and wins over the folder, and never changes where the
 //! session or shell runs.
 
+use super::super::badge::BadgeTarget;
 use super::super::badge::{Mark, workspace_avatar};
-use super::super::{AddMenu, AddMenuAction};
+use super::super::{AddMenu, AddMenuAction, SpaceMenuItem, deferred_item};
 use super::parts::ROW;
 use super::*;
 use crate::features::explorer::{ExplorerEvent, ExplorerView};
@@ -21,7 +24,7 @@ use crate::features::remote::{
 };
 use crate::features::terminal::INITIAL_GRID;
 use crate::features::workspaces::{
-    MachineItem, SavedMachinePin, SavedMachineWorkspace, unique_name,
+    Badge, MachineItem, SavedMachinePin, SavedMachineWorkspace, unique_name,
 };
 use gentle_core::paths;
 use gentle_core::remote_machines::{self as machines, Pin, Placement, SessionStatus};
@@ -144,8 +147,24 @@ impl MachineSpaces {
             name,
             root,
             sidebar_expanded: true,
+            badge: Badge::default(),
         });
         Added::New
+    }
+
+    /// The workspace at `root` on `machine`.
+    pub fn find(&self, machine: &str, root: &str) -> Option<&SavedMachineWorkspace> {
+        Some(&self.list[self.position(machine, root)?])
+    }
+
+    /// Give the workspace at `root` on `machine` `badge`.
+    pub fn set_badge(&mut self, machine: &str, root: &str, badge: Badge) -> bool {
+        let Some(index) = self.position(machine, root) else {
+            return false;
+        };
+        let changed = self.list[index].badge != badge;
+        self.list[index].badge = badge;
+        changed
     }
 
     /// Forget the workspaces and pins of every machine `gone` says was
@@ -343,6 +362,27 @@ impl MachineSpaces {
             .filter(move |(index, space)| space.machine == machine && Some(*index) != except)
             .map(|(_, space)| space.name.as_str())
     }
+}
+
+/// The items of a machine workspace's right-click menu, in order (`None`: a
+/// separator): a local workspace's, but Project group… (local groups) and
+/// New canvas tab and New tower tab (they run on this computer); Move up /
+/// Move down after Badge…; New terminal tab only with `terminals`.
+pub(super) fn space_menu(terminals: bool) -> Vec<Option<SpaceMenuItem>> {
+    use SpaceMenuItem::*;
+    let mut items = vec![
+        Some(Rename),
+        Some(Badge),
+        Some(MoveUp),
+        Some(MoveDown),
+        None,
+        Some(NewAgentTab),
+    ];
+    if terminals {
+        items.push(Some(NewTerminalTab));
+    }
+    items.extend([None, Some(NewWorkspace), None, Some(Delete)]);
+    items
 }
 
 impl Workspace {
@@ -794,7 +834,7 @@ impl Workspace {
     /// counts its agent and terminal tabs), and while its machine is
     /// connected a `+` that opens its menu
     /// ([`Self::open_machine_space_add_menu`]). A click folds it; a right
-    /// click opens its menu (Rename, Remove). Its sessions, then its shells,
+    /// click opens its menu ([`space_menu`]). Its sessions, then its shells,
     /// follow, unless folded.
     #[allow(clippy::too_many_arguments)]
     fn machine_space_row(
@@ -861,9 +901,10 @@ impl Workspace {
                     .text_color(ui::faint()),
                 ),
             )
-            // A local workspace's badge: initials and a color from its name.
+            // A local workspace's badge: the one chosen, else initials and
+            // a color from its name.
             .child(
-                workspace_avatar(&Mark::group(&space.name, None))
+                workspace_avatar(&Mark::machine(&space))
                     .debug_selector(move || format!("machine-workspace-badge-{ix}-{w}")),
             )
             .map(|d| {
@@ -1096,7 +1137,14 @@ impl Workspace {
         })
     }
 
-    /// The menu of the machine workspace at `root` on `machine`.
+    /// The right-click menu of the machine workspace at `root` on
+    /// `machine` ([`space_menu`]), with a local workspace's labels and
+    /// icons. New agent tab and New terminal tab start one on that machine
+    /// in its folder; New workspace picks a folder there. While the machine
+    /// is away those are greyed, as are Move up / Move down at either end.
+    /// Delete only forgets it here, at once: it loses nothing on the
+    /// machine, so it asks nothing (a local one's closes its tabs, and
+    /// asks).
     fn open_machine_space_menu(
         &mut self,
         machine: &str,
@@ -1106,65 +1154,85 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let weak = cx.entity().downgrade();
+        let listed = remote::get(cx).and_then(|state| {
+            state
+                .machines()
+                .iter()
+                .find(|entry| entry.saved.fingerprint == machine)
+                .map(|entry| {
+                    let connected = entry.state == MachineState::Connected;
+                    (
+                        entry.saved.name.clone(),
+                        connected,
+                        entry.supports_terminals(),
+                    )
+                })
+        });
+        let (name, connected, terminals) = listed.unwrap_or_default();
         let (can_up, can_down) = self
             .machine_spaces
             .place(machine, root)
             .map_or((false, false), |(at, count)| (at > 0, at + 1 < count));
         let (machine, root) = (machine.to_owned(), root.to_owned());
+        let action = move |item: SpaceMenuItem| -> Option<AddMenuAction> {
+            let (machine, root, name) = (machine.clone(), root.clone(), name.clone());
+            let action: AddMenuAction = match item {
+                SpaceMenuItem::Rename => Rc::new(move |this, window, cx| {
+                    this.start_machine_space_rename(&machine, &root, window, cx)
+                }),
+                SpaceMenuItem::Badge => Rc::new(move |this, window, cx| {
+                    let target = BadgeTarget::Machine {
+                        machine: machine.clone(),
+                        root: root.clone(),
+                    };
+                    this.open_badge_picker(target, position, window, cx)
+                }),
+                SpaceMenuItem::MoveUp | SpaceMenuItem::MoveDown => {
+                    let down = item == SpaceMenuItem::MoveDown;
+                    if !(if down { can_down } else { can_up }) {
+                        return None;
+                    }
+                    Rc::new(move |this, _, cx| this.step_machine_space(&machine, &root, down, cx))
+                }
+                SpaceMenuItem::Delete => {
+                    Rc::new(move |this, _, cx| this.remove_machine_space(&machine, &root, cx))
+                }
+                // What starts something on the machine waits for it.
+                _ if !connected => return None,
+                SpaceMenuItem::NewAgentTab => Rc::new(move |_, window, cx| {
+                    if let Err(why) = remote::open_session(&machine, &root, cx) {
+                        window.push_notification(Notification::warning(why), cx);
+                    }
+                }),
+                SpaceMenuItem::NewTerminalTab => Rc::new(move |this, window, cx| {
+                    let (rows, cols) = INITIAL_GRID;
+                    let start = StartTerminal::Open {
+                        cwd: root.clone(),
+                        rows,
+                        cols,
+                    };
+                    this.open_relay_terminal(&machine, start, None, window, cx);
+                }),
+                SpaceMenuItem::NewWorkspace => Rc::new(move |this, window, cx| {
+                    this.pick_machine_space(machine.clone(), name.clone(), window, cx)
+                }),
+                // Not in a machine workspace's menu.
+                _ => return None,
+            };
+            Some(action)
+        };
         self.open_owned_menu(
             "machine-workspace-menu",
             position,
-            move |menu, window, cx| {
-                let (rename, remove, up, down) = (weak.clone(), weak.clone(), weak.clone(), weak);
-                let (rename_at, remove_at) = ((machine.clone(), root.clone()), (machine, root));
-                let (up_at, down_at) = (rename_at.clone(), rename_at.clone());
-                menu.min_w(rems(220. / 16.).to_pixels(window.rem_size()))
-                    .item(
-                        PopupMenuItem::new(language::text(cx, "workspace.menu.rename"))
-                            .icon(Icon::new(IconName::Pencil))
-                            .on_click(move |_, window, cx| {
-                                let _ = rename.update(cx, |this, cx| {
-                                    this.start_machine_space_rename(
-                                        &rename_at.0,
-                                        &rename_at.1,
-                                        window,
-                                        cx,
-                                    )
-                                });
-                            }),
-                    )
-                    .item(
-                        PopupMenuItem::new(language::text(cx, "workspace.tabs.move_up"))
-                            .icon(Icon::new(IconName::ArrowUp))
-                            .disabled(!can_up)
-                            .on_click(move |_, _, cx| {
-                                let _ = up.update(cx, |this, cx| {
-                                    this.step_machine_space(&up_at.0, &up_at.1, false, cx)
-                                });
-                            }),
-                    )
-                    .item(
-                        PopupMenuItem::new(language::text(cx, "workspace.tabs.move_down"))
-                            .icon(Icon::new(IconName::ArrowDown))
-                            .disabled(!can_down)
-                            .on_click(move |_, _, cx| {
-                                let _ = down.update(cx, |this, cx| {
-                                    this.step_machine_space(&down_at.0, &down_at.1, true, cx)
-                                });
-                            }),
-                    )
-                    .item(
-                        PopupMenuItem::new(language::text(
-                            cx,
-                            "workspace.machines.workspace_remove",
-                        ))
-                        .icon(Icon::new(IconName::X))
-                        .on_click(move |_, _, cx| {
-                            let _ = remove.update(cx, |this, cx| {
-                                this.remove_machine_space(&remove_at.0, &remove_at.1, cx)
-                            });
-                        }),
-                    )
+            move |mut menu, window, cx| {
+                menu = menu.min_w(rems(220. / 16.).to_pixels(window.rem_size()));
+                for item in space_menu(terminals) {
+                    menu = match item {
+                        None => menu.separator(),
+                        Some(item) => menu.item(deferred_item(item.item(cx), &weak, action(item))),
+                    };
+                }
+                menu
             },
             window,
             cx,
@@ -1832,6 +1900,223 @@ mod tests {
             .expect("no badge");
         let row = cx.debug_bounds("machine-workspace-0-0").unwrap();
         assert!(row.contains(&badge.center()));
+    }
+
+    /// Right-click `box`'s first workspace: its menu opens, and these
+    /// `keys` pick in it.
+    fn pick_from_menu(workspace: &Entity<Workspace>, keys: &str, cx: &mut VisualTestContext) {
+        draw(cx);
+        let row = cx.debug_bounds("machine-workspace-0-0").unwrap().center();
+        cx.simulate_mouse_down(
+            row,
+            gpui_kit::MouseButton::Right,
+            gpui_kit::Modifiers::none(),
+        );
+        draw(cx);
+        assert!(
+            workspace.read_with(cx, |ws, _| ws.popups_open()),
+            "the right click opened no menu"
+        );
+        // Off the menu, so no item is chosen by the pointer: keys alone.
+        let away = gpui_kit::point(gpui_kit::px(1.), gpui_kit::px(1.));
+        cx.simulate_mouse_move(away, None, gpui_kit::Modifiers::none());
+        draw(cx);
+        cx.simulate_keystrokes(keys);
+        draw(cx);
+    }
+
+    /// A machine workspace's right-click menu is a local workspace's, with
+    /// what runs on that machine, separated as the local one: Rename,
+    /// Badge…, Move up / Move down; New agent tab, New terminal tab (only
+    /// while the machine offers terminals); New workspace; Delete.
+    #[test]
+    fn the_right_click_menu_matches_a_local_workspaces() {
+        use super::super::super::SpaceMenuItem::*;
+
+        let with = [
+            Some(Rename),
+            Some(Badge),
+            Some(MoveUp),
+            Some(MoveDown),
+            None,
+            Some(NewAgentTab),
+            Some(NewTerminalTab),
+            None,
+            Some(NewWorkspace),
+            None,
+            Some(Delete),
+        ];
+        assert_eq!(super::space_menu(true), with);
+        let without: Vec<_> = with
+            .into_iter()
+            .filter(|item| *item != Some(NewTerminalTab))
+            .collect();
+        assert_eq!(super::space_menu(false), without);
+    }
+
+    /// While its machine is away, the items that start something there
+    /// are greyed (keys skip them): after Rename and Badge…, the next one
+    /// is Delete, and nothing is opened or sent.
+    #[gpui_kit::test]
+    fn the_right_click_menu_greys_new_tabs_while_the_machine_is_away(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, received) = served(cx, "ctx-away", Vec::new());
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx)
+            });
+            remote::set_machine_state(
+                &saved.fingerprint,
+                remote::MachineState::Unreachable("gone".into()),
+                cx,
+            );
+        });
+        pick_from_menu(&workspace, "down down down enter", &mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            assert!(ws.overlay.is_none());
+            assert!(ws.machine_spaces.list.is_empty(), "Delete wasn't third");
+        });
+        sent_nothing(&received);
+    }
+
+    /// New agent tab starts a session in the workspace's folder there.
+    #[gpui_kit::test]
+    fn the_menus_new_agent_tab_starts_a_session_in_its_folder(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, received) = served(cx, "ctx-agent", Vec::new());
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx)
+            })
+        });
+        // From the end: Delete, New workspace, New agent tab.
+        pick_from_menu(&workspace, "up up up enter", &mut cx);
+        let (open, _) = sent(&received, "open");
+        assert_eq!(open["cwd"], "/srv/app");
+    }
+
+    /// New terminal tab opens a shell on that machine in the workspace's
+    /// folder.
+    #[gpui_kit::test]
+    fn the_menus_new_terminal_tab_opens_a_shell_in_its_folder(cx: &mut TestAppContext) {
+        use remote::TestTerminalConnections;
+
+        cx.executor().allow_parking();
+        let (workspace, mut cx, saved, _scratch, _received) =
+            served_with(cx, "ctx-terminal", Vec::new(), true);
+        let mut hello = pi_rpc::remote::plain::hello();
+        hello["terminalSessions"] = true.into();
+        let (desktop, relay) = relay_pair();
+        cx.update(|_, cx| {
+            let mut queue = TestTerminalConnections::default();
+            queue.0.push_back((desktop, hello));
+            cx.set_global(queue);
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx)
+            })
+        });
+        // From the end: Delete, New workspace, New terminal tab.
+        pick_from_menu(&workspace, "up up up enter", &mut cx);
+        let open = next_record(&mut cx, &relay);
+        assert_eq!(open["type"], "terminal_open");
+        assert_eq!(open["cwd"], "/srv/app");
+    }
+
+    /// New workspace opens the folder picker on that machine.
+    #[gpui_kit::test]
+    fn the_menus_new_workspace_picks_a_folder_on_that_machine(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _received) = served(cx, "ctx-new", Vec::new());
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx)
+            })
+        });
+        pick_from_menu(&workspace, "up up enter", &mut cx);
+        assert!(workspace.read_with(&cx, |ws, _| {
+            matches!(
+                ws.overlay,
+                Some((super::super::super::Overlay::Explorer(_), _))
+            )
+        }));
+    }
+
+    /// Delete forgets the workspace here, and what was dragged under it,
+    /// at once (it loses nothing on the machine) and saves; its sessions
+    /// list on the machine again. Nothing is sent to the machine.
+    #[gpui_kit::test]
+    fn the_menus_delete_forgets_it_and_its_pins(cx: &mut TestAppContext) {
+        let sessions = vec![listed("inside", Some("/srv/other"))];
+        let (workspace, mut cx, saved, _scratch, received) = served(cx, "ctx-delete", sessions);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx);
+                ws.add_machine_space(&saved.fingerprint, "/srv/web", cx);
+                let item = super::MachineItem::Session("inside".into());
+                ws.machine_spaces.pin(
+                    &saved.fingerprint,
+                    item,
+                    (&saved.fingerprint, Some("/srv/app")),
+                );
+                // Saved: only the removal asks for another save.
+                ws.save_task = None;
+            })
+        });
+        pick_from_menu(&workspace, "up enter", &mut cx);
+        let roots = workspace.read_with(&cx, |ws, cx| {
+            ws.snapshot(cx)
+                .machine_workspaces
+                .into_iter()
+                .map(|space| space.root)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(roots, ["/srv/web"]);
+        assert!(saved_pins(&workspace, &mut cx).is_empty());
+        assert!(workspace.read_with(&cx, |ws, _| ws.save_task.is_some()));
+        assert!(cx.debug_bounds("sidebar-remote-session-0-0").is_some());
+        sent_nothing(&received);
+    }
+
+    /// Badge… opens the local badge picker for the machine workspace: the
+    /// icon and color chosen there show on its row and are saved.
+    #[gpui_kit::test]
+    fn the_menus_badge_picks_its_icon_and_color(cx: &mut TestAppContext) {
+        use super::super::super::badge::BadgeTarget;
+        use crate::features::workspaces::{Badge, BadgeColor, BadgeIcon};
+
+        let (workspace, mut cx, saved, _scratch, _received) = served(cx, "ctx-badge", Vec::new());
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx)
+            })
+        });
+        pick_from_menu(&workspace, "down down enter", &mut cx);
+        let target = BadgeTarget::Machine {
+            machine: saved.fingerprint.clone(),
+            root: "/srv/app".into(),
+        };
+        let open = workspace.read_with(&cx, |ws, _| ws.badge_picker.clone());
+        assert!(open.is_some_and(|(at, _)| at == target), "no picker for it");
+        // As the picker's icon cell, then its color swatch.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.choose_target_glyph(&target, Some(BadgeIcon::Rocket), cx);
+                let badge = Badge {
+                    icon: Some(BadgeIcon::Rocket),
+                    color: Some(BadgeColor::Teal),
+                };
+                ws.set_target_badge(&target, badge, cx);
+            })
+        });
+        draw(&mut cx);
+        let chosen = Badge {
+            icon: Some(BadgeIcon::Rocket),
+            color: Some(BadgeColor::Teal),
+        };
+        let snapshot = workspace.read_with(&cx, |ws, cx| ws.snapshot(cx).machine_workspaces);
+        assert_eq!(snapshot[0].badge, chosen);
+        // The row draws the saved badge, not one from its name.
+        let drawn = workspace.read_with(&cx, |ws, _| {
+            super::super::super::badge::Mark::machine(&ws.machine_spaces.list[0]).badge()
+        });
+        assert_eq!(drawn, chosen);
     }
 
     /// A machine workspace lists under its machine even with no session;

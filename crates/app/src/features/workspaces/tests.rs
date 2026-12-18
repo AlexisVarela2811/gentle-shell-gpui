@@ -118,7 +118,7 @@ fn recent_folders_are_optional() {
 }
 
 /// Workspaces on another machine round-trip in order, each with its machine,
-/// name, folder as that machine spells it and fold; a file from before them
+/// name, folder as that machine spells it, fold and badge; a file from before them
 /// loads with none and keeps its workspaces, and an empty list stays out of
 /// the file.
 #[test]
@@ -130,19 +130,26 @@ fn machine_workspaces_are_optional() {
             name: "app".into(),
             root: "/home/me/code/app".into(),
             sidebar_expanded: true,
+            badge: Badge {
+                icon: Some(BadgeIcon::Rocket),
+                color: Some(BadgeColor::Teal),
+            },
         },
         SavedMachineWorkspace {
             machine: "SHA256:box".into(),
             name: "site".into(),
             root: "C:/Work/Site".into(),
             sidebar_expanded: false,
+            badge: Badge::default(),
         },
     ];
     let json = serde_json::to_value(&state).unwrap();
+    // A badge left as its name picks it stays out of the file.
     assert_eq!(
         json["machine_workspaces"],
         serde_json::json!([
-            {"machine": "SHA256:wsl", "name": "app", "root": "/home/me/code/app", "sidebar_expanded": true},
+            {"machine": "SHA256:wsl", "name": "app", "root": "/home/me/code/app", "sidebar_expanded": true,
+             "badge": {"icon": "rocket", "color": "teal"}},
             {"machine": "SHA256:box", "name": "site", "root": "C:/Work/Site", "sidebar_expanded": false},
         ])
     );
@@ -154,6 +161,8 @@ fn machine_workspaces_are_optional() {
     )
     .unwrap();
     assert!(unfolded.sidebar_expanded);
+    // One saved before badges reads with the badge its name picks.
+    assert!(unfolded.badge.is_default());
     let mut legacy = json;
     legacy.as_object_mut().unwrap().remove("machine_workspaces");
     let old: SavedState = serde_json::from_value(legacy).unwrap();
