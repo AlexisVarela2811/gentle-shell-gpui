@@ -186,13 +186,22 @@ impl ProfilesView {
                     done(this, cx);
                 }
                 Err(DiskWriteError::Conflict { latest }) => {
+                    // Unsaved edits survive only on a profile that still
+                    // exists; adopting a file without it drops them.
+                    let suffix = if this.change_count() > 0
+                        && this.selected.as_ref().is_some_and(|s| !latest.has(s))
+                    {
+                        "profiles.error.conflict_deleted_suffix"
+                    } else {
+                        "profiles.error.conflict_suffix"
+                    };
                     this.adopt_disk_file(*latest);
                     this.say(
                         format!(
                             "{}{}{}",
                             language::text(cx, "profiles.error.conflict_prefix"),
                             ConfigStore::Profiles,
-                            language::text(cx, "profiles.error.conflict_suffix")
+                            language::text(cx, suffix)
                         ),
                         Tone::Bad,
                     );

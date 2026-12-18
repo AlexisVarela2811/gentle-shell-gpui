@@ -3057,6 +3057,7 @@
   "profiles.error.busy_save_suffix": " no se escribió. Tus cambios sin guardar quedan; guarda de nuevo cuando termine la aplicación.",
   "profiles.error.cannot_open_prefix": "No pude abrir los perfiles de agentes:",
   "profiles.error.channel_failed": "El canal de Gentle Desktop falló en esta pestaña, así que Perfiles no puede saber si Gentle Shell es el dueño de la configuración. Reinicia el Gentle Shell de la pestaña y abre Perfiles de nuevo.",
+  "profiles.error.conflict_deleted_suffix": " cambió en Gentle Shell desde que Perfiles lo leyó, y el perfil que editabas se eliminó allí. No se sobrescribió nada; ahora se está leyendo lo último, y no se pudieron conservar los cambios sin guardar de ese perfil.",
   "profiles.error.conflict_prefix": "No se guardó: el store ",
   "profiles.error.conflict_suffix": " cambió en Gentle Shell desde que Perfiles lo leyó. No se sobrescribió nada; ahora se está leyendo lo último, y tus cambios sin guardar quedan para que los revises y guardes de nuevo.",
   "profiles.error.could_not_create_prefix": "No pude crear el store de perfiles:",

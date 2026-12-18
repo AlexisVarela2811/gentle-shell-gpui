@@ -3057,6 +3057,7 @@
   "profiles.error.busy_save_suffix": " store was not written. Your unsaved edits stay; save again once the apply finishes.",
   "profiles.error.cannot_open_prefix": "Cannot open agent profiles:",
   "profiles.error.channel_failed": "Gentle Desktop's channel failed in this tab, so Profiles cannot tell whether Gentle Shell owns the configuration. Restart the tab's Gentle Shell, then open Profiles again.",
+  "profiles.error.conflict_deleted_suffix": " store changed in Gentle Shell since Profiles read it, and the profile you were editing was deleted there. Nothing was overwritten; the latest is being read now, and that profile's unsaved edits could not be kept.",
   "profiles.error.conflict_prefix": "Not saved: the ",
   "profiles.error.conflict_suffix": " store changed in Gentle Shell since Profiles read it. Nothing was overwritten; the latest is being read now, and your unsaved edits stay so you can review them and save again.",
   "profiles.error.could_not_create_prefix": "Could not create the profiles store:",
