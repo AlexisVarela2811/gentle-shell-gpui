@@ -435,21 +435,25 @@ pub enum MakeDefaultOutcome {
     },
 }
 
-/// Restore only the `active` marker in `profiles.json` on rollback, re-reading
-/// the file so unrelated profile changes saved in another session survive.
-fn restore_active_marker(
+/// Roll back the `active` marker this apply claimed, re-reading the file so
+/// unrelated profile changes saved in another session survive. Only while
+/// `claimed` is still the marker: a default another session picked since
+/// (or a file it removed or broke) is left as it is. `true` when restored.
+pub(super) fn restore_active_marker(
     path: &Path,
+    claimed: &str,
     previous_active: Option<&str>,
-    fallback: &ProfilesFile,
-) -> io::Result<()> {
-    let mut restored = match read_store(path) {
-        StoreRead::Valid(current, _) => current,
-        _ => fallback.clone(),
+) -> io::Result<bool> {
+    let StoreRead::Valid(mut current, _) = read_store(path) else {
+        return Ok(false);
     };
-    restored.active = previous_active
-        .filter(|name| restored.has(name))
+    if current.active.as_deref() != Some(claimed) {
+        return Ok(false);
+    }
+    current.active = previous_active
+        .filter(|name| current.has(name))
         .map(str::to_string);
-    write_atomic(path, &serialize_profiles(&restored))
+    write_atomic(path, &serialize_profiles(&current)).map(|()| true)
 }
 
 /// The guarded global apply: re-read `profiles.json` before claiming the
@@ -557,8 +561,8 @@ pub fn make_default(
                 restored.push("routing");
             }
         }
-        if restore_active_marker(&profiles_path, previous_active_name.as_deref(), &disk_file)
-            .is_ok()
+        if restore_active_marker(&profiles_path, name, previous_active_name.as_deref())
+            .unwrap_or(false)
         {
             restored.push("active marker");
         }

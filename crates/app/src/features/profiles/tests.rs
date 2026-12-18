@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use super::actions::{export_folder, missing_sign_in, notes_besides};
 use super::apply::{
     MakeDefaultOutcome, SettingsWrite, apply_orchestrator_settings, make_default,
-    plan_make_default, sha256_hex, update_managed_ownership,
+    plan_make_default, restore_active_marker, sha256_hex, update_managed_ownership,
 };
 use super::env::{
     ApplyAnswer, ConfigChange, ConfigFailure, ConfigOutcome, ConfigPort, ConfigTicket, Env, Landed,
@@ -2163,6 +2163,42 @@ fn make_default_and_rollback_preserve_other_profiles_edited_on_disk() {
     };
     assert_eq!(after_rollback.active.as_deref(), Some("fast"));
     assert_eq!(after_rollback.get("team"), Some(&team_v3));
+}
+
+#[test]
+fn make_default_rollback_keeps_a_default_another_session_claimed() {
+    let scratch = Scratch::new("rollback-claimed-elsewhere");
+    let path = scratch.env().profiles_path();
+    let file = create_profile(
+        &bootstrap_profiles(&Routing::default()),
+        "fast",
+        Routing::default(),
+    )
+    .unwrap();
+    let file = create_profile(&file, "team", Routing::default()).unwrap();
+
+    // Still our claim: the previous default comes back.
+    let mut claimed = file.clone();
+    claimed.active = Some("fast".into());
+    write_atomic(&path, &serialize_profiles(&claimed)).unwrap();
+    assert!(restore_active_marker(&path, "fast", Some("current")).unwrap());
+    let StoreRead::Valid(restored, _) = read_store(&path) else {
+        panic!("expected valid profiles.json");
+    };
+    assert_eq!(restored.active.as_deref(), Some("current"));
+
+    // The terminal made `team` the default while the apply ran: keep it.
+    let mut elsewhere = file.clone();
+    elsewhere.active = Some("team".into());
+    let text = serialize_profiles(&elsewhere);
+    write_atomic(&path, &text).unwrap();
+    assert!(!restore_active_marker(&path, "fast", Some("current")).unwrap());
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+
+    // A file broken meanwhile is never replaced by an older copy.
+    fs::write(&path, "{broken").unwrap();
+    assert!(!restore_active_marker(&path, "fast", Some("current")).unwrap());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{broken");
 }
 
 #[test]
