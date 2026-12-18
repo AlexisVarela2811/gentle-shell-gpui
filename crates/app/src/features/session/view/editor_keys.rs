@@ -32,30 +32,54 @@ impl SessionView {
             {
                 return false;
             }
-            // The focused input's bindings normally outrank its session.
-            // A composer action takes precedence there, but not over other
-            // app actions; selected text is still left to Copy.
+            // The focused input's default bindings otherwise mask session
+            // bindings. Explicit user bindings take priority over defaults.
             if first.is_some_and(|name| name.starts_with("input::")) {
-                bindings
+                if let Some(binding) = bindings
                     .iter()
-                    .map(|b| b.action().name())
-                    .find(|name| {
-                        [
-                            DeleteToLineStart.name(),
-                            DeleteToLineEnd.name(),
-                            ClearComposer.name(),
-                        ]
-                        .contains(name)
-                    })
-                    .or(first)
+                    .find(|binding| crate::app::is_user_binding(binding, cx))
+                {
+                    Some((binding.action().boxed_clone(), true))
+                } else {
+                    bindings
+                        .iter()
+                        .find(|binding| {
+                            [
+                                DeleteToLineStart.name(),
+                                DeleteToLineEnd.name(),
+                                ClearComposer.name(),
+                            ]
+                            .contains(&binding.action().name())
+                        })
+                        .map(|binding| (binding.action().boxed_clone(), false))
+                }
             } else {
-                first
+                first_binding.map(|binding| (binding.action().boxed_clone(), false))
             }
         };
-        match action {
+        let Some((action, dispatch)) = action else {
+            return false;
+        };
+        let name = action.name();
+        if name == ClearComposer.name()
+            && self.composer.read(cx).is_copyable()
+            && keystroke.key == "c"
+            && keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.shift
+            && !keystroke.modifiers.platform
+            && !keystroke.modifiers.function
+        {
+            return false;
+        }
+        match Some(name) {
             Some(name) if name == DeleteToLineStart.name() => self.edit_composer("u", window, cx),
             Some(name) if name == DeleteToLineEnd.name() => self.edit_composer("k", window, cx),
             Some(name) if name == ClearComposer.name() => self.edit_composer("c", window, cx),
+            _ if dispatch => {
+                window.dispatch_action(action, cx);
+                true
+            }
             _ => false,
         }
     }
@@ -126,7 +150,7 @@ impl SessionView {
                 self.set_composer_text(text, caret, window, cx);
             }
             "c" => {
-                if text.is_empty() || self.composer.read(cx).is_copyable() {
+                if text.is_empty() {
                     return false;
                 }
                 self.set_composer_text(String::new(), 0, window, cx);
@@ -380,6 +404,62 @@ mod tests {
             assert_eq!(composer_text(&view, cx), expected, "{context}");
             assert_eq!(view.read_with(cx, |view, _| view.live.close_hints), 0);
         }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[gpui::test]
+    fn ctrl_c_contextual_palette_wins_with_draft(cx: &mut TestAppContext) {
+        let (view, cx) = tab(cx, std::env::temp_dir());
+        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+        let observed = opened.clone();
+        cx.update(|_, cx| {
+            let messages = crate::app::bind_keys_from(
+                gentle_core::keymap::parse(r#"{"bindings":[{"keys":"ctrl-c","action":"gentle::OpenPalette","context":"GentleSession"}]}"#),
+                cx,
+            );
+            assert!(messages.iter().all(|message| !message.contains("unknown action")), "{messages:?}");
+            cx.on_action(move |_: &crate::features::workspace::OpenPalette, _| observed.set(observed.get() + 1));
+        });
+        type_now(&view, cx, "hello world", 5);
+        press(cx, "ctrl-c");
+        assert_eq!(opened.get(), 1);
+        assert_eq!(composer_text(&view, cx), "hello world");
+        assert_eq!(view.read_with(cx, |view, _| view.live.stopping), None);
+        assert_eq!(view.read_with(cx, |view, _| view.live.close_hints), 0);
+        assert!(view.read_with(cx, |view, _| view.live.double_interrupt.armed().is_none()));
+    }
+
+    #[gpui::test]
+    fn ctrl_c_custom_clear_clears_selected_draft(cx: &mut TestAppContext) {
+        let (view, cx) = tab(cx, std::env::temp_dir());
+        cx.update(|_, cx| {
+            let messages = crate::app::bind_keys_from(
+                gentle_core::keymap::parse(
+                    r#"{"bindings":[{"keys":"ctrl-alt-c","action":"session::ClearComposer"}]}"#,
+                ),
+                cx,
+            );
+            assert!(
+                messages
+                    .iter()
+                    .all(|message| !message.contains("unknown action")),
+                "{messages:?}"
+            );
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("sentinel".into()));
+        });
+        type_now(&view, cx, "hello world", 5);
+        view.update_in(cx, |view, _, cx| {
+            view.composer
+                .update(cx, |state, cx| state.set_selected_range(0..5, cx));
+        });
+        press(cx, "ctrl-alt-c");
+        assert_eq!(composer_text(&view, cx), "");
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                .as_deref(),
+            Some("sentinel")
+        );
+        assert_eq!(view.read_with(cx, |view, _| view.live.close_hints), 0);
     }
 
     #[gpui::test]
