@@ -1003,7 +1003,7 @@ The canvas is detected from the Gentle Desktop `design_canvas` events and seed (
 
 ## Limits of an RPC host
 
-- Helpers' model, tokens and cost arrive only from backends whose `capabilities` offer `list_subagents`; the token breakdown and a real cost are unavailable while a helper is in flight (its reported `0.0` is not a price, while a settled `0.0000` is). Older Shells keep the legacy `gentle-agents` widget without model/usage/cost.
+- Helpers' model, tokens and cost arrive only from backends whose `capabilities` offer `list_subagents`; the token breakdown is unavailable while a helper is in flight, and so is its cost while it reports `0.0` (not a price yet; a cost it does report shows, and a settled `0.0000` is a real one). Older Shells keep the legacy `gentle-agents` widget without model/usage/cost.
 - Claude subscription windows arrive through the `rate_limit` event when the backend advertises `get_subscription_usage`; without it the app sees only the legacy limit notices (`notify`), not the full windows.
 - Claude subscription windows are one `claude` provider for every account: `get_subscription_usage` and `rate_limit` snapshots name no account, so Usage and the plan-limits chip cannot tell which of `claude-profile-accounts.json`'s accounts a window belongs to. Attributing them per account needs Gentle Shell to key Claude's snapshots by account name (or say which account a session's turns use).
 - Helpers and background jobs stop directly only when the backend offers `cancel_subagent`/`cancel_job`; without them the Agents panel keeps the legacy "ask the agent to run `subagent_cancel`" prompt, and jobs have no cancel.

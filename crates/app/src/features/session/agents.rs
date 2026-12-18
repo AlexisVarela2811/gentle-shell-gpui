@@ -719,11 +719,9 @@ impl SessionView {
                 .iter()
                 .map(|helper| {
                     let (model, cost, tokens) = match helper {
-                        Helper::Structured(agent, _) => (
-                            agent.model.clone(),
-                            Some(agent.usage.cost),
-                            Some(agent.usage.total),
-                        ),
+                        Helper::Structured(agent, _) => {
+                            (agent.model.clone(), helper.cost(), Some(agent.usage.total))
+                        }
                         Helper::Legacy(_) => (None, None, None),
                     };
                     json!({
