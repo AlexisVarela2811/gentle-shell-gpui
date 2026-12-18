@@ -13,7 +13,7 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.composer.focus_handle(cx).is_focused(window) {
+        if !self.composer.focus_handle(cx).is_focused(window) || window.has_pending_keystrokes() {
             return false;
         }
         let action = {
@@ -356,6 +356,45 @@ mod tests {
         press(cx, "ctrl-k");
         assert!(opened.get());
         assert_eq!(composer_text(&view, cx), "abcdef");
+    }
+
+    fn pending_palette_sequence(cx: &mut TestAppContext, action: &str, standalone: &str) {
+        let (view, cx) = tab(cx, std::env::temp_dir());
+        let opened = std::rc::Rc::new(std::cell::Cell::new(false));
+        let observed = opened.clone();
+        cx.update(|_, cx| {
+            let file = format!(
+                r#"{{"bindings":[{{"keys":"ctrl-alt-y","action":"{action}"}},{{"keys":"ctrl-x ctrl-alt-y","action":"gentle::OpenPalette"}}]}}"#
+            );
+            let messages = crate::app::bind_keys_from(gentle_core::keymap::parse(&file), cx);
+            assert!(messages.is_empty(), "{messages:?}");
+            cx.on_action(move |_: &crate::features::workspace::OpenPalette, _| observed.set(true));
+        });
+        type_now(&view, cx, "abcdef", 3);
+        press(cx, "ctrl-alt-y");
+        assert_eq!(composer_text(&view, cx), standalone);
+        assert!(!opened.get());
+
+        type_now(&view, cx, "abcdef", 3);
+        press(cx, "ctrl-x");
+        press(cx, "ctrl-alt-y");
+        assert_eq!(composer_text(&view, cx), "abcdef");
+        assert!(opened.get(), "the palette action should dispatch");
+    }
+
+    #[gpui::test]
+    fn pending_palette_sequence_beats_delete_to_line_end(cx: &mut TestAppContext) {
+        pending_palette_sequence(cx, "session::DeleteToLineEnd", "abc");
+    }
+
+    #[gpui::test]
+    fn pending_palette_sequence_beats_delete_to_line_start(cx: &mut TestAppContext) {
+        pending_palette_sequence(cx, "session::DeleteToLineStart", "def");
+    }
+
+    #[gpui::test]
+    fn pending_palette_sequence_beats_clear_composer(cx: &mut TestAppContext) {
+        pending_palette_sequence(cx, "session::ClearComposer", "");
     }
 
     #[gpui::test]
