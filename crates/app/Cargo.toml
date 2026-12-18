@@ -115,6 +115,9 @@ windows = { version = "0.62", features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
+    # GetCommandLineW: the arguments an app with RedirectionGuard starts
+    # again with (platform::redirection_guard).
+    "Win32_System_Environment",
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
     "Win32_System_Threading",
