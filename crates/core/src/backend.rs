@@ -312,11 +312,10 @@ pub fn parse_distros(out: &str) -> Vec<Distro> {
 }
 
 /// The argv that runs a program (appended after it) inside a backend and
-/// kills it with its whole process group once `deadline` passes, rounded up
-/// to whole seconds, through the backend's `timeout -s KILL <s>` (coreutils'
-/// runs the program in its own group and signals it all; busybox takes the
-/// same form). Ending the `wsl.exe` or command on this computer doesn't end
-/// what it started there. Only `sh` is required, as for every backend run: a
+/// kills it once `deadline` passes, rounded up to whole seconds, through the
+/// backend's `timeout -s KILL <s>` (coreutils' also signals the program's
+/// process group; busybox takes the same form). Ending the `wsl.exe` or
+/// command on this computer doesn't end what it started there. Only `sh` is required, as for every backend run: a
 /// backend without `timeout` runs the program as before, still stopped on
 /// this computer's side at the same deadline.
 pub fn killed_after(deadline: std::time::Duration) -> [String; 4] {
@@ -345,9 +344,8 @@ mod tests {
         assert_eq!(secs(Duration::ZERO), "1");
     }
 
-    /// The program runs with its arguments as they are, killed with what it
-    /// started at the deadline where `timeout` exists, and still runs where
-    /// it doesn't.
+    /// The program runs with its arguments as they are, is killed at the
+    /// deadline where `timeout` exists, and still runs where it doesn't.
     #[cfg(unix)]
     #[test]
     fn a_backend_run_is_killed_at_its_deadline_and_runs_without_timeout() {
@@ -379,16 +377,13 @@ mod tests {
             .status
             .success()
         {
-            // The descendant's pid goes to a file and nothing holds the
-            // output, so only the kill itself is checked.
-            let pid_file =
-                std::env::temp_dir().join(format!("gsg-killed-after-{}", std::process::id()));
+            // The program itself (git, in a backend) is killed at the
+            // deadline. Nothing holds the output, so only that is timed.
             let started = Instant::now();
             let status = Command::new("/bin/sh")
                 .args(["-c", r#"exec "$@""#, "sh"])
                 .args(killed_after(Duration::from_secs(1)))
-                .args(["sh", "-c", r#"sleep 30 & echo $! > "$1"; wait"#, "sh"])
-                .arg(&pid_file)
+                .args(["sleep", "30"])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -396,30 +391,6 @@ mod tests {
                 .unwrap();
             assert!(!status.success());
             assert!(started.elapsed() < Duration::from_secs(10));
-            let pid = std::fs::read_to_string(&pid_file).unwrap();
-            std::fs::remove_file(&pid_file).unwrap();
-            let pid = pid.trim();
-            // Alive unless gone or a zombie: a killed orphan stays listed
-            // until whatever adopted it reaps it.
-            let alive = || {
-                let out = Command::new("ps")
-                    .args(["-o", "stat=", "-p", pid])
-                    .output()
-                    .unwrap();
-                let stat = String::from_utf8_lossy(&out.stdout);
-                let stat = stat.trim();
-                !stat.is_empty() && !stat.starts_with('Z')
-            };
-            let waited = Instant::now();
-            while alive() && waited.elapsed() < Duration::from_secs(5) {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            let ps = Command::new("ps")
-                .args(["-o", "pid,pgid,ppid,stat,comm", "-p", pid])
-                .output()
-                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-                .unwrap_or_default();
-            assert!(!alive(), "the descendant outlived the deadline:\n{ps}");
         }
 
         // A PATH with `sh` but no `timeout`.

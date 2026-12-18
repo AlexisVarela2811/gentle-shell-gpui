@@ -434,7 +434,7 @@ pub fn git(cwd: &Path, env: &[(&str, &str)]) -> Command {
 /// [`git`] for a run stopped at `deadline` (the git module's bounded
 /// reads). Run through a backend, the deadline also holds inside it: killing
 /// `wsl.exe` or the command on this computer doesn't end the `git` it
-/// started in the distro, so there `timeout` kills git's process group too.
+/// started in the distro, so there `timeout` kills git too.
 pub fn git_within(cwd: &Path, env: &[(&str, &str)], deadline: Duration) -> Command {
     git_command(cwd, env, Some(deadline))
 }
