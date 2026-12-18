@@ -1646,6 +1646,23 @@ test('the working line the Inbox gave goes when the host goes quiet, and a runni
   assert.equal(strip.hidden, false, 'a turn of its own runs: the line stays');
 });
 
+// The Inbox puts an unreachable machine's sessions in Offline, whatever state
+// they were last in: the conversation doesn't say Working for them either.
+test('the working line the Inbox gave goes when the session\'s machine is out of reach, and a running turn keeps it', async (t) => {
+  const busy = { id: 's9', state: 'working', title: 'Waits on a worker', since: Date.now() - 60000, cwd: '/work/x' };
+  const { root, stream, view } = conversationOf(t, busy);
+  stream.fire('snapshot', { messages: [{ role: 'user', content: 'port it' }], state: { isStreaming: false }, questions: [] });
+  await settle();
+  const strip = classed(root, 'strip')[0];
+  assert.equal(strip.hidden, false, 'reachable, the Inbox says Working');
+  app.state.machines = [studio([busy], { status: 'unreachable' })];
+  view.machines();
+  assert.equal(strip.hidden, true, 'the Inbox says Offline: the line goes');
+  stream.fire('snapshot', { messages: [{ role: 'user', content: 'port it' }], state: { isStreaming: true }, questions: [] });
+  await settle();
+  assert.equal(strip.hidden, false, 'a turn of its own runs: the line stays');
+});
+
 test('answering an approval leaves «Approved · time» where it was asked; denying leaves «Denied»', async (t) => {
   const { root, stream } = conversationOf(t, { id: 's3', state: 'waiting', title: 'Prune', cwd: '/work/engram' });
   const ask = { id: 'q1', method: 'confirm', title: 'Run this command?', message: 'engram prune --older-than 90d' };

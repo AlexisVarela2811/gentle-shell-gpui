@@ -1707,9 +1707,9 @@ export function conversation(machineId, sessionId) {
     // Working, as the Inbox says it too (a subagent or a background process
     // the agent waits on, with no turn running), or a question waiting: the
     // screen says what it is about to do. Not once the session is over: the
-    // card above the composer says why. Nor once the host goes quiet: the
-    // Inbox no longer says Working then.
-    const busy = working || (meta().session?.state === 'working' && !over && !isStale());
+    // card above the composer says why. Nor once the host goes quiet or the
+    // machine is out of reach: the Inbox no longer says Working then.
+    const busy = working || (meta().session?.state === 'working' && !over && !off && !isStale());
     strip.hidden = !busy && !(waits && !over);
     strip.classList.toggle('waits', waits);
     const mark = waits ? 'needs' : 'working';
