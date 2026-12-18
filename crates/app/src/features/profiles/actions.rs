@@ -127,20 +127,12 @@ pub(super) fn missing_sign_in(
 }
 
 impl ProfilesView {
-    /// Adopt a freshly read `ProfilesFile` from disk and re-sync `stored` (and
-    /// `draft` unless the user has unsaved edits on the still-selected
-    /// profile), matching `adopt_rpc`.
+    /// Adopt a freshly read `ProfilesFile` from disk, keeping the selection
+    /// and its unsaved edits as a load does (`apply_loaded`).
     fn adopt_disk_file(&mut self, latest: ProfilesFile) {
         let dirty = self.change_count() > 0;
-        let keep = self.selected.clone().filter(|n| latest.has(n));
         self.file = latest;
-        let target = keep
-            .clone()
-            .or_else(|| self.pin_winner())
-            .or_else(|| self.file.active.clone().filter(|a| self.file.has(a)))
-            .or_else(|| self.file.names().next().map(str::to_string));
-        let keep_draft = dirty && keep.is_some() && keep == target;
-        self.select(target, keep_draft);
+        self.reselect(dirty);
     }
 
     /// Write one profile edit to profiles.json (re-reading the file first on
