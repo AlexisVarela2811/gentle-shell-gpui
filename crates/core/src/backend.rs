@@ -379,14 +379,47 @@ mod tests {
             .status
             .success()
         {
+            // The descendant's pid goes to a file and nothing holds the
+            // output, so only the kill itself is checked.
+            let pid_file =
+                std::env::temp_dir().join(format!("gsg-killed-after-{}", std::process::id()));
             let started = Instant::now();
-            let out = run(
-                &path,
-                Duration::from_secs(1),
-                &["sh", "-c", "sleep 30 & sleep 30"],
-            );
-            assert!(!out.status.success());
+            let status = Command::new("/bin/sh")
+                .args(["-c", r#"exec "$@""#, "sh"])
+                .args(killed_after(Duration::from_secs(1)))
+                .args(["sh", "-c", r#"sleep 30 & echo $! > "$1"; wait"#, "sh"])
+                .arg(&pid_file)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(!status.success());
             assert!(started.elapsed() < Duration::from_secs(10));
+            let pid = std::fs::read_to_string(&pid_file).unwrap();
+            std::fs::remove_file(&pid_file).unwrap();
+            let pid = pid.trim();
+            // Alive unless gone or a zombie: a killed orphan stays listed
+            // until whatever adopted it reaps it.
+            let alive = || {
+                let out = Command::new("ps")
+                    .args(["-o", "stat=", "-p", pid])
+                    .output()
+                    .unwrap();
+                let stat = String::from_utf8_lossy(&out.stdout);
+                let stat = stat.trim();
+                !stat.is_empty() && !stat.starts_with('Z')
+            };
+            let waited = Instant::now();
+            while alive() && waited.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let ps = Command::new("ps")
+                .args(["-o", "pid,pgid,ppid,stat,comm", "-p", pid])
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                .unwrap_or_default();
+            assert!(!alive(), "the descendant outlived the deadline:\n{ps}");
         }
 
         // A PATH with `sh` but no `timeout`.
