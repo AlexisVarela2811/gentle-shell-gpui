@@ -5,7 +5,7 @@
 //! a stopped run takes what it started with it.
 
 use std::io::Read as _;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -56,16 +56,25 @@ pub(super) fn capture(
         });
     #[cfg(unix)]
     let result = collect(&mut child, deadline, limit);
-    let (status, bytes) = result.inspect_err(|_| pi_rpc::kill_tree(&mut child))?;
-    // Already reaped, even on signal death: never signal a reused PID.
-    Ok((status.code().ok_or(Stop::Failed)?, bytes))
+    let (code, bytes) = result.inspect_err(|_| pi_rpc::kill_tree(&mut child))?;
+    // The leader is not reaped yet, so its pid and process group are still
+    // ours: one a signal ended takes what it started with it.
+    let Some(code) = code else {
+        pi_rpc::kill_tree(&mut child);
+        return Err(Stop::Failed);
+    };
+    child.wait().map_err(|_| Stop::Failed)?;
+    Ok((code, bytes))
 }
 
+/// Its output once it and the leader have ended, with the leader's exit
+/// code (`None` when a signal ended it). On Unix the leader is left
+/// unreaped for [`capture`] to reap.
 fn collect(
     child: &mut Child,
     deadline: Instant,
     limit: usize,
-) -> Result<(ExitStatus, Vec<u8>), Stop> {
+) -> Result<(Option<i32>, Vec<u8>), Stop> {
     // Don't reap the leader until EOF: a descendant can inherit the pipe,
     // and the process group must still be ours if that read times out.
     let stdout = child.stdout.take().ok_or(Stop::Failed)?;
@@ -95,11 +104,37 @@ fn collect(
         let left = deadline
             .checked_duration_since(Instant::now())
             .ok_or(Stop::Deadline)?;
-        if let Some(status) = child.try_wait().map_err(|_| Stop::Failed)? {
-            return Ok((status, bytes));
+        if let Some(code) = ended(child)? {
+            return Ok((code, bytes));
         }
         std::thread::sleep(left.min(Duration::from_millis(10)));
     }
+}
+
+/// `None` while the leader runs; once it ended, its exit code (`None` when
+/// a signal ended it). It is left a zombie, so its pid isn't reused yet.
+#[cfg(unix)]
+fn ended(child: &Child) -> Result<Option<Option<i32>>, Stop> {
+    let pid = libc::id_t::try_from(child.id()).map_err(|_| Stop::Failed)?;
+    // SAFETY: an all-zero siginfo_t is valid, and stays so (si_pid 0) when
+    // WNOHANG finds the leader still running.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    // SAFETY: info is a valid out-parameter for the call.
+    if unsafe { libc::waitid(libc::P_PID, pid, &mut info, options) } != 0 {
+        return Err(Stop::Failed);
+    }
+    // SAFETY: waitid filled info for a child's state change, or left it zero.
+    let (from, status) = unsafe { (info.si_pid(), info.si_status()) };
+    Ok((from != 0).then_some((info.si_code == libc::CLD_EXITED).then_some(status)))
+}
+
+/// `None` while the leader runs; once it ended, its exit code. A Windows
+/// handle keeps its pid from reuse, so it is reaped here.
+#[cfg(windows)]
+fn ended(child: &mut Child) -> Result<Option<Option<i32>>, Stop> {
+    let status = child.try_wait().map_err(|_| Stop::Failed)?;
+    Ok(status.map(|status| status.code()))
 }
 
 /// `Command` keeps the process handle but closes the initial thread handle.
@@ -242,14 +277,57 @@ mod tests {
         let written: Vec<&str> = written.split_whitespace().collect();
         assert_eq!(written.len(), 2, "the shell and its child: {written:?}");
         for pid in written {
+            assert!(gone(pid), "process {pid} survived the deadline");
+        }
+    }
+
+    /// Whether `pid` is gone within a few seconds: a killed orphan answers
+    /// `kill -0` until whoever adopted it reaps it.
+    #[cfg(unix)]
+    fn gone(pid: &str) -> bool {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
             let alive = Command::new("kill")
                 .args(["-0", pid])
                 .stderr(Stdio::null())
                 .status()
                 .unwrap()
                 .success();
-            assert!(!alive, "process {pid} survived the deadline");
+            if !alive {
+                return true;
+            }
+            if Instant::now() > until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_a_signal_ended_is_killed_with_what_it_started() {
+        let pid = std::env::temp_dir().join(format!(
+            "gs-git-bounded-signal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // The child closed its output, so only the leader's end is waited for.
+        let script = format!(
+            "sleep 30 >/dev/null & echo $! > '{}'; kill -KILL $$",
+            pid.display()
+        );
+        let mut cmd = shell("", &script);
+        assert_eq!(
+            capture(&mut cmd, Duration::from_secs(10), 1024),
+            Err(Stop::Failed)
+        );
+        let written = std::fs::read_to_string(&pid).unwrap();
+        let _ = std::fs::remove_file(&pid);
+        let child = written.trim();
+        assert!(gone(child), "process {child} survived its leader's signal");
     }
 
     #[cfg(unix)]
