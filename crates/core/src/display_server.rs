@@ -95,19 +95,28 @@ pub fn x11_authority_cookie(
         .and_then(|number| {
             runtime_cookies
                 .iter()
-                .filter(|cookie| xauthority_covers_display(&cookie.contents, number))
+                .filter(|cookie| xauthority_covers_display(&cookie.contents, &number))
                 .max_by_key(|cookie| cookie.modified)
         })
         .map(|cookie| cookie.path.clone())
         .or(home_xauthority)
 }
 
-/// The display number of an X display name (`[host]:N[.screen]`), as an
-/// Xauthority record writes it: `":1.0"` → `"1"`.
-fn x11_display_number(display: &str) -> Option<&str> {
-    let (_, after) = display.rsplit_once(':')?;
+/// The display number of a local X display name (`:N[.screen]` or
+/// `unix:N[.screen]`), as an Xauthority record writes it: `":1.0"` and
+/// `":01"` → `"1"` (the X client reads the number as an integer). `None` for a
+/// display on another host or over TCP: XWayland's cookies are local records,
+/// which the client rejects for such a connection, so the home file stays.
+fn x11_display_number(display: &str) -> Option<String> {
+    let (host, after) = display.rsplit_once(':')?;
+    if !matches!(host, "" | "unix") {
+        return None;
+    }
     let number = after.split_once('.').map_or(after, |(number, _)| number);
-    (!number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())).then_some(number)
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    number.parse::<u16>().ok().map(|number| number.to_string())
 }
 
 /// Whether an Xauthority file holds a record for display `number`. Each record
@@ -309,6 +318,28 @@ mod tests {
             Some(home.clone())
         );
         assert_eq!(x11_authority_cookie(wayland, x11, &[], None), None);
+        // A zero-padded number is the same display; `unix:` is still local.
+        for display in [":01", "unix:1", ":001.0"] {
+            assert_eq!(
+                x11_authority_cookie(wayland, os(display), std::slice::from_ref(&new), None),
+                Some(new.path.clone()),
+                "{display}"
+            );
+        }
+        // A remote or TCP display never takes a local runtime cookie: the
+        // client would reject it, so the home file the caller found stays.
+        for display in ["remote.example:1", "tcp/remote.example:1", "localhost:1"] {
+            assert_eq!(
+                x11_authority_cookie(
+                    wayland,
+                    os(display),
+                    std::slice::from_ref(&new),
+                    Some(home.clone())
+                ),
+                Some(home.clone()),
+                "{display}"
+            );
+        }
         // A runtime cookie for the display beats the home file.
         assert_eq!(
             x11_authority_cookie(wayland, x11, std::slice::from_ref(&new), Some(home)),

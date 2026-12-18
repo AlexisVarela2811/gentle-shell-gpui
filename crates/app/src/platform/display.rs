@@ -110,8 +110,14 @@ fn runtime_xauth_cookies(dir: &std::path::Path) -> Vec<gentle_core::display_serv
             if !gentle_core::display_server::is_runtime_x11_cookie(&name.to_string_lossy()) {
                 return None;
             }
-            let modified = entry.metadata().ok()?.modified().ok()?;
             let path = entry.path();
+            // Following links; anything but a regular file (a FIFO would
+            // block the read before the app even starts) is skipped.
+            let metadata = std::fs::metadata(&path).ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            let modified = metadata.modified().ok()?;
             let contents = std::fs::read(&path).ok()?;
             Some(gentle_core::display_server::RuntimeCookie {
                 path,
