@@ -944,10 +944,11 @@ impl Workspace {
                 None => d,
             })
             .child(
+                // An agent's session: the icon a local agent's tab shows.
                 Icon::new(if folder.is_some() {
                     IconName::Unlink
                 } else {
-                    IconName::MessageSquare
+                    crate::shared::pane::PaneKind::Agent.icon()
                 })
                 .xsmall()
                 .text_color(if open { ui::fg() } else { ui::muted() }),
