@@ -3,12 +3,14 @@
 //! device tab and generative UI one per expanded HTML surface (sandboxed).
 //! The native view sits above everything GPUI draws, so it hides while a
 //! screen or a dialog covers the window, and it only exists while the
-//! surface is shown: a hidden page costs no web process.
+//! surface is shown: a hidden page costs no web process. A page an agent
+//! drives keeps running out of sight, until the agent leaves it alone for
+//! [`PARKED_PAGE_IDLE`].
 
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
-use gentle_core::browser::Profile;
+use gentle_core::browser::{PARKED_PAGE_IDLE, Profile};
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -71,6 +73,9 @@ pub struct WebSurface {
     failed: Option<String>,
     /// This view's share of the GTK pump while a native view exists (Linux).
     _pump: Option<Rc<Task<()>>>,
+    /// Ends the native view of a driven page out of sight once no operation
+    /// reached it for [`PARKED_PAGE_IDLE`] (see [`Self::park`]).
+    _parking: Option<Task<()>>,
     /// Re-places the view when the window moves (Windows hosts it in a popup
     /// positioned in screen coordinates).
     _window_moves: Option<Subscription>,
@@ -112,6 +117,7 @@ impl WebSurface {
             creating: false,
             failed: None,
             _pump: None,
+            _parking: None,
             _window_moves: None,
             popups: None,
             escapes: None,
@@ -198,8 +204,12 @@ impl WebSurface {
     }
 
     /// Make sure the page runs, even out of sight (an agent drives it): a
-    /// view is built at [`PARKED`] size when none exists.
+    /// view is built at [`PARKED`] size when none exists. Every agent
+    /// operation starts here, so out of sight it restarts the parking time.
     pub fn ensure_running(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hidden {
+            self.park(cx);
+        }
         if self.view.is_some() || self.creating || self.failed.is_some() {
             return;
         }
@@ -254,6 +264,12 @@ impl WebSurface {
         if let Some(view) = &self.view {
             view.evaluate(script);
         }
+    }
+
+    /// The page went to `url` by itself (an agent's click, a redirect): a
+    /// view built later starts there instead of where it was last sent.
+    pub fn follow(&mut self, url: String) {
+        self.url = url;
     }
 
     /// Show `url`, or reload when it is already showing. A URL no web view
@@ -311,24 +327,46 @@ impl WebSurface {
     }
 
     /// Off screen: drop the native view, and the web process behind it,
-    /// unless an agent drives the page (then it only hides). Showing it again
-    /// builds a fresh view on the current URL.
+    /// unless an agent drives the page (then it only hides, see
+    /// [`Self::park`]). Showing it again builds a fresh view on the current
+    /// URL.
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         self.hidden = true;
         if self.live {
             if let Some(view) = &mut self.view {
                 view.conceal();
             }
+            self.park(cx);
         } else {
             self.view = None;
             self._pump = None;
+            self._parking = None;
         }
         cx.notify();
     }
 
     pub fn show(&mut self, cx: &mut Context<Self>) {
         self.hidden = false;
+        self._parking = None;
         cx.notify();
+    }
+
+    /// A driven page out of sight keeps its web process only while its
+    /// agent uses it: [`PARKED_PAGE_IDLE`] after now (the last operation, or
+    /// the moment it left the screen) with nothing else reaching it, the view
+    /// goes. Agents seldom `release` or `close` what they opened, and a
+    /// forgotten page's process can grow to gigabytes. The page stays driven
+    /// and keeps its address: the next operation builds a fresh view there.
+    fn park(&mut self, cx: &mut Context<Self>) {
+        self._parking = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PARKED_PAGE_IDLE).await;
+            let _ = this.update(cx, |surface, cx| {
+                if surface.hidden && surface.view.take().is_some() {
+                    surface._pump = None;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// Place the native view over this element. The first call builds it in
