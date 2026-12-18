@@ -115,6 +115,12 @@ fn main() {
         eprintln!("gentle-shell-gpui: --open-url expects an http(s) URL");
         std::process::exit(2);
     }
+    // Started with Windows' RedirectionGuard (by the installer, or by a
+    // program that has it): neither its agents nor its tools could follow
+    // pnpm's or Scoop's junctions, so start again through the desktop shell.
+    if platform::redirection_guard::restart_unguarded() {
+        return;
+    }
     // Only one app per user: a second launch hands its request over and exits.
     let request = instance::OpenRequest {
         folder: folder.clone(),

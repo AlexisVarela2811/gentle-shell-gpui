@@ -72,6 +72,8 @@ fn parse_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Cli {
             );
         } else if arg == crate::shared::diagnostics::FLAG {
             // Read by `diagnostics::enabled`.
+        } else if arg == crate::platform::redirection_guard::RELAUNCHED_ARG {
+            // Read by `redirection_guard::restart_unguarded`.
         } else if arg == "-V" || arg == "--version" {
             cli.version = true;
         } else if arg == "-h" || arg == "--help" {
