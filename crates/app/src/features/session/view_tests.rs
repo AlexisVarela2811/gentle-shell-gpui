@@ -8993,3 +8993,61 @@ fn model_picker_keys_need_the_tab_focused(cx: &mut TestAppContext) {
         "its own Esc closes it"
     );
 }
+
+/// A question that times out while another waits behind it hands the
+/// keyboard to the next one, as answering it already does (#1387).
+#[gpui::test]
+fn the_question_behind_a_timed_out_one_takes_the_keyboard(cx: &mut TestAppContext) {
+    let (view, cx) = rooted_tab(cx);
+    view.update_in(cx, |view, window, cx| view.focus_composer(window, cx));
+    cx.run_until_parked();
+    view.update_in(cx, |view, window, cx| {
+        view.receive_ui(
+            UiRequest {
+                id: "a".into(),
+                timeout: Some(50),
+                method: UiMethod::Select {
+                    title: "Pick one".into(),
+                    options: vec!["First".into(), "Second".into()],
+                },
+            },
+            window,
+            cx,
+        );
+        view.receive_ui(
+            UiRequest {
+                id: "b".into(),
+                timeout: None,
+                method: UiMethod::Input {
+                    title: "Name".into(),
+                    placeholder: Some("your name".into()),
+                },
+            },
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(view.read(cx).keyboard_target(cx).is_focused(window));
+    });
+
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.extension.dialogs.len(), 1);
+        assert!(
+            matches!(view.extension.dialogs.front(), Some(dialog) if dialog.id == "b"),
+            "the expired question is gone and the next one is in front"
+        );
+    });
+    cx.update(|window, cx| {
+        assert!(
+            view.read(cx).keyboard_target(cx).is_focused(window),
+            "the next question takes the keyboard"
+        );
+    });
+    cx.simulate_input("Ada");
+    assert_eq!(view.read_with(cx, |view, cx| view.dialog_text(cx)), "Ada");
+}
