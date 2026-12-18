@@ -168,12 +168,13 @@ impl Backend {
     /// How this computer sees `path`, a path the backend printed (`git
     /// rev-parse --show-toplevel`): the reverse of [`Self::path`]. In WSL,
     /// `/mnt/c/a` is `C:\a` and `/home/a` is `\\wsl.localhost\<distro>\home\a`;
-    /// elsewhere it is unchanged.
+    /// elsewhere it is unchanged. A path this computer already spells (a
+    /// drive, a share, `//wsl.localhost/…` with forward slashes too) is kept.
     pub fn host_path(&self, path: &str) -> String {
         let Self::Wsl { distro } = self else {
             return path.to_string();
         };
-        if !path.starts_with('/') {
+        if !path.starts_with('/') || path.starts_with("//") {
             return path.to_string();
         }
         if let Some(rest) = path.strip_prefix("/mnt/") {
@@ -242,9 +243,16 @@ const LOGIN_SHELL: &str = r#"s="${SHELL:-}"; [ -n "$s" ] || s="$(getent passwd "
 /// set up nvm, fnm or mise run. `wsl.exe --exec` and most commands start
 /// programs without a login shell, so `gentle-shell` and its Node would not
 /// be found otherwise.
+///
+/// The shell runs without a terminal: no controlling one (`setsid -w`, where
+/// the system has it; `wsl.exe --exec` leaves one) and stdin from `/dev/null`.
+/// An rc file that auto-attaches to the terminal (tmux, zellij or herdr),
+/// whether it finds it through `/dev/tty` or `[ -t 0 ]`, would never answer.
 pub fn path_probe() -> Vec<String> {
-    let script =
-        format!(r#"{LOGIN_SHELL}; exec "$s" -l -i -c 'printf "{PATH_START}%s{PATH_END}" "$PATH"'"#);
+    let shell = format!(r#""$s" -l -i -c 'printf "{PATH_START}%s{PATH_END}" "$PATH"' </dev/null"#);
+    let script = format!(
+        "{LOGIN_SHELL}; if setsid -w true </dev/null >/dev/null 2>&1; then exec setsid -w {shell}; fi; exec {shell}"
+    );
     vec!["sh".to_string(), "-c".to_string(), script]
 }
 
@@ -306,6 +314,55 @@ pub fn parse_distros(out: &str) -> Vec<Distro> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A login shell whose rc attaches to the terminal (tmux, zellij or herdr
+    /// auto-attach), found through `/dev/tty` or `[ -t 0 ]`, never returns
+    /// while it has one; the probe still answers when it starts on a terminal
+    /// (`script` gives it one as controlling terminal and stdin).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_path_probe_answers_when_the_login_shell_would_attach_to_the_terminal() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("gsg-path-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shell = dir.join("attaching-shell");
+        std::fs::write(
+            &shell,
+            "#!/bin/sh\nif [ -t 0 ] || (: </dev/tty) 2>/dev/null; then sleep 60; fi\nprintf '__GENTLE_PATH_START__/opt/tools/bin:/usr/bin__GENTLE_PATH_END__'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let probe = dir.join("probe.sh");
+        std::fs::write(&probe, &path_probe()[2]).unwrap();
+
+        let mut child = std::process::Command::new("script")
+            .args([
+                "-qec",
+                &format!("SHELL={} sh {}", shell.display(), probe.display()),
+                "/dev/null",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("util-linux script");
+        let started = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if started.elapsed() > Duration::from_secs(10) {
+                let _ = child.kill();
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!("the probe hung on the login shell's terminal");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let out = child.wait_with_output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            parse_path_probe(&String::from_utf8_lossy(&out.stdout)).as_deref(),
+            Some("/opt/tools/bin:/usr/bin")
+        );
+    }
 
     fn wsl() -> Backend {
         Backend::Wsl {
@@ -469,6 +526,24 @@ mod tests {
             prefix: vec!["orb".into()],
         };
         assert_eq!(orb.host_path("/Users/ana/api"), "/Users/ana/api");
+    }
+
+    /// A path already spelled as this computer sees it comes back as it is:
+    /// a WSL share (either separator), a drive path, a verbatim one. Only a
+    /// path the distro printed (`/…`) is mapped.
+    #[test]
+    fn host_paths_stay_as_they_are() {
+        let ubuntu = wsl();
+        for host in [
+            r"\\wsl.localhost\Ubuntu\home\ana\s\a.jsonl",
+            "//wsl.localhost/Ubuntu/home/ana/s/a.jsonl",
+            r"\\wsl$\Ubuntu\home\ana\s\a.jsonl",
+            "//wsl$/Ubuntu/home/ana/s/a.jsonl",
+            r"C:\Users\ana\s\a.jsonl",
+            r"\\?\C:\Users\ana\s\a.jsonl",
+        ] {
+            assert_eq!(ubuntu.host_path(host), host, "{host}");
+        }
     }
 
     /// The argv really runs the program in the folder, spaces and all.

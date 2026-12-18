@@ -38,8 +38,14 @@ impl Drop for TestDir {
 }
 
 fn main() {
-    // Before anything can panic: a crash leaves its trace in `crash.log`.
-    features::diagnostics::crash::install();
+    // Before anything can panic: a crash leaves its trace in `crash.log`,
+    // marked when it is one of the commands dispatched below, not the app.
+    let first = std::env::args().nth(1);
+    features::diagnostics::crash::install(matches!(
+        first.as_deref(),
+        Some("workspace" | "--tab" | "--device" | "--browser" | "--screen")
+            | Some(features::diagnostics::REPORT_FLAG)
+    ));
     // What the diagnostics' startup steps count from.
     shared::diagnostics::mark_launch();
     // `gentle-device …`, `gentle-browser …` and `gentle-screen …` (the
@@ -63,6 +69,43 @@ fn main() {
     // An explicit folder (or `--cwd`, which `gsd` passes) selects or creates
     // the workspace rooted there; without one the last workspace is restored.
     let cli = cli::parse_cli();
+    if cli.version || cli.help {
+        // Release builds use the Windows GUI subsystem: print to the
+        // terminal that launched the app.
+        #[cfg(windows)]
+        unsafe {
+            let _ = windows::Win32::System::Console::AttachConsole(
+                windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+        if cli.help {
+            println!("{}", cli::USAGE);
+        } else {
+            println!("gentle-shell-gpui {}", env!("CARGO_PKG_VERSION"));
+        }
+        return;
+    }
+    if !cli.ignored.is_empty() {
+        // The app goes on to open its window: on Windows it borrows the
+        // terminal only to say so, then lets go, so closing that terminal
+        // doesn't close the app.
+        #[cfg(windows)]
+        let attached = unsafe {
+            windows::Win32::System::Console::AttachConsole(
+                windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            )
+            .is_ok()
+        };
+        for option in &cli.ignored {
+            eprintln!("gentle-shell-gpui: ignoring unknown option {option}");
+        }
+        #[cfg(windows)]
+        if attached {
+            unsafe {
+                let _ = windows::Win32::System::Console::FreeConsole();
+            }
+        }
+    }
     let folder = cli::requested_folder(&cli);
     let prompt = cli.prompt;
     let url = cli.url;

@@ -432,6 +432,15 @@ fn pi_package_with(
     pi_override: Option<OsString>,
     find_program: impl Fn(&str) -> Option<PathBuf>,
 ) -> anyhow::Result<PathBuf> {
+    pi_package_with_candidates(spec, pi_override, find_program, |_| true)
+}
+
+fn pi_package_with_candidates(
+    spec: &LaunchSpec,
+    pi_override: Option<OsString>,
+    find_program: impl Fn(&str) -> Option<PathBuf>,
+    include_candidate: impl Fn(&Path) -> bool,
+) -> anyhow::Result<PathBuf> {
     let launcher = spec.launcher.display();
     let own_pi_only = spec.bundled.is_some();
     if !own_pi_only && let Some(pi) = pi_override.filter(|pi| !pi.is_empty()) {
@@ -452,7 +461,7 @@ fn pi_package_with(
     let located = locate(spec);
     let mut tried = String::new();
     if let Some(root) = &located.root {
-        for candidate in pi_candidates(root) {
+        for candidate in pi_candidates(root).filter(|candidate| include_candidate(candidate)) {
             if candidate.join("dist").join("index.js").is_file() {
                 return Ok(candidate);
             }
@@ -935,6 +944,31 @@ mod tests {
     }
 
     #[test]
+    fn production_resolves_pi_above_the_launcher_fixture() {
+        let root = scratch("ancestor-pi");
+        let fixture = root.join("fixture");
+        gentle_pi_at(&fixture.join("node_modules").join("gentle-pi"));
+        let shim = fixture.join("gentle-shell.ps1");
+        write(
+            &shim,
+            "& \"node$exe\"  \"$basedir/node_modules/gentle-pi/bin/gentle-shell.mjs\" $args\n",
+        );
+        let ancestor_pi = root.join("node_modules/@earendil-works/pi-coding-agent");
+        pi_at(&ancestor_pi);
+        let spec = path_spec(shim);
+        assert_eq!(
+            dunce::canonicalize(pi_without_overrides(&spec).unwrap()).unwrap(),
+            dunce::canonicalize(&ancestor_pi).unwrap()
+        );
+        let fixture = dunce::canonicalize(&fixture).unwrap();
+        assert!(
+            pi_package_with_candidates(&spec, None, |_| None, |path| path.starts_with(&fixture))
+                .is_err()
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn a_missing_pi_names_the_launcher_and_what_was_tried() {
         let root = scratch("missing");
         // Not a link nor a shim.
@@ -963,12 +997,17 @@ mod tests {
             &shim,
             "& \"node$exe\"  \"$basedir/node_modules/gentle-pi/bin/gentle-shell.mjs\" $args\n",
         );
-        let error = pi_without_overrides(&path_spec(shim.clone()))
-            .unwrap_err()
-            .to_string();
+        let real = dunce::canonicalize(&root).unwrap();
+        let error = pi_package_with_candidates(
+            &path_spec(shim.clone()),
+            None,
+            |_| None,
+            |path| path.starts_with(&real),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains(&shim.display().to_string()), "{error}");
         assert!(error.contains("no pi on the PATH"), "{error}");
-        let real = dunce::canonicalize(&root).unwrap();
         for tried in [
             "node_modules/gentle-pi/node_modules/@earendil-works/pi-coding-agent",
             "node_modules/@earendil-works/pi-coding-agent",
@@ -1019,11 +1058,15 @@ mod tests {
             "@node \"%dp0%\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\cli.js\" %*\r\n",
         );
         let real = |path: &Path| dunce::canonicalize(path).unwrap();
+        let fixture = real(&root);
         let found = |pi: Option<&str>, on_path: Option<&Path>| {
             let on_path = on_path.map(Path::to_path_buf);
-            pi_package_with(&spec, pi.map(OsString::from), move |name| {
-                (name == "pi").then(|| on_path.clone()).flatten()
-            })
+            pi_package_with_candidates(
+                &spec,
+                pi.map(OsString::from),
+                move |name| (name == "pi").then(|| on_path.clone()).flatten(),
+                |path| path.starts_with(&fixture),
+            )
             .map(|pi| real(&pi))
         };
 
@@ -1106,11 +1149,15 @@ mod tests {
         );
         write(&install.join("current-version"), "1.8.0\n");
         let real = |path: &Path| dunce::canonicalize(path).unwrap();
+        let fixture = real(&root);
         let found = |pi: Option<&Path>| {
             let on_path = launcher.clone();
-            pi_package_with(&spec, pi.map(|pi| pi.as_os_str().to_owned()), move |name| {
-                (name == "pi").then(|| on_path.clone())
-            })
+            pi_package_with_candidates(
+                &spec,
+                pi.map(|pi| pi.as_os_str().to_owned()),
+                move |name| (name == "pi").then(|| on_path.clone()),
+                |path| path.starts_with(&fixture),
+            )
             .map(|pi| real(&pi))
         };
 

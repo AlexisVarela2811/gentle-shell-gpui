@@ -33,6 +33,18 @@ const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 /// How long the server may take to answer a client here.
 const ANSWER_DEADLINE: Duration = Duration::from_secs(10);
 
+/// What an SSH session sets to say "you are inside me". The server outlives
+/// whatever started it, which is often `stdio` run over SSH by another
+/// machine's Desktop, so it never keeps them: its sessions, local ones
+/// included, and the tools they run would otherwise all believe they run
+/// over SSH (the Antigravity CLI, say, then leaves the OS keyring).
+const SSH_SESSION_ENV: [&str; 4] = [
+    "SSH_CLIENT",
+    "SSH_CONNECTION",
+    "SSH_TTY",
+    "SSH_ORIGINAL_COMMAND",
+];
+
 /// Start a server with `options` in the background unless one answers at
 /// the endpoint (whatever its options). `true` when this started one; it
 /// listens once this returns.
@@ -54,6 +66,9 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
+    for name in SSH_SESSION_ENV {
+        command.env_remove(name);
+    }
     let mut child = spawn_detached(&mut command).context("could not start the server")?;
     let until = Instant::now() + ANSWER_DEADLINE;
     while Instant::now() < until {
