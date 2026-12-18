@@ -102,13 +102,14 @@ pub fn x11_authority_cookie(
         .or(home_xauthority)
 }
 
-/// The display number of a local X display name (`:N[.screen]` or
-/// `unix:N[.screen]`), as an Xauthority record writes it: `":1.0"` and
+/// The display number of a local X display name (`:N[.screen]`,
+/// `unix:N[.screen]` or `unix/:N[.screen]`), as an Xauthority record writes it: `":1.0"` and
 /// `":01"` → `"1"` (the X client reads the number as an integer). `None` for a
 /// display on another host or over TCP: XWayland's cookies are local records,
 /// which the client rejects for such a connection, so the home file stays.
 fn x11_display_number(display: &str) -> Option<String> {
-    let (host, after) = display.rsplit_once(':')?;
+    let (prefix, after) = display.rsplit_once(':')?;
+    let host = prefix.strip_prefix("unix/").unwrap_or(prefix);
     if !matches!(host, "" | "unix") {
         return None;
     }
@@ -319,7 +320,7 @@ mod tests {
         );
         assert_eq!(x11_authority_cookie(wayland, x11, &[], None), None);
         // A zero-padded number is the same display; `unix:` is still local.
-        for display in [":01", "unix:1", ":001.0"] {
+        for display in [":01", "unix:1", "unix/:1", ":001.0"] {
             assert_eq!(
                 x11_authority_cookie(wayland, os(display), std::slice::from_ref(&new), None),
                 Some(new.path.clone()),
