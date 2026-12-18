@@ -17,6 +17,18 @@ pub(super) struct OpenMenu {
     _subscription: Subscription,
 }
 
+/// What an item of a workspace's `+` menu does, once the menu closed.
+pub(super) type AddMenuAction = Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
+
+/// The items of a workspace's `+` menu ([`Workspace::open_add_menu`]):
+/// without `terminal` New terminal isn't offered; without `resume`,
+/// Continue last session shows greyed.
+pub(super) struct AddMenu {
+    pub agent: AddMenuAction,
+    pub terminal: Option<AddMenuAction>,
+    pub resume: Option<AddMenuAction>,
+}
+
 /// Where a workspace menu was opened from: the inline rename field draws in
 /// that same place.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -124,64 +136,90 @@ impl Workspace {
         };
         let id = space.id;
         let name = space.name.clone();
+        let tab = |kind: PaneKind| -> AddMenuAction {
+            let name = name.clone();
+            Rc::new(move |this, window, cx| {
+                if let Some(index) = this.spaces.iter().position(|space| space.name == name) {
+                    this.open_workspace_tab(index, kind, window, cx);
+                }
+            })
+        };
+        let actions = AddMenu {
+            agent: tab(PaneKind::Agent),
+            terminal: Some(tab(PaneKind::Terminal)),
+            resume: Some(Rc::new(move |this, window, cx| {
+                if let Some(index) = this.spaces.iter().position(|space| space.id == id) {
+                    this.continue_last_session_in(index, window, cx);
+                }
+            })),
+        };
+        self.open_add_menu("workspace-add-menu", position, actions, window, cx);
+    }
+
+    /// A workspace's `+` menu, local or on another machine: New agent, New
+    /// terminal (when `actions` has one) and Continue last session (greyed
+    /// without one). An item closes the menu, then acts once the popup's
+    /// event dispatch is left (it may construct a session and its backend).
+    pub(super) fn open_add_menu(
+        &mut self,
+        key: &'static str,
+        position: Point<Pixels>,
+        actions: AddMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let weak = cx.entity().downgrade();
         self.open_owned_menu(
-            "workspace-add-menu",
+            key,
             position,
             move |menu, window, cx| {
-                let mut menu = menu.min_w(rems(160. / 16.).to_pixels(window.rem_size()));
-                for (kind, key) in [
-                    (PaneKind::Agent, "workspace.menu.new_agent"),
-                    (PaneKind::Terminal, "workspace.menu.new_terminal"),
-                ] {
+                let item = |key: &'static str, icon: IconName, action: Option<AddMenuAction>| {
+                    let item = PopupMenuItem::new(language::text(cx, key)).icon(Icon::new(icon));
+                    let Some(action) = action else {
+                        return item.disabled(true);
+                    };
                     let weak = weak.clone();
-                    let name = name.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(language::text(cx, key))
-                            .icon(Icon::new(kind.icon()))
-                            .on_click(move |_, window, cx| {
-                                let name = name.clone();
-                                let _ = weak.update(cx, |this, cx| {
-                                    this.close_menu(window, cx);
-                                    // Leave the popup's event dispatch before
-                                    // constructing the session and its backend.
-                                    cx.spawn_in(window, async move |this, cx| {
-                                        let _ = this.update_in(cx, |this, window, cx| {
-                                            if let Some(index) = this
-                                                .spaces
-                                                .iter()
-                                                .position(|space| space.name == name)
-                                            {
-                                                this.open_workspace_tab(index, kind, window, cx);
-                                            }
-                                        });
-                                    })
-                                    .detach();
-                                });
-                            }),
-                    );
-                }
-                let continue_weak = weak.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(language::text(cx, "workspace.menu.continue_last_session"))
-                        .icon(Icon::new(IconName::RotateCcwClock))
-                        .on_click(move |_, window, cx| {
-                            let _ = continue_weak.update(cx, |this, cx| {
-                                this.close_menu(window, cx);
-                                cx.spawn_in(window, async move |this, cx| {
-                                    let _ = this.update_in(cx, |this, window, cx| {
-                                        if let Some(index) =
-                                            this.spaces.iter().position(|space| space.id == id)
-                                        {
-                                            this.continue_last_session_in(index, window, cx);
-                                        }
-                                    });
-                                })
-                                .detach();
-                            });
-                        }),
+                    item.on_click(move |_, window, cx| {
+                        let action = action.clone();
+                        let _ = weak.update(cx, |this, cx| {
+                            this.close_menu(window, cx);
+                            cx.spawn_in(window, async move |this, cx| {
+                                let _ =
+                                    this.update_in(cx, |this, window, cx| action(this, window, cx));
+                            })
+                            .detach();
+                        });
+                    })
+                };
+                let AddMenu {
+                    agent,
+                    terminal,
+                    resume,
+                } = actions;
+                let new_agent = item(
+                    "workspace.menu.new_agent",
+                    PaneKind::Agent.icon(),
+                    Some(agent),
                 );
-                menu
+                let new_terminal = terminal.map(|terminal| {
+                    item(
+                        "workspace.menu.new_terminal",
+                        PaneKind::Terminal.icon(),
+                        Some(terminal),
+                    )
+                });
+                let resume = item(
+                    "workspace.menu.continue_last_session",
+                    IconName::RotateCcwClock,
+                    resume,
+                );
+                let mut menu = menu
+                    .min_w(rems(160. / 16.).to_pixels(window.rem_size()))
+                    .item(new_agent);
+                if let Some(new_terminal) = new_terminal {
+                    menu = menu.item(new_terminal);
+                }
+                menu.item(resume)
             },
             window,
             cx,

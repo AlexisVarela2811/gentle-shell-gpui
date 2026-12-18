@@ -1,14 +1,19 @@
 //! Workspaces on another machine, added by hand under its row in Machines:
-//! a folder there whose `+` starts a session in it, and under which that
-//! machine's sessions running inside it list (the innermost one, when they
-//! nest). They stay while they hold no session and while the machine is
-//! away; removing one only forgets it here, as does removing its machine.
+//! a folder there, drawn like a local workspace (its badge, name and count),
+//! whose `+` opens a local workspace's menu acting on that machine and
+//! folder, and under which that machine's sessions running inside it list
+//! (the innermost one, when they nest). They stay while they hold no
+//! session and while the machine is away; removing one only forgets it
+//! here, as does removing its machine.
 //! They reorder within their machine (Move up / Move down, or a drag).
 
+use super::super::badge::{Mark, workspace_avatar};
+use super::super::{AddMenu, AddMenuAction};
 use super::parts::ROW;
 use super::*;
 use crate::features::explorer::{ExplorerEvent, ExplorerView};
-use crate::features::remote::{self, MachineState, SavedMachine, SessionRef};
+use crate::features::remote::{self, MachineState, SavedMachine, SessionRef, StartTerminal};
+use crate::features::terminal::INITIAL_GRID;
 use crate::features::workspaces::{SavedMachineWorkspace, unique_name};
 use gentle_core::paths;
 use gentle_core::remote_machines::{self as machines, Placement, SessionStatus};
@@ -412,10 +417,10 @@ impl Workspace {
     }
 
     /// A machine workspace as a 26 px row, like a local one's: chevron,
-    /// icon, name and session count, and while its machine is connected a
-    /// `+` that starts a session in its folder. A click folds it; a right
-    /// click opens its menu (Rename, Remove). Its sessions follow, unless
-    /// folded.
+    /// badge, name and session count, and while its machine is connected a
+    /// `+` that opens its menu ([`Self::open_machine_space_add_menu`]). A
+    /// click folds it; a right click opens its menu (Rename, Remove). Its
+    /// sessions follow, unless folded.
     #[allow(clippy::too_many_arguments)]
     fn machine_space_row(
         &self,
@@ -481,7 +486,11 @@ impl Workspace {
                     .text_color(ui::faint()),
                 ),
             )
-            .child(Icon::new(IconName::Folder).xsmall().text_color(ui::muted()))
+            // A local workspace's badge: initials and a color from its name.
+            .child(
+                workspace_avatar(&Mark::group(&space.name, None))
+                    .debug_selector(move || format!("machine-workspace-badge-{ix}-{w}")),
+            )
             .map(|d| {
                 if renaming {
                     d.child(self.machine_space_rename_input(cx))
@@ -507,7 +516,7 @@ impl Workspace {
                     .child(inside.len().to_string()),
             )
             .when(connected, |d| {
-                let new_label = language::text(cx, "workspace.machines.workspace_new_session");
+                let new_label = language::text(cx, "workspace.sidebar.new_agent_or_terminal");
                 let tip = new_label.clone();
                 let (machine, root) = (machine.clone(), root.clone());
                 d.child(
@@ -527,13 +536,22 @@ impl Workspace {
                         .when(!self.popups_open(), |d| {
                             d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                         })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |_, _, window, cx| {
-                            cx.stop_propagation();
-                            if let Err(why) = remote::open_session(&machine, &root, cx) {
-                                window.push_notification(Notification::warning(why), cx);
-                            }
-                        }))
+                        // As a local workspace's +: the menu opens on the
+                        // mouse down; a screen reader's click presses it.
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.open_machine_space_add_menu(
+                                    &machine,
+                                    &root,
+                                    event.position,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .on_click(|_, _, cx| cx.stop_propagation())
                         .child(Icon::new(IconName::Plus).xsmall().text_color(ui::muted()))
                         .test_support(),
                 )
@@ -588,6 +606,98 @@ impl Workspace {
             }
         }
         v_flex().gap_px().child(row).child(guide).into_any_element()
+    }
+
+    /// The `+` menu of the machine workspace at `root` on `machine`, a
+    /// local workspace's: New agent starts a session in its folder there;
+    /// New terminal, offered while the machine offers terminals, opens one
+    /// there in that folder; Continue last session attaches to the latest
+    /// session listed under it, and is greyed while none is.
+    fn open_machine_space_add_menu(
+        &mut self,
+        machine: &str,
+        root: &str,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let can_terminal = remote::get(cx).is_some_and(|state| {
+            state
+                .machines()
+                .iter()
+                .any(|entry| entry.saved.fingerprint == machine && entry.supports_terminals())
+        });
+        let (agent_at, terminal_at) = (
+            (machine.to_owned(), root.to_owned()),
+            (machine.to_owned(), root.to_owned()),
+        );
+        let agent: AddMenuAction = Rc::new(move |_, window, cx| {
+            if let Err(why) = remote::open_session(&agent_at.0, &agent_at.1, cx) {
+                window.push_notification(Notification::warning(why), cx);
+            }
+        });
+        let terminal = can_terminal.then(|| -> AddMenuAction {
+            Rc::new(move |this, window, cx| {
+                let (rows, cols) = INITIAL_GRID;
+                let cwd = terminal_at.1.clone();
+                let start = StartTerminal::Open { cwd, rows, cols };
+                this.open_relay_terminal(&terminal_at.0, start, None, window, cx);
+            })
+        });
+        let resume =
+            self.last_machine_space_session(machine, root, cx)
+                .map(|at| -> AddMenuAction {
+                    let open = remote::OpenSession(at);
+                    Rc::new(move |this, window, cx| this.on_open_remote_session(&open, window, cx))
+                });
+        let actions = AddMenu {
+            agent,
+            terminal,
+            resume,
+        };
+        self.open_add_menu("machine-workspace-add-menu", position, actions, window, cx);
+    }
+
+    /// Of `machine`'s sessions listed under its workspace at `root`, the
+    /// one whose activity began last; without times, the last listed.
+    fn last_machine_space_session(
+        &self,
+        machine: &str,
+        root: &str,
+        cx: &App,
+    ) -> Option<SessionRef> {
+        let entry = remote::get(cx)?
+            .machines()
+            .iter()
+            .find(|entry| entry.saved.fingerprint == machine)?;
+        let spaces: Vec<SavedMachineWorkspace> = self
+            .machine_spaces
+            .list
+            .iter()
+            .filter(|space| space.machine == machine)
+            .cloned()
+            .collect();
+        let here = Placement::Workspace(spaces.iter().position(|space| space.root == root)?);
+        let sessions: Vec<Listed> = entry
+            .sessions
+            .iter()
+            .map(|info| (info.id.clone(), info.title.clone(), None))
+            .collect();
+        let placed = self.place_in_machine_spaces(machine, &spaces, &sessions, cx);
+        let (_, info) = entry
+            .sessions
+            .iter()
+            .zip(placed)
+            .filter(|(_, placement)| *placement == here)
+            .map(|(info, _)| info)
+            .enumerate()
+            .max_by_key(|(n, info)| (info.since, *n))?;
+        Some(SessionRef {
+            machine: machine.to_owned(),
+            machine_name: entry.saved.name.clone(),
+            session: info.id.clone(),
+            title: info.title.clone(),
+        })
     }
 
     /// The menu of the machine workspace at `root` on `machine`.
@@ -959,19 +1069,27 @@ mod tests {
         }
     }
 
-    /// A vertical sidebar with machine `box` connected and listing
-    /// `sessions`; what `box` is sent arrives on the receiver.
-    fn served(
-        cx: &mut TestAppContext,
-        name: &str,
-        sessions: Vec<SessionInfo>,
-    ) -> (
+    type Served = (
         Entity<Workspace>,
         VisualTestContext,
         SavedMachine,
         Scratch,
         std::sync::mpsc::Receiver<serde_json::Value>,
-    ) {
+    );
+
+    /// A vertical sidebar with machine `box` connected and listing
+    /// `sessions`; what `box` is sent arrives on the receiver.
+    fn served(cx: &mut TestAppContext, name: &str, sessions: Vec<SessionInfo>) -> Served {
+        served_with(cx, name, sessions, false)
+    }
+
+    /// [`served`], `box` offering terminals or not.
+    fn served_with(
+        cx: &mut TestAppContext,
+        name: &str,
+        sessions: Vec<SessionInfo>,
+        terminals: bool,
+    ) -> Served {
         use std::io::BufRead as _;
 
         let scratch = Scratch(std::env::temp_dir().join(format!(
@@ -996,7 +1114,10 @@ mod tests {
             }
         });
         let saved = SavedMachine::over_ssh(&SshAddress::parse("ssh://me@box").unwrap());
-        let hello = pi_rpc::remote::plain::hello();
+        let mut hello = pi_rpc::remote::plain::hello();
+        if terminals {
+            hello["terminalSessions"] = true.into();
+        }
         let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
         cx.update(|_, cx| {
             remote::load(Some(store), Some(dir), false, cx);
@@ -1011,6 +1132,161 @@ mod tests {
         cx.update(|window, cx| {
             let _ = window.draw(cx);
         });
+    }
+
+    /// The next message of type `kind` `box` is sent, and those before it.
+    fn sent(
+        received: &std::sync::mpsc::Receiver<serde_json::Value>,
+        kind: &str,
+    ) -> (serde_json::Value, Vec<serde_json::Value>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut before = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let message = received
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("no {kind} was sent"));
+            if message["type"] == kind {
+                return (message, before);
+            }
+            before.push(message);
+        }
+    }
+
+    /// Click the `+` of `box`'s first workspace: its menu opens, and these
+    /// `keys` pick in it.
+    fn pick_from_plus(workspace: &Entity<Workspace>, keys: &str, cx: &mut VisualTestContext) {
+        draw(cx);
+        let plus = cx
+            .debug_bounds("machine-workspace-new-session-0-0")
+            .unwrap()
+            .center();
+        cx.simulate_click(plus, gpui_kit::Modifiers::none());
+        draw(cx);
+        assert!(
+            workspace.read_with(cx, |ws, _| ws.popups_open()),
+            "the + opened no menu"
+        );
+        cx.simulate_keystrokes(keys);
+        draw(cx);
+        assert!(!workspace.read_with(cx, |ws, _| ws.popups_open()));
+    }
+
+    fn started(id: &str, cwd: &str, since: u64) -> SessionInfo {
+        SessionInfo {
+            since: Some(since),
+            ..listed(id, Some(cwd))
+        }
+    }
+
+    /// The `+` of a machine workspace opens the local one's menu: New
+    /// agent (a session in its folder there), New terminal while its
+    /// machine offers terminals, and Continue last session.
+    #[gpui_kit::test]
+    fn the_plus_opens_new_agent_new_terminal_and_continue(cx: &mut TestAppContext) {
+        let sessions = vec![listed("inside", Some("/srv/app/src"))];
+        let (workspace, mut cx, saved, _scratch, received) =
+            served_with(cx, "menu", sessions, true);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx)
+            })
+        });
+        // First: New agent.
+        pick_from_plus(&workspace, "down enter", &mut cx);
+        let (open, _) = sent(&received, "open");
+        assert_eq!(open["cwd"], "/srv/app");
+        // Third, after New terminal: Continue last session.
+        pick_from_plus(&workspace, "down down down enter", &mut cx);
+        let (attach, before) = sent(&received, "attach");
+        assert_eq!(attach["session"], "inside");
+        assert!(before.iter().all(|message| message["type"] != "open"));
+    }
+
+    /// Continue last session attaches to the session listed under the
+    /// workspace whose activity began last: not one of a workspace nested
+    /// in it, nor one outside it. Without terminals, New terminal isn't
+    /// offered.
+    #[gpui_kit::test]
+    fn continue_last_session_attaches_to_the_latest_inside(cx: &mut TestAppContext) {
+        let sessions = vec![
+            started("older", "/srv/app/a", 10),
+            started("newer", "/srv/app/b", 20),
+            started("nested", "/srv/app/web/ui", 40),
+            started("outside", "/srv/other", 30),
+        ];
+        let (workspace, mut cx, saved, _scratch, received) = served(cx, "continue", sessions);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx);
+                ws.add_machine_space(&saved.fingerprint, "/srv/app/web", cx);
+            })
+        });
+        pick_from_plus(&workspace, "down down enter", &mut cx);
+        let (attach, _) = sent(&received, "attach");
+        assert_eq!(attach["session"], "newer");
+    }
+
+    /// With no session inside the workspace, Continue last session can't
+    /// be picked: the last item that can is New agent.
+    #[gpui_kit::test]
+    fn continue_last_session_is_unavailable_with_none_inside(cx: &mut TestAppContext) {
+        let sessions = vec![listed("outside", Some("/srv/other"))];
+        let (workspace, mut cx, saved, _scratch, received) = served(cx, "none", sessions);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx)
+            })
+        });
+        pick_from_plus(&workspace, "up enter", &mut cx);
+        let (open, before) = sent(&received, "open");
+        assert_eq!(open["cwd"], "/srv/app");
+        assert!(before.iter().all(|message| message["type"] != "attach"));
+    }
+
+    /// A local workspace's `+` menu still offers New agent, New terminal
+    /// and Continue last session, in that order: its second item opens a
+    /// terminal tab in that workspace.
+    #[gpui_kit::test]
+    fn a_local_workspace_plus_still_opens_a_terminal_second(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _saved, _scratch, _received) = served(cx, "local", Vec::new());
+        draw(&mut cx);
+        let tabs =
+            |cx: &mut VisualTestContext| workspace.read_with(cx, |ws, _| ws.spaces[0].tabs.len());
+        let before = tabs(&mut cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let at = gpui_kit::point(gpui_kit::px(10.), gpui_kit::px(10.));
+                ws.open_workspace_add_menu(0, at, window, cx)
+            })
+        });
+        draw(&mut cx);
+        assert!(workspace.read_with(&cx, |ws, _| ws.popups_open()));
+        cx.simulate_keystrokes("down down enter");
+        draw(&mut cx);
+        assert_eq!(tabs(&mut cx), before + 1);
+        let kind = workspace.read_with(&cx, |ws, _| {
+            let pane = ws.spaces[0].tabs.last().unwrap().leaves()[0];
+            ws.panes[&pane].item.kind
+        });
+        assert_eq!(kind, super::super::super::PaneKind::Terminal);
+    }
+
+    /// A machine workspace's row shows the badge a local one does.
+    #[gpui_kit::test]
+    fn a_machine_workspace_row_shows_the_workspace_badge(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _received) = served(cx, "badge", Vec::new());
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx)
+            })
+        });
+        draw(&mut cx);
+        let badge = cx
+            .debug_bounds("machine-workspace-badge-0-0")
+            .expect("no badge");
+        let row = cx.debug_bounds("machine-workspace-0-0").unwrap();
+        assert!(row.contains(&badge.center()));
     }
 
     /// A machine workspace lists under its machine even with no session;
@@ -1062,21 +1338,16 @@ mod tests {
         let next = cx.debug_bounds("machine-workspace-0-1").unwrap();
         assert!(space.origin.y < nested.origin.y && nested.origin.y < next.origin.y);
 
-        // Its +: a session in that folder, on that machine.
+        // Its + menu's New agent: a session in that folder, on that machine.
         let plus = cx
             .debug_bounds("machine-workspace-new-session-0-1")
             .unwrap()
             .center();
         cx.simulate_click(plus, gpui_kit::Modifiers::none());
         draw(&mut cx);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let open = loop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            let message = received.recv_timeout(left).expect("no open was sent");
-            if message["type"] == "open" {
-                break message;
-            }
-        };
+        cx.simulate_keystrokes("down enter");
+        draw(&mut cx);
+        let (open, _) = sent(&received, "open");
         assert_eq!(open["cwd"], "/srv/app/web");
 
         let saved_spaces = workspace.read_with(&cx, |ws, cx| ws.snapshot(cx).machine_workspaces);
