@@ -1287,7 +1287,12 @@ impl Workspace {
     pub(super) fn open_docs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // It reads this computer's `docs/`: for a tab following another
         // machine's session, this workspace's docs are another project's.
-        if self.refuse_for_remote(None, window, cx) {
+        // A tab attached to an assignment on this computer is this
+        // computer's, though it follows a session reference too.
+        let elsewhere = self
+            .remote_at(None, cx)
+            .is_some_and(|at| at.machine != gentle_core::remote_machines::THIS_MACHINE);
+        if elsewhere && self.refuse_for_remote(None, window, cx) {
             return;
         }
         let root = self.root();
@@ -1652,6 +1657,30 @@ mod tests {
             ws.open_docs(window, cx);
             assert_eq!(window.notifications(cx).len(), before + 1);
             assert!(!matches!(ws.overlay, Some((Overlay::Docs(_), _))));
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A tab attached to an assignment on this computer is this computer's:
+    /// its Docs open the workspace's docs instead of a refusal.
+    #[gpui::test]
+    fn docs_opens_for_an_assignments_tab_on_this_computer(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let root = std::env::temp_dir().join(format!("gs-docs-assignment-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let space = Space::new("A".into(), root.clone());
+        with_workspace(cx, vec![space], 0, |ws, window, cx| {
+            let at = crate::features::remote::SessionRef {
+                machine: gentle_core::remote_machines::THIS_MACHINE.into(),
+                machine_name: "this computer".into(),
+                session: "s".into(),
+                title: "s".into(),
+            };
+            ws.open_relay_session(at, true, window, cx);
+            let before = window.notifications(cx).len();
+            ws.open_docs(window, cx);
+            assert_eq!(window.notifications(cx).len(), before);
+            assert!(matches!(ws.overlay, Some((Overlay::Docs(_), _))));
         });
         std::fs::remove_dir_all(&root).unwrap();
     }
