@@ -1617,6 +1617,13 @@ test('the working line shows while the Inbox says Working with no turn running, 
   field.value = 'and then the docs';
   await field.fire('input');
   assert.equal(act.getAttribute('aria-label'), 'Send');
+  const commands = () => globalThis.fetch.mock.calls
+    .filter(({ arguments: [path] }) => path === 'api/command')
+    .map(({ arguments: [, request] }) => JSON.parse(request.body).command);
+  const before = commands().length; // the screen's own reads
+  await classed(root, 'composer')[0].fire('submit');
+  await settle();
+  assert.deepEqual(commands().slice(before), [{ type: 'prompt', message: 'and then the docs' }]);
   app.state.machines = [studio([{ ...busy, state: 'idle' }])];
   view.machines();
   assert.equal(strip.hidden, true, 'the Inbox says it is done: the line goes');
