@@ -46,10 +46,12 @@ pub fn windowing() -> Option<gpui_kit::WindowingRequest> {
 /// export `XAUTHORITY`. The window connects to X11 (so the in-app browser can
 /// embed), and without the cookie that connection fails with "Authorization
 /// required, but no authorization protocol specified". Under a Wayland
-/// session, when `XAUTHORITY` is unset, point it at the runtime dir's cookie
-/// (newest), else `~/.Xauthority`. A plain X11 session is left alone: the
-/// runtime dir belongs to the user, not the session, so it may hold another
-/// session's cookie, and libxcb already falls back to `~/.Xauthority`.
+/// session, when `XAUTHORITY` is unset, point it at the runtime dir's newest
+/// cookie with a record for `DISPLAY`, else `~/.Xauthority`
+/// (`gentle_core::display_server::x11_authority_cookie`). A plain X11
+/// session is left alone: the runtime dir belongs to the user, not the
+/// session, so it may hold another session's cookie, and libxcb already falls
+/// back to `~/.Xauthority`.
 /// Terminals, agents and whatever they start inherit it, so their X11
 /// programs connect too.
 ///
@@ -82,6 +84,7 @@ pub fn ensure_x11_authority() {
         .filter(|path| path.is_file());
     if let Some(path) = gentle_core::display_server::x11_authority_cookie(
         wayland_display.as_deref(),
+        std::env::var_os("DISPLAY").as_deref(),
         &runtime_cookies,
         home_xauthority,
     ) {
@@ -94,11 +97,9 @@ pub fn ensure_x11_authority() {
     }
 }
 
-/// XWayland's cookies in a runtime dir, each with its modification time.
+/// XWayland's cookies in a runtime dir, read with their modification time.
 #[cfg(target_os = "linux")]
-fn runtime_xauth_cookies(
-    dir: &std::path::Path,
-) -> Vec<(std::path::PathBuf, std::time::SystemTime)> {
+fn runtime_xauth_cookies(dir: &std::path::Path) -> Vec<gentle_core::display_server::RuntimeCookie> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -110,7 +111,13 @@ fn runtime_xauth_cookies(
                 return None;
             }
             let modified = entry.metadata().ok()?.modified().ok()?;
-            Some((entry.path(), modified))
+            let path = entry.path();
+            let contents = std::fs::read(&path).ok()?;
+            Some(gentle_core::display_server::RuntimeCookie {
+                path,
+                modified,
+                contents,
+            })
         })
         .collect()
 }
