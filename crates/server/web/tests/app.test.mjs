@@ -1622,6 +1622,23 @@ test('the working line shows while the Inbox says Working with no turn running, 
   assert.equal(strip.hidden, true, 'the Inbox says it is done: the line goes');
 });
 
+// Once the host goes quiet the Inbox no longer says Working: neither does the
+// conversation, unless a turn of the agent's own runs.
+test('the working line the Inbox gave goes when the host goes quiet, and a running turn keeps it', async (t) => {
+  const busy = { id: 's8', state: 'working', title: 'Waits on a worker', since: Date.now() - 60000, cwd: '/work/x' };
+  const { root, stream, view } = conversationOf(t, busy);
+  stream.fire('snapshot', { messages: [{ role: 'user', content: 'port it' }], state: { isStreaming: false }, questions: [] });
+  await settle();
+  const strip = classed(root, 'strip')[0];
+  assert.equal(strip.hidden, false, 'connected, the Inbox says Working');
+  Object.assign(app.state, { linked: false, tried: true });
+  view.machines();
+  assert.equal(strip.hidden, true, 'the Inbox no longer says Working: the line goes');
+  stream.fire('snapshot', { messages: [{ role: 'user', content: 'port it' }], state: { isStreaming: true }, questions: [] });
+  await settle();
+  assert.equal(strip.hidden, false, 'a turn of its own runs: the line stays');
+});
+
 test('answering an approval leaves «Approved · time» where it was asked; denying leaves «Denied»', async (t) => {
   const { root, stream } = conversationOf(t, { id: 's3', state: 'waiting', title: 'Prune', cwd: '/work/engram' });
   const ask = { id: 'q1', method: 'confirm', title: 'Run this command?', message: 'engram prune --older-than 90d' };
