@@ -1680,10 +1680,41 @@ mod tests {
         assert_eq!(resolve(cx, new_tab), [NewTab.name()]);
     }
 
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn native_macos_palette_and_delete_to_line_end_are_distinct(cx: &mut gpui_kit::TestAppContext) {
+        use gpui::{KeyContext, Keystroke};
+        use gpui_kit::Action as _;
+
+        use crate::features::{session, workspace::OpenPalette};
+
+        cx.update(gpui_kit::init);
+        cx.update(super::bind_keys);
+        let in_agent = [
+            KeyContext::parse("GentleWorkspace").unwrap(),
+            KeyContext::parse(session::CONTEXT).unwrap(),
+        ];
+        let resolve = |cx: &mut gpui_kit::TestAppContext, keys: &'static str| {
+            let input = [Keystroke::parse(keys).unwrap()];
+            cx.update(|cx| {
+                cx.key_bindings()
+                    .borrow()
+                    .bindings_for_input(&input, &in_agent)
+                    .0
+                    .iter()
+                    .map(|b| b.action().name().to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(resolve(cx, "cmd-k"), [OpenPalette.name()]);
+        assert_eq!(resolve(cx, "ctrl-k"), [session::DeleteToLineEnd.name()]);
+    }
+
     /// With Super as the command key the app's shortcuts answer to Super and
     /// their Ctrl chords reach terminals and the composer; a chord the
     /// desktop keeps stays on Ctrl, and choosing Ctrl again binds the keys
-    /// back at once. The desktop is GNOME whatever the system running this.
+    /// back at once. The desktop is GNOME on non-macOS hosts.
+    #[cfg(not(target_os = "macos"))]
     #[gpui::test]
     fn super_as_the_command_key_frees_ctrl_and_moves_back(cx: &mut gpui_kit::TestAppContext) {
         use gentle_core::command_key::{CommandKey, Desktop};
