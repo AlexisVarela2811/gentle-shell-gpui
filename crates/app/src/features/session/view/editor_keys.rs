@@ -24,7 +24,14 @@ impl SessionView {
             if pending {
                 return false;
             }
-            let first = bindings.first().map(|binding| binding.action().name());
+            let first_binding = bindings.first();
+            let first = first_binding.map(|binding| binding.action().name());
+            // User-assigned input actions must not be displaced by editor defaults.
+            if first.is_some_and(|name| name.starts_with("input::"))
+                && first_binding.is_some_and(|binding| crate::app::is_user_binding(binding, cx))
+            {
+                return false;
+            }
             // The focused input's bindings normally outrank its session.
             // A composer action takes precedence there, but not over other
             // app actions; selected text is still left to Copy.
@@ -250,6 +257,75 @@ mod tests {
             view.read_with(cx, |view, _| view.live.close_hints),
             1,
             "the press on the empty composer arms the interrupt's close hint"
+        );
+    }
+
+    #[gpui::test]
+    fn user_copy_binding_beats_default_line_deletion(cx: &mut TestAppContext) {
+        let (view, cx) = tab(cx, std::env::temp_dir());
+        cx.update(|_, cx| {
+            crate::app::bind_keys_from(
+                gentle_core::keymap::parse(
+                    r#"{"bindings":[{"keys":"ctrl-shift-k","action":"input::Copy"}]}"#,
+                ),
+                cx,
+            );
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("sentinel".into()));
+        });
+        type_now(&view, cx, "hello world", 5);
+        view.update_in(cx, |view, _, cx| {
+            view.composer
+                .update(cx, |state, cx| state.set_selected_range(0..5, cx));
+        });
+        press(cx, "ctrl-shift-k");
+        assert_eq!(composer_text(&view, cx), "hello world");
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                .as_deref(),
+            Some("hello")
+        );
+    }
+
+    #[gpui::test]
+    fn user_select_all_binding_beats_default_line_deletion(cx: &mut TestAppContext) {
+        let (view, cx) = tab(cx, std::env::temp_dir());
+        let key = if cfg!(target_os = "macos") {
+            "ctrl-k"
+        } else {
+            "ctrl-shift-k"
+        };
+        cx.update(|_, cx| {
+            let file =
+                format!(r#"{{"bindings":[{{"keys":"{key}","action":"input::SelectAll"}}]}}"#);
+            let messages = crate::app::bind_keys_from(gentle_core::keymap::parse(&file), cx);
+            assert!(
+                messages
+                    .iter()
+                    .all(|message| !message.contains("unknown action")),
+                "{messages:?}"
+            );
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("sentinel".into()));
+        });
+        type_now(&view, cx, "hello world", 5);
+        press(cx, key);
+        assert_eq!(composer_text(&view, cx), "hello world");
+        assert_eq!(
+            view.read_with(cx, |view, cx| view.composer.read(cx).selected_range()),
+            0..11
+        );
+        press(
+            cx,
+            if cfg!(target_os = "macos") {
+                "cmd-c"
+            } else {
+                "ctrl-c"
+            },
+        );
+        assert_eq!(composer_text(&view, cx), "hello world");
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                .as_deref(),
+            Some("hello world")
         );
     }
 

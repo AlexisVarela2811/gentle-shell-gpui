@@ -390,6 +390,19 @@ pub fn live_keymap(cx: &App) -> LiveKeymap {
     }
 }
 
+/// Whether this live binding was explicitly supplied by the user.
+pub(crate) fn is_user_binding(binding: &KeyBinding, cx: &App) -> bool {
+    cx.try_global::<Bound>().is_some_and(|bound| {
+        bound.user.iter().any(|entry| {
+            user_binding(entry, cx).is_ok_and(|user| {
+                user.action().name() == binding.action().name()
+                    && user.keystrokes() == binding.keystrokes()
+                    && user.predicate() == binding.predicate()
+            })
+        })
+    })
+}
+
 /// Every registered action a keymap entry can name (actions that need data
 /// can't be built by name).
 fn bindable_actions(cx: &App) -> Vec<String> {
