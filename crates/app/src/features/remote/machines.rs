@@ -3216,7 +3216,7 @@ pub(crate) fn serve_machine(
 
 /// The machine whose key is `fingerprint` shows as `state`, whatever its
 /// connection does.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn set_machine_state(fingerprint: &str, state: State, cx: &mut App) {
     if let Some(machine) = machine(fingerprint, cx) {
         machine.state = state;

@@ -242,7 +242,7 @@ impl Mark {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn badge(&self) -> Badge {
         self.badge
     }
