@@ -384,7 +384,7 @@ impl Workspace {
                 ExplorerEvent::Pick(picked) => {
                     this.close_overlay(window, cx);
                     let root = crate::features::explorer::remote_path(picked);
-                    this.add_machine_space(&machine, &root, cx);
+                    this.picked_machine_space(&machine, &root, window, cx);
                 }
                 ExplorerEvent::Close => this.close_overlay(window, cx),
                 _ => {}
@@ -395,10 +395,45 @@ impl Workspace {
 
     /// Add `root` on `machine` as a workspace, once: picked again, the one
     /// there unfolds.
-    pub(super) fn add_machine_space(&mut self, machine: &str, root: &str, cx: &mut Context<Self>) {
-        if self.machine_spaces.add(machine, root) != Added::Refused {
+    pub(super) fn add_machine_space(
+        &mut self,
+        machine: &str,
+        root: &str,
+        cx: &mut Context<Self>,
+    ) -> Added {
+        let added = self.machine_spaces.add(machine, root);
+        if added != Added::Refused {
             self.schedule_save(cx);
             cx.notify();
+        }
+        added
+    }
+
+    /// A folder picked on `machine` as a workspace: a new one starts an
+    /// agent there, as opening a folder as a workspace here does; one
+    /// already added only unfolds.
+    pub(super) fn picked_machine_space(
+        &mut self,
+        machine: &str,
+        root: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.add_machine_space(machine, root, cx) != Added::New {
+            return;
+        }
+        let Some(root) = self
+            .machine_spaces
+            .list
+            .iter()
+            .rev()
+            .find(|space| space.machine == machine)
+            .map(|space| space.root.clone())
+        else {
+            return;
+        };
+        if let Err(why) = remote::open_session(machine, &root, cx) {
+            window.push_notification(Notification::warning(why), cx);
         }
     }
 
@@ -1657,6 +1692,36 @@ mod tests {
             since: Some(since),
             ..listed(id, Some(cwd))
         }
+    }
+
+    /// Picking a new folder as a machine workspace starts an agent there,
+    /// as opening a folder as a workspace here does; picking one already
+    /// added only unfolds it.
+    #[gpui_kit::test]
+    fn picking_a_new_folder_starts_an_agent_in_it(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, received) =
+            served_with(cx, "pick", Vec::new(), false);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.picked_machine_space(&saved.fingerprint, "/srv/app", window, cx)
+            })
+        });
+        let (open, _) = sent(&received, "open");
+        assert_eq!(open["cwd"], "/srv/app");
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.picked_machine_space(&saved.fingerprint, "/srv/app/", window, cx)
+            })
+        });
+        draw(&mut cx);
+        assert!(
+            received.try_iter().all(|message| message["type"] != "open"),
+            "picking an added folder started another agent"
+        );
+        assert_eq!(
+            workspace.read_with(&cx, |ws, _| ws.machine_spaces.list.len()),
+            1
+        );
     }
 
     /// The `+` of a machine workspace opens the local one's menu: New
