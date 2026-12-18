@@ -1459,6 +1459,34 @@ impl SessionView {
         {
             return false;
         }
+        let reserved = window.has_pending_keystrokes() || {
+            let map = cx.key_bindings();
+            let map = map.borrow();
+            let (bindings, pending) =
+                map.bindings_for_input(std::slice::from_ref(keystroke), &window.context_stack());
+            pending
+                || bindings
+                    .first()
+                    .is_some_and(|binding| crate::app::is_user_binding(binding, cx))
+                || (bindings.is_empty()
+                    && map
+                        .all_bindings_for_input(std::slice::from_ref(keystroke))
+                        .iter()
+                        .any(|binding| {
+                            binding.action().as_any().is::<NoAction>()
+                                && crate::app::is_user_binding(binding, cx)
+                                && binding.predicate().is_none_or(|predicate| {
+                                    predicate.depth_of(&window.context_stack()).is_some()
+                                })
+                        }))
+        };
+        if reserved {
+            self.live.interrupt_held = false;
+            if self.live.double_interrupt.reset() {
+                cx.notify();
+            }
+            return false;
+        }
         let held = std::mem::replace(&mut self.live.interrupt_held, true);
         let busy = self.stoppable();
         if busy && !held {

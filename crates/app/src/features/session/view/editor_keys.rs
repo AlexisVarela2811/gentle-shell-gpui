@@ -330,6 +330,149 @@ mod tests {
     }
 
     #[gpui::test]
+    fn ctrl_c_user_select_all_overrides_interrupt(cx: &mut TestAppContext) {
+        let (view, cx) = tab(cx, std::env::temp_dir());
+        cx.update(|_, cx| {
+            crate::app::bind_keys_from(
+                gentle_core::keymap::parse(
+                    r#"{"bindings":[{"keys":"ctrl-c","action":"input::SelectAll"}]}"#,
+                ),
+                cx,
+            );
+        });
+        type_now(&view, cx, "hello world", 5);
+        press(cx, "ctrl-c");
+        assert_eq!(composer_text(&view, cx), "hello world");
+        assert_eq!(
+            view.read_with(cx, |view, cx| view.composer.read(cx).selected_range()),
+            0..11
+        );
+        assert_eq!(view.read_with(cx, |view, _| view.live.close_hints), 0);
+    }
+
+    #[gpui::test]
+    fn ctrl_c_user_unbinding_disables_clear_and_interrupt(cx: &mut TestAppContext) {
+        let (view, cx) = tab(cx, std::env::temp_dir());
+        cx.update(|_, cx| {
+            crate::app::bind_keys_from(
+                gentle_core::keymap::parse(r#"{"bindings":[{"keys":"ctrl-c","action":null}]}"#),
+                cx,
+            );
+        });
+        type_now(&view, cx, "hello world", 5);
+        press(cx, "ctrl-c");
+        assert_eq!(composer_text(&view, cx), "hello world");
+        assert_eq!(view.read_with(cx, |view, _| view.live.close_hints), 0);
+    }
+
+    #[gpui::test]
+    fn ctrl_c_contextual_unbinding_only_applies_in_its_context(cx: &mut TestAppContext) {
+        let (view, cx) = tab(cx, std::env::temp_dir());
+        for (context, expected) in [("Input", "hello world"), ("Terminal", "")] {
+            cx.update(|_, cx| {
+                let file = format!(
+                    r#"{{"bindings":[{{"keys":"ctrl-c","action":null,"context":"{context}"}}]}}"#
+                );
+                crate::app::bind_keys_from(gentle_core::keymap::parse(&file), cx);
+            });
+            type_now(&view, cx, "hello world", 5);
+            press(cx, "ctrl-c");
+            assert_eq!(composer_text(&view, cx), expected, "{context}");
+            assert_eq!(view.read_with(cx, |view, _| view.live.close_hints), 0);
+        }
+    }
+
+    #[gpui::test]
+    fn ctrl_c_user_binding_wins_with_empty_composer_and_running_turn(cx: &mut TestAppContext) {
+        let (view, cx) = tab(cx, std::env::temp_dir());
+        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+        let observed = opened.clone();
+        cx.update(|_, cx| {
+            crate::app::bind_keys_from(
+                gentle_core::keymap::parse(
+                    r#"{"bindings":[{"keys":"ctrl-c","action":"gentle::OpenPalette"}]}"#,
+                ),
+                cx,
+            );
+            cx.on_action(move |_: &crate::features::workspace::OpenPalette, _| {
+                observed.set(observed.get() + 1)
+            });
+        });
+        type_now(&view, cx, "", 0);
+        press(cx, "ctrl-c");
+        assert_eq!(opened.get(), 1);
+        assert_eq!(composer_text(&view, cx), "");
+        assert_eq!(view.read_with(cx, |view, _| view.live.close_hints), 0);
+
+        view.update(cx, |view, cx| {
+            view.transcript.running = true;
+            view.sync_view(cx);
+        });
+        type_now(&view, cx, "", 0);
+        press(cx, "ctrl-c");
+        assert_eq!(opened.get(), 2);
+        assert_eq!(composer_text(&view, cx), "");
+        assert_eq!(view.read_with(cx, |view, _| view.live.stopping), None);
+        assert_eq!(view.read_with(cx, |view, _| view.live.close_hints), 0);
+    }
+
+    #[gpui::test]
+    fn ctrl_c_user_binding_only_applies_in_its_context(cx: &mut TestAppContext) {
+        let (view, cx) = tab(cx, std::env::temp_dir());
+        cx.update(|_, cx| {
+            crate::app::bind_keys_from(
+                gentle_core::keymap::parse(r#"{"bindings":[{"keys":"ctrl-c","action":"input::SelectAll","context":"Input"}]}"#),
+                cx,
+            );
+        });
+        type_now(&view, cx, "hello world", 5);
+        press(cx, "ctrl-c");
+        assert_eq!(composer_text(&view, cx), "hello world");
+        assert_eq!(
+            view.read_with(cx, |view, cx| view.composer.read(cx).selected_range()),
+            0..11
+        );
+        assert_eq!(view.read_with(cx, |view, _| view.live.close_hints), 0);
+
+        cx.update(|_, cx| {
+            crate::app::bind_keys_from(
+                gentle_core::keymap::parse(r#"{"bindings":[{"keys":"ctrl-c","action":"input::SelectAll","context":"Terminal"}]}"#),
+                cx,
+            );
+        });
+        type_now(&view, cx, "hello world", 5);
+        press(cx, "ctrl-c");
+        assert_eq!(composer_text(&view, cx), "");
+        assert_eq!(view.read_with(cx, |view, _| view.live.close_hints), 0);
+    }
+
+    #[gpui::test]
+    fn ctrl_c_pending_sequences_reach_their_action(cx: &mut TestAppContext) {
+        let (view, cx) = tab(cx, std::env::temp_dir());
+        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+        let observed = opened.clone();
+        cx.update(|_, cx| {
+            crate::app::bind_keys_from(
+                gentle_core::keymap::parse(
+                    r#"{"bindings":[{"keys":"ctrl-c ctrl-alt-y","action":"gentle::OpenPalette"},{"keys":"ctrl-x ctrl-c","action":"gentle::OpenPalette"}]}"#,
+                ),
+                cx,
+            );
+            cx.on_action(move |_: &crate::features::workspace::OpenPalette, _| observed.set(observed.get() + 1));
+        });
+        type_now(&view, cx, "hello world", 5);
+        press(cx, "ctrl-c");
+        press(cx, "ctrl-alt-y");
+        assert_eq!(opened.get(), 1);
+        assert_eq!(composer_text(&view, cx), "hello world");
+        press(cx, "ctrl-x");
+        press(cx, "ctrl-c");
+        assert_eq!(opened.get(), 2);
+        assert_eq!(composer_text(&view, cx), "hello world");
+        assert_eq!(view.read_with(cx, |view, _| view.live.close_hints), 0);
+    }
+
+    #[gpui::test]
     fn a_selected_composer_keeps_ctrl_c_for_copy(cx: &mut TestAppContext) {
         let dir = folder("ctrl-c-copy");
         let (view, cx) = tab(cx, dir);
