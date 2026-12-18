@@ -2263,9 +2263,15 @@ fn make_default_reconfirms_when_repo_scoped_plan_becomes_global() {
     let scratch = Scratch::new("reconfirm-scope");
     let env = scratch.env();
     fs::create_dir_all(&env.cwd).unwrap();
+    // Pin discovery ignores an inherited repository location; so must this
+    // init, or it writes wherever `GIT_DIR` points instead of the scratch.
     let init = std::process::Command::new("git")
         .args(["init", "-q"])
         .current_dir(&env.cwd)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
         .status()
         .unwrap();
     assert!(init.success(), "git init failed");
