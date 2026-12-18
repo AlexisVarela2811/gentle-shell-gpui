@@ -1823,6 +1823,7 @@
   "files.viewer.notice.matches_head": "This file matches HEAD.",
   "files.viewer.notice.diff_unreadable": "Couldn't read the diff",
   "files.viewer.notice.cut_on_machine": "The machine sent only part of it, so it isn't shown.",
+  "files.viewer.notice.too_slow": "Git took too long to read it, so it was stopped.",
   "files.viewer.notice.no_content": "No content changes",
   "files.viewer.notice.added_empty": "A new, empty file.",
   "files.viewer.notice.deleted_empty": "An empty file was deleted.",
