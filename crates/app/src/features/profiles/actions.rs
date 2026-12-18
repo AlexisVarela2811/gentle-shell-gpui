@@ -476,6 +476,11 @@ impl ProfilesView {
                         this.say(notice, Tone::Info);
                         this.confirm = Some(Confirm::MakeDefault(plan));
                     }
+                    Ok(MakeDefaultOutcome::Missing { file, message }) => {
+                        this.adopt_disk_file(file);
+                        this.say(message, Tone::Bad);
+                        cx.emit(ProfilesEvent::Changed);
+                    }
                     Err(error) => {
                         this.say(error, Tone::Bad);
                         cx.emit(ProfilesEvent::Changed);

@@ -433,6 +433,12 @@ pub enum MakeDefaultOutcome {
         plan: DefaultPlan,
         notice: String,
     },
+    /// The profile was deleted on disk since confirmation; no writes were
+    /// made. Adopt `file` so the screen stops showing it.
+    Missing {
+        file: ProfilesFile,
+        message: String,
+    },
 }
 
 /// Roll back the `active` marker this apply claimed, re-reading the file so
@@ -477,10 +483,12 @@ pub fn make_default(
             ));
         }
     };
-    let config = disk_file
-        .get(name)
-        .cloned()
-        .ok_or_else(|| format!("Profile does not exist: {name}."))?;
+    let Some(config) = disk_file.get(name).cloned() else {
+        return Ok(MakeDefaultOutcome::Missing {
+            file: disk_file,
+            message: format!("Profile does not exist: {name}."),
+        });
+    };
     let pin = read_pin_status(&env.cwd);
     let winner = evaluate_pin(pin.as_ref(), &disk_file).winner;
     let pinned_now = winner.is_some();

@@ -2441,3 +2441,39 @@ fn make_default_rollback_without_prior_models_json_restores_only_active_marker()
     };
     assert_eq!(stored.active.as_deref(), Some("team"));
 }
+
+#[test]
+fn make_default_hands_back_the_fresh_file_when_the_profile_was_deleted() {
+    let scratch = Scratch::new("deleted-before-apply");
+    let env = scratch.env();
+    fs::create_dir_all(&env.cwd).unwrap();
+    let fast = Routing(vec![(
+        "orchestrator".into(),
+        entry(Some("openai/gpt-6-sol"), Some("high"), None),
+    )]);
+    let screen = create_profile(
+        &bootstrap_profiles(&Routing::default()),
+        "fast",
+        fast.clone(),
+    )
+    .unwrap();
+    write_atomic(&env.profiles_path(), &serialize_profiles(&screen)).unwrap();
+    let plan = plan_make_default(&env, &screen, "fast", &fast);
+
+    // The terminal deletes `fast` before the user clicks Apply.
+    let without_fast = delete_profile(&screen, "fast").unwrap();
+    let text = serialize_profiles(&without_fast);
+    write_atomic(&env.profiles_path(), &text).unwrap();
+
+    let MakeDefaultOutcome::Missing { file, message } = make_default(&env, &screen, &plan).unwrap()
+    else {
+        panic!("expected Missing when the confirmed profile was deleted on disk");
+    };
+    assert!(
+        message.contains("Profile does not exist: fast"),
+        "{message}"
+    );
+    assert!(!file.has("fast"), "the screen adopts the file without it");
+    assert_eq!(fs::read_to_string(env.profiles_path()).unwrap(), text);
+    assert!(!env.models_path().exists());
+}
