@@ -2374,6 +2374,10 @@ fn make_default_rollback_restores_applied_routing_not_unapplied_disk_definition(
     // Save routing B for `team` on disk WITHOUT applying it.
     let saved_b = update_profile(&applied_team.file, "team", routing_b.clone()).unwrap();
     write_atomic(&env.profiles_path(), &serialize_profiles(&saved_b)).unwrap();
+    // The terminal saves routing C in models.json without materializing it,
+    // so the saved and materialized worker routes differ.
+    let saved_c = r#"{"worker":{"model":"google/gemini","thinking":"high"}}"#;
+    scratch.write("config/models.json", saved_c);
 
     // Break settings.json and try to make `fast` default -> rollback triggers.
     scratch.write("agent/settings.json", "{broken");
@@ -2381,13 +2385,9 @@ fn make_default_rollback_restores_applied_routing_not_unapplied_disk_definition(
     let err = make_default(&env, &saved_b, &plan_fast).unwrap_err();
     assert!(err.contains("Restored: routing and active marker"), "{err}");
 
-    // Rollback must restore routing A (actually applied), NOT routing B.
-    let models: Value =
-        serde_json::from_str(&fs::read_to_string(env.models_path()).unwrap()).unwrap();
-    assert_eq!(
-        models["worker"],
-        json!({"model": "anthropic/sonnet", "thinking": "medium"})
-    );
+    // Rollback restores each file as it was: models.json still saves C and
+    // worker.md still holds A (what was applied), never B.
+    assert_eq!(fs::read_to_string(env.models_path()).unwrap(), saved_c);
     assert_eq!(
         fs::read_to_string(&worker).unwrap(),
         "---\nname: worker\ndescription: w\nmodel: anthropic/sonnet\nthinking: medium\n---\nbody\n"
@@ -2404,20 +2404,28 @@ fn make_default_rollback_restores_applied_routing_not_unapplied_disk_definition(
 }
 
 #[test]
-fn make_default_rollback_without_prior_models_json_restores_only_active_marker() {
+fn make_default_rollback_without_prior_models_json_removes_the_routing_it_wrote() {
     let scratch = Scratch::new("rollback-no-models");
     let env = scratch.env();
     fs::create_dir_all(&env.cwd).unwrap();
+    let original_worker = "---\nname: worker\ndescription: w\nmodel: old/model\n---\nbody\n";
+    let worker = scratch.write("agent/agents/worker.md", original_worker);
     scratch.write("agent/settings.json", "{broken");
 
     let unapplied_team = Routing(vec![(
         "worker".into(),
         entry(Some("openai/gpt-5"), Some("low"), None),
     )]);
-    let fast = Routing(vec![(
-        "orchestrator".into(),
-        entry(Some("openai/gpt-6-sol"), Some("high"), None),
-    )]);
+    let fast = Routing(vec![
+        (
+            "orchestrator".into(),
+            entry(Some("openai/gpt-6-sol"), Some("high"), None),
+        ),
+        (
+            "worker".into(),
+            entry(Some("anthropic/opus"), Some("max"), None),
+        ),
+    ]);
     let mut file = create_profile(
         &bootstrap_profiles(&Routing::default()),
         "team",
@@ -2431,11 +2439,15 @@ fn make_default_rollback_without_prior_models_json_restores_only_active_marker()
     // Note: no models.json exists yet.
     let plan_fast = plan_make_default(&env, &file, "fast", &fast);
     let err = make_default(&env, &file, &plan_fast).unwrap_err();
-    assert!(err.contains("Restored: active marker."), "{err}");
     assert!(
-        err.contains("no previously applied routing was found to restore"),
+        err.contains("Restored: routing and active marker."),
         "{err}"
     );
+    assert!(
+        !env.models_path().exists(),
+        "the models.json this apply created is removed"
+    );
+    assert_eq!(fs::read_to_string(&worker).unwrap(), original_worker);
     let StoreRead::Valid(stored, _) = read_store(&env.profiles_path()) else {
         panic!("expected valid profiles.json");
     };

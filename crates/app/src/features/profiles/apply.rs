@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 use super::env::{Env, discover_agents};
 use super::files::{
     RoutingRead, StoreRead, global_effective, read_optional, read_saved_routing, read_store,
-    unique_token, write_atomic,
+    restore_bytes, unique_token, write_atomic,
 };
 use super::pins::{read_pin_status, write_pin};
 
@@ -545,30 +545,28 @@ pub fn make_default(
         }));
     }
     let agents = discover_agents(env);
-    let previous_applied = match read_saved_routing(env) {
-        RoutingRead::Valid(saved) => {
-            let materialized = global_effective(env, &agents, saved.clone());
-            Some((saved, materialized))
-        }
-        RoutingRead::Missing | RoutingRead::Invalid => None,
-    };
+    let models_path = env.models_path();
+    let settings_path = env.settings_path();
+    // What a failed apply restores, each from its own file: models.json as
+    // it was (or its absence) and every agent's materialized route, which
+    // may differ from what models.json saves.
+    let previous_models = read_optional(&models_path)
+        .map_err(|e| format!("Could not read {}: {e}", models_path.display()))?;
+    let previous_materialized = global_effective(env, &agents, Routing::default());
     let previous_active_name = disk_file.active.clone();
     let claimed = set_active(&disk_file, name)?;
     write_atomic(&profiles_path, &serialize_profiles(&claimed))
         .map_err(|e| format!("Could not update {}: {e}", profiles_path.display()))?;
-    let models_path = env.models_path();
-    let settings_path = env.settings_path();
     // Pi's settings are the last write, so a failure before them never has
     // settings to restore.
     let revert = |routing_written: bool, error: String| -> String {
         let mut restored = Vec::new();
-        if routing_written && let Some((previous_models, previous_materialized)) = &previous_applied
-        {
-            let ok = write_atomic(&models_path, &pretty(&normalized_json(previous_models))).is_ok()
+        if routing_written {
+            let ok = restore_bytes(&models_path, previous_models.as_deref()).is_ok()
                 && apply_routing(
                     env,
                     &agents,
-                    &with_omitted_cleared(&agents, previous_materialized),
+                    &with_omitted_cleared(&agents, &previous_materialized),
                 )
                 .is_ok();
             if ok {
@@ -585,15 +583,7 @@ pub fn make_default(
         } else {
             restored.join(" and ")
         };
-        let unresolved = if routing_written && previous_applied.is_none() {
-            format!(
-                " {} still holds this profile's routing because no previously applied routing was found to restore.",
-                models_path.display()
-            )
-        } else {
-            String::new()
-        };
-        format!("Could not apply profile \"{name}\": {error}. Restored: {restored}.{unresolved}")
+        format!("Could not apply profile \"{name}\": {error}. Restored: {restored}.")
     };
     if let Err(e) = write_atomic(&models_path, &pretty(&normalized_json(&config))) {
         return Err(revert(
