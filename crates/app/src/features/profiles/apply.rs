@@ -492,17 +492,23 @@ pub fn make_default(
     let pin = read_pin_status(&env.cwd);
     let winner = evaluate_pin(pin.as_ref(), &disk_file).winner;
     let pinned_now = winner.is_some();
-    if pinned_now != plan.pinned
-        || (!pinned_now && normalized_json(&config) != normalized_json(&plan.confirmed_config))
-    {
-        let fresh_plan = plan_make_default(env, &disk_file, name, &config);
+    let config_changed =
+        !pinned_now && normalized_json(&config) != normalized_json(&plan.confirmed_config);
+    // What the dialog showed (scope, route changes against the global
+    // routing) is re-planned from disk: any difference reopens it.
+    let fresh_plan = plan_make_default(env, &disk_file, name, &config);
+    if pinned_now != plan.pinned || config_changed || fresh_plan.lines != plan.lines {
         let notice = if pinned_now != plan.pinned {
             format!(
                 "Profile scope changed on disk since confirmation; review the updated action for \"{name}\"."
             )
-        } else {
+        } else if config_changed {
             format!(
                 "Profile \"{name}\" changed on disk since confirmation; review the updated routes before applying."
+            )
+        } else {
+            format!(
+                "The current routing changed on disk since confirmation; review the updated changes for \"{name}\" before applying."
             )
         };
         return Ok(MakeDefaultOutcome::Reconfirm {

@@ -2477,3 +2477,61 @@ fn make_default_hands_back_the_fresh_file_when_the_profile_was_deleted() {
     assert_eq!(fs::read_to_string(env.profiles_path()).unwrap(), text);
     assert!(!env.models_path().exists());
 }
+
+#[test]
+fn make_default_reconfirms_when_the_shown_routing_diff_changed() {
+    let scratch = Scratch::new("reconfirm-global-routing");
+    let env = scratch.env();
+    fs::create_dir_all(&env.cwd).unwrap();
+    scratch.write(
+        "agent/agents/worker.md",
+        "---\nname: worker\ndescription: w\n---\nbody\n",
+    );
+    scratch.write("agent/settings.json", r#"{"theme":"x"}"#);
+    let team = Routing(vec![(
+        "worker".into(),
+        entry(Some("anthropic/opus"), Some("max"), None),
+    )]);
+    let screen = create_profile(
+        &bootstrap_profiles(&Routing::default()),
+        "team",
+        team.clone(),
+    )
+    .unwrap();
+    write_atomic(&env.profiles_path(), &serialize_profiles(&screen)).unwrap();
+    scratch.write(
+        "config/models.json",
+        r#"{"worker":{"model":"anthropic/opus","thinking":"max"}}"#,
+    );
+    let plan = plan_make_default(&env, &screen, "team", &team);
+    assert!(
+        plan.lines.iter().any(|l| l.contains("already match")),
+        "{:?}",
+        plan.lines
+    );
+
+    // The terminal routes the worker elsewhere before the user clicks Apply.
+    let terminal = r#"{"worker":{"model":"openai/gpt-5","thinking":"low"}}"#;
+    scratch.write("config/models.json", terminal);
+
+    let MakeDefaultOutcome::Reconfirm {
+        plan: refreshed, ..
+    } = make_default(&env, &screen, &plan).unwrap()
+    else {
+        panic!("expected Reconfirm when the routing the dialog compared against changed");
+    };
+    assert!(
+        refreshed
+            .lines
+            .iter()
+            .any(|l| l.contains("worker: openai/gpt-5")),
+        "{:?}",
+        refreshed.lines
+    );
+    assert_eq!(fs::read_to_string(env.models_path()).unwrap(), terminal);
+
+    // The refreshed plan still matches the disk: it applies.
+    let MakeDefaultOutcome::Applied(_) = make_default(&env, &screen, &refreshed).unwrap() else {
+        panic!("expected Applied after reconfirmation");
+    };
+}
