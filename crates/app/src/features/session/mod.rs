@@ -1041,12 +1041,9 @@ impl SessionView {
             self.note(format!("/{name} {not_available}"), cx);
             return;
         }
-        let weak = cx.entity().downgrade();
-        self.run_extension_command(format!("/{name}"), cx, move |result, cx| {
+        self.run_extension_command(format!("/{name}"), cx, |result, this, cx| {
             if let Err(error) = result {
-                cx.defer(move |cx| {
-                    let _ = weak.update(cx, |this, cx| this.note(error, cx));
-                });
+                this.note(error, cx);
             }
         });
     }

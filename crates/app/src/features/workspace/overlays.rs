@@ -1255,20 +1255,20 @@ impl Workspace {
                 }
                 SettingsEvent::ShellCommand(text) => {
                     let view = view.downgrade();
-                    let report = move |result: Result<(), String>, cx: &mut App| {
-                        let _ = view.update(cx, |view, cx| view.shell_done(result, cx));
-                    };
                     match this.active_session() {
                         Some(session) => session.update(cx, |session, cx| {
-                            session.run_extension_command(text.clone(), cx, report)
+                            let view = view.clone();
+                            session.run_extension_command(text.clone(), cx, move |result, _, cx| {
+                                let _ = view.update(cx, |view, cx| view.shell_done(result, cx));
+                            })
                         }),
-                        None => report(
-                            Err(language::text(
+                        None => {
+                            let result = Err(language::text(
                                 cx,
                                 "workspace.overlay.need_agent_tab_setting",
-                            )),
-                            cx,
-                        ),
+                            ));
+                            let _ = view.update(cx, |view, cx| view.shell_done(result, cx));
+                        }
                     }
                 }
             },
