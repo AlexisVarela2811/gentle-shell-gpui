@@ -1,8 +1,8 @@
 //! Workspaces on another machine, added by hand under its row in Machines:
 //! a folder there, drawn like a local workspace (its badge, name and count),
 //! whose `+` opens a local workspace's menu acting on that machine and
-//! folder, and under which that machine's sessions running inside it list
-//! (the innermost one, when they nest). They stay while they hold no
+//! folder, and under which that machine's sessions and shells running
+//! inside it list (the innermost one, when they nest). They stay while they hold no
 //! session and while the machine is away; removing one only forgets it
 //! here, as does removing its machine.
 //! They reorder within their machine (Move up / Move down, or a drag).
@@ -12,7 +12,9 @@ use super::super::{AddMenu, AddMenuAction};
 use super::parts::ROW;
 use super::*;
 use crate::features::explorer::{ExplorerEvent, ExplorerView};
-use crate::features::remote::{self, MachineState, SavedMachine, SessionRef, StartTerminal};
+use crate::features::remote::{
+    self, MachineState, SavedMachine, SessionRef, StartTerminal, TerminalInfo,
+};
 use crate::features::terminal::INITIAL_GRID;
 use crate::features::workspaces::{SavedMachineWorkspace, unique_name};
 use gentle_core::paths;
@@ -22,12 +24,35 @@ use gentle_core::workspaces::reorder_workspaces;
 /// A machine's session as Machines lists it: its id, title and status.
 pub(super) type Listed = (String, String, Option<SessionStatus>);
 
+/// What Machines lists of a machine: its sessions, its shells open in a
+/// pane (and their titles), and those open in none.
+#[derive(Default)]
+pub(super) struct MachineList {
+    pub sessions: Vec<Listed>,
+    pub open: Vec<(PaneId, SharedString)>,
+    pub detached: Vec<TerminalInfo>,
+}
+
+impl MachineList {
+    /// How many rows it lists.
+    fn len(&self) -> usize {
+        self.sessions.len() + self.open.len() + self.detached.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// The workspaces on other machines, in their sidebar order, and the one
 /// being renamed.
 #[derive(Default)]
 pub(in super::super) struct MachineSpaces {
     pub list: Vec<SavedMachineWorkspace>,
     rename: Option<Rename>,
+    /// The folder each shell opened here started in, by its machine and
+    /// id: where it lists until its machine lists it.
+    opened_in: HashMap<(String, String), String>,
 }
 
 /// The inline name field of a machine workspace being renamed.
@@ -64,7 +89,24 @@ struct MachineSpaceDrag {
 
 impl MachineSpaces {
     pub fn restored(list: Vec<SavedMachineWorkspace>) -> Self {
-        Self { list, rename: None }
+        Self {
+            list,
+            ..Self::default()
+        }
+    }
+
+    /// Shell `id` of `machine` was opened in `cwd`; of the others, only
+    /// those `alive` says still show are kept.
+    pub fn opened(
+        &mut self,
+        machine: &str,
+        id: &str,
+        cwd: &str,
+        alive: impl Fn(&str, &str) -> bool,
+    ) {
+        self.opened_in.retain(|(machine, id), _| alive(machine, id));
+        self.opened_in
+            .insert((machine.to_owned(), id.to_owned()), cwd.to_owned());
     }
 
     /// Add `root` on `machine`, spelled as [`paths::absolute_folder`] does,
@@ -330,20 +372,20 @@ impl Workspace {
         }
     }
 
-    /// Under machine `saved` (row `ix`), its workspaces, each with the
-    /// `sessions` running inside its folder, and the sessions none holds,
-    /// for the machine's own list. While searching (`query`, and the
-    /// machine's name doesn't match: `!machine_found`), a workspace shows
-    /// when its name or one of its sessions matches.
+    /// Under machine `saved` (row `ix`), its workspaces, each with what of
+    /// `listing` (sessions and shells) runs inside its folder, and what
+    /// none holds, for the machine's own list. While searching (`query`,
+    /// and the machine's name doesn't match: `!machine_found`), a workspace
+    /// shows when its name or one of its rows matches.
     pub(super) fn machine_space_rows(
         &self,
         ix: usize,
         saved: &SavedMachine,
         connection: &MachineState,
-        sessions: Vec<Listed>,
+        listing: MachineList,
         (query, machine_found): (&str, bool),
         cx: &mut Context<Self>,
-    ) -> (Vec<AnyElement>, Vec<Listed>) {
+    ) -> (Vec<AnyElement>, MachineList) {
         let spaces: Vec<SavedMachineWorkspace> = self
             .machine_spaces
             .list
@@ -352,15 +394,32 @@ impl Workspace {
             .cloned()
             .collect();
         if spaces.is_empty() {
-            return (Vec::new(), sessions);
+            return (Vec::new(), listing);
         }
-        let placed = self.place_in_machine_spaces(&saved.fingerprint, &spaces, &sessions, cx);
-        let mut nested: Vec<Vec<Listed>> = vec![Vec::new(); spaces.len()];
-        let mut flat = Vec::new();
-        for (session, placement) in sessions.into_iter().zip(placed) {
+        let machine = saved.fingerprint.as_str();
+        let placed = self.place_in_machine_spaces(machine, &spaces, &listing.sessions, cx);
+        let (open_placed, detached_placed) =
+            self.place_shells_in_machine_spaces(machine, &spaces, &listing, cx);
+        let mut nested: Vec<MachineList> = std::iter::repeat_with(MachineList::default)
+            .take(spaces.len())
+            .collect();
+        let mut flat = MachineList::default();
+        for (session, placement) in listing.sessions.into_iter().zip(placed) {
             match placement {
-                Placement::Workspace(index) => nested[index].push(session),
-                _ => flat.push(session),
+                Placement::Workspace(index) => nested[index].sessions.push(session),
+                _ => flat.sessions.push(session),
+            }
+        }
+        for (shell, placement) in listing.open.into_iter().zip(open_placed) {
+            match placement {
+                Placement::Workspace(index) => nested[index].open.push(shell),
+                _ => flat.open.push(shell),
+            }
+        }
+        for (shell, placement) in listing.detached.into_iter().zip(detached_placed) {
+            match placement {
+                Placement::Workspace(index) => nested[index].detached.push(shell),
+                _ => flat.detached.push(shell),
             }
         }
         let connected = *connection == MachineState::Connected;
@@ -416,11 +475,69 @@ impl Workspace {
         machines::place_sessions(&sessions, held_by_tabs, &roots, MACHINE_FOLDERS_IGNORE_CASE)
     }
 
+    /// Where each of `machine`'s shells in `listing` lists among its
+    /// workspaces `spaces`, as its sessions do: those open in a pane, then
+    /// those open in none. A shell runs where its machine last listed it
+    /// (after a `cd` too); one opened here and not listed yet, where it
+    /// was opened.
+    fn place_shells_in_machine_spaces(
+        &self,
+        machine: &str,
+        spaces: &[SavedMachineWorkspace],
+        listing: &MachineList,
+        cx: &App,
+    ) -> (Vec<Placement>, Vec<Placement>) {
+        let listed = remote::get(cx).and_then(|state| {
+            state
+                .machines()
+                .iter()
+                .find(|entry| entry.saved.fingerprint == machine)
+        });
+        let listed_cwd = |id: &str| {
+            listed?
+                .terminals
+                .as_ref()?
+                .iter()
+                .find(|info| info.terminal == id && !info.cwd.is_empty())
+                .map(|info| info.cwd.as_str())
+        };
+        let open: Vec<(&str, Option<&str>)> = listing
+            .open
+            .iter()
+            .map(|(pane, _)| {
+                let id = self
+                    .panes
+                    .get(pane)
+                    .and_then(|entry| entry.terminal_view())
+                    .and_then(|view| Some(view.read(cx).relay_terminal()?.1));
+                let cwd = id.and_then(|id| {
+                    listed_cwd(id).or_else(|| {
+                        let key = (machine.to_owned(), id.to_owned());
+                        self.machine_spaces.opened_in.get(&key).map(String::as_str)
+                    })
+                });
+                ("", cwd)
+            })
+            .collect();
+        let detached: Vec<(&str, Option<&str>)> = listing
+            .detached
+            .iter()
+            .map(|info| ("", Some(info.cwd.as_str()).filter(|cwd| !cwd.is_empty())))
+            .collect();
+        let roots: Vec<&str> = spaces.iter().map(|space| space.root.as_str()).collect();
+        let place = |shells: &[(&str, Option<&str>)]| {
+            machines::place_sessions(shells, &[], &roots, MACHINE_FOLDERS_IGNORE_CASE)
+        };
+        (place(&open), place(&detached))
+    }
+
     /// A machine workspace as a 26 px row, like a local one's: chevron,
-    /// badge, name and session count, and while its machine is connected a
-    /// `+` that opens its menu ([`Self::open_machine_space_add_menu`]). A
-    /// click folds it; a right click opens its menu (Rename, Remove). Its
-    /// sessions follow, unless folded.
+    /// badge, name and count (its sessions and shells, as a local one
+    /// counts its agent and terminal tabs), and while its machine is
+    /// connected a `+` that opens its menu
+    /// ([`Self::open_machine_space_add_menu`]). A click folds it; a right
+    /// click opens its menu (Rename, Remove). Its sessions, then its shells,
+    /// follow, unless folded.
     #[allow(clippy::too_many_arguments)]
     fn machine_space_row(
         &self,
@@ -428,7 +545,7 @@ impl Workspace {
         w: usize,
         saved: &SavedMachine,
         space: SavedMachineWorkspace,
-        inside: Vec<Listed>,
+        inside: MachineList,
         connected: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -589,7 +706,12 @@ impl Workspace {
             .border_color(ui::border().opacity(0.6))
             .gap_px();
         if open {
-            for (n, (id, title, status)) in inside.into_iter().enumerate() {
+            let MachineList {
+                sessions,
+                open: open_shells,
+                detached,
+            } = inside;
+            for (n, (id, title, status)) in sessions.into_iter().enumerate() {
                 let at = SessionRef {
                     machine: saved.fingerprint.clone(),
                     machine_name: saved.name.clone(),
@@ -603,6 +725,21 @@ impl Workspace {
                     None,
                     cx,
                 ));
+            }
+            let mut shells: Vec<AnyElement> = Vec::new();
+            for (pane, title) in open_shells {
+                shells.push(self.open_terminal_row(pane, title, cx).into_any_element());
+            }
+            for info in detached {
+                let row = self.detached_terminal_row(&saved.fingerprint, info, cx);
+                shells.push(row.into_any_element());
+            }
+            for (n, shell) in shells.into_iter().enumerate() {
+                guide = guide.child(
+                    div()
+                        .debug_selector(move || format!("machine-workspace-terminal-{ix}-{w}-{n}"))
+                        .child(shell),
+                );
             }
         }
         v_flex().gap_px().child(row).child(guide).into_any_element()
@@ -1049,9 +1186,11 @@ mod tests {
 
     use super::super::super::render::tests::drawn_workspace;
     use super::super::super::{Space, TabLayout, Workspace};
+    use super::super::machines::launcher_tests::{next_record, redraw_until, relay_pair};
     use super::{SavedMachine, remote};
     use gentle_core::remote_machines::SshAddress;
     use gpui_kit::Entity;
+    use pi_rpc::remote::Connection;
 
     /// Remote access's files for a test, removed after.
     struct Scratch(std::path::PathBuf);
@@ -1575,5 +1714,221 @@ mod tests {
         assert!(rows.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(cx.debug_bounds("sidebar-remote-session-0-3").is_none());
         assert!(cx.debug_bounds("machine-workspace-0-0").is_none());
+    }
+
+    /// `box`'s shells as it lists them: each id and the folder it runs in.
+    fn shells(list: &[(&str, &str)]) -> Vec<remote::TerminalInfo> {
+        list.iter()
+            .map(|(terminal, cwd)| remote::TerminalInfo {
+                terminal: (*terminal).into(),
+                cwd: (*cwd).into(),
+            })
+            .collect()
+    }
+
+    /// Shell `id` of `box` shown in a pane of its own, as a relay terminal.
+    fn show_shell(
+        workspace: &Entity<Workspace>,
+        saved: &SavedMachine,
+        id: &str,
+        cx: &mut VisualTestContext,
+    ) -> Connection {
+        let (desktop, relay) = relay_pair();
+        let machine = saved.fingerprint.clone();
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let shell = remote::RelayTerminal::for_test(desktop, id);
+                ws.show_relay_terminal(machine, "box · shell".into(), shell, None, window, cx);
+            })
+        });
+        relay
+    }
+
+    /// Whether the row `selector` names is drawn inside the row `holder`.
+    fn drawn_inside(
+        cx: &mut VisualTestContext,
+        selector: &'static str,
+        holder: &'static str,
+    ) -> bool {
+        match (cx.debug_bounds(selector), cx.debug_bounds(holder)) {
+            (Some(row), Some(holder)) => holder.contains(&row.center()),
+            _ => false,
+        }
+    }
+
+    /// A machine's shells whose folder is inside one of its workspaces
+    /// list under it (the innermost), open in a pane or not, and not in the
+    /// machine's own list.
+    #[gpui_kit::test]
+    fn a_terminal_inside_a_machine_workspace_lists_under_it(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (workspace, mut cx, saved, _scratch, _received) =
+            served_with(cx, "terminals-in", Vec::new(), true);
+        cx.update(|_, cx| {
+            remote::set_terminal_list(
+                &saved.fingerprint,
+                shells(&[("shell", "/srv/app/src"), ("deeper", "/srv/app/web/ui")]),
+                cx,
+            );
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx);
+                ws.add_machine_space(&saved.fingerprint, "/srv/app/web", cx);
+            })
+        });
+        let _shell = show_shell(&workspace, &saved, "shell", &mut cx);
+        draw(&mut cx);
+        for row in [
+            "machine-workspace-terminal-0-0-0",
+            "machine-workspace-terminal-0-1-0",
+        ] {
+            assert!(cx.debug_bounds(row).is_some(), "{row} isn't drawn");
+        }
+        for row in [
+            "machine-workspace-terminal-0-0-1",
+            "machine-workspace-terminal-0-1-1",
+            "machine-no-sessions",
+        ] {
+            assert!(cx.debug_bounds(row).is_none(), "{row} is drawn");
+        }
+        // The open shell under the outer one, the listed one under the inner.
+        assert!(drawn_inside(
+            &mut cx,
+            "open-relay-terminal",
+            "machine-workspace-terminal-0-0-0"
+        ));
+        assert!(drawn_inside(
+            &mut cx,
+            "detached-relay-terminal",
+            "machine-workspace-terminal-0-1-0"
+        ));
+        let outer = cx.debug_bounds("machine-workspace-0-0").unwrap();
+        let nested = cx.debug_bounds("machine-workspace-terminal-0-0-0").unwrap();
+        let inner = cx.debug_bounds("machine-workspace-0-1").unwrap();
+        assert!(outer.origin.y < nested.origin.y && nested.origin.y < inner.origin.y);
+
+        // Folded, its shells hide with its sessions.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.toggle_machine_space(&saved.fingerprint, "/srv/app", cx)
+            })
+        });
+        draw(&mut cx);
+        assert!(
+            cx.debug_bounds("machine-workspace-terminal-0-0-0")
+                .is_none()
+        );
+        assert!(
+            cx.debug_bounds("machine-workspace-terminal-0-1-0")
+                .is_some()
+        );
+    }
+
+    /// A machine's shells outside every workspace of it (a sibling folder
+    /// too) stay in the machine's own list, after its workspaces.
+    #[gpui_kit::test]
+    fn a_terminal_outside_the_machine_workspaces_stays_in_its_list(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (workspace, mut cx, saved, _scratch, _received) =
+            served_with(cx, "terminals-out", Vec::new(), true);
+        cx.update(|_, cx| {
+            remote::set_terminal_list(
+                &saved.fingerprint,
+                shells(&[("shell", "/srv/apps"), ("other", "/srv/other")]),
+                cx,
+            );
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx)
+            })
+        });
+        let _shell = show_shell(&workspace, &saved, "shell", &mut cx);
+        draw(&mut cx);
+        assert!(
+            cx.debug_bounds("machine-workspace-terminal-0-0-0")
+                .is_none()
+        );
+        let space = cx.debug_bounds("machine-workspace-0-0").unwrap();
+        for row in ["open-relay-terminal", "detached-relay-terminal"] {
+            let drawn = cx.debug_bounds(row).unwrap_or_else(|| panic!("{row}"));
+            assert!(space.origin.y < drawn.origin.y, "{row}");
+        }
+    }
+
+    /// A shell the workspace's New terminal opens lists under it at once,
+    /// before its machine lists its shells again.
+    #[gpui_kit::test]
+    fn a_terminal_the_workspace_opens_lists_under_it_at_once(cx: &mut TestAppContext) {
+        use remote::TestTerminalConnections;
+        use serde_json::json;
+
+        cx.executor().allow_parking();
+        let (workspace, mut cx, saved, _scratch, _received) =
+            served_with(cx, "terminals-new", Vec::new(), true);
+        let mut hello = pi_rpc::remote::plain::hello();
+        hello["terminalSessions"] = true.into();
+        let (desktop, relay) = relay_pair();
+        // The listing asked after the open is never answered.
+        let (lister, _unanswered) = relay_pair();
+        cx.update(|_, cx| {
+            remote::set_terminal_list(&saved.fingerprint, Vec::new(), cx);
+            let mut queue = TestTerminalConnections::default();
+            queue.0.push_back((desktop, hello.clone()));
+            queue.0.push_back((lister, hello));
+            cx.set_global(queue);
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx)
+            })
+        });
+        // Second: New terminal.
+        pick_from_plus(&workspace, "down down enter", &mut cx);
+        let open = next_record(&mut cx, &relay);
+        assert_eq!(open["type"], "terminal_open");
+        assert_eq!(open["cwd"], "/srv/app");
+        relay
+            .send(&json!({"type":"terminal_opened", "id":open["id"], "terminal":"t1"}))
+            .unwrap();
+        redraw_until(&mut cx, |cx| {
+            workspace.read_with(cx, |ws, cx| {
+                ws.relay_terminal_pane(&saved.fingerprint, "t1", cx)
+                    .is_some()
+            })
+        });
+        draw(&mut cx);
+        assert!(drawn_inside(
+            &mut cx,
+            "open-relay-terminal",
+            "machine-workspace-terminal-0-0-0"
+        ));
+    }
+
+    /// A machine with no workspace of its own lists its shells as before:
+    /// open ones, then the rest, after its sessions.
+    #[gpui_kit::test]
+    fn a_machine_without_workspaces_lists_its_terminals_as_before(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let sessions = vec![listed("one", Some("/srv/app"))];
+        let (workspace, mut cx, saved, _scratch, _received) =
+            served_with(cx, "terminals-flat", sessions, true);
+        cx.update(|_, cx| {
+            remote::set_terminal_list(
+                &saved.fingerprint,
+                shells(&[("shell", "/srv/app"), ("other", "/srv/app/src")]),
+                cx,
+            )
+        });
+        let _shell = show_shell(&workspace, &saved, "shell", &mut cx);
+        draw(&mut cx);
+        let rows: Vec<_> = [
+            "sidebar-remote-session-0-0",
+            "open-relay-terminal",
+            "detached-relay-terminal",
+        ]
+        .into_iter()
+        .map(|row| cx.debug_bounds(row).expect(row).origin.y)
+        .collect();
+        assert!(rows.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(
+            cx.debug_bounds("machine-workspace-terminal-0-0-0")
+                .is_none()
+        );
     }
 }

@@ -544,7 +544,10 @@ impl Workspace {
             window.push_notification(Notification::warning(unavailable), cx);
             return;
         };
-        let opening = matches!(start, StartTerminal::Open { .. });
+        let opened_in = match &start {
+            StartTerminal::Open { cwd, .. } => Some(cwd.clone()),
+            StartTerminal::Attach(_) => None,
+        };
         let machine = target.0.fingerprint.clone();
         let title: SharedString = format!(
             "{} · {}",
@@ -565,7 +568,24 @@ impl Workspace {
                         // Don't bring back a pane that was closed while attaching.
                         return;
                     }
-                    if opening {
+                    if let Some(cwd) = opened_in {
+                        // Where it lists (under a machine workspace holding
+                        // it) until its machine lists it.
+                        let alive: Vec<(String, String)> = this
+                            .panes
+                            .values()
+                            .filter_map(|entry| {
+                                let view = entry.terminal_view()?.read(cx);
+                                let (machine, id) = view.relay_terminal()?;
+                                Some((machine.to_owned(), id.to_owned()))
+                            })
+                            .collect();
+                        this.machine_spaces.opened(
+                            &machine,
+                            connection.id(),
+                            &cwd,
+                            |machine, id| alive.iter().any(|(m, i)| m == machine && i == id),
+                        );
                         remote::refresh_terminals(&machine, cx);
                     }
                     this.show_relay_terminal(machine, title, connection, beside, window, cx);
