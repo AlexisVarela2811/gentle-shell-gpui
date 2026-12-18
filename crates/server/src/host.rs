@@ -47,7 +47,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, bail};
 use pi_rpc::remote::relay::{self as wire, Activity, DeviceMessage, Launch, SessionInfo};
 use pi_rpc::remote::{Connection, Stream, plain};
-use pi_rpc::{Incoming, LaunchSpec, PiProcess, UiAnswer, UiRequest};
+use pi_rpc::{Incoming, LaunchSpec, PiProcess, StderrTail, UiAnswer, UiRequest};
 use serde_json::{Value, json};
 
 use crate::activations;
@@ -581,6 +581,57 @@ impl Via {
     }
 }
 
+/// What a stopped agent leaves for a client that came in as `via`: its exit
+/// code when known, and its last stderr lines only when the client may run
+/// programs here ([`Via::runs_programs`]). Deny by default: an unknown client
+/// (or one that cannot be proven to be an owner) gets no lines.
+fn stop_details(
+    via: Option<Via>,
+    tail: &StderrTail,
+    code: Option<i32>,
+) -> (Option<i32>, Vec<String>) {
+    let lines = if via.is_some_and(Via::runs_programs) {
+        tail.lines()
+    } else {
+        Vec::new()
+    };
+    (code, lines)
+}
+
+/// [`stop_details`] of `session` when its agent stopped; nothing while it
+/// runs.
+fn session_stop_details(via: Option<Via>, session: &Session) -> (Option<i32>, Vec<String>) {
+    if session.ended.is_none() {
+        return (None, Vec::new());
+    }
+    stop_details(via, &session.stderr_tail, session.exit_code)
+}
+
+/// A refused client message: why, and for a stopped agent's attach refusal
+/// its exit code and last stderr lines, already passed through
+/// [`stop_details`], from the same state snapshot as the reason.
+struct Refusal {
+    reason: String,
+    exit_code: Option<i32>,
+    stderr: Vec<String>,
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            exit_code: None,
+            stderr: Vec::new(),
+        }
+    }
+}
+
+impl From<&str> for Refusal {
+    fn from(reason: &str) -> Self {
+        reason.to_string().into()
+    }
+}
+
 #[derive(Default)]
 struct State {
     sessions: Vec<Session>,
@@ -628,6 +679,11 @@ struct Session {
     /// Why the agent stopped on its own, failing. The session stays listed
     /// with it until a client closes it.
     ended: Option<String>,
+    /// What explains why its agent stopped: a bounded tail of its stderr
+    /// lines and its exit code (none when a signal ended it). Both reset when
+    /// a new agent starts.
+    stderr_tail: StderrTail,
+    exit_code: Option<i32>,
     /// A client closed it, so its agent's exit is no failure.
     closing: bool,
     /// A client closed it with an undo window: its agent runs on, listed
@@ -1135,6 +1191,20 @@ impl State {
         self.sessions.iter_mut().find(|session| session.id == id)
     }
 
+    /// Why client `via` may not attach to `id` because its agent stopped,
+    /// with its stop details from this same snapshot; nothing when the
+    /// session is unknown or its agent didn't stop.
+    fn stopped_refusal(&self, via: Option<Via>, id: &str) -> Option<Refusal> {
+        let session = self.sessions.iter().find(|session| session.id == id)?;
+        let why = session.ended.as_deref()?;
+        let (exit_code, stderr) = stop_details(via, &session.stderr_tail, session.exit_code);
+        Some(Refusal {
+            reason: format!("that session's agent stopped: {why}"),
+            exit_code,
+            stderr,
+        })
+    }
+
     fn sessions(&self) -> Value {
         let list: Vec<SessionInfo> = self
             .sessions
@@ -1336,6 +1406,8 @@ impl Server {
             running: false,
             background: Default::default(),
             ended: None,
+            stderr_tail: StderrTail::new(),
+            exit_code: None,
             closing: false,
             closed: None,
             activity: Activity::Idle,
@@ -1936,9 +2008,17 @@ impl Server {
                 if let Some(forwarding) = &attachment.forwarding {
                     forwarding.gate.close();
                 }
-                let _ = client
-                    .connection
-                    .send(&wire::detached(&attachment.session, "the server stopped"));
+                let (code, stderr) = sessions
+                    .iter()
+                    .find(|session| session.id == attachment.session)
+                    .map(|session| session_stop_details(Some(client.via), session))
+                    .unwrap_or((None, Vec::new()));
+                let _ = client.connection.send(&wire::detached_with_details(
+                    &attachment.session,
+                    "the server stopped",
+                    code,
+                    &stderr,
+                ));
             }
             client.connection.finish();
         }
@@ -2040,14 +2120,20 @@ impl Server {
         if self.state.lock().unwrap().client(number).is_none() {
             return false;
         }
-        let reply = match DeviceMessage::parse(message) {
+        let parsed = DeviceMessage::parse(message);
+        let reply = match parsed {
             Ok(parsed) => self.act(number, parsed),
-            Err(reason) => Err(reason),
+            Err(reason) => Err(reason.into()),
         };
         let reply = match reply {
             Ok(None) => return true,
             Ok(Some(reply)) => reply,
-            Err(reason) => wire::error(message, &reason),
+            Err(refusal) => wire::error_with_details(
+                message,
+                &refusal.reason,
+                refusal.exit_code,
+                &refusal.stderr,
+            ),
         };
         if let Some(client) = self.state.lock().unwrap().client(number) {
             let _ = client.connection.send(&reply);
@@ -2055,7 +2141,11 @@ impl Server {
         true
     }
 
-    fn act(self: &Arc<Self>, number: u64, message: DeviceMessage) -> Result<Option<Value>, String> {
+    fn act(
+        self: &Arc<Self>,
+        number: u64,
+        message: DeviceMessage,
+    ) -> Result<Option<Value>, Refusal> {
         // How an agent starts is for this machine's own programs to choose.
         let via = || {
             let mut state = self.state.lock().unwrap();
@@ -2331,7 +2421,9 @@ impl Server {
                         .client(number)
                         .map(|client| client.connection.clone())
                         .ok_or("terminal connection is closed")?;
-                    return terminals.act(number, &connection, message);
+                    return terminals
+                        .act(number, &connection, message)
+                        .map_err(Refusal::from);
                 }
                 Err("terminal sessions are unavailable".into())
             }
@@ -2381,7 +2473,9 @@ impl Server {
                 resume,
             } => {
                 choose(&launch, &resume)?;
-                self.restart(&session, &cwd, launch, resume).map(|()| None)
+                self.restart(&session, &cwd, launch, resume)
+                    .map(|()| None)
+                    .map_err(Refusal::from)
             }
             DeviceMessage::Browse { id, path } => {
                 let (path, entries) = browse(&path)?;
@@ -2441,7 +2535,9 @@ impl Server {
                 session,
                 history_paging,
             } => self.attach(number, session, history_paging).map(|()| None),
-            DeviceMessage::Detach { session } => self.detach(number, &session),
+            DeviceMessage::Detach { session } => {
+                self.detach(number, &session).map_err(Refusal::from)
+            }
             DeviceMessage::Request {
                 session,
                 id,
@@ -2527,6 +2623,7 @@ impl Server {
                 self.request(number, &session, id, pure_read, |tag| {
                     wire::tagged_command(command, tag)
                 })
+                .map_err(Refusal::from)
             }
             // Tagged with the attachment, so its answer reaches only it.
             DeviceMessage::Desktop {
@@ -2534,9 +2631,11 @@ impl Server {
                 id,
                 payload,
                 pure_read,
-            } => self.request(number, &session, id, pure_read, |tag| {
-                wire::desktop_command(&payload, tag)
-            }),
+            } => self
+                .request(number, &session, id, pure_read, |tag| {
+                    wire::desktop_command(&payload, tag)
+                })
+                .map_err(Refusal::from),
             DeviceMessage::Answer {
                 session,
                 id,
@@ -2569,7 +2668,8 @@ impl Server {
                     answer_fits(found, &id, &answer)?;
                     serial
                 };
-                self.wake_locked(&session)?;
+                self.wake_locked(number, &session)
+                    .map_err(|refusal| refusal.reason)?;
                 let mut state = self.state.lock().unwrap();
                 state
                     .attachment(number, &session)
@@ -2604,6 +2704,7 @@ impl Server {
             DeviceMessage::MakeHost { machines } => {
                 owner("make this machine the host")?;
                 self.change_role(|role| role.make_host(machines))
+                    .map_err(Refusal::from)
             }
             DeviceMessage::FirstHostApply { id, key, machines } => {
                 only_here("recover a first-host promotion")?;
@@ -2665,10 +2766,12 @@ impl Server {
             DeviceMessage::PutMachines { machines } => {
                 owner("change the machine list")?;
                 self.change_role(|role| role.put(machines))
+                    .map_err(Refusal::from)
             }
             DeviceMessage::StepDown { host } => {
                 owner("change which machine is the host")?;
                 self.change_role(|role| role.step_down(host))
+                    .map_err(Refusal::from)
             }
             // An ntfy topic's URL is as good as a password: read only by
             // whoever may change it.
@@ -2714,7 +2817,7 @@ impl Server {
                     }
                 })
                 .map(|()| None)
-                .map_err(|error| format!("could not read Engram: {error}"))
+                .map_err(|error| Refusal::from(format!("could not read Engram: {error}")))
             }
             // This machine's files are its owner's too: listed and read,
             // never written, on a thread of their own.
@@ -2733,7 +2836,7 @@ impl Server {
                     }
                 })
                 .map(|()| None)
-                .map_err(|error| format!("could not list it: {error}"))
+                .map_err(|error| Refusal::from(format!("could not list it: {error}")))
             }
             DeviceMessage::FsRead { id, path, limit } => {
                 if !via().is_some_and(Via::runs_programs) {
@@ -2746,7 +2849,7 @@ impl Server {
                     }
                 })
                 .map(|()| None)
-                .map_err(|error| format!("could not read it: {error}"))
+                .map_err(|error| Refusal::from(format!("could not read it: {error}")))
             }
             // Signing in to a provider here writes this machine's
             // credentials: the owner's, as running a program here is.
@@ -2761,19 +2864,28 @@ impl Server {
                     .client(number)
                     .map(|client| client.connection.clone())
                     .ok_or("the client's connection is closed")?;
-                self.logins.open(number, &id, connection).map(|()| None)
+                self.logins
+                    .open(number, &id, connection)
+                    .map(|()| None)
+                    .map_err(Refusal::from)
             }
             DeviceMessage::LoginInput { id, request } => {
                 if !via().is_some_and(Via::runs_programs) {
                     return Err(NOT_OWNER_LOGIN.into());
                 }
-                self.logins.input(number, &id, &request).map(|()| None)
+                self.logins
+                    .input(number, &id, &request)
+                    .map(|()| None)
+                    .map_err(Refusal::from)
             }
             DeviceMessage::LoginClose { id } => {
                 if !via().is_some_and(Via::runs_programs) {
                     return Err(NOT_OWNER_LOGIN.into());
                 }
-                self.logins.close(number, &id).map(|()| None)
+                self.logins
+                    .close(number, &id)
+                    .map(|()| None)
+                    .map_err(Refusal::from)
             }
             // Sent on a thread of its own: a slow service holds up nothing
             // else this client asked for.
@@ -2951,7 +3063,8 @@ impl Server {
             .number;
         let command = command(serial)?;
         let history = (command["type"] == "get_messages").then(|| self.next());
-        self.wake_locked(session)?;
+        self.wake_locked(number, session)
+            .map_err(|refusal| refusal.reason)?;
         let mut state = self.state.lock().unwrap();
         // A wake can detach a client if its forwarder could not be started.
         let pending = state
@@ -2999,21 +3112,24 @@ impl Server {
     /// any; awake, nothing happens. The caller holds its wake lock
     /// ([`Self::wake_gate`]), so however many clients wake it at once, one
     /// agent starts, and no hibernate meets the start halfway.
-    fn wake_locked(self: &Arc<Self>, id: &str) -> Result<(), String> {
+    fn wake_locked(self: &Arc<Self>, number: u64, id: &str) -> Result<(), Refusal> {
         let (cwd, launch, bot, resume) = {
-            let state = self.state.lock().unwrap();
-            let session = state
+            let mut state = self.state.lock().unwrap();
+            let via = state.client(number).map(|client| client.via);
+            let awake = state
                 .sessions
                 .iter()
                 .find(|session| session.id == id)
-                .ok_or(NO_SESSION)?;
+                .ok_or(NO_SESSION)?
+                .awake();
             // Started while this waited for the lock.
-            if session.awake() {
+            if awake {
                 return Ok(());
             }
-            if let Some(why) = &session.ended {
-                return Err(format!("that session's agent stopped: {why}"));
+            if let Some(refusal) = state.stopped_refusal(via, id) {
+                return Err(refusal);
             }
+            let session = state.session(id).ok_or(NO_SESSION)?;
             if session.closing {
                 return Err("that session is closing".into());
             }
@@ -3060,6 +3176,8 @@ impl Server {
         session.generation += 1;
         session.session_file = resume;
         session.restored = false;
+        session.stderr_tail = StderrTail::new();
+        session.exit_code = None;
         // Start a new awake interval, whatever woke it. Subsequent reads
         // of this agent don't change that interval.
         session.since = now_ms();
@@ -3322,23 +3440,43 @@ impl Server {
     /// every client that follows it, as the exit of a running one does.
     fn unlist(&self, id: &str) {
         let mut state = self.state.lock().unwrap();
+        let stopped = state
+            .sessions
+            .iter()
+            .find(|session| session.id == id)
+            .and_then(|session| {
+                session
+                    .ended
+                    .as_ref()
+                    .map(|_| (session.stderr_tail.clone(), session.exit_code))
+            });
         state.sessions.retain(|session| session.id != id);
         state.persist(&self.saved_path());
         state.announce();
         let mut told = Vec::new();
         for client in &mut state.clients {
             let connection = client.connection.clone();
+            let via = client.via;
             let before = client.attached.len();
             client
                 .attached
                 .retain(|attachment| attachment.session != id);
             if client.attached.len() < before {
-                told.push(connection);
+                told.push((connection, via));
             }
         }
         drop(state);
-        for connection in told {
-            let _ = connection.send(&wire::detached(id, "the session's agent stopped"));
+        for (connection, via) in told {
+            let (code, stderr) = stopped
+                .as_ref()
+                .map(|(tail, code)| stop_details(Some(via), tail, *code))
+                .unwrap_or((None, Vec::new()));
+            let _ = connection.send(&wire::detached_with_details(
+                id,
+                "the session's agent stopped",
+                code,
+                &stderr,
+            ));
         }
     }
 
@@ -3656,6 +3794,8 @@ impl Server {
                 running: false,
                 background: Default::default(),
                 ended: None,
+                stderr_tail: StderrTail::new(),
+                exit_code: None,
                 closing: false,
                 closed: None,
                 activity: Activity::Idle,
@@ -3796,6 +3936,8 @@ impl Server {
         session.questions.clear();
         session.running = false;
         session.restored = false;
+        session.stderr_tail = StderrTail::new();
+        session.exit_code = None;
         session.cwd = cwd;
         session.launch = launch;
         let generation = session.generation;
@@ -3918,10 +4060,32 @@ impl Server {
                         state.touched(id);
                     }
                 }
-                Incoming::Stderr(line) => eprintln!("session {id}: {line}"),
+                Incoming::Stderr(line) => {
+                    eprintln!("session {id}: {line}");
+                    let mut state = self.state.lock().unwrap();
+                    if let Some(session) = state.live(id, generation) {
+                        session.stderr_tail.push(&line);
+                    }
+                }
                 Incoming::Exited(code) => {
                     eprintln!("session {id}: agent exited ({code:?})");
                     exit = Some(code);
+                    // The stderr reader may still hand over lines the agent
+                    // wrote before it exited; take them until it closes,
+                    // briefly in case something it left holds stderr open.
+                    let deadline = Instant::now() + Duration::from_millis(50);
+                    drain_stderr(
+                        incoming,
+                        deadline,
+                        || std::thread::sleep(Duration::from_millis(1)),
+                        |line| {
+                            eprintln!("session {id}: {line}");
+                            let mut state = self.state.lock().unwrap();
+                            if let Some(session) = state.live(id, generation) {
+                                session.stderr_tail.push(&line);
+                            }
+                        },
+                    );
                     break;
                 }
             }
@@ -3932,6 +4096,7 @@ impl Server {
         let Some(session) = state.live(id, generation) else {
             return;
         };
+        let code = exit.flatten();
         match ended_by(exit, session.closing || stopping) {
             None => {
                 state.sessions.retain(|session| session.id != id);
@@ -3939,6 +4104,7 @@ impl Server {
             }
             Some(why) => {
                 session.ended = Some(why);
+                session.exit_code = code;
                 session.work = Work::default();
                 session.running = false;
                 session.background.clear();
@@ -4036,20 +4202,20 @@ impl Server {
         number: u64,
         session: String,
         history_paging: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), Refusal> {
         // Its wake lock, held while its agent starts and this attachment is
         // made: a hibernate never slips between the two.
         let gate = self.wake_gate(&session)?;
         let _attaching = gate.lock().unwrap();
-        self.wake_locked(&session)?;
+        self.wake_locked(number, &session)?;
         let mut state = self.state.lock().unwrap();
+        let via = state.client(number).map(|client| client.via);
+        if let Some(refusal) = state.stopped_refusal(via, &session) {
+            return Err(refusal);
+        }
         let process = match state.session(&session) {
             None => return Err(NO_SESSION.into()),
-            Some(found) => match (&found.ended, &found.process) {
-                (Some(why), _) => return Err(format!("that session's agent stopped: {why}")),
-                (None, Some(process)) => process.clone(),
-                (None, None) => return Err("that session hibernated".into()),
-            },
+            Some(found) => found.process.clone().ok_or("that session hibernated")?,
         };
         let client = state.client(number).ok_or(NOT_ATTACHED)?;
         if client.attached.iter().any(|a| a.session == session) {
@@ -4102,13 +4268,45 @@ impl Server {
                 server.ended(number, serial, end);
             })
             .map(|_| ())
-            .map_err(|err| err.to_string())
+            .map_err(|err| Refusal::from(err.to_string()))
     }
 
     /// Attachment `serial` of client `number` stopped forwarding: a client
     /// that fell behind is dropped, one whose agent stopped is told, and one
     /// whose agent hibernated stays attached, waiting for a wake.
     fn ended(&self, number: u64, serial: u64, end: End) {
+        // A stopped forwarder can wake before the follower has recorded the
+        // agent's exit code and tail: give it a moment so the message carries
+        // them.
+        if matches!(end, End::Stopped) {
+            let until = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < until {
+                let pending = {
+                    let mut state = self.state.lock().unwrap();
+                    let session = state
+                        .client(number)
+                        .and_then(|client| {
+                            client
+                                .attached
+                                .iter()
+                                .find(|attachment| attachment.number == serial)
+                        })
+                        .map(|attachment| attachment.session.clone());
+                    let Some(session) = session.and_then(|id| state.session(&id)) else {
+                        break;
+                    };
+                    session.ended.is_none()
+                        && session
+                            .process
+                            .as_ref()
+                            .is_some_and(|process| process.ended())
+                };
+                if !pending {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         let mut state = self.state.lock().unwrap();
         let Some(client) = state.client(number) else {
             return;
@@ -4122,10 +4320,20 @@ impl Server {
             return;
         }
         let attachment = client.attached.remove(at);
+        let via = client.via;
+        let connection = client.connection.clone();
         match end {
             End::Stopped => {
-                let detached = wire::detached(&attachment.session, "the session's agent stopped");
-                let _ = client.connection.send(&detached);
+                let (code, stderr) = state
+                    .session(&attachment.session)
+                    .map(|session| session_stop_details(Some(via), session))
+                    .unwrap_or((None, Vec::new()));
+                let _ = connection.send(&wire::detached_with_details(
+                    &attachment.session,
+                    "the session's agent stopped",
+                    code,
+                    &stderr,
+                ));
             }
             End::Behind => state.clients.retain(|client| client.number != number),
             End::Detached | End::Parked => {}
@@ -4429,6 +4637,41 @@ impl Forwarder {
     }
 }
 
+/// Drain the stderr lines the reader still holds after the agent exited,
+/// stopping when its channel closes or `deadline` passes, so a stream that
+/// stays open never holds the exit past it.
+fn drain_stderr(
+    incoming: &async_channel::Receiver<Incoming>,
+    deadline: Instant,
+    mut wait: impl FnMut(),
+    mut on_line: impl FnMut(String),
+) {
+    loop {
+        match incoming.try_recv() {
+            Ok(Incoming::Stderr(line)) => {
+                on_line(line);
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            Ok(_) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            // Queued items always come before `Closed`; only a drained,
+            // sender-less channel ends the drain.
+            Err(async_channel::TryRecvError::Closed) => break,
+            Err(async_channel::TryRecvError::Empty) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                wait();
+            }
+        }
+    }
+}
+
 /// Whether `record` is a question the agent waits on: a dialog request.
 fn is_question(record: &Value) -> bool {
     record["type"] == "extension_ui_request"
@@ -4439,6 +4682,209 @@ fn is_question(record: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_stderr_lines_go_only_to_clients_that_may_run_programs() {
+        let mut tail = StderrTail::new();
+        tail.push("first line");
+        tail.push("second line");
+        let lines = vec!["first line".to_string(), "second line".to_string()];
+        // Any client that may run programs here gets the exit code and the
+        // lines.
+        for via in [Via::Local, Via::Paired, Via::Tailnet { owner: true }] {
+            assert_eq!(
+                stop_details(Some(via), &tail, Some(3)),
+                (Some(3), lines.clone())
+            );
+        }
+        // Everyone else gets only the exit code; an unknown client gets no
+        // lines either (deny by default).
+        for via in [Some(Via::Tailnet { owner: false }), None] {
+            assert_eq!(stop_details(via, &tail, Some(3)), (Some(3), Vec::new()));
+        }
+        // An unknown exit code stays unknown, and no lines means none sent.
+        assert_eq!(
+            stop_details(Some(Via::Local), &StderrTail::new(), None),
+            (None, Vec::new())
+        );
+    }
+
+    /// A server whose session `id` holds a stopped agent that wrote `lines`
+    /// and exited with `code`.
+    fn stopped_agent_server(name: &str, id: &str, lines: &[String], code: i32) -> Arc<Server> {
+        #[cfg(unix)]
+        let server = test_server(name, None);
+        #[cfg(not(unix))]
+        let server = test_server(name);
+        server.restore_hibernated(
+            &Saved {
+                id: id.into(),
+                title: id.into(),
+                cwd: String::new(),
+                session_file: None,
+                launch: None,
+                bot_id: None,
+                hibernated: true,
+            },
+            PathBuf::new(),
+            None,
+        );
+        let (send, incoming) = async_channel::unbounded();
+        for line in lines {
+            send.try_send(Incoming::Stderr(line.clone())).unwrap();
+        }
+        send.try_send(Incoming::Exited(Some(code))).unwrap();
+        drop(send);
+        server.follow(id, 0, &incoming);
+        server
+    }
+
+    #[test]
+    fn a_stopped_agents_stderr_reaches_only_clients_that_may_run_programs() {
+        let lines = vec!["first line".to_string(), "second line".to_string()];
+        let server = stopped_agent_server("stop-details-via", "work", &lines, 3);
+        let reason = "that session's agent stopped: the agent exited with code 3";
+        for (via, expected) in [
+            (
+                Via::Local,
+                json!({
+                    "type": "error",
+                    "session": "work",
+                    "message": reason,
+                    "exitCode": 3,
+                    "stderr": lines.clone(),
+                }),
+            ),
+            (
+                Via::Tailnet { owner: false },
+                json!({
+                    "type": "error",
+                    "session": "work",
+                    "message": reason,
+                    "exitCode": 3,
+                }),
+            ),
+        ] {
+            let (client, _, task) = join(&server, via);
+            client.send(&wire::attach("work")).unwrap();
+            let reply = plain::first_message(&client, HELLO_DEADLINE).unwrap();
+            assert_eq!(reply, expected, "{via:?}");
+            if via == Via::Local {
+                assert_eq!(reply["stderr"], json!(lines));
+            } else {
+                assert!(reply.get("stderr").is_none(), "{via:?}: {reply}");
+            }
+            drop(client);
+            task.join().unwrap();
+        }
+        // A client whose via can no longer be resolved gets the code, no
+        // lines.
+        let refusal = server
+            .state
+            .lock()
+            .unwrap()
+            .stopped_refusal(None, "work")
+            .unwrap();
+        assert_eq!(refusal.reason, reason);
+        assert_eq!(refusal.exit_code, Some(3));
+        assert!(refusal.stderr.is_empty());
+    }
+
+    #[test]
+    fn stopped_refusal_pairs_reason_and_details_from_one_snapshot() {
+        let lines = vec!["first line".to_string(), "second line".to_string()];
+        let server = stopped_agent_server("stop-refusal-snapshot", "work", &lines, 3);
+        let mut state = server.state.lock().unwrap();
+
+        // Owner: unchanged reason with its exit code and lines from this
+        // snapshot.
+        let owner = state.stopped_refusal(Some(Via::Local), "work").unwrap();
+        assert_eq!(
+            owner.reason,
+            "that session's agent stopped: the agent exited with code 3"
+        );
+        assert_eq!(owner.exit_code, Some(3));
+        assert_eq!(owner.stderr, lines);
+
+        // Non-owner: same reason and code, no lines.
+        let other = state
+            .stopped_refusal(Some(Via::Tailnet { owner: false }), "work")
+            .unwrap();
+        assert_eq!(other.reason, owner.reason);
+        assert_eq!(other.exit_code, Some(3));
+        assert!(other.stderr.is_empty());
+
+        // Unknown or not stopped: no refusal, hence no details.
+        assert!(state.stopped_refusal(Some(Via::Local), "missing").is_none());
+
+        // Restarted: ended cleared and tail/code reset, so the old reason is
+        // never paired with the new run's details.
+        {
+            let session = state.session("work").unwrap();
+            session.ended = None;
+            session.stderr_tail = StderrTail::new();
+            session.exit_code = None;
+        }
+        assert!(state.stopped_refusal(Some(Via::Local), "work").is_none());
+
+        // A later stop with another code and lines pairs its own snapshot.
+        {
+            let session = state.session("work").unwrap();
+            session.ended = Some("the agent exited with code 7".into());
+            session.stderr_tail.push("new line");
+            session.exit_code = Some(7);
+        }
+        let again = state.stopped_refusal(Some(Via::Local), "work").unwrap();
+        assert_eq!(
+            again.reason,
+            "that session's agent stopped: the agent exited with code 7"
+        );
+        assert_eq!(again.exit_code, Some(7));
+        assert_eq!(again.stderr, vec!["new line".to_string()]);
+    }
+
+    #[test]
+    fn a_long_and_busy_stderr_tail_reaches_the_owner_bounded() {
+        let lines: Vec<String> = (0..20)
+            .map(|i| format!("{i:02}{}", "x".repeat(998)))
+            .collect();
+        let server = stopped_agent_server("stop-details-tail", "work", &lines, 3);
+        let (client, _, task) = join(&server, Via::Local);
+        client.send(&wire::attach("work")).unwrap();
+        let reply = plain::first_message(&client, HELLO_DEADLINE).unwrap();
+        let stderr = reply["stderr"].as_array().expect("owner sees stderr");
+        assert!(!stderr.is_empty());
+        assert!(stderr.len() <= 12, "{} lines", stderr.len());
+        assert!(
+            stderr.iter().all(|line| line
+                .as_str()
+                .is_some_and(|line| line.chars().count() <= 240)),
+            "{stderr:?}"
+        );
+        drop(client);
+        task.join().unwrap();
+    }
+
+    #[test]
+    fn stopped_details_builders_leave_absent_fields_out() {
+        let empty: &[String] = &[];
+        let plain_detached = wire::detached("work", "the server stopped");
+        let details = wire::detached_with_details("work", "the server stopped", None, empty);
+        assert_eq!(details, plain_detached);
+        assert_eq!(
+            serde_json::to_vec(&details).unwrap(),
+            serde_json::to_vec(&plain_detached).unwrap()
+        );
+        let attach = wire::attach("work");
+        let reason = "that session's agent stopped: the agent exited with code 3";
+        let plain_error = wire::error(&attach, reason);
+        let details = wire::error_with_details(&attach, reason, None, empty);
+        assert_eq!(details, plain_error);
+        assert_eq!(
+            serde_json::to_vec(&details).unwrap(),
+            serde_json::to_vec(&plain_error).unwrap()
+        );
+    }
 
     #[test]
     fn git_owner_is_only_on_the_desktop_servers_child() {
@@ -4828,6 +5274,89 @@ mod tests {
         assert!(session.work.records.is_none());
     }
 
+    #[test]
+    fn exit_drain_keeps_a_line_sent_before_the_channel_closes() {
+        let (send, incoming) = async_channel::unbounded();
+        let send = std::cell::RefCell::new(Some(send));
+        let waits = std::sync::atomic::AtomicUsize::new(0);
+        let mut lines = Vec::new();
+        drain_stderr(
+            &incoming,
+            Instant::now() + Duration::from_millis(50),
+            || {
+                waits.fetch_add(1, Ordering::Relaxed);
+                if let Some(send) = send.borrow_mut().take() {
+                    send.try_send(Incoming::Stderr("last words".into()))
+                        .unwrap();
+                    drop(send);
+                }
+            },
+            |line| lines.push(line),
+        );
+        assert_eq!(lines, vec!["last words".to_string()]);
+        assert_eq!(waits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn exit_drain_yields_every_queued_line_of_a_closed_channel() {
+        let (send, incoming) = async_channel::unbounded();
+        send.try_send(Incoming::Stderr("one".into())).unwrap();
+        send.try_send(Incoming::Stderr("two".into())).unwrap();
+        drop(send);
+        let waits = std::sync::atomic::AtomicUsize::new(0);
+        let mut lines = Vec::new();
+        drain_stderr(
+            &incoming,
+            Instant::now() + Duration::from_millis(50),
+            || {
+                waits.fetch_add(1, Ordering::Relaxed);
+            },
+            |line| lines.push(line),
+        );
+        assert_eq!(lines, vec!["one".to_string(), "two".to_string()]);
+        assert_eq!(waits.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn exit_drain_stops_at_its_deadline_while_the_channel_stays_open() {
+        let (_send, incoming) = async_channel::unbounded();
+        let mut lines = Vec::new();
+        let started = Instant::now();
+        drain_stderr(
+            &incoming,
+            started + Duration::from_millis(20),
+            || std::thread::sleep(Duration::from_millis(1)),
+            |line| lines.push(line),
+        );
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn exit_drain_stops_at_its_deadline_while_stderr_keeps_arriving() {
+        #[cfg(unix)]
+        let server = test_server("exit-drain", None);
+        #[cfg(not(unix))]
+        let server = test_server("exit-drain");
+        let (send, incoming) = async_channel::bounded(100_001);
+        send.try_send(Incoming::Exited(Some(1))).unwrap();
+        for _ in 0..100_000 {
+            send.try_send(Incoming::Stderr(String::new())).unwrap();
+        }
+        let flood = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_millis(250);
+            while Instant::now() < until && !send.is_closed() {
+                let _ = send.try_send(Incoming::Stderr(String::new()));
+            }
+        });
+        let started = Instant::now();
+        server.follow("work", 0, &incoming);
+        let elapsed = started.elapsed();
+        drop(incoming);
+        flood.join().unwrap();
+        assert!(elapsed < Duration::from_millis(200), "{elapsed:?}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn idle_sweep_probe_delay_grows_to_the_cap_and_activity_resets_it() {
@@ -4857,6 +5386,20 @@ mod tests {
         let (peer, accepted) = std::os::unix::net::UnixStream::pair().unwrap();
         let client = Connection::plain(Stream::Unix(peer), "test".into()).unwrap();
         let accepted = Connection::plain(Stream::Unix(accepted), "test".into()).unwrap();
+        let server = server.clone();
+        let task = std::thread::spawn(move || server.admit(accepted, via, None));
+        let hello = plain::greet(&client, HELLO_DEADLINE).unwrap().unwrap();
+        (client, hello, task)
+    }
+
+    /// [`join`] over a loopback TCP pair where there are no Unix sockets.
+    #[cfg(not(unix))]
+    fn join(server: &Arc<Server>, via: Via) -> (Connection, Value, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        let client = Connection::plain(Stream::Tcp(peer), "test".into()).unwrap();
+        let accepted = Connection::plain(Stream::Tcp(accepted), "test".into()).unwrap();
         let server = server.clone();
         let task = std::thread::spawn(move || server.admit(accepted, via, None));
         let hello = plain::greet(&client, HELLO_DEADLINE).unwrap().unwrap();
