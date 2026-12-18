@@ -607,27 +607,6 @@ fn session_stop_details(via: Option<Via>, session: &Session) -> (Option<i32>, Ve
     stop_details(via, &session.stderr_tail, session.exit_code)
 }
 
-/// Tell `told`, the clients that followed session `id`, that its agent
-/// stopped, with its exit code and stderr lines when `stopped` holds them.
-fn tell_stopped(
-    id: &str,
-    stopped: Option<(StderrTail, Option<i32>)>,
-    told: Vec<(Arc<Connection>, Via)>,
-) {
-    for (connection, via) in told {
-        let (code, stderr) = stopped
-            .as_ref()
-            .map(|(tail, code)| stop_details(Some(via), tail, *code))
-            .unwrap_or((None, Vec::new()));
-        let _ = connection.send(&wire::detached_with_details(
-            id,
-            "the session's agent stopped",
-            code,
-            &stderr,
-        ));
-    }
-}
-
 /// A refused client message: why, and for a stopped agent's attach refusal
 /// its exit code and last stderr lines, already passed through
 /// [`stop_details`], from the same state snapshot as the reason.
@@ -1056,6 +1035,10 @@ struct Attachment {
     /// written to the new agent, and what that agent says follows through
     /// the forwarder of the new [`Forwarding`].
     forwarding: Option<Forwarding>,
+    /// Its agent's stderr tail and exit code when the session left the list
+    /// before this attachment's forwarder ended: the final `detached` reads
+    /// them here, since the session it would ask is gone.
+    stopped: Option<(StderrTail, Option<i32>)>,
 }
 
 /// One client's follow of one session's agent: its forwarder's records and
@@ -3471,29 +3454,34 @@ impl Server {
                     .as_ref()
                     .map(|_| (session.stderr_tail.clone(), session.exit_code))
             });
-        let told = self.unlisted(&mut state, id);
-        drop(state);
-        tell_stopped(id, stopped, told);
-    }
-
-    /// Take session `id` out of the list, saved and announced, and let go of
-    /// every client that follows it: its attachment leaves here, so a
-    /// forwarder that ends later finds no one left to tell.
-    fn unlisted(&self, state: &mut State, id: &str) -> Vec<(Arc<Connection>, Via)> {
         state.sessions.retain(|session| session.id != id);
         state.persist(&self.saved_path());
         state.announce();
         let mut told = Vec::new();
         for client in &mut state.clients {
+            let connection = client.connection.clone();
+            let via = client.via;
             let before = client.attached.len();
             client
                 .attached
                 .retain(|attachment| attachment.session != id);
             if client.attached.len() < before {
-                told.push((client.connection.clone(), client.via));
+                told.push((connection, via));
             }
         }
-        told
+        drop(state);
+        for (connection, via) in told {
+            let (code, stderr) = stopped
+                .as_ref()
+                .map(|(tail, code)| stop_details(Some(via), tail, *code))
+                .unwrap_or((None, Vec::new()));
+            let _ = connection.send(&wire::detached_with_details(
+                id,
+                "the session's agent stopped",
+                code,
+                &stderr,
+            ));
+        }
     }
 
     /// Start an agent in `cwd` (`~` is this account's home), by `launch`
@@ -4115,19 +4103,24 @@ impl Server {
         let code = exit.flatten();
         let asked = session.closing || stopping;
         match ended_by(exit, asked) {
-            None if asked => {
+            None => {
+                // No failure to list. A client still following a clean exit
+                // hears its exit code and the stderr the agent left when its
+                // forwarder ends, after the records that forwarder already
+                // has; one whose close was asked for says nothing more.
+                let stopped = (!asked).then(|| (session.stderr_tail.clone(), code));
                 state.sessions.retain(|session| session.id != id);
                 state.persist(&self.saved_path());
-            }
-            None => {
-                // A clean exit leaves no failure to list, but a client still
-                // following it hears how its agent stopped: its exit code,
-                // and the stderr the agent left.
-                let stopped = Some((session.stderr_tail.clone(), code));
-                let told = self.unlisted(&mut state, id);
-                drop(state);
-                tell_stopped(id, stopped, told);
-                return;
+                if let Some(stopped) = stopped {
+                    for attachment in state
+                        .clients
+                        .iter_mut()
+                        .flat_map(|client| client.attached.iter_mut())
+                        .filter(|attachment| attachment.session == id)
+                    {
+                        attachment.stopped = Some(stopped.clone());
+                    }
+                }
             }
             Some(why) => {
                 session.ended = Some(why);
@@ -4277,6 +4270,7 @@ impl Server {
             pending,
             paging,
             forwarding: Some(Forwarding { gate, records }),
+            stopped: None,
         });
         // Attached again: a close waiting to stop it is undone.
         if let Some(found) = state.session(&session)
@@ -4351,9 +4345,15 @@ impl Server {
         let connection = client.connection.clone();
         match end {
             End::Stopped => {
-                let (code, stderr) = state
-                    .session(&attachment.session)
-                    .map(|session| session_stop_details(Some(via), session))
+                let (code, stderr) = attachment
+                    .stopped
+                    .as_ref()
+                    .map(|(tail, code)| stop_details(Some(via), tail, *code))
+                    .or_else(|| {
+                        state
+                            .session(&attachment.session)
+                            .map(|session| session_stop_details(Some(via), session))
+                    })
                     .unwrap_or((None, Vec::new()));
                 let _ = connection.send(&wire::detached_with_details(
                     &attachment.session,
@@ -4841,22 +4841,40 @@ mod tests {
             None,
         );
         let (client, _, task) = join(&server, Via::Local);
-        {
+        // Answering `list` proves the client is registered.
+        client.send(&json!({"type":"list"})).unwrap();
+        assert_eq!(
+            plain::first_message(&client, HELLO_DEADLINE).unwrap()["type"],
+            "sessions"
+        );
+        let number = {
             let mut state = server.state.lock().unwrap();
-            state.clients[0].attached.push(Attachment {
+            let client = state.clients.first_mut().expect("the client is registered");
+            let number = client.number;
+            client.attached.push(Attachment {
                 session: "work".into(),
                 number: 1,
                 pending: Pending::default(),
                 paging: None,
                 forwarding: None,
+                stopped: None,
             });
-        }
+            number
+        };
         let (send, incoming) = async_channel::unbounded();
         send.try_send(Incoming::Stderr("last words".into()))
             .unwrap();
         send.try_send(Incoming::Exited(Some(0))).unwrap();
         drop(send);
         server.follow("work", 0, &incoming);
+        // Unlisted, and still followed: the forwarder keeps the records it
+        // already has and reports the details when it ends.
+        {
+            let state = server.state.lock().unwrap();
+            assert!(state.sessions.is_empty());
+            assert_eq!(state.clients[0].attached.len(), 1);
+        }
+        server.ended(number, 1, End::Stopped);
 
         let mut detached = None;
         while let Some(message) = plain::first_message(&client, HELLO_DEADLINE) {
@@ -4869,9 +4887,8 @@ mod tests {
         assert_eq!(detached["reason"], "the session's agent stopped");
         assert_eq!(detached["exitCode"], 0);
         assert_eq!(detached["stderr"], json!(["last words"]));
-        // Unlisted, and no longer followed.
+        // No longer followed.
         let state = server.state.lock().unwrap();
-        assert!(state.sessions.is_empty());
         assert!(
             state
                 .clients
