@@ -434,14 +434,20 @@ impl Workspace {
                         .map(|info| info.id.as_str())
                         .collect()
                 });
-                let terminals: Option<Vec<&str>> = machine.terminals.as_ref().map(|listed| {
-                    let shown = open.iter().filter(|(owner, _)| *owner == fingerprint);
-                    listed
-                        .iter()
-                        .map(|info| info.terminal.as_str())
-                        .chain(shown.map(|(_, id)| *id))
-                        .collect()
-                });
+                // Like its sessions: only a list from this connection, never
+                // one kept while it is away or before it lists again.
+                let terminals: Option<Vec<&str>> = machine
+                    .terminals
+                    .as_ref()
+                    .filter(|_| machine.sessions_known())
+                    .map(|listed| {
+                        let shown = open.iter().filter(|(owner, _)| *owner == fingerprint);
+                        listed
+                            .iter()
+                            .map(|info| info.terminal.as_str())
+                            .chain(shown.map(|(_, id)| *id))
+                            .collect()
+                    });
                 changed |= self.machine_spaces.prune(
                     fingerprint,
                     sessions.as_deref(),

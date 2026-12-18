@@ -352,7 +352,9 @@ where
     D: serde::Deserializer<'de>,
     T: serde::de::DeserializeOwned,
 {
-    Ok(Vec::<serde_json::Value>::deserialize(d)?
+    // A null (a hand edit) reads as none, like a missing list.
+    Ok(Option::<Vec<serde_json::Value>>::deserialize(d)?
+        .unwrap_or_default()
         .into_iter()
         .filter_map(|v| T::deserialize(v).ok())
         .collect())

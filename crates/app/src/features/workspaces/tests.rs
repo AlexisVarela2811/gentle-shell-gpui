@@ -202,6 +202,12 @@ fn machine_pins_are_optional() {
     let read: SavedState = serde_json::from_value(newer).unwrap();
     assert_eq!(read.machine_pins, state.machine_pins);
     assert_eq!(read.workspaces, state.workspaces);
+    // A hand-edited null reads as none and keeps the rest of the file.
+    let mut nulled = json.clone();
+    nulled["machine_pins"] = serde_json::Value::Null;
+    let read: SavedState = serde_json::from_value(nulled).unwrap();
+    assert!(read.machine_pins.is_empty());
+    assert_eq!(read.workspaces, state.workspaces);
     let mut legacy = json;
     legacy.as_object_mut().unwrap().remove("machine_pins");
     let old: SavedState = serde_json::from_value(legacy).unwrap();
