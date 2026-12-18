@@ -1028,9 +1028,12 @@ impl BrowserPanel {
         }
     }
 
-    /// Follow the page's own navigation (an agent's link), for the header.
+    /// Follow the page's own navigation (an agent's link), for the header
+    /// and for a view built later (a parked page started again).
     pub fn set_url(&mut self, url: String, cx: &mut Context<Self>) {
         if self.url != url {
+            self.surface
+                .update(cx, |surface, _| surface.follow(url.clone()));
             self.url = url;
             cx.notify();
         }

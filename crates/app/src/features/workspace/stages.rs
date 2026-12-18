@@ -177,7 +177,10 @@ impl Workspace {
     /// Gentle Design's canvas: kept in the tray when it opens, reloaded in
     /// place when it refreshes, removed when it stops. On **In my browser**
     /// each new open opens it in the browser outside the app (the page then
-    /// reloads itself), a refresh opens nothing ([`opens_outside`]).
+    /// reloads itself), a refresh opens nothing ([`opens_outside`]). A design
+    /// card left in the tray from before (opened while pages stayed inside)
+    /// gives way to that, so the choice holds; one the user is looking at or
+    /// an agent drives keeps the canvas.
     pub(super) fn show_design_canvas(
         &mut self,
         canvas: CanvasNotice,
@@ -209,17 +212,34 @@ impl Workspace {
         };
         // The design card, or a card already showing the canvas's page
         // (`gentle-open` of its URL), which becomes the design card.
-        let card = self
+        let found = self
             .stages
             .iter()
-            .find_map(|stage| design(stage, cx))
-            .or_else(|| self.stage_for(&url, cx).map(|(_, panel)| panel));
+            .find(|stage| stage.panel.read(cx).is_design())
+            .map(|stage| (stage.id, stage.panel.clone()))
+            .or_else(|| self.stage_for(&url, cx));
+        let outside = external::agent_pages(cx).outside();
+        let card = match found {
+            Some((id, panel))
+                if outside
+                    && opens_outside(&canvas)
+                    && !panel.read(cx).is_driven()
+                    && self
+                        .stages
+                        .iter()
+                        .any(|stage| stage.id == id && !stage.shown) =>
+            {
+                self.remove_stage(id, window, cx);
+                None
+            }
+            found => found.map(|(_, panel)| panel),
+        };
         let label = Some(language::text(cx, "workspace.browser.design_canvas"));
         match (card, canvas) {
             (Some(entity), CanvasNotice::Open { .. }) => {
                 entity.update(cx, |panel, cx| panel.navigate(url, label, cx))
             }
-            (None, canvas) if external::agent_pages(cx).outside() => {
+            (None, canvas) if outside => {
                 if opens_outside(&canvas)
                     && self.canvas_outside.opens(&url, std::time::Instant::now())
                 {
@@ -3453,6 +3473,59 @@ mod tests {
             workspace.update(cx, |w, cx| w.show_design_canvas(reopen, 1, window, cx));
             let workspace = workspace.read(cx);
             assert_eq!(workspace.stages.len(), 1);
+            assert!(workspace.opened_outside.is_empty());
+        });
+    }
+
+    /// "In my browser" chosen after a design card was left in the tray: the
+    /// next open of the canvas goes to the browser and the card goes away,
+    /// instead of keeping every later canvas (and its web process) inside.
+    #[gpui::test]
+    fn in_my_browser_a_design_card_left_in_the_tray_gives_way(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, window, cx| {
+            canvas_opened(workspace, window, cx);
+            super::external::set_test_agent_pages(
+                gentle_core::web_browsers::AgentPages::Browser,
+                cx,
+            );
+            let refresh = CanvasNotice::Open {
+                url: CANVAS.into(),
+                refreshed: true,
+            };
+            workspace.update(cx, |w, cx| w.show_design_canvas(refresh, 1, window, cx));
+            assert_eq!(
+                workspace.read(cx).stages.len(),
+                1,
+                "a refresh opens nothing"
+            );
+            canvas_opened(workspace, window, cx);
+            let workspace = workspace.read(cx);
+            assert!(workspace.stages.is_empty());
+            assert!(workspace.opened_outside.contains(CANVAS));
+        });
+    }
+
+    /// A design card on screen, or one an agent drives, keeps the canvas on
+    /// "In my browser": nobody loses the page they are looking at or using.
+    #[gpui::test]
+    fn in_my_browser_a_design_card_in_use_keeps_the_canvas(cx: &mut TestAppContext) {
+        with_workspace(cx, |workspace, window, cx| {
+            canvas_opened(workspace, window, cx);
+            super::external::set_test_agent_pages(
+                gentle_core::web_browsers::AgentPages::Browser,
+                cx,
+            );
+            workspace.update(cx, |w, cx| w.set_stage_shown(1, true, window, cx));
+            canvas_opened(workspace, window, cx);
+            workspace.update(cx, |w, cx| w.set_stage_shown(1, false, window, cx));
+            let (reply, _answer) = std::sync::mpsc::channel();
+            let op = serde_json::json!({"op": "open", "url": CANVAS, "show": false});
+            workspace.update(cx, |w, cx| w.browser_request(op, reply, window, cx));
+            assert!(!workspace.read(cx).stages[0].shown);
+            canvas_opened(workspace, window, cx);
+            let workspace = workspace.read(cx);
+            assert_eq!(workspace.stages.len(), 1);
+            assert!(workspace.stages[0].panel.read(cx).is_design());
             assert!(workspace.opened_outside.is_empty());
         });
     }
