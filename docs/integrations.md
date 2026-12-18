@@ -43,8 +43,9 @@ Common rule: every child process is created with `pi_rpc::command` (never `std::
 Program lookup order:
 
 1. `GENTLE_SHELL_BIN`, if not empty.
-2. `bundled_launcher()`: Gentle Shell installed in its own folder, the self-contained install (4.7, the one created by its installer and by `gentle-shell upgrade`) or gentle-ai's managed install. It wins over a global npm `gentle-pi` left on the PATH.
-3. `gentle-shell` on the combined PATH (`which::which_in` with `search_path()`).
+2. `bundled_launcher()`: Gentle Shell installed in its own folder, the self-contained install (4.7, the one created by its installer and by `gentle-shell upgrade`) or, on Windows, gentle-ai's managed install. It wins over a global npm `gentle-pi` left on the PATH.
+3. `gentle-shell` on the combined PATH (`which::which_in` with `search_path()`): what the person runs in a terminal. A gentle-ai Unix managed install in use is found here, through the `~/.local/bin/gentle-shell` symlink it publishes.
+4. On macOS and Linux, gentle-ai's Unix managed install (`unix_managed_candidates`, below), only when nothing is on the PATH. One left behind after moving to an npm/pnpm global `gentle-pi` must not take over from it: it has its own, separate agent dir (no models, sign-ins or profiles there).
 
 If nothing is found, the error asks for `npm i -g gentle-pi` or `GENTLE_SHELL_BIN`. Whichever launcher is found, `launch_spec` checks whether it belongs to gentle-ai's managed install (see below) and then starts that install's Node instead.
 
@@ -62,12 +63,12 @@ Launcher subcommands go through `spec.launcher_command(sub)`: the same program, 
 
 ### Self-contained install
 
-`bundled_candidates` defines where the launcher is looked up:
+`bundled_candidates` defines where the launcher that wins over the PATH is looked up, and `unix_managed_candidates` the Unix managed installs used only when the PATH has none:
 
-| OS | Launcher |
-| --- | --- |
-| macOS and Linux | `~/.gentle-shell/bin/gentle-shell`, then gentle-ai's Unix managed installs registered in `~/.gentle-ai/shell-installs.json` (newest `updated_at` first, covering custom `--target` folders), then `~/.local/share/gentle-shell/install/bin/gentle-shell`; a managed install counts only when it is whole (a valid `installation.json`, its supervisor, Node and `gentle-shell.mjs`), as in gentle-ai's `DiscoverUserShellInstalls`, so a broken newer one doesn't hide a working older one |
-| Windows | `%LOCALAPPDATA%\gentle-shell\bin\gentle-shell.cmd`, then `%USERPROFILE%\.gentle-shell-bundle\bin\gentle-shell.cmd`, then gentle-ai's managed install, `%LOCALAPPDATA%\gentle-shell\install\bin\gentle-shell.cmd` |
+| OS | Before the PATH | After the PATH |
+| --- | --- | --- |
+| macOS and Linux | `~/.gentle-shell/bin/gentle-shell` | gentle-ai's Unix managed installs registered in `~/.gentle-ai/shell-installs.json` (newest `updated_at` first, covering custom `--target` folders), then `~/.local/share/gentle-shell/install/bin/gentle-shell`; a managed install counts only when it is whole (a valid `installation.json`, its supervisor, Node and `gentle-shell.mjs`), as in gentle-ai's `DiscoverUserShellInstalls`, so a broken newer one doesn't hide a working older one |
+| Windows | `%LOCALAPPDATA%\gentle-shell\bin\gentle-shell.cmd`, then `%USERPROFILE%\.gentle-shell-bundle\bin\gentle-shell.cmd`, then gentle-ai's managed install, `%LOCALAPPDATA%\gentle-shell\install\bin\gentle-shell.cmd` | — |
 
 `bundled_install(launcher) -> Option<BundledInstall { node, package, managed: false }>` recognizes the generated script by the `BUNDLED_LAUNCHER_MARK` marker (`"gentle-shell bundled launcher (generated; do not edit)"`) and derives the layout:
 
@@ -172,7 +173,7 @@ Agents, terminals, git and Setup can run on this computer (the default), in a WS
 
 `resolve_homes() -> Homes { agent, config }` replicates gentle-pi's `resolveHome` (`lib/gentle-shell-launcher.ts`). It is cached until the `Stamp` of the launcher config (`launcher_config_path()`: `GENTLE_SHELL_CONFIG` or `~/.gentle-shell/config.json`) changes.
 
-gentle-ai's managed install, when it is the launcher chosen without the PATH (`GENTLE_SHELL_BIN` or its own folder — including Unix targets registered in `~/.gentle-ai/shell-installs.json` — `chosen_managed_install`), fixes both, whatever the app inherited, as its launch environment does: `agent` = `<root>/agent` (or `Agent` from `installation.json` on Unix), `config` = `<root>/config` (not `config/gentle-ai`: it sets `GENTLE_PI_CONFIG_HOME`), and the launcher config is `<root>/config/gentle-shell.json`. A managed install reached only through the PATH is launched correctly but these homes do not follow it; gentle-ai installs it in its own folder (and registers custom Unix `--target` folders in `~/.gentle-ai/shell-installs.json`).
+gentle-ai's managed install, when it is the launcher a launch runs (`chosen_managed_install`, the same order as `resolve_backend`), fixes both, whatever the app inherited, as its launch environment does: `agent` = `<root>/agent` (or `Agent` from `installation.json` on Unix), `config` = `<root>/config` (not `config/gentle-ai`: it sets `GENTLE_PI_CONFIG_HOME`), and the launcher config is `<root>/config/gentle-shell.json`. On macOS and Linux the PATH is searched for this only when a whole Unix managed install exists (registered in `~/.gentle-ai/shell-installs.json` or in the default folder): the homes follow it when the PATH finds its symlink or nothing, and stay the npm/pnpm launcher's when the PATH finds that. A managed install reached only through the PATH, outside those folders, is launched correctly but these homes do not follow it.
 
 Otherwise, `agent` (the Pi directory: `auth.json`, `models.json`, `settings.json`, `sessions/`), in order:
 
