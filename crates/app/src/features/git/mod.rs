@@ -99,18 +99,23 @@ pub enum Unread {
     /// Its output on this computer was over the read cap, which it was
     /// stopped at; the number is a size it's at least (the cap plus one).
     TooLarge(u64),
+    /// Its run on this computer went past the read deadline and was
+    /// stopped: it may have ended with a different answer, so it is none.
+    TooSlow,
 }
 
 /// [`git`] for a pane that says why a read failed: git's output, `None`
 /// when git itself failed; on this computer as [`git`] reads it, but output
-/// over the read cap is [`Unread::TooLarge`], not a failed git.
+/// over the read cap is [`Unread::TooLarge`] and a run past the deadline
+/// [`Unread::TooSlow`], not a failed git.
 pub fn read(cwd: &Folder, args: &[&str]) -> Result<Option<String>, Unread> {
     if cwd.is_remote() {
         return read_there(cwd, args, &[0]);
     }
     match read_here(cwd, args) {
         Ok((code, out)) => Ok((code == 0).then_some(out)),
-        Err(Stop::Failed | Stop::Deadline) => Ok(None),
+        Err(Stop::Failed) => Ok(None),
+        Err(Stop::Deadline) => Err(Unread::TooSlow),
         Err(Stop::OverLimit) => Err(Unread::TooLarge(READ_LIMIT as u64 + 1)),
     }
 }

@@ -1823,6 +1823,7 @@
   "files.viewer.notice.matches_head": "Este archivo coincide con HEAD.",
   "files.viewer.notice.diff_unreadable": "No se pudo leer el diff",
   "files.viewer.notice.cut_on_machine": "La máquina envió solo una parte, así que no se muestra.",
+  "files.viewer.notice.too_slow": "Git tardó demasiado en leerlo, así que se detuvo.",
   "files.viewer.notice.no_content": "Sin cambios de contenido",
   "files.viewer.notice.added_empty": "Un archivo nuevo y vacío.",
   "files.viewer.notice.deleted_empty": "Se borró un archivo vacío.",
