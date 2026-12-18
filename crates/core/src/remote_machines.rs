@@ -158,6 +158,33 @@ pub fn place_sessions(
         .collect()
 }
 
+/// Where the person put one of another machine's rows (a session or a
+/// shell) by dragging it, whatever folder it runs in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pin {
+    /// Under that machine's workspace at this index.
+    Workspace(usize),
+    /// In the machine's own list, after its workspaces.
+    Machine,
+}
+
+/// `placed` ([`place_sessions`], by folder) with each row the person put
+/// somewhere by hand (`pins`, by index; none, or past its end: not put
+/// anywhere) listed there instead: a pin wins over the folder.
+pub fn pin_placements(placed: Vec<Placement>, pins: &[Option<Pin>]) -> Vec<Placement> {
+    placed
+        .into_iter()
+        .enumerate()
+        .map(
+            |(index, placement)| match pins.get(index).copied().flatten() {
+                Some(Pin::Workspace(at)) => Placement::Workspace(at),
+                Some(Pin::Machine) => Placement::Elsewhere,
+                None => placement,
+            },
+        )
+        .collect()
+}
+
 /// Whether a machine's row offers Make host: making it the machine that
 /// keeps the machine list every computer shares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -797,6 +824,47 @@ mod tests {
             place_sessions(&sessions, &[], &roots, false),
             [Placement::Workspace(0), Placement::Elsewhere]
         );
+    }
+
+    /// A row put under a workspace by hand lists there, whatever folder it
+    /// runs in; one put back on its machine lists in the machine's own
+    /// list, even inside a workspace's folder.
+    #[test]
+    fn a_row_placed_by_hand_wins_over_its_folder() {
+        let sessions = [
+            ("a", Some("/srv/app")),
+            ("b", Some("/srv/other")),
+            ("c", None),
+        ];
+        let roots = ["/srv/app", "/srv/web"];
+        let placed = place_sessions(&sessions, &[], &roots, false);
+        let pins = [
+            Some(Pin::Machine),
+            Some(Pin::Workspace(1)),
+            Some(Pin::Workspace(0)),
+        ];
+        assert_eq!(
+            pin_placements(placed, &pins),
+            [
+                Placement::Elsewhere,
+                Placement::Workspace(1),
+                Placement::Workspace(0),
+            ]
+        );
+    }
+
+    /// Unpinned, a row lists by its folder again, as before.
+    #[test]
+    fn an_unpinned_row_lists_by_its_folder() {
+        let sessions = [("a", Some("/srv/app")), ("b", Some("/srv/other"))];
+        let roots = ["/srv/app"];
+        let placed = place_sessions(&sessions, &[], &roots, false);
+        assert_eq!(
+            pin_placements(placed.clone(), &[None, None]),
+            [Placement::Workspace(0), Placement::Elsewhere]
+        );
+        // Fewer pins than rows: the rest by folder.
+        assert_eq!(pin_placements(placed.clone(), &[]), placed);
     }
 
     #[test]

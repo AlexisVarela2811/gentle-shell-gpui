@@ -17,6 +17,7 @@ use crate::features::remote::{
     self, MachineState, SavedMachine, SessionRef, StartTerminal, TerminalInfo,
 };
 use crate::features::terminal::{INITIAL_GRID, TerminalView};
+use crate::features::workspaces::MachineItem;
 use gentle_core::remote_machines::{self as machines, Placement, SessionStatus, Tone};
 
 /// Whether folders compare without case: the file system doesn't tell
@@ -278,14 +279,22 @@ impl Workspace {
         title: SharedString,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let dragged = self.relay_terminal(pane, cx).and_then(|(owner, terminal)| {
+            let id = terminal.relay_terminal()?.1;
+            Some((owner.to_owned(), MachineItem::Terminal(id.to_owned())))
+        });
         Self::terminal_row(
             ("open-relay-terminal", pane).into(),
-            title,
+            title.clone(),
             self.focused_pane() == Some(pane),
             move |this, window, cx| this.close_pane(pane, window, cx),
             cx,
         )
         .debug_selector(|| "open-relay-terminal".into())
+        .map(|d| match dragged {
+            Some((owner, item)) => Self::drag_machine_item(d, owner, item, title),
+            None => d,
+        })
         .on_click(cx.listener(move |this, _, window, cx| {
             let attach = this.relay_terminal(pane, cx).and_then(|(owner, terminal)| {
                 if !terminal.can_reattach() {
@@ -606,6 +615,8 @@ impl Workspace {
                     .text_color(ui::faint())
                     .child(sessions.to_string()),
             )
+            // Its sessions and shells dragged here list in its own list.
+            .map(|d| Self::machine_item_drop(d, &saved.fingerprint, None, cx))
             .when(can_start, |d| {
                 let fingerprint = saved.fingerprint.clone();
                 let weak = cx.entity().downgrade();
@@ -741,12 +752,13 @@ impl Workspace {
     ) -> impl IntoElement {
         let fingerprint = machine.to_owned();
         let terminal = info.terminal.clone();
-        let label = format!("{} · {}", info.cwd, terminal).into();
+        let label: SharedString = format!("{} · {}", info.cwd, terminal).into();
         let id = SharedString::from(format!("detached-relay-terminal-{machine}-{terminal}"));
         let owner = fingerprint.clone();
+        let dragged = (fingerprint.clone(), MachineItem::Terminal(terminal.clone()));
         Self::terminal_row(
             id.into(),
-            label,
+            label.clone(),
             false,
             move |_, window, cx| match remote::close_detached_terminal(&owner, &terminal, cx) {
                 Ok(close) => {
@@ -765,6 +777,7 @@ impl Workspace {
             cx,
         )
         .debug_selector(|| "detached-relay-terminal".into())
+        .map(|d| Self::drag_machine_item(d, dragged.0, dragged.1, label))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.open_relay_terminal(
                 &fingerprint,
@@ -898,6 +911,10 @@ impl Workspace {
         }
         .into();
         let (machine, session) = (at.machine.clone(), at.session.clone());
+        // Another machine's session: dragged onto one of its workspaces.
+        let dragged = folder
+            .is_none()
+            .then(|| (machine.clone(), MachineItem::Session(session.clone())));
         let selector = format!("sidebar-remote-session-{key}");
         h_flex()
             .id(SharedString::from(selector.clone()))
@@ -922,6 +939,10 @@ impl Workspace {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.on_open_remote_session(&remote::OpenSession(at.clone()), window, cx)
             }))
+            .map(|d| match dragged {
+                Some((machine, item)) => Self::drag_machine_item(d, machine, item, title.clone()),
+                None => d,
+            })
             .child(
                 Icon::new(if folder.is_some() {
                     IconName::Unlink

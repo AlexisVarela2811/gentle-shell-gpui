@@ -941,7 +941,10 @@ impl Workspace {
             group_logos: badge::GroupLogos::restored(&saved.project_groups),
             project_group_styles: saved.project_groups,
             group_rename: None,
-            machine_spaces: sidebars::MachineSpaces::restored(saved.machine_workspaces),
+            machine_spaces: sidebars::MachineSpaces::restored(
+                saved.machine_workspaces,
+                saved.machine_pins,
+            ),
             music,
             devices,
             focus: cx.focus_handle(),

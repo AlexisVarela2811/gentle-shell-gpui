@@ -2,8 +2,9 @@ use std::path::PathBuf;
 
 use super::store::{load_from, save_to};
 use super::{
-    Badge, BadgeColor, BadgeIcon, ProjectGroupStyle, SavedMachineWorkspace, SavedPane, SavedState,
-    SavedTab, SavedWorkspace, TabLayout, TabStamps, VERSION,
+    Badge, BadgeColor, BadgeIcon, MachineItem, ProjectGroupStyle, SavedMachinePin,
+    SavedMachineWorkspace, SavedPane, SavedState, SavedTab, SavedWorkspace, TabLayout, TabStamps,
+    VERSION,
 };
 use crate::shared::pane::{PaneKind, PaneTree, SplitAxis};
 
@@ -91,6 +92,7 @@ fn sample() -> SavedState {
         collapsed_project_groups: Vec::new(),
         project_groups: Vec::new(),
         machine_workspaces: Vec::new(),
+        machine_pins: Vec::new(),
     }
 }
 
@@ -160,6 +162,53 @@ fn machine_workspaces_are_optional() {
     let empty = serde_json::to_value(sample()).unwrap();
     assert!(empty.get("machine_workspaces").is_none());
     assert!(SavedState::default().machine_workspaces.is_empty());
+}
+
+/// Where a machine's sessions and shells were dragged round-trips in
+/// order: each with its machine, kind and id, and the workspace root it
+/// lists under (none: the machine's own list). A file from before them
+/// loads with none, an empty list stays out of the file, and one of a kind
+/// this build doesn't know is skipped, keeping the rest of the file.
+#[test]
+fn machine_pins_are_optional() {
+    let mut state = sample();
+    state.machine_pins = vec![
+        SavedMachinePin {
+            machine: "SHA256:wsl".into(),
+            item: MachineItem::Terminal("t1".into()),
+            root: Some("/srv/app".into()),
+        },
+        SavedMachinePin {
+            machine: "SHA256:wsl".into(),
+            item: MachineItem::Session("s1".into()),
+            root: None,
+        },
+    ];
+    let json = serde_json::to_value(&state).unwrap();
+    assert_eq!(
+        json["machine_pins"],
+        serde_json::json!([
+            {"machine": "SHA256:wsl", "terminal": "t1", "root": "/srv/app"},
+            {"machine": "SHA256:wsl", "session": "s1"},
+        ])
+    );
+    let back: SavedState = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(back, state);
+    let mut newer = json.clone();
+    newer["machine_pins"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"machine": "SHA256:wsl", "browser": "b1"}));
+    let read: SavedState = serde_json::from_value(newer).unwrap();
+    assert_eq!(read.machine_pins, state.machine_pins);
+    assert_eq!(read.workspaces, state.workspaces);
+    let mut legacy = json;
+    legacy.as_object_mut().unwrap().remove("machine_pins");
+    let old: SavedState = serde_json::from_value(legacy).unwrap();
+    assert!(old.machine_pins.is_empty());
+    assert_eq!(old.workspaces, state.workspaces);
+    let empty = serde_json::to_value(sample()).unwrap();
+    assert!(empty.get("machine_pins").is_none());
 }
 
 /// An icon or color saved by a newer build reads as unset, keeping the rest

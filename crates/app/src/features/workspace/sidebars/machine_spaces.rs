@@ -6,6 +6,10 @@
 //! session and while the machine is away; removing one only forgets it
 //! here, as does removing its machine.
 //! They reorder within their machine (Move up / Move down, or a drag).
+//! One of the machine's sessions or shells dragged onto one of them lists
+//! there, and dragged onto the machine, in the machine's own list: that
+//! choice is saved and wins over the folder, and never changes where the
+//! session or shell runs.
 
 use super::super::badge::{Mark, workspace_avatar};
 use super::super::{AddMenu, AddMenuAction};
@@ -16,9 +20,11 @@ use crate::features::remote::{
     self, MachineState, SavedMachine, SessionRef, StartTerminal, TerminalInfo,
 };
 use crate::features::terminal::INITIAL_GRID;
-use crate::features::workspaces::{SavedMachineWorkspace, unique_name};
+use crate::features::workspaces::{
+    MachineItem, SavedMachinePin, SavedMachineWorkspace, unique_name,
+};
 use gentle_core::paths;
-use gentle_core::remote_machines::{self as machines, Placement, SessionStatus};
+use gentle_core::remote_machines::{self as machines, Pin, Placement, SessionStatus};
 use gentle_core::workspaces::reorder_workspaces;
 
 /// A machine's session as Machines lists it: its id, title and status.
@@ -49,6 +55,8 @@ impl MachineList {
 #[derive(Default)]
 pub(in super::super) struct MachineSpaces {
     pub list: Vec<SavedMachineWorkspace>,
+    /// Where the machines' sessions and shells were dragged.
+    pub pins: Vec<SavedMachinePin>,
     rename: Option<Rename>,
     /// The folder each shell opened here started in, by its machine and
     /// id: where it lists until its machine lists it.
@@ -87,10 +95,20 @@ struct MachineSpaceDrag {
     name: SharedString,
 }
 
+/// Dragged by one of another machine's session or shell rows: dropped on
+/// one of that machine's workspaces, or on the machine, it lists there.
+#[derive(Clone)]
+struct MachineItemDrag {
+    machine: String,
+    item: MachineItem,
+    label: SharedString,
+}
+
 impl MachineSpaces {
-    pub fn restored(list: Vec<SavedMachineWorkspace>) -> Self {
+    pub fn restored(list: Vec<SavedMachineWorkspace>, pins: Vec<SavedMachinePin>) -> Self {
         Self {
             list,
+            pins,
             ..Self::default()
         }
     }
@@ -130,11 +148,88 @@ impl MachineSpaces {
         Added::New
     }
 
-    /// Forget the workspaces of every machine `gone` says was forgotten.
+    /// Forget the workspaces and pins of every machine `gone` says was
+    /// forgotten.
     pub fn forget_machines(&mut self, gone: impl Fn(&str) -> bool) -> bool {
-        let before = self.list.len();
+        let before = (self.list.len(), self.pins.len());
         self.list.retain(|space| !gone(&space.machine));
-        self.list.len() != before
+        self.pins.retain(|pin| !gone(&pin.machine));
+        (self.list.len(), self.pins.len()) != before
+    }
+
+    /// Pin `machine`'s `item` where it was dropped: `onto`, a row's machine
+    /// and the root of its workspace there (none: the machine's own row).
+    /// A row of another machine, or a root that isn't one of `machine`'s
+    /// workspaces, pins nothing.
+    pub fn pin(&mut self, machine: &str, item: MachineItem, onto: (&str, Option<&str>)) -> bool {
+        let (onto_machine, root) = onto;
+        if onto_machine != machine
+            || root.is_some_and(|root| self.position(machine, root).is_none())
+        {
+            return false;
+        }
+        let root = root.map(str::to_owned);
+        match self
+            .pins
+            .iter_mut()
+            .find(|pin| pin.machine == machine && pin.item == item)
+        {
+            Some(pin) if pin.root == root => false,
+            Some(pin) => {
+                pin.root = root;
+                true
+            }
+            None => {
+                self.pins.push(SavedMachinePin {
+                    machine: machine.to_owned(),
+                    item,
+                    root,
+                });
+                true
+            }
+        }
+    }
+
+    /// Where `machine`'s `item` was pinned among `spaces` (that machine's
+    /// workspaces, in their order); none when it wasn't.
+    pub fn pin_of(
+        &self,
+        machine: &str,
+        item: &MachineItem,
+        spaces: &[SavedMachineWorkspace],
+    ) -> Option<Pin> {
+        let pin = self
+            .pins
+            .iter()
+            .find(|pin| pin.machine == machine && pin.item == *item)?;
+        match &pin.root {
+            None => Some(Pin::Machine),
+            Some(root) => spaces
+                .iter()
+                .position(|space| space.root == *root)
+                .map(Pin::Workspace),
+        }
+    }
+
+    /// Forget `machine`'s pins of rows it no longer lists: of its sessions
+    /// while `sessions` (the ids it lists) is known, of its shells while
+    /// `terminals` is. A list not known (disconnected, not listed yet)
+    /// forgets none.
+    pub fn prune(
+        &mut self,
+        machine: &str,
+        sessions: Option<&[&str]>,
+        terminals: Option<&[&str]>,
+    ) -> bool {
+        let before = self.pins.len();
+        self.pins.retain(|pin| {
+            let (listed, id) = match &pin.item {
+                MachineItem::Session(id) => (sessions, id),
+                MachineItem::Terminal(id) => (terminals, id),
+            };
+            pin.machine != machine || listed.is_none_or(|listed| listed.contains(&id.as_str()))
+        });
+        self.pins.len() != before
     }
 
     /// One of `machine`'s workspaces is named so that `found` matches it.
@@ -204,12 +299,14 @@ impl MachineSpaces {
         true
     }
 
-    /// Forget the workspace at `root` on `machine`; its folder and
-    /// sessions stay as they are.
+    /// Forget the workspace at `root` on `machine`, and the pins under it;
+    /// its folder and sessions stay as they are.
     pub fn remove(&mut self, machine: &str, root: &str) -> bool {
         let before = self.list.len();
         self.list
             .retain(|space| !(space.machine == machine && space.root == root));
+        self.pins
+            .retain(|pin| !(pin.machine == machine && pin.root.as_deref() == Some(root)));
         self.list.len() != before
     }
 
@@ -311,16 +408,48 @@ impl Workspace {
         cx.observe_global::<remote::Remote>(|this, cx| this.forget_removed_machine_spaces(cx))
     }
 
-    /// Forget the workspaces of the machines forgotten from the list; those
-    /// of one merely disconnected, or not read yet, stay.
+    /// Forget the workspaces and pins of the machines forgotten from the
+    /// list; those of one merely disconnected, or not read yet, stay. Pins
+    /// of rows a machine no longer lists go once it lists them
+    /// ([`MachineSpaces::prune`]); a shell open in a pane counts as listed.
     fn forget_removed_machine_spaces(&mut self, cx: &mut Context<Self>) {
         let Some(state) = remote::get(cx) else {
             return;
         };
-        if self
+        let mut changed = self
             .machine_spaces
-            .forget_machines(|machine| state.forgot_machine(machine))
-        {
+            .forget_machines(|machine| state.forgot_machine(machine));
+        if !self.machine_spaces.pins.is_empty() {
+            let open: Vec<(&str, &str)> = self
+                .panes
+                .values()
+                .filter_map(|entry| entry.terminal_view()?.read(cx).relay_terminal())
+                .collect();
+            for machine in state.machines() {
+                let fingerprint = machine.saved.fingerprint.as_str();
+                let sessions: Option<Vec<&str>> = machine.sessions_known().then(|| {
+                    machine
+                        .sessions
+                        .iter()
+                        .map(|info| info.id.as_str())
+                        .collect()
+                });
+                let terminals: Option<Vec<&str>> = machine.terminals.as_ref().map(|listed| {
+                    let shown = open.iter().filter(|(owner, _)| *owner == fingerprint);
+                    listed
+                        .iter()
+                        .map(|info| info.terminal.as_str())
+                        .chain(shown.map(|(_, id)| *id))
+                        .collect()
+                });
+                changed |= self.machine_spaces.prune(
+                    fingerprint,
+                    sessions.as_deref(),
+                    terminals.as_deref(),
+                );
+            }
+        }
+        if changed {
             self.schedule_save(cx);
             cx.notify();
         }
@@ -354,6 +483,67 @@ impl Workspace {
             self.schedule_save(cx);
             cx.notify();
         }
+    }
+
+    /// One of another machine's sessions or shells dropped on `onto`: a
+    /// row's machine and the root of its workspace there (none: the
+    /// machine's own row).
+    fn drop_machine_item(
+        &mut self,
+        drag: &MachineItemDrag,
+        onto: (&str, Option<&str>),
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .machine_spaces
+            .pin(&drag.machine, drag.item.clone(), onto)
+        {
+            self.schedule_save(cx);
+            cx.notify();
+        }
+    }
+
+    /// `row`, `machine`'s session or shell `item` titled `label`, dragged
+    /// onto one of that machine's workspaces or onto the machine, to list
+    /// it there.
+    pub(super) fn drag_machine_item(
+        row: Stateful<Div>,
+        machine: String,
+        item: MachineItem,
+        label: impl Into<SharedString>,
+    ) -> Stateful<Div> {
+        let drag = MachineItemDrag {
+            machine,
+            item,
+            label: label.into(),
+        };
+        row.on_drag(drag, |drag, _, _, cx| {
+            cx.new(|_| DragChip(drag.label.clone()))
+        })
+    }
+
+    /// `row`, `machine`'s own row or (`root`) one of its workspaces', taking
+    /// that machine's dragged sessions and shells: highlighted while one is
+    /// over it, listing it there once dropped. Another machine's aren't
+    /// taken.
+    pub(super) fn machine_item_drop(
+        row: Stateful<Div>,
+        machine: &str,
+        root: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let over = machine.to_owned();
+        let (machine, root) = (machine.to_owned(), root.map(str::to_owned));
+        row.drag_over::<MachineItemDrag>(move |style, drag, _, _| {
+            if drag.machine == over {
+                style.bg(ui::petal().opacity(0.18))
+            } else {
+                style
+            }
+        })
+        .on_drop(cx.listener(move |this, drag: &MachineItemDrag, _, cx| {
+            this.drop_machine_item(drag, (&machine, root.as_deref()), cx)
+        }))
     }
 
     fn remove_machine_space(&mut self, machine: &str, root: &str, cx: &mut Context<Self>) {
@@ -472,14 +662,24 @@ impl Workspace {
         // None counts as held by a tab: another machine's sessions list
         // under it whether a tab shows them or not (their row says which).
         let held_by_tabs: &[&str] = &[];
-        machines::place_sessions(&sessions, held_by_tabs, &roots, MACHINE_FOLDERS_IGNORE_CASE)
+        let placed =
+            machines::place_sessions(&sessions, held_by_tabs, &roots, MACHINE_FOLDERS_IGNORE_CASE);
+        // One dragged somewhere lists there instead.
+        let pins: Vec<Option<Pin>> = sessions
+            .iter()
+            .map(|(id, _)| {
+                let item = MachineItem::Session((*id).to_owned());
+                self.machine_spaces.pin_of(machine, &item, spaces)
+            })
+            .collect();
+        machines::pin_placements(placed, &pins)
     }
 
     /// Where each of `machine`'s shells in `listing` lists among its
     /// workspaces `spaces`, as its sessions do: those open in a pane, then
     /// those open in none. A shell runs where its machine last listed it
     /// (after a `cd` too); one opened here and not listed yet, where it
-    /// was opened.
+    /// was opened. One dragged somewhere lists there instead.
     fn place_shells_in_machine_spaces(
         &self,
         machine: &str,
@@ -501,15 +701,19 @@ impl Workspace {
                 .find(|info| info.terminal == id && !info.cwd.is_empty())
                 .map(|info| info.cwd.as_str())
         };
-        let open: Vec<(&str, Option<&str>)> = listing
+        let open_ids: Vec<Option<&str>> = listing
             .open
             .iter()
             .map(|(pane, _)| {
-                let id = self
-                    .panes
+                self.panes
                     .get(pane)
                     .and_then(|entry| entry.terminal_view())
-                    .and_then(|view| Some(view.read(cx).relay_terminal()?.1));
+                    .and_then(|view| Some(view.read(cx).relay_terminal()?.1))
+            })
+            .collect();
+        let open: Vec<(&str, Option<&str>)> = open_ids
+            .iter()
+            .map(|id| {
                 let cwd = id.and_then(|id| {
                     listed_cwd(id).or_else(|| {
                         let key = (machine.to_owned(), id.to_owned());
@@ -525,10 +729,23 @@ impl Workspace {
             .map(|info| ("", Some(info.cwd.as_str()).filter(|cwd| !cwd.is_empty())))
             .collect();
         let roots: Vec<&str> = spaces.iter().map(|space| space.root.as_str()).collect();
-        let place = |shells: &[(&str, Option<&str>)]| {
-            machines::place_sessions(shells, &[], &roots, MACHINE_FOLDERS_IGNORE_CASE)
+        let place = |shells: &[(&str, Option<&str>)], ids: &[Option<&str>]| {
+            let placed = machines::place_sessions(shells, &[], &roots, MACHINE_FOLDERS_IGNORE_CASE);
+            let pins: Vec<Option<Pin>> = ids
+                .iter()
+                .map(|id| {
+                    let item = MachineItem::Terminal((*id)?.to_owned());
+                    self.machine_spaces.pin_of(machine, &item, spaces)
+                })
+                .collect();
+            machines::pin_placements(placed, &pins)
         };
-        (place(&open), place(&detached))
+        let detached_ids: Vec<Option<&str>> = listing
+            .detached
+            .iter()
+            .map(|info| Some(info.terminal.as_str()))
+            .collect();
+        (place(&open, &open_ids), place(&detached, &detached_ids))
     }
 
     /// A machine workspace as a 26 px row, like a local one's: chevron,
@@ -691,6 +908,7 @@ impl Workspace {
                     }
                 }
             })
+            .map(|d| Self::machine_item_drop(d, &machine, Some(&root), cx))
             .on_drop({
                 let drop_machine = machine.clone();
                 cx.listener(move |this, drag: &MachineSpaceDrag, _, cx| {
@@ -1004,7 +1222,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod list_tests {
-    use super::{Added, MachineSpaces};
+    use super::{Added, MachineItem, MachineSpaces, Pin};
 
     fn roots(spaces: &MachineSpaces) -> Vec<(&str, &str)> {
         spaces
@@ -1176,6 +1394,123 @@ mod list_tests {
         spaces.add("box", "/b");
         assert!(!spaces.move_onto("wsl", "/a", ("box", "/b")));
         assert_eq!(spaces.list[3].name, "a");
+    }
+
+    fn terminal(id: &str) -> MachineItem {
+        MachineItem::Terminal(id.into())
+    }
+
+    fn session(id: &str) -> MachineItem {
+        MachineItem::Session(id.into())
+    }
+
+    /// The pins as (machine, item, root).
+    fn pins(spaces: &MachineSpaces) -> Vec<(&str, &MachineItem, Option<&str>)> {
+        spaces
+            .pins
+            .iter()
+            .map(|pin| (pin.machine.as_str(), &pin.item, pin.root.as_deref()))
+            .collect()
+    }
+
+    /// Dropped on one of its machine's workspaces, a row is pinned there;
+    /// dropped on its machine, pinned to its own list; dropped again, the
+    /// pin moves. A workspace pin wins over the row's folder.
+    #[test]
+    fn dropping_a_row_pins_it_where_it_was_dropped() {
+        let mut spaces = MachineSpaces::default();
+        spaces.add("wsl", "/srv/app");
+        spaces.add("wsl", "/srv/web");
+        assert!(spaces.pin("wsl", terminal("t1"), ("wsl", Some("/srv/app"))));
+        assert!(spaces.pin("wsl", session("s1"), ("wsl", Some("/srv/web"))));
+        // The same drop again changes nothing.
+        assert!(!spaces.pin("wsl", terminal("t1"), ("wsl", Some("/srv/app"))));
+        assert!(spaces.pin("wsl", session("s1"), ("wsl", None)));
+        assert_eq!(
+            pins(&spaces),
+            [
+                ("wsl", &terminal("t1"), Some("/srv/app")),
+                ("wsl", &session("s1"), None),
+            ]
+        );
+        let list = spaces.list.clone();
+        assert_eq!(
+            spaces.pin_of("wsl", &terminal("t1"), &list),
+            Some(Pin::Workspace(0))
+        );
+        assert_eq!(
+            spaces.pin_of("wsl", &session("s1"), &list),
+            Some(Pin::Machine)
+        );
+        assert_eq!(spaces.pin_of("wsl", &terminal("t2"), &list), None);
+        // The same id on another machine isn't pinned.
+        assert_eq!(spaces.pin_of("box", &terminal("t1"), &list), None);
+    }
+
+    /// A row dropped on another machine's workspace or row, or on a folder
+    /// that isn't one of its machine's workspaces, is pinned nowhere.
+    #[test]
+    fn dropping_on_another_machine_pins_nothing() {
+        let mut spaces = MachineSpaces::default();
+        spaces.add("wsl", "/srv/app");
+        spaces.add("box", "/srv/app");
+        assert!(!spaces.pin("wsl", terminal("t1"), ("box", Some("/srv/app"))));
+        assert!(!spaces.pin("wsl", terminal("t1"), ("box", None)));
+        assert!(!spaces.pin("wsl", terminal("t1"), ("wsl", Some("/srv/missing"))));
+        assert!(spaces.pins.is_empty());
+    }
+
+    /// Pins of rows the machine no longer lists go once its list is known,
+    /// each kind by its own list; while a list isn't known, they stay.
+    #[test]
+    fn pruning_drops_only_rows_a_known_list_lacks() {
+        let mut spaces = MachineSpaces::default();
+        spaces.add("wsl", "/srv/app");
+        spaces.add("box", "/srv/app");
+        spaces.pin("wsl", terminal("t1"), ("wsl", Some("/srv/app")));
+        spaces.pin("wsl", terminal("gone"), ("wsl", None));
+        spaces.pin("wsl", session("s1"), ("wsl", Some("/srv/app")));
+        spaces.pin("box", session("s9"), ("box", Some("/srv/app")));
+        // Not listed yet (disconnected): nothing goes.
+        assert!(!spaces.prune("wsl", None, None));
+        assert_eq!(spaces.pins.len(), 4);
+        // Its sessions known, its shells not: only shells stay as they are.
+        assert!(spaces.prune("wsl", Some(&[]), None));
+        assert!(!spaces.prune("wsl", Some(&[]), None));
+        assert_eq!(spaces.pins.len(), 3);
+        assert!(spaces.prune("wsl", None, Some(&["t1"])));
+        assert_eq!(
+            pins(&spaces),
+            [
+                ("wsl", &terminal("t1"), Some("/srv/app")),
+                ("box", &session("s9"), Some("/srv/app")),
+            ]
+        );
+    }
+
+    /// Removing a workspace drops the pins under it, and only those;
+    /// removing a machine drops all of its pins.
+    #[test]
+    fn removing_a_workspace_or_machine_drops_its_pins() {
+        let mut spaces = MachineSpaces::default();
+        spaces.add("wsl", "/srv/app");
+        spaces.add("wsl", "/srv/web");
+        spaces.add("box", "/srv/app");
+        spaces.pin("wsl", terminal("t1"), ("wsl", Some("/srv/app")));
+        spaces.pin("wsl", session("s1"), ("wsl", Some("/srv/web")));
+        spaces.pin("wsl", session("s2"), ("wsl", None));
+        spaces.pin("box", session("s9"), ("box", Some("/srv/app")));
+        assert!(spaces.remove("wsl", "/srv/app"));
+        assert_eq!(
+            pins(&spaces),
+            [
+                ("wsl", &session("s1"), Some("/srv/web")),
+                ("wsl", &session("s2"), None),
+                ("box", &session("s9"), Some("/srv/app")),
+            ]
+        );
+        assert!(spaces.forget_machines(|machine| machine == "wsl"));
+        assert_eq!(pins(&spaces), [("box", &session("s9"), Some("/srv/app"))]);
     }
 }
 
@@ -1898,6 +2233,186 @@ mod tests {
             "open-relay-terminal",
             "machine-workspace-terminal-0-0-0"
         ));
+    }
+
+    /// Drag the row `from` and drop it on the row `onto`, as a person does.
+    fn drag(cx: &mut VisualTestContext, from: &'static str, onto: &'static str) {
+        use gpui_kit::{Modifiers, MouseButton, point, px};
+
+        draw(cx);
+        let start = cx.debug_bounds(from).expect(from).center();
+        let end = cx.debug_bounds(onto).expect(onto).center();
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(
+            point(start.x + px(8.), start.y),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        cx.run_until_parked();
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        draw(cx);
+    }
+
+    /// What the saved state pins: (kind and id, root).
+    fn saved_pins(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<(super::MachineItem, Option<String>)> {
+        workspace.read_with(cx, |ws, cx| {
+            ws.snapshot(cx)
+                .machine_pins
+                .into_iter()
+                .map(|pin| (pin.item, pin.root))
+                .collect()
+        })
+    }
+
+    /// Nothing that changes where a session or shell runs was sent.
+    fn sent_nothing(received: &std::sync::mpsc::Receiver<serde_json::Value>) {
+        let kinds: Vec<_> = received
+            .try_iter()
+            .map(|message| message["type"].to_string())
+            .collect();
+        for kind in ["\"open\"", "\"attach\"", "\"close\"", "\"terminal_open\""] {
+            assert!(!kinds.iter().any(|sent| sent == kind), "{kind} sent");
+        }
+    }
+
+    /// A machine's shells, open in a pane or not, dragged onto one of its
+    /// workspaces list under it whatever folder they run in, and the saved
+    /// state carries it: restored, they list there again. Nothing is sent
+    /// to the machine. Once the machine lists its shells without one, that
+    /// one's pin goes; a shell open in a pane keeps its own.
+    #[gpui_kit::test]
+    fn dragging_a_terminal_onto_a_machine_workspace_lists_it_there(cx: &mut TestAppContext) {
+        use super::MachineItem::Terminal;
+
+        cx.executor().allow_parking();
+        let (workspace, mut cx, saved, _scratch, received) =
+            served_with(cx, "drag-terminal", Vec::new(), true);
+        cx.update(|_, cx| {
+            remote::set_terminal_list(
+                &saved.fingerprint,
+                shells(&[("shell", "/srv/other"), ("other", "/srv/other")]),
+                cx,
+            );
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx)
+            })
+        });
+        let _shell = show_shell(&workspace, &saved, "shell", &mut cx);
+        draw(&mut cx);
+        assert!(
+            cx.debug_bounds("machine-workspace-terminal-0-0-0")
+                .is_none()
+        );
+        drag(&mut cx, "open-relay-terminal", "machine-workspace-0-0");
+        assert!(drawn_inside(
+            &mut cx,
+            "open-relay-terminal",
+            "machine-workspace-terminal-0-0-0"
+        ));
+        drag(&mut cx, "detached-relay-terminal", "machine-workspace-0-0");
+        assert!(drawn_inside(
+            &mut cx,
+            "detached-relay-terminal",
+            "machine-workspace-terminal-0-0-1"
+        ));
+        let root = Some("/srv/app".to_string());
+        assert_eq!(
+            saved_pins(&workspace, &mut cx),
+            [
+                (Terminal("shell".into()), root.clone()),
+                (Terminal("other".into()), root.clone()),
+            ]
+        );
+        sent_nothing(&received);
+
+        // Restored from the saved state, they list there again.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                let state = ws.snapshot(cx);
+                ws.machine_spaces =
+                    super::MachineSpaces::restored(state.machine_workspaces, state.machine_pins);
+            })
+        });
+        draw(&mut cx);
+        assert!(drawn_inside(
+            &mut cx,
+            "detached-relay-terminal",
+            "machine-workspace-terminal-0-0-1"
+        ));
+
+        // As `Workspace::new` does; the test's workspace is built without it.
+        let _follow =
+            cx.update(|_, cx| workspace.update(cx, |_, cx| Workspace::follow_machine_removals(cx)));
+        cx.update(|_, cx| remote::set_terminal_list(&saved.fingerprint, Vec::new(), cx));
+        draw(&mut cx);
+        assert_eq!(
+            saved_pins(&workspace, &mut cx),
+            [(Terminal("shell".into()), root)]
+        );
+    }
+
+    /// A machine's session dragged onto one of its workspaces lists under
+    /// it; dragged back onto the machine, in the machine's own list again,
+    /// even one whose folder is inside the workspace. Nothing is sent to
+    /// the machine.
+    #[gpui_kit::test]
+    fn dragging_a_session_in_and_out_of_a_machine_workspace(cx: &mut TestAppContext) {
+        use super::MachineItem::Session;
+
+        let sessions = vec![
+            listed("away", Some("/srv/other")),
+            listed("inside", Some("/srv/app/src")),
+        ];
+        let (workspace, mut cx, saved, _scratch, received) = served(cx, "drag-session", sessions);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx)
+            })
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds("sidebar-remote-session-0-w0-1").is_none());
+        drag(
+            &mut cx,
+            "sidebar-remote-session-0-0",
+            "machine-workspace-0-0",
+        );
+        // Both under it now: the dragged one, in its server's order.
+        assert!(cx.debug_bounds("sidebar-remote-session-0-w0-1").is_some());
+        assert!(cx.debug_bounds("sidebar-remote-session-0-0").is_none());
+        let root = Some("/srv/app".to_string());
+        assert_eq!(
+            saved_pins(&workspace, &mut cx),
+            [(Session("away".into()), root)]
+        );
+
+        // The one inside by its folder, dragged onto the machine: flat.
+        drag(
+            &mut cx,
+            "sidebar-remote-session-0-w0-1",
+            "sidebar-machine-0",
+        );
+        assert!(cx.debug_bounds("sidebar-remote-session-0-0").is_some());
+        assert!(cx.debug_bounds("sidebar-remote-session-0-w0-1").is_none());
+        // The other, back onto the machine too: both flat.
+        drag(
+            &mut cx,
+            "sidebar-remote-session-0-w0-0",
+            "sidebar-machine-0",
+        );
+        assert!(cx.debug_bounds("sidebar-remote-session-0-1").is_some());
+        assert!(cx.debug_bounds("sidebar-remote-session-0-w0-0").is_none());
+        assert_eq!(
+            saved_pins(&workspace, &mut cx),
+            [
+                (Session("away".into()), None),
+                (Session("inside".into()), None)
+            ]
+        );
+        sent_nothing(&received);
     }
 
     /// A machine with no workspace of its own lists its shells as before:

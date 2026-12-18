@@ -604,6 +604,12 @@ impl Machine {
         self.sessions_listed
     }
 
+    /// Its sessions are as it listed them on this connection: connected,
+    /// and its list arrived (not one kept from before it was lost).
+    pub(crate) fn sessions_known(&self) -> bool {
+        self.state == State::Connected && self.listed
+    }
+
     pub(crate) fn assignment_runs_online(&self) -> bool {
         self.assignments_online() && self.runs_supported
     }

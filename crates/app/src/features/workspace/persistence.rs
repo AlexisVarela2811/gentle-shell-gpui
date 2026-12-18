@@ -358,6 +358,7 @@ impl Workspace {
                 .cloned()
                 .collect(),
             machine_workspaces: self.machine_spaces.list.clone(),
+            machine_pins: self.machine_spaces.pins.clone(),
         }
     }
 
