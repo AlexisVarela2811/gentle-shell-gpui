@@ -23,7 +23,9 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// `conversation.jsonl` in its folder, `ask` with a confirm dialog whose id
 /// is the command's `tag`, `run` and `settle` with a run's start and end,
 /// `say` with the user's prompt "Fix the titles", `name` with the session
-/// named "Auth fixes", `crash` by exiting with 3, `job` with a background job
+/// named "Auth fixes", `crash` by exiting with 3, `crash-with-stderr` by
+/// writing two stderr lines and exiting with 3, `warn` by writing two stderr
+/// lines, `job` with a background job
 /// that runs and `jobend` with that job done, `latestart` with an
 /// `agent_start` a second after it was written, `held-turn` answering at
 /// once and starting only when told, `slow-turn` answering after three
@@ -174,6 +176,8 @@ while IFS= read -r line; do
     *'"type":"say"'*) printf '{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"Fix the titles\\nmore"}]}}\n' ;;
     *'"type":"name"'*) printf '{"type":"session_info_changed","name":"Auth fixes"}\n' ;;
     *'"type":"crash"'*) exit 3 ;;
+    *'"type":"crash-with-stderr"'*) printf 'first stderr line\nsecond stderr line\n' >&2; exit 3 ;;
+    *'"type":"warn"'*) printf 'warn line one\nwarn line two\n' >&2 ;;
     *'"type":"prompt"'*) data='{"disposition":"handled"}' ;;
   esac
   printf '{"type":"response","id":"%s","command":"%s","success":true,"data":%s}\n' "$id" "$command" "$data"
@@ -2967,7 +2971,7 @@ fn a_tab_whose_replacement_snapshot_is_too_large_stops_with_the_reason() {
         .unwrap();
     follow(&|item| matches!(item, Incoming::Exited(_)));
     assert!(matches!(&seen[seen.len() - 2],
-        Incoming::Stderr(why) if why == "The other machine refused this session: session record exceeds the relay line limit."));
+        Incoming::Stderr(why) if why == "The server refused this session: session record exceeds the relay line limit."));
     assert!(!tab.following());
 }
 
@@ -5355,6 +5359,142 @@ fn the_list_says_what_each_agent_does_and_keeps_one_that_failed() {
             break;
         }
     }
+}
+
+#[test]
+fn a_stopped_agent_explains_its_exit_and_stderr_to_an_owner() {
+    let scratch = Scratch::new("stop-details");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    client
+        .send(&relay::request(
+            &session,
+            "1",
+            json!({"type": "crash-with-stderr"}),
+        ))
+        .unwrap();
+
+    // The attached client is detached with the exit code and the last stderr
+    // lines; the reason text is unchanged.
+    let (mut failed, mut detached) = (None, None);
+    while failed.is_none() || detached.is_none() {
+        let message = plain::first_message(&client, Duration::from_secs(10))
+            .unwrap_or_else(|| panic!("crash not seen: {failed:?}, {detached:?}"));
+        match message["type"].as_str() {
+            Some("sessions") if message["sessions"][0]["state"] == "error" => {
+                failed = Some(message["sessions"][0].clone());
+            }
+            Some("detached") if message["session"] == session.as_str() => {
+                detached = Some(message);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(failed.unwrap()["error"], "the agent exited with code 3");
+    let detached = detached.unwrap();
+    assert_eq!(detached["reason"], "the session's agent stopped");
+    assert_eq!(detached["exitCode"], 3);
+    assert_eq!(
+        detached["stderr"],
+        json!(["first stderr line", "second stderr line"])
+    );
+
+    // An owner at the local endpoint is refused the attach with the same
+    // details and the existing message text.
+    let owner = scratch.client();
+    owner.send(&relay::attach(&session)).unwrap();
+    let refused = next(&owner, "error");
+    assert_eq!(
+        refused["message"],
+        "that session's agent stopped: the agent exited with code 3"
+    );
+    assert_eq!(refused["exitCode"], 3);
+    assert_eq!(
+        refused["stderr"],
+        json!(["first stderr line", "second stderr line"])
+    );
+}
+
+#[test]
+fn a_restarted_or_woken_agent_does_not_leak_its_previous_stderr() {
+    // Restarted after a noisy crash: the new run starts with no old lines.
+    let scratch = Scratch::new("stop-restart");
+    let cwd = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", cwd.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    client
+        .send(&relay::request(
+            &session,
+            "1",
+            json!({"type": "crash-with-stderr"}),
+        ))
+        .unwrap();
+    listed_as(&client, "error");
+    client
+        .send(&relay::restart(&session, cwd.to_str().unwrap(), None, None))
+        .unwrap();
+    listed_as(&client, "idle");
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    client
+        .send(&relay::request(&session, "2", json!({"type": "crash"})))
+        .unwrap();
+    listed_as(&client, "error");
+    let owner = scratch.client();
+    owner.send(&relay::attach(&session)).unwrap();
+    let refused = next(&owner, "error");
+    assert_eq!(refused["exitCode"], 3);
+    assert!(refused.get("stderr").is_none(), "{refused}");
+
+    // Woken after writing stderr: the new run does not inherit those lines.
+    let scratch = Scratch::new("stop-wake");
+    let cwd = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o2", cwd.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    client
+        .send(&relay::request(&session, "3", json!({"type": "warn"})))
+        .unwrap();
+    next(&client, "response");
+    quiet();
+    hibernated(&client, &session);
+    client
+        .send(&relay::request(&session, "4", json!({"type": "other"})))
+        .unwrap();
+    next(&client, "response");
+    client
+        .send(&relay::request(&session, "5", json!({"type": "crash"})))
+        .unwrap();
+    listed_as(&client, "error");
+    let owner = scratch.client();
+    owner.send(&relay::attach(&session)).unwrap();
+    let refused = next(&owner, "error");
+    assert_eq!(refused["exitCode"], 3);
+    assert!(refused.get("stderr").is_none(), "{refused}");
 }
 
 /// The next `sessions`, its first entry once it matches `holds`.

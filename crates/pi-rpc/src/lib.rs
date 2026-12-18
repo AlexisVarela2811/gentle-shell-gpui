@@ -14,6 +14,7 @@ mod login;
 mod process;
 mod record;
 pub mod remote;
+mod stderr_tail;
 
 pub use home::{
     Homes, adopt_standalone_config, backend_homes, gentle_pi_root, launcher_config_path,
@@ -37,6 +38,7 @@ pub use launch::{
 };
 pub use process::process_cwd;
 pub use record::{Record, Response, UiMethod, UiRequest, parse_record};
+pub use stderr_tail::StderrTail;
 
 use anyhow::{Context as _, Result, anyhow};
 use serde_json::{Value, json};

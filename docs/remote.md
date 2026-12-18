@@ -307,6 +307,7 @@ sequenceDiagram
 - **Restarts.** A server saves its sessions (folder, title, conversation file) and starts them again when it starts: same id, the conversation resumed, marked "restored" until the agent runs again. What was running at the restart, and its open questions, are lost; tabs following the session reattach to it.
 - **Answers.** A question (confirm, select, input) goes to every client; the first fitting answer wins, from any client, and everyone sees it resolved.
 - **Activity.** A server's list says what each agent does: `working`, `waiting` (a question is open), `idle`, or `error` (it exited failing; the session stays listed with why until it is closed), and since when. The sidebar shows a spinner, an amber dot or a red dot; while the machine is unreachable its sessions read "last seen <time>", never as still working.
+- **When an agent stops.** Its tab shows the "gentle-shell stopped" card with its exit code (or `unknown` when it had none) and its last stderr lines (at most 12, each at most 240 characters); **Restart** attaches again, with a fresh snapshot, when the session is still listed. A client that may not run programs on that machine gets the exit code without the lines.
 - **Back-pressure.** A client more than 256 records behind is dropped; the others never wait for it.
 
 ### What a machine's connection goes through

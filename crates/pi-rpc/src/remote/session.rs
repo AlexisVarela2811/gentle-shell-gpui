@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use super::Connection;
 use super::relay as wire;
-use crate::{Incoming, Record, Response, UiAnswer, parse_record};
+use crate::{Incoming, Record, Response, StderrTail, UiAnswer, parse_record};
 
 /// The host's snapshot of the session: `messages` and `state` as
 /// `get_messages` and `get_state` give them. Its open questions follow as
@@ -30,13 +30,18 @@ pub const RECONNECTING: &str = "remote_reconnecting";
 /// brought the tab up to date without it.
 pub const RECORD_DROPPED: &str = "remote_record_dropped";
 
+/// The `detached` reason a host gives when a session's agent stopped on its
+/// own.
+const AGENT_STOPPED: &str = "the session's agent stopped";
+
 /// How many items a tab can have queued: many UI updates' worth (an update
 /// applies what arrived within a time budget), so a long turn's burst of
 /// tool events never fills it while the tab keeps reading. Only a tab that
 /// stopped reading reaches it, and then it is brought up to date with a
-/// fresh snapshot instead ([`RemoteSession::resync`]). Two slots beyond it
-/// stay for a diagnostic and an exit.
-const TAB_BACKLOG: usize = 4096;
+/// fresh snapshot instead ([`RemoteSession::resync`]). Beyond it stay slots
+/// for a stopped tab's stderr tail ([`crate::stderr_tail::MAX_LINES`] lines),
+/// its reason line and its exit.
+pub(super) const TAB_BACKLOG: usize = 4096;
 
 /// A host's session followed from this computer.
 pub struct RemoteSession {
@@ -57,6 +62,9 @@ struct Link {
     following: bool,
     /// Only forward session records once this attachment has its snapshot.
     snapshot: bool,
+    /// A snapshot has arrived since this connection first attached, even if
+    /// a later reattachment on it has not got one yet.
+    snapshotted: bool,
     history_paging: bool,
     /// A record was dropped and the tab has not been told: the next
     /// snapshot says so.
@@ -85,7 +93,8 @@ impl Link {
 impl RemoteSession {
     /// Follow the host's session `session`; the receiver gets what it sends.
     pub fn new(session: &str) -> (Arc<Self>, async_channel::Receiver<Incoming>) {
-        let (incoming, rx) = async_channel::bounded(TAB_BACKLOG + 2);
+        let (incoming, rx) =
+            async_channel::bounded(TAB_BACKLOG + 2 + crate::stderr_tail::MAX_LINES);
         let follower = Arc::new(Self {
             session: session.to_string(),
             state: Mutex::new(Link {
@@ -118,7 +127,9 @@ impl RemoteSession {
 
     /// Attach through `connection`: the host answers with a fresh snapshot.
     pub fn attach(&self, connection: Arc<Connection>) {
-        self.attach_locked(&mut self.state.lock().unwrap(), connection);
+        let mut link = self.state.lock().unwrap();
+        link.snapshotted = false;
+        self.attach_locked(&mut link, connection);
     }
 
     fn attach_locked(&self, link: &mut Link, connection: Arc<Connection>) {
@@ -160,6 +171,7 @@ impl RemoteSession {
         match kind {
             Some("snapshot") => {
                 link.snapshot = true;
+                link.snapshotted = true;
                 link.history_paging = message["historyPage"].is_object();
                 let attachment = link.attachment;
                 self.emit(
@@ -182,6 +194,24 @@ impl RemoteSession {
             }
             Some("error") => self.refused(&mut link, message),
             Some("detached") if link.stale => link.stale = false,
+            // An agent that stops before answering get_messages never sends
+            // a snapshot; its detach still explains the stop. After a
+            // reattach, a detach before the new snapshot may still belong
+            // to the previous attachment.
+            Some("detached")
+                if !link.snapshot
+                    && !link.snapshotted
+                    && message["reason"].as_str() == Some(AGENT_STOPPED) =>
+            {
+                let (exit_code, stderr) = stop_details(message);
+                let why = match exit_code {
+                    Some(code) => {
+                        format!("The session's agent stopped: the agent exited with code {code}.")
+                    }
+                    None => "The session's agent stopped.".to_string(),
+                };
+                self.end_with_details_locked(&mut link, why, exit_code, &stderr);
+            }
             // A detach names the session, not the attachment. Before the new
             // snapshot it may still belong to the previous attachment.
             _ if !link.snapshot => {}
@@ -239,9 +269,12 @@ impl RemoteSession {
                 }
                 return;
             }
-            self.end_locked(
+            let (exit_code, stderr) = stop_details(message);
+            self.end_with_details_locked(
                 link,
-                format!("The other machine refused this session: {reason}."),
+                format!("The server refused this session: {reason}."),
+                exit_code,
+                &stderr,
             );
             return;
         };
@@ -262,15 +295,29 @@ impl RemoteSession {
     }
 
     fn end_locked(&self, link: &mut Link, why: String) {
+        self.end_with_details_locked(link, why, None, &[]);
+    }
+
+    fn end_with_details_locked(
+        &self,
+        link: &mut Link,
+        why: String,
+        exit_code: Option<i32>,
+        stderr: &[String],
+    ) {
         if !link.following {
             return;
         }
         link.following = false;
         link.disconnect();
         // Every producer holds the link lock. Only these terminal items
-        // use the two reserved slots; neither can encounter a full queue.
+        // use the slots reserved beyond the backlog: at most `MAX_LINES`
+        // stderr lines, the reason and the exit.
+        for line in stderr {
+            let _ = self.incoming.try_send(Incoming::Stderr(line.clone()));
+        }
         let _ = self.incoming.try_send(Incoming::Stderr(why));
-        let _ = self.incoming.try_send(Incoming::Exited(None));
+        let _ = self.incoming.try_send(Incoming::Exited(exit_code));
         self.incoming.close();
     }
 
@@ -404,6 +451,21 @@ impl RemoteSession {
         self.notify_detach(&link);
         link.disconnect();
     }
+}
+
+/// The stopped agent's exit code and stderr lines a host message may carry,
+/// ignoring absent, wrongly typed and oversized values.
+fn stop_details(message: &Value) -> (Option<i32>, Vec<String>) {
+    let exit_code = message["exitCode"]
+        .as_i64()
+        .and_then(|code| i32::try_from(code).ok());
+    let mut tail = StderrTail::new();
+    for line in message["stderr"].as_array().into_iter().flatten() {
+        if let Some(line) = line.as_str() {
+            tail.push(line);
+        }
+    }
+    (exit_code, tail.lines())
 }
 
 fn is_dropped_warning(item: &Incoming) -> bool {
