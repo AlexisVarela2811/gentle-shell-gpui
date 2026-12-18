@@ -311,9 +311,31 @@ pub fn parse_distros(out: &str) -> Vec<Distro> {
         .collect()
 }
 
+/// The argv that runs a program (appended after it) inside a backend and
+/// kills it with its whole process group once `deadline` passes, rounded up
+/// to whole seconds: `timeout -s KILL <s>` (coreutils' runs the program in
+/// its own group and signals it all; busybox takes the same form). Ending
+/// the `wsl.exe` or command on this computer doesn't end what it started
+/// there.
+pub fn killed_after(deadline: std::time::Duration) -> [String; 4] {
+    let secs = deadline.as_secs() + u64::from(deadline.subsec_nanos() > 0);
+    ["timeout", "-s", "KILL", &secs.max(1).to_string()].map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backend_deadline_never_ends_before_this_computers() {
+        use std::time::Duration;
+        let secs = |deadline| killed_after(deadline)[3].clone();
+        assert_eq!(secs(Duration::from_secs(300)), "300");
+        assert_eq!(secs(Duration::from_millis(4_001)), "5");
+        // `timeout 0` would never kill.
+        assert_eq!(secs(Duration::from_millis(200)), "1");
+        assert_eq!(secs(Duration::ZERO), "1");
+    }
 
     /// A login shell whose rc attaches to the terminal (tmux, zellij or herdr
     /// auto-attach), found through `/dev/tty` or `[ -t 0 ]`, never returns

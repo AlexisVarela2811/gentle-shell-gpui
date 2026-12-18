@@ -68,7 +68,7 @@ fn git(cwd: &Folder, args: &[&str]) -> Option<String> {
 /// nothing because it's too big or too slow can be told from a folder that
 /// isn't one.
 fn read_here(cwd: &Folder, args: &[&str]) -> Result<(i32, String), Stop> {
-    let mut command = crate::features::backend::git(cwd, &[]);
+    let mut command = crate::features::backend::git_within(cwd, &[], READ_DEADLINE);
     command.args(args);
     let read = bounded::capture(&mut command, READ_DEADLINE, READ_LIMIT);
     match read {

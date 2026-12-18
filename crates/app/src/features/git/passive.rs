@@ -13,8 +13,8 @@ pub(super) fn passive_git(cwd: &Folder, args: &[&str]) -> Option<(i32, String)> 
         let out = super::on_machine(cwd, &[], args, None).ok()?;
         return (!out.truncated).then_some((out.code?, out.stdout));
     }
-    let mut command = crate::features::backend::git(cwd, &[]);
-    let (code, bytes) =
-        capture(command.args(args), Duration::from_secs(5), 16 * 1024 * 1024).ok()?;
+    const DEADLINE: Duration = Duration::from_secs(5);
+    let mut command = crate::features::backend::git_within(cwd, &[], DEADLINE);
+    let (code, bytes) = capture(command.args(args), DEADLINE, 16 * 1024 * 1024).ok()?;
     Some((code, String::from_utf8_lossy(&bytes).into_owned()))
 }
