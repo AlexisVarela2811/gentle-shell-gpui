@@ -1856,6 +1856,28 @@ test('releasing the mouse outside the transcript ends the drag before a resize',
   assert.equal(tx.scrollTop, 2200, 'restore the 300px gap after the resize');
 });
 
+test('a tap on transcript text dismisses the composer without disturbing selection or controls', async (t) => {
+  const { root } = conversationOf(t, { id: 'tap', state: 'idle', title: 'Tap', cwd: '/work/x' });
+  const tx = classed(root, 'tx')[0];
+  const field = byTag(classed(root, 'composer')[0], 'TEXTAREA')[0];
+  field.focus();
+  field.blur = () => { document.activeElement = null; };
+  const target = new Dom('p');
+  const selection = { isCollapsed: false };
+  document.getSelection = () => selection;
+  await tx.fire('click', { target });
+  assert.equal(document.activeElement, field, 'selecting text');
+  selection.isCollapsed = true;
+  await tx.fire('touchmove', { target });
+  await tx.fire('touchend', { target });
+  assert.equal(document.activeElement, field, 'scrolling');
+  const link = { closest: (selector) => selector.includes('a') ? link : null };
+  await tx.fire('click', { target: link });
+  assert.equal(document.activeElement, field, 'link');
+  await tx.fire('click', { target });
+  assert.equal(document.activeElement, null, 'plain text');
+});
+
 test('one action in the composer: Stop while the agent works and nothing is typed, Send otherwise', async (t) => {
   const { root, stream } = conversationOf(t, { id: 's1', state: 'working', title: 'Busy', cwd: '/work/x' });
   stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });

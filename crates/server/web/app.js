@@ -1599,6 +1599,14 @@ export function conversation(machineId, sessionId) {
       } else if (up) dragging = false;
     }, { passive: true });
   }
+  // Wait for a completed tap, not touchstart: a pan or long press is not
+  // a request to dismiss the keyboard. Leave controls and selections alone.
+  tx.addEventListener('click', (e) => {
+    if (document.activeElement !== input || e.defaultPrevented) return;
+    if (e.target.closest('a, button, input, textarea, select, label, summary, [role="button"], [contenteditable], [tabindex]')) return;
+    if (document.getSelection()?.isCollapsed === false) return;
+    input.blur();
+  });
   tx.addEventListener('scroll', () => {
     const settling = Date.now() - resizedAt < 500 && !dragging && touchedAt < resizedAt;
     if (tx.clientHeight !== height || settling) return hold();
