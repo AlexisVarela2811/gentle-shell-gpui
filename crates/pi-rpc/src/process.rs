@@ -67,6 +67,45 @@ fn cwd(_: u32) -> Option<PathBuf> {
     None
 }
 
+/// Whether Windows' RedirectionGuard is on for this process
+/// (`ProcessRedirectionTrustPolicy`, `EnforceRedirectionTrust`). It is
+/// inherited: Inno Setup 6.7 turns it on for Setup unless the script says
+/// otherwise, a per-user Setup passes it on to the app it starts at the end,
+/// and the app to the server it starts and to every agent and tool in it
+/// (as do other programs, a terminal started by its installer, PowerToys'
+/// Command Palette). Such a process can't follow a junction or a symbolic
+/// link a standard user made (error 448, "untrusted mount point"), which is
+/// how pnpm lays out the self-contained install's `versions\<id>\node_modules`:
+/// its launcher then finds no `gentle-pi` and says there is no active Gentle
+/// Shell version. No process can turn it off for itself or for the ones it
+/// starts. Always `false` elsewhere, and on a Windows too old to know the
+/// policy.
+pub fn redirection_guard() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, GetProcessMitigationPolicy, ProcessRedirectionTrustPolicy,
+        };
+        // PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY is one DWORD of flags:
+        // EnforceRedirectionTrust is bit 0, AuditRedirectionTrust (it only
+        // logs) bit 1.
+        let mut flags = 0u32;
+        // SAFETY: the pseudo handle of this process needs no closing, and
+        // the buffer is `flags`, with its size.
+        let read = unsafe {
+            GetProcessMitigationPolicy(
+                GetCurrentProcess(),
+                ProcessRedirectionTrustPolicy,
+                (&raw mut flags).cast(),
+                size_of::<u32>(),
+            )
+        };
+        read.is_ok() && flags & 1 != 0
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use std::io::{BufRead as _, BufReader};

@@ -192,6 +192,7 @@ impl NativeView {
         // Runs before the page's own scripts (a device panel names its device).
         .with_initialization_script(script.unwrap_or_default())
         .with_background_color(background)
+        .with_bounds(start_rect())
         .with_visible(false);
         let builder = super::relay(builder, relays);
         let webview = match sandbox {
@@ -274,6 +275,18 @@ impl NativeView {
     }
 }
 
+/// Where a view starts, until the first `place`. It must be in physical
+/// pixels: wry turns a start in logical pixels (its default) into physical
+/// ones with a scale it derives from the X screen's size in millimeters,
+/// which is infinite when the screen reports none (seen with several
+/// monitors and an xrandr-scaled panel), and `dpi` panics on it (#1341).
+fn start_rect() -> wry::Rect {
+    wry::Rect {
+        position: wry::dpi::PhysicalPosition::new(0, 0).into(),
+        size: wry::dpi::PhysicalSize::new(1u32, 1u32).into(),
+    }
+}
+
 fn x11_rect(bounds: Bounds<Pixels>, scale: f32) -> wry::Rect {
     let x = bounds.origin.x.as_f32();
     let y = bounds.origin.y.as_f32();
@@ -328,6 +341,21 @@ fn surface_png(surface: gtk::cairo::Surface) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
     use gpui_kit::{point, px, size};
+
+    #[test]
+    fn start_survives_a_screen_without_physical_size() {
+        // wry's scale for an X screen that reports 0 mm wide.
+        let scale = f64::INFINITY;
+        let rect = start_rect();
+        assert_eq!(
+            rect.position.to_physical::<f64>(scale),
+            wry::dpi::PhysicalPosition::new(0., 0.)
+        );
+        assert_eq!(
+            rect.size.to_physical::<u32>(scale),
+            wry::dpi::PhysicalSize::new(1, 1)
+        );
+    }
 
     #[test]
     fn x11_placement_matches_gpui_physical_edges() {

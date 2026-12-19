@@ -447,6 +447,11 @@ pub fn hello(terminals: bool) -> Value {
         hello["terminalSessions"] = json!(true);
     }
     hello["os"] = json!(std::env::consts::OS);
+    // Its agents inherit it and can't follow pnpm's junctions
+    // (plain::redirection_guarded): the app starts one without it.
+    if pi_rpc::redirection_guard() {
+        hello["redirectionGuard"] = json!(true);
+    }
     hello
 }
 

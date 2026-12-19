@@ -311,9 +311,101 @@ pub fn parse_distros(out: &str) -> Vec<Distro> {
         .collect()
 }
 
+/// The argv that runs a program (appended after it) inside a backend and
+/// kills it once `deadline` passes, rounded up to whole seconds, through the
+/// backend's `timeout -s KILL <s>` (coreutils' also signals the program's
+/// process group; busybox takes the same form). Ending the `wsl.exe` or
+/// command on this computer doesn't end what it started there. Only `sh` is required, as for every backend run: a
+/// backend without `timeout` runs the program as before, still stopped on
+/// this computer's side at the same deadline.
+pub fn killed_after(deadline: std::time::Duration) -> [String; 4] {
+    let secs = deadline.as_secs() + u64::from(deadline.subsec_nanos() > 0);
+    [
+        "sh",
+        "-c",
+        r#"if command -v timeout >/dev/null 2>&1; then exec timeout -s KILL "$0" "$@"; fi; exec "$@""#,
+        &secs.max(1).to_string(),
+    ]
+    .map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backend_deadline_never_ends_before_this_computers() {
+        use std::time::Duration;
+        let secs = |deadline| killed_after(deadline)[3].clone();
+        assert_eq!(secs(Duration::from_secs(300)), "300");
+        assert_eq!(secs(Duration::from_millis(4_001)), "5");
+        // `timeout 0` would never kill.
+        assert_eq!(secs(Duration::from_millis(200)), "1");
+        assert_eq!(secs(Duration::ZERO), "1");
+    }
+
+    /// The program runs with its arguments as they are, is killed at the
+    /// deadline where `timeout` exists, and still runs where it doesn't.
+    #[cfg(unix)]
+    #[test]
+    fn a_backend_run_is_killed_at_its_deadline_and_runs_without_timeout() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        let run = |path: &str, deadline, program: &[&str]| {
+            Command::new("/bin/sh")
+                .args(["-c", r#"exec "$@""#, "sh"])
+                .args(killed_after(deadline))
+                .args(program)
+                .env("PATH", path)
+                .output()
+                .unwrap()
+        };
+        let path = std::env::var("PATH").unwrap();
+        let out = run(
+            &path,
+            Duration::from_secs(5),
+            &["/usr/bin/printf", "%s|%s", "a b", "$HOME"],
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "a b|$HOME");
+        assert!(out.status.success());
+
+        if Command::new("sh")
+            .args(["-c", "command -v timeout"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+        {
+            // The program itself (git, in a backend) is killed at the
+            // deadline. Nothing holds the output, so only that is timed.
+            let started = Instant::now();
+            let status = Command::new("/bin/sh")
+                .args(["-c", r#"exec "$@""#, "sh"])
+                .args(killed_after(Duration::from_secs(1)))
+                .args(["sleep", "30"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(!status.success());
+            assert!(started.elapsed() < Duration::from_secs(10));
+        }
+
+        // A PATH with `sh` but no `timeout`.
+        let dir = std::env::temp_dir().join(format!("gsg-no-timeout-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_file(dir.join("sh"));
+        std::os::unix::fs::symlink("/bin/sh", dir.join("sh")).unwrap();
+        let out = run(
+            dir.to_str().unwrap(),
+            Duration::from_secs(5),
+            &["/usr/bin/printf", "ran"],
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ran");
+    }
 
     /// A login shell whose rc attaches to the terminal (tmux, zellij or herdr
     /// auto-attach), found through `/dev/tty` or `[ -t 0 ]`, never returns
