@@ -3963,7 +3963,11 @@ export function fitKeyboard(win = globalThis.window) {
       // innerHeight, which pinch zoom never changes.
       if (win.innerHeight) full.set(width, win.innerHeight);
     } else {
-      const page = full.get(width) ?? 0;
+      // Rotated with the keyboard open, or hidden by an iPad's keyboard key
+      // with the field still focused, the page may never have been seen
+      // unfocused at this width: its own height is the floor (an iPad's page
+      // keeps it with the keyboard up).
+      const page = Math.max(full.get(width) ?? 0, win.innerHeight || 0);
       const drop = page - vv.height;
       const entry = saved[width];
       if (drop > 150) {

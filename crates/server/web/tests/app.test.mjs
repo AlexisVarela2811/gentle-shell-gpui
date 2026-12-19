@@ -290,7 +290,7 @@ test('fixed sheet backdrops and dialogs fit the same visible area as the compose
   assert.match(rule('.sheet'), /padding-bottom: env\(safe-area-inset-bottom\)/);
 });
 
-function phoneViewport(standalone, localStorage) {
+function phoneViewport(standalone, localStorage, userAgent = 'iPhone') {
   // One listener table per target: a window scroll is not a viewport scroll.
   const handlers = { vv: {}, doc: {}, win: {} };
   const on = (target) => (name, fn) => { handlers[target][name] = fn; };
@@ -302,7 +302,7 @@ function phoneViewport(standalone, localStorage) {
   const vv = { height: 852, scale: 1, addEventListener: on('vv') };
   const doc = { documentElement: root, addEventListener: on('doc') };
   const scrolls = [];
-  const win = { document: doc, navigator: { standalone, userAgent: 'iPhone' }, innerWidth: 393, innerHeight: 852,
+  const win = { document: doc, navigator: { standalone, userAgent }, innerWidth: 393, innerHeight: 852,
     visualViewport: vv, addEventListener: on('win'), localStorage, scrollY: 0,
     scrollTo: (x, y) => { scrolls.push([x, y]); win.scrollY = y; } };
   app.fitKeyboard(win);
@@ -365,6 +365,33 @@ test('after a rotation the keyboard WebKit reports is not learned, nor beats a r
   dismiss(env);
   keyboard(env, 420);
   assert.equal(env.height(), '420px', 'a taller keyboard still fits above it');
+});
+
+// Seen on an iPad (it reports a Mac user agent): its page keeps 768 px with
+// the keyboard and vv reports the keyboard truthfully (360), but rotated
+// with the keyboard open the page was never seen unfocused in landscape, and
+// its keyboard key hides the keyboard without blurring the field.
+test('an iPad keeps the composer above a keyboard it rotated with', () => {
+  const env = phoneViewport(true, memory(), 'Macintosh');
+  Object.assign(env.win, { innerWidth: 768, innerHeight: 1024 });
+  env.vv.height = 1024;
+  env.fire('resize');
+  env.doc.activeElement = { tagName: 'TEXTAREA' };
+  env.fire('focusin');
+  env.vv.height = 704;
+  env.fire('resize');
+  assert.equal(env.height(), '704px');
+  Object.assign(env.win, { innerWidth: 1024, innerHeight: 768 });
+  env.vv.height = 360;
+  env.fire('orientationchange');
+  env.fire('resize');
+  assert.equal(env.height(), '360px', 'landscape, never seen unfocused');
+  env.vv.height = 768;
+  env.fire('resize');
+  assert.equal(env.height(), undefined, 'keyboard hidden, field still focused');
+  env.vv.height = 360;
+  env.fire('resize');
+  assert.equal(env.height(), '360px');
 });
 
 test('a Home Screen iPhone remembers the keyboard across launches', () => {
