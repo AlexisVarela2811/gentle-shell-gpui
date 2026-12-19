@@ -519,3 +519,48 @@ fn the_tree_switch_keeps_open_here_in_the_panel_at_any_zoom(cx: &mut TestAppCont
         assert!(bounds("explorer-crumbs", cx).right() <= switch.left());
     }
 }
+
+/// Picking, a folder that couldn't be listed is never chosen: neither its
+/// main action (Pick) nor ⌘↵ chooses it, and the reason stays shown. A
+/// folder listed empty is chosen as any other.
+#[gpui_kit::test]
+fn picking_never_chooses_a_folder_that_couldnt_be_listed(cx: &mut TestAppContext) {
+    let root = temp("pick-missing");
+    let missing = root.0.join("gone");
+    let empty = root.0.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    init(cx);
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        ExplorerView::new(missing.clone(), Vec::new(), Backend::Local, window, cx).picking()
+    });
+    cx.run_until_parked();
+    let picked = Rc::new(RefCell::new(Vec::new()));
+    let seen = picked.clone();
+    let _subscription = cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, event: &ExplorerEvent, _| {
+            if let ExplorerEvent::Pick(folder) = event {
+                seen.borrow_mut().push(folder.clone());
+            }
+        })
+    });
+    let choose = |cx: &mut VisualTestContext| {
+        let pick = bounds("explorer-pick", cx).center();
+        cx.simulate_click(pick, gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+        view.update(cx, |this, cx| this.open_agent(cx));
+        cx.run_until_parked();
+    };
+
+    assert!(view.read_with(cx, |this, _| this.error.is_some()));
+    choose(cx);
+    assert!(
+        picked.borrow().is_empty(),
+        "a folder that failed was picked"
+    );
+    assert!(view.read_with(cx, |this, _| this.error.is_some()));
+
+    load(&view, empty.clone(), cx);
+    cx.run_until_parked();
+    choose(cx);
+    assert_eq!(*picked.borrow(), [empty.clone(), empty]);
+}

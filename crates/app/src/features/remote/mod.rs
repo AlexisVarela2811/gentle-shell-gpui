@@ -59,11 +59,11 @@ pub(crate) use machines::{
     take_bot_delete_refusal, terminal_ended, terminal_machine, terminal_target,
 };
 pub use machines::{
-    Machine, State as MachineState, add as add_machine, asleep, browse, close as close_session,
-    engram_folder, engram_machines, files_folder, follow, is_server, make_host, offers_close_undo,
-    offers_engram, offers_exec, offers_files, open_session, opening as opening_session,
-    remove as remove_machine, rename as rename_machine, serves, session_cwd, session_folder,
-    start_here, terminal_folder, this_machine,
+    Machine, NOT_CONNECTED, State as MachineState, add as add_machine, asleep, browse,
+    close as close_session, engram_folder, engram_machines, files_folder, follow, is_server,
+    make_host, offers_close_undo, offers_engram, offers_exec, offers_files, open_session,
+    opening as opening_session, remove as remove_machine, rename as rename_machine, serves,
+    session_cwd, session_folder, start_here, terminal_folder, this_machine,
 };
 #[cfg(test)]
 pub(crate) use machines::{reconnect, serve_machine};

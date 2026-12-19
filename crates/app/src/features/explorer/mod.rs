@@ -567,12 +567,21 @@ impl ExplorerView {
 
     fn open_agent(&mut self, cx: &mut Context<Self>) {
         if let Some(target) = self.target() {
+            if self.pick && !self.pickable(&target) {
+                return;
+            }
             cx.emit(if self.pick {
                 ExplorerEvent::Pick(target)
             } else {
                 ExplorerEvent::OpenAgent(target)
             });
         }
+    }
+
+    /// Picking, `target` can be chosen: not the folder shown when it
+    /// couldn't be listed (its reason stays shown); one listed empty can.
+    fn pickable(&self, target: &Path) -> bool {
+        self.error.is_none() || target != self.dir
     }
 
     /// A terminal opens on this computer only: none for a remote machine,
@@ -1138,7 +1147,9 @@ impl Render for ExplorerView {
                             })
                             .tooltip(open_tip)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if !this.dir.as_os_str().is_empty() {
+                                if !this.dir.as_os_str().is_empty()
+                                    && (!this.pick || this.pickable(&this.dir))
+                                {
                                     cx.emit(if this.pick {
                                         ExplorerEvent::Pick(this.dir.clone())
                                     } else {

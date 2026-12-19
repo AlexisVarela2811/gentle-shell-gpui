@@ -61,9 +61,13 @@ pub(in super::super) struct MachineSpaces {
     /// Where the machines' sessions and shells were dragged.
     pub pins: Vec<SavedMachinePin>,
     rename: Option<Rename>,
-    /// The folder each shell opened here started in, by its machine and
-    /// id: where it lists until its machine lists it.
+    /// Where each shell open here was last known to run, by its machine
+    /// and id: the folder it was opened in until its machine lists it, then
+    /// the one it last listed, kept while that list is gone (the machine
+    /// away).
     opened_in: HashMap<(String, String), String>,
+    /// The workspace (machine and root) whose `+` menu was opened last.
+    add_menu: Option<(String, String)>,
 }
 
 /// The inline name field of a machine workspace being renamed.
@@ -84,6 +88,9 @@ pub(in super::super) enum Added {
     /// Not an absolute folder (a literal `~`, a relative path): nothing.
     Refused,
 }
+
+/// The key of a machine workspace's `+` menu.
+const ADD_MENU: &str = "machine-workspace-add-menu";
 
 /// Folders on another machine compare with their case, whatever its system
 /// (as its own list of sessions shows them).
@@ -126,6 +133,13 @@ impl MachineSpaces {
         alive: impl Fn(&str, &str) -> bool,
     ) {
         self.opened_in.retain(|(machine, id), _| alive(machine, id));
+        self.opened_in
+            .insert((machine.to_owned(), id.to_owned()), cwd.to_owned());
+    }
+
+    /// Shell `id` of `machine` was listed running in `cwd`: it lists there
+    /// until its machine lists it elsewhere, even while that list is gone.
+    pub fn listed_in(&mut self, machine: &str, id: &str, cwd: &str) {
         self.opened_in
             .insert((machine.to_owned(), id.to_owned()), cwd.to_owned());
     }
@@ -472,9 +486,7 @@ impl Workspace {
         else {
             return;
         };
-        if let Err(why) = remote::open_session(machine, &root, cx) {
-            window.push_notification(Notification::warning(why), cx);
-        }
+        start_agent(machine, &root, window, cx);
     }
 
     /// Follow Remote access for machines removed from the list, to forget
@@ -494,19 +506,36 @@ impl Workspace {
         let mut changed = self
             .machine_spaces
             .forget_machines(|machine| state.forgot_machine(machine));
+        let open: Vec<(&str, &str)> = self
+            .panes
+            .values()
+            .filter_map(|entry| entry.terminal_view()?.read(cx).relay_terminal())
+            .collect();
+        // Where each open shell was last listed, for while its machine's
+        // list is gone.
+        for machine in state.machines() {
+            let fingerprint = machine.saved.fingerprint.as_str();
+            for info in machine.terminals.iter().flatten() {
+                let shown = open
+                    .iter()
+                    .any(|(owner, id)| *owner == fingerprint && *id == info.terminal);
+                if shown && !info.cwd.is_empty() {
+                    self.machine_spaces
+                        .listed_in(fingerprint, &info.terminal, &info.cwd);
+                }
+            }
+        }
         if !self.machine_spaces.pins.is_empty() {
-            let open: Vec<(&str, &str)> = self
-                .panes
-                .values()
-                .filter_map(|entry| entry.terminal_view()?.read(cx).relay_terminal())
-                .collect();
             for machine in state.machines() {
                 let fingerprint = machine.saved.fingerprint.as_str();
+                // A session closed with undo is hidden, not gone: it may
+                // come back, and its pin with it.
                 let sessions: Option<Vec<&str>> = machine.sessions_known().then(|| {
                     machine
                         .sessions
                         .iter()
                         .map(|info| info.id.as_str())
+                        .chain(machine.closed_sessions())
                         .collect()
                 });
                 // Like its sessions: only a list from this connection, never
@@ -705,7 +734,10 @@ impl Workspace {
                     || space.name.to_lowercase().contains(query)
             })
             .map(|(w, (space, inside))| {
-                self.machine_space_row(ix, w, saved, space, inside, connected, cx)
+                // While searching, a workspace shows what matches in it,
+                // folded or not; its saved fold comes back after.
+                let open = space.sidebar_expanded || !query.is_empty();
+                self.machine_space_row(ix, w, saved, space, inside, (connected, open), cx)
             })
             .collect();
         (rows, flat)
@@ -835,7 +867,7 @@ impl Workspace {
     /// connected a `+` that opens its menu
     /// ([`Self::open_machine_space_add_menu`]). A click folds it; a right
     /// click opens its menu ([`space_menu`]). Its sessions, then its shells,
-    /// follow, unless folded.
+    /// follow, unless folded (`open`).
     #[allow(clippy::too_many_arguments)]
     fn machine_space_row(
         &self,
@@ -844,10 +876,9 @@ impl Workspace {
         saved: &SavedMachine,
         space: SavedMachineWorkspace,
         inside: MachineList,
-        connected: bool,
+        (connected, open): (bool, bool),
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let open = space.sidebar_expanded;
         let renaming = self
             .machine_spaces
             .rename
@@ -934,6 +965,9 @@ impl Workspace {
             .when(connected, |d| {
                 let new_label = language::text(cx, "workspace.sidebar.new_agent_or_terminal");
                 let tip = new_label.clone();
+                let menu_open = self.menu_open(ADD_MENU)
+                    && self.machine_spaces.add_menu.as_ref()
+                        == Some(&(machine.clone(), root.clone()));
                 let (machine, root) = (machine.clone(), root.clone());
                 d.child(
                     h_flex()
@@ -942,6 +976,7 @@ impl Workspace {
                         )))
                         .role(Role::Button)
                         .aria_label(new_label)
+                        .aria_expanded(menu_open)
                         .debug_selector(move || format!("machine-workspace-new-session-{ix}-{w}"))
                         .flex_none()
                         .size(rems(22. / 16.))
@@ -1068,11 +1103,8 @@ impl Workspace {
             (machine.to_owned(), root.to_owned()),
             (machine.to_owned(), root.to_owned()),
         );
-        let agent: AddMenuAction = Rc::new(move |_, window, cx| {
-            if let Err(why) = remote::open_session(&agent_at.0, &agent_at.1, cx) {
-                window.push_notification(Notification::warning(why), cx);
-            }
-        });
+        let agent: AddMenuAction =
+            Rc::new(move |_, window, cx| start_agent(&agent_at.0, &agent_at.1, window, cx));
         let terminal = can_terminal.then(|| -> AddMenuAction {
             Rc::new(move |this, window, cx| {
                 let (rows, cols) = INITIAL_GRID;
@@ -1092,7 +1124,8 @@ impl Workspace {
             terminal,
             resume,
         };
-        self.open_add_menu("machine-workspace-add-menu", position, actions, window, cx);
+        self.open_add_menu(ADD_MENU, position, actions, window, cx);
+        self.machine_spaces.add_menu = Some((machine.to_owned(), root.to_owned()));
     }
 
     /// Of `machine`'s sessions listed under its workspace at `root`, the
@@ -1199,11 +1232,9 @@ impl Workspace {
                 }
                 // What starts something on the machine waits for it.
                 _ if !connected => return None,
-                SpaceMenuItem::NewAgentTab => Rc::new(move |_, window, cx| {
-                    if let Err(why) = remote::open_session(&machine, &root, cx) {
-                        window.push_notification(Notification::warning(why), cx);
-                    }
-                }),
+                SpaceMenuItem::NewAgentTab => {
+                    Rc::new(move |_, window, cx| start_agent(&machine, &root, window, cx))
+                }
                 SpaceMenuItem::NewTerminalTab => Rc::new(move |this, window, cx| {
                     let (rows, cols) = INITIAL_GRID;
                     let start = StartTerminal::Open {
@@ -1327,6 +1358,32 @@ impl Workspace {
             .child(Input::new(&rename.input).appearance(false).xsmall())
             .into_any_element()
     }
+}
+
+/// Start an agent in `folder` on `machine`, warning why not.
+fn start_agent(machine: &str, folder: &str, window: &mut Window, cx: &mut App) {
+    if let Err(why) = remote::open_session(machine, folder, cx) {
+        let why = open_failure(machine, why, cx);
+        window.push_notification(Notification::warning(why), cx);
+    }
+}
+
+/// What a warning says when an agent can't be started on `machine` for
+/// `why`: a machine not connected now in the interface's language; what
+/// its relay said, as it said it.
+fn open_failure(machine: &str, why: String, cx: &App) -> String {
+    if why != remote::NOT_CONNECTED {
+        return why;
+    }
+    let name = remote::get(cx)
+        .and_then(|state| {
+            state
+                .machines()
+                .iter()
+                .find(|entry| entry.saved.fingerprint == machine)
+        })
+        .map_or_else(|| machine.to_owned(), |entry| entry.saved.name.clone());
+    language::text(cx, "workspace.machines.not_connected").replace("{}", &name)
 }
 
 #[cfg(test)]
@@ -1673,6 +1730,21 @@ mod tests {
         sessions: Vec<SessionInfo>,
         terminals: bool,
     ) -> Served {
+        let offers: &[&str] = if terminals {
+            &["terminalSessions"]
+        } else {
+            &[]
+        };
+        served_offering(cx, name, sessions, offers)
+    }
+
+    /// [`served`], `box`'s `hello` saying `true` for each of `offers`.
+    fn served_offering(
+        cx: &mut TestAppContext,
+        name: &str,
+        sessions: Vec<SessionInfo>,
+        offers: &[&str],
+    ) -> Served {
         use std::io::BufRead as _;
 
         let scratch = Scratch(std::env::temp_dir().join(format!(
@@ -1698,8 +1770,8 @@ mod tests {
         });
         let saved = SavedMachine::over_ssh(&SshAddress::parse("ssh://me@box").unwrap());
         let mut hello = pi_rpc::remote::plain::hello();
-        if terminals {
-            hello["terminalSessions"] = true.into();
+        for offer in offers {
+            hello[*offer] = true.into();
         }
         let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
         cx.update(|_, cx| {
@@ -1731,6 +1803,28 @@ mod tests {
                 .unwrap_or_else(|_| panic!("no {kind} was sent"));
             if message["type"] == kind {
                 return (message, before);
+            }
+            before.push(message);
+        }
+    }
+
+    /// What `box` was sent before now: a `browse` of a marker is sent last
+    /// on the same connection, and everything up to it is read, so nothing
+    /// sent before is still on its way.
+    fn sent_until_now(
+        machine: &str,
+        received: &std::sync::mpsc::Receiver<serde_json::Value>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<serde_json::Value> {
+        let marker = "/sent-until-now";
+        cx.update(|_, cx| remote::browse(machine, marker, cx))
+            .unwrap();
+        let mut before = Vec::new();
+        loop {
+            let (message, earlier) = sent(received, "browse");
+            before.extend(earlier);
+            if message["path"] == marker {
+                return before;
             }
             before.push(message);
         }
@@ -1783,7 +1877,9 @@ mod tests {
         });
         draw(&mut cx);
         assert!(
-            received.try_iter().all(|message| message["type"] != "open"),
+            sent_until_now(&saved.fingerprint, &received, &mut cx)
+                .iter()
+                .all(|message| message["type"] != "open"),
             "picking an added folder started another agent"
         );
         assert_eq!(
@@ -1975,7 +2071,7 @@ mod tests {
             assert!(ws.overlay.is_none());
             assert!(ws.machine_spaces.list.is_empty(), "Delete wasn't third");
         });
-        sent_nothing(&received);
+        sent_nothing(&saved.fingerprint, &received, &mut cx);
     }
 
     /// New agent tab starts a session in the workspace's folder there.
@@ -2071,7 +2167,7 @@ mod tests {
         assert!(saved_pins(&workspace, &mut cx).is_empty());
         assert!(workspace.read_with(&cx, |ws, _| ws.save_task.is_some()));
         assert!(cx.debug_bounds("sidebar-remote-session-0-0").is_some());
-        sent_nothing(&received);
+        sent_nothing(&saved.fingerprint, &received, &mut cx);
     }
 
     /// Badge… opens the local badge picker for the machine workspace: the
@@ -2624,10 +2720,15 @@ mod tests {
         })
     }
 
-    /// Nothing that changes where a session or shell runs was sent.
-    fn sent_nothing(received: &std::sync::mpsc::Receiver<serde_json::Value>) {
-        let kinds: Vec<_> = received
-            .try_iter()
+    /// Nothing that changes where a session or shell runs was sent to
+    /// `machine`.
+    fn sent_nothing(
+        machine: &str,
+        received: &std::sync::mpsc::Receiver<serde_json::Value>,
+        cx: &mut VisualTestContext,
+    ) {
+        let kinds: Vec<_> = sent_until_now(machine, received, cx)
+            .iter()
             .map(|message| message["type"].to_string())
             .collect();
         for kind in ["\"open\"", "\"attach\"", "\"close\"", "\"terminal_open\""] {
@@ -2683,7 +2784,7 @@ mod tests {
                 (Terminal("other".into()), root.clone()),
             ]
         );
-        sent_nothing(&received);
+        sent_nothing(&saved.fingerprint, &received, &mut cx);
 
         // Restored from the saved state, they list there again.
         cx.update(|_, cx| {
@@ -2768,7 +2869,7 @@ mod tests {
                 (Session("inside".into()), None)
             ]
         );
-        sent_nothing(&received);
+        sent_nothing(&saved.fingerprint, &received, &mut cx);
     }
 
     /// A machine with no workspace of its own lists its shells as before:
@@ -2801,5 +2902,188 @@ mod tests {
             cx.debug_bounds("machine-workspace-terminal-0-0-0")
                 .is_none()
         );
+    }
+
+    /// While searching, a folded workspace holding a match unfolds to show
+    /// it; once the search is cleared, it is folded again, as saved.
+    #[gpui_kit::test]
+    fn searching_shows_a_match_inside_a_folded_workspace(cx: &mut TestAppContext) {
+        let sessions = vec![listed("inside", Some("/srv/app/src"))];
+        let (workspace, mut cx, saved, _scratch, _received) = served(cx, "search-folded", sessions);
+        let search = |query: &'static str, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.tab_search
+                        .update(cx, |state, cx| state.set_value(query, window, cx))
+                })
+            });
+            draw(cx);
+        };
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx);
+                ws.toggle_machine_space(&saved.fingerprint, "/srv/app", cx);
+            })
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds("sidebar-remote-session-0-w0-0").is_none());
+        search("insi", &mut cx);
+        assert!(cx.debug_bounds("sidebar-remote-session-0-w0-0").is_some());
+        search("", &mut cx);
+        assert!(cx.debug_bounds("sidebar-remote-session-0-w0-0").is_none());
+        let folded = workspace.read_with(&cx, |ws, cx| {
+            ws.snapshot(cx)
+                .machine_workspaces
+                .iter()
+                .all(|space| !space.sidebar_expanded)
+        });
+        assert!(folded, "searching changed the saved fold");
+    }
+
+    /// A shell lists where its machine last listed it, even once that list
+    /// is gone with the connection: not back where it was opened.
+    #[gpui_kit::test]
+    fn a_terminal_stays_where_its_machine_last_listed_it(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (workspace, mut cx, saved, _scratch, _received) =
+            served_with(cx, "terminals-moved", Vec::new(), true);
+        // As `Workspace::new` does; the test's workspace is built without it.
+        let _follow =
+            cx.update(|_, cx| workspace.update(cx, |_, cx| Workspace::follow_machine_removals(cx)));
+        let machine = saved.fingerprint.clone();
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&machine, "/srv/app", cx);
+                ws.add_machine_space(&machine, "/srv/web", cx);
+                ws.machine_spaces
+                    .opened(&machine, "shell", "/srv/app", |_, _| true);
+            })
+        });
+        let _shell = show_shell(&workspace, &saved, "shell", &mut cx);
+        draw(&mut cx);
+        assert!(drawn_inside(
+            &mut cx,
+            "open-relay-terminal",
+            "machine-workspace-terminal-0-0-0"
+        ));
+        // A `cd`: the machine lists it in the other workspace's folder.
+        cx.update(|_, cx| {
+            remote::set_terminal_list(&machine, shells(&[("shell", "/srv/web")]), cx)
+        });
+        draw(&mut cx);
+        assert!(drawn_inside(
+            &mut cx,
+            "open-relay-terminal",
+            "machine-workspace-terminal-0-1-0"
+        ));
+        // The connection drops, and its list of shells with it.
+        cx.update(|_, cx| remote::reconnect(&machine, None, &pi_rpc::remote::plain::hello(), cx));
+        draw(&mut cx);
+        assert!(drawn_inside(
+            &mut cx,
+            "open-relay-terminal",
+            "machine-workspace-terminal-0-1-0"
+        ));
+    }
+
+    /// A machine workspace's `+` tells a screen reader whether its menu is
+    /// open: only the one whose menu shows is expanded.
+    #[gpui_kit::test]
+    fn the_plus_says_whether_its_menu_is_open(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _received) =
+            served(cx, "plus-expanded", Vec::new());
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx);
+                ws.add_machine_space(&saved.fingerprint, "/srv/web", cx);
+            })
+        });
+        cx.simulate_accessibility_activation();
+        draw(&mut cx);
+        let expanded = |cx: &mut VisualTestContext| -> Vec<Option<bool>> {
+            draw(cx);
+            let tree: serde_json::Value = cx
+                .update(|window, _| window.debug_a11y_tree_json())
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .expect("an accessibility tree");
+            ["0-0", "0-1"]
+                .iter()
+                .map(|at| {
+                    let element = format!("Name(\"machine-workspace-new-session-{at}\")");
+                    let node = tree["nodes"]
+                        .as_object()
+                        .and_then(|nodes| {
+                            nodes.values().find(|node| node["element_id"] == *element)
+                        })
+                        .unwrap_or_else(|| panic!("no node for {element}"));
+                    node["aria"]["expanded"].as_bool()
+                })
+                .collect()
+        };
+        assert_eq!(expanded(&mut cx), [Some(false), Some(false)]);
+        let plus = cx
+            .debug_bounds("machine-workspace-new-session-0-0")
+            .unwrap()
+            .center();
+        cx.simulate_click(plus, gpui_kit::Modifiers::none());
+        assert!(workspace.read_with(&cx, |ws, _| ws.popups_open()));
+        assert_eq!(expanded(&mut cx), [Some(true), Some(false)]);
+        cx.simulate_keystrokes("escape");
+        assert!(!workspace.read_with(&cx, |ws, _| ws.popups_open()));
+        assert_eq!(expanded(&mut cx), [Some(false), Some(false)]);
+    }
+
+    /// A session closed with undo is hidden, not gone: what was dragged
+    /// for it stays, so undoing the close finds it where it was.
+    #[gpui_kit::test]
+    fn a_session_closed_with_undo_keeps_its_pin(cx: &mut TestAppContext) {
+        use super::MachineItem::Session;
+
+        let sessions = vec![listed("away", Some("/srv/other"))];
+        let (workspace, mut cx, saved, _scratch, _received) =
+            served_offering(cx, "closed-pin", sessions, &["closeUndo"]);
+        // As `Workspace::new` does; the test's workspace is built without it.
+        let _follow =
+            cx.update(|_, cx| workspace.update(cx, |_, cx| Workspace::follow_machine_removals(cx)));
+        let machine = saved.fingerprint.clone();
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&machine, "/srv/app", cx);
+                ws.machine_spaces.pin(
+                    &machine,
+                    Session("away".into()),
+                    (&machine, Some("/srv/app")),
+                );
+            })
+        });
+        draw(&mut cx);
+        cx.update(|_, cx| remote::close_session(&machine, "away", Some(300), cx))
+            .unwrap();
+        draw(&mut cx);
+        assert_eq!(
+            saved_pins(&workspace, &mut cx),
+            [(Session("away".into()), Some("/srv/app".to_string()))]
+        );
+    }
+
+    /// A machine that isn't connected when an agent is asked of it is said
+    /// so in the interface's language; what its relay says stays as it is.
+    #[gpui_kit::test]
+    fn a_machine_away_is_said_in_the_interface_language(cx: &mut TestAppContext) {
+        let (_workspace, mut cx, saved, _scratch, _received) = served(cx, "away-words", Vec::new());
+        let machine = saved.fingerprint.clone();
+        cx.update(|_, cx| {
+            remote::reconnect(&machine, None, &pi_rpc::remote::plain::hello(), cx);
+            crate::shared::language::use_for_test("es", cx);
+            let why = remote::open_session(&machine, "/srv/app", cx).unwrap_err();
+            assert_eq!(
+                super::open_failure(&machine, why, cx),
+                format!("{} no está conectada ahora mismo.", saved.name)
+            );
+            assert_eq!(
+                super::open_failure(&machine, "broken pipe".into(), cx),
+                "broken pipe"
+            );
+        });
     }
 }

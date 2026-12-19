@@ -73,6 +73,9 @@ const BAD_CODE: &str = "The pairing code is wrong, expired or already used. Crea
                         code on the other machine and paste its link.";
 const NO_DIR: &str = "This system has no data folder for the machine list.";
 const GONE: &str = "This machine is no longer in the list of machines.";
+/// Why [`open_session`] can't start an agent on a machine without a
+/// connection now.
+pub const NOT_CONNECTED: &str = "That machine isn't connected right now.";
 const OPEN: &str = "This session is already open in a tab.";
 
 /// What a machine's folder holds, from `browse`: its absolute path (`/`
@@ -606,6 +609,12 @@ impl Machine {
 
     /// Its sessions are as it listed them on this connection: connected,
     /// and its list arrived (not one kept from before it was lost).
+    /// Its sessions closed with undo: hidden, listed nowhere, and still
+    /// brought back by an attach.
+    pub(crate) fn closed_sessions(&self) -> impl Iterator<Item = &str> {
+        self.closed.iter().map(|(id, _)| id.as_str())
+    }
+
     pub(crate) fn sessions_known(&self) -> bool {
         self.state == State::Connected && self.listed
     }
@@ -2474,6 +2483,10 @@ fn adopt(heard: Vec<Saved>, cx: &mut App) {
         }
     }
     machines.list.retain(listed);
+    // Listed again (added back elsewhere): no longer one removed here.
+    machines
+        .forgotten
+        .retain(|gone| !list.iter().any(|saved| saved.fingerprint == *gone));
     for machine in &mut machines.list {
         if let Some(saved) = list
             .iter()
@@ -2711,10 +2724,7 @@ pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(),
         .iter_mut()
         .find(|machine| machine.saved.fingerprint == fingerprint)
         .ok_or(GONE)?;
-    let connection = machine
-        .connection
-        .as_ref()
-        .ok_or("That machine isn't connected right now.")?;
+    let connection = machine.connection.as_ref().ok_or(NOT_CONNECTED)?;
     connection
         .send(&pi_rpc::remote::relay::open(&id, folder))
         .map_err(|err| format!("{err:#}"))?;
@@ -3628,6 +3638,8 @@ fn added(
         }
     };
     machines.error = None;
+    // Added again: no longer one removed here, whatever comes of it later.
+    machines.forgotten.retain(|gone| *gone != saved.fingerprint);
     machines.added = Some(format!("Added {}.", saved.name));
     machines.adds += 1;
     share(&shared, cx);

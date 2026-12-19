@@ -121,6 +121,11 @@ impl Workspace {
         self.open_menu.is_some() || self.badge_picker.is_some()
     }
 
+    /// Whether the menu opened under `key` is the one open.
+    pub(super) fn menu_open(&self, key: &str) -> bool {
+        self.open_menu.as_ref().is_some_and(|open| open.key == key)
+    }
+
     pub(super) fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(menu) = self.open_menu.take() {
             if Some(menu.focus_handle.clone()) == window.focused(cx) {

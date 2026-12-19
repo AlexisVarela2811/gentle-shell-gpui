@@ -412,6 +412,32 @@ fn removing_a_machine_forgets_it_and_closes_its_connection(cx: &mut TestAppConte
     cx.update(|cx| assert!(get(cx).unwrap().machines().is_empty()));
 }
 
+/// A machine removed here and added again is no longer one removed here:
+/// gone later from the host's list only, what was kept for it stays.
+#[gpui_kit::test]
+fn re_adding_a_removed_machine_ends_its_removal(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("machines-readd");
+    start(&scratch, cx);
+    let other = Other::new(&scratch, "studio");
+    assert_eq!(add(&other.link(), cx), None);
+    connected(cx);
+    let fingerprint = other.host.identity().fingerprint();
+    cx.update(|cx| remove_machine(&fingerprint, cx));
+    cx.update(|cx| assert!(get(cx).unwrap().forgot_machine(&fingerprint)));
+
+    assert_eq!(add(&other.link(), cx), None);
+    connected(cx);
+    // Dropped from the list without a removal here, as the host's list
+    // leaving it out does.
+    cx.update(|cx| {
+        cx.global_mut::<Remote>()
+            .machines
+            .list
+            .retain(|machine| machine.saved.fingerprint != fingerprint);
+        assert!(!get(cx).unwrap().forgot_machine(&fingerprint));
+    });
+}
+
 #[gpui_kit::test]
 fn renaming_a_machine_saves_its_new_name(cx: &mut TestAppContext) {
     let scratch = Scratch::new("machines-rename");
