@@ -1931,6 +1931,47 @@ test('new lines arriving while the transcript resizes keep the reader where they
   assert.equal(tx.scrollTop, 2000, 'the same lines stay at the bottom of the shorter box');
 });
 
+test('a box that grows past a short transcript is not counted as new lines', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
+  const env = page(t, [studio([{ id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' }])]);
+  let resize = () => {};
+  globalThis.ResizeObserver = class { constructor(fn) { resize = fn; } observe() {} disconnect() {} };
+  const view = app.conversation('m', 's8');
+  env.leaves.push(() => view.leave());
+  const events = env.sources.find((s) => s.url.startsWith('api/session'));
+  events.fire('snapshot', { messages: turn, state: { isStreaming: true }, questions: [] });
+  await settle();
+  const tx = ofClass(env.root, 'tx')[0];
+  let top = 0;
+  // Like a browser, scrollHeight is never less than the box.
+  let content = 1000;
+  let box = 700;
+  Object.defineProperty(tx, 'scrollHeight', { get: () => Math.max(content, box) });
+  Object.defineProperty(tx, 'clientHeight', { get: () => box });
+  Object.defineProperty(tx, 'scrollTop', {
+    get: () => top,
+    set: (v) => { top = Math.max(0, Math.min(v, tx.scrollHeight - tx.clientHeight)); },
+  });
+  resize();
+  t.mock.timers.tick(1000);
+  // The reader scrolls 200 px down a 1000 px transcript, 100 px above its end.
+  await tx.fire('touchstart');
+  await tx.fire('touchend');
+  tx.scrollTop = 200;
+  await tx.fire('scroll');
+  t.mock.timers.tick(1000);
+  // The keyboard closes as a line is redrawn: the box outgrows the transcript.
+  box = 1100;
+  events.fire('record', { type: 'message_start', message: { role: 'user', content: 'and the docs' } });
+  await settle();
+  resize();
+  t.mock.timers.tick(1000);
+  // The keyboard comes back.
+  box = 700;
+  resize();
+  assert.equal(tx.scrollTop, 200, 'back where the reader was');
+});
+
 test('a drag that began before a resize keeps scrolling, and its momentum too', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
   const env = page(t, [studio([{ id: 's9', state: 'working', title: 'Busy', cwd: '/work/x' }])]);

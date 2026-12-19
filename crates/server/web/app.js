@@ -1551,12 +1551,13 @@ export function conversation(machineId, sessionId) {
     seen = tx.scrollHeight;
   };
   // New lines below the reader. If the box changed size in the same frame,
-  // fromEnd() is not yet where the reader is: add what was appended instead.
+  // fromEnd() is not yet where the reader is: add what was appended instead,
+  // but not a box grown past the lines (scrollHeight is never below the box).
   const follow = () => {
     if (c.stick) tx.scrollTop = tx.scrollHeight;
     else if (tx.clientHeight === height) measure();
     else {
-      gap += tx.scrollHeight - seen;
+      gap += Math.max(0, tx.scrollHeight - Math.max(seen, tx.clientHeight));
       seen = tx.scrollHeight;
     }
   };
