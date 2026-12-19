@@ -142,7 +142,10 @@ impl ThreadItem {
 
 /// Gentle Agents forgets finished helpers once they are persisted, so the
 /// host keeps the last state it saw of any task the new document drops
-/// (the official desktop app does the same). Newest documents win per id.
+/// (the official desktop app does the same). A dropped task keeps the status
+/// it last had: the publisher never drops an active task's summary, so a
+/// running helper missing from a document is not evidence that it finished.
+/// Newest documents win per id.
 pub fn retain_finished(previous: Option<Activity>, next: Option<Activity>) -> Activity {
     const KEEP: usize = 50;
     let mut next = next.unwrap_or_default();
@@ -150,12 +153,6 @@ pub fn retain_finished(previous: Option<Activity>, next: Option<Activity>) -> Ac
         for task in previous.tasks {
             if next.tasks.iter().any(|t| t.summary.id == task.summary.id) {
                 continue;
-            }
-            let mut task = task;
-            // A task that vanished while active finished without a final frame.
-            if task.summary.is_active() {
-                task.summary.status = "completed".into();
-                task.summary.ended_at = task.summary.ended_at.or(task.summary.last_activity_at);
             }
             next.tasks.push(task);
         }
@@ -391,17 +388,31 @@ mod tests {
     }
 
     #[test]
-    fn dropped_tasks_are_kept_as_finished() {
-        let first = parse(&[PAYLOAD.to_string()]);
+    fn dropped_tasks_keep_the_last_status_seen() {
+        let running = parse(&[PAYLOAD.to_string()]);
         let empty = parse(&[
             r#"{"schema":"gentle-agents.activity/v1","summary":{},"tasks":[]}"#.to_string(),
         ]);
-        let merged = retain_finished(first, empty);
+        // The publisher never drops an active summary, so a task that vanishes
+        // while running is still running: no final frame says otherwise.
+        let merged = retain_finished(running, empty.clone());
+        assert_eq!(merged.tasks.len(), 1);
+        assert_eq!(merged.tasks[0].summary.status, "running");
+        assert_eq!(merged.tasks[0].summary.ended_at, None);
+        // A cleared widget keeps history too, with the status it last had.
+        let cleared = retain_finished(Some(merged), None);
+        assert_eq!(cleared.tasks.len(), 1);
+        assert_eq!(cleared.tasks[0].summary.status, "running");
+        assert_eq!(cleared.tasks[0].summary.ended_at, None);
+
+        // A finished helper the publisher forgot once persisted stays finished.
+        let finished = parse(&[
+            r#"{"schema":"gentle-agents.activity/v1","summary":{"finished":1},"tasks":[{"summary":{"id":"t_done","agent":"explore","status":"completed","createdAt":1732000000000,"startedAt":1732000000100,"endedAt":1732000000400,"turns":1,"toolCalls":1}}]}"#.to_string(),
+        ]);
+        let merged = retain_finished(finished, empty);
         assert_eq!(merged.tasks.len(), 1);
         assert_eq!(merged.tasks[0].summary.status, "completed");
-        assert_eq!(merged.tasks[0].summary.ended_at, Some(1732000005000));
-        // A cleared widget keeps history too.
-        assert_eq!(retain_finished(Some(merged), None).tasks.len(), 1);
+        assert_eq!(merged.tasks[0].summary.ended_at, Some(1732000000400));
     }
 
     #[test]
