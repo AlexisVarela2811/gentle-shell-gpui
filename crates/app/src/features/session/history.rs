@@ -208,6 +208,9 @@ pub(super) struct History {
     stale_generations: HashSet<String>,
     pending_generations: HashSet<String>,
     manual_retry: bool,
+    // The person clicked retry on a failed renewal: take the host's
+    // projection even when it holds fewer rows than the tab counted.
+    retry_asked: bool,
     // None for local sessions and known legacy/truncated snapshots.
     checkpoint_total: Option<u64>,
     pages: VecDeque<Page>,
@@ -448,6 +451,7 @@ impl SessionView {
         data: &Value,
         messages: &[Value],
         page: Option<&Page>,
+        asked: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         if data["omittedMessages"].as_u64().unwrap_or_default() > 0
@@ -486,8 +490,10 @@ impl SessionView {
             .saturating_add(live as u64);
         match page {
             Some(page) => {
+                // Compaction and retried attempts drop rows from the host's
+                // projection, so the bound would reject every renewal.
                 page.bounds.after.is_none()
-                    && page.bounds.total >= minimum
+                    && (asked || page.bounds.total >= minimum)
                     && self
                         .history
                         .pages
@@ -515,6 +521,7 @@ impl SessionView {
         data: Option<&Value>,
         cx: &mut Context<Self>,
     ) {
+        let asked = std::mem::take(&mut self.history.retry_asked);
         let Some((data, messages)) = data.and_then(|d| Some((d, d["messages"].as_array()?))) else {
             self.renewal_status(cx);
             return;
@@ -524,7 +531,7 @@ impl SessionView {
                 .pending_generations
                 .insert(page.bounds.generation.clone());
         }
-        if !self.accept_checkpoint(data, messages, page.as_ref(), cx) {
+        if !self.accept_checkpoint(data, messages, page.as_ref(), asked, cx) {
             if self.history.renewing_tail() {
                 self.renewal_status(cx);
             }
@@ -602,6 +609,7 @@ impl SessionView {
             self.fetch_history(side, fetch, cx);
         } else if self.history.renewing_tail() && self.history.status.is_some() {
             self.history.manual_retry = false;
+            self.history.retry_asked = true;
             self.bound_live_history(cx);
         }
     }
