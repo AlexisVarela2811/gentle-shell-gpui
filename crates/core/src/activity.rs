@@ -415,6 +415,31 @@ mod tests {
         assert_eq!(merged.tasks[0].summary.ended_at, Some(1732000000400));
     }
 
+    /// A widget frame that never arrived (dropped, cleared or unparseable)
+    /// loses nothing, and the next document that lists the helper again is
+    /// the newest word on it; a helper first seen there keeps its own status.
+    #[test]
+    fn a_missed_document_keeps_and_admits_running_tasks() {
+        let running = parse(&[PAYLOAD.to_string()]);
+        let missed = retain_finished(running, parse(&["not json".to_string()]));
+        assert_eq!(missed.tasks.len(), 1);
+        assert_eq!(missed.tasks[0].summary.status, "running");
+
+        let next = parse(&[
+            r#"{"schema":"gentle-agents.activity/v1","summary":{"running":2},"tasks":[{"summary":{"id":"t_abc123","agent":"explore","status":"running","createdAt":1732000000000,"startedAt":1732000000100,"turns":3,"toolCalls":4}},{"summary":{"id":"t_new","agent":"worker","status":"running"}}]}"#.to_string(),
+        ]);
+        let merged = retain_finished(Some(missed), next);
+        let status = |id: &str| {
+            merged
+                .tasks
+                .iter()
+                .find(|t| t.summary.id == id)
+                .map(|t| t.summary.status.clone())
+        };
+        assert_eq!(status("t_abc123"), Some("running".into()));
+        assert_eq!(status("t_new"), Some("running".into()));
+    }
+
     #[test]
     fn split_lines_and_other_schemas() {
         let (a, b) = PAYLOAD.split_at(40);
