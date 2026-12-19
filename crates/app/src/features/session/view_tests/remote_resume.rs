@@ -2146,3 +2146,40 @@ fn dropped_retry_renewal_leaves_the_next_renewal_bounded(cx: &mut TestAppContext
     });
     next_renewal_keeps_the_bar(&view, cx, &mut played);
 }
+
+/// After a retry took one short snapshot (clearing the paged window), the
+/// host shrinks again: the next renewal is refused, and a retry takes it.
+#[gpui::test]
+fn retry_takes_a_second_short_renewal_after_the_window_cleared(cx: &mut TestAppContext) {
+    use gentle_core::transcript::Item;
+    let (view, cx, mut played) = overgrown(cx);
+    let short = renewing(json!({"messages":[{"role":"user","content":"live50"}]}));
+    view.update(cx, |v, cx| v.bound_live_history(cx));
+    played.play(&view, cx, &short, |cx| renewal_settled(&view, cx));
+    view.update(cx, |v, cx| v.history_retry(cx));
+    played.play(&view, cx, &short, |cx| renewal_settled(&view, cx));
+    view.update_in(cx, |v, window, cx| {
+        let rows = (0..51)
+            .map(|i| {
+                Incoming::Event(json!({"type":"message_start",
+                    "message":{"role":"user","content":format!("more{i}")}}))
+            })
+            .collect::<Vec<_>>();
+        v.handle_batch(rows, window, cx);
+        v.bound_live_history(cx);
+    });
+    let again = renewing(json!({"messages":[{"role":"user","content":"again"}]}));
+    played.play(&view, cx, &again, |cx| renewal_settled(&view, cx));
+    view.read_with(cx, |v, _| {
+        assert_eq!(
+            v.history_status().as_deref(),
+            Some("Couldn’t load messages. Click to retry.")
+        );
+    });
+    view.update(cx, |v, cx| v.history_retry(cx));
+    played.play(&view, cx, &again, |cx| renewal_settled(&view, cx));
+    view.read_with(cx, |v, _| {
+        assert!(v.history_status().is_none());
+        assert!(matches!(&v.transcript.items[..], [Item::User { text, .. }] if text == "again"));
+    });
+}

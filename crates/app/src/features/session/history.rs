@@ -500,6 +500,11 @@ impl SessionView {
                         .back()
                         .is_none_or(|old| old.bounds.generation != page.bounds.generation)
             }
+            // A host that shrank to one page sends it unversioned; a retry
+            // takes it whether or not the tab is paged, and installing it
+            // clears any paged window. Longer unversioned replies come from
+            // legacy hosts and keep the replay check below.
+            None if asked && data["historyPage"].is_null() && messages.len() <= PAGE_SIZE => true,
             None if self.history.pages.is_empty() && data["historyPage"].is_null() => {
                 // Hidden records can mask missing rows. Consume matches in order,
                 // including the initial snapshot, so duplicates count only once.
@@ -511,9 +516,7 @@ impl SessionView {
                         || rows.any(|new| same_row(old, new))
                 })
             }
-            // A host that shrank to one page sends it unversioned; installing
-            // it clears the paged window.
-            None => asked && data["historyPage"].is_null(),
+            None => false,
         }
     }
 
