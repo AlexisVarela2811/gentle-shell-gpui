@@ -283,6 +283,13 @@ test('only the iOS Home Screen shell clears the blurred status bar band', () => 
   assert.doesNotMatch(rule('.app'), /padding-top:/);
 });
 
+test('fixed sheet backdrops and dialogs fit the same visible area as the composer', () => {
+  assert.match(rule('html.keyboard .sheet-back'), /bottom: auto; height: var\(--vvh\)/);
+  assert.match(rule('html.keyboard .sheet'), /max-height: 100%; padding-bottom: 0/);
+  assert.match(rule('.sheet-body'), /overflow-y: auto/);
+  assert.match(rule('.sheet'), /padding-bottom: env\(safe-area-inset-bottom\)/);
+});
+
 function phoneViewport(standalone) {
   const handlers = {};
   const listen = (name, fn) => { handlers[name] = fn; };

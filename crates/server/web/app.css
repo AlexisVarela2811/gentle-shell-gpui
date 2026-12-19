@@ -61,6 +61,9 @@ html.ios-home .app { padding-top: calc(env(safe-area-inset-top) + 1.5rem) }
    keyboard covers it. */
 html.keyboard, html.keyboard body { height: var(--vvh) }
 html.keyboard .app { padding-bottom: 0 }
+/* Fixed backdrops do not inherit the resized body's height. */
+html.keyboard .sheet-back { bottom: auto; height: var(--vvh) }
+html.keyboard .sheet { max-height: 100%; padding-bottom: 0 }
 body {
   background: var(--panel);
   color: var(--fg);
