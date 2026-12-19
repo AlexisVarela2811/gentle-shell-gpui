@@ -407,7 +407,7 @@ fn dictation_blows_no_kiss(cx: &mut TestAppContext) {
     feed(&view, cx, &final_event(5, "hola mundo cruel"));
     assert_eq!(composer_text(&view, cx), "hola mundo cruel");
     view.read_with(cx, |view, _| {
-        assert!(view.kisses.is_empty(), "the app wrote that text");
+        assert_eq!(view.kisses_blown, 0, "the app wrote that text");
     });
 
     caret_to_end(&view, cx);
@@ -416,7 +416,7 @@ fn dictation_blows_no_kiss(cx: &mut TestAppContext) {
             .update(cx, |state, cx| state.insert("!", window, cx));
     });
     cx.run_until_parked();
-    view.read_with(cx, |view, _| assert_eq!(view.kisses.len(), 1));
+    view.read_with(cx, |view, _| assert_eq!(view.kisses_blown, 1));
 }
 
 /// A voice write that drops a paste's token makes the composer renumber
@@ -443,7 +443,7 @@ fn renumbering_after_dictation_blows_no_kiss(cx: &mut TestAppContext) {
     feed(&view, cx, &partial_event(4, "hola"));
     assert_eq!(composer_text(&view, cx), "[Pasted text #1] hola");
     view.read_with(cx, |view, _| {
-        assert!(view.kisses.is_empty(), "the app renumbered that token");
+        assert_eq!(view.kisses_blown, 0, "the app renumbered that token");
     });
 }
 
