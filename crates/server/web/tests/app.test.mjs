@@ -278,6 +278,69 @@ test('with the keyboard open the page fits above it and stays at the top', () =>
   assert.doesNotThrow(() => app.fitKeyboard({}));
 });
 
+function phoneViewport(standalone) {
+  const handlers = {};
+  const listen = (name, fn) => { handlers[name] = fn; };
+  const classes = new Set(), styles = new Map();
+  const root = {
+    classList: { toggle: (key, on) => on ? classes.add(key) : classes.delete(key) },
+    style: { setProperty: (k, v) => styles.set(k, v), removeProperty: (k) => styles.delete(k) },
+  };
+  const vv = { height: 852, scale: 1, addEventListener: listen };
+  const doc = { documentElement: root, addEventListener: listen };
+  const win = { document: doc, navigator: { standalone, userAgent: 'iPhone' }, innerWidth: 393, innerHeight: 852,
+    visualViewport: vv, addEventListener: listen };
+  app.fitKeyboard(win);
+  return { win, doc, vv, classes, height: () => styles.get('--vvh'), fire: (name) => handlers[name]?.() };
+}
+
+test('an installed iPhone can recover a measured keyboard after rotating back', () => {
+  const { win, doc, vv, fire, height, classes } = phoneViewport(true);
+  doc.activeElement = { tagName: 'TEXTAREA' };
+  vv.height = 466;
+  fire('resize');
+  assert.equal(height(), '466px');
+  doc.activeElement = null;
+  fire('focusout');
+  win.innerWidth = 852;
+  win.innerHeight = vv.height = 393;
+  fire('orientationchange');
+  win.innerWidth = 393;
+  win.innerHeight = vv.height = 852;
+  fire('resize');
+  doc.activeElement = { tagName: 'TEXTAREA' };
+  fire('focusin');
+  win.innerHeight = vv.height = 784;
+  fire('resize');
+  assert.equal(height(), '466px');
+  assert.equal(classes.has('ios-home'), true);
+  win.innerHeight = vv.height = 852;
+  fire('resize');
+  assert.equal(height(), undefined, 'dismissal with focus retained');
+  fire('pageshow');
+  assert.equal(height(), undefined, 'a hardware keyboard needs no inset');
+});
+
+test('Safari releases a stale keyboard inset on blur or return without an editor', () => {
+  const { doc, vv, fire, height, classes } = phoneViewport(false);
+  doc.activeElement = { tagName: 'INPUT' };
+  vv.height = 390;
+  fire('resize');
+  assert.equal(height(), '390px');
+  doc.activeElement = null;
+  fire('focusout');
+  assert.equal(height(), undefined);
+  fire('resize');
+  assert.equal(height(), undefined, 'permission prompt, no editor');
+  doc.activeElement = { tagName: 'TEXTAREA' };
+  fire('focusin');
+  assert.equal(height(), '390px');
+  doc.activeElement = null;
+  fire('visibilitychange');
+  assert.equal(height(), undefined);
+  assert.equal(classes.has('ios-home'), false);
+});
+
 test('toolLine gives each tool call one short line: name, subject and result', () => {
   const lines = (n) => Array.from({ length: n }, (_, i) => `line ${i}`).join('\n');
   assert.deepEqual(

@@ -3876,40 +3876,65 @@ async function pushTest() {
   return 'The push service took it: it should arrive in a few seconds.';
 }
 
-// iOS ignores `interactive-widget=resizes-content`: the keyboard leaves the
-// page 100dvh tall and scrolls it up to show the composer, taking the header
-// and the top of the conversation off the screen (#1338). While the visible
-// viewport is much shorter than it has been at this width, the keyboard is
-// open: the page takes that height (`html.keyboard`, --vvh) and goes back to
-// the top. A shorter drop is the status bar's, not a keyboard; a new width is
-// the phone turning. Pinch zoom shrinks the visual viewport too, with no
-// keyboard: while zoomed it changes nothing (state, baseline or scroll), so a
-// keyboard already open stays fitted until the zoom ends. Zooming back out,
-// iOS can report scale 1 with a zoomed-out height for a moment, so the
-// baseline is never taller than the page's own height (innerHeight, which the
-// keyboard doesn't change on iOS). Without visualViewport it does nothing.
+// iOS ignores interactive-widget=resizes-content. Fit the page, including its
+// sheets, to the visible area without mistaking pinch zoom for a keyboard.
 export function fitKeyboard(win = globalThis.window) {
   const vv = win?.visualViewport;
   if (!vv) return;
-  const root = win.document.documentElement;
-  let width = 0;
+  const doc = win.document;
+  const root = doc.documentElement;
+  // WebKit exposes standalone as a boolean in both Safari and Home Screen apps.
+  const ios = typeof win.navigator?.standalone === 'boolean';
+  const home = ios && win.navigator.standalone;
+  if (home) root.classList.toggle('ios-home', true);
+  let width = win.innerWidth;
   let tallest = 0;
+  let rotated = false;
+  let measured;
+  let beforeFocus = 0;
   const fit = () => {
     if (vv.scale && Math.abs(vv.scale - 1) > 0.01) return;
     if (win.innerWidth !== width) {
       width = win.innerWidth;
-      tallest = 0;
+      tallest = beforeFocus = 0;
     }
     tallest = Math.max(tallest, vv.height);
+    // During zoom-out a stale, oversized viewport can arrive at scale 1.
     if (win.innerHeight) tallest = Math.min(tallest, win.innerHeight);
-    const open = tallest - vv.height > 150;
-    root.classList.toggle('keyboard', open);
-    if (open) root.style.setProperty('--vvh', `${vv.height}px`);
+    const field = doc.activeElement;
+    const editing = field?.isContentEditable || (!field?.readOnly &&
+      (field?.tagName === 'TEXTAREA' || (field?.tagName === 'INPUT' &&
+        !/^(button|checkbox|radio|range|file|submit|reset|color|date|time)$/.test(field.type))));
+    let height = 0;
+    if ((!ios || editing) && tallest - vv.height > 150) {
+      height = vv.height;
+      if (home && /iPhone/.test(win.navigator.userAgent)) {
+        measured = { width, tallest, height };
+        rotated = false;
+      }
+      beforeFocus = 0;
+    } else if (home && rotated && editing && measured?.width === width &&
+               beforeFocus === measured.tallest && vv.height === win.innerHeight &&
+               beforeFocus - vv.height >= 44 && beforeFocus - vv.height < 150) {
+      // After rotating back, WebKit can shrink both heights by just the
+      // accessory bar. Only reuse a real measurement from this same layout.
+      height = measured.height;
+    }
+    root.classList.toggle('keyboard', height > 0);
+    if (height) root.style.setProperty('--vvh', `${height}px`);
     else root.style.removeProperty('--vvh');
     if (win.scrollY || vv.offsetTop) win.scrollTo(0, 0);
   };
   vv.addEventListener('resize', fit);
   vv.addEventListener('scroll', fit);
+  if (ios) {
+    doc.addEventListener('focusin', () => { beforeFocus = vv.height; fit(); });
+    doc.addEventListener('focusout', () => { beforeFocus = 0; fit(); });
+    doc.addEventListener('visibilitychange', () => { beforeFocus = 0; fit(); });
+    win.addEventListener('pageshow', fit);
+    win.addEventListener('resize', fit);
+    win.addEventListener('orientationchange', () => { rotated = true; fit(); });
+  }
   fit();
 }
 

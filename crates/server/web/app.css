@@ -50,6 +50,8 @@
    on the iOS home screen with a translucent status bar, 100% stops a status
    bar's height short of the bottom (#1338). */
 html, body { margin: 0; height: 100%; height: 100dvh; overflow: hidden; overscroll-behavior: none }
+/* Installed WebKit can shrink dvh itself after a rotation. */
+html.ios-home, html.ios-home body { height: 100vh }
 /* iOS ignores resizes-content and dvh doesn't shrink for the keyboard, so it
    scrolls the whole page up to show the composer and the header goes off the
    top. While the keyboard is open the page is as tall as what's left above it
