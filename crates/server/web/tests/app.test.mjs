@@ -1897,6 +1897,40 @@ test('the keyboard opening or closing keeps the transcript where the reader left
   assert.equal(tx.scrollTop, 2600, 'they went back to the end, so it follows it');
 });
 
+test('new lines arriving while the transcript resizes keep the reader where they were', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
+  const env = page(t, [studio([{ id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' }])]);
+  let resize = () => {};
+  globalThis.ResizeObserver = class { constructor(fn) { resize = fn; } observe() {} disconnect() {} };
+  const view = app.conversation('m', 's8');
+  env.leaves.push(() => view.leave());
+  const events = env.sources.find((s) => s.url.startsWith('api/session'));
+  events.fire('snapshot', { messages: turn, state: { isStreaming: true }, questions: [] });
+  await settle();
+  const tx = ofClass(env.root, 'tx')[0];
+  let top = 0;
+  Object.assign(tx, { scrollHeight: 3000, clientHeight: 700 });
+  Object.defineProperty(tx, 'scrollTop', {
+    get: () => top,
+    set: (v) => { top = Math.max(0, Math.min(v, tx.scrollHeight - tx.clientHeight)); },
+  });
+  resize();
+  t.mock.timers.tick(1000);
+  // The reader scrolls up 600 px from the end.
+  await tx.fire('touchstart');
+  await tx.fire('touchend');
+  tx.scrollTop = 1700;
+  await tx.fire('scroll');
+  t.mock.timers.tick(1000);
+  // In one frame 500 px of new lines arrive below and the keyboard takes 300 px.
+  Object.assign(tx, { scrollHeight: 3500, clientHeight: 400 });
+  events.fire('record', { type: 'message_start', message: { role: 'user', content: 'and the docs' } });
+  await settle();
+  assert.ok(tx.textContent.includes('and the docs'), 'the new line was drawn');
+  resize();
+  assert.equal(tx.scrollTop, 2000, 'the same lines stay at the bottom of the shorter box');
+});
+
 test('a drag that began before a resize keeps scrolling, and its momentum too', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
   const env = page(t, [studio([{ id: 's9', state: 'working', title: 'Busy', cwd: '/work/x' }])]);

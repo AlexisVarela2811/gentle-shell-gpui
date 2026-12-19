@@ -1541,18 +1541,30 @@ export function conversation(machineId, sessionId) {
   // above it, measured while it was `height` px tall.
   let gap = 0;
   let height = 0;
+  let seen = 0; // its scrollHeight when gap was last measured
   let resizedAt = -Infinity; // when the transcript's box last changed size
   let touchedAt = -Infinity; // when the reader last put a finger, wheel or key on it, or lifted it
   let dragging = false; // a finger or pointer is on it right now
   const fromEnd = () => tx.scrollHeight - tx.scrollTop - tx.clientHeight;
+  const measure = () => {
+    gap = fromEnd();
+    seen = tx.scrollHeight;
+  };
+  // New lines below the reader. If the box changed size in the same frame,
+  // fromEnd() is not yet where the reader is: add what was appended instead.
   const follow = () => {
     if (c.stick) tx.scrollTop = tx.scrollHeight;
-    else if (tx.clientHeight === height) gap = fromEnd(); // new lines below the reader
+    else if (tx.clientHeight === height) measure();
+    else {
+      gap += tx.scrollHeight - seen;
+      seen = tx.scrollHeight;
+    }
   };
   // Back where the reader was after the box changed size: at the end, or as
   // far above it as before.
   const hold = () => {
     height = tx.clientHeight;
+    seen = tx.scrollHeight;
     tx.scrollTop = c.stick ? tx.scrollHeight : tx.scrollHeight - tx.clientHeight - gap;
   };
   function reveal(first, last = first) {
@@ -1563,7 +1575,7 @@ export function conversation(machineId, sessionId) {
       ? top - viewport.top : Math.max(0, bottom - viewport.bottom);
     if (!delta) return;
     tx.scrollTop += delta;
-    gap = fromEnd();
+    measure();
     c.stick = gap < 80;
   }
   // A scroll the reader made moves the stick; one the resize made does not:
@@ -1611,7 +1623,7 @@ export function conversation(machineId, sessionId) {
     const settling = Date.now() - resizedAt < 500 && !dragging && touchedAt < resizedAt;
     if (tx.clientHeight !== height || settling) return hold();
     height = tx.clientHeight;
-    gap = fromEnd();
+    measure();
     c.stick = gap < 80;
   });
   // A question card, the keyboard or the composer growing resizes the transcript.
