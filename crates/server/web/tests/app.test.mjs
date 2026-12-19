@@ -1972,7 +1972,9 @@ test('new lines arriving while the transcript resizes keep the reader where they
   assert.equal(tx.scrollTop, 2000, 'the same lines stay at the bottom of the shorter box');
 });
 
-test('a box that grows past a short transcript is not counted as new lines', async (t) => {
+// A 1000 px transcript in a 700 px box, read 200 px down (100 px above its
+// end). Like a browser, scrollHeight is never less than the box.
+async function shortTranscript(t) {
   t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
   const env = page(t, [studio([{ id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' }])]);
   let resize = () => {};
@@ -1983,34 +1985,63 @@ test('a box that grows past a short transcript is not counted as new lines', asy
   events.fire('snapshot', { messages: turn, state: { isStreaming: true }, questions: [] });
   await settle();
   const tx = ofClass(env.root, 'tx')[0];
+  const size = { content: 1000, box: 700 };
   let top = 0;
-  // Like a browser, scrollHeight is never less than the box.
-  let content = 1000;
-  let box = 700;
-  Object.defineProperty(tx, 'scrollHeight', { get: () => Math.max(content, box) });
-  Object.defineProperty(tx, 'clientHeight', { get: () => box });
+  Object.defineProperty(tx, 'scrollHeight', { get: () => Math.max(size.content, size.box) });
+  Object.defineProperty(tx, 'clientHeight', { get: () => size.box });
   Object.defineProperty(tx, 'scrollTop', {
     get: () => top,
     set: (v) => { top = Math.max(0, Math.min(v, tx.scrollHeight - tx.clientHeight)); },
   });
   resize();
   t.mock.timers.tick(1000);
-  // The reader scrolls 200 px down a 1000 px transcript, 100 px above its end.
   await tx.fire('touchstart');
   await tx.fire('touchend');
   tx.scrollTop = 200;
   await tx.fire('scroll');
   t.mock.timers.tick(1000);
+  const redraw = async () => {
+    events.fire('record', { type: 'message_start', message: { role: 'user', content: 'and the docs' } });
+    await settle();
+  };
+  const turnOf = () => { t.mock.timers.tick(1000); };
+  return { tx, size, resize, redraw, turnOf };
+}
+
+test('a box that grows past a short transcript is not counted as new lines', async (t) => {
+  const { tx, size, resize, redraw, turnOf } = await shortTranscript(t);
   // The keyboard closes as a line is redrawn: the box outgrows the transcript.
-  box = 1100;
-  events.fire('record', { type: 'message_start', message: { role: 'user', content: 'and the docs' } });
-  await settle();
+  size.box = 1100;
+  await redraw();
   resize();
-  t.mock.timers.tick(1000);
+  turnOf();
   // The keyboard comes back.
-  box = 700;
+  size.box = 700;
   resize();
   assert.equal(tx.scrollTop, 200, 'back where the reader was');
+});
+
+test('a redraw while the whole transcript fits keeps where the reader was', async (t) => {
+  const { tx, size, resize, redraw, turnOf } = await shortTranscript(t);
+  size.box = 1100;
+  resize();
+  turnOf();
+  await redraw();
+  turnOf();
+  size.box = 700;
+  resize();
+  assert.equal(tx.scrollTop, 200, 'not sent to the end by a box that could not scroll');
+});
+
+test('lines arriving as the box grows are all counted', async (t) => {
+  const { tx, size, resize, redraw, turnOf } = await shortTranscript(t);
+  Object.assign(size, { content: 1500, box: 1100 });
+  await redraw();
+  resize();
+  turnOf();
+  size.box = 700;
+  resize();
+  assert.equal(tx.scrollTop, 200, 'the same lines on top, the 500 new ones below');
 });
 
 test('a drag that began before a resize keeps scrolling, and its momentum too', async (t) => {

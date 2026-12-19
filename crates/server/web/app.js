@@ -1541,23 +1541,27 @@ export function conversation(machineId, sessionId) {
   // above it, measured while it was `height` px tall.
   let gap = 0;
   let height = 0;
-  let seen = 0; // its scrollHeight when gap was last measured
+  let seen = 0; // its content's height when gap was last measured
   let resizedAt = -Infinity; // when the transcript's box last changed size
   let touchedAt = -Infinity; // when the reader last put a finger, wheel or key on it, or lifted it
   let dragging = false; // a finger or pointer is on it right now
   const fromEnd = () => tx.scrollHeight - tx.scrollTop - tx.clientHeight;
+  // scrollHeight is never below the box, so it is the content's height only
+  // while the content is taller. While it all fits, there is no position to
+  // measure: keep the last one.
+  const scrolls = () => tx.scrollHeight > tx.clientHeight;
   const measure = () => {
+    if (!scrolls()) return;
     gap = fromEnd();
     seen = tx.scrollHeight;
   };
   // New lines below the reader. If the box changed size in the same frame,
-  // fromEnd() is not yet where the reader is: add what was appended instead,
-  // but not a box grown past the lines (scrollHeight is never below the box).
+  // fromEnd() is not yet where the reader is: add what was appended instead.
   const follow = () => {
     if (c.stick) tx.scrollTop = tx.scrollHeight;
     else if (tx.clientHeight === height) measure();
-    else {
-      gap += Math.max(0, tx.scrollHeight - Math.max(seen, tx.clientHeight));
+    else if (scrolls()) {
+      gap += Math.max(0, tx.scrollHeight - seen);
       seen = tx.scrollHeight;
     }
   };
@@ -1565,7 +1569,7 @@ export function conversation(machineId, sessionId) {
   // far above it as before.
   const hold = () => {
     height = tx.clientHeight;
-    seen = tx.scrollHeight;
+    if (scrolls()) seen = tx.scrollHeight;
     tx.scrollTop = c.stick ? tx.scrollHeight : tx.scrollHeight - tx.clientHeight - gap;
   };
   function reveal(first, last = first) {
