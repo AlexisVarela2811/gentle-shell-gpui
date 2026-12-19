@@ -93,6 +93,11 @@ gstreamer = "0.24"
 gstreamer-app = "0.24"
 gstreamer-video = "0.24"
 
+# A bounded git read checks how its leader ended before reaping it
+# (`waitid` with `WNOWAIT`, `features/git/bounded.rs`).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # The in-app browser on Windows: WebView2 in a popup owned by the window (GPUI
 # composites above child windows), rounded by DWM on Windows 11.
 [target.'cfg(windows)'.dependencies]
@@ -115,6 +120,9 @@ windows = { version = "0.62", features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
+    # GetCommandLineW: the arguments an app with RedirectionGuard starts
+    # again with (platform::redirection_guard).
+    "Win32_System_Environment",
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
     "Win32_System_Threading",

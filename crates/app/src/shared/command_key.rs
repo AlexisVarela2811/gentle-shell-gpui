@@ -51,7 +51,7 @@ pub fn current(cx: &App) -> (CommandKey, Desktop) {
 }
 
 /// The choice and desktop for a test, without writing the user's settings.
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 pub fn set_for_test(key: CommandKey, desktop: Desktop, cx: &mut App) {
     cx.set_global(CommandKeyChoice { key, desktop });
 }

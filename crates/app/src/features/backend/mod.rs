@@ -428,6 +428,18 @@ pub const NO_DAEMON: [&str; 2] = ["-c", "core.fsmonitor=false"];
 /// backend can't reach runs on this computer, the only place that can read
 /// it.
 pub fn git(cwd: &Path, env: &[(&str, &str)]) -> Command {
+    git_command(cwd, env, None)
+}
+
+/// [`git`] for a run stopped at `deadline` (the git module's bounded
+/// reads). Run through a backend, the deadline also holds inside it: killing
+/// `wsl.exe` or the command on this computer doesn't end the `git` it
+/// started in the distro, so there `timeout` kills git too.
+pub fn git_within(cwd: &Path, env: &[(&str, &str)], deadline: Duration) -> Command {
+    git_command(cwd, env, Some(deadline))
+}
+
+fn git_command(cwd: &Path, env: &[(&str, &str)], deadline: Option<Duration>) -> Command {
     let choice = for_tab(cwd);
     let launch = reach(&choice, cwd)
         .ok()
@@ -435,8 +447,11 @@ pub fn git(cwd: &Path, env: &[(&str, &str)]) -> Command {
     let mut command = match launch.as_deref() {
         Some([program, args @ ..]) => {
             let mut command = pi_rpc::command(program);
+            command.args(args);
+            if let Some(deadline) = deadline {
+                command.args(backend::killed_after(deadline));
+            }
             command
-                .args(args)
                 .arg("env")
                 .args(env.iter().map(|(key, value)| format!("{key}={value}")))
                 .arg("git");

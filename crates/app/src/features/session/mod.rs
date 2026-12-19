@@ -54,7 +54,18 @@ pub(crate) use state::desktop::reads::{
     ReadFailure, ReadOutcome, ReadRequest, ReadSupport, ReadTicket,
 };
 
-actions!(session, [Abort, Stop, ToggleAgents, ToggleVoice]);
+actions!(
+    session,
+    [
+        Abort,
+        Stop,
+        ToggleAgents,
+        ToggleVoice,
+        DeleteToLineStart,
+        DeleteToLineEnd,
+        ClearComposer
+    ]
+);
 
 pub const CONTEXT: &str = "GentleSession";
 
@@ -502,8 +513,8 @@ impl SessionView {
             // Ctrl+C must beat Copy (Ctrl+C off macOS) unless text is
             // selected, and every other key drops its pending first press
             // (and a pending first Esc). The composer's editing chords
-            // (Ctrl+U, Ctrl+K, Ctrl+C) beat them all: what is typed is
-            // cleared before the interrupt takes the press.
+            // resolve against the keymap before the interrupt: what is typed
+            // is cleared before the interrupt takes the press.
             // The model picker's, the `@` file menu's and the `/` menu's
             // ↑/↓/Enter must beat the focused search field and composer (and
             // the `@` menu's arrows beat ↑/↓ prompt history).
@@ -511,8 +522,10 @@ impl SessionView {
                 let consumed = weak
                     .update(cx, |this, cx| {
                         this.escape_key(&event.keystroke, cx);
-                        this.composer_edit_key(&event.keystroke, window, cx)
-                            || this.interrupt_key(&event.keystroke, window, cx)
+                        let edited = this.composer_edit_key(&event.keystroke, window, cx);
+                        let interrupted = this.interrupt_key(&event.keystroke, edited, window, cx);
+                        edited
+                            || interrupted
                             || this.history_picker_key(&event.keystroke, window, cx)
                             || this.model_picker_key(&event.keystroke, window, cx)
                             || this.path_menu_key(&event.keystroke, window, cx)
@@ -1041,12 +1054,9 @@ impl SessionView {
             self.note(format!("/{name} {not_available}"), cx);
             return;
         }
-        let weak = cx.entity().downgrade();
-        self.run_extension_command(format!("/{name}"), cx, move |result, cx| {
+        self.run_extension_command(format!("/{name}"), cx, |result, this, cx| {
             if let Err(error) = result {
-                cx.defer(move |cx| {
-                    let _ = weak.update(cx, |this, cx| this.note(error, cx));
-                });
+                this.note(error, cx);
             }
         });
     }
@@ -1426,6 +1436,7 @@ impl SessionView {
     fn interrupt_key(
         &mut self,
         keystroke: &Keystroke,
+        composer_consumed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -1439,9 +1450,38 @@ impl SessionView {
             }
             return false;
         }
-        if !self.focus_handle.contains_focused(window, cx)
+        if composer_consumed
+            || !self.focus_handle.contains_focused(window, cx)
             || (cfg!(not(target_os = "macos")) && self.has_selected_text(window, cx))
         {
+            return false;
+        }
+        let reserved = window.has_pending_keystrokes() || {
+            let map = cx.key_bindings();
+            let map = map.borrow();
+            let (bindings, pending) =
+                map.bindings_for_input(std::slice::from_ref(keystroke), &window.context_stack());
+            pending
+                || bindings
+                    .first()
+                    .is_some_and(|binding| crate::app::is_user_binding(binding, cx))
+                || (bindings.is_empty()
+                    && map
+                        .all_bindings_for_input(std::slice::from_ref(keystroke))
+                        .iter()
+                        .any(|binding| {
+                            binding.action().as_any().is::<NoAction>()
+                                && crate::app::is_user_binding(binding, cx)
+                                && binding.predicate().is_none_or(|predicate| {
+                                    predicate.depth_of(&window.context_stack()).is_some()
+                                })
+                        }))
+        };
+        if reserved {
+            self.live.interrupt_held = false;
+            if self.live.double_interrupt.reset() {
+                cx.notify();
+            }
             return false;
         }
         let held = std::mem::replace(&mut self.live.interrupt_held, true);
@@ -1494,7 +1534,8 @@ impl SessionView {
 
     /// Copy (⌘C / Ctrl+C) ahead of the focused field and the window's own
     /// handler: text selected in the conversation goes to the clipboard with
-    /// a toast saying so. A field's selection, or none, is left to them.
+    /// a toast saying so. Fields copy their own selections; the focused
+    /// composer's copy also gets the same confirmation.
     fn copy_selection(
         &mut self,
         _: &gpui_kit::base::input::Copy,
@@ -1502,6 +1543,12 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         if self.field_has_selection(cx) {
+            if self.composer.focus_handle(cx).is_focused(window)
+                && self.composer.read(cx).is_copyable()
+            {
+                let copied = language::text(cx, "session.view.copied");
+                self.toast(Notification::success(copied), cx);
+            }
             return;
         }
         let text = gpui_kit::base::TextSelection::selected_text(window, cx);
