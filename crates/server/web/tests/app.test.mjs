@@ -397,6 +397,30 @@ test('an iPad keeps the composer above a keyboard it rotated with', () => {
 // Focus moving between two fields passes through the body with the keyboard
 // still up, when a Home Screen app's innerHeight already reads the shrunken
 // page: that is not the page without the keyboard.
+// Seen on an iPhone 15 Pro: turned on its side with nothing focused, iOS
+// reported a half-turned page (393 wide, 393 tall), which became the upright
+// page's height; back upright with the keyboard, its 68 px sliver then matched
+// nothing and the composer stayed under the keyboard.
+test('a half-turned reading does not become the upright page height', () => {
+  const env = phoneViewport(true, memory());
+  keyboard(env, 456);
+  dismiss(env);
+  Object.assign(env.win, { innerWidth: 393, innerHeight: 393 });
+  env.vv.height = 393;
+  env.fire('orientationchange');
+  Object.assign(env.win, { innerWidth: 852, innerHeight: 393 });
+  env.fire('resize');
+  env.doc.activeElement = { tagName: 'TEXTAREA' };
+  env.fire('focusin');
+  env.win.innerHeight = env.vv.height = 325;
+  env.fire('resize');
+  Object.assign(env.win, { innerWidth: 393, innerHeight: 784 });
+  env.vv.height = 784;
+  env.fire('orientationchange');
+  env.fire('resize');
+  assert.equal(env.height(), '456px', 'upright again, above the keyboard it measured');
+});
+
 test('moving focus between fields keeps the keyboard fitted', () => {
   const env = phoneViewport(true, memory());
   keyboard(env, 456);

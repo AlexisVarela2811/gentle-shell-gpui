@@ -3977,7 +3977,9 @@ export function fitKeyboard(win = globalThis.window) {
       // innerHeight, which pinch zoom never changes. Not while the keyboard is
       // still up (focus passing between fields goes through the body), when a
       // Home Screen app's innerHeight reads the shrunken page.
-      if (win.innerHeight && !fitted) full.set(width, win.innerHeight);
+      // Only ever taller: at a given width that page never shrinks, but a
+      // turn can report a half-updated one (393 wide and 393 tall).
+      if (win.innerHeight && !fitted) full.set(width, Math.max(full.get(width) ?? 0, win.innerHeight));
     } else {
       // Rotated with the keyboard open, or hidden by an iPad's keyboard key
       // with the field still focused, the page may never have been seen
