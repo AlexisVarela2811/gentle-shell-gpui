@@ -208,9 +208,9 @@ pub(super) struct History {
     stale_generations: HashSet<String>,
     pending_generations: HashSet<String>,
     manual_retry: bool,
-    // The person clicked retry on a failed renewal: take the host's
-    // projection even when it holds fewer rows than the tab counted.
-    retry_asked: bool,
+    // The epoch of the renewal a retry click started: only its reply takes
+    // the host's projection with fewer rows than the tab counted.
+    retry_asked: Option<u64>,
     // None for local sessions and known legacy/truncated snapshots.
     checkpoint_total: Option<u64>,
     pages: VecDeque<Page>,
@@ -511,7 +511,9 @@ impl SessionView {
                         || rows.any(|new| same_row(old, new))
                 })
             }
-            None => false,
+            // A host that shrank to one page sends it unversioned; installing
+            // it clears the paged window.
+            None => asked && data["historyPage"].is_null(),
         }
     }
 
@@ -521,7 +523,7 @@ impl SessionView {
         data: Option<&Value>,
         cx: &mut Context<Self>,
     ) {
-        let asked = std::mem::take(&mut self.history.retry_asked);
+        let asked = self.history.retry_asked.take() == Some(self.history.epoch);
         let Some((data, messages)) = data.and_then(|d| Some((d, d["messages"].as_array()?))) else {
             self.renewal_status(cx);
             return;
@@ -609,8 +611,12 @@ impl SessionView {
             self.fetch_history(side, fetch, cx);
         } else if self.history.renewing_tail() && self.history.status.is_some() {
             self.history.manual_retry = false;
-            self.history.retry_asked = true;
+            let epoch = self.history.epoch;
             self.bound_live_history(cx);
+            // A running turn or a renewal in flight starts nothing to grant.
+            if self.history.epoch != epoch {
+                self.history.retry_asked = Some(self.history.epoch);
+            }
         }
     }
 

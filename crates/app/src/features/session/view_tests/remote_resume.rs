@@ -1999,3 +1999,150 @@ fn retry_of_a_failed_page_asks_the_same_cursor_again(cx: &mut TestAppContext) {
             .any(|m| m["command"]["type"] == "get_messages")
     );
 }
+
+/// A paged tab (5 rows) whose live suffix outgrew the first page (51
+/// rows), so its next settled turn renews the snapshot.
+fn overgrown(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext, Played) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    played.play(&view, cx, &five_pages(), |cx| probed(&view, cx));
+    view.update_in(cx, |v, window, cx| {
+        let rows = (0..51)
+            .map(|i| {
+                Incoming::Event(json!({"type":"message_start",
+                    "message":{"role":"user","content":format!("live{i}")}}))
+            })
+            .collect::<Vec<_>>();
+        v.handle_batch(rows, window, cx);
+    });
+    (view, cx, played)
+}
+
+/// The host answering every `get_messages` with `data`.
+fn renewing(data: Value) -> impl Fn(&Value) -> Vec<Value> {
+    move |message: &Value| {
+        let mut replies = studio(message);
+        if message["command"]["type"] == "get_messages" {
+            replies[0]["record"]["data"] = data.clone();
+        }
+        replies
+    }
+}
+
+/// A projection of `generation` with fewer rows (40) than the tab counted.
+fn shrunk(generation: &str) -> Value {
+    json!({"messages":[{"role":"user","content":"live50"}],
+        "historyPage":{"generation":generation,"total":40,"start":39,"before":"older","after":null}})
+}
+
+/// Whether no renewal is loading.
+fn renewal_settled(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> bool {
+    view.read_with(cx, |v, _| {
+        v.history_status().as_deref() != Some("Loading conversation…")
+    })
+}
+
+/// The tab's next renewal, answered with a shrunk projection, is refused:
+/// the retry bar stays.
+fn next_renewal_keeps_the_bar(
+    view: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+    played: &mut Played,
+) {
+    played.play(view, cx, &renewing(shrunk("c")), |cx| {
+        renewal_settled(view, cx)
+    });
+    view.read_with(cx, |v, _| {
+        assert_eq!(
+            v.history_status().as_deref(),
+            Some("Couldn’t load messages. Click to retry.")
+        );
+    });
+}
+
+/// A paged tab whose host shrank to one page gets that page unversioned
+/// (no `historyPage`). The retry bar takes it, and the paged window goes.
+#[gpui::test]
+fn retry_takes_a_short_unversioned_renewal_of_a_paged_tab(cx: &mut TestAppContext) {
+    use gentle_core::transcript::Item;
+    let (view, cx, mut played) = overgrown(cx);
+    let short = renewing(json!({"messages":[{"role":"user","content":"live50"}]}));
+    view.update(cx, |v, cx| v.bound_live_history(cx));
+    played.play(&view, cx, &short, |cx| renewal_settled(&view, cx));
+    view.read_with(cx, |v, _| {
+        assert_eq!(
+            v.history_status().as_deref(),
+            Some("Couldn’t load messages. Click to retry.")
+        );
+    });
+    view.update(cx, |v, cx| v.history_retry(cx));
+    played.play(&view, cx, &short, |cx| renewal_settled(&view, cx));
+    view.read_with(cx, |v, _| {
+        assert!(v.history_status().is_none());
+        assert!(matches!(&v.transcript.items[..], [Item::User { text, .. }] if text == "live50"));
+    });
+    // No older page is left to ask for.
+    view.update(cx, |v, cx| v.history_scroll(true, false, cx));
+    played.play(&view, cx, &short, |_| true);
+    assert!(
+        !played
+            .sent
+            .iter()
+            .any(|m| m["command"]["type"] == "get_history_page")
+    );
+}
+
+/// A retry clicked while a turn runs starts no renewal, so the automatic
+/// renewal after the turn keeps the lower bound.
+#[gpui::test]
+fn retry_during_a_turn_leaves_the_next_renewal_bounded(cx: &mut TestAppContext) {
+    let (view, cx, mut played) = overgrown(cx);
+    view.update(cx, |v, cx| v.bound_live_history(cx));
+    played.play(&view, cx, &renewing(shrunk("b")), |cx| {
+        renewal_settled(&view, cx)
+    });
+    view.update_in(cx, |v, window, cx| {
+        v.handle_batch(
+            vec![Incoming::Event(json!({"type":"agent_start"}))],
+            window,
+            cx,
+        );
+        v.history_retry(cx);
+        let settled = json!({"type":"agent_settled","aborted":false});
+        v.handle_batch(vec![Incoming::Event(settled)], window, cx);
+    });
+    next_renewal_keeps_the_bar(&view, cx, &mut played);
+}
+
+/// A retry clicked on a renewal still loading starts nothing; once that
+/// renewal is dropped on reconnect, the next one keeps the lower bound.
+#[gpui::test]
+fn retry_while_a_renewal_loads_leaves_the_next_renewal_bounded(cx: &mut TestAppContext) {
+    let (view, cx, mut played) = overgrown(cx);
+    view.update_in(cx, |v, window, cx| {
+        v.bound_live_history(cx);
+        v.history_retry(cx);
+        let reconnecting = json!({"type": pi_rpc::remote::RECONNECTING});
+        v.handle_batch(vec![Incoming::Event(reconnecting)], window, cx);
+        v.bound_live_history(cx);
+    });
+    next_renewal_keeps_the_bar(&view, cx, &mut played);
+}
+
+/// The renewal a retry started, dropped on reconnect, takes its exception
+/// with it: the next automatic renewal keeps the lower bound.
+#[gpui::test]
+fn dropped_retry_renewal_leaves_the_next_renewal_bounded(cx: &mut TestAppContext) {
+    let (view, cx, mut played) = overgrown(cx);
+    view.update(cx, |v, cx| v.bound_live_history(cx));
+    played.play(&view, cx, &renewing(shrunk("b")), |cx| {
+        renewal_settled(&view, cx)
+    });
+    view.update_in(cx, |v, window, cx| {
+        v.history_retry(cx);
+        let reconnecting = json!({"type": pi_rpc::remote::RECONNECTING});
+        v.handle_batch(vec![Incoming::Event(reconnecting)], window, cx);
+        v.bound_live_history(cx);
+    });
+    next_renewal_keeps_the_bar(&view, cx, &mut played);
+}
