@@ -482,10 +482,15 @@ impl SessionView {
     /// The text grew (you typed): blow a small kiss from the caret. At most
     /// one every `KISS_GAP` and `KISSES_MAX` alive, so it stays a sprinkle.
     /// None when Configuration turned them off, or with reduced motion.
-    pub(in crate::features::session) fn blow_kiss(&mut self, cx: &mut Context<Self>) {
-        let len = self.composer.read(cx).value().len();
-        let typed = len > self.composer_len;
-        self.composer_len = len;
+    /// `edited_len` is the length the edit left, before the app rewrote its
+    /// tokens; the length recorded for next time is the one it has now.
+    pub(in crate::features::session) fn blow_kiss(
+        &mut self,
+        edited_len: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let typed = edited_len > self.composer_len;
+        self.composer_len = self.composer.read(cx).value().len();
         if !typed || !crate::shared::kisses::typing(cx).plays(cx.reduce_motion()) {
             return;
         }

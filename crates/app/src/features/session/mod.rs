@@ -462,9 +462,12 @@ impl SessionView {
                 |this, _, event: &InputEvent, window, cx| match event {
                     InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
                     InputEvent::Change => {
+                        // Measured before `sync_tokens`: its renumbering is
+                        // the app's rewrite, not typing.
+                        let edited_len = this.composer.read(cx).value().len();
                         this.sync_tokens(window, cx);
                         this.voice_provisional_check(cx);
-                        this.blow_kiss(cx);
+                        this.blow_kiss(edited_len, cx);
                         cx.notify();
                     }
                     InputEvent::Focus | InputEvent::Blur => {
