@@ -290,21 +290,98 @@ test('fixed sheet backdrops and dialogs fit the same visible area as the compose
   assert.match(rule('.sheet'), /padding-bottom: env\(safe-area-inset-bottom\)/);
 });
 
-function phoneViewport(standalone) {
-  const handlers = {};
-  const listen = (name, fn) => { handlers[name] = fn; };
+function phoneViewport(standalone, localStorage) {
+  // One listener table per target: a window scroll is not a viewport scroll.
+  const handlers = { vv: {}, doc: {}, win: {} };
+  const on = (target) => (name, fn) => { handlers[target][name] = fn; };
   const classes = new Set(), styles = new Map();
   const root = {
     classList: { toggle: (key, on) => on ? classes.add(key) : classes.delete(key) },
     style: { setProperty: (k, v) => styles.set(k, v), removeProperty: (k) => styles.delete(k) },
   };
-  const vv = { height: 852, scale: 1, addEventListener: listen };
-  const doc = { documentElement: root, addEventListener: listen };
+  const vv = { height: 852, scale: 1, addEventListener: on('vv') };
+  const doc = { documentElement: root, addEventListener: on('doc') };
+  const scrolls = [];
   const win = { document: doc, navigator: { standalone, userAgent: 'iPhone' }, innerWidth: 393, innerHeight: 852,
-    visualViewport: vv, addEventListener: listen };
+    visualViewport: vv, addEventListener: on('win'), localStorage, scrollY: 0,
+    scrollTo: (x, y) => { scrolls.push([x, y]); win.scrollY = y; } };
   app.fitKeyboard(win);
-  return { win, doc, vv, classes, height: () => styles.get('--vvh'), fire: (name) => handlers[name]?.() };
+  const fire = (name) => { for (const target of Object.values(handlers)) target[name]?.(); };
+  const fireOn = (target, name) => handlers[target][name]?.();
+  return { win, doc, vv, classes, scrolls, fire, fireOn, height: () => styles.get('--vvh') };
 }
+
+// What an iPhone 15 Pro on iOS 27 reports in a Home Screen app: the layout
+// itself shrinks with the keyboard (innerHeight and vv both 852 -> 456), and
+// after a rotation both report 784 while the keyboard still covers ~396 px.
+const memory = () => {
+  const items = new Map();
+  return { getItem: (k) => items.get(k) ?? null, setItem: (k, v) => items.set(k, String(v)) };
+};
+const keyboard = (env, height) => {
+  env.doc.activeElement = { tagName: 'TEXTAREA' };
+  env.fire('focusin');
+  env.win.innerHeight = env.vv.height = height;
+  env.fire('resize');
+};
+const dismiss = (env) => {
+  env.doc.activeElement = null;
+  env.fire('focusout');
+  env.win.innerHeight = env.vv.height = 852;
+  env.fire('resize');
+};
+const rotate = (env) => {
+  Object.assign(env.win, { innerWidth: 852, innerHeight: 393 });
+  env.vv.height = 393;
+  env.fire('orientationchange');
+  Object.assign(env.win, { innerWidth: 393, innerHeight: 852 });
+  env.vv.height = 852;
+  env.fire('resize');
+};
+
+test('a Home Screen iPhone learns the keyboard when the whole layout shrinks with it', () => {
+  const env = phoneViewport(true, memory());
+  keyboard(env, 456);
+  assert.equal(env.height(), '456px', 'a 396 px drop is a keyboard, even with innerHeight down too');
+  dismiss(env);
+  rotate(env);
+  keyboard(env, 784);
+  assert.equal(env.height(), '456px', 'the 784 WebKit reports after a rotation is not the visible area');
+  dismiss(env);
+  assert.equal(env.height(), undefined);
+});
+
+test('a Home Screen iPhone remembers the keyboard across launches', () => {
+  const storage = memory();
+  keyboard(phoneViewport(true, storage), 456);
+  // A later launch: landscape first, then portrait, never opened upright.
+  const env = phoneViewport(true, storage);
+  rotate(env);
+  keyboard(env, 784);
+  assert.equal(env.height(), '456px');
+  // Without anything remembered, there is nothing safe to guess.
+  const fresh = phoneViewport(true, memory());
+  rotate(fresh);
+  keyboard(fresh, 784);
+  assert.equal(fresh.height(), undefined);
+  // A storage the browser refuses is no memory, not an error.
+  const refused = { getItem() { throw new Error('denied'); }, setItem() { throw new Error('denied'); } };
+  assert.doesNotThrow(() => keyboard(phoneViewport(true, refused), 456));
+});
+
+test('the page iOS scrolls up when the keyboard comes back is put back, unless zoomed', () => {
+  const env = phoneViewport(true, memory());
+  keyboard(env, 456);
+  env.win.scrollY = 511;
+  env.fireOn('win', 'scroll');
+  assert.deepEqual(env.scrolls.at(-1), [0, 0]);
+  assert.equal(env.win.scrollY, 0);
+  env.vv.scale = 1.5;
+  env.win.scrollY = 120;
+  const before = env.scrolls.length;
+  env.fireOn('win', 'scroll');
+  assert.equal(env.scrolls.length, before, 'a pinch-zoomed page pans freely');
+});
 
 test('an installed iPhone can recover a measured keyboard after rotating back', () => {
   const { win, doc, vv, fire, height, classes } = phoneViewport(true);

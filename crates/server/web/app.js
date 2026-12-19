@@ -3901,6 +3901,17 @@ async function pushTest() {
 
 // iOS ignores interactive-widget=resizes-content. Fit the page, including its
 // sheets, to the visible area without mistaking pinch zoom for a keyboard.
+//
+// Elsewhere the keyboard is a visual viewport much shorter than the tallest
+// one seen at this width. A Home Screen app on iOS shrinks the whole layout
+// with the keyboard (innerHeight too), so iOS compares with the page's height
+// while nothing editable has focus, kept per width (one per orientation).
+// After a rotation WebKit can report the keyboard as just its accessory bar
+// (852 -> 784 on an iPhone 15 Pro while the keyboard covers ~396 px) until
+// the app is relaunched. An iPhone Home Screen app then reuses the visible
+// height it really measured at this width, remembered across launches. A
+// hardware keyboard's bar after a rotation looks the same and is fitted too.
+const KEYBOARD_KEY = 'gentle-shell.keyboard';
 export function fitKeyboard(win = globalThis.window) {
   const vv = win?.visualViewport;
   if (!vv) return;
@@ -3909,54 +3920,76 @@ export function fitKeyboard(win = globalThis.window) {
   // WebKit exposes standalone as a boolean in both Safari and Home Screen apps.
   const ios = typeof win.navigator?.standalone === 'boolean';
   const home = ios && win.navigator.standalone;
+  const phone = home && /iPhone/.test(win.navigator.userAgent ?? '');
   if (home) root.classList.toggle('ios-home', true);
   let width = win.innerWidth;
   let tallest = 0;
   let rotated = false;
-  let measured;
-  let beforeFocus = 0;
+  const full = new Map(); // width -> the page's height with nothing editable focused
+  let saved = {}; // width -> { full, height } of a keyboard really measured
+  if (phone) {
+    try {
+      saved = JSON.parse(win.localStorage?.getItem(KEYBOARD_KEY) ?? '{}') ?? {};
+    } catch {
+      saved = {};
+    }
+  }
+  const remember = (entry) => {
+    if (saved[width]?.full === entry.full && saved[width]?.height === entry.height) return;
+    saved = { ...saved, [width]: entry };
+    try {
+      win.localStorage?.setItem(KEYBOARD_KEY, JSON.stringify(saved));
+    } catch {
+      // Storage refused (private mode): remembered for this launch only.
+    }
+  };
   const fit = () => {
     if (vv.scale && Math.abs(vv.scale - 1) > 0.01) return;
     if (win.innerWidth !== width) {
       width = win.innerWidth;
-      tallest = beforeFocus = 0;
+      tallest = 0;
     }
-    tallest = Math.max(tallest, vv.height);
-    // During zoom-out a stale, oversized viewport can arrive at scale 1.
-    if (win.innerHeight) tallest = Math.min(tallest, win.innerHeight);
     const field = doc.activeElement;
     const editing = field?.isContentEditable || (!field?.readOnly &&
       (field?.tagName === 'TEXTAREA' || (field?.tagName === 'INPUT' &&
         !/^(button|checkbox|radio|range|file|submit|reset|color|date|time)$/.test(field.type))));
     let height = 0;
-    if ((!ios || editing) && tallest - vv.height > 150) {
-      height = vv.height;
-      if (home && /iPhone/.test(win.navigator.userAgent)) {
-        measured = { width, tallest, height };
-        rotated = false;
+    if (!ios) {
+      tallest = Math.max(tallest, vv.height);
+      // During zoom-out a stale, oversized viewport can arrive at scale 1.
+      if (win.innerHeight) tallest = Math.min(tallest, win.innerHeight);
+      if (tallest - vv.height > 150) height = vv.height;
+    } else if (!editing) {
+      // innerHeight, which pinch zoom never changes.
+      if (win.innerHeight) full.set(width, win.innerHeight);
+    } else {
+      const page = full.get(width) ?? 0;
+      const drop = page - vv.height;
+      const entry = saved[width];
+      if (drop > 150) {
+        height = vv.height;
+        if (phone) remember({ full: page, height });
+      } else if (phone && rotated && drop >= 44 && entry?.full === page &&
+                 entry.height < vv.height && Math.abs(vv.height - win.innerHeight) < 1) {
+        height = entry.height;
       }
-      beforeFocus = 0;
-    } else if (home && rotated && editing && measured?.width === width &&
-               beforeFocus === measured.tallest && vv.height === win.innerHeight &&
-               beforeFocus - vv.height >= 44 && beforeFocus - vv.height < 150) {
-      // After rotating back, WebKit can shrink both heights by just the
-      // accessory bar. Only reuse a real measurement from this same layout.
-      height = measured.height;
     }
     root.classList.toggle('keyboard', height > 0);
     if (height) root.style.setProperty('--vvh', `${height}px`);
     else root.style.removeProperty('--vvh');
+    // The page itself never scrolls: only the lists inside it do. iOS still
+    // scrolls it to show a focused field, sometimes after the keyboard settled.
     if (win.scrollY || vv.offsetTop) win.scrollTo(0, 0);
   };
   vv.addEventListener('resize', fit);
   vv.addEventListener('scroll', fit);
   if (ios) {
-    doc.addEventListener('focusin', () => { beforeFocus = vv.height; fit(); });
-    doc.addEventListener('focusout', () => { beforeFocus = 0; fit(); });
-    doc.addEventListener('visibilitychange', () => { beforeFocus = 0; fit(); });
-    win.addEventListener('pageshow', fit);
-    win.addEventListener('resize', fit);
-    win.addEventListener('orientationchange', () => { rotated = true; fit(); });
+    for (const name of ['focusin', 'focusout', 'visibilitychange']) doc.addEventListener(name, fit);
+    for (const name of ['pageshow', 'resize', 'scroll']) win.addEventListener(name, fit);
+    win.addEventListener('orientationchange', () => {
+      rotated = true;
+      fit();
+    });
   }
   fit();
 }
