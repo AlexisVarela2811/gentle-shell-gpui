@@ -1575,15 +1575,28 @@ export function conversation(machineId, sessionId) {
   // drag lasts from touchstart to touchend: the browser cancels its pointer
   // (pointercancel) as soon as the native pan takes over, with the finger still
   // down, so pointer events only track a mouse or a pen.
-  for (const name of ['touchstart', 'wheel', 'pointerdown', 'keydown', 'touchend', 'touchcancel', 'pointerup', 'pointercancel']) {
+  // A mouse can leave the transcript before release. Listen in capture phase
+  // rather than capturing the pointer, which would retarget clicks on links.
+  let dragPointer = null;
+  const release = (e) => {
+    if (dragPointer === null || e.pointerId !== dragPointer) return;
+    dragPointer = null;
+    dragging = false;
+    touchedAt = Date.now();
+  };
+  document.addEventListener('pointerup', release, true);
+  document.addEventListener('pointercancel', release, true);
+  for (const name of ['touchstart', 'wheel', 'pointerdown', 'keydown', 'touchend', 'touchcancel']) {
     const down = name === 'touchstart' || name === 'pointerdown';
     const up = name.endsWith('end') || name.endsWith('up') || name.endsWith('cancel');
     const pointer = name.startsWith('pointer');
     tx.addEventListener(name, (e) => {
       touchedAt = Date.now();
       if (pointer && e?.pointerType === 'touch') return;
-      if (down) dragging = true;
-      else if (up) dragging = false;
+      if (down) {
+        dragging = true;
+        dragPointer = pointer ? e.pointerId : null;
+      } else if (up) dragging = false;
     }, { passive: true });
   }
   tx.addEventListener('scroll', () => {
@@ -2425,6 +2438,8 @@ export function conversation(machineId, sessionId) {
       stopPoll();
       sheetOpen?.();
       resized.disconnect();
+      document.removeEventListener('pointerup', release, true);
+      document.removeEventListener('pointercancel', release, true);
       cancelAnimationFrame(frame);
       document.title = 'Gentle Shell';
     },

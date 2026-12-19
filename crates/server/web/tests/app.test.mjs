@@ -1829,6 +1829,33 @@ test('a drag that began before a resize keeps scrolling, and its momentum too', 
   assert.equal(tx.scrollTop, 1000, 'a reset while it settles is not the reader');
 });
 
+test('releasing the mouse outside the transcript ends the drag before a resize', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
+  const env = page(t, [studio([{ id: 'mouse', state: 'working', title: 'Busy', cwd: '/work/x' }])]);
+  const outside = new EventTarget();
+  document.addEventListener = outside.addEventListener.bind(outside);
+  document.removeEventListener = outside.removeEventListener.bind(outside);
+  let resize;
+  globalThis.ResizeObserver = class { constructor(fn) { resize = fn; } observe() {} disconnect() {} };
+  const view = app.conversation('m', 'mouse');
+  env.leaves.push(() => view.leave());
+  const tx = ofClass(env.root, 'tx')[0];
+  Object.assign(tx, { scrollHeight: 3000, clientHeight: 700 });
+  resize();
+  t.mock.timers.tick(1000);
+  const pointer = { pointerType: 'mouse', pointerId: 1 };
+  await tx.fire('pointerdown', pointer);
+  tx.scrollTop = 2000;
+  await tx.fire('scroll');
+  outside.dispatchEvent(Object.assign(new Event('pointerup'), pointer));
+  t.mock.timers.tick(50);
+  tx.clientHeight = 500;
+  resize();
+  tx.scrollTop = 0;
+  await tx.fire('scroll');
+  assert.equal(tx.scrollTop, 2200, 'restore the 300px gap after the resize');
+});
+
 test('one action in the composer: Stop while the agent works and nothing is typed, Send otherwise', async (t) => {
   const { root, stream } = conversationOf(t, { id: 's1', state: 'working', title: 'Busy', cwd: '/work/x' });
   stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
