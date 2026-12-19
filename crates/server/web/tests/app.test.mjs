@@ -351,6 +351,22 @@ test('a Home Screen iPhone learns the keyboard when the whole layout shrinks wit
   assert.equal(env.height(), undefined);
 });
 
+// Seen on the iPhone: after a rotation WebKit also reported a live keyboard
+// 26 px too short (481.65625 instead of 456), covering the composer's edge.
+test('after a rotation the keyboard WebKit reports is not learned, nor beats a real one', () => {
+  const storage = memory();
+  const env = phoneViewport(true, storage);
+  keyboard(env, 456);
+  dismiss(env);
+  rotate(env);
+  keyboard(env, 481.65625);
+  assert.equal(env.height(), '456px', 'the smaller, measured height wins');
+  assert.deepEqual(JSON.parse(storage.getItem('gentle-shell.keyboard'))[393], { full: 852, height: 456 });
+  dismiss(env);
+  keyboard(env, 420);
+  assert.equal(env.height(), '420px', 'a taller keyboard still fits above it');
+});
+
 test('a Home Screen iPhone remembers the keyboard across launches', () => {
   const storage = memory();
   keyboard(phoneViewport(true, storage), 456);

@@ -3968,7 +3968,10 @@ export function fitKeyboard(win = globalThis.window) {
       const entry = saved[width];
       if (drop > 150) {
         height = vv.height;
-        if (phone) remember({ full: page, height });
+        // Once rotated, WebKit's numbers can be off by a bar until relaunch:
+        // only learn from before, and never fit taller than that.
+        if (phone && !rotated) remember({ full: page, height });
+        else if (phone && entry?.full === page) height = Math.min(height, entry.height);
       } else if (phone && rotated && drop >= 44 && entry?.full === page &&
                  entry.height < vv.height && Math.abs(vv.height - win.innerHeight) < 1) {
         height = entry.height;
