@@ -419,6 +419,34 @@ fn dictation_blows_no_kiss(cx: &mut TestAppContext) {
     view.read_with(cx, |view, _| assert_eq!(view.kisses.len(), 1));
 }
 
+/// A voice write that drops a paste's token makes the composer renumber
+/// the rest, and `[Pasted text#2]` growing to `[Pasted text #1]` is the
+/// app's rewrite, not typing: it blows no kiss either.
+#[gpui::test]
+fn renumbering_after_dictation_blows_no_kiss(cx: &mut TestAppContext) {
+    let (view, cx) = voice_tab(true, cx);
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    view.update(cx, |view, _| {
+        for text in ["first", "second"] {
+            view.pasted
+                .push(crate::features::session::attachments::PastedText::new(
+                    text.into(),
+                ));
+        }
+    });
+    type_text(&view, cx, "[Pasted text#2] ");
+    caret_to_end(&view, cx);
+    recording(&view, cx);
+    assert!(drawn(cx, "voice-recording-pulse"));
+
+    feed(&view, cx, &partial_event(3, "[Pasted text #1]"));
+    feed(&view, cx, &partial_event(4, "hola"));
+    assert_eq!(composer_text(&view, cx), "[Pasted text #1] hola");
+    view.read_with(cx, |view, _| {
+        assert!(view.kisses.is_empty(), "the app renumbered that token");
+    });
+}
+
 #[gpui::test]
 fn send_while_recording_cuts_commits_and_submits(cx: &mut TestAppContext) {
     let (view, cx) = voice_tab(true, cx);
