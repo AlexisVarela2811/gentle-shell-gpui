@@ -3938,6 +3938,7 @@ export function fitKeyboard(win = globalThis.window) {
   let width = win.innerWidth;
   let tallest = 0;
   let rotated = false;
+  let fitted = false; // the last fit was above a keyboard
   const full = new Map(); // width -> the page's height with nothing editable focused
   let saved = {}; // width -> { full, height } of a keyboard really measured
   if (phone) {
@@ -3973,8 +3974,10 @@ export function fitKeyboard(win = globalThis.window) {
       if (win.innerHeight) tallest = Math.min(tallest, win.innerHeight);
       if (tallest - vv.height > 150) height = vv.height;
     } else if (!editing) {
-      // innerHeight, which pinch zoom never changes.
-      if (win.innerHeight) full.set(width, win.innerHeight);
+      // innerHeight, which pinch zoom never changes. Not while the keyboard is
+      // still up (focus passing between fields goes through the body), when a
+      // Home Screen app's innerHeight reads the shrunken page.
+      if (win.innerHeight && !fitted) full.set(width, win.innerHeight);
     } else {
       // Rotated with the keyboard open, or hidden by an iPad's keyboard key
       // with the field still focused, the page may never have been seen
@@ -3994,7 +3997,8 @@ export function fitKeyboard(win = globalThis.window) {
         height = entry.height;
       }
     }
-    root.classList.toggle('keyboard', height > 0);
+    fitted = height > 0;
+    root.classList.toggle('keyboard', fitted);
     if (height) root.style.setProperty('--vvh', `${height}px`);
     else root.style.removeProperty('--vvh');
     // The page itself never scrolls: only the lists inside it do. iOS still

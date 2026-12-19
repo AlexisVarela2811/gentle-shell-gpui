@@ -394,6 +394,23 @@ test('an iPad keeps the composer above a keyboard it rotated with', () => {
   assert.equal(env.height(), '360px');
 });
 
+// Focus moving between two fields passes through the body with the keyboard
+// still up, when a Home Screen app's innerHeight already reads the shrunken
+// page: that is not the page without the keyboard.
+test('moving focus between fields keeps the keyboard fitted', () => {
+  const env = phoneViewport(true, memory());
+  keyboard(env, 456);
+  env.doc.activeElement = null;
+  env.fire('focusout');
+  env.doc.activeElement = { tagName: 'INPUT', type: 'search' };
+  env.fire('focusin');
+  assert.equal(env.height(), '456px', 'still above the keyboard in the second field');
+  dismiss(env);
+  assert.equal(env.height(), undefined);
+  keyboard(env, 456);
+  assert.equal(env.height(), '456px', 'the page height was learned again once it closed');
+});
+
 test('a Home Screen iPhone remembers the keyboard across launches', () => {
   const storage = memory();
   keyboard(phoneViewport(true, storage), 456);
