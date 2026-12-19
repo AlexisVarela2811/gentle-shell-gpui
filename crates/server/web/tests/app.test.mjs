@@ -278,6 +278,11 @@ test('with the keyboard open the page fits above it and stays at the top', () =>
   assert.doesNotThrow(() => app.fitKeyboard({}));
 });
 
+test('only the iOS Home Screen shell clears the blurred status bar band', () => {
+  assert.match(rule('html.ios-home .app'), /padding-top: calc\(env\(safe-area-inset-top\) \+ 1.5rem\)/);
+  assert.doesNotMatch(rule('.app'), /padding-top:/);
+});
+
 function phoneViewport(standalone) {
   const handlers = {};
   const listen = (name, fn) => { handlers[name] = fn; };

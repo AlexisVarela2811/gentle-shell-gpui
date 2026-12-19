@@ -52,6 +52,8 @@
 html, body { margin: 0; height: 100%; height: 100dvh; overflow: hidden; overscroll-behavior: none }
 /* Installed WebKit can shrink dvh itself after a rotation. */
 html.ios-home, html.ios-home body { height: 100vh }
+/* Keep the header below the blurred status bar band (CASTANOFISCALES, #805). */
+html.ios-home .app { padding-top: calc(env(safe-area-inset-top) + 1.5rem) }
 /* iOS ignores resizes-content and dvh doesn't shrink for the keyboard, so it
    scrolls the whole page up to show the composer and the header goes off the
    top. While the keyboard is open the page is as tall as what's left above it
