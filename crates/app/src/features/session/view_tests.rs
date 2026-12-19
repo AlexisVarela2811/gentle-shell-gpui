@@ -778,6 +778,32 @@ fn the_dock_lists_helpers_and_a_click_shows_one_helpers_activity(cx: &mut TestAp
     });
 }
 
+/// A model id keeps its provider half: the card draws the whole value and
+/// carries it on hover, instead of cutting it at the provider.
+#[gpui::test]
+fn the_agent_card_draws_the_whole_model_id(cx: &mut TestAppContext) {
+    let (view, cx) = open(&["get_subagent_thread"], cx);
+    view.update(cx, |view, cx| {
+        view.open_agents_panel(AgentsTab::Activity, cx);
+    });
+    cx.run_until_parked();
+    assert!(drawn(cx, "agent-detail-model-anthropic/claude-sonnet-4"));
+    // The id has the card's whole width, not a tile's share of a row: in a
+    // tile beside the cost it got half and ended in an ellipsis.
+    let model = cx
+        .debug_bounds("agent-detail-model-anthropic/claude-sonnet-4")
+        .expect("the model line");
+    let card = cx
+        .debug_bounds("agent-detail-card")
+        .expect("the detail card");
+    assert!(
+        model.size.width >= card.size.width * 0.95,
+        "model line {:?} narrower than its card {:?}",
+        model.size.width,
+        card.size.width
+    );
+}
+
 /// A helper's activity opens in the docked panel when it shows the agent,
 /// else in the Agents window on its Activity tab with that helper selected.
 #[gpui::test]
