@@ -164,6 +164,7 @@ impl SessionView {
                 token_breakdown: language::text(cx, "session.details.token_breakdown"),
                 message_breakdown: language::text(cx, "session.details.message_breakdown"),
                 names,
+                group_separator: language::text(cx, "session.details.digit_group_separator"),
             };
             let mut rows = vec![
                 (texts.conversation.clone(), self.title()),

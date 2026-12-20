@@ -1307,6 +1307,7 @@
   "session.details.project": "Project",
   "session.details.reasoning_effort": "Reasoning effort",
   "session.details.reported_cost": "Reported cost (USD)",
+  "session.details.digit_group_separator": ",",
   "session.details.session_file": "Session file",
   "session.details.session_id": "Session ID",
   "session.details.session_totals": "Session totals",
