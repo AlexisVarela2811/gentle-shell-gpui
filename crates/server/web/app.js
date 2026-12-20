@@ -1542,7 +1542,7 @@ export function conversation(machineId, sessionId) {
   let gap = 0;
   let height = 0;
   let seen = 0; // its content's height when gap was last measured
-  let pending = false; // gap was kept while it all fitted, not measured since
+  let pending = false; // gap was kept while the box was too tall to show it
   let resizedAt = -Infinity; // when the transcript's box last changed size
   let touchedAt = -Infinity; // when the reader last put a finger, wheel or key on it, or lifted it
   let dragging = false; // a finger or pointer is on it right now
@@ -1562,7 +1562,8 @@ export function conversation(machineId, sessionId) {
   const grown = () => {
     gap += Math.max(0, tx.scrollHeight - seen);
     seen = tx.scrollHeight;
-    pending = false;
+    // Still kept while the box is too tall to scroll back to it.
+    pending = gap > tx.scrollHeight - tx.clientHeight;
   };
   // New lines below the reader. If the box changed size in the same frame, or
   // the place was kept while it all fitted, fromEnd() is not where the reader

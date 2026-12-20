@@ -2053,8 +2053,12 @@ test('lines that make a fitting transcript scroll again keep where the reader wa
   size.box = 1100;
   resize();
   turnOf();
-  // More lines than the grown box holds, with the box unchanged.
+  // More lines than the grown box holds, with the box unchanged: the place
+  // is still out of reach (only 100 px to scroll), and stays kept through
+  // another redraw.
   size.content = 1200;
+  await redraw();
+  turnOf();
   await redraw();
   turnOf();
   size.box = 700;
