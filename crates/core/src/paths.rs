@@ -154,10 +154,10 @@ pub fn within(path: &str, folder: &str, ignore_case: bool) -> bool {
 /// A folder picked on another machine, as a workspace root there: spelled
 /// as [`normalize`] does (a Windows path with forward slashes, no trailing
 /// slash), the root kept whole (`/`, `C:/`). `None` when it isn't absolute
-/// (`~`, a relative path): that machine would read it from wherever a
-/// session starts.
+/// (`~`, a relative path, a blank one): that machine would read it from
+/// wherever a session starts. Spaces are part of a picked path, never
+/// trimmed: `/srv/app ` is not `/srv/app`.
 pub fn absolute_folder(path: &str) -> Option<String> {
-    let path = path.trim();
     let folder = normalize(path);
     match folder.as_bytes() {
         [] if path.starts_with('/') => Some("/".into()),
@@ -492,12 +492,19 @@ mod tests {
 
     /// A folder picked on another machine keeps that machine's spelling with
     /// forward slashes and no trailing slash, a Windows one included; the
-    /// root stays whole, and a folder that isn't absolute is refused.
+    /// root stays whole, and a folder that isn't absolute is refused. Spaces
+    /// are part of a picked folder's name: kept as named, never trimmed (one
+    /// before the root makes it not absolute), and a blank one is refused.
     #[test]
     fn a_machine_folder_is_absolute_and_spelled_one_way() {
         for (picked, kept) in [
             ("/home/me/app/", Some("/home/me/app")),
-            ("  /srv/app  ", Some("/srv/app")),
+            ("/srv/app ", Some("/srv/app ")),
+            ("/srv/app /", Some("/srv/app ")),
+            ("/srv/ app", Some("/srv/ app")),
+            (r"C:\work\app ", Some("C:/work/app ")),
+            ("  /srv/app  ", None),
+            ("   ", None),
             ("/", Some("/")),
             ("//", Some("/")),
             (r"C:\work\app", Some("C:/work/app")),
@@ -525,5 +532,8 @@ mod tests {
         assert_eq!(folder_name("C:/work/app"), "app");
         assert_eq!(folder_name("/"), "/");
         assert_eq!(folder_name("C:/"), "C:");
+        // Its spaces are part of its name.
+        assert_eq!(folder_name("/srv/app "), "app ");
+        assert_eq!(folder_name("/srv/ app"), " app");
     }
 }

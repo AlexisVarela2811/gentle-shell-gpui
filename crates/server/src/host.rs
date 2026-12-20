@@ -4950,8 +4950,11 @@ mod tests {
         if let Some(home) = paths::home() {
             let home = dunce::canonicalize(home).unwrap();
             assert_eq!(folder("~"), Ok(home.clone()));
-            assert_eq!(folder(" ~/ "), Ok(home));
+            assert_eq!(folder("~/"), Ok(home));
+            // Spaces are part of the path: one before `~` makes it relative.
+            assert!(folder(" ~/ ").is_err());
         }
+        assert!(folder("   ").is_err());
         // `~user` is not expanded.
         assert!(folder("~root-nobody-here").is_err());
     }

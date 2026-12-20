@@ -3098,11 +3098,11 @@ pub fn folder(id: &str, path: &str, entries: &[FolderEntry]) -> Value {
     json!({"type": "folder", "id": id, "path": path, "entries": entries})
 }
 
-/// `cwd` as typed, with `~` as `home`, when it is a folder: its absolute
+/// `cwd` as given, with `~` as `home`, when it is a folder: its absolute
 /// path (without Windows' `\\?\` prefix, which tools started there may not
-/// take); why not, otherwise.
+/// take); why not, otherwise. Spaces are part of the path, never trimmed
+/// (a folder may end in one), so a blank `cwd` isn't absolute.
 pub fn resolve_folder(cwd: &str, home: Option<&Path>) -> Result<PathBuf, String> {
-    let cwd = cwd.trim();
     let path = match (cwd.strip_prefix('~'), home) {
         (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
             home.join(rest.trim_start_matches(['/', '\\']))
@@ -3121,12 +3121,13 @@ pub fn resolve_folder(cwd: &str, home: Option<&Path>) -> Result<PathBuf, String>
     }
 }
 
-/// What `browse` answers for `path` (empty is `home`): the folder's
+/// What `browse` answers for `path` (empty is `home`; a blank one is
+/// refused, spaces being part of a path): the folder's
 /// absolute path with `/` between its parts, and its entries, at most
 /// [`FOLDER_LIMIT`], links followed, folders holding a `.git` marked as
 /// repositories.
 pub fn read_folder(path: &str, home: Option<&Path>) -> Result<(String, Vec<FolderEntry>), String> {
-    let path = if path.trim().is_empty() { "~" } else { path };
+    let path = if path.is_empty() { "~" } else { path };
     let dir = resolve_folder(path, home)?;
     let entries = std::fs::read_dir(&dir)
         .map_err(|error| format!("{}: {error}", dir.display()))?

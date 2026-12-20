@@ -1888,6 +1888,27 @@ mod tests {
         );
     }
 
+    /// A picked folder named with a trailing space is the workspace's root
+    /// and the agent starts in it, the space kept; only its name, a label,
+    /// is trimmed as every workspace name is.
+    #[gpui_kit::test]
+    fn a_picked_folder_keeps_its_trailing_space(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, received) =
+            served_with(cx, "pick-space", Vec::new(), false);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.picked_machine_space(&saved.fingerprint, "/srv/app ", window, cx)
+            })
+        });
+        let (open, _) = sent(&received, "open");
+        assert_eq!(open["cwd"], "/srv/app ");
+        let space = workspace.read_with(&cx, |ws, _| ws.machine_spaces.list[0].clone());
+        assert_eq!(
+            (space.root.as_str(), space.name.as_str()),
+            ("/srv/app ", "app")
+        );
+    }
+
     /// The `+` of a machine workspace opens the local one's menu: New
     /// agent (a session in its folder there), New terminal while its
     /// machine offers terminals, and Continue last session.

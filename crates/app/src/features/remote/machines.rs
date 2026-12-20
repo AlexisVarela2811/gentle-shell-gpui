@@ -2707,10 +2707,10 @@ pub(crate) fn retry_first_host(cx: &mut App) {
 
 /// Start a session in `folder` on the machine whose key is `fingerprint`
 /// (one running `gentle-shell-server`); it opens as a tab once started.
-/// Why not, when it can't be asked.
+/// Why not, when it can't be asked. `folder` is sent as given: spaces are
+/// part of a picked folder's name (a blank one is refused).
 pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(), String> {
-    let folder = folder.trim();
-    if folder.is_empty() {
+    if folder.trim().is_empty() {
         return Err("Enter a folder on that machine, like ~/code/app.".into());
     }
     if !cx.has_global::<Remote>() {

@@ -3099,6 +3099,41 @@ fn browsing_lists_a_folder_and_says_why_it_cant() {
     assert_eq!(error["id"], "b2");
 }
 
+/// A folder named with a trailing space is the one browsed, opened and run
+/// in, not its namesake without the space; a blank folder is refused.
+#[test]
+fn a_folder_named_with_a_trailing_space_is_used_as_named() {
+    let scratch = Scratch::new("spaced");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let spaced = project.join("app ");
+    std::fs::create_dir_all(&spaced).unwrap();
+    std::fs::write(spaced.join("spaced.txt"), "").unwrap();
+    std::fs::create_dir_all(project.join("app")).unwrap();
+    std::fs::write(project.join("app/plain.txt"), "").unwrap();
+    let spaced_text = spaced.to_str().unwrap();
+    let (client, _) = scratch.client_greeted();
+
+    client.send(&relay::browse("b1", spaced_text)).unwrap();
+    let (path, entries) = relay::parse_folder(&next(&client, "folder")).unwrap();
+    assert_eq!(path, spaced_text);
+    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["spaced.txt"]);
+
+    client
+        .send(&exec("e1", &spaced, &["sh", "-c", "pwd"], json!({})))
+        .unwrap();
+    assert_eq!(exec_answer(&client)["stdout"], format!("{spaced_text}\n"));
+
+    client.send(&relay::open("o1", spaced_text)).unwrap();
+    let listed = next(&client, "sessions");
+    assert_eq!(listed["sessions"][0]["cwd"], spaced_text);
+    assert_eq!(listed["sessions"][0]["title"], "app ");
+    assert_eq!(next(&client, "opened")["id"], "o1");
+
+    client.send(&relay::open("o2", "   ")).unwrap();
+    assert_eq!(next(&client, "error")["id"], "o2");
+}
+
 #[test]
 fn opening_a_folder_that_is_not_there_says_why() {
     let scratch = Scratch::new("missing");
