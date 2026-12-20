@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::super::{SessionRef, add_machine, get};
 use super::Scratch;
 use super::machines::Other;
-use crate::features::session::SessionView;
+use crate::features::session::{SessionEvent, SessionView};
 
 const SESSION: &str = "s1";
 
@@ -333,6 +333,38 @@ fn closing_a_remote_tab_detaches_it(cx: &mut TestAppContext) {
         server.next("detach", cx),
         json!({"type": "detach", "session": SESSION})
     );
+}
+
+/// The host closed the session on purpose (from there or another client):
+/// the tab closes as a deliberate local close does, without attaching again
+/// or showing the stopped card (which only an `Exited` from the backend
+/// raises, and the close sends none).
+#[gpui_kit::test]
+fn a_session_closed_on_the_host_closes_its_remote_tab_cleanly(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("tabs-closed-clean");
+    let (machine, _other, mut server, cx) = paired(&scratch, vec![session(SESSION, "agent")], cx);
+    let tab = remote_tab(&scratch, &machine, cx);
+    until(cx, "the snapshot", |cx| {
+        named(&tab, cx).as_deref() == Some("hello")
+    });
+    let attaches = server.seen("attach", cx).len();
+    let closes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let asked = closes.clone();
+    let _subscription = cx.update(|_, cx| {
+        cx.subscribe(&tab, move |_, event: &SessionEvent, _| {
+            if matches!(event, SessionEvent::CloseRequested) {
+                asked.set(asked.get() + 1);
+            }
+        })
+    });
+
+    server.send(wire::detached(SESSION, wire::SESSION_CLOSED));
+    until(cx, "the tab to ask to close", |_| closes.get() == 1);
+    // Nothing attaches again, as it would for a stopped agent, and nothing
+    // detaches: the host already let the tab go.
+    assert_eq!(server.seen("attach", cx).len(), attaches);
+    assert!(server.seen("detach", cx).is_empty());
+    assert_eq!(closes.get(), 1);
 }
 
 #[gpui_kit::test]

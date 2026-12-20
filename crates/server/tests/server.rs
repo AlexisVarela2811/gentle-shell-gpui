@@ -3040,9 +3040,10 @@ fn a_session_started_over_stdio_outlives_its_client_and_answers_the_next() {
         "that question was already answered, or it expired"
     );
 
-    // Closing it stops the agent: attached clients are told, and it leaves
-    // the list. Either may come first: the server says each from its own
-    // thread (the attachment's forwarder, the session's follower).
+    // Closing it stops the agent: attached clients are told it closed on
+    // purpose, and it leaves the list. Either may come first: the server
+    // says each from its own thread (the attachment's forwarder, the
+    // session's follower).
     second.send(&relay::close(&session)).unwrap();
     let (mut detached, mut unlisted) = (false, false);
     while !(detached && unlisted) {
@@ -3050,7 +3051,11 @@ fn a_session_started_over_stdio_outlives_its_client_and_answers_the_next() {
             .unwrap_or_else(|| panic!("closed, detached: {detached}, unlisted: {unlisted}"));
         match message["type"].as_str() {
             Some("detached") => {
-                assert_eq!(message["session"], session);
+                assert_eq!(
+                    message,
+                    relay::detached(&session, relay::SESSION_CLOSED),
+                    "a deliberate close carries no stop details"
+                );
                 detached = true;
             }
             Some("sessions") => unlisted |= message["sessions"] == json!([]),
@@ -5669,6 +5674,37 @@ fn a_close_with_undo_while_another_client_follows_only_detaches_the_closing_one(
     assert_eq!(next(&closing, "detached")["session"], session.as_str());
 }
 
+/// A close without undo from one client while another follows it: both are
+/// told it closed on purpose, with no stop details, and it leaves the list.
+#[test]
+fn a_close_while_another_client_follows_ends_cleanly_for_both() {
+    let scratch = Scratch::new("shared-close");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let (closing, other) = (scratch.client(), scratch.client());
+    closing
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&closing, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for client in [&closing, &other] {
+        client.send(&relay::attach(&session)).unwrap();
+        next(client, "snapshot");
+    }
+
+    closing.send(&relay::close(&session)).unwrap();
+    for client in [&closing, &other] {
+        let detached = next(client, "detached");
+        assert_eq!(detached["session"], session.as_str(), "{detached}");
+        assert_eq!(detached["reason"], relay::SESSION_CLOSED, "{detached}");
+        assert!(detached.get("exitCode").is_none(), "{detached}");
+        assert!(detached.get("stderr").is_none(), "{detached}");
+    }
+    other.send(&json!({"type": "list"})).unwrap();
+    assert_eq!(next(&other, "sessions")["sessions"], json!([]));
+}
+
 #[test]
 fn a_restarted_server_brings_its_sessions_back_with_their_ids_and_conversations() {
     let scratch = Scratch::new("restore");
@@ -6472,9 +6508,7 @@ fn rpc_speaks_pi_rpc_for_one_session_as_one_more_attachment() {
     let (status, said) = bridge.wait();
     assert!(!status.success());
     assert!(
-        said.contains(&format!(
-            "session {session} ended: the session's agent stopped"
-        )),
+        said.contains(&format!("session {session} ended: the session closed")),
         "{said}"
     );
 }

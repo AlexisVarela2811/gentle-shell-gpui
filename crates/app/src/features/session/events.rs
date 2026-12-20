@@ -181,6 +181,9 @@ impl SessionView {
                 self.waking = None;
                 self.wake_asked = false;
             }
+            // The host closed the session on purpose: the tab closes as a
+            // deliberate local close does, with no stopped card.
+            Some(pi_rpc::remote::CLOSED) => cx.emit(SessionEvent::CloseRequested),
             Some("session_info_changed") => {
                 self.session_name = event["name"].as_str().map(str::to_string);
             }

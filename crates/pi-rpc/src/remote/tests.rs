@@ -1675,6 +1675,48 @@ mod remote_session {
     }
 
     #[test]
+    fn a_session_closed_detach_after_the_snapshot_ends_the_tab_cleanly() {
+        let temp = TempDir::new("session-closed-after-snapshot");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        snapshot(&tab);
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
+        tab.deliver(&relay::detached("s", relay::SESSION_CLOSED));
+        assert!(!tab.following());
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == session::CLOSED));
+        assert!(
+            rx.try_recv().is_err(),
+            "a stderr line or an exit came after the close"
+        );
+        assert!(
+            first_within(served.incoming(), Duration::from_millis(200)).is_none(),
+            "the tab attached again"
+        );
+    }
+
+    #[test]
+    fn a_session_closed_detach_before_the_snapshot_ends_the_tab_cleanly() {
+        let temp = TempDir::new("session-closed-before-snapshot");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        tab.deliver(&relay::detached("s", relay::SESSION_CLOSED));
+        assert!(!tab.following());
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == session::CLOSED));
+        assert!(
+            rx.try_recv().is_err(),
+            "a stderr line or an exit came after the close"
+        );
+        assert!(
+            first_within(served.incoming(), Duration::from_millis(200)).is_none(),
+            "the tab attached again"
+        );
+    }
+
+    #[test]
     fn switching_to_a_closed_connection_ends_the_tab_with_the_send_error() {
         let temp = TempDir::new("session-switch-failed");
         let (host, listener, client, served) = both_with(&temp, LIMITS);
