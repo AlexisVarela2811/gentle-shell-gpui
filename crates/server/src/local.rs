@@ -23,9 +23,9 @@ use crate::paths::Paths;
 /// reusing the loopback port recorded in Windows' `server.port`).
 const PROBE_DEADLINE: Duration = Duration::from_secs(3);
 
-/// How long [`Listener::bind`] retries acquiring the exclusive lock so a
-/// transient shared probe from [`lock_held`] never aborts a real startup.
-const LOCK_RETRY_DEADLINE: Duration = Duration::from_millis(50);
+/// How long exclusive lock acquisition retries so a transient shared probe
+/// from [`lock_held`] or [`bind_in_progress`] never aborts a real startup.
+const LOCK_RETRY_DEADLINE: Duration = Duration::from_millis(200);
 
 #[cfg(unix)]
 pub type LocalStream = std::os::unix::net::UnixStream;
@@ -51,17 +51,30 @@ impl Listener {
     /// Listen at `paths`' endpoint, replacing one a server that is gone left
     /// behind; refused while another server owns the state directory or
     /// answers there.
+    #[cfg(test)]
     pub fn bind(paths: &Paths) -> Result<Self> {
-        Self::bind_inner(paths, || {})
+        Self::bind_inner(paths, true, || {})
+    }
+
+    /// Like [`Self::bind`], when the caller already verified
+    /// [`ensure_available`] while holding the state-directory lock.
+    pub(crate) fn bind_checked(paths: &Paths) -> Result<Self> {
+        Self::bind_inner(paths, false, || {})
     }
 
     #[cfg(test)]
     pub(crate) fn bind_with_hook(paths: &Paths, before_publish: impl FnOnce()) -> Result<Self> {
-        Self::bind_inner(paths, before_publish)
+        Self::bind_inner(paths, true, before_publish)
     }
 
-    fn bind_inner(paths: &Paths, before_publish: impl FnOnce()) -> Result<Self> {
-        ensure_available(paths)?;
+    fn bind_inner(
+        paths: &Paths,
+        check_available: bool,
+        before_publish: impl FnOnce(),
+    ) -> Result<Self> {
+        if check_available {
+            ensure_available(paths)?;
+        }
         let bind_lock = open_lock_file(&paths.bind_lock())?;
         acquire_exclusive_lock(&bind_lock, &paths.bind_lock(), paths)?;
         if lock_held(paths) {
@@ -162,6 +175,27 @@ fn open_lock_file(path: &Path) -> Result<std::fs::File> {
         .with_context(|| format!("could not open {}", path.display()))
 }
 
+/// Acquire the state-directory ownership lock (`server.lock`), retrying
+/// briefly so a transient shared probe from [`bind_in_progress`] never aborts
+/// a legitimate startup.
+pub fn acquire_state_lock(paths: &Paths) -> Result<std::fs::File> {
+    let lock_path = paths.state_lock();
+    let file = open_lock_file(&lock_path)?;
+    let until = std::time::Instant::now() + LOCK_RETRY_DEADLINE;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("could not lock {}", lock_path.display()));
+            }
+        }
+    }
+}
+
 /// Acquire an exclusive lock on `file`, retrying briefly so a transient shared
 /// probe in [`lock_held`] or [`bind_in_progress`] never aborts a real startup.
 fn acquire_exclusive_lock(file: &std::fs::File, lock_path: &Path, paths: &Paths) -> Result<()> {
@@ -170,7 +204,7 @@ fn acquire_exclusive_lock(file: &std::fs::File, lock_path: &Path, paths: &Paths)
         match file.try_lock() {
             Ok(()) => return Ok(()),
             Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(Duration::from_millis(1));
             }
             Err(std::fs::TryLockError::WouldBlock) => {
                 bail!("a server already listens at {}", paths.endpoint.display());
@@ -204,10 +238,10 @@ pub fn lock_held(paths: &Paths) -> bool {
     file_lock_held(&paths.lock())
 }
 
-/// Whether another process is currently inside `Listener::bind` publishing an
-/// endpoint.
+/// Whether another process is currently starting (`server.lock`) or inside
+/// `Listener::bind` (`server.bind.lock`) publishing an endpoint.
 pub fn bind_in_progress(paths: &Paths) -> bool {
-    file_lock_held(&paths.bind_lock())
+    file_lock_held(&paths.bind_lock()) || file_lock_held(&paths.state_lock())
 }
 
 /// Whether a Gentle Shell server actually answers `hello` at `paths`'

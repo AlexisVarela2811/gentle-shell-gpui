@@ -53,6 +53,12 @@ impl Paths {
         }
     }
 
+    /// Exclusive lock file held by `host::serve` while it owns this state
+    /// directory.
+    pub fn state_lock(&self) -> PathBuf {
+        self.dir.join("server.lock")
+    }
+
     /// Exclusive lock file held by the running listener for its lifetime after
     /// its endpoint is published.
     pub fn lock(&self) -> PathBuf {
