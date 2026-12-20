@@ -7,9 +7,10 @@ name: Solvers
 #   approves the PR's current commit, merges it once CI is green, unless it
 #   touches a sensitive path (that needs a Code Owner).
 # - Run workflow adds or removes someone; only the owners of `/.github/` in
-#   CODEOWNERS can, and it commits the change to the default branch.
-# - Every 15 minutes, open PRs that change the list are closed: it's edited
-#   only through this workflow.
+#   CODEOWNERS can. `main` takes no direct commit, so it opens a PR with the
+#   change and merges it once the checks `main` requires pass.
+# - Every 15 minutes, open PRs that change the list are closed, except the
+#   ones this workflow opened: it's edited only through this workflow.
 # - `/ci`, `/retest`, `/ci-status` and `/ci-cancel` in a PR comment, from
 #   someone on the list, act on the CI runs of the PR's current commit. That
 #   job gets only the Actions token, with `actions: write`, never the owner's.
@@ -111,9 +112,11 @@ jobs:
   edit:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # Waits for the PR's CI (the tests on three systems).
+    timeout-minutes: 60
     concurrency:
       group: solvers-edit
+      queue: max
     permissions:
       contents: read
     steps:

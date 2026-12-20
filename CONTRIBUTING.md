@@ -55,7 +55,7 @@ People on the solvers list ([`.github/solvers.txt`](.github/solvers.txt)) merge 
 
 Otherwise the bot answers with what's missing; fix it and write `/solve` again. If you're not on the list, your review still counts: someone on it takes it from there.
 
-Only the repository owner edits the list, from **Actions → Solvers → Run workflow** (add or remove, and the login). It can't change in a pull request: a PR that touches `.github/solvers.txt` is closed automatically.
+Only the repository owner edits the list, from **Actions → Solvers → Run workflow** (add or remove, and the login): the workflow opens a PR with the change and merges it once CI is green. It can't change in any other pull request: a PR that touches `.github/solvers.txt` is closed automatically.
 
 ### Running CI from a comment
 
