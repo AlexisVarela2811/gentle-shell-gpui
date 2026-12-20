@@ -1542,6 +1542,7 @@ export function conversation(machineId, sessionId) {
   let gap = 0;
   let height = 0;
   let seen = 0; // its content's height when gap was last measured
+  let pending = false; // gap was kept while it all fitted, not measured since
   let resizedAt = -Infinity; // when the transcript's box last changed size
   let touchedAt = -Infinity; // when the reader last put a finger, wheel or key on it, or lifted it
   let dragging = false; // a finger or pointer is on it right now
@@ -1551,29 +1552,34 @@ export function conversation(machineId, sessionId) {
   // measure: keep the last one.
   const scrolls = () => tx.scrollHeight > tx.clientHeight;
   const measure = () => {
-    if (!scrolls()) return;
+    pending = !scrolls();
+    if (pending) return;
     gap = fromEnd();
     seen = tx.scrollHeight;
   };
-  // New lines below the reader. If the box changed size in the same frame,
-  // fromEnd() is not yet where the reader is: add what was appended instead.
+  // What was appended since the content was last measured went below the
+  // reader: lines that arrived while it all fitted were not seen.
+  const grown = () => {
+    gap += Math.max(0, tx.scrollHeight - seen);
+    seen = tx.scrollHeight;
+    pending = false;
+  };
+  // New lines below the reader. If the box changed size in the same frame, or
+  // the place was kept while it all fitted, fromEnd() is not where the reader
+  // is: add what was appended instead.
   const follow = () => {
     if (c.stick) tx.scrollTop = tx.scrollHeight;
+    else if (scrolls() && (pending || tx.clientHeight !== height)) grown();
     else if (tx.clientHeight === height) measure();
-    else if (scrolls()) {
-      gap += Math.max(0, tx.scrollHeight - seen);
-      seen = tx.scrollHeight;
-    }
+    else pending = true;
   };
   // Back where the reader was after the box changed size: at the end, or as
   // far above it as before.
   const hold = () => {
     height = tx.clientHeight;
-    // Lines that arrived while it all fitted were not seen: they went below.
-    if (scrolls()) {
-      if (!c.stick) gap += Math.max(0, tx.scrollHeight - seen);
-      seen = tx.scrollHeight;
-    }
+    if (!scrolls()) pending = true;
+    else if (c.stick) seen = tx.scrollHeight;
+    else grown();
     tx.scrollTop = c.stick ? tx.scrollHeight : tx.scrollHeight - tx.clientHeight - gap;
   };
   function reveal(first, last = first) {

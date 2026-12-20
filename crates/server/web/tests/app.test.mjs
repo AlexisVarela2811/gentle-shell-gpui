@@ -2048,6 +2048,30 @@ test('lines arriving while the whole transcript fits keep the same line on top',
   assert.equal(tx.scrollTop, 200, 'the 80 new pixels went below the reader');
 });
 
+test('lines that make a fitting transcript scroll again keep where the reader was', async (t) => {
+  const { tx, size, resize, redraw, turnOf } = await shortTranscript(t);
+  size.box = 1100;
+  resize();
+  turnOf();
+  // More lines than the grown box holds, with the box unchanged.
+  size.content = 1200;
+  await redraw();
+  turnOf();
+  size.box = 700;
+  resize();
+  assert.equal(tx.scrollTop, 200, 'the 200 new pixels went below the reader');
+  // A scroll the reader makes afterwards sets a new place.
+  turnOf();
+  await tx.fire('touchstart');
+  await tx.fire('touchend');
+  tx.scrollTop = 300;
+  await tx.fire('scroll');
+  turnOf();
+  size.box = 600;
+  resize();
+  assert.equal(tx.scrollTop, 400, 'still 200 px above the end');
+});
+
 test('lines arriving as the box grows are all counted', async (t) => {
   const { tx, size, resize, redraw, turnOf } = await shortTranscript(t);
   Object.assign(size, { content: 1500, box: 1100 });
