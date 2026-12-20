@@ -2,11 +2,12 @@
 //! agents, local tabs included: the app runs the `gentle-shell-server` it
 //! ships with as `stdio`, which joins the server (starting it when none
 //! runs) and passes bytes both ways, as over SSH but without it. A server
-//! older than the app is stopped and started again from the app's own
-//! program: its sessions come back with their conversations.
+//! older than the app, or one with Windows' RedirectionGuard when the app
+//! has none, is stopped and started again from the app's own program: its
+//! sessions come back with their conversations.
 
 use super::connection::Stream;
-use super::plain::{check_hello, first_message, hello};
+use super::plain::{check_hello, first_message, hello, redirection_guarded};
 use super::{Connection, Unreachable};
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
@@ -28,15 +29,15 @@ const STDERR_LIMIT: usize = 8 * 1024;
 
 /// Connect to this machine's server through `program stdio`, with `env`
 /// added to its environment (its state folder, for an isolated app), with
-/// the server's `hello`. A server older than `version` is replaced first.
+/// the server's `hello`. A server older than `version`, or one this app
+/// would start without RedirectionGuard ([`replace`]), is replaced first.
 pub fn connect(
     program: &Path,
     env: &[(String, OsString)],
     version: &str,
 ) -> Result<(Connection, Value)> {
     let (connection, hello) = attempt(program, env)?;
-    let running = hello["server"].as_str().unwrap_or_default();
-    if !older(running, version) {
+    if !replace(&hello, version, crate::redirection_guard()) {
         return Ok((connection, hello));
     }
     // Its agents stop and the next one brings them back (`sessions.json`).
@@ -52,6 +53,17 @@ pub fn connect(
         std::thread::sleep(Duration::from_secs(1));
     }
     Err(last.unwrap_or_else(|| anyhow!("the server did not start again")))
+}
+
+/// Whether the running server whose `hello` this is gives way to one this
+/// app starts: it is older than `version`, or it has Windows'
+/// RedirectionGuard and this app (`guarded`) doesn't, so the one it starts
+/// won't either. That server was started by an app its installer started,
+/// and it outlived that app: without this, opening the app again from the
+/// Start menu would leave every agent unable to follow pnpm's junctions.
+fn replace(hello: &Value, version: &str, guarded: bool) -> bool {
+    let running = hello["server"].as_str().unwrap_or_default();
+    older(running, version) || (redirection_guarded(hello) && !guarded)
 }
 
 /// Whether version `running` comes before `ours` (dotted numbers; one that
@@ -136,6 +148,22 @@ fn attempt(program: &Path, env: &[(String, OsString)]) -> Result<(Connection, Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_guarded_server_gives_way_only_to_an_app_without_the_guard() {
+        let guarded = json!({"server": "0.1.38", "redirectionGuard": true});
+        let clean = json!({"server": "0.1.38"});
+        // Started by an app its installer started; this one was opened from
+        // the Start menu, so the server it starts has no guard.
+        assert!(replace(&guarded, "0.1.38", false));
+        // This app has it too: the server it would start would, so the
+        // running one and its agents are left alone.
+        assert!(!replace(&guarded, "0.1.38", true));
+        assert!(!replace(&clean, "0.1.38", false));
+        assert!(!replace(&clean, "0.1.38", true));
+        // An older server is replaced either way.
+        assert!(replace(&json!({"server": "0.1.37"}), "0.1.38", true));
+    }
 
     #[test]
     fn only_an_older_dotted_version_is_replaced() {

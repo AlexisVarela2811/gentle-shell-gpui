@@ -23,7 +23,9 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// `conversation.jsonl` in its folder, `ask` with a confirm dialog whose id
 /// is the command's `tag`, `run` and `settle` with a run's start and end,
 /// `say` with the user's prompt "Fix the titles", `name` with the session
-/// named "Auth fixes", `crash` by exiting with 3, `job` with a background job
+/// named "Auth fixes", `crash` by exiting with 3, `crash-with-stderr` by
+/// writing two stderr lines and exiting with 3, `warn` by writing two stderr
+/// lines, `job` with a background job
 /// that runs and `jobend` with that job done, `latestart` with an
 /// `agent_start` a second after it was written, `held-turn` answering at
 /// once and starting only when told, `slow-turn` answering after three
@@ -85,6 +87,10 @@ while IFS= read -r line; do
       fi ;;
     *'"type":"large-event"'*)
       printf '{"type":"message_update","content":"'
+      cat oversized
+      printf '"}\n' ;;
+    *'"type":"large-ask"'*)
+      printf '{"type":"extension_ui_request","id":"%s","method":"confirm","title":"Go?","message":"' "$tag"
       cat oversized
       printf '"}\n' ;;
     *'"type":"large-reply"'*)
@@ -170,6 +176,8 @@ while IFS= read -r line; do
     *'"type":"say"'*) printf '{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"Fix the titles\\nmore"}]}}\n' ;;
     *'"type":"name"'*) printf '{"type":"session_info_changed","name":"Auth fixes"}\n' ;;
     *'"type":"crash"'*) exit 3 ;;
+    *'"type":"crash-with-stderr"'*) printf 'first stderr line\nsecond stderr line\n' >&2; exit 3 ;;
+    *'"type":"warn"'*) printf 'warn line one\nwarn line two\n' >&2 ;;
     *'"type":"prompt"'*) data='{"disposition":"handled"}' ;;
   esac
   printf '{"type":"response","id":"%s","command":"%s","success":true,"data":%s}\n' "$id" "$command" "$data"
@@ -2836,7 +2844,135 @@ fn oversized_event_reports_only_its_session() {
         json!({"type":"error","session":session,"message":"session record exceeds the relay line limit"})
     );
     assert_eq!(next(&client, "response")["id"], "event");
+    // The attachment goes on: the session's next records still arrive.
+    client
+        .send(&relay::request(&session, "run", json!({"type":"run"})))
+        .unwrap();
+    let event = next(&client, "event");
+    assert_eq!(event["session"], session);
+    assert_eq!(event["record"]["type"], "agent_start");
+    assert_eq!(next(&client, "response")["id"], "run");
     assert_sibling_rpc(&client, &sibling);
+}
+
+/// The user's case end to end: a huge tool result is dropped live, and the
+/// snapshot its tab resyncs to, with that result as the newest message,
+/// still fits a line (its page holds a placeholder), so the tab warns and
+/// keeps following instead of waiting for a snapshot that never comes.
+#[test]
+fn a_tab_resyncs_past_a_dropped_giant_record_that_is_now_the_newest_message() {
+    use pi_rpc::Incoming;
+    use pi_rpc::remote::{RECORD_DROPPED, RemoteSession, SNAPSHOT};
+    use std::sync::Arc;
+
+    let (scratch, client, session, _sibling) = oversized_fixture("big-resync");
+    let client = Arc::new(client);
+    let (tab, rx) = RemoteSession::new(&session);
+    // What the app's follow loop does: hand the tab its session's messages.
+    let follow = |until: &dyn Fn(&Incoming) -> bool| -> Vec<Incoming> {
+        let mut seen = Vec::new();
+        loop {
+            while let Ok(item) = rx.try_recv() {
+                let done = until(&item);
+                seen.push(item);
+                if done {
+                    return seen;
+                }
+            }
+            let message = plain::first_message(&client, Duration::from_secs(20))
+                .expect("the tab is waiting for its session");
+            if message["session"] == session {
+                tab.deliver(&message);
+            }
+        }
+    };
+    let event = |kind: &'static str| move |item: &Incoming| matches!(item, Incoming::Event(v) if v["type"] == kind);
+    tab.attach(client.clone());
+    follow(&event(SNAPSHOT));
+
+    oversized_payload(&scratch);
+    let giant = json!({"role":"toolResult","toolCallId":"t1","toolName":"bash",
+        "content":[{"type":"text","text":"x".repeat(33 * 1024 * 1024)}]});
+    std::fs::write(
+        scratch.project().join("project/pages"),
+        serde_json::to_vec(&json!([{"role":"user","content":"hello"}, giant])).unwrap(),
+    )
+    .unwrap();
+    client
+        .send(&relay::request(
+            &session,
+            "big",
+            json!({"type":"large-event"}),
+        ))
+        .unwrap();
+    let seen = follow(&event(RECORD_DROPPED));
+    assert!(
+        !seen
+            .iter()
+            .any(|item| matches!(item, Incoming::Stderr(_) | Incoming::Exited(_)))
+    );
+    let snapshot = seen
+        .iter()
+        .find_map(|item| match item {
+            Incoming::Event(v) if v["type"] == SNAPSHOT => Some(v),
+            _ => None,
+        })
+        .expect("the resync's snapshot");
+    let newest = snapshot["messages"].as_array().unwrap().last().unwrap();
+    assert!(newest["historyRef"].is_string(), "{newest}");
+    assert_eq!(newest["toolCallId"], "t1");
+    assert!(tab.following());
+
+    // The session goes on through the same tab.
+    client
+        .send(&relay::request(&session, "run", json!({"type":"run"})))
+        .unwrap();
+    follow(&|item| matches!(item, Incoming::Event(v) if v["type"] == "agent_start"));
+    assert!(tab.following());
+}
+
+/// An open question over the line limit is in every snapshot of its
+/// session, so the tab's resync after it was dropped live can't succeed:
+/// the tab says why and stops instead of waiting for a snapshot.
+#[test]
+fn a_tab_whose_replacement_snapshot_is_too_large_stops_with_the_reason() {
+    use pi_rpc::Incoming;
+    use pi_rpc::remote::{RemoteSession, SNAPSHOT};
+    use std::sync::Arc;
+
+    let (scratch, client, session, _sibling) = oversized_fixture("big-ask");
+    let client = Arc::new(client);
+    let (tab, rx) = RemoteSession::new(&session);
+    tab.attach(client.clone());
+    let mut seen = Vec::new();
+    let mut follow = |until: &dyn Fn(&Incoming) -> bool| loop {
+        if let Ok(item) = rx.try_recv() {
+            let done = until(&item);
+            seen.push(item);
+            if done {
+                return;
+            }
+            continue;
+        }
+        let message = plain::first_message(&client, Duration::from_secs(20))
+            .expect("the tab is waiting for its session");
+        if message["session"] == session {
+            tab.deliver(&message);
+        }
+    };
+    follow(&|item| matches!(item, Incoming::Event(v) if v["type"] == SNAPSHOT));
+    oversized_payload(&scratch);
+    client
+        .send(&relay::request(
+            &session,
+            "ask",
+            json!({"type":"large-ask","tag":"q1"}),
+        ))
+        .unwrap();
+    follow(&|item| matches!(item, Incoming::Exited(_)));
+    assert!(matches!(&seen[seen.len() - 2],
+        Incoming::Stderr(why) if why == "The server refused this session: session record exceeds the relay line limit."));
+    assert!(!tab.following());
 }
 
 #[test]
@@ -5223,6 +5359,142 @@ fn the_list_says_what_each_agent_does_and_keeps_one_that_failed() {
             break;
         }
     }
+}
+
+#[test]
+fn a_stopped_agent_explains_its_exit_and_stderr_to_an_owner() {
+    let scratch = Scratch::new("stop-details");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    client
+        .send(&relay::request(
+            &session,
+            "1",
+            json!({"type": "crash-with-stderr"}),
+        ))
+        .unwrap();
+
+    // The attached client is detached with the exit code and the last stderr
+    // lines; the reason text is unchanged.
+    let (mut failed, mut detached) = (None, None);
+    while failed.is_none() || detached.is_none() {
+        let message = plain::first_message(&client, Duration::from_secs(10))
+            .unwrap_or_else(|| panic!("crash not seen: {failed:?}, {detached:?}"));
+        match message["type"].as_str() {
+            Some("sessions") if message["sessions"][0]["state"] == "error" => {
+                failed = Some(message["sessions"][0].clone());
+            }
+            Some("detached") if message["session"] == session.as_str() => {
+                detached = Some(message);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(failed.unwrap()["error"], "the agent exited with code 3");
+    let detached = detached.unwrap();
+    assert_eq!(detached["reason"], "the session's agent stopped");
+    assert_eq!(detached["exitCode"], 3);
+    assert_eq!(
+        detached["stderr"],
+        json!(["first stderr line", "second stderr line"])
+    );
+
+    // An owner at the local endpoint is refused the attach with the same
+    // details and the existing message text.
+    let owner = scratch.client();
+    owner.send(&relay::attach(&session)).unwrap();
+    let refused = next(&owner, "error");
+    assert_eq!(
+        refused["message"],
+        "that session's agent stopped: the agent exited with code 3"
+    );
+    assert_eq!(refused["exitCode"], 3);
+    assert_eq!(
+        refused["stderr"],
+        json!(["first stderr line", "second stderr line"])
+    );
+}
+
+#[test]
+fn a_restarted_or_woken_agent_does_not_leak_its_previous_stderr() {
+    // Restarted after a noisy crash: the new run starts with no old lines.
+    let scratch = Scratch::new("stop-restart");
+    let cwd = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", cwd.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    client
+        .send(&relay::request(
+            &session,
+            "1",
+            json!({"type": "crash-with-stderr"}),
+        ))
+        .unwrap();
+    listed_as(&client, "error");
+    client
+        .send(&relay::restart(&session, cwd.to_str().unwrap(), None, None))
+        .unwrap();
+    listed_as(&client, "idle");
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    client
+        .send(&relay::request(&session, "2", json!({"type": "crash"})))
+        .unwrap();
+    listed_as(&client, "error");
+    let owner = scratch.client();
+    owner.send(&relay::attach(&session)).unwrap();
+    let refused = next(&owner, "error");
+    assert_eq!(refused["exitCode"], 3);
+    assert!(refused.get("stderr").is_none(), "{refused}");
+
+    // Woken after writing stderr: the new run does not inherit those lines.
+    let scratch = Scratch::new("stop-wake");
+    let cwd = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o2", cwd.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    client
+        .send(&relay::request(&session, "3", json!({"type": "warn"})))
+        .unwrap();
+    next(&client, "response");
+    quiet();
+    hibernated(&client, &session);
+    client
+        .send(&relay::request(&session, "4", json!({"type": "other"})))
+        .unwrap();
+    next(&client, "response");
+    client
+        .send(&relay::request(&session, "5", json!({"type": "crash"})))
+        .unwrap();
+    listed_as(&client, "error");
+    let owner = scratch.client();
+    owner.send(&relay::attach(&session)).unwrap();
+    let refused = next(&owner, "error");
+    assert_eq!(refused["exitCode"], 3);
+    assert!(refused.get("stderr").is_none(), "{refused}");
 }
 
 /// The next `sessions`, its first entry once it matches `holds`.

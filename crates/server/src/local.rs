@@ -61,9 +61,7 @@ impl Listener {
     }
 
     fn bind_inner(paths: &Paths, before_publish: impl FnOnce()) -> Result<Self> {
-        if lock_held(paths) || answers(paths) {
-            bail!("a server already listens at {}", paths.endpoint.display());
-        }
+        ensure_available(paths)?;
         let bind_lock = open_lock_file(&paths.bind_lock())?;
         acquire_exclusive_lock(&bind_lock, &paths.bind_lock(), paths)?;
         if lock_held(paths) {
@@ -127,6 +125,14 @@ impl Drop for Listener {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.endpoint);
     }
+}
+
+/// Refuse an endpoint still served by another server (locked or pre-lock).
+pub fn ensure_available(paths: &Paths) -> Result<()> {
+    if lock_held(paths) || answers(paths) {
+        bail!("a server already listens at {}", paths.endpoint.display());
+    }
+    Ok(())
 }
 
 /// Join the server at `paths`' endpoint. On Windows the token line is
@@ -198,10 +204,16 @@ pub fn lock_held(paths: &Paths) -> bool {
     file_lock_held(&paths.lock())
 }
 
-/// Whether another process is currently inside `Listener::bind` publishing an
-/// endpoint.
+/// Whether a server currently holds the state-directory ownership lock
+/// (`server.lock`).
+pub fn state_lock_held(paths: &Paths) -> bool {
+    file_lock_held(&paths.state_lock())
+}
+
+/// Whether another process is currently starting or inside `Listener::bind`
+/// publishing an endpoint.
 pub fn bind_in_progress(paths: &Paths) -> bool {
-    file_lock_held(&paths.bind_lock())
+    file_lock_held(&paths.bind_lock()) || state_lock_held(paths)
 }
 
 /// Whether a Gentle Shell server actually answers `hello` at `paths`'

@@ -6,7 +6,7 @@ How to build, run, test and release Gentle Shell GPUI, and how to work on the pr
 
 | Requirement | Details |
 | --- | --- |
-| Rust | Stable ([install](install.md#requirements)). The terminal engine, rio-vt, is developed against 1.99.1, and older compilers are untested; the workspace uses `edition = "2024"` and the code uses `if let … && …` (let chains, 1.88+). The workspace sets no `rust-toolchain` or `rust-version`: CI installs `dtolnay/rust-toolchain@stable`. |
+| Rust | Stable ([install](install.md#requirements)). The terminal engine, rio-vt, is developed against 1.99.1, and older compilers are untested. The minimum is 1.100 (`rust-version` in `[workspace.package]`): GPUI's macros use `str::trim_prefix`, stable since then. The workspace sets no `rust-toolchain`: CI installs `dtolnay/rust-toolchain@stable`. |
 | Components | `clippy` (CI installs it explicitly) and `rustfmt`. |
 | C++ compiler | For `simdutf`, a dependency of the terminal engine (rio-vt): Xcode's command line tools on macOS, `g++` on Linux (`build-essential`), the C++ build tools of Visual Studio on Windows (which the MSVC toolchain needs anyway). |
 | Gentle Shell | Needed for agent tabs: `npm install -g gentle-pi --allow-scripts=gentle-pi` and `gentle-shell setup`, or the standalone install in `~/.gentle-shell/bin/gentle-shell`. Without it the app still opens and shows the setup screen. |
@@ -111,7 +111,7 @@ Everything the app stores lives under `dirs::data_dir()/gentle-shell-gpui/`, or 
 | `SHELL` | `launch.rs` (`login_source`, `login_shell_path`), `features/terminal/mod.rs` | Login shell whose PATH is combined (Unix), and the shell for terminal panels. A login PATH saved by another shell is not used. |
 | `GOBIN`, `GOPATH` | `launch.rs` (`go_bin_dir`) | Where `go install` puts programs (default `~/go/bin`), added at the end of the combined PATH when it exists. |
 | `GENTLE_SHELL_GPUI_DATA_DIR` | `shared/data_dir.rs` | Replaces the app's data folder (`<data dir>/gentle-shell-gpui`). Gentle Shell's homes still come from `HOME`. |
-| `GENTLE_SHELL_GPUI_INSTANCE` | `platform/instance.rs` (`AGENT_ENV`) | Set by the app for every agent on this computer (`features/backend/mod.rs`, `launch_spec`): its `instance.json`. `gentle-browser`, `gentle-device`, `gentle-open` and `workspace` reach that app with it, not the one their own data folder implies; an explicit `GENTLE_SHELL_GPUI_DATA_DIR` wins. Not passed to WSL or command backends, which can't reach the app's loopback port. |
+| `GENTLE_SHELL_GPUI_INSTANCE` | `platform/instance.rs` (`AGENT_ENV`) | Set by the app for every agent on this computer (`features/backend/mod.rs`, `launch_spec`): its `instance.json`. `gentle-browser`, `gentle-device`, `gentle-open` and `workspace` reach that app with it, not the one their own data folder implies; an explicit `GENTLE_SHELL_GPUI_DATA_DIR` wins. WSL passes the Windows record path back to Windows programs via `WSLENV` (`/w`), so the Windows app handles loopback access. Command backends do not receive it. |
 | `GENTLE_SHELL_GPUI_DIAGNOSTICS` | `shared/diagnostics.rs` | Any value but empty or `0` records resource diagnostics from launch (see [Diagnostics](#diagnostics)). |
 | `GENTLE_SHELL_GPUI_WAYLAND` | `platform/display.rs` (`gentle_core::display_server`) | Linux: any value but empty or `0` keeps the window on Wayland under a Wayland session instead of XWayland; the in-app browser then can't embed (see [Linux](#linux)). Under WSLg (`WSL_DISTRO_NAME` set) Wayland is the default, because WSLg frames every XWayland window with a title bar the app can't remove; `0` goes back to XWayland. |
 | `HOME` / `USERPROFILE` | `home.rs` (`home_dir`), `dirs` | Base of all homes and, on macOS/Linux, of the data dir. |
@@ -219,6 +219,30 @@ Get the window id from `CGWindowListCopyWindowInfo` (for example, a `swift` scri
 
 If reaching a screen needs temporary code (forcing a state, an `eprintln!`, fake data), remove it before committing.
 
+### Driving the app
+
+GPUI Kit's driver lets a person or a coding agent use a sandbox app's real windows: find elements, click, type, press keys, drag, scroll, take screenshots and recordings. It doesn't move the system pointer and, on macOS, doesn't bring the app to the front. It runs only in a debug build with the `driver` feature, and only when `GPUI_KIT_DRIVER` asks for it; release builds ignore the variable.
+
+```bash
+cargo build -p gentle-shell-gpui -p gentle-shell-server --features gentle-shell-gpui/driver
+printf 'windows\nfind role:textinput\nwait 3000\nscreenshot /tmp/shot.png\n' \
+  | HOME="$(mktemp -d)" GENTLE_SHELL_GPUI_DATA_DIR="$(mktemp -d)" GPUI_KIT_DRIVER=stdin \
+    ./target/debug/gentle-shell-gpui
+```
+
+The temporary `HOME` gives a first run on macOS and Linux; on Windows the data lives in `%APPDATA%`, so only `GENTLE_SHELL_GPUI_DATA_DIR` keeps it apart there.
+
+Each command is one line and gets one line of JSON back. Commands start before the first screen paints: `wait <ms>` before a `screenshot`, or a capture can come back `ok` with only the backdrop in it. On macOS and Linux, `GPUI_KIT_DRIVER=socket:<path>` keeps the app running and listening on a Unix socket instead; Windows has only `stdin` (the socket answers with an error and isn't created). `GPUI_KIT_DRIVER_SIZE=1200x800` fixes the window size, and `GPUI_KIT_DRIVER_FOREGROUND=1` lets the app come to the front. Screenshots work on all three systems.
+
+`find`, `click` and `drag` take a selector over the accessibility data of elements the Kit observes: `id:` (the element id, as `id:open-palette`), `label:"Open agent"`, `role:button`, plus `within=` and `nth=`. Roles are lowercase: `button`, `tab`, `textinput`, `multilinetextinput`, `listboxoption`, `treeitem`, `checkbox`, `switch` and `link`. Every clickable control can be found, except rows that open a right-click menu (Changes' files, Branches' rows, History's commits, a tool's path in the conversation): `ContextMenu` can't be observed, so screen readers see them but the driver doesn't. Reach those by window coordinates (`click 120 48`, in logical pixels: half the screenshot's on a 2× display) and check the result with a screenshot. New controls follow the [accessibility rule](design-system.md#accessibility). The same isolation rules apply: drive a sandbox app (temporary `HOME` or `GENTLE_SHELL_GPUI_DATA_DIR`), never the user's.
+
+```bash
+printf '%s\n' 'click label:"Skip for now"' 'wait 9000' 'click label:"Open agent"' \
+  'click label:Configuration' 'find role:tab within=settings-navigation' 'screenshot /tmp/settings.png' \
+  | HOME="$(mktemp -d)" GENTLE_SHELL_GPUI_DATA_DIR="$(mktemp -d)" GPUI_KIT_DRIVER=stdin \
+    ./target/debug/gentle-shell-gpui "$(mktemp -d)"
+```
+
 ## Before committing
 
 ```bash
@@ -228,6 +252,8 @@ cargo test --workspace --locked
 ```
 
 CI runs clippy and the tests on macOS, Linux and Windows, but **not** `cargo fmt --check`: formatting is a local responsibility. `--locked` fails if `Cargo.lock` is out of date; commit the lock together with any dependency change. Clippy runs with `-D warnings`, so a `#[cfg(windows)]` with variables unused on macOS breaks CI on another platform (the existing pattern is `#[cfg_attr(not(windows), allow(unused_mut))]`, `features/setup/mod.rs`).
+
+The app's unit tests have no data folder (`shared/data_dir.rs`): they read the default settings and save nothing, whatever the person running them chose (an interface size of 130 % made layout tests fail). A test that needs one sets `GENTLE_SHELL_GPUI_DATA_DIR`, as `isolated(...)` does. A test that talks to a stand-in server over a socket waits for what crosses it (`next_of`, `redraw_until` on the state it expects) before acting on it: `run_until_parked` does not wait for another thread.
 
 A change to a theme or to `ui::Palette::new` also changes the design-token board (`docs/design-tokens.svg`), and `cargo test` fails until it is regenerated with `UPDATE_DESIGN_TOKENS=1 cargo test -p gentle-shell-gpui --bin gentle-shell-gpui design_tokens`; commit the new board with the change (see [`design-system.md#token-board`](design-system.md#token-board)).
 
@@ -329,7 +355,7 @@ Caches: GitHub keeps 10 GB per repository and evicts the least recently used pas
 
 Dependabot (`.github/dependabot.yml`) opens weekly PRs, a week after each release (cooldown): one for all GitHub Actions, one for the crates' minor and patch bumps, and one per major bump (in `0.x`, `0.9 → 0.10` counts as major). They go through CI and Security like any PR; a bump that doesn't compile is closed with the reason.
 
-It ignores the crates that move with GPUI: `gpui-kit` and `resvg`/`fontdb`/`gtk` majors, and `gpui-pre` entirely. Upgrade them by hand, together: bump `gpui-kit`, set `gpui-pre` (dev-dependency) to the exact GPUI version it brings (`cargo tree -i gpui-pre`), then align `resvg` and `fontdb` with the ones GPUI uses and `gtk` with `wry`'s (`cargo tree -d` shows duplicates). Check the app in a temporary `HOME` before merging.
+It ignores the crates that move with GPUI: `gpui-kit` and `resvg`/`fontdb`/`gtk` majors, and `gpui` entirely. Upgrade them by hand, together: bump `gpui-kit`, set `gpui` (dev-dependency) to the exact GPUI version it brings (`cargo tree -i gpui`), then align `resvg` and `fontdb` with the ones GPUI uses and `gtk` with `wry`'s (`cargo tree -d` shows duplicates). Check the app in a temporary `HOME` before merging.
 
 ## Releases
 
@@ -390,12 +416,12 @@ Therefore: renaming an asset, changing the `SHA256SUMS` format or the binary nam
 - `main.rs`: `#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]`. A release build has no console (no visible `stderr`); a debug build does.
 - Every child process goes through `pi_rpc::command` (`CREATE_NO_WINDOW`) so it does not open console windows.
 - `crates/app/build.rs` embeds `packaging/icons/icon.ico` (resource 1, the one GPUI uses for the window) and the package version with `embed-resource`.
-- `installer.iss`: per user (`PrivilegesRequired=lowest`), in `{localappdata}\Programs\Gentle Shell`, `CloseApplications=yes`, `RestartApplications=yes`. Do not change `AppId`: Windows identifies updates and the uninstaller by it.
+- `installer.iss`: per user (`PrivilegesRequired=lowest`), in `{localappdata}\Programs\Gentle Shell`, `CloseApplications=yes`, `RestartApplications=yes`. `RedirectionGuard=no` (Inno Setup 6.7+): a per-user Setup passes that mitigation on to the app it starts, and from it to the server and every agent, which then can't follow pnpm's junctions; the app also starts itself again through the desktop shell when it has it (`platform::redirection_guard`). Do not change `AppId`: Windows identifies updates and the uninstaller by it.
 
 ### Linux
 
 - GPUI only applies the window icon on X11: `platform/icons.rs` (`window_icon`) scales it down to 128 px because of `_NET_WM_ICON` limits. `app_id` is `dev.gentle-shell.gpui`, the same as `StartupWMClass` in `packaging/linux/gentle-shell-gpui.desktop`.
-- The built-in browser uses WebKitGTK as a child of the X11 window (`wry` with `x11`, `gtk`); Wayland has no child windows. So under a Wayland session with XWayland (`WAYLAND_DISPLAY` and `DISPLAY` both set) `app::run` starts GPUI on X11 with `Application::with_windowing`, given the session's environment without `WAYLAND_DISPLAY` (`platform/display.rs`, decided by `gentle_core::display_server::linux_window`), and `browser/linux.rs` limits GTK to its X11 backend (`gdk::set_allowed_backends`). The process environment is left alone, so terminals and agents still see `WAYLAND_DISPLAY`; programs GPUI launches (`open_url`, `xdg-open`) get the X11 environment. `GENTLE_SHELL_GPUI_WAYLAND=1` keeps the window on Wayland, and agent tabs then let Gentle Shell open the design canvas in the browser (`design_launch_env`). Costs of XWayland: fractional scaling can look soft where the compositor scales X11 apps itself, IME goes through XIM, no compositor blur behind the window (GPUI's X11 backend never asks for it).
+- The built-in browser uses WebKitGTK as a child of the X11 window (`wry` with `x11`, `gtk`); Wayland has no child windows. So under a Wayland session with XWayland (`WAYLAND_DISPLAY` and `DISPLAY` both set) `app::run` starts GPUI on X11 with `Application::with_windowing`, given the session's environment without `WAYLAND_DISPLAY` (`platform/display.rs`, decided by `gentle_core::display_server::linux_window`), and `browser/linux.rs` limits GTK to its X11 backend (`gdk::set_allowed_backends`). The process keeps `WAYLAND_DISPLAY`, so terminals and agents still run Wayland programs natively; programs GPUI launches (`open_url`, `xdg-open`) get the X11 environment. One variable is added: under a Wayland session (`WAYLAND_DISPLAY` set and not empty), when the window goes to X11 and `XAUTHORITY` is unset or empty (a Wayland session need not export it), `main` sets it first thing, while the process has a single thread (`platform::display::ensure_x11_authority`), to the newest XWayland cookie in `$XDG_RUNTIME_DIR` (`xauth_*`, or `.mutter-Xwaylandauth.*` under GNOME) that has a record for `DISPLAY`'s number, so a cookie left by an earlier compositor or another session is skipped, else to `~/.Xauthority` when that file exists; without it GPUI's X11 connection fails with "Authorization required, but no authorization protocol specified". A set `XAUTHORITY` is never changed, and neither is a plain X11 session's (`ssh -X`, a local X server): the runtime dir belongs to the user, not the session, so it may hold another session's cookie, and libxcb already falls back to `~/.Xauthority`. Terminals, agents and whatever they start inherit it, so their X11 programs connect too. `GENTLE_SHELL_GPUI_WAYLAND=1` keeps the window on Wayland, and agent tabs then let Gentle Shell open the design canvas in the browser (`design_launch_env`). Costs of XWayland: fractional scaling can look soft where the compositor scales X11 apps itself, IME goes through XIM, no compositor blur behind the window (GPUI's X11 backend never asks for it).
 - At runtime `libwebkit2gtk-4.1-0` is required. It already pulls in GStreamer (`libgstreamer1.0-0`, `libgstreamer-plugins-base1.0-0`), which the app also links for video theme backgrounds (`platform/video/linux.rs`: `filesrc ! decodebin ! videoscale ! videoconvert ! appsink`). Playing a video also needs GStreamer's plugins: `gstreamer1.0-plugins-base` (decodebin, videoconvert, videoscale, appsink), `gstreamer1.0-plugins-good` (MP4/MOV and WebM demuxers, VP8/VP9) and, for H.264/HEVC, `gstreamer1.0-libav`. A missing decoder is reported as a codec error naming it; the picture of the theme stays.
 
 ### Icons

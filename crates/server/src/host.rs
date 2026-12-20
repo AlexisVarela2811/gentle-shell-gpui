@@ -47,7 +47,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, bail};
 use pi_rpc::remote::relay::{self as wire, Activity, DeviceMessage, Launch, SessionInfo};
 use pi_rpc::remote::{Connection, Stream, plain};
-use pi_rpc::{Incoming, LaunchSpec, PiProcess, UiAnswer, UiRequest};
+use pi_rpc::{Incoming, LaunchSpec, PiProcess, StderrTail, UiAnswer, UiRequest};
 use serde_json::{Value, json};
 
 use crate::activations;
@@ -205,10 +205,50 @@ fn load_idle_timeout(dir: &Path) -> u64 {
 /// sweeps by (minutes), so it never delays a session that is really idle.
 const QUIET: Duration = Duration::from_secs(2);
 
+#[cfg(test)]
+struct NotifyWriteProbe {
+    dir: PathBuf,
+    ready: mpsc::Sender<()>,
+    reached: mpsc::Sender<()>,
+    release: Mutex<mpsc::Receiver<()>>,
+    clients: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+#[cfg(test)]
+static NOTIFY_WRITE_PROBE: Mutex<Option<Arc<NotifyWriteProbe>>> = Mutex::new(None);
+
+#[cfg(test)]
+fn notify_write_probe(dir: &Path) -> Option<Arc<NotifyWriteProbe>> {
+    NOTIFY_WRITE_PROBE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|probe| probe.dir == dir)
+        .cloned()
+}
+
 /// Serve at the endpoint in `paths`, and on the tailnet when `options` say
 /// so, until a client asks the server to stop.
 pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     paths.create()?;
+    // Keep the lock file stable: the OS releases its lock when the last
+    // holder closes it, including after an unexpected process exit.
+    let lock_path = paths.dir.join("server.lock");
+    let ownership = Arc::new(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("could not open {}", lock_path.display()))?,
+    );
+    ownership
+        .try_lock()
+        .with_context(|| format!("could not lock {}", lock_path.display()))?;
+    // An older server may not participate in the lock but can still answer.
+    // Check without publishing our endpoint before fallible initialization.
+    local::ensure_available(paths)?;
     // With --tailnet it listens there or doesn't start; else as this
     // machine's programs last switched it.
     let mut switch = tailnet::Switch::load(&paths.dir);
@@ -258,6 +298,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     #[cfg(not(unix))]
     let has_terminals = false;
     let server = Arc::new(Server {
+        _ownership: Some(ownership.clone()),
         paths: paths.clone(),
         state: Mutex::new(State {
             idle_timeout: load_idle_timeout(&paths.dir),
@@ -324,6 +365,10 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         })
         .inspect_err(|error| eprintln!("could not start daily bot activation checks: {error}"));
     let token: Option<Arc<str>> = listener.token().map(Arc::from);
+    #[cfg(test)]
+    if let Some(probe) = notify_write_probe(&paths.dir) {
+        let _ = probe.ready.send(());
+    }
     loop {
         let socket = listener.accept();
         if server.stopping() {
@@ -359,8 +404,18 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
                 }
                 server.admit(connection, Via::Local, None);
             });
-        if let Err(error) = spawned {
-            eprintln!("could not serve a client: {error}");
+        match spawned {
+            #[cfg(test)]
+            Ok(task) if notify_write_probe(&paths.dir).is_some() => {
+                notify_write_probe(&paths.dir)
+                    .unwrap()
+                    .clients
+                    .lock()
+                    .unwrap()
+                    .push(task);
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!("could not serve a client: {error}"),
         }
     }
     // Dropping the listener removes the endpoint.
@@ -392,6 +447,11 @@ pub fn hello(terminals: bool) -> Value {
         hello["terminalSessions"] = json!(true);
     }
     hello["os"] = json!(std::env::consts::OS);
+    // Its agents inherit it and can't follow pnpm's junctions
+    // (plain::redirection_guarded): the app starts one without it.
+    if pi_rpc::redirection_guard() {
+        hello["redirectionGuard"] = json!(true);
+    }
     hello
 }
 
@@ -449,6 +509,8 @@ struct Server {
     terminals: Option<crate::terminal::Terminals>,
     /// Sign-in helpers ([`crate::login`]), for the same clients.
     logins: Arc<crate::login::Logins>,
+    // Drop last: detached client workers and other fields may still write.
+    _ownership: Option<Arc<std::fs::File>>,
 }
 
 /// Phone access: how it is switched, and while it serves, where.
@@ -524,6 +586,57 @@ impl Via {
     }
 }
 
+/// What a stopped agent leaves for a client that came in as `via`: its exit
+/// code when known, and its last stderr lines only when the client may run
+/// programs here ([`Via::runs_programs`]). Deny by default: an unknown client
+/// (or one that cannot be proven to be an owner) gets no lines.
+fn stop_details(
+    via: Option<Via>,
+    tail: &StderrTail,
+    code: Option<i32>,
+) -> (Option<i32>, Vec<String>) {
+    let lines = if via.is_some_and(Via::runs_programs) {
+        tail.lines()
+    } else {
+        Vec::new()
+    };
+    (code, lines)
+}
+
+/// [`stop_details`] of `session` when its agent stopped; nothing while it
+/// runs.
+fn session_stop_details(via: Option<Via>, session: &Session) -> (Option<i32>, Vec<String>) {
+    if session.ended.is_none() {
+        return (None, Vec::new());
+    }
+    stop_details(via, &session.stderr_tail, session.exit_code)
+}
+
+/// A refused client message: why, and for a stopped agent's attach refusal
+/// its exit code and last stderr lines, already passed through
+/// [`stop_details`], from the same state snapshot as the reason.
+struct Refusal {
+    reason: String,
+    exit_code: Option<i32>,
+    stderr: Vec<String>,
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            exit_code: None,
+            stderr: Vec::new(),
+        }
+    }
+}
+
+impl From<&str> for Refusal {
+    fn from(reason: &str) -> Self {
+        reason.to_string().into()
+    }
+}
+
 #[derive(Default)]
 struct State {
     sessions: Vec<Session>,
@@ -571,6 +684,11 @@ struct Session {
     /// Why the agent stopped on its own, failing. The session stays listed
     /// with it until a client closes it.
     ended: Option<String>,
+    /// What explains why its agent stopped: a bounded tail of its stderr
+    /// lines and its exit code (none when a signal ended it). Both reset when
+    /// a new agent starts.
+    stderr_tail: StderrTail,
+    exit_code: Option<i32>,
     /// A client closed it, so its agent's exit is no failure.
     closing: bool,
     /// A client closed it with an undo window: its agent runs on, listed
@@ -1078,6 +1196,20 @@ impl State {
         self.sessions.iter_mut().find(|session| session.id == id)
     }
 
+    /// Why client `via` may not attach to `id` because its agent stopped,
+    /// with its stop details from this same snapshot; nothing when the
+    /// session is unknown or its agent didn't stop.
+    fn stopped_refusal(&self, via: Option<Via>, id: &str) -> Option<Refusal> {
+        let session = self.sessions.iter().find(|session| session.id == id)?;
+        let why = session.ended.as_deref()?;
+        let (exit_code, stderr) = stop_details(via, &session.stderr_tail, session.exit_code);
+        Some(Refusal {
+            reason: format!("that session's agent stopped: {why}"),
+            exit_code,
+            stderr,
+        })
+    }
+
     fn sessions(&self) -> Value {
         let list: Vec<SessionInfo> = self
             .sessions
@@ -1279,6 +1411,8 @@ impl Server {
             running: false,
             background: Default::default(),
             ended: None,
+            stderr_tail: StderrTail::new(),
+            exit_code: None,
             closing: false,
             closed: None,
             activity: Activity::Idle,
@@ -1537,6 +1671,9 @@ impl Server {
         hello["host"] = role["host"].clone();
         hello["hostMoved"] = role["hostMoved"].clone();
         hello["instance"] = json!(self.instance);
+        if cfg!(windows) && via == Via::Local {
+            hello["firstHostRecovery"] = json!(true);
+        }
         if via.is_owner() {
             hello["botDefinitions"] = json!(true);
             hello["botAssignments"] = json!(true);
@@ -1876,9 +2013,17 @@ impl Server {
                 if let Some(forwarding) = &attachment.forwarding {
                     forwarding.gate.close();
                 }
-                let _ = client
-                    .connection
-                    .send(&wire::detached(&attachment.session, "the server stopped"));
+                let (code, stderr) = sessions
+                    .iter()
+                    .find(|session| session.id == attachment.session)
+                    .map(|session| session_stop_details(Some(client.via), session))
+                    .unwrap_or((None, Vec::new()));
+                let _ = client.connection.send(&wire::detached_with_details(
+                    &attachment.session,
+                    "the server stopped",
+                    code,
+                    &stderr,
+                ));
             }
             client.connection.finish();
         }
@@ -1980,14 +2125,20 @@ impl Server {
         if self.state.lock().unwrap().client(number).is_none() {
             return false;
         }
-        let reply = match DeviceMessage::parse(message) {
+        let parsed = DeviceMessage::parse(message);
+        let reply = match parsed {
             Ok(parsed) => self.act(number, parsed),
-            Err(reason) => Err(reason),
+            Err(reason) => Err(reason.into()),
         };
         let reply = match reply {
             Ok(None) => return true,
             Ok(Some(reply)) => reply,
-            Err(reason) => wire::error(message, &reason),
+            Err(refusal) => wire::error_with_details(
+                message,
+                &refusal.reason,
+                refusal.exit_code,
+                &refusal.stderr,
+            ),
         };
         if let Some(client) = self.state.lock().unwrap().client(number) {
             let _ = client.connection.send(&reply);
@@ -1995,7 +2146,11 @@ impl Server {
         true
     }
 
-    fn act(self: &Arc<Self>, number: u64, message: DeviceMessage) -> Result<Option<Value>, String> {
+    fn act(
+        self: &Arc<Self>,
+        number: u64,
+        message: DeviceMessage,
+    ) -> Result<Option<Value>, Refusal> {
         // How an agent starts is for this machine's own programs to choose.
         let via = || {
             let mut state = self.state.lock().unwrap();
@@ -2271,7 +2426,9 @@ impl Server {
                         .client(number)
                         .map(|client| client.connection.clone())
                         .ok_or("terminal connection is closed")?;
-                    return terminals.act(number, &connection, message);
+                    return terminals
+                        .act(number, &connection, message)
+                        .map_err(Refusal::from);
                 }
                 Err("terminal sessions are unavailable".into())
             }
@@ -2321,7 +2478,9 @@ impl Server {
                 resume,
             } => {
                 choose(&launch, &resume)?;
-                self.restart(&session, &cwd, launch, resume).map(|()| None)
+                self.restart(&session, &cwd, launch, resume)
+                    .map(|()| None)
+                    .map_err(Refusal::from)
             }
             DeviceMessage::Browse { id, path } => {
                 let (path, entries) = browse(&path)?;
@@ -2381,7 +2540,9 @@ impl Server {
                 session,
                 history_paging,
             } => self.attach(number, session, history_paging).map(|()| None),
-            DeviceMessage::Detach { session } => self.detach(number, &session),
+            DeviceMessage::Detach { session } => {
+                self.detach(number, &session).map_err(Refusal::from)
+            }
             DeviceMessage::Request {
                 session,
                 id,
@@ -2467,6 +2628,7 @@ impl Server {
                 self.request(number, &session, id, pure_read, |tag| {
                     wire::tagged_command(command, tag)
                 })
+                .map_err(Refusal::from)
             }
             // Tagged with the attachment, so its answer reaches only it.
             DeviceMessage::Desktop {
@@ -2474,9 +2636,11 @@ impl Server {
                 id,
                 payload,
                 pure_read,
-            } => self.request(number, &session, id, pure_read, |tag| {
-                wire::desktop_command(&payload, tag)
-            }),
+            } => self
+                .request(number, &session, id, pure_read, |tag| {
+                    wire::desktop_command(&payload, tag)
+                })
+                .map_err(Refusal::from),
             DeviceMessage::Answer {
                 session,
                 id,
@@ -2509,7 +2673,8 @@ impl Server {
                     answer_fits(found, &id, &answer)?;
                     serial
                 };
-                self.wake_locked(&session)?;
+                self.wake_locked(number, &session)
+                    .map_err(|refusal| refusal.reason)?;
                 let mut state = self.state.lock().unwrap();
                 state
                     .attachment(number, &session)
@@ -2544,6 +2709,60 @@ impl Server {
             DeviceMessage::MakeHost { machines } => {
                 owner("make this machine the host")?;
                 self.change_role(|role| role.make_host(machines))
+                    .map_err(Refusal::from)
+            }
+            DeviceMessage::FirstHostApply { id, key, machines } => {
+                only_here("recover a first-host promotion")?;
+                if !cfg!(windows) {
+                    return Err("first-host recovery is available on Windows only".into());
+                }
+                let (outcome, snapshot, changed) = {
+                    let mut role = self.role.lock().unwrap();
+                    let before = wire::machine_list(role.list());
+                    let outcome = role.apply_first_host(&key, machines);
+                    let snapshot = role.list().clone();
+                    let after = wire::machine_list(&snapshot);
+                    (outcome, snapshot, (before != after).then_some(after))
+                };
+                if let Some(list) = changed {
+                    self.tell(&list, |via| via != Via::Paired);
+                    self.apply_web(None, None);
+                }
+                let outcome = match outcome {
+                    Ok(crate::role::FirstHostOutcome::Applied) => wire::FirstHostOutcome::Applied,
+                    Ok(crate::role::FirstHostOutcome::Cancelled) => {
+                        wire::FirstHostOutcome::Cancelled
+                    }
+                    Err(_) => wire::FirstHostOutcome::Unknown,
+                };
+                Ok(Some(if outcome == wire::FirstHostOutcome::Applied {
+                    wire::first_host_applied_with_role(&id, &key, &snapshot)
+                } else {
+                    wire::first_host_result(&id, &key, outcome)
+                }))
+            }
+            DeviceMessage::FirstHostResolve { id, key } => {
+                only_here("recover a first-host promotion")?;
+                if !cfg!(windows) {
+                    return Err("first-host recovery is available on Windows only".into());
+                }
+                let (outcome, snapshot) = {
+                    let mut role = self.role.lock().unwrap();
+                    let outcome = role.resolve_or_cancel(&key);
+                    (outcome, role.list().clone())
+                };
+                let outcome = match outcome {
+                    Ok(crate::role::FirstHostOutcome::Applied) => wire::FirstHostOutcome::Applied,
+                    Ok(crate::role::FirstHostOutcome::Cancelled) => {
+                        wire::FirstHostOutcome::Cancelled
+                    }
+                    Err(_) => wire::FirstHostOutcome::Unknown,
+                };
+                Ok(Some(if outcome == wire::FirstHostOutcome::Applied {
+                    wire::first_host_applied_with_role(&id, &key, &snapshot)
+                } else {
+                    wire::first_host_result(&id, &key, outcome)
+                }))
             }
             DeviceMessage::Machines => {
                 unpaired("read the machine list")?;
@@ -2552,10 +2771,12 @@ impl Server {
             DeviceMessage::PutMachines { machines } => {
                 owner("change the machine list")?;
                 self.change_role(|role| role.put(machines))
+                    .map_err(Refusal::from)
             }
             DeviceMessage::StepDown { host } => {
                 owner("change which machine is the host")?;
                 self.change_role(|role| role.step_down(host))
+                    .map_err(Refusal::from)
             }
             // An ntfy topic's URL is as good as a password: read only by
             // whoever may change it.
@@ -2565,6 +2786,16 @@ impl Server {
                 let mut channels = crate::notify::Channels::load(dir);
                 if let Some(ntfy) = ntfy {
                     channels = channels.with_ntfy(ntfy);
+                    #[cfg(test)]
+                    if let Some(probe) = notify_write_probe(dir) {
+                        let _ = probe.reached.send(());
+                        probe
+                            .release
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(20))
+                            .expect("notify writer released");
+                    }
                     channels.save(dir).map_err(|error| format!("{error:#}"))?;
                 }
                 let phones = crate::push::Store::load(dir).list().len();
@@ -2591,7 +2822,7 @@ impl Server {
                     }
                 })
                 .map(|()| None)
-                .map_err(|error| format!("could not read Engram: {error}"))
+                .map_err(|error| Refusal::from(format!("could not read Engram: {error}")))
             }
             // This machine's files are its owner's too: listed and read,
             // never written, on a thread of their own.
@@ -2610,7 +2841,7 @@ impl Server {
                     }
                 })
                 .map(|()| None)
-                .map_err(|error| format!("could not list it: {error}"))
+                .map_err(|error| Refusal::from(format!("could not list it: {error}")))
             }
             DeviceMessage::FsRead { id, path, limit } => {
                 if !via().is_some_and(Via::runs_programs) {
@@ -2623,7 +2854,7 @@ impl Server {
                     }
                 })
                 .map(|()| None)
-                .map_err(|error| format!("could not read it: {error}"))
+                .map_err(|error| Refusal::from(format!("could not read it: {error}")))
             }
             // Signing in to a provider here writes this machine's
             // credentials: the owner's, as running a program here is.
@@ -2638,19 +2869,28 @@ impl Server {
                     .client(number)
                     .map(|client| client.connection.clone())
                     .ok_or("the client's connection is closed")?;
-                self.logins.open(number, &id, connection).map(|()| None)
+                self.logins
+                    .open(number, &id, connection)
+                    .map(|()| None)
+                    .map_err(Refusal::from)
             }
             DeviceMessage::LoginInput { id, request } => {
                 if !via().is_some_and(Via::runs_programs) {
                     return Err(NOT_OWNER_LOGIN.into());
                 }
-                self.logins.input(number, &id, &request).map(|()| None)
+                self.logins
+                    .input(number, &id, &request)
+                    .map(|()| None)
+                    .map_err(Refusal::from)
             }
             DeviceMessage::LoginClose { id } => {
                 if !via().is_some_and(Via::runs_programs) {
                     return Err(NOT_OWNER_LOGIN.into());
                 }
-                self.logins.close(number, &id).map(|()| None)
+                self.logins
+                    .close(number, &id)
+                    .map(|()| None)
+                    .map_err(Refusal::from)
             }
             // Sent on a thread of its own: a slow service holds up nothing
             // else this client asked for.
@@ -2828,7 +3068,8 @@ impl Server {
             .number;
         let command = command(serial)?;
         let history = (command["type"] == "get_messages").then(|| self.next());
-        self.wake_locked(session)?;
+        self.wake_locked(number, session)
+            .map_err(|refusal| refusal.reason)?;
         let mut state = self.state.lock().unwrap();
         // A wake can detach a client if its forwarder could not be started.
         let pending = state
@@ -2876,21 +3117,24 @@ impl Server {
     /// any; awake, nothing happens. The caller holds its wake lock
     /// ([`Self::wake_gate`]), so however many clients wake it at once, one
     /// agent starts, and no hibernate meets the start halfway.
-    fn wake_locked(self: &Arc<Self>, id: &str) -> Result<(), String> {
+    fn wake_locked(self: &Arc<Self>, number: u64, id: &str) -> Result<(), Refusal> {
         let (cwd, launch, bot, resume) = {
-            let state = self.state.lock().unwrap();
-            let session = state
+            let mut state = self.state.lock().unwrap();
+            let via = state.client(number).map(|client| client.via);
+            let awake = state
                 .sessions
                 .iter()
                 .find(|session| session.id == id)
-                .ok_or(NO_SESSION)?;
+                .ok_or(NO_SESSION)?
+                .awake();
             // Started while this waited for the lock.
-            if session.awake() {
+            if awake {
                 return Ok(());
             }
-            if let Some(why) = &session.ended {
-                return Err(format!("that session's agent stopped: {why}"));
+            if let Some(refusal) = state.stopped_refusal(via, id) {
+                return Err(refusal);
             }
+            let session = state.session(id).ok_or(NO_SESSION)?;
             if session.closing {
                 return Err("that session is closing".into());
             }
@@ -2937,6 +3181,8 @@ impl Server {
         session.generation += 1;
         session.session_file = resume;
         session.restored = false;
+        session.stderr_tail = StderrTail::new();
+        session.exit_code = None;
         // Start a new awake interval, whatever woke it. Subsequent reads
         // of this agent don't change that interval.
         session.since = now_ms();
@@ -3199,23 +3445,43 @@ impl Server {
     /// every client that follows it, as the exit of a running one does.
     fn unlist(&self, id: &str) {
         let mut state = self.state.lock().unwrap();
+        let stopped = state
+            .sessions
+            .iter()
+            .find(|session| session.id == id)
+            .and_then(|session| {
+                session
+                    .ended
+                    .as_ref()
+                    .map(|_| (session.stderr_tail.clone(), session.exit_code))
+            });
         state.sessions.retain(|session| session.id != id);
         state.persist(&self.saved_path());
         state.announce();
         let mut told = Vec::new();
         for client in &mut state.clients {
             let connection = client.connection.clone();
+            let via = client.via;
             let before = client.attached.len();
             client
                 .attached
                 .retain(|attachment| attachment.session != id);
             if client.attached.len() < before {
-                told.push(connection);
+                told.push((connection, via));
             }
         }
         drop(state);
-        for connection in told {
-            let _ = connection.send(&wire::detached(id, "the session's agent stopped"));
+        for (connection, via) in told {
+            let (code, stderr) = stopped
+                .as_ref()
+                .map(|(tail, code)| stop_details(Some(via), tail, *code))
+                .unwrap_or((None, Vec::new()));
+            let _ = connection.send(&wire::detached_with_details(
+                id,
+                "the session's agent stopped",
+                code,
+                &stderr,
+            ));
         }
     }
 
@@ -3450,6 +3716,24 @@ impl Server {
         Ok((process, incoming, file.to_owned()))
     }
 
+    fn apply_agent_env(env: &mut Vec<(String, std::ffi::OsString)>, launch: Option<&Launch>) {
+        let Some(launch) = launch else { return };
+        env.extend(
+            launch
+                .env
+                .iter()
+                .map(|(key, value)| (key.clone(), value.into())),
+        );
+        // Derive ownership per child. Older servers reject new launch.env keys.
+        if launch
+            .env
+            .iter()
+            .any(|(key, value)| key == "GENTLE_SHELL_GPUI_INSTANCE" && !value.is_empty())
+        {
+            env.push(("GENTLE_SHELL_GPUI_GIT_OWNER".into(), "1".into()));
+        }
+    }
+
     /// Start an agent in `cwd` as the server resolves `gentle-shell`, with
     /// what a local tab's `launch` adds (its allowed variables, the app's
     /// instructions, extensions and toolchain folders), resuming the
@@ -3464,14 +3748,7 @@ impl Server {
             None => pi_rpc::resolve_backend(cwd),
         }
         .map_err(|err| format!("{err:#}"))?;
-        if let Some(launch) = launch {
-            spec.env.extend(
-                launch
-                    .env
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.into())),
-            );
-        }
+        Self::apply_agent_env(&mut spec.env, launch);
         if let Some(file) = resume {
             spec.args.push("--session".into());
             spec.args.push(file.to_string());
@@ -3522,6 +3799,8 @@ impl Server {
                 running: false,
                 background: Default::default(),
                 ended: None,
+                stderr_tail: StderrTail::new(),
+                exit_code: None,
                 closing: false,
                 closed: None,
                 activity: Activity::Idle,
@@ -3662,6 +3941,8 @@ impl Server {
         session.questions.clear();
         session.running = false;
         session.restored = false;
+        session.stderr_tail = StderrTail::new();
+        session.exit_code = None;
         session.cwd = cwd;
         session.launch = launch;
         let generation = session.generation;
@@ -3784,10 +4065,32 @@ impl Server {
                         state.touched(id);
                     }
                 }
-                Incoming::Stderr(line) => eprintln!("session {id}: {line}"),
+                Incoming::Stderr(line) => {
+                    eprintln!("session {id}: {line}");
+                    let mut state = self.state.lock().unwrap();
+                    if let Some(session) = state.live(id, generation) {
+                        session.stderr_tail.push(&line);
+                    }
+                }
                 Incoming::Exited(code) => {
                     eprintln!("session {id}: agent exited ({code:?})");
                     exit = Some(code);
+                    // The stderr reader may still hand over lines the agent
+                    // wrote before it exited; take them until it closes,
+                    // briefly in case something it left holds stderr open.
+                    let deadline = Instant::now() + Duration::from_millis(50);
+                    drain_stderr(
+                        incoming,
+                        deadline,
+                        || std::thread::sleep(Duration::from_millis(1)),
+                        |line| {
+                            eprintln!("session {id}: {line}");
+                            let mut state = self.state.lock().unwrap();
+                            if let Some(session) = state.live(id, generation) {
+                                session.stderr_tail.push(&line);
+                            }
+                        },
+                    );
                     break;
                 }
             }
@@ -3798,6 +4101,7 @@ impl Server {
         let Some(session) = state.live(id, generation) else {
             return;
         };
+        let code = exit.flatten();
         match ended_by(exit, session.closing || stopping) {
             None => {
                 state.sessions.retain(|session| session.id != id);
@@ -3805,6 +4109,7 @@ impl Server {
             }
             Some(why) => {
                 session.ended = Some(why);
+                session.exit_code = code;
                 session.work = Work::default();
                 session.running = false;
                 session.background.clear();
@@ -3902,20 +4207,20 @@ impl Server {
         number: u64,
         session: String,
         history_paging: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), Refusal> {
         // Its wake lock, held while its agent starts and this attachment is
         // made: a hibernate never slips between the two.
         let gate = self.wake_gate(&session)?;
         let _attaching = gate.lock().unwrap();
-        self.wake_locked(&session)?;
+        self.wake_locked(number, &session)?;
         let mut state = self.state.lock().unwrap();
+        let via = state.client(number).map(|client| client.via);
+        if let Some(refusal) = state.stopped_refusal(via, &session) {
+            return Err(refusal);
+        }
         let process = match state.session(&session) {
             None => return Err(NO_SESSION.into()),
-            Some(found) => match (&found.ended, &found.process) {
-                (Some(why), _) => return Err(format!("that session's agent stopped: {why}")),
-                (None, Some(process)) => process.clone(),
-                (None, None) => return Err("that session hibernated".into()),
-            },
+            Some(found) => found.process.clone().ok_or("that session hibernated")?,
         };
         let client = state.client(number).ok_or(NOT_ATTACHED)?;
         if client.attached.iter().any(|a| a.session == session) {
@@ -3968,13 +4273,45 @@ impl Server {
                 server.ended(number, serial, end);
             })
             .map(|_| ())
-            .map_err(|err| err.to_string())
+            .map_err(|err| Refusal::from(err.to_string()))
     }
 
     /// Attachment `serial` of client `number` stopped forwarding: a client
     /// that fell behind is dropped, one whose agent stopped is told, and one
     /// whose agent hibernated stays attached, waiting for a wake.
     fn ended(&self, number: u64, serial: u64, end: End) {
+        // A stopped forwarder can wake before the follower has recorded the
+        // agent's exit code and tail: give it a moment so the message carries
+        // them.
+        if matches!(end, End::Stopped) {
+            let until = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < until {
+                let pending = {
+                    let mut state = self.state.lock().unwrap();
+                    let session = state
+                        .client(number)
+                        .and_then(|client| {
+                            client
+                                .attached
+                                .iter()
+                                .find(|attachment| attachment.number == serial)
+                        })
+                        .map(|attachment| attachment.session.clone());
+                    let Some(session) = session.and_then(|id| state.session(&id)) else {
+                        break;
+                    };
+                    session.ended.is_none()
+                        && session
+                            .process
+                            .as_ref()
+                            .is_some_and(|process| process.ended())
+                };
+                if !pending {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         let mut state = self.state.lock().unwrap();
         let Some(client) = state.client(number) else {
             return;
@@ -3988,10 +4325,20 @@ impl Server {
             return;
         }
         let attachment = client.attached.remove(at);
+        let via = client.via;
+        let connection = client.connection.clone();
         match end {
             End::Stopped => {
-                let detached = wire::detached(&attachment.session, "the session's agent stopped");
-                let _ = client.connection.send(&detached);
+                let (code, stderr) = state
+                    .session(&attachment.session)
+                    .map(|session| session_stop_details(Some(via), session))
+                    .unwrap_or((None, Vec::new()));
+                let _ = connection.send(&wire::detached_with_details(
+                    &attachment.session,
+                    "the session's agent stopped",
+                    code,
+                    &stderr,
+                ));
             }
             End::Behind => state.clients.retain(|client| client.number != number),
             End::Detached | End::Parked => {}
@@ -4295,6 +4642,41 @@ impl Forwarder {
     }
 }
 
+/// Drain the stderr lines the reader still holds after the agent exited,
+/// stopping when its channel closes or `deadline` passes, so a stream that
+/// stays open never holds the exit past it.
+fn drain_stderr(
+    incoming: &async_channel::Receiver<Incoming>,
+    deadline: Instant,
+    mut wait: impl FnMut(),
+    mut on_line: impl FnMut(String),
+) {
+    loop {
+        match incoming.try_recv() {
+            Ok(Incoming::Stderr(line)) => {
+                on_line(line);
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            Ok(_) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            // Queued items always come before `Closed`; only a drained,
+            // sender-less channel ends the drain.
+            Err(async_channel::TryRecvError::Closed) => break,
+            Err(async_channel::TryRecvError::Empty) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                wait();
+            }
+        }
+    }
+}
+
 /// Whether `record` is a question the agent waits on: a dialog request.
 fn is_question(record: &Value) -> bool {
     record["type"] == "extension_ui_request"
@@ -4305,6 +4687,236 @@ fn is_question(record: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_stderr_lines_go_only_to_clients_that_may_run_programs() {
+        let mut tail = StderrTail::new();
+        tail.push("first line");
+        tail.push("second line");
+        let lines = vec!["first line".to_string(), "second line".to_string()];
+        // Any client that may run programs here gets the exit code and the
+        // lines.
+        for via in [Via::Local, Via::Paired, Via::Tailnet { owner: true }] {
+            assert_eq!(
+                stop_details(Some(via), &tail, Some(3)),
+                (Some(3), lines.clone())
+            );
+        }
+        // Everyone else gets only the exit code; an unknown client gets no
+        // lines either (deny by default).
+        for via in [Some(Via::Tailnet { owner: false }), None] {
+            assert_eq!(stop_details(via, &tail, Some(3)), (Some(3), Vec::new()));
+        }
+        // An unknown exit code stays unknown, and no lines means none sent.
+        assert_eq!(
+            stop_details(Some(Via::Local), &StderrTail::new(), None),
+            (None, Vec::new())
+        );
+    }
+
+    /// A server whose session `id` holds a stopped agent that wrote `lines`
+    /// and exited with `code`.
+    fn stopped_agent_server(name: &str, id: &str, lines: &[String], code: i32) -> Arc<Server> {
+        #[cfg(unix)]
+        let server = test_server(name, None);
+        #[cfg(not(unix))]
+        let server = test_server(name);
+        server.restore_hibernated(
+            &Saved {
+                id: id.into(),
+                title: id.into(),
+                cwd: String::new(),
+                session_file: None,
+                launch: None,
+                bot_id: None,
+                hibernated: true,
+            },
+            PathBuf::new(),
+            None,
+        );
+        let (send, incoming) = async_channel::unbounded();
+        for line in lines {
+            send.try_send(Incoming::Stderr(line.clone())).unwrap();
+        }
+        send.try_send(Incoming::Exited(Some(code))).unwrap();
+        drop(send);
+        server.follow(id, 0, &incoming);
+        server
+    }
+
+    #[test]
+    fn a_stopped_agents_stderr_reaches_only_clients_that_may_run_programs() {
+        let lines = vec!["first line".to_string(), "second line".to_string()];
+        let server = stopped_agent_server("stop-details-via", "work", &lines, 3);
+        let reason = "that session's agent stopped: the agent exited with code 3";
+        for (via, expected) in [
+            (
+                Via::Local,
+                json!({
+                    "type": "error",
+                    "session": "work",
+                    "message": reason,
+                    "exitCode": 3,
+                    "stderr": lines.clone(),
+                }),
+            ),
+            (
+                Via::Tailnet { owner: false },
+                json!({
+                    "type": "error",
+                    "session": "work",
+                    "message": reason,
+                    "exitCode": 3,
+                }),
+            ),
+        ] {
+            let (client, _, task) = join(&server, via);
+            client.send(&wire::attach("work")).unwrap();
+            let reply = plain::first_message(&client, HELLO_DEADLINE).unwrap();
+            assert_eq!(reply, expected, "{via:?}");
+            if via == Via::Local {
+                assert_eq!(reply["stderr"], json!(lines));
+            } else {
+                assert!(reply.get("stderr").is_none(), "{via:?}: {reply}");
+            }
+            drop(client);
+            task.join().unwrap();
+        }
+        // A client whose via can no longer be resolved gets the code, no
+        // lines.
+        let refusal = server
+            .state
+            .lock()
+            .unwrap()
+            .stopped_refusal(None, "work")
+            .unwrap();
+        assert_eq!(refusal.reason, reason);
+        assert_eq!(refusal.exit_code, Some(3));
+        assert!(refusal.stderr.is_empty());
+    }
+
+    #[test]
+    fn stopped_refusal_pairs_reason_and_details_from_one_snapshot() {
+        let lines = vec!["first line".to_string(), "second line".to_string()];
+        let server = stopped_agent_server("stop-refusal-snapshot", "work", &lines, 3);
+        let mut state = server.state.lock().unwrap();
+
+        // Owner: unchanged reason with its exit code and lines from this
+        // snapshot.
+        let owner = state.stopped_refusal(Some(Via::Local), "work").unwrap();
+        assert_eq!(
+            owner.reason,
+            "that session's agent stopped: the agent exited with code 3"
+        );
+        assert_eq!(owner.exit_code, Some(3));
+        assert_eq!(owner.stderr, lines);
+
+        // Non-owner: same reason and code, no lines.
+        let other = state
+            .stopped_refusal(Some(Via::Tailnet { owner: false }), "work")
+            .unwrap();
+        assert_eq!(other.reason, owner.reason);
+        assert_eq!(other.exit_code, Some(3));
+        assert!(other.stderr.is_empty());
+
+        // Unknown or not stopped: no refusal, hence no details.
+        assert!(state.stopped_refusal(Some(Via::Local), "missing").is_none());
+
+        // Restarted: ended cleared and tail/code reset, so the old reason is
+        // never paired with the new run's details.
+        {
+            let session = state.session("work").unwrap();
+            session.ended = None;
+            session.stderr_tail = StderrTail::new();
+            session.exit_code = None;
+        }
+        assert!(state.stopped_refusal(Some(Via::Local), "work").is_none());
+
+        // A later stop with another code and lines pairs its own snapshot.
+        {
+            let session = state.session("work").unwrap();
+            session.ended = Some("the agent exited with code 7".into());
+            session.stderr_tail.push("new line");
+            session.exit_code = Some(7);
+        }
+        let again = state.stopped_refusal(Some(Via::Local), "work").unwrap();
+        assert_eq!(
+            again.reason,
+            "that session's agent stopped: the agent exited with code 7"
+        );
+        assert_eq!(again.exit_code, Some(7));
+        assert_eq!(again.stderr, vec!["new line".to_string()]);
+    }
+
+    #[test]
+    fn a_long_and_busy_stderr_tail_reaches_the_owner_bounded() {
+        let lines: Vec<String> = (0..20)
+            .map(|i| format!("{i:02}{}", "x".repeat(998)))
+            .collect();
+        let server = stopped_agent_server("stop-details-tail", "work", &lines, 3);
+        let (client, _, task) = join(&server, Via::Local);
+        client.send(&wire::attach("work")).unwrap();
+        let reply = plain::first_message(&client, HELLO_DEADLINE).unwrap();
+        let stderr = reply["stderr"].as_array().expect("owner sees stderr");
+        assert!(!stderr.is_empty());
+        assert!(stderr.len() <= 12, "{} lines", stderr.len());
+        assert!(
+            stderr.iter().all(|line| line
+                .as_str()
+                .is_some_and(|line| line.chars().count() <= 240)),
+            "{stderr:?}"
+        );
+        drop(client);
+        task.join().unwrap();
+    }
+
+    #[test]
+    fn stopped_details_builders_leave_absent_fields_out() {
+        let empty: &[String] = &[];
+        let plain_detached = wire::detached("work", "the server stopped");
+        let details = wire::detached_with_details("work", "the server stopped", None, empty);
+        assert_eq!(details, plain_detached);
+        assert_eq!(
+            serde_json::to_vec(&details).unwrap(),
+            serde_json::to_vec(&plain_detached).unwrap()
+        );
+        let attach = wire::attach("work");
+        let reason = "that session's agent stopped: the agent exited with code 3";
+        let plain_error = wire::error(&attach, reason);
+        let details = wire::error_with_details(&attach, reason, None, empty);
+        assert_eq!(details, plain_error);
+        assert_eq!(
+            serde_json::to_vec(&details).unwrap(),
+            serde_json::to_vec(&plain_error).unwrap()
+        );
+    }
+
+    #[test]
+    fn git_owner_is_only_on_the_desktop_servers_child() {
+        let mut env = vec![("EXISTING".into(), "kept".into())];
+        let original = env.clone();
+        Server::apply_agent_env(&mut env, None);
+        assert_eq!(env, original);
+        let mut launch = Launch::default();
+        launch.env.push(("GENTLE_UI_MODE".into(), "auto".into()));
+        Server::apply_agent_env(&mut env, Some(&launch));
+        assert_eq!(&env[1..], &[("GENTLE_UI_MODE".into(), "auto".into())]);
+        let mut env = original;
+        launch
+            .env
+            .push(("GENTLE_SHELL_GPUI_INSTANCE".into(), "record".into()));
+        Server::apply_agent_env(&mut env, Some(&launch));
+        assert_eq!(
+            env,
+            vec![
+                ("EXISTING".into(), "kept".into()),
+                ("GENTLE_UI_MODE".into(), "auto".into()),
+                ("GENTLE_SHELL_GPUI_INSTANCE".into(), "record".into()),
+                ("GENTLE_SHELL_GPUI_GIT_OWNER".into(), "1".into()),
+            ]
+        );
+        assert!(!wire::LAUNCH_ENV.contains(&"GENTLE_SHELL_GPUI_GIT_OWNER"));
+    }
 
     #[test]
     fn a_session_works_while_a_subagent_or_job_it_started_runs() {
@@ -4345,15 +4957,22 @@ mod tests {
     }
 
     /// A server for tests in `gss-<name>-<pid>`, with `terminals`.
-    #[cfg(unix)]
-    fn test_server(name: &str, terminals: Option<crate::terminal::Terminals>) -> Arc<Server> {
+    fn test_server(
+        name: &str,
+        #[cfg(unix)] terminals: Option<crate::terminal::Terminals>,
+    ) -> Arc<Server> {
+        #[cfg(unix)]
+        let has_terminals = terminals.is_some();
+        #[cfg(not(unix))]
+        let has_terminals = false;
         let paths =
             Paths::in_dir(&std::env::temp_dir().join(format!("gss-{name}-{}", std::process::id())));
         Arc::new(Server {
+            _ownership: None,
             state: Mutex::default(),
             assignment_writes: Mutex::default(),
             counter: AtomicU64::default(),
-            pairing: Mutex::new(Pairing::load(&paths.dir, hello(terminals.is_some()))),
+            pairing: Mutex::new(Pairing::load(&paths.dir, hello(has_terminals))),
             tailnet: Mutex::new(Tailnet {
                 switch: tailnet::Switch::load(&paths.dir),
                 allow_identified: true,
@@ -4363,6 +4982,7 @@ mod tests {
             role: Mutex::new(Role::load(&paths.dir)),
             instance: "test".into(),
             hub: Mutex::default(),
+            #[cfg(unix)]
             terminals,
             logins: Arc::default(),
             web: Mutex::new(Web {
@@ -4374,6 +4994,225 @@ mod tests {
             }),
             paths,
         })
+    }
+
+    const NOTIFY_CHILD_DIR: &str = "GSS_TEST_NOTIFY_CHILD_DIR";
+    const NOTIFY_CHILD_MODE: &str = "GSS_TEST_NOTIFY_CHILD_MODE";
+    const NOTIFY_TEST: &str = "host::tests::ownership_covers_notify_writer_after_shutdown";
+
+    // Never remove the state until this specific child has been reaped.
+    struct NotifyChild {
+        dir: PathBuf,
+        child: Option<std::process::Child>,
+    }
+
+    impl NotifyChild {
+        fn new(mode: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("gss-notify-lock-{}", saved::new_id()));
+            std::fs::create_dir(&dir).unwrap();
+            let mut fixture = Self { dir, child: None };
+            fixture.child = Some(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", NOTIFY_TEST, "--nocapture"])
+                    .env(NOTIFY_CHILD_DIR, &fixture.dir)
+                    .env(NOTIFY_CHILD_MODE, mode)
+                    .spawn()
+                    .unwrap(),
+            );
+            fixture
+        }
+
+        fn wait(&mut self, timeout: Duration) -> (std::process::ExitStatus, bool) {
+            let until = Instant::now() + timeout;
+            let child = self.child.as_mut().unwrap();
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    self.child = None;
+                    return (status, false);
+                }
+                if Instant::now() >= until {
+                    // A failed kill may mean the child just exited: only a
+                    // successful wait proves that it is safe to clean up.
+                    if let Err(error) = child.kill() {
+                        if child.try_wait().ok().flatten().is_some() {
+                            self.child = None;
+                        }
+                        panic!("could not terminate notify test child: {error}");
+                    }
+                    let status = child.wait().expect("reap notify test child");
+                    self.child = None;
+                    return (status, true);
+                }
+                std::thread::park_timeout(Duration::from_millis(20));
+            }
+        }
+    }
+
+    impl Drop for NotifyChild {
+        fn drop(&mut self) {
+            if let Some(child) = &mut self.child {
+                if let Err(error) = child.kill()
+                    && !matches!(child.try_wait(), Ok(Some(_)))
+                {
+                    eprintln!(
+                        "could not terminate notify test child; keeping {}: {error}",
+                        self.dir.display()
+                    );
+                    return;
+                }
+                if let Err(error) = child.wait() {
+                    eprintln!(
+                        "could not reap notify test child; keeping {}: {error}",
+                        self.dir.display()
+                    );
+                    return;
+                }
+            }
+            if let Err(error) = std::fs::remove_dir_all(&self.dir) {
+                if !std::thread::panicking() {
+                    panic!("could not remove {}: {error}", self.dir.display());
+                }
+                eprintln!("could not remove {}: {error}", self.dir.display());
+            }
+        }
+    }
+
+    #[test]
+    fn notify_child_failure_cleanup() {
+        for mode in ["panic", "timeout"] {
+            let mut child = NotifyChild::new(mode);
+            let dir = child.dir.clone();
+            let (status, timed_out) = child.wait(Duration::from_secs(5));
+            assert!(
+                dir.join("writer-reached").exists(),
+                "{mode} did not reach writer"
+            );
+            assert!(!status.success(), "{mode} unexpectedly succeeded");
+            assert_eq!(timed_out, mode == "timeout");
+            drop(child);
+            assert!(!dir.exists(), "{mode} state was not cleaned");
+        }
+    }
+
+    #[test]
+    fn ownership_covers_notify_writer_after_shutdown() {
+        let Some(dir) = std::env::var_os(NOTIFY_CHILD_DIR) else {
+            let mut child = NotifyChild::new("normal");
+            let (status, timed_out) = child.wait(Duration::from_secs(60));
+            assert!(!timed_out, "notify test child timed out");
+            assert!(status.success(), "notify test child failed: {status}");
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let paths = Paths::in_dir(&dir);
+        let (ready_send, ready) = mpsc::channel();
+        let (reached_send, reached) = mpsc::channel();
+        let (release, release_recv) = mpsc::channel();
+        let probe = Arc::new(NotifyWriteProbe {
+            dir: dir.clone(),
+            ready: ready_send,
+            reached: reached_send,
+            release: Mutex::new(release_recv),
+            clients: Mutex::default(),
+        });
+        *NOTIFY_WRITE_PROBE.lock().unwrap() = Some(probe.clone());
+        let (finished_send, finished) = mpsc::channel();
+        let server_paths = paths.clone();
+        let server = std::thread::spawn(move || {
+            let result = serve(&server_paths, &Options::default());
+            let _ = finished_send.send(result);
+        });
+        let timeout = Duration::from_secs(20);
+        ready.recv_timeout(timeout).expect("server ready");
+        let connect = || {
+            let socket = local::connect(&paths).unwrap();
+            let connection = Connection::plain(local::relay_stream(socket), "test".into()).unwrap();
+            connection.send(&plain::hello()).unwrap();
+            let hello = plain::first_message(&connection, timeout).expect("server hello");
+            plain::check_hello(&hello).unwrap();
+            connection
+        };
+        let writer = connect();
+        writer.send(&wire::set_ntfy(None)).unwrap();
+        reached
+            .recv_timeout(timeout)
+            .expect("notify writer reached save");
+        assert!(!dir.join("notify.json").exists());
+        match std::env::var(NOTIFY_CHILD_MODE).as_deref() {
+            Ok("panic") => {
+                std::fs::write(dir.join("writer-reached"), b"reached").unwrap();
+                panic!("controlled notify writer failure");
+            }
+            Ok("timeout") => {
+                std::fs::write(dir.join("writer-reached"), b"reached").unwrap();
+                loop {
+                    std::thread::park();
+                }
+            }
+            _ => {}
+        }
+        let stop = connect();
+        stop.send(&json!({"type": "stop_server"})).unwrap();
+        finished
+            .recv_timeout(timeout)
+            .expect("server shutdown")
+            .unwrap();
+        server.join().unwrap();
+        assert!(!paths.endpoint.exists());
+        let contender = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("server.lock"))
+            .unwrap();
+        assert!(
+            matches!(contender.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+            "writer must retain ownership"
+        );
+        release.send(()).unwrap();
+        for client in std::mem::take(&mut *probe.clients.lock().unwrap()) {
+            client.join().unwrap();
+        }
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(dir.join("notify.json")).unwrap())
+                .unwrap(),
+            json!({"ntfy": null})
+        );
+        contender
+            .try_lock()
+            .expect("ownership released after writer finished");
+        drop((contender, writer, stop));
+        *NOTIFY_WRITE_PROBE.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn ownership_outlives_server_references() {
+        let dir = std::env::temp_dir().join(format!("gss-arc-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("server.lock"))
+            .unwrap();
+        file.try_lock().unwrap();
+        #[cfg(unix)]
+        let mut server = test_server("arc-lock", None);
+        #[cfg(not(unix))]
+        let mut server = test_server("arc-lock");
+        Arc::get_mut(&mut server).unwrap()._ownership = Some(Arc::new(file));
+        let worker = server.clone();
+        drop(server);
+        let contender = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("server.lock"))
+            .unwrap();
+        assert!(contender.try_lock().is_err());
+        drop(worker);
+        contender.try_lock().unwrap();
+        drop(contender);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
@@ -4440,6 +5279,89 @@ mod tests {
         assert!(session.work.records.is_none());
     }
 
+    #[test]
+    fn exit_drain_keeps_a_line_sent_before_the_channel_closes() {
+        let (send, incoming) = async_channel::unbounded();
+        let send = std::cell::RefCell::new(Some(send));
+        let waits = std::sync::atomic::AtomicUsize::new(0);
+        let mut lines = Vec::new();
+        drain_stderr(
+            &incoming,
+            Instant::now() + Duration::from_millis(50),
+            || {
+                waits.fetch_add(1, Ordering::Relaxed);
+                if let Some(send) = send.borrow_mut().take() {
+                    send.try_send(Incoming::Stderr("last words".into()))
+                        .unwrap();
+                    drop(send);
+                }
+            },
+            |line| lines.push(line),
+        );
+        assert_eq!(lines, vec!["last words".to_string()]);
+        assert_eq!(waits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn exit_drain_yields_every_queued_line_of_a_closed_channel() {
+        let (send, incoming) = async_channel::unbounded();
+        send.try_send(Incoming::Stderr("one".into())).unwrap();
+        send.try_send(Incoming::Stderr("two".into())).unwrap();
+        drop(send);
+        let waits = std::sync::atomic::AtomicUsize::new(0);
+        let mut lines = Vec::new();
+        drain_stderr(
+            &incoming,
+            Instant::now() + Duration::from_millis(50),
+            || {
+                waits.fetch_add(1, Ordering::Relaxed);
+            },
+            |line| lines.push(line),
+        );
+        assert_eq!(lines, vec!["one".to_string(), "two".to_string()]);
+        assert_eq!(waits.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn exit_drain_stops_at_its_deadline_while_the_channel_stays_open() {
+        let (_send, incoming) = async_channel::unbounded();
+        let mut lines = Vec::new();
+        let started = Instant::now();
+        drain_stderr(
+            &incoming,
+            started + Duration::from_millis(20),
+            || std::thread::sleep(Duration::from_millis(1)),
+            |line| lines.push(line),
+        );
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn exit_drain_stops_at_its_deadline_while_stderr_keeps_arriving() {
+        #[cfg(unix)]
+        let server = test_server("exit-drain", None);
+        #[cfg(not(unix))]
+        let server = test_server("exit-drain");
+        let (send, incoming) = async_channel::bounded(100_001);
+        send.try_send(Incoming::Exited(Some(1))).unwrap();
+        for _ in 0..100_000 {
+            send.try_send(Incoming::Stderr(String::new())).unwrap();
+        }
+        let flood = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_millis(250);
+            while Instant::now() < until && !send.is_closed() {
+                let _ = send.try_send(Incoming::Stderr(String::new()));
+            }
+        });
+        let started = Instant::now();
+        server.follow("work", 0, &incoming);
+        let elapsed = started.elapsed();
+        drop(incoming);
+        flood.join().unwrap();
+        assert!(elapsed < Duration::from_millis(200), "{elapsed:?}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn idle_sweep_probe_delay_grows_to_the_cap_and_activity_resets_it() {
@@ -4473,6 +5395,46 @@ mod tests {
         let task = std::thread::spawn(move || server.admit(accepted, via, None));
         let hello = plain::greet(&client, HELLO_DEADLINE).unwrap().unwrap();
         (client, hello, task)
+    }
+
+    /// [`join`] over a loopback TCP pair where there are no Unix sockets.
+    #[cfg(not(unix))]
+    fn join(server: &Arc<Server>, via: Via) -> (Connection, Value, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        let client = Connection::plain(Stream::Tcp(peer), "test".into()).unwrap();
+        let accepted = Connection::plain(Stream::Tcp(accepted), "test".into()).unwrap();
+        let server = server.clone();
+        let task = std::thread::spawn(move || server.admit(accepted, via, None));
+        let hello = plain::greet(&client, HELLO_DEADLINE).unwrap().unwrap();
+        (client, hello, task)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_host_recovery_is_not_offered_or_authorized_to_remote_peers() {
+        let server = test_server("first-host-via", None);
+        for via in [
+            Via::Paired,
+            Via::Tailnet { owner: false },
+            Via::Tailnet { owner: true },
+        ] {
+            let (client, hello, task) = join(&server, via);
+            assert!(!plain::supports_first_host_recovery(&hello));
+            for message in [
+                wire::first_host_apply("a", "key", &[]),
+                wire::first_host_resolve("r", "key"),
+            ] {
+                client.send(&message).unwrap();
+                assert_eq!(
+                    plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+                    json!({"type":"error", "id":message["id"], "message":"only a client on this machine may recover a first-host promotion"})
+                );
+            }
+            drop(client);
+            task.join().unwrap();
+        }
     }
 
     #[cfg(unix)]

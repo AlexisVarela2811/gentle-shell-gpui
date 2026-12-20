@@ -168,7 +168,8 @@ pub fn stop(paths: &Paths) -> Result<()> {
     };
     connection.send(&json!({"type": "stop_server"}))?;
     let until = Instant::now() + ANSWER_DEADLINE;
-    while local::connect(paths).is_ok() || local::lock_held(paths) {
+    while local::connect(paths).is_ok() || local::lock_held(paths) || local::state_lock_held(paths)
+    {
         if Instant::now() >= until {
             bail!("the server did not stop within {ANSWER_DEADLINE:?}");
         }
