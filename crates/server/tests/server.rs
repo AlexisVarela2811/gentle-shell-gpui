@@ -5561,7 +5561,8 @@ fn a_session_closed_with_undo_runs_hidden_until_attached_again_or_its_time_ends(
 
     // Closed again and left alone: once the window ends its agent stops.
     client.send(&relay::detach(&session)).unwrap();
-    next(&client, "detached");
+    let detached = next(&client, "detached");
+    assert_eq!(detached["reason"], relay::CLIENT_DETACHED, "{detached}");
     client.send(&relay::close_undoable(&session, 1)).unwrap();
     listed_where(&client, |l| l["sessions"][0]["closed"] == true);
     listed_where(&client, |l| l["sessions"] == json!([]));

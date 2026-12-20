@@ -4129,7 +4129,7 @@ impl Server {
             .position(|attachment| attachment.session == session)
             .ok_or(NOT_ATTACHED)?;
         client.attached.remove(at);
-        Ok(Some(wire::detached(session, "the client detached")))
+        Ok(Some(wire::detached(session, wire::CLIENT_DETACHED)))
     }
 
     /// Stop session `id`'s agent once `after` passes, unless its close was

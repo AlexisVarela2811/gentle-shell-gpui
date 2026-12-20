@@ -199,7 +199,9 @@ impl RemoteSession {
             Some("error") => self.refused(&mut link, message),
             // A session closed on purpose ends the tab cleanly: no
             // reattach and no stopped card, with or without a snapshot yet,
-            // and even as the answer to a resync's detach.
+            // and even while a resync is in flight. It is never the answer
+            // to the tab's own `detach` ([`wire::CLIENT_DETACHED`]), which the
+            // next arm takes to clear the resync wait.
             Some("detached") if message["reason"].as_str() == Some(wire::SESSION_CLOSED) => {
                 self.closed(&mut link);
             }

@@ -1717,6 +1717,34 @@ mod remote_session {
     }
 
     #[test]
+    fn a_resync_detach_acknowledgement_does_not_close_the_tab() {
+        let temp = TempDir::new("session-resync-ack");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        snapshot(&tab);
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
+        // A record over the line limit makes the tab resync: it detaches and
+        // attaches again, waiting for the host's answer to its detach.
+        tab.deliver(&json!({"type":"error","session":"s","message":relay::RECORD_TOO_LARGE}));
+        assert_eq!(next(&served), relay::detach("s"));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        // The answer to a detach is CLIENT_DETACHED, never the
+        // deliberate-close reason: it is not a close.
+        tab.deliver(&relay::detached("s", relay::CLIENT_DETACHED));
+        assert!(tab.following(), "the detach acknowledgement ended the tab");
+        snapshot(&tab);
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == RECORD_DROPPED));
+        assert!(rx.try_recv().is_err());
+        assert!(
+            first_within(served.incoming(), Duration::from_millis(200)).is_none(),
+            "the tab sent something after the acknowledgement"
+        );
+    }
+
+    #[test]
     fn switching_to_a_closed_connection_ends_the_tab_with_the_send_error() {
         let temp = TempDir::new("session-switch-failed");
         let (host, listener, client, served) = both_with(&temp, LIMITS);
