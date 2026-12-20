@@ -250,10 +250,14 @@ def solve() -> int:
     return 0
 
 
-def latest_runs(runs: list[dict]) -> list[dict]:
-    """The newest run of each workflow (a re-run keeps its id), by name."""
+def latest_runs(runs: list[dict], repo: str, branch: str) -> list[dict]:
+    """The newest run of each workflow (a re-run keeps its id) pushed from `repo`'s
+    `branch`, the PR's head, by name. Another PR on the same commit has another head;
+    a run's `pull_requests` can't tell them apart, it's empty for a fork's."""
     latest: dict[int, dict] = {}
     for run in runs:
+        if (run["head_repo"] or "").lower() != repo.lower() or run["head_branch"] != branch:
+            continue
         if run["workflow_id"] not in latest or run["id"] > latest[run["workflow_id"]]["id"]:
             latest[run["workflow_id"]] = run
     return sorted(latest.values(), key=lambda run: run["name"].lower())
@@ -334,19 +338,25 @@ def ci() -> int:
         say(f"@{solver}, only people on the solvers list (`{LIST}`) can use `{command}`.")
         return 0
 
-    pr = json.loads(gh("pr", "view", pr_number, "--json", "author,headRefOid,statusCheckRollup,changedFiles"))
-    head = pr["headRefOid"]
-    found = gh(
-        "api", "--paginate", f"repos/{{owner}}/{{repo}}/actions/runs?event=pull_request&head_sha={head}&per_page=100",
-        "--jq", ".workflow_runs[] | {id, name, workflow_id, status, conclusion, html_url}",
-    )  # fmt: skip
-    runs = latest_runs([json.loads(line) for line in found.splitlines() if line])
+    try:
+        pr = json.loads(gh("pr", "view", pr_number, "--json", "author,headRefOid,headRefName,headRepository,headRepositoryOwner,statusCheckRollup,changedFiles"))
+        head = pr["headRefOid"]
+        found = gh(
+            "api", "--paginate", f"repos/{{owner}}/{{repo}}/actions/runs?event=pull_request&head_sha={head}&per_page=100",
+            "--jq", ".workflow_runs[] | {id, name, workflow_id, status, conclusion, html_url, head_branch, head_repo: .head_repository.full_name}",
+        )  # fmt: skip
+        # A deleted fork has no head repository, and no run can match it.
+        repo = f"{(pr['headRepositoryOwner'] or {}).get('login')}/{(pr['headRepository'] or {}).get('name')}"
+        runs = latest_runs([json.loads(line) for line in found.splitlines() if line], repo, pr["headRefName"])
+        paths = None if command == "/ci-status" else changed_paths(pr_number, pr["changedFiles"])
+    except subprocess.CalledProcessError as err:
+        say(f"@{solver}, `{command}` couldn't read this PR's runs from GitHub: {err.stderr.strip()}. Write it again in a minute.")
+        return 1
 
     if command == "/ci-status":
         say(f"@{solver}, checks on {head[:7]}:\n\n" + "\n".join(status_lines(pr["statusCheckRollup"], runs)))
         return 0
 
-    paths = changed_paths(pr_number, pr["changedFiles"])
     actions, notes = plan(command, runs, approval_blocker(pr, paths, solver))
     lines, failed = [], False
     for action, run in actions:
@@ -423,8 +433,8 @@ def guard() -> int:
 def self_test() -> int:
     """Checks which runs each CI command touches."""
 
-    def run(id: int, workflow: int, status: str, conclusion: str | None = None) -> dict:
-        return {"id": id, "name": f"w{workflow}", "workflow_id": workflow, "status": status, "conclusion": conclusion, "html_url": "u"}
+    def run(id: int, workflow: int, status: str, conclusion: str | None = None, branch: str = "feature", repo: str = "Fork/r") -> dict:
+        return {"id": id, "name": f"w{workflow}", "workflow_id": workflow, "status": status, "conclusion": conclusion, "html_url": "u", "head_branch": branch, "head_repo": repo}
 
     passed, failed, running = run(1, 1, "completed", "success"), run(2, 2, "completed", "failure"), run(3, 3, "in_progress")
     cancelled, waiting = run(4, 4, "completed", "cancelled"), run(5, 5, "completed", "action_required")
@@ -434,7 +444,8 @@ def self_test() -> int:
         return [(action, r["id"]) for action, r in plan(command, runs, blocker)[0]]
 
     cases = [
-        ("the newest run of each workflow", [r["id"] for r in latest_runs([run(7, 1, "completed"), run(9, 1, "queued"), run(8, 2, "completed")])], [9, 8]),
+        ("the newest run of each workflow", [r["id"] for r in latest_runs([run(7, 1, "completed"), run(9, 1, "queued"), run(8, 2, "completed")], "fork/r", "feature")], [9, 8]),
+        ("only the PR's own head", [r["id"] for r in latest_runs([run(7, 1, "completed"), run(9, 1, "completed", branch="other"), run(8, 1, "completed", repo="else/r")], "fork/r", "feature")], [7]),
         ("/ci re-runs finished runs, approves the waiting one", acts("/ci"), [("rerun", 1), ("rerun", 2), ("rerun", 4), ("approve", 5)]),
         ("/ci never approves past a blocker", acts("/ci", "sensitive"), [("rerun", 1), ("rerun", 2), ("rerun", 4)]),
         ("/retest retries only failed and cancelled runs", acts("/retest"), [("rerun-failed", 2), ("rerun-failed", 4)]),

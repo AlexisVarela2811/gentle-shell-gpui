@@ -83,8 +83,11 @@ jobs:
        startsWith(github.event.comment.body, '/retest'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # One command at a time per PR, every one kept: the default would drop a
+    # pending `/ci-cancel` when a `/ci-status` arrives behind it.
     concurrency:
       group: ci-command-${{ github.event.issue.number }}
+      queue: max
     permissions:
       actions: write
       checks: read
