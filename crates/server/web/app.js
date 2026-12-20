@@ -3954,6 +3954,11 @@ export function fitKeyboard(win = globalThis.window) {
   let tallest = 0;
   let rotated = false;
   let fitted = false; // the last fit was above a keyboard
+  // Tapping a button takes the focus from the field before iOS delivers the
+  // click: dropping the layout then moves the button from under the finger,
+  // and the tap only closes the keyboard. Keep the fit until the click lands.
+  let holding = 0;
+  const HOLD_MS = 250;
   const full = new Map(); // width -> the page's height with nothing editable focused
   let saved = {}; // width -> { full, height } of a keyboard really measured
   if (phone) {
@@ -3972,7 +3977,7 @@ export function fitKeyboard(win = globalThis.window) {
       // Storage refused (private mode): remembered for this launch only.
     }
   };
-  const fit = () => {
+  const fit = (event) => {
     if (vv.scale && Math.abs(vv.scale - 1) > 0.01) return;
     if (win.innerWidth !== width) {
       width = win.innerWidth;
@@ -3982,6 +3987,16 @@ export function fitKeyboard(win = globalThis.window) {
     const editing = field?.isContentEditable || (!field?.readOnly &&
       (field?.tagName === 'TEXTAREA' || (field?.tagName === 'INPUT' &&
         !/^(button|checkbox|radio|range|file|submit|reset|color|date|time)$/.test(field.type))));
+    if (editing && holding) {
+      win.clearTimeout(holding);
+      holding = 0;
+    }
+    if (!editing && fitted && event?.type === 'focusout' && !holding && win.setTimeout) {
+      holding = win.setTimeout(() => {
+        holding = 0;
+        fit();
+      }, HOLD_MS);
+    }
     let height = 0;
     if (!ios) {
       tallest = Math.max(tallest, vv.height);
@@ -4014,10 +4029,12 @@ export function fitKeyboard(win = globalThis.window) {
         height = entry.height;
       }
     }
-    fitted = height > 0;
-    root.classList.toggle('keyboard', fitted);
-    if (height) root.style.setProperty('--vvh', `${height}px`);
-    else root.style.removeProperty('--vvh');
+    if (!(holding && !editing)) {
+      fitted = height > 0;
+      root.classList.toggle('keyboard', fitted);
+      if (height) root.style.setProperty('--vvh', `${height}px`);
+      else root.style.removeProperty('--vvh');
+    }
     // The page itself never scrolls: only the lists inside it do. iOS still
     // scrolls it to show a focused field, sometimes after the keyboard settled.
     if (win.scrollY || vv.offsetTop) win.scrollTo(0, 0);

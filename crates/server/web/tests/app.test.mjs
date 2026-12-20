@@ -302,13 +302,24 @@ function phoneViewport(standalone, localStorage, userAgent = 'iPhone') {
   const vv = { height: 852, scale: 1, addEventListener: on('vv') };
   const doc = { documentElement: root, addEventListener: on('doc') };
   const scrolls = [];
+  // Timers run only when the test lets time pass (settle).
+  const timers = new Map();
+  let nextTimer = 1;
   const win = { document: doc, navigator: { standalone, userAgent }, innerWidth: 393, innerHeight: 852,
     visualViewport: vv, addEventListener: on('win'), localStorage, scrollY: 0,
-    scrollTo: (x, y) => { scrolls.push([x, y]); win.scrollY = y; } };
+    scrollTo: (x, y) => { scrolls.push([x, y]); win.scrollY = y; },
+    setTimeout: (fn) => { timers.set(nextTimer, fn); return nextTimer++; },
+    clearTimeout: (id) => { timers.delete(id); } };
   app.fitKeyboard(win);
-  const fire = (name) => { for (const target of Object.values(handlers)) target[name]?.(); };
-  const fireOn = (target, name) => handlers[target][name]?.();
-  return { win, doc, vv, classes, scrolls, fire, fireOn, height: () => styles.get('--vvh') };
+  const fire = (name) => { for (const target of Object.values(handlers)) target[name]?.({ type: name }); };
+  const fireOn = (target, name) => handlers[target][name]?.({ type: name });
+  const settle = () => {
+    for (const [id, fn] of [...timers]) {
+      timers.delete(id);
+      fn();
+    }
+  };
+  return { win, doc, vv, classes, scrolls, fire, fireOn, settle, height: () => styles.get('--vvh') };
 }
 
 // What an iPhone 15 Pro on iOS 27 reports in a Home Screen app: the layout
@@ -329,6 +340,7 @@ const dismiss = (env) => {
   env.fire('focusout');
   env.win.innerHeight = env.vv.height = 852;
   env.fire('resize');
+  env.settle();
 };
 const rotate = (env) => {
   Object.assign(env.win, { innerWidth: 852, innerHeight: 393 });
@@ -421,6 +433,25 @@ test('a half-turned reading does not become the upright page height', () => {
   assert.equal(env.height(), '456px', 'upright again, above the keyboard it measured');
 });
 
+// Reported by fisidj on an iPhone 17 Pro Max: with the keyboard open, every
+// button took two taps. Tapping one takes the focus from the field; dropping
+// the layout at once moved the button from under the finger before iOS
+// delivered the click.
+test('a tap that takes the focus from the field keeps the layout until the click lands', () => {
+  const env = phoneViewport(true, memory());
+  keyboard(env, 456);
+  env.doc.activeElement = null;
+  env.fire('focusout');
+  assert.equal(env.height(), '456px', 'the button stays under the finger');
+  env.win.innerHeight = env.vv.height = 852;
+  env.fire('resize');
+  assert.equal(env.height(), '456px', 'the keyboard sliding away does not drop it early');
+  env.settle();
+  assert.equal(env.height(), undefined, 'then the composer goes back down');
+  keyboard(env, 456);
+  assert.equal(env.height(), '456px', 'the page height was learned again once it closed');
+});
+
 test('moving focus between fields keeps the keyboard fitted', () => {
   const env = phoneViewport(true, memory());
   keyboard(env, 456);
@@ -495,13 +526,14 @@ test('an installed iPhone can recover a measured keyboard after rotating back', 
 });
 
 test('Safari releases a stale keyboard inset on blur or return without an editor', () => {
-  const { doc, vv, fire, height, classes } = phoneViewport(false);
+  const { doc, vv, fire, settle, height, classes } = phoneViewport(false);
   doc.activeElement = { tagName: 'INPUT' };
   vv.height = 390;
   fire('resize');
   assert.equal(height(), '390px');
   doc.activeElement = null;
   fire('focusout');
+  settle();
   assert.equal(height(), undefined);
   fire('resize');
   assert.equal(height(), undefined, 'permission prompt, no editor');
