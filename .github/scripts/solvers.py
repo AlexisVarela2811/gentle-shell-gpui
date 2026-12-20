@@ -54,6 +54,7 @@ import os
 import subprocess
 import sys
 import time
+import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pr_risk_report import SENSITIVE_PATHS
@@ -62,7 +63,9 @@ LIST = ".github/solvers.txt"
 OWNED = "/.github/"
 VERDICTS = {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
 GREEN = {"SUCCESS", "NEUTRAL", "SKIPPED"}
-FIELDS = "number,author,isDraft,headRefOid,baseRefName,mergeable,reviews,statusCheckRollup,changedFiles"
+FIELDS = "number,author,isDraft,headRefOid,baseRefName,baseRefOid,mergeable,reviews,statusCheckRollup,changedFiles"
+# GitHub's compare lists at most this many files.
+COMPARE_LIMIT = 300
 CI_COMMANDS = ("/ci", "/retest", "/ci-status", "/ci-cancel")
 RUNNING = {"requested", "queued", "pending", "waiting", "in_progress"}
 RETRYABLE = {"failure", "cancelled", "timed_out", "startup_failure"}
@@ -126,16 +129,17 @@ def on_list(login: str) -> bool:
         return has(logins(f.read()), login)
 
 
-def changed_paths(pr_number: str, changed_files: int) -> list[str] | None:
-    """Every path PR `pr_number` touches, a renamed file's old path included (moving a
-    file out of a sensitive path touches it); None when GitHub lists fewer files than the
-    PR changes (it lists up to 3000). Read after the PR itself, so never an older commit's."""
+def changed_paths(pr: dict) -> list[str] | None:
+    """Every path `pr`'s head commit touches, a renamed file's old path included (moving
+    a file out of a sensitive path touches it); None when there may be more than GitHub
+    lists. Compared by commit, not read from the PR, so a push in between can't swap the
+    files checked for another commit's."""
     found = gh(
-        "api", "--paginate", f"repos/{{owner}}/{{repo}}/pulls/{pr_number}/files?per_page=100",
-        "--jq", ".[] | [.filename, .previous_filename // empty] | @json",
+        "api", f"repos/{{owner}}/{{repo}}/compare/{pr['baseRefOid']}...{pr['headRefOid']}",
+        "--jq", ".files[] | [.filename, .previous_filename // empty] | @json",
     )  # fmt: skip
     files = [json.loads(line) for line in found.splitlines() if line]
-    if len(files) < changed_files:
+    if len(files) >= COMPARE_LIMIT:
         return None
     return [path for file in files for path in file]
 
@@ -229,7 +233,7 @@ def solve() -> int:
         time.sleep(3)
         pr = json.loads(gh("pr", "view", pr_number, "--json", FIELDS))
 
-    paths = changed_paths(pr_number, pr["changedFiles"])
+    paths = changed_paths(pr)
     reasons = blockers(pr, paths, solver, os.environ["DEFAULT_BRANCH"])
     if reasons:
         say(f"@{solver}, not merging yet:\n\n" + "\n".join(f"- {r}" for r in reasons))
@@ -339,19 +343,29 @@ def ci() -> int:
         return 0
 
     try:
-        pr = json.loads(gh("pr", "view", pr_number, "--json", "author,headRefOid,headRefName,headRepository,headRepositoryOwner,statusCheckRollup,changedFiles"))
+        pr = json.loads(gh("pr", "view", pr_number, "--json", "author,headRefOid,headRefName,headRepository,headRepositoryOwner,baseRefOid,statusCheckRollup,changedFiles"))
         head = pr["headRefOid"]
         found = gh(
             "api", "--paginate", f"repos/{{owner}}/{{repo}}/actions/runs?event=pull_request&head_sha={head}&per_page=100",
             "--jq", ".workflow_runs[] | {id, name, workflow_id, status, conclusion, html_url, head_branch, head_repo: .head_repository.full_name}",
         )  # fmt: skip
         # A deleted fork has no head repository, and no run can match it.
-        repo = f"{(pr['headRepositoryOwner'] or {}).get('login')}/{(pr['headRepository'] or {}).get('name')}"
+        owner = (pr["headRepositoryOwner"] or {}).get("login")
+        repo = f"{owner}/{(pr['headRepository'] or {}).get('name')}"
         runs = latest_runs([json.loads(line) for line in found.splitlines() if line], repo, pr["headRefName"])
-        paths = None if command == "/ci-status" else changed_paths(pr_number, pr["changedFiles"])
+        sharing, paths = 0, None
+        if command != "/ci-status":
+            # Runs name a head, not a PR: with two open PRs on one head, they're shared.
+            head_filter = urllib.parse.quote(f"{owner}:{pr['headRefName']}", safe="")
+            heads = gh("api", f"repos/{{owner}}/{{repo}}/pulls?state=open&per_page=100&head={head_filter}", "--jq", ".[].head.repo.full_name")
+            sharing = sum(1 for line in heads.splitlines() if line.lower() == repo.lower())
+            paths = changed_paths(pr)
     except subprocess.CalledProcessError as err:
         say(f"@{solver}, `{command}` couldn't read this PR's runs from GitHub: {err.stderr.strip()}. Write it again in a minute.")
         return 1
+    if sharing > 1:
+        say(f"@{solver}, another open PR comes from the same branch, so its CI runs are this PR's too; a maintainer handles them from the Actions tab.")
+        return 0
 
     if command == "/ci-status":
         say(f"@{solver}, checks on {head[:7]}:\n\n" + "\n".join(status_lines(pr["statusCheckRollup"], runs)))
