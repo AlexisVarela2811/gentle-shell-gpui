@@ -2153,7 +2153,8 @@ test('a tap on transcript text dismisses the composer without disturbing selecti
   await tx.fire('touchmove', { target });
   await tx.fire('touchend', { target });
   assert.equal(document.activeElement, field, 'scrolling');
-  const link = { closest: (selector) => selector.includes('a') ? link : null };
+  // A whole selector: `textarea` must not pass for `a`.
+  const link = { closest: (selector) => selector.split(',').map((s) => s.trim()).includes('a') ? link : null };
   await tx.fire('click', { target: link });
   assert.equal(document.activeElement, field, 'link');
   await tx.fire('click', { target });
