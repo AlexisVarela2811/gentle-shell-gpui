@@ -2033,6 +2033,21 @@ test('a redraw while the whole transcript fits keeps where the reader was', asyn
   assert.equal(tx.scrollTop, 200, 'not sent to the end by a box that could not scroll');
 });
 
+// Lines that arrive while it all fits can't be measured (scrollHeight is the
+// box then); they are counted once it scrolls again.
+test('lines arriving while the whole transcript fits keep the same line on top', async (t) => {
+  const { tx, size, resize, redraw, turnOf } = await shortTranscript(t);
+  size.box = 1100;
+  resize();
+  turnOf();
+  size.content += 80;
+  await redraw();
+  turnOf();
+  size.box = 700;
+  resize();
+  assert.equal(tx.scrollTop, 200, 'the 80 new pixels went below the reader');
+});
+
 test('lines arriving as the box grows are all counted', async (t) => {
   const { tx, size, resize, redraw, turnOf } = await shortTranscript(t);
   Object.assign(size, { content: 1500, box: 1100 });

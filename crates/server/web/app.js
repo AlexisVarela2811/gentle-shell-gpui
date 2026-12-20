@@ -1569,7 +1569,11 @@ export function conversation(machineId, sessionId) {
   // far above it as before.
   const hold = () => {
     height = tx.clientHeight;
-    if (scrolls()) seen = tx.scrollHeight;
+    // Lines that arrived while it all fitted were not seen: they went below.
+    if (scrolls()) {
+      if (!c.stick) gap += Math.max(0, tx.scrollHeight - seen);
+      seen = tx.scrollHeight;
+    }
     tx.scrollTop = c.stick ? tx.scrollHeight : tx.scrollHeight - tx.clientHeight - gap;
   };
   function reveal(first, last = first) {
