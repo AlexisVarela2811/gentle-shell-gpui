@@ -446,11 +446,11 @@ def edit() -> int:
     number = url.rstrip("/").rsplit("/", 1)[1]
     print(f"Opened {url}; waiting for its checks.")
 
-    for _ in range(30):  # Checks show up a little after the PR opens.
-        if json.loads(gh("pr", "view", number, "--json", "statusCheckRollup", as_owner=True))["statusCheckRollup"]:
-            break
-        time.sleep(10)
     try:
+        for _ in range(30):  # Checks show up a little after the PR opens.
+            if json.loads(gh("pr", "view", number, "--json", "statusCheckRollup", as_owner=True))["statusCheckRollup"]:
+                break
+            time.sleep(10)
         gh("pr", "checks", number, "--watch", "--required", "--fail-fast", "--interval", "30", as_owner=True)
         gh("pr", "merge", number, "--merge", "--delete-branch", "--match-head-commit", commit, as_owner=True)
     except subprocess.CalledProcessError as err:
