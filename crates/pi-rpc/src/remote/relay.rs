@@ -225,7 +225,10 @@
 //! - `{"type":"detached","session":"…","reason":"…"}`: on `detach`, when the
 //!   session closes or its backend stops, when a hibernated session wakes for
 //!   a client whose forwarder could not be started (it is let go of instead of
-//!   staying attached to nothing), and when the host stops.
+//!   staying attached to nothing), and when the host stops. When the backend
+//!   stopped, it may also carry `exitCode` (number, left out when unknown) and
+//!   `stderr` (the last lines it wrote to stderr, left out when empty and sent
+//!   only to clients that may run programs here).
 //! - `{"type":"exec_result","id":"…","code":0,"stdout":"…","stderr":"…","truncated":false}`:
 //!   how exec `id` ended ([`ExecOutput`]): its exit code (`null` when a
 //!   signal ended it) and what it printed, read as UTF-8 with invalid bytes
@@ -255,7 +258,9 @@
 //!   `{"type":"login_closed","id":"…"}` once it ended (closed, idle, or
 //!   it exited). Read with [`parse_login_reply`].
 //! - `{"type":"error","message":"…"}`, with the `session` and `id` of the
-//!   message it refuses when it has them; nothing changed.
+//!   message it refuses when it has them; nothing changed. An `attach`
+//!   refused because its backend stopped may also carry the same optional
+//!   `exitCode` and `stderr` as `detached`, with the same gating.
 //! - `{"type":"machines","host":true,"hostMoved":null,"machines":[…]}`:
 //!   a server's machine list while it is the host; not the host, an empty
 //!   list and, once it stepped down, where the host moved (`hostMoved`).
@@ -620,6 +625,15 @@ pub enum DeviceMessage {
     /// Each machine an object with `name`, `host`, `port` and `fingerprint`.
     MakeHost {
         machines: Vec<Value>,
+    },
+    FirstHostApply {
+        id: String,
+        key: String,
+        machines: Vec<Value>,
+    },
+    FirstHostResolve {
+        id: String,
+        key: String,
     },
     Machines,
     PutMachines {
@@ -2190,6 +2204,31 @@ impl DeviceMessage {
             "make_host" => Self::MakeHost {
                 machines: machine_entries(message)?,
             },
+            "first_host_apply" | "first_host_resolve" => {
+                let request_id = id(message, "id")?;
+                let key = id(message, "key")?;
+                let fields = message.as_object().expect("message has a type");
+                if kind == "first_host_apply" {
+                    if fields.len() != 4 || !fields.contains_key("machines") {
+                        return Err(
+                            "first_host_apply accepts only type, id, key and machines".into()
+                        );
+                    }
+                    Self::FirstHostApply {
+                        id: request_id,
+                        key,
+                        machines: machine_entries(message)?,
+                    }
+                } else {
+                    if fields.len() != 3 {
+                        return Err("first_host_resolve accepts only type, id and key".into());
+                    }
+                    Self::FirstHostResolve {
+                        id: request_id,
+                        key,
+                    }
+                }
+            }
             "machines" => Self::Machines,
             "put_machines" => Self::PutMachines {
                 machines: machine_entries(message)?,
@@ -2900,6 +2939,84 @@ pub fn parse_notify_tested(message: &Value) -> Option<(NotifyChannel, Result<(),
     Some((channel, outcome))
 }
 
+/// First-host receipts are independent of the current machine role. A receipt
+/// survives a server process restart, not power loss or state-file rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstHostOutcome {
+    Applied,
+    Cancelled,
+    Unknown,
+}
+
+pub fn first_host_apply(id: &str, key: &str, machines: &[Value]) -> Value {
+    json!({"type":"first_host_apply", "id":id, "key":key, "machines":machines})
+}
+pub fn first_host_resolve(id: &str, key: &str) -> Value {
+    json!({"type":"first_host_resolve", "id":id, "key":key})
+}
+pub fn first_host_result(id: &str, key: &str, outcome: FirstHostOutcome) -> Value {
+    let outcome = match outcome {
+        FirstHostOutcome::Applied => "applied",
+        FirstHostOutcome::Cancelled => "cancelled",
+        FirstHostOutcome::Unknown => "unknown",
+    };
+    json!({"type":"first_host_result", "id":id, "key":key, "outcome":outcome})
+}
+/// An applied receipt with a current role snapshot captured under the role lock.
+/// The snapshot describes the role at receipt processing, not the historical receipt.
+pub fn first_host_applied_with_role(id: &str, key: &str, role: &MachineList) -> Value {
+    let mut result = first_host_result(id, key, FirstHostOutcome::Applied);
+    result["role"] = machine_list(role);
+    result
+}
+
+/// Read only an applied receipt carrying a complete, correlated role snapshot.
+/// The caller must also check the active connection and validate machine entries
+/// before using the snapshot; an old or malformed reply must not release a guard.
+pub fn parse_first_host_applied_role(message: &Value, id: &str, key: &str) -> Option<MachineList> {
+    let fields = message.as_object()?;
+    if fields.len() != 5
+        || message["type"] != "first_host_result"
+        || message["id"] != id
+        || message["key"] != key
+        || message["outcome"] != "applied"
+    {
+        return None;
+    }
+    let role = &message["role"];
+    let fields = role.as_object()?;
+    if fields.len() != 4
+        || role["type"] != "machines"
+        || !role["host"].is_boolean()
+        || !(role["hostMoved"].is_null() || role["hostMoved"].is_string())
+        || !role["machines"]
+            .as_array()
+            .is_some_and(|entries| entries.len() <= MACHINES_LIMIT)
+        || !fields.contains_key("hostMoved")
+    {
+        return None;
+    }
+    parse_machine_list(role)
+}
+
+/// Strictly match both request id and attempt key. Malformed or stale replies
+/// are not confirmation; callers must keep the pending state.
+pub fn parse_first_host_result(message: &Value, id: &str, key: &str) -> Option<FirstHostOutcome> {
+    if message.as_object()?.len() != 4
+        || message["type"] != "first_host_result"
+        || message["id"] != id
+        || message["key"] != key
+    {
+        return None;
+    }
+    match message["outcome"].as_str()? {
+        "applied" => Some(FirstHostOutcome::Applied),
+        "cancelled" => Some(FirstHostOutcome::Cancelled),
+        "unknown" => Some(FirstHostOutcome::Unknown),
+        _ => None,
+    }
+}
+
 /// `make_host`, to a server: keep `machines` as the host.
 pub fn make_host(machines: &[Value]) -> Value {
     json!({"type": "make_host", "machines": machines})
@@ -3077,6 +3194,9 @@ pub fn compact_len(value: &(impl serde::Serialize + ?Sized), limit: usize) -> Op
     Some(limit - budget.0)
 }
 
+/// The `error` reason a session record over [`super::LINE_LIMIT`] is sent as.
+pub const RECORD_TOO_LARGE: &str = "session record exceeds the relay line limit";
+
 /// Bound a server attachment's output before it reaches the shared socket.
 /// Only snapshots and successful history requests may lose older messages.
 pub fn bounded_session_message(mut message: Value, history: bool) -> Value {
@@ -3086,7 +3206,7 @@ pub fn bounded_session_message(mut message: Value, history: bool) -> Value {
     if history && retain_recent_messages(&mut message) {
         return message;
     }
-    error(&message, "session record exceeds the relay line limit")
+    error(&message, RECORD_TOO_LARGE)
 }
 
 fn retain_recent_messages(message: &mut Value) -> bool {
@@ -3153,6 +3273,29 @@ pub fn detached(session: &str, reason: &str) -> Value {
     json!({"type": "detached", "session": session, "reason": reason})
 }
 
+/// `detached` with what a stopped backend left: `exitCode` when known and
+/// `stderr` lines the client may see, each left out when absent. Older
+/// clients ignore both.
+pub fn detached_with_details(
+    session: &str,
+    reason: &str,
+    exit_code: Option<i32>,
+    stderr: &[String],
+) -> Value {
+    let mut message = detached(session, reason);
+    add_stop_details(&mut message, exit_code, stderr);
+    message
+}
+
+fn add_stop_details(message: &mut Value, exit_code: Option<i32>, stderr: &[String]) {
+    if let Some(code) = exit_code {
+        message["exitCode"] = json!(code);
+    }
+    if !stderr.is_empty() {
+        message["stderr"] = json!(stderr);
+    }
+}
+
 pub fn refused(reason: &str) -> Value {
     json!({"type": "refused", "reason": reason})
 }
@@ -3208,6 +3351,17 @@ pub fn answer_to(session: &str, id: &str, answer: &UiAnswer) -> Value {
 /// message's `session` and `id` when they are text. Bot requests carry only
 /// a request id, echoed only if valid.
 pub fn error(message: &Value, reason: &str) -> Value {
+    error_with_details(message, reason, None, &[])
+}
+
+/// [`error`] with the optional `exitCode` and `stderr` of a stopped backend,
+/// each left out when absent.
+pub fn error_with_details(
+    message: &Value,
+    reason: &str,
+    exit_code: Option<i32>,
+    stderr: &[String],
+) -> Value {
     let mut error = json!({"type": "error", "message": reason});
     if matches!(
         message["type"].as_str(),
@@ -3236,12 +3390,23 @@ pub fn error(message: &Value, reason: &str) -> Value {
             error[field] = text.clone();
         }
     }
+    add_stop_details(&mut error, exit_code, stderr);
     error
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_snapshot_whose_newest_message_is_over_the_line_limit_still_goes_out() {
+        let giant = json!({"role":"toolResult","content":"x".repeat(crate::remote::LINE_LIMIT)});
+        let messages = json!([{"role":"user","content":"hello"}, giant]);
+        let bounded = bounded_session_message(snapshot("s", messages, json!({}), vec![]), true);
+        assert_eq!(bounded["type"], "snapshot");
+        assert_eq!(bounded["messages"], json!([]));
+        assert_eq!(bounded["omittedMessages"], 2);
+    }
 
     #[test]
     fn hosting_carries_the_device_asking_and_the_tailnet_address() {
@@ -3483,6 +3648,59 @@ mod tests {
             parse_notify_tested(&notify_tested(NotifyChannel::Push, &Ok(()))),
             Some((NotifyChannel::Push, Ok(())))
         );
+    }
+
+    #[test]
+    fn first_host_wire_is_strict_and_receipts_are_correlated() {
+        let apply = first_host_apply("request", "attempt", &[]);
+        assert!(matches!(
+            DeviceMessage::parse(&apply),
+            Ok(DeviceMessage::FirstHostApply { .. })
+        ));
+        assert!(matches!(
+            DeviceMessage::parse(&first_host_resolve("r", "k")),
+            Ok(DeviceMessage::FirstHostResolve { .. })
+        ));
+        for invalid in [
+            json!({"type":"first_host_apply","id":"r","key":"k"}),
+            json!({"type":"first_host_resolve","id":"r","key":"k","extra":true}),
+            json!({"type":"first_host_resolve","id":"r","key":""}),
+        ] {
+            assert!(DeviceMessage::parse(&invalid).is_err());
+        }
+        let role = MachineList {
+            host: false,
+            moved: Some("ssh://host".into()),
+            machines: vec![],
+        };
+        let applied = first_host_applied_with_role("r", "k", &role);
+        assert_eq!(
+            parse_first_host_applied_role(&applied, "r", "k"),
+            Some(role)
+        );
+        assert_eq!(parse_first_host_applied_role(&applied, "old", "k"), None);
+        assert_eq!(parse_first_host_applied_role(&applied, "r", "old"), None);
+        assert_eq!(parse_first_host_result(&applied, "r", "k"), None);
+        for bad in [
+            json!({"type":"first_host_result","id":"r","key":"k","outcome":"applied"}),
+            json!({"type":"first_host_result","id":"r","key":"k","outcome":"applied","role":{"type":"machines","host":false,"machines":[]}}),
+            json!({"type":"first_host_result","id":"r","key":"k","outcome":"cancelled","role":{"type":"machines","host":false,"hostMoved":null,"machines":[]}}),
+        ] {
+            assert_eq!(parse_first_host_applied_role(&bad, "r", "k"), None);
+        }
+        for outcome in [
+            FirstHostOutcome::Applied,
+            FirstHostOutcome::Cancelled,
+            FirstHostOutcome::Unknown,
+        ] {
+            let result = first_host_result("r", "k", outcome);
+            assert_eq!(parse_first_host_result(&result, "r", "k"), Some(outcome));
+            assert_eq!(parse_first_host_result(&result, "old", "k"), None);
+            assert_eq!(parse_first_host_result(&result, "r", "old"), None);
+            let mut extra = result;
+            extra["host"] = json!(true);
+            assert_eq!(parse_first_host_result(&extra, "r", "k"), None);
+        }
     }
 
     #[test]

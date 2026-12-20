@@ -38,6 +38,9 @@ impl Drop for TestDir {
 }
 
 fn main() {
+    // First, while this is the only thread: it may set `XAUTHORITY`.
+    #[cfg(target_os = "linux")]
+    platform::display::ensure_x11_authority();
     // Before anything can panic: a crash leaves its trace in `crash.log`,
     // marked when it is one of the commands dispatched below, not the app.
     let first = std::env::args().nth(1);
@@ -114,6 +117,12 @@ fn main() {
     {
         eprintln!("gentle-shell-gpui: --open-url expects an http(s) URL");
         std::process::exit(2);
+    }
+    // Started with Windows' RedirectionGuard (by the installer, or by a
+    // program that has it): neither its agents nor its tools could follow
+    // pnpm's or Scoop's junctions, so start again through the desktop shell.
+    if platform::redirection_guard::restart_unguarded() {
+        return;
     }
     // Only one app per user: a second launch hands its request over and exits.
     let request = instance::OpenRequest {

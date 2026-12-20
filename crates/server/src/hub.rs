@@ -1036,6 +1036,18 @@ fn bad_bot_reply() -> Failure {
     Failure::Unreachable("the machine did not confirm the private bot request".into())
 }
 
+/// `message` without the agent's stderr lines: a `detached` or attach-refusal
+/// `error` may carry them for a client that runs programs, and the hub's
+/// records never do.
+fn without_stop_stderr(mut message: Value) -> Value {
+    if matches!(message["type"].as_str(), Some("detached" | "error"))
+        && let Some(fields) = message.as_object_mut()
+    {
+        fields.remove("stderr");
+    }
+    message
+}
+
 /// The refusal in `reply`, an `error`.
 fn refusal(reply: &Value) -> Failure {
     Failure::Refused(
@@ -1222,7 +1234,7 @@ fn dispatch(
         if ours
             && record
             && let Some(sink) = &records
-            && let Err(error) = sink.try_send(message)
+            && let Err(error) = sink.try_send(without_stop_stderr(message))
         {
             if matches!(error, mpsc::TrySendError::Full(_)) {
                 behind.store(true, Ordering::SeqCst);
@@ -1262,6 +1274,9 @@ fn host_name() -> String {
         || {
             // No console window of its own on Windows, like the tailscale CLI.
             let mut command = pi_rpc::command("hostname");
+            // Keep the server's inherited working directory, not the GUI's neutral one.
+            #[cfg(windows)]
+            command.current_dir(std::env::current_dir().ok()?);
             command.stdin(std::process::Stdio::null());
             pi_rpc::output_within(&mut command, Duration::from_secs(5))
                 .filter(|(ok, _)| *ok)
@@ -1441,6 +1456,81 @@ mod tests {
         };
         assert_eq!(forward(VIEW_BACKLOG), (VIEW_BACKLOG, false));
         assert_eq!(forward(VIEW_BACKLOG + 50), (VIEW_BACKLOG, true));
+    }
+
+    fn dispatched_records(messages: Vec<Value>) -> Vec<Value> {
+        let (sender, incoming) = async_channel::unbounded();
+        for message in messages {
+            sender.send_blocking(message).unwrap();
+        }
+        drop(sender);
+        let (records, received) = mpsc::sync_channel(VIEW_BACKLOG);
+        let behind = AtomicBool::new(false);
+        dispatch(&incoming, &Pending::default(), "s", records, &behind);
+        received.try_iter().collect()
+    }
+
+    #[test]
+    fn a_detached_reaches_the_phone_records_without_the_agents_stderr() {
+        let message = json!({
+            "type": "detached",
+            "session": "s",
+            "reason": "the session's agent stopped",
+            "exitCode": 7,
+            "stderr": ["line one", "token=secret"],
+        });
+        let got = dispatched_records(vec![message]);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["reason"], "the session's agent stopped");
+        assert_eq!(got[0]["exitCode"], 7);
+        assert!(got[0].get("stderr").is_none(), "{}", got[0]);
+    }
+
+    #[test]
+    fn an_attach_refusal_reaches_the_phone_records_without_the_agents_stderr() {
+        let message = json!({
+            "type": "error",
+            "session": "s",
+            "message": "the session's agent stopped",
+            "exitCode": 7,
+            "stderr": ["line one", "token=secret"],
+        });
+        let got = dispatched_records(vec![message]);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["message"], "the session's agent stopped");
+        assert_eq!(got[0]["exitCode"], 7);
+        assert_eq!(got[0]["session"], "s");
+        assert!(got[0].get("stderr").is_none(), "{}", got[0]);
+    }
+
+    #[test]
+    fn other_records_and_a_detached_without_stderr_pass_through_unchanged() {
+        let messages = vec![
+            json!({
+                "type": "snapshot",
+                "session": "s",
+                "messages": [{"role": "user", "content": "hi"}],
+            }),
+            json!({
+                "type": "event",
+                "session": "s",
+                "record": {"type": "tool_execution_end", "stderr": ["kept"]},
+            }),
+            json!({
+                "type": "detached",
+                "session": "s",
+                "reason": "detached by request",
+                "exitCode": 0,
+            }),
+        ];
+        let got = dispatched_records(messages.clone());
+        assert_eq!(got.len(), messages.len());
+        for (got, wanted) in got.iter().zip(&messages) {
+            assert_eq!(
+                serde_json::to_string(got).unwrap(),
+                serde_json::to_string(wanted).unwrap()
+            );
+        }
     }
 
     #[test]
