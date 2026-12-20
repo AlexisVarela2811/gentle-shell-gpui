@@ -452,7 +452,9 @@ def edit() -> int:
                 break
             time.sleep(10)
         gh("pr", "checks", number, "--watch", "--required", "--fail-fast", "--interval", "30", as_owner=True)
-        gh("pr", "merge", number, "--merge", "--delete-branch", "--match-head-commit", commit, as_owner=True)
+        # `--admin`, as `/solve` merges: the owner gets past the ruleset that
+        # restricts updates to `main` only through it (checks already passed).
+        gh("pr", "merge", number, "--merge", "--admin", "--delete-branch", "--match-head-commit", commit, as_owner=True)
     except subprocess.CalledProcessError as err:
         reason = (err.stderr or err.stdout or "").strip()[-1500:]
         gh(
