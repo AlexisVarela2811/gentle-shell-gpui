@@ -492,16 +492,20 @@ pub(crate) fn bind_keys_from(user: keymap::Keymap, cx: &mut App) -> Vec<String> 
         defaults: defaults.clone(),
         user: user.bindings.clone(),
     });
+    let mut active = defaults;
     let mut bindings = Vec::new();
     for entry in &user.bindings {
         if let Some(issue) = keymap::contextual_override_warning(entry, &globals) {
             messages.push(issue.describe());
         }
-        if let Some(issue) = keymap::replaced_warning(entry, &defaults) {
+        if let Some(issue) = keymap::replaced_warning(entry, &active) {
             messages.push(issue.describe());
         }
         match user_binding(entry, cx) {
-            Ok(binding) => bindings.push(binding),
+            Ok(binding) => {
+                keymap::apply_binding(&mut active, entry);
+                bindings.push(binding);
+            }
             Err(e) => messages.push(
                 keymap::Issue {
                     index: Some(entry.index),
@@ -891,6 +895,57 @@ mod tests {
         });
         assert_eq!(first.as_deref(), Some("gentle::TogglePaneMode"));
         assert!(!pending);
+    }
+
+    /// Explicitly unbinding a default (`"action": null`) before assigning those
+    /// keys to another action produces no startup warning, while two user
+    /// bindings on the same keys still report the collision.
+    #[gpui::test]
+    fn unbound_default_reassigned_produces_no_warning(cx: &mut TestAppContext) {
+        use gpui::{KeyContext, Keystroke};
+
+        cx.update(gpui_kit::init);
+        cx.update(|cx| cx.bind_keys([KeyBinding::new("ctrl-alt-9", Probe, Some("Input"))]));
+        let user = keymap::parse(
+            r#"{"bindings": [
+                {"keys": "leader x", "action": null},
+                {"keys": "leader x", "action": "gentle::NewTab"},
+                {"keys": "ctrl-alt-9", "action": null, "context": "Input"},
+                {"keys": "ctrl-alt-9", "action": "gentle::NewTab"}
+            ]}"#,
+        );
+        let messages = cx.update(|cx| bind_keys_from(user, cx));
+        assert!(messages.is_empty(), "{messages:?}");
+
+        let input = [
+            KeyContext::parse("GentleWorkspace").unwrap(),
+            KeyContext::parse("Input").unwrap(),
+        ];
+        let resolved = cx.update(|cx| {
+            cx.key_bindings()
+                .borrow()
+                .bindings_for_input(&[Keystroke::parse("ctrl-alt-9").unwrap()], &input)
+                .0
+                .into_iter()
+                .map(|b| b.action().name().to_string())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(resolved.first().map(String::as_str), Some("gentle::NewTab"));
+
+        // Two user bindings on the same keys still warn on the second entry.
+        let colliding = keymap::parse(
+            r#"{"bindings": [
+                {"keys": "ctrl-alt-8", "action": "gentle::NewTab"},
+                {"keys": "ctrl-alt-8", "action": "gentle::ClosePane"}
+            ]}"#,
+        );
+        let messages = cx.update(|cx| bind_keys_from(colliding, cx));
+        assert_eq!(
+            messages,
+            [
+                "keymap.json bindings[1]: \"ctrl-alt-8\" now runs gentle::ClosePane instead of gentle::NewTab"
+            ]
+        );
     }
 
     /// Keys a user entry or the leader take from another action are reported
