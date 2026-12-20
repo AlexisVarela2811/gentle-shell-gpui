@@ -50,7 +50,7 @@ const SSH_SESSION_ENV: [&str; 4] = [
 /// listens once this returns.
 pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
     paths.create()?;
-    if local::connect(paths).is_ok() {
+    if local::lock_held(paths) || local::answers(paths) {
         return Ok(false);
     }
     let log = std::fs::OpenOptions::new()
@@ -70,12 +70,31 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
         command.env_remove(name);
     }
     let mut child = spawn_detached(&mut command).context("could not start the server")?;
-    let until = Instant::now() + ANSWER_DEADLINE;
+    wait_for_started(
+        paths,
+        || Ok(child.try_wait()?.map(|status| status.to_string())),
+        ANSWER_DEADLINE,
+    )
+}
+
+fn wait_for_started(
+    paths: &Paths,
+    mut poll_exit: impl FnMut() -> std::io::Result<Option<String>>,
+    deadline: Duration,
+) -> Result<bool> {
+    let mut exited = None;
+    let until = Instant::now() + deadline;
     while Instant::now() < until {
-        if local::connect(paths).is_ok() {
-            return Ok(true);
+        if local::lock_held(paths) && local::connect(paths).is_ok() {
+            return Ok(exited.is_none());
         }
-        if let Some(status) = child.try_wait()? {
+        if exited.is_none() {
+            exited = poll_exit()?;
+        }
+        if let Some(status) = &exited
+            && !local::lock_held(paths)
+            && !local::bind_in_progress(paths)
+        {
             bail!(
                 "the server stopped at once ({status}); see {}",
                 paths.log.display()
@@ -83,7 +102,16 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    bridge::wait_for(paths, Duration::ZERO).map(|_| true)
+    match bridge::wait_for(paths, Duration::from_millis(250)) {
+        Ok(_) => Ok(exited.is_none()),
+        Err(error) => match exited {
+            Some(status) => bail!(
+                "the server stopped at once ({status}); see {}",
+                paths.log.display()
+            ),
+            None => Err(error),
+        },
+    }
 }
 
 /// Start `command` so that it outlives what started it: an SSH session or a
@@ -152,7 +180,7 @@ pub fn stop(paths: &Paths) -> Result<()> {
     };
     connection.send(&json!({"type": "stop_server"}))?;
     let until = Instant::now() + ANSWER_DEADLINE;
-    while local::connect(paths).is_ok() {
+    while local::connect(paths).is_ok() || local::lock_held(paths) {
         if Instant::now() >= until {
             bail!("the server did not stop within {ANSWER_DEADLINE:?}");
         }
@@ -766,5 +794,165 @@ mod tests {
             strip_verbatim(Path::new(r"\\?\C:\Tools\gss.exe")),
             PathBuf::from(r"C:\Tools\gss.exe")
         );
+    }
+
+    #[test]
+    fn concurrent_start_waits_for_winner_paused_before_bind_lock_and_both_clients_reach_it() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        let dir =
+            std::env::temp_dir().join(format!("gss-concurrent-start-pause-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::in_dir(&dir);
+
+        // An unrelated silent listener occupies the stale endpoint before the
+        // two concurrent starters race.
+        #[cfg(unix)]
+        let _unrelated = std::os::unix::net::UnixListener::bind(&paths.endpoint).unwrap();
+        #[cfg(not(unix))]
+        let _unrelated = {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let stale_port = listener.local_addr().unwrap().port();
+            let record = serde_json::json!({"port": stale_port, "token": "stale"});
+            std::fs::write(&paths.endpoint, record.to_string()).unwrap();
+            listener
+        };
+
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let done = Arc::new(AtomicBool::new(false));
+        let winner_done = Arc::clone(&done);
+        let winner_paths = paths.clone();
+        let winner = std::thread::spawn(move || {
+            // Mirrors `host::serve`: acquire `server.lock` first, then pause
+            // before reaching `Listener::bind_checked` (`server.bind.lock`).
+            let _ownership =
+                local::acquire_state_lock(&winner_paths).expect("winner acquires state lock");
+            paused_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+
+            let listener =
+                local::Listener::bind_checked(&winner_paths).expect("winner binds endpoint");
+            let mut accepted = Vec::new();
+            loop {
+                let Ok(mut stream) = listener.accept() else {
+                    break;
+                };
+                if winner_done.load(Ordering::SeqCst) {
+                    break;
+                }
+                let _ = stream.write_all(b"winner\n");
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                accepted.push(stream);
+            }
+            drop(accepted);
+            drop(listener);
+        });
+
+        paused_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            local::bind_in_progress(&paths),
+            "winner holding server.lock before bind.lock must signal startup in progress"
+        );
+        assert!(
+            !local::lock_held(&paths),
+            "endpoint lifetime lock must not be held before endpoint publication"
+        );
+
+        let (loser_polled_tx, loser_polled_rx) = mpsc::channel();
+        let loser_paths = paths.clone();
+        let loser_starter = std::thread::spawn(move || {
+            let mut signalled = false;
+            wait_for_started(
+                &loser_paths,
+                || {
+                    if !signalled {
+                        let _ = loser_polled_tx.send(());
+                        signalled = true;
+                    }
+                    Ok(Some("exit status: 1".into()))
+                },
+                Duration::from_secs(5),
+            )
+        });
+
+        let winner_starter_paths = paths.clone();
+        let winner_starter = std::thread::spawn(move || {
+            wait_for_started(&winner_starter_paths, || Ok(None), Duration::from_secs(5))
+        });
+
+        // Confirm the losing caller observed its child exit and kept waiting
+        // across multiple poll ticks while the winner was still paused.
+        loser_polled_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            !loser_starter.is_finished(),
+            "losing starter must keep waiting while winner holds server.lock"
+        );
+
+        resume_tx.send(()).unwrap();
+        assert!(
+            winner_starter
+                .join()
+                .unwrap()
+                .expect("winning starter succeeds"),
+            "winning starter reports it started the server"
+        );
+        assert!(
+            !loser_starter
+                .join()
+                .unwrap()
+                .expect("losing starter succeeds once winner publishes"),
+            "losing starter reports the server was already started by the winner"
+        );
+
+        let mut client_a =
+            bridge::wait_for(&paths, Duration::from_secs(2)).expect("first client connects");
+        let mut client_b = bridge::reach(&paths).expect("second client connects");
+        let mut reply_a = String::new();
+        let mut reply_b = String::new();
+        client_a.read_to_string(&mut reply_a).unwrap();
+        client_b.read_to_string(&mut reply_b).unwrap();
+        assert_eq!(reply_a, "winner\n");
+        assert_eq!(reply_b, "winner\n");
+
+        done.store(true, Ordering::SeqCst);
+        let _ = local::connect(&paths);
+        winner.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn genuine_startup_failure_surfaces_promptly() {
+        let dir =
+            std::env::temp_dir().join(format!("gss-genuine-start-failure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::in_dir(&dir);
+
+        let started = Instant::now();
+        let error = wait_for_started(
+            &paths,
+            || Ok(Some("exit status: 1".into())),
+            Duration::from_secs(5),
+        )
+        .expect_err("genuine startup failure with no lock held must fail");
+        assert!(
+            error.to_string().contains("the server stopped at once"),
+            "unexpected error: {error:#}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "genuine startup failure should surface promptly, took {:?}",
+            started.elapsed()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

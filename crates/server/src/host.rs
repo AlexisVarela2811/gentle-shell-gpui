@@ -233,19 +233,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     paths.create()?;
     // Keep the lock file stable: the OS releases its lock when the last
     // holder closes it, including after an unexpected process exit.
-    let lock_path = paths.dir.join("server.lock");
-    let ownership = Arc::new(
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .with_context(|| format!("could not open {}", lock_path.display()))?,
-    );
-    ownership
-        .try_lock()
-        .with_context(|| format!("could not lock {}", lock_path.display()))?;
+    let ownership = Arc::new(local::acquire_state_lock(paths)?);
     // An older server may not participate in the lock but can still answer.
     // Check without publishing our endpoint before fallible initialization.
     local::ensure_available(paths)?;
@@ -282,7 +270,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
             eprintln!("could not save the phone access switch: {error:#}");
         }
     }
-    let listener = local::Listener::bind(paths)?;
+    let listener = local::Listener::bind_checked(paths)?;
     eprintln!(
         "gentle-shell-server {} listening at {}",
         crate::VERSION,

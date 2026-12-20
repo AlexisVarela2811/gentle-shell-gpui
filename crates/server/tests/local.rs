@@ -1091,3 +1091,67 @@ fn a_server_started_by_stdio_over_ssh_keeps_no_ssh_environment() {
         "the server's shell sees SSH_*: {output:?}"
     );
 }
+
+/// Windows (#1206): a stale `server.port` pointing at an unrelated loopback
+/// listener must not make `start` claim "already running" while `status` says
+/// the server did not answer. `start` replaces the stale record, starts a new
+/// server, and a second `start` then reports "already running".
+#[cfg(windows)]
+#[test]
+fn start_replaces_stale_server_port_owned_by_unrelated_listener() {
+    let state = State::new("stale-port-start");
+    std::fs::create_dir_all(&state.0).unwrap();
+
+    let unrelated = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let stale_port = unrelated.local_addr().unwrap().port();
+    std::fs::write(
+        state.0.join("server.port"),
+        json!({"port": stale_port, "token": "stale"}).to_string(),
+    )
+    .unwrap();
+
+    let started = state.output("start");
+    assert!(
+        started.contains("started"),
+        "start must replace the stale port and start a server: {started:?}"
+    );
+    let status = state.output("status");
+    assert!(
+        status.contains("running") && !status.contains("not running"),
+        "status must report the new server running: {status:?}"
+    );
+    let again = state.output("start");
+    assert!(
+        again.contains("already running"),
+        "a real running server must still report already running: {again:?}"
+    );
+
+    drop(unrelated);
+}
+
+/// Windows (#1206): `stdio` (used by Desktop for local tabs) recovers when
+/// `server.port` points at an unrelated loopback listener by starting a real
+/// server instead of handing back the unrelated TCP socket.
+#[cfg(windows)]
+#[test]
+fn stdio_recovers_from_stale_server_port_owned_by_unrelated_listener() {
+    let state = State::new("stale-port-stdio");
+    std::fs::create_dir_all(&state.0).unwrap();
+
+    let unrelated = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let stale_port = unrelated.local_addr().unwrap().port();
+    std::fs::write(
+        state.0.join("server.port"),
+        json!({"port": stale_port, "token": "stale"}).to_string(),
+    )
+    .unwrap();
+
+    let (client, hello) = relay_client(&state);
+    assert_eq!(hello["type"], "hello", "{hello}");
+    assert_eq!(
+        request(&client, json!({"type": "list"})),
+        json!({"type": "sessions", "sessions": []})
+    );
+
+    drop(unrelated);
+}
