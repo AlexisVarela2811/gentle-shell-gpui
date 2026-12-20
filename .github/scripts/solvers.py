@@ -62,7 +62,7 @@ LIST = ".github/solvers.txt"
 OWNED = "/.github/"
 VERDICTS = {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
 GREEN = {"SUCCESS", "NEUTRAL", "SKIPPED"}
-FIELDS = "number,author,isDraft,headRefOid,baseRefName,mergeable,reviews,statusCheckRollup,files,changedFiles"
+FIELDS = "number,author,isDraft,headRefOid,baseRefName,mergeable,reviews,statusCheckRollup,changedFiles"
 CI_COMMANDS = ("/ci", "/retest", "/ci-status", "/ci-cancel")
 RUNNING = {"requested", "queued", "pending", "waiting", "in_progress"}
 RETRYABLE = {"failure", "cancelled", "timed_out", "startup_failure"}
@@ -126,11 +126,25 @@ def on_list(login: str) -> bool:
         return has(logins(f.read()), login)
 
 
-def sensitive_files(pr: dict) -> list[str] | None:
-    """The sensitive paths `pr` touches; None when it changes too many files to list them all."""
-    if pr["changedFiles"] > len(pr["files"]):
+def changed_paths(pr_number: str, changed_files: int) -> list[str] | None:
+    """Every path PR `pr_number` touches, a renamed file's old path included (moving a
+    file out of a sensitive path touches it); None when GitHub lists fewer files than the
+    PR changes (it lists up to 3000). Read after the PR itself, so never an older commit's."""
+    found = gh(
+        "api", "--paginate", f"repos/{{owner}}/{{repo}}/pulls/{pr_number}/files?per_page=100",
+        "--jq", ".[] | [.filename, .previous_filename // empty] | @json",
+    )  # fmt: skip
+    files = [json.loads(line) for line in found.splitlines() if line]
+    if len(files) < changed_files:
         return None
-    return sorted({f["path"] for f in pr["files"] if any(rx.search(f["path"]) for rx, _ in SENSITIVE_PATHS)})
+    return [path for file in files for path in file]
+
+
+def sensitive_files(paths: list[str] | None) -> list[str] | None:
+    """The sensitive ones among `paths`; None when `paths` is None (an incomplete listing)."""
+    if paths is None:
+        return None
+    return sorted({path for path in paths if any(rx.search(path) for rx, _ in SENSITIVE_PATHS)})
 
 
 def check_state(check: dict) -> str:
@@ -144,8 +158,8 @@ def check_state(check: dict) -> str:
     return "passing" if check.get("state") == "SUCCESS" else "failing"
 
 
-def blockers(pr: dict, solver: str, default_branch: str) -> list[str]:
-    """Why `solver`'s `/solve` can't merge `pr`; empty when it can."""
+def blockers(pr: dict, paths: list[str] | None, solver: str, default_branch: str) -> list[str]:
+    """Why `solver`'s `/solve` can't merge `pr`, which touches `paths` (see `changed_paths`); empty when it can."""
     reasons: list[str] = []
     head = pr["headRefOid"]
     if pr["author"]["login"].lower() == solver.lower():
@@ -186,7 +200,7 @@ def blockers(pr: dict, solver: str, default_branch: str) -> list[str]:
     elif pr["mergeable"] != "MERGEABLE":
         reasons.append("GitHub hasn't worked out whether it merges cleanly yet; write `/solve` again in a minute")
 
-    sensitive = sensitive_files(pr)
+    sensitive = sensitive_files(paths)
     if sensitive is None:
         reasons.append(f"it changes {pr['changedFiles']} files, too many to check here; it needs a Code Owner")
     elif sensitive:
@@ -215,7 +229,8 @@ def solve() -> int:
         time.sleep(3)
         pr = json.loads(gh("pr", "view", pr_number, "--json", FIELDS))
 
-    reasons = blockers(pr, solver, os.environ["DEFAULT_BRANCH"])
+    paths = changed_paths(pr_number, pr["changedFiles"])
+    reasons = blockers(pr, paths, solver, os.environ["DEFAULT_BRANCH"])
     if reasons:
         say(f"@{solver}, not merging yet:\n\n" + "\n".join(f"- {r}" for r in reasons))
         return 0
@@ -252,11 +267,11 @@ def link(run: dict) -> str:
     return f"[{run['name']}]({run['html_url']})"
 
 
-def approval_blocker(pr: dict, solver: str) -> str | None:
-    """Why `solver` can't approve `pr`'s waiting runs with `/ci`; None when they can."""
+def approval_blocker(pr: dict, paths: list[str] | None, solver: str) -> str | None:
+    """Why `solver` can't approve the waiting runs of `pr`, which touches `paths`; None when they can."""
     if pr["author"]["login"].lower() == solver.lower():
         return "you wrote this PR"
-    sensitive = sensitive_files(pr)
+    sensitive = sensitive_files(paths)
     if sensitive is None:
         return f"it changes {pr['changedFiles']} files, too many to check here"
     if sensitive:
@@ -319,7 +334,7 @@ def ci() -> int:
         say(f"@{solver}, only people on the solvers list (`{LIST}`) can use `{command}`.")
         return 0
 
-    pr = json.loads(gh("pr", "view", pr_number, "--json", "author,headRefOid,statusCheckRollup,files,changedFiles"))
+    pr = json.loads(gh("pr", "view", pr_number, "--json", "author,headRefOid,statusCheckRollup,changedFiles"))
     head = pr["headRefOid"]
     found = gh(
         "api", "--paginate", f"repos/{{owner}}/{{repo}}/actions/runs?event=pull_request&head_sha={head}&per_page=100",
@@ -331,7 +346,8 @@ def ci() -> int:
         say(f"@{solver}, checks on {head[:7]}:\n\n" + "\n".join(status_lines(pr["statusCheckRollup"], runs)))
         return 0
 
-    actions, notes = plan(command, runs, approval_blocker(pr, solver))
+    paths = changed_paths(pr_number, pr["changedFiles"])
+    actions, notes = plan(command, runs, approval_blocker(pr, paths, solver))
     lines, failed = [], False
     for action, run in actions:
         endpoint, done, refused = RUN_ACTIONS[action]
