@@ -243,6 +243,12 @@ impl SessionView {
     /// sends is what is on screen, which [`after_check`] guarantees is what the
     /// press asked for.
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // An edit of a queued message waits for `clear_queue`: a send now
+        // could queue ahead of the messages it queues again, so the draft
+        // stays, unsent, for another Enter once the edit is done.
+        if self.edit_waiting() {
+            return;
+        }
         let typed = self.composer.read(cx).value().trim().to_string();
         let shell = typed.starts_with('!');
         let text = attachments::expand(&typed, &self.pasted);
@@ -717,7 +723,7 @@ impl SessionView {
                 }
             });
         }
-        self.voice_writing = false;
+        self.voice_done_writing(cx);
         cx.notify();
         true
     }
@@ -746,7 +752,7 @@ impl SessionView {
                 state.insert(text.clone(), window, cx);
             }
         });
-        self.voice_writing = false;
+        self.voice_done_writing(cx);
         let start = region.map_or(cursor, |(start, _)| start);
         self.voice_provisional = Some(super::voice::Provisional {
             start,
@@ -772,7 +778,7 @@ impl SessionView {
             state.set_selected_range(provisional.start..end, cx);
             state.replace("", window, cx);
         });
-        self.voice_writing = false;
+        self.voice_done_writing(cx);
         cx.notify();
     }
 

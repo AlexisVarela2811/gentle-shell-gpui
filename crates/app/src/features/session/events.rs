@@ -129,7 +129,9 @@ impl SessionView {
             effects
         };
         match event["type"].as_str() {
-            Some("queue_update") => self.activity.queued = queued_count(event),
+            Some("queue_update") => {
+                self.activity.queue = gentle_core::message_queue::parse(event);
+            }
             Some("compaction_start") => {
                 self.usage.compacting = true;
                 self.usage.context_details_open = false;
@@ -168,6 +170,10 @@ impl SessionView {
                         self.prepare_dialog(window, cx);
                     }
                 }
+            }
+            Some(pi_rpc::remote::RECORD_DROPPED) => {
+                let warning = language::text(cx, "session.events.record_dropped");
+                self.transcript.notice(NoticeLevel::Warning, warning);
             }
             Some(pi_rpc::remote::RECONNECTING) => {
                 self.history.invalidate();
@@ -237,7 +243,7 @@ impl SessionView {
         if effects.settled {
             self.bound_live_history(cx);
             self.activity.phase = None;
-            self.activity.queued = 0;
+            self.activity.queue.clear();
             self.refresh_stats(cx);
             // A stopped turn needs no alert: the user just stopped it.
             if event["aborted"] != true {
@@ -920,7 +926,7 @@ impl SessionView {
             // the conversation for the agent.
             DiagramEvent::Send(command) => {
                 let surface = surface.clone();
-                self.run_extension_command(command.clone(), cx, move |result, cx| {
+                self.run_extension_command(command.clone(), cx, move |result, _, cx| {
                     surface.sent(result, cx);
                 });
             }
@@ -944,15 +950,14 @@ impl SessionView {
                 cx.notify();
             }
             DiagramEvent::Request(command) => {
-                let this = cx.entity().downgrade();
-                self.run_extension_command(command.clone(), cx, move |result, cx| {
+                self.run_extension_command(command.clone(), cx, move |result, this, cx| {
                     let note = match result {
                         Ok(()) => {
                             Notification::success(language::text(cx, "session.events.docs_asked"))
                         }
                         Err(error) => Notification::warning(error),
                     };
-                    let _ = this.update(cx, |this, cx| this.toast(note, cx));
+                    this.toast(note, cx);
                 });
             }
             DiagramEvent::OpenRef(code_ref) => {
@@ -1037,10 +1042,9 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         let command = self.genui.insert_command(template);
-        let this = cx.entity().downgrade();
-        self.run_extension_command(command, cx, move |result, cx| {
+        self.run_extension_command(command, cx, |result, this, cx| {
             if let Err(error) = result {
-                let _ = this.update(cx, |this, cx| this.toast(Notification::warning(error), cx));
+                this.toast(Notification::warning(error), cx);
             }
         });
     }
@@ -1233,12 +1237,6 @@ impl TurnActivity {
     }
 }
 
-/// Messages waiting behind the turn (`queue_update`).
-fn queued_count(event: &Value) -> usize {
-    let count = |key: &str| event[key].as_array().map_or(0, Vec::len);
-    count("steering") + count("followUp")
-}
-
 /// The text a shell tool's result carries: the command's output.
 fn tool_output(event: &Value) -> String {
     let mut out = String::new();
@@ -1353,8 +1351,7 @@ mod tests {
 
     use super::{
         DesktopRoute, GIT_REFRESH_INTERVAL, NotifyTarget, design_canvas, git_refresh_wait,
-        notice_level, notify_target, queued_count, route_desktop_widget, tool_design_canvas,
-        tool_output,
+        notice_level, notify_target, route_desktop_widget, tool_design_canvas, tool_output,
     };
     use crate::features::browser::CanvasNotice;
     use crate::features::session::state::TurnActivity;
@@ -1389,13 +1386,6 @@ mod tests {
             git_refresh_wait(Some(Duration::from_secs(9))),
             Duration::ZERO
         );
-    }
-
-    #[test]
-    fn queue_counts_steering_and_follow_ups() {
-        let event = json!({"type": "queue_update", "steering": ["a"], "followUp": ["b", "c"]});
-        assert_eq!(queued_count(&event), 3);
-        assert_eq!(queued_count(&json!({"type": "queue_update"})), 0);
     }
 
     #[test]

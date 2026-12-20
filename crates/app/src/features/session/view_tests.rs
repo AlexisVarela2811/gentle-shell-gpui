@@ -778,6 +778,32 @@ fn the_dock_lists_helpers_and_a_click_shows_one_helpers_activity(cx: &mut TestAp
     });
 }
 
+/// A model id keeps its provider half: the card draws the whole value and
+/// carries it on hover, instead of cutting it at the provider.
+#[gpui::test]
+fn the_agent_card_draws_the_whole_model_id(cx: &mut TestAppContext) {
+    let (view, cx) = open(&["get_subagent_thread"], cx);
+    view.update(cx, |view, cx| {
+        view.open_agents_panel(AgentsTab::Activity, cx);
+    });
+    cx.run_until_parked();
+    assert!(drawn(cx, "agent-detail-model-anthropic/claude-sonnet-4"));
+    // The id has the card's whole width, not a tile's share of a row: in a
+    // tile beside the cost it got half and ended in an ellipsis.
+    let model = cx
+        .debug_bounds("agent-detail-model-anthropic/claude-sonnet-4")
+        .expect("the model line");
+    let card = cx
+        .debug_bounds("agent-detail-card")
+        .expect("the detail card");
+    assert!(
+        model.size.width >= card.size.width * 0.95,
+        "model line {:?} narrower than its card {:?}",
+        model.size.width,
+        card.size.width
+    );
+}
+
 /// A helper's activity opens in the docked panel when it shows the agent,
 /// else in the Agents window on its Activity tab with that helper selected.
 #[gpui::test]
@@ -2572,6 +2598,52 @@ fn session_info_opens_existing_context_popover(cx: &mut TestAppContext) {
     assert!(!drawn(cx, "context-session-details"));
 }
 
+/// A long total and the cost's whole part are drawn with their digits grouped
+/// in the interface language, while the state keeps the value Pi reported.
+#[gpui::test]
+fn session_totals_draw_counts_with_grouped_digits(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    view.update_in(cx, |view, window, cx| {
+        view.apply_stats(
+            Ok(json!({"tokens": {"total": 49501383, "input": 1000},
+                "totalMessages": 463, "cost": 1234.5678})),
+            cx,
+        );
+        view.open_session_info(window, cx);
+    });
+    assert!(drawn(
+        cx,
+        "context-session-detail-session.details.total_tokens-49,501,383"
+    ));
+    assert!(drawn(
+        cx,
+        "context-session-detail-session.details.input_tokens-1,000"
+    ));
+    assert!(drawn(
+        cx,
+        "context-session-detail-session.details.total_messages-463"
+    ));
+    assert!(drawn(
+        cx,
+        "context-session-detail-session.details.reported_cost-$1,234.5678"
+    ));
+    view.update(cx, |view, cx| {
+        assert!(view.usage.session_stats.as_deref().is_some_and(|rows| {
+            rows.contains(&("session.details.total_tokens", "49501383".to_owned()))
+        }));
+        crate::shared::language::use_for_test("es", cx);
+        cx.notify();
+    });
+    assert!(drawn(
+        cx,
+        "context-session-detail-session.details.total_tokens-49\u{A0}501\u{A0}383"
+    ));
+    assert!(drawn(
+        cx,
+        "context-session-detail-session.details.reported_cost-$1\u{A0}234.5678"
+    ));
+}
+
 #[gpui::test]
 fn context_ring_failed_stats_then_refresh(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);
@@ -3372,14 +3444,18 @@ fn user_bubble_folded_html_keeps_content_literal(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn user_bubble_html_indented_content_has_no_escape_backslashes(cx: &mut TestAppContext) {
+    // The bubble drops a line's leading spaces: the indent shows as no-break
+    // spaces.
     let source = "<div>\n\n    **literal**\n</div>";
-    assert_user_bubble_copy(cx, source, source, Some(1.), 1.);
+    let shown = "<div>\n\n\u{a0}\u{a0}\u{a0}\u{a0}**literal**\n</div>";
+    assert_user_bubble_copy(cx, source, shown, Some(1.), 1.);
 }
 
 #[gpui::test]
 fn user_bubble_html_tab_indentation_is_literal(cx: &mut TestAppContext) {
     let source = "<div>\n\n\t**literal**\n</div>";
-    assert_user_bubble_copy(cx, source, source, Some(1.), 1.);
+    let shown = "<div>\n\n\u{a0}\u{a0}\u{a0}\u{a0}**literal**\n</div>";
+    assert_user_bubble_copy(cx, source, shown, Some(1.), 1.);
 }
 
 #[gpui::test]
@@ -4711,7 +4787,9 @@ fn send_now_interrupts_the_turn_with_the_queued_text(cx: &mut TestAppContext) {
         backend
     };
     view.update(cx, |view, cx| {
-        view.activity.queued = 2;
+        view.activity.queue = gentle_core::message_queue::parse(
+            &json!({"steering": ["change course"], "followUp": ["then sum up"]}),
+        );
         cx.notify();
     });
     assert!(drawn(cx, "send-queued-now"));
@@ -4736,6 +4814,216 @@ fn send_now_interrupts_the_turn_with_the_queued_text(cx: &mut TestAppContext) {
         assert!(sent[2].get("streamingBehavior").is_none());
     }
     assert_eq!(composer_text(&view, cx), "draft");
+}
+
+/// Clicking a queued message edits it without stopping the turn: the rows
+/// come from `queue_update`; the click takes the queue out with
+/// `clear_queue`, puts the clicked text in the composer ahead of the draft
+/// and queues the others again, each in its own queue and order.
+#[cfg(unix)]
+#[gpui::test]
+fn clicking_a_queued_message_edits_it_and_requeues_the_others(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    let queue = json!({"steering": ["first", "second"], "followUp": ["later"]});
+    std::fs::write(backend.dir.join("queue.json"), queue.to_string()).unwrap();
+    let mut update = queue.clone();
+    update["type"] = "queue_update".into();
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([pi_rpc::Incoming::Event(update)], window, cx);
+    });
+    assert!(drawn(cx, "queued-message-0"));
+    assert!(drawn(cx, "queued-message-2"));
+    assert!(drawn(cx, "send-queued-now"), "Send now stays");
+
+    click(cx, "queued-message-1");
+    backend.settle(&view, cx, |read| {
+        read.iter().any(|kind| kind == "clear_queue")
+    });
+    // A second marker: what the answer sent is read by now too.
+    backend.settle(&view, cx, |_| true);
+    let commands = read_commands(&backend);
+    backend.stop(&view, cx);
+
+    let sent: Vec<_> = commands
+        .iter()
+        .filter(|c| {
+            matches!(
+                c["type"].as_str(),
+                Some("clear_queue" | "abort" | "prompt" | "steer" | "follow_up")
+            )
+        })
+        .collect();
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(sent[0]["type"], "clear_queue");
+    assert_eq!(sent[1]["type"], "steer");
+    assert_eq!(sent[1]["message"], "first");
+    assert_eq!(sent[2]["type"], "follow_up");
+    assert_eq!(sent[2]["message"], "later");
+    assert_eq!(composer_text(&view, cx), "second\n\ndraft");
+    assert!(
+        view.read_with(cx, |view, _| view.live.stopping.is_none()),
+        "no stop"
+    );
+    use gpui_kit::Focusable as _;
+    assert!(
+        cx.update(|window, cx| view
+            .read(cx)
+            .composer
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)),
+        "the composer has the focus"
+    );
+}
+
+/// With `A, B` queued, edit `A` and press Enter on the draft before
+/// `clear_queue` answers; `also` runs in the same turn, before the answer.
+#[cfg(unix)]
+fn edit_and_press_enter(
+    view: &Entity<SessionView>,
+    backend: &Backend,
+    cx: &mut VisualTestContext,
+    also: impl FnOnce(&mut SessionView, &mut Context<SessionView>),
+) {
+    use gentle_core::message_queue::{EditTarget, parse};
+    let queue = json!({"steering": ["A", "B"]});
+    std::fs::write(backend.dir.join("queue.json"), queue.to_string()).unwrap();
+    view.update_in(cx, |view, window, cx| {
+        view.activity.queue = parse(&queue);
+        let target = EditTarget::at(&view.activity.queue, 0).unwrap();
+        view.edit_queued(target, cx);
+        view.submit(window, cx);
+        also(view, cx);
+    });
+}
+
+/// The `type` and `message` of every prompt, queue and abort command sent.
+#[cfg(unix)]
+fn queue_commands(backend: &Backend) -> Vec<(Value, Value)> {
+    read_commands(backend)
+        .iter()
+        .filter(|c| {
+            matches!(
+                c["type"].as_str(),
+                Some("clear_queue" | "abort" | "prompt" | "steer" | "follow_up")
+            )
+        })
+        .map(|c| (c["type"].clone(), c["message"].clone()))
+        .collect()
+}
+
+/// Enter while an edit waits for `clear_queue`'s answer sends nothing, so
+/// nothing lands ahead of the messages the edit queues again: the draft
+/// stays in the composer, behind the edited text.
+#[cfg(unix)]
+#[gpui::test]
+fn enter_while_an_edit_waits_keeps_the_draft(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    edit_and_press_enter(&view, &backend, cx, |_, _| {});
+    backend.settle(&view, cx, |read| {
+        read.iter().any(|kind| kind == "clear_queue")
+    });
+    backend.settle(&view, cx, |_| true);
+    let sent = queue_commands(&backend);
+    backend.stop(&view, cx);
+
+    assert_eq!(
+        sent,
+        [
+            (json!("clear_queue"), Value::Null),
+            (json!("steer"), json!("B")),
+        ]
+    );
+    assert_eq!(composer_text(&view, cx), "A\n\ndraft");
+}
+
+/// A backend replaced before the edit's answer never answers it: the draft
+/// Enter was pressed on is still in the composer, and Enter sends again.
+#[cfg(unix)]
+#[gpui::test]
+fn a_backend_gone_during_an_edit_keeps_the_draft(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    edit_and_press_enter(&view, &backend, cx, |_, _| {});
+    backend.stop(&view, cx);
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "draft");
+
+    let backend = Backend::start(&view, cx);
+    press_enter(&view, cx);
+    backend.settle(&view, cx, |read| read.iter().any(|kind| kind == "prompt"));
+    let sent = queue_commands(&backend);
+    backend.stop(&view, cx);
+    assert_eq!(sent, [(json!("prompt"), json!("draft"))]);
+}
+
+/// A stop while an edit waits sends nothing more: the draft Enter was
+/// pressed on stays in the composer, unsent.
+#[cfg(unix)]
+#[gpui::test]
+fn a_stop_during_an_edit_sends_nothing(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let backend = Backend::start(&view, cx);
+    edit_and_press_enter(&view, &backend, cx, |view, cx| view.stop(cx));
+    backend.settle(&view, cx, |read| read.iter().any(|kind| kind == "abort"));
+    backend.settle(&view, cx, |_| true);
+    let sent = queue_commands(&backend);
+    backend.stop(&view, cx);
+
+    assert_eq!(
+        sent,
+        [
+            (json!("clear_queue"), Value::Null),
+            (json!("clear_queue"), Value::Null),
+            (json!("abort"), Value::Null),
+        ]
+    );
+    assert!(
+        composer_text(&view, cx).ends_with("draft"),
+        "{}",
+        composer_text(&view, cx)
+    );
+}
+
+/// Pi returns a queued message's text only, its images gone: an `[Image #N]`
+/// in it put back in the composer is not taken for the draft's own image.
+#[cfg(unix)]
+#[gpui::test]
+fn an_edited_message_does_not_take_the_drafts_images(cx: &mut TestAppContext) {
+    use gentle_core::message_queue::{EditTarget, parse};
+    let (view, cx) = running_tab_with_escape(cx);
+    let item = gpui_kit::ClipboardItem {
+        entries: vec![gpui_kit::ClipboardEntry::Image(
+            gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, PNG.to_vec()),
+        )],
+    };
+    view.update_in(cx, |view, window, cx| {
+        view.paste_clipboard(&item, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "draft [Image #1] ");
+    let backend = Backend::start(&view, cx);
+    let queue = json!({"steering": ["see [Image #1]"]});
+    std::fs::write(backend.dir.join("queue.json"), queue.to_string()).unwrap();
+    view.update(cx, |view, cx| {
+        view.activity.queue = parse(&queue);
+        let target = EditTarget::at(&view.activity.queue, 0).unwrap();
+        view.edit_queued(target, cx);
+    });
+    backend.settle(&view, cx, |read| {
+        read.iter().any(|kind| kind == "clear_queue")
+    });
+    backend.stop(&view, cx);
+
+    let text = "see 🖼 #1\n\ndraft [Image #1] ";
+    assert_eq!(composer_text(&view, cx), text);
+    assert_eq!(
+        composer_tokens(&view, cx),
+        vec![image_chip(1, text.find("[Image").unwrap())],
+        "only the draft's own token is its image"
+    );
 }
 
 /// Lets go of Esc: the next press is a new one, not a key repeat.
@@ -5021,6 +5309,9 @@ fn release_ctrl_c(cx: &mut VisualTestContext) {
 #[gpui::test]
 fn double_ctrl_c_on_the_idle_agent_closes_its_pane(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx);
+    });
     let (closes, _subscription) = close_requests(&view, cx);
     let armed = |cx: &mut VisualTestContext| {
         view.read_with(cx, |view, _| view.live.double_interrupt.armed().is_some())
@@ -5061,6 +5352,61 @@ fn double_ctrl_c_on_the_idle_agent_closes_its_pane(cx: &mut TestAppContext) {
     assert_eq!(sent_prompts(&view, cx), 0);
 }
 
+/// A consumed composer edit, even a no-op on an empty draft, breaks the
+/// sequence of Ctrl+C presses that would otherwise close the pane.
+#[gpui::test]
+fn composer_edit_between_ctrl_c_presses_starts_over(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx);
+    });
+    let (closes, _subscription) = close_requests(&view, cx);
+    type_in_composer(&view, cx, "");
+    let end_key = if cfg!(target_os = "macos") {
+        "ctrl-k"
+    } else {
+        "ctrl-shift-k"
+    };
+    for key in ["ctrl-u", end_key] {
+        cx.simulate_keystrokes("ctrl-c");
+        release_ctrl_c(cx);
+        cx.simulate_keystrokes(key);
+        cx.simulate_keystrokes("ctrl-c");
+        assert_eq!(*closes.borrow(), 0, "{key} must prevent closure");
+        assert!(view.read_with(cx, |view, _| view.live.double_interrupt.armed().is_some()));
+        assert_eq!(composer_text(&view, cx), "");
+        release_ctrl_c(cx);
+        cx.simulate_keystrokes("ctrl-c");
+        assert_eq!(*closes.borrow(), 1, "two consecutive presses still close");
+        release_ctrl_c(cx);
+        *closes.borrow_mut() = 0;
+    }
+}
+
+/// The non-macOS delete-to-line-end shortcut breaks a pending close.
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn ctrl_shift_k_between_ctrl_c_presses_does_not_close(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx);
+    });
+    let (closes, _subscription) = close_requests(&view, cx);
+    let armed = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| view.live.double_interrupt.armed().is_some())
+    };
+    type_in_composer(&view, cx, "");
+    cx.simulate_keystrokes("ctrl-c");
+    assert!(armed(cx));
+    release_ctrl_c(cx);
+    cx.simulate_keystrokes("ctrl-shift-k");
+    assert!(!armed(cx), "the edit resets the pending interrupt");
+    cx.simulate_keystrokes("ctrl-c");
+    assert_eq!(*closes.borrow(), 0);
+    assert!(armed(cx), "the next interrupt starts a new sequence");
+    assert_eq!(composer_text(&view, cx), "");
+}
+
 /// Ctrl+C while a turn runs stops it, as Esc does, and never arms the close:
 /// the next press, the agent idle again, only shows the hint.
 #[gpui::test]
@@ -5099,7 +5445,7 @@ fn ctrl_c_while_a_turn_runs_only_stops_it(cx: &mut TestAppContext) {
 /// press. On macOS (⌘C copies) it is a press all the same.
 #[gpui::test]
 fn ctrl_c_with_text_selected_copies_off_macos(cx: &mut TestAppContext) {
-    let (view, cx) = tab(cx);
+    let (view, cx) = rooted_tab(cx);
     type_in_composer(&view, cx, "exit");
     cx.simulate_keystrokes(if cfg!(target_os = "macos") {
         "cmd-a"
@@ -5124,6 +5470,36 @@ fn ctrl_c_with_text_selected_copies_off_macos(cx: &mut TestAppContext) {
         assert!(!armed, "copying isn't a press");
         assert_eq!(clipboard, "exit");
     }
+}
+
+/// Copying selected composer text keeps the draft and confirms the copy.
+#[gpui::test]
+fn copying_composer_selection_says_so(cx: &mut TestAppContext) {
+    let (view, cx) = rooted_tab(cx);
+    cx.update(|_, cx| crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx));
+    type_in_composer(&view, cx, "hello world");
+    view.update_in(cx, |view, _, cx| {
+        view.composer
+            .update(cx, |state, cx| state.set_selected_range(0..5, cx));
+    });
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .as_deref(),
+        Some("hello")
+    );
+    assert_eq!(composer_text(&view, cx), "hello world");
+    assert!(view.read_with(cx, |view, _| view.live.double_interrupt.armed().is_none()));
+    assert_eq!(
+        warnings(cx),
+        1,
+        "copying the composer selection shows a toast"
+    );
 }
 
 /// The prompt history's search field is the agent's too: off macOS Ctrl+C
@@ -8177,6 +8553,141 @@ fn history_viewport_keeps_the_scrolled_message_across_pages(cx: &mut TestAppCont
         assert_eq!(state.bounds_for_item(row).unwrap().top(), y);
         assert!(!state.is_following_tail());
     }
+}
+
+/// A record the host dropped for the line limit is a warning in the
+/// transcript the snapshot before it loaded; the tab keeps its backend.
+#[gpui::test]
+fn a_dropped_record_warns_without_stopping_the_tab(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Item, NoticeLevel};
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    let snapshot = json!({"type": pi_rpc::remote::SNAPSHOT,
+        "messages": [{"role": "user", "content": "hello"}], "state": {}});
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [
+                Incoming::Event(snapshot),
+                Incoming::Event(json!({"type": pi_rpc::remote::RECORD_DROPPED})),
+            ],
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert!(matches!(
+            view.transcript.items.last(),
+            Some(Item::Notice { level: NoticeLevel::Warning, text })
+                if text == "Part of this session's output was over 32 MiB and was dropped. The session keeps running; the conversation was reloaded without it."
+        ));
+        assert!(!matches!(
+            view.backend.status,
+            super::state::BackendStatus::Exited(_)
+        ));
+    });
+}
+
+/// A tab whose agent stopped shows its exit code and the last stderr lines
+/// it was sent; without a code, the card says it is unknown.
+#[gpui::test]
+fn a_stopped_tab_shows_the_exit_code_and_last_stderr_lines(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [
+                Incoming::Stderr("first line".into()),
+                Incoming::Stderr("second line".into()),
+                Incoming::Exited(Some(7)),
+            ],
+            window,
+            cx,
+        );
+    });
+    let (title, body) = view
+        .read_with(cx, |view, cx| view.stopped_card_text(cx))
+        .expect("the card is drawn");
+    assert_eq!(title, "gentle-shell stopped");
+    assert_eq!(body, "Exit code 7.\nfirst line\nsecond line");
+    assert!(!body.contains("unknown"), "{body}");
+
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([Incoming::Exited(None)], window, cx);
+    });
+    let (title, body) = view
+        .read_with(cx, |view, cx| view.stopped_card_text(cx))
+        .expect("the card is drawn");
+    assert_eq!(title, "gentle-shell stopped");
+    assert!(body.starts_with("Exit code unknown.\n"), "{body}");
+    assert!(!body.contains("Exit code 7."), "{body}");
+}
+
+/// The card keeps all twelve agent stderr lines with the reason the relay
+/// appends after them.
+#[gpui::test]
+fn a_stopped_tab_shows_twelve_agent_stderr_lines_and_the_reason(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    let reason = "The session's agent stopped: the agent exited with code 7.";
+    let mut batch: Vec<Incoming> = (1..=12)
+        .map(|i| Incoming::Stderr(format!("agent line {i}")))
+        .collect();
+    batch.push(Incoming::Stderr(reason.into()));
+    batch.push(Incoming::Exited(Some(7)));
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(batch, window, cx);
+    });
+    let (_, body) = view
+        .read_with(cx, |view, cx| view.stopped_card_text(cx))
+        .expect("the card is drawn");
+    let expected = format!(
+        "Exit code 7.\n{}\n{reason}",
+        (1..=12)
+            .map(|i| format!("agent line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert_eq!(body, expected);
+}
+
+/// Restarting a stopped tab clears the previous run's stderr, so its next
+/// stop card shows only the new run's lines.
+#[gpui::test]
+fn restarting_a_tab_clears_the_previous_runs_stderr(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| {
+        cx.set_global(super::InertTestBackend(Default::default()));
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [
+                Incoming::Stderr("first run line".into()),
+                Incoming::Stderr("second run line".into()),
+                Incoming::Exited(Some(7)),
+            ],
+            window,
+            cx,
+        );
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.restart_stopped(window, cx);
+    });
+    view.read_with(cx, |view, _| assert!(view.backend.stderr.is_empty()));
+
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([Incoming::Exited(Some(3))], window, cx);
+    });
+    let (_, body) = view
+        .read_with(cx, |view, cx| view.stopped_card_text(cx))
+        .expect("the card is drawn");
+    assert_eq!(body, "Exit code 3.\n");
+    assert!(!body.contains("run line"), "{body}");
 }
 
 /// A snapshot onto a tab that already shows its conversation (a remote tab

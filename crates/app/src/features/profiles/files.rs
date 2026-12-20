@@ -12,11 +12,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gentle_core::profiles::{
-    AccountsProblem, AgentEntry, CLAUDE_ACCOUNTS_FILE, ClaudeAccounts, Drops, PinStatus,
-    ProfilesFile, RouteEntry, Routing, assignment_names, bootstrap_profiles,
-    entry_from_model_profile, is_review_role, is_thinking_level, normalize_entry,
-    parse_claude_accounts, parse_profiles, pretty, read_frontmatter_routing,
-    reported_assignment_names, serialize_profiles, without_key,
+    AccountsProblem, AgentEntry, CLAUDE_ACCOUNTS_FILE, ClaudeAccounts, Drops, OrchestratorMode,
+    PinStatus, ProfilesFile, RouteEntry, Routing, assignment_names, bootstrap_profiles,
+    create_profile, delete_profile, duplicate_profile, entry_from_model_profile, is_review_role,
+    is_thinking_level, normalize_entry, normalize_routing, parse_claude_accounts, parse_profiles,
+    pretty, read_frontmatter_routing, rename_profile, reported_assignment_names,
+    serialize_profiles, set_controlled_engineering, set_orchestrator_mode, update_profile,
+    without_key,
 };
 use pi_rpc::desktop_rpc::{
     AgentDefinitions, ConfigState, ConfigStatus, ConfigStore, ConfigWrite, DefaultOrchestrator,
@@ -126,6 +128,141 @@ pub fn read_store(path: &Path) -> StoreRead {
             None => StoreRead::Invalid,
         },
     }
+}
+
+/// One profile-level mutation made by the Profiles screen, so direct-file
+/// writes can re-read `profiles.json` right before writing and apply only this
+/// change instead of overwriting unrelated profiles saved from the terminal.
+#[derive(Clone, Debug)]
+pub enum ProfileEdit {
+    Save {
+        name: String,
+        config: Routing,
+        mode: OrchestratorMode,
+        controlled: bool,
+    },
+    Create {
+        name: String,
+        config: Routing,
+    },
+    Duplicate {
+        from: String,
+        to: String,
+    },
+    Rename {
+        from: String,
+        to: String,
+    },
+    Delete {
+        name: String,
+    },
+    Import {
+        name: String,
+        config: Routing,
+    },
+}
+
+/// Outcome of a direct-file profile update that could not write.
+#[derive(Debug)]
+pub enum DiskWriteError {
+    /// The profile this edit acts on changed on disk since the screen read it;
+    /// nothing was overwritten and `latest` holds the current file from disk.
+    Conflict { latest: Box<ProfilesFile> },
+    /// Validation or I/O failure; nothing was overwritten.
+    Failed(String),
+}
+
+/// Apply one [`ProfileEdit`] to `file` in memory.
+pub fn apply_profile_edit(file: &ProfilesFile, edit: &ProfileEdit) -> Result<ProfilesFile, String> {
+    match edit {
+        ProfileEdit::Save {
+            name,
+            config,
+            mode,
+            controlled,
+        } => {
+            let next = if file.has(name) {
+                update_profile(file, name, config.clone())?
+            } else {
+                create_profile(file, name, config.clone())?
+            };
+            let next = set_orchestrator_mode(&next, name, *mode)?;
+            set_controlled_engineering(&next, name, *controlled)
+        }
+        ProfileEdit::Create { name, config } => create_profile(file, name, config.clone()),
+        ProfileEdit::Duplicate { from, to } => duplicate_profile(file, from, to),
+        ProfileEdit::Rename { from, to } => rename_profile(file, from, to),
+        ProfileEdit::Delete { name } => delete_profile(file, name),
+        ProfileEdit::Import { name, config } => {
+            if file.has(name) {
+                update_profile(file, name, config.clone())
+            } else {
+                create_profile(file, name, config.clone())
+            }
+        }
+    }
+}
+
+fn profile_snapshot(file: &ProfilesFile, name: &str) -> Option<(Routing, OrchestratorMode, bool)> {
+    let routing = file
+        .get(name)
+        .map(|r| normalize_routing(&r.to_json()).unwrap_or_default())?;
+    Some((
+        routing,
+        file.orchestrator_mode(name),
+        file.controlled_engineering(name),
+    ))
+}
+
+/// Whether any profile this edit touches changed on disk since `base` was
+/// loaded (content, existence, or—for `Delete`—becoming the active profile).
+fn has_edit_conflict(base: &ProfilesFile, disk: &ProfilesFile, edit: &ProfileEdit) -> bool {
+    let changed = |name: &str| profile_snapshot(base, name) != profile_snapshot(disk, name);
+    match edit {
+        ProfileEdit::Save { name, .. }
+        | ProfileEdit::Create { name, .. }
+        | ProfileEdit::Import { name, .. } => changed(name),
+        ProfileEdit::Duplicate { from, to } | ProfileEdit::Rename { from, to } => {
+            changed(from) || changed(to)
+        }
+        ProfileEdit::Delete { name } => {
+            changed(name)
+                || (base.active.as_deref() == Some(name.as_str()))
+                    != (disk.active.as_deref() == Some(name.as_str()))
+        }
+    }
+}
+
+/// Re-read `profiles.json`, reject the write when any profile this edit acts
+/// on changed on disk since `base` was loaded, otherwise apply only `edit` on
+/// top of the fresh store and write it atomically. Unrelated profiles edited
+/// in another session (such as `gentle-shell` in a terminal) are preserved.
+pub fn update_profiles_on_disk(
+    path: &Path,
+    base: &ProfilesFile,
+    edit: &ProfileEdit,
+) -> Result<ProfilesFile, DiskWriteError> {
+    let current = match read_store(path) {
+        StoreRead::Valid(file, _) => {
+            if has_edit_conflict(base, &file, edit) {
+                return Err(DiskWriteError::Conflict {
+                    latest: Box::new(file),
+                });
+            }
+            file
+        }
+        StoreRead::Missing => base.clone(),
+        StoreRead::Invalid => {
+            return Err(DiskWriteError::Failed(format!(
+                "{} is invalid JSON or not a profiles file",
+                path.display()
+            )));
+        }
+    };
+    let next = apply_profile_edit(&current, edit).map_err(DiskWriteError::Failed)?;
+    let text = serialize_profiles(&next);
+    write_atomic(path, &text).map_err(|e| DiskWriteError::Failed(e.to_string()))?;
+    Ok(next)
 }
 
 /// Gentle Shell's `claude-profile-accounts.json` in `agent`, `None` when

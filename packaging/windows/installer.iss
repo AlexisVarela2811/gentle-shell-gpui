@@ -39,6 +39,17 @@ CloseApplications=yes
 RestartApplications=yes
 ; `gsd` goes on the user PATH: tell running programs the environment changed.
 ChangesEnvironment=yes
+#if Ver >= EncodeVer(6, 7, 0)
+; Inno Setup 6.7 turns Windows' RedirectionGuard on for Setup by default, and
+; a Setup that didn't ask for admin rights passes it on to the programs it
+; starts: the app launched at the end (and restarted after an update), then
+; the server it starts and every agent in it, which then can't follow the
+; junctions pnpm makes in Gentle Shell's own install (error 448; the launcher
+; says "no active Gentle Shell version", #720). It protects an elevated
+; Setup from junctions a standard user planted; this one runs as that user
+; and writes only where that user already can, so there is nothing to guard.
+RedirectionGuard=no
+#endif
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"

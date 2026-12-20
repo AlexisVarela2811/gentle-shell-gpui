@@ -1809,6 +1809,12 @@ impl FileTreeView {
                 let name = entry.name.clone();
                 move || format!("file-tree-row-{name}")
             })
+            .role(Role::TreeItem)
+            .aria_label(entry.name.clone())
+            .aria_level(row.depth + 1)
+            .aria_selected(selected)
+            .when(selected, |d| d.aria_active_descendant())
+            .when(entry.is_dir, |d| d.aria_expanded(open))
             .child(
                 div()
                     .w(rems(14. / 16.))
@@ -1947,7 +1953,7 @@ impl FileTreeView {
                     let rows = this.rows.clone();
                     rows[range]
                         .iter()
-                        .map(|row| this.render_row(row, cx))
+                        .map(|row| this.render_row(row, cx).test_support())
                         .collect::<Vec<_>>()
                 }),
             )
@@ -1989,8 +1995,12 @@ impl FileTreeView {
             None => body,
         };
         let tree = cx.entity().downgrade();
+        // The focused element is the tree's node, so the selected row can
+        // claim the focus for assistive technology.
         div()
             .id("file-tree-files")
+            .role(Role::Tree)
+            .aria_label(language::text(cx, "files.tree.tab.files"))
             .track_focus(&self.focus)
             // Not while a name field is open: its keys are its own.
             .when(self.editing.is_none(), |d| {
@@ -2294,8 +2304,10 @@ impl FileTreeView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active = self.tab == tab;
-        ui::sidebar_section_tab(icon, language::text(cx, label_key), count, active)
+        let label = language::text(cx, label_key);
+        ui::sidebar_section_tab(icon, label, count, active)
             .on_click(cx.listener(move |this, _, window, cx| this.set_tab(tab, window, cx)))
+            .test_support()
     }
 }
 
@@ -2342,6 +2354,8 @@ impl Render for FileTreeView {
                 h_flex()
                     .id("file-tree-change-folder")
                     .debug_selector(|| "file-tree-change-folder".into())
+                    .role(Role::Button)
+                    .aria_label(change_folder.clone())
                     .flex_1()
                     .min_w_0()
                     .h(rems(26. / 16.))
@@ -2364,7 +2378,8 @@ impl Render for FileTreeView {
                     .tooltip(move |window, cx| {
                         Tooltip::new(change_folder.clone()).build(window, cx)
                     })
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(FileTreeEvent::ChooseFolder))),
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(FileTreeEvent::ChooseFolder)))
+                    .test_support(),
             )
             .when(local_files && self.there.is_none(), |d| {
                 d.child(
@@ -2411,6 +2426,9 @@ impl Render for FileTreeView {
             (_, Some(state)) => state.as_ref().map_or(0, |s| s.shown().files.len()),
         };
         let tabs = h_flex()
+            .id("files-tree-tabs")
+            .role(Role::TabList)
+            .aria_label(language::text(cx, "files.tree.tabs"))
             .flex_none()
             .px_2()
             .pb_1p5()
@@ -2440,6 +2458,9 @@ impl Render for FileTreeView {
                         0,
                         false,
                     )
+                    .role(Role::Tab)
+                    .aria_label(language::text(cx, "files.tree.tab.history"))
+                    .aria_selected(false)
                     .on_click(cx.listener(|this, _, window, cx| {
                         // No Git for the tab: says why, as its tabs do.
                         if let Some(why) = this
@@ -2457,7 +2478,8 @@ impl Render for FileTreeView {
                         // Another machine's, while the focused tab works there.
                         let repo = this.remote.clone().unwrap_or(repo);
                         this.open_history(&repo, window, cx);
-                    })),
+                    }))
+                    .test_support(),
                 )
             });
         // Finding a file, under the tabs while the tree shows (this
@@ -2466,6 +2488,8 @@ impl Render for FileTreeView {
             h_flex().flex_none().px_2().pb_1p5().child(
                 ui::field()
                     .id("file-tree-search")
+                    .role(Role::Button)
+                    .aria_label(language::text(cx, "files.tree.search"))
                     .flex_1()
                     .min_w_0()
                     .h(rems(30. / 16.))
@@ -2478,7 +2502,8 @@ impl Render for FileTreeView {
                             .text_size(rems(12.5 / 16.))
                             .text_color(ui::faint())
                             .child(language::text(cx, "files.tree.search")),
-                    ),
+                    )
+                    .test_support(),
             )
         });
         // The repository at a glance, where the eye ends: the branch (a
@@ -2513,6 +2538,8 @@ impl Render for FileTreeView {
                     .child(
                         h_flex()
                             .id("file-tree-branch")
+                            .role(Role::Button)
+                            .aria_label(branches_tip.clone())
                             .flex_1()
                             .min_w_0()
                             .gap_1p5()
@@ -2537,11 +2564,14 @@ impl Render for FileTreeView {
                                     .font_family(ui::mono())
                                     .text_size(ui::code_rems(12.))
                                     .child(branch),
-                            ),
+                            )
+                            .test_support(),
                     )
                     .child(
                         h_flex()
                             .id("file-tree-changed")
+                            .role(Role::Button)
+                            .aria_label(changes_tip.clone())
                             .flex_none()
                             .gap_1()
                             .cursor_pointer()
@@ -2563,7 +2593,8 @@ impl Render for FileTreeView {
                                 format!("±{changed}")
                             } else {
                                 language::text(cx, "files.tree.clean")
-                            }),
+                            })
+                            .test_support(),
                     )
             });
         // The workspace's right sidebar slot paints the rounded glass; a fill here
@@ -3061,13 +3092,12 @@ mod remote_tests {
             cx.on_action(move |open: &OpenFile, _| seen.borrow_mut().push(open.clone()));
         });
         let root = local.clone();
-        let (window, tree) = cx
-            .update(|cx| {
-                gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
-                    gpui_kit::AppContext::new(cx, |cx| FileTreeView::new(root, window, cx))
-                })
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+                gpui_kit::AppContext::new(cx, |cx| FileTreeView::new(root, window, cx))
             })
-            .unwrap();
+        });
+        let (window, tree) = cx.foreground_executor().block_test(opening).unwrap();
         let cx = &mut VisualTestContext::from_window(window, cx);
         let events: Rc<RefCell<Vec<FileTreeEvent>>> = Rc::default();
         let heard_events = events.clone();
@@ -3258,13 +3288,12 @@ mod remote_tests {
                 path: None,
             });
         });
-        let (window, tree) = cx
-            .update(|cx| {
-                gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
-                    gpui_kit::AppContext::new(cx, |cx| FileTreeView::new(local, window, cx))
-                })
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+                gpui_kit::AppContext::new(cx, |cx| FileTreeView::new(local, window, cx))
             })
-            .unwrap();
+        });
+        let (window, tree) = cx.foreground_executor().block_test(opening).unwrap();
         (tree, VisualTestContext::from_window(window, cx).into_mut())
     }
 

@@ -9,6 +9,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::shared::ui;
+use gentle_core::session_stats::display_value;
 
 /// A row the panel draws itself: its label, already in the interface language,
 /// and its value.
@@ -39,6 +40,8 @@ pub(super) struct DetailsText {
     pub message_breakdown: String,
     /// Each statistic's name in the interface language, by the key of its row.
     pub names: Vec<(&'static str, String)>,
+    /// The mark the interface language groups a count's digits with.
+    pub group_separator: String,
 }
 
 impl DetailsText {
@@ -146,7 +149,8 @@ fn metrics(rows: &[Stat], texts: &DetailsText, keys: &[&'static str]) -> Div {
             } else {
                 ui::fg()
             };
-            line = line.child(metric_tile(key, label, value, color));
+            let value = display_value(key, value, &texts.group_separator);
+            line = line.child(metric_tile(key, label, &value, color));
         }
         if pair.len() == 1 {
             line = line.child(div().flex_1().min_w_0());
@@ -194,7 +198,8 @@ fn breakdown(
                 .children(values.chunks(2).map(|pair| {
                     let mut line = h_flex().w_full().gap_2();
                     for &(key, label, value) in pair {
-                        line = line.child(cell(key, label, value));
+                        let value = display_value(key, value, &texts.group_separator);
+                        line = line.child(cell(key, label, &value));
                     }
                     if pair.len() == 1 {
                         line = line.child(div().flex_1().min_w_0());

@@ -3,12 +3,14 @@
 //! device tab and generative UI one per expanded HTML surface (sandboxed).
 //! The native view sits above everything GPUI draws, so it hides while a
 //! screen or a dialog covers the window, and it only exists while the
-//! surface is shown: a hidden page costs no web process.
+//! surface is shown: a hidden page costs no web process. A page an agent
+//! drives keeps running out of sight, until the agent leaves it alone for
+//! [`PARKED_PAGE_IDLE`].
 
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
-use gentle_core::browser::Profile;
+use gentle_core::browser::{PARKED_PAGE_IDLE, Profile};
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -71,12 +73,15 @@ pub struct WebSurface {
     failed: Option<String>,
     /// This view's share of the GTK pump while a native view exists (Linux).
     _pump: Option<Rc<Task<()>>>,
+    /// Ends the native view of a driven page out of sight once no operation
+    /// reached it for [`PARKED_PAGE_IDLE`] (see [`Self::park`]).
+    _parking: Option<Task<()>>,
     /// Re-places the view when the window moves (Windows hosts it in a popup
     /// positioned in screen coordinates).
     _window_moves: Option<Subscription>,
-    /// New-window requests (`target="_blank"`) load here; see
+    /// Where new-window requests (`target="_blank"`) go; see
     /// [`Self::follow_popups`].
-    popups: Option<(super::Popups, Task<()>)>,
+    popups: Option<super::Popups>,
     /// Where Esc the page didn't use goes; see [`Self::relay_escape`].
     escapes: Option<super::Escapes>,
     #[cfg(target_os = "macos")]
@@ -85,6 +90,16 @@ pub struct WebSurface {
 
 /// The size a page out of sight is laid out at (an agent's parked page).
 const PARKED: (f32, f32) = (1280., 800.);
+
+/// `url` as the native view may load it (see
+/// [`gentle_core::web::loadable_url`]); says why when it may not.
+fn loadable(url: &str) -> Option<String> {
+    let page = gentle_core::web::loadable_url(url);
+    if page.is_none() {
+        eprintln!("gentle-shell-gpui: the browser won't load {url:?}: it isn't a valid URL");
+    }
+    page
+}
 
 impl WebSurface {
     pub fn new(url: String, script: Option<String>) -> Self {
@@ -102,6 +117,7 @@ impl WebSurface {
             creating: false,
             failed: None,
             _pump: None,
+            _parking: None,
             _window_moves: None,
             popups: None,
             escapes: None,
@@ -110,20 +126,21 @@ impl WebSurface {
         }
     }
 
-    /// Load what the page asks to open in a new window (`target="_blank"`,
-    /// `window.open`) here instead: a browser card has no other window, and
-    /// an agent following a link must land somewhere it can see. Takes
-    /// effect on the next native view.
-    pub fn follow_popups(&mut self, cx: &mut Context<Self>) {
-        let (tx, rx) = async_channel::bounded::<String>(8);
-        let task = cx.spawn(async move |this, cx| {
-            while let Ok(url) = rx.recv().await {
-                if this.update(cx, |s, cx| s.load(url, cx)).is_err() {
-                    return;
-                }
-            }
-        });
-        self.popups = Some((tx, task));
+    /// Send what the page asks to open in a new window (`target="_blank"`,
+    /// `window.open`) to `popups`: the browser card loads it in place, as it
+    /// has no other window and an agent following a link must land somewhere
+    /// it can see. Takes effect on the next native view.
+    pub fn follow_popups(&mut self, popups: super::Popups) {
+        self.popups = Some(popups);
+    }
+
+    /// What the native view does when the page asks for a new window, for
+    /// tests (a headless window has no native view).
+    #[cfg(test)]
+    pub(crate) fn request_popup(&self, url: &str) {
+        if let Some(popups) = &self.popups {
+            let _ = popups.try_send(url.to_string());
+        }
     }
 
     /// Send Esc the page didn't use to `escapes` (the browser card restores
@@ -187,8 +204,12 @@ impl WebSurface {
     }
 
     /// Make sure the page runs, even out of sight (an agent drives it): a
-    /// view is built at [`PARKED`] size when none exists.
+    /// view is built at [`PARKED`] size when none exists. Every agent
+    /// operation starts here, so out of sight it restarts the parking time.
     pub fn ensure_running(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hidden {
+            self.park(cx);
+        }
         if self.view.is_some() || self.creating || self.failed.is_some() {
             return;
         }
@@ -245,13 +266,21 @@ impl WebSurface {
         }
     }
 
-    /// Show `url`, or reload when it is already showing.
+    /// The page went to `url` by itself (an agent's click, a redirect): a
+    /// view built later starts there instead of where it was last sent.
+    pub fn follow(&mut self, url: String) {
+        self.url = url;
+    }
+
+    /// Show `url`, or reload when it is already showing. A URL no web view
+    /// can parse keeps the current page.
     pub fn navigate(&mut self, url: String, cx: &mut Context<Self>) {
+        let Some(page) = loadable(&url) else { return };
         if let Some(view) = &self.view {
             if url == self.url {
                 view.reload();
             } else {
-                view.load_url(&url);
+                view.load_url(&page);
             }
         }
         self.url = url;
@@ -260,10 +289,12 @@ impl WebSurface {
 
     /// Load `url` even when it is the address showing (an agent's `goto`
     /// after a form posted there, a link opening in a new window): a
-    /// fresh GET, not a reload.
+    /// fresh GET, not a reload. A URL no web view can parse keeps the
+    /// current page.
     pub fn load(&mut self, url: String, cx: &mut Context<Self>) {
+        let Some(page) = loadable(&url) else { return };
         if let Some(view) = &self.view {
-            view.load_url(&url);
+            view.load_url(&page);
         }
         self.url = url;
         cx.notify();
@@ -296,24 +327,46 @@ impl WebSurface {
     }
 
     /// Off screen: drop the native view, and the web process behind it,
-    /// unless an agent drives the page (then it only hides). Showing it again
-    /// builds a fresh view on the current URL.
+    /// unless an agent drives the page (then it only hides, see
+    /// [`Self::park`]). Showing it again builds a fresh view on the current
+    /// URL.
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         self.hidden = true;
         if self.live {
             if let Some(view) = &mut self.view {
                 view.conceal();
             }
+            self.park(cx);
         } else {
             self.view = None;
             self._pump = None;
+            self._parking = None;
         }
         cx.notify();
     }
 
     pub fn show(&mut self, cx: &mut Context<Self>) {
         self.hidden = false;
+        self._parking = None;
         cx.notify();
+    }
+
+    /// A driven page out of sight keeps its web process only while its
+    /// agent uses it: [`PARKED_PAGE_IDLE`] after now (the last operation, or
+    /// the moment it left the screen) with nothing else reaching it, the view
+    /// goes. Agents seldom `release` or `close` what they opened, and a
+    /// forgotten page's process can grow to gigabytes. The page stays driven
+    /// and keeps its address: the next operation builds a fresh view there.
+    fn park(&mut self, cx: &mut Context<Self>) {
+        self._parking = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PARKED_PAGE_IDLE).await;
+            let _ = this.update(cx, |surface, cx| {
+                if surface.hidden && surface.view.take().is_some() {
+                    surface._pump = None;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// Place the native view over this element. The first call builds it in
@@ -356,11 +409,13 @@ impl WebSurface {
         };
         self.creating = true;
         let url = self.url.clone();
+        // A page no web view can parse opens blank; its address stays.
+        let page = loadable(&url).unwrap_or_else(|| "about:blank".into());
         let script = self.script.clone();
         let sandbox = self.sandbox.clone();
         let profile = self.profile.clone();
         let relays = super::Relays {
-            popups: self.popups.as_ref().map(|(tx, _)| tx.clone()),
+            popups: self.popups.clone(),
             escapes: self.escapes.clone(),
         };
         let background = page_background();
@@ -368,7 +423,7 @@ impl WebSurface {
         cx.spawn(async move |this, cx| {
             let view = native::NativeView::new(
                 host,
-                &url,
+                &page,
                 background,
                 script.as_deref(),
                 sandbox.as_ref(),
@@ -390,8 +445,10 @@ impl WebSurface {
                                 view.watch_pane_leader(surface.pane_leader.clone());
                             }
                             // The page moved on while the view was starting.
-                            if surface.url != url {
-                                view.load_url(&surface.url);
+                            if surface.url != url
+                                && let Some(page) = loadable(&surface.url)
+                            {
+                                view.load_url(&page);
                             }
                             // A parked page gets its size right away; a shown
                             // one is placed by the next frame.
