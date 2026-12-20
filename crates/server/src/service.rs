@@ -49,8 +49,23 @@ const SSH_SESSION_ENV: [&str; 4] = [
 /// keys, and a socket that is gone once that session ends. A server started
 /// from inside an SSH session never keeps it, so its sessions don't sign with
 /// the client's keys and then fail on a dead socket (issue #1081); one started
-/// locally keeps the user's own agent.
+/// locally keeps the user's own agent. `start` leaves it out of the server it
+/// starts; `run` drops it itself ([`drop_forwarded_agent`]).
 const FORWARDED_AGENT: &str = "SSH_AUTH_SOCK";
+
+/// Drop the forwarded agent from this process's environment when it runs
+/// inside an SSH session, so nothing it starts inherits it: what `run` does
+/// before serving, as `start` does for the server it starts.
+///
+/// Call it while this process has a single thread: changing the environment
+/// is only sound when no other thread reads it.
+pub fn drop_forwarded_agent() {
+    if inside_ssh(|name| std::env::var_os(name)) {
+        // SAFETY: only `run` calls it, from `main`, before `host::serve`
+        // (or anything else) starts a thread.
+        unsafe { std::env::remove_var(FORWARDED_AGENT) };
+    }
+}
 
 /// Whether the process starting the server runs inside an SSH session.
 fn inside_ssh(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
