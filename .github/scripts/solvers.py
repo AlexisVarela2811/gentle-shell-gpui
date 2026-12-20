@@ -6,9 +6,12 @@ runs this script from main's copy, never a pull request's:
 
 - `solve`: someone wrote `/solve` on a PR. It merges the PR when the commenter
   is on the list and every check below passes; otherwise it says why.
-- `edit`: adds or removes a login, committing to the default branch. Only the
+- `edit`: adds or removes a login through a pull request it opens and merges
+  once its required checks pass (`main` takes no direct commit). Only the
   owners of `/.github/` in CODEOWNERS can.
-- `guard`: closes open PRs that change the list; it's edited only by `edit`.
+- `guard`: closes open PRs that change the list; it's edited only by `edit`,
+  whose PRs (a `solvers-edit/` branch of this repository, opened by an owner
+  of `/.github/`) it leaves alone.
 - `ci`: someone on the list wrote `/ci`, `/retest`, `/ci-status` or
   `/ci-cancel` on a PR; it acts on the CI runs of the PR's current commit.
 
@@ -61,6 +64,7 @@ from pr_risk_report import SENSITIVE_PATHS
 
 LIST = ".github/solvers.txt"
 OWNED = "/.github/"
+EDIT_BRANCH = "solvers-edit/"
 VERDICTS = {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
 GREEN = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 FIELDS = "number,author,isDraft,headRefOid,baseRefName,baseRefOid,mergeable,reviews,statusCheckRollup,changedFiles"
@@ -121,6 +125,11 @@ def owners(codeowners: str, pattern: str = OWNED) -> list[str]:
 
 def has(names: list[str], login: str) -> bool:
     return login.lower() in (n.lower() for n in names)
+
+
+def edit_pr(pr: dict, allowed: list[str]) -> bool:
+    """Whether `pr` is one `edit` opened: a `solvers-edit/` branch of this repository, by an owner of `/.github/`."""
+    return pr["headRefName"].startswith(EDIT_BRANCH) and not pr["isCrossRepository"] and has(allowed, pr["author"]["login"])
 
 
 def on_list(login: str) -> bool:
@@ -416,21 +425,55 @@ def edit() -> int:
             return 0
         names = [n for n in names if n.lower() != login.lower()]
 
-    gh(  # as the owner: a commit straight to the default branch.
+    # `main` takes no direct commit, so the change goes through a pull request,
+    # merged as the owner once the checks `main` requires pass.
+    title = f"chore(solvers): {action} @{login}"
+    head = f"{EDIT_BRANCH}{action}-{login.lower()}-{int(time.time())}"
+    base_sha = gh("api", f"repos/{{owner}}/{{repo}}/git/ref/heads/{branch}", "--jq", ".object.sha").strip()
+    gh("api", "--method", "POST", "repos/{owner}/{repo}/git/refs", "-f", f"ref=refs/heads/{head}", "-f", f"sha={base_sha}", as_owner=True)
+    commit = gh(
         "api", "--method", "PUT", f"repos/{{owner}}/{{repo}}/contents/{LIST}",
-        "-f", f"message=chore(solvers): {action} @{login}\n\nRequested by @{actor} with the Solvers workflow.",
+        "-f", f"message={title}\n\nRequested by @{actor} with the Solvers workflow.",
         "-f", "content=" + base64.b64encode(render(text, names).encode()).decode(),
         "-f", f"sha={current['sha']}",
-        "-f", f"branch={branch}", as_owner=True,
-    )  # fmt: skip
-    print(f"{'Added' if action == 'add' else 'Removed'} @{login}.")
+        "-f", f"branch={head}", "--jq", ".commit.sha", as_owner=True,
+    ).strip()  # fmt: skip
+    url = gh(
+        "pr", "create", "--base", branch, "--head", head, "--title", title,
+        "--body", f"Requested by @{actor} with **Actions → Solvers → Run workflow**. The workflow merges it once the checks `{branch}` requires pass.",
+        as_owner=True,
+    ).strip()  # fmt: skip
+    number = url.rstrip("/").rsplit("/", 1)[1]
+    print(f"Opened {url}; waiting for its checks.")
+
+    for _ in range(30):  # Checks show up a little after the PR opens.
+        if json.loads(gh("pr", "view", number, "--json", "statusCheckRollup", as_owner=True))["statusCheckRollup"]:
+            break
+        time.sleep(10)
+    try:
+        gh("pr", "checks", number, "--watch", "--required", "--fail-fast", "--interval", "30", as_owner=True)
+        gh("pr", "merge", number, "--merge", "--delete-branch", "--match-head-commit", commit, as_owner=True)
+    except subprocess.CalledProcessError as err:
+        reason = (err.stderr or err.stdout or "").strip()[-1500:]
+        gh(
+            "pr", "comment", number, "--body",
+            f"The Solvers workflow didn't merge this:\n\n```\n{reason}\n```\n\nIf a check failed for a reason unrelated to the list (a flaky test), re-run it and merge this PR; otherwise close it and run the workflow again.",
+            as_owner=True,
+        )  # fmt: skip
+        print(f"::error::{url} wasn't merged: {reason}")
+        return 1
+    print(f"{'Added' if action == 'add' else 'Removed'} @{login} ({url}).")
     return 0
 
 
 def guard() -> int:
-    """Closes every open PR that changes the solvers list."""
-    prs = json.loads(gh("pr", "list", "--state", "open", "--limit", "500", "--json", "number,files,changedFiles"))
+    """Closes every open PR that changes the solvers list, except `edit`'s own."""
+    with open(".github/CODEOWNERS", encoding="utf-8") as f:
+        allowed = owners(f.read())
+    prs = json.loads(gh("pr", "list", "--state", "open", "--limit", "500", "--json", "number,files,changedFiles,headRefName,isCrossRepository,author"))
     for pr in prs:
+        if edit_pr(pr, allowed):
+            continue
         paths = [f["path"] for f in pr["files"]]
         if pr["changedFiles"] > len(paths):
             files = gh("api", "--paginate", f"repos/{{owner}}/{{repo}}/pulls/{pr['number']}/files", "--jq", ".[].filename")
@@ -467,6 +510,10 @@ def self_test() -> int:
         ("/ci-cancel cancels only what runs", acts("/ci-cancel"), [("cancel", 3)]),
         ("a run still running is left alone", ("rerun", 3) in acts("/ci"), False),
         ("a blocker is said on the waiting run", any("sensitive" in n for n in plan("/ci", runs, "sensitive")[1]), True),
+        ("guard spares edit's own PR", edit_pr({"headRefName": "solvers-edit/add-x-1", "isCrossRepository": False, "author": {"login": "Owner"}}, ["owner"]), True),
+        ("guard closes a fork's solvers-edit/ branch", edit_pr({"headRefName": "solvers-edit/add-x-1", "isCrossRepository": True, "author": {"login": "owner"}}, ["owner"]), False),
+        ("guard closes a non-owner's solvers-edit/ branch", edit_pr({"headRefName": "solvers-edit/add-x-1", "isCrossRepository": False, "author": {"login": "writer"}}, ["owner"]), False),
+        ("guard closes an owner's other branch", edit_pr({"headRefName": "feature", "isCrossRepository": False, "author": {"login": "owner"}}, ["owner"]), False),
     ]  # fmt: skip
     wrong = [(name, got, want) for name, got, want in cases if got != want]
     for name, got, want in wrong:
