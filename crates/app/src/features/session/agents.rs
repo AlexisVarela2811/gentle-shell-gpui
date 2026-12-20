@@ -783,12 +783,16 @@ pub(super) fn job_row(
                 .text_color(ui::faint())
                 .child(row.state.clone()),
         );
+    let job_label = row.label.clone();
     let summary = match &tail {
-        JobTail::Unavailable => summary,
+        JobTail::Unavailable => summary.into_any_element(),
         JobTail::Folded | JobTail::Open { .. } => {
             let open = matches!(tail, JobTail::Open { .. });
             let (id, view) = (row.id.clone(), view.clone());
             summary
+                .role(Role::Button)
+                .aria_label(job_label)
+                .aria_expanded(open)
                 .cursor_pointer()
                 .child(
                     Icon::new(if open {
@@ -802,6 +806,8 @@ pub(super) fn job_row(
                 .on_click(move |_, _, cx| {
                     let _ = view.update(cx, |this, cx| this.toggle_job_output(&id, cx));
                 })
+                .test_support()
+                .into_any_element()
         }
     };
     let line = h_flex()
@@ -1305,6 +1311,7 @@ impl SessionView {
             )
             .child(
                 ActionButton::new("agents-close")
+                    .aria_label(language::text(cx, "session.agents.close"))
                     .ghost()
                     .xsmall()
                     .icon(Icon::new(IconName::X))
@@ -1315,6 +1322,7 @@ impl SessionView {
         let view = cx.entity().downgrade();
         let tabs = ui::segmented(
             "agents-tab",
+            language::text(cx, "session.agents.tabs"),
             &[tab_agents, tab_activity, tab_jobs],
             TABS.iter().position(|t| *t == self.agents_panel.tab),
             move |ix, _, cx| {
@@ -1633,6 +1641,9 @@ impl SessionView {
             let running = helper.status() == "running";
             let row = h_flex()
                 .id(SharedString::from(format!("agent-row-{}", helper.id())))
+                .role(Role::ListBoxOption)
+                .aria_label(name.clone())
+                .aria_selected(is_selected)
                 .px_3()
                 .py_2()
                 .gap_3()
@@ -1687,14 +1698,21 @@ impl SessionView {
                                 .gap_1()
                                 .when_some(kind, |d, kind| d.child(kind_chip(kind)))
                                 .when_some(helper.model().map(str::to_string), |d, model| {
+                                    let full = model.clone();
                                     d.child(
                                         div()
+                                            .id(SharedString::from(format!(
+                                                "agent-row-model-{model}"
+                                            )))
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
                                             .text_size(ui::code_rems(12.))
                                             .font_family(ui::mono())
                                             .text_color(ui::info())
+                                            .tooltip(move |window, cx| {
+                                                ui::tooltip(full.clone()).build(window, cx)
+                                            })
                                             .child(model),
                                     )
                                 }),
@@ -1732,7 +1750,7 @@ impl SessionView {
                         .font_family(ui::mono())
                         .text_color(ui::muted()),
                 );
-            ui::appear(("agent-row-in", ix), div().child(row))
+            ui::appear(("agent-row-in", ix), div().child(row.test_support()))
         });
         v_flex()
             .gap_0p5()
@@ -1774,11 +1792,42 @@ impl SessionView {
                         .child(value),
                 )
         };
+        // The model id carries its provider, and the half an ellipsis eats is
+        // the half that tells two providers apart. It gets its own full-width
+        // line instead of a tile sized to its label, wrapping to at most two
+        // rows that end in an ellipsis past that; the hover shows it whole. The
+        // counts below keep one even row.
+        let model_line = |label: String, value: String| {
+            let label = label.to_uppercase();
+            let full = value.clone();
+            let selector = format!("agent-detail-model-{value}");
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_0p5()
+                .child(ui::section_label(label).truncate())
+                .child(
+                    div()
+                        .id(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector.clone())
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .line_clamp(2)
+                        .text_ellipsis()
+                        .text_size(ui::code_rems(14.))
+                        .font_family(ui::mono())
+                        .text_color(ui::fg())
+                        .tooltip(move |window, cx| ui::tooltip(full.clone()).build(window, cx))
+                        .child(value),
+                )
+        };
         let stats = || h_flex().w_full().flex_wrap().gap_2();
         match helper {
             Helper::Structured(agent, _) => {
                 let color = status_color(&agent.status);
                 v_flex()
+                    .debug_selector(|| "agent-detail-card".into())
                     .gap_4()
                     .child(
                         v_flex().gap_1().child(
@@ -1797,19 +1846,17 @@ impl SessionView {
                                 .child(ui::chip(agent.status.clone(), color).flex_shrink_0()),
                         ),
                     )
-                    .child(
-                        stats()
-                            .child(stat(
-                                language::text(cx, "session.agents.detail.model"),
-                                agent.model.clone().unwrap_or_else(|| {
-                                    language::text(cx, "session.agents.unavailable")
-                                }),
-                            ))
-                            .child(stat(
-                                language::text(cx, "session.agents.detail.cost"),
-                                format_cost(agent.usage.cost),
-                            )),
-                    )
+                    .child(model_line(
+                        language::text(cx, "session.agents.detail.model"),
+                        agent
+                            .model
+                            .clone()
+                            .unwrap_or_else(|| language::text(cx, "session.agents.unavailable")),
+                    ))
+                    .child(stats().child(stat(
+                        language::text(cx, "session.agents.detail.cost"),
+                        format_cost(agent.usage.cost),
+                    )))
                     .when(helper.live().is_some() || agent.turns.is_some(), |d| {
                         d.child(
                             stats()
@@ -2076,6 +2123,9 @@ impl SessionView {
                         .child(
                             h_flex()
                                 .id(SharedString::from(format!("thread-{id}-{ix}")))
+                                .role(Role::Button)
+                                .aria_label(name.clone())
+                                .aria_expanded(open)
                                 .px_3()
                                 .py_1p5()
                                 .gap_2()
@@ -2116,7 +2166,8 @@ impl SessionView {
                                         .text_color(ui::muted())
                                         .child(ThreadItem::tool_subject(args)),
                                 )
-                                .child(status),
+                                .child(status)
+                                .test_support(),
                         )
                         .when(!shown.trim().is_empty(), |d| {
                             d.child(

@@ -20,8 +20,15 @@ impl Workspace {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let name = if compact {
+            "workspace.sidebar.expand"
+        } else {
+            "workspace.sidebar.compact"
+        };
         h_flex()
             .id("workspace-sidebar-compact-toggle")
+            .role(Role::Button)
+            .aria_label(language::text(cx, name))
             .size(rems(34. / 16.))
             .flex_none()
             .items_center()
@@ -32,14 +39,7 @@ impl Workspace {
             .hover(|d| d.bg(ui::surface_hover()))
             .tooltip(move |window, cx| {
                 Tooltip::new(ui::with_action_keys(
-                    &language::text(
-                        cx,
-                        if compact {
-                            "workspace.sidebar.expand"
-                        } else {
-                            "workspace.sidebar.compact"
-                        },
-                    ),
+                    &language::text(cx, name),
                     &ToggleCompactSidebar,
                     None,
                     cx,
@@ -61,7 +61,7 @@ impl Workspace {
             .px_2()
             .pb_1p5()
             .gap_1()
-            .child(self.sidebar_compact_button(false, cx))
+            .child(self.sidebar_compact_button(false, cx).test_support())
             .child(
                 ui::field()
                     .flex_1()
@@ -108,11 +108,28 @@ impl Workspace {
 
     /// A direct workspace creation action, next to the list it affects.
     pub(super) fn workspace_section(&self, cx: &mut Context<Self>) -> Div {
+        let workspace = cx.weak_entity();
         h_flex()
             .px_2()
             .pt_2()
             .pb_1()
             .justify_between()
+            .drag_over::<WorkspaceDrag>(move |style, drag, _, cx| {
+                let grouped = workspace.upgrade().is_some_and(|ws| {
+                    ws.read(cx)
+                        .spaces
+                        .get(drag.index)
+                        .is_some_and(|space| space.project_group.is_some())
+                });
+                if grouped {
+                    style.bg(ui::petal().opacity(0.18))
+                } else {
+                    style
+                }
+            })
+            .on_drop(cx.listener(|this, drag: &WorkspaceDrag, window, cx| {
+                this.drop_workspace_on_section(drag.index, window, cx);
+            }))
             .child(ui::section_label(language::text(
                 cx,
                 "workspace.sidebar.workspaces",
@@ -233,6 +250,8 @@ impl Workspace {
             .child(
                 div()
                     .id(("sidebar-close-tab", id))
+                    .role(Role::Button)
+                    .aria_label(close_tip.clone())
                     .flex_none()
                     .size(rems(18. / 16.))
                     .flex()
@@ -255,7 +274,8 @@ impl Workspace {
                         cx.stop_propagation();
                         this.close_tab_by_id(id, window, cx);
                     }))
-                    .child(Icon::new(IconName::X).xsmall()),
+                    .child(Icon::new(IconName::X).xsmall())
+                    .test_support(),
             );
         self.tab_row_behavior(row, tab, cx)
     }
@@ -307,6 +327,9 @@ impl Workspace {
                     .id(SharedString::from(format!(
                         "sidebar-split-{tab_id}-{index}"
                     )))
+                    .role(Role::Tab)
+                    .aria_label(title.clone())
+                    .aria_selected(selected)
                     .relative()
                     .h(rems(ROW / 16.))
                     .pl(rems(30. / 16.))
@@ -348,6 +371,7 @@ impl Workspace {
                             this.switch_workspace(space, window, cx);
                         }
                     }))
+                    .test_support()
                     .into_any_element()
             })
             .collect()
@@ -367,6 +391,8 @@ impl Workspace {
         let tip = space.tooltip(cx);
         let index = space.index;
         let name = space.name.clone();
+        let fold_label = language::text(cx, "workspace.sidebar.toggle_tabs").replace("{}", &name);
+        let new_label = language::text(cx, "workspace.sidebar.new_agent_or_terminal");
         h_flex()
             .id((id, space.index))
             .relative()
@@ -400,6 +426,9 @@ impl Workspace {
                 d.child(
                     h_flex()
                         .id(("workspace-chevron", index))
+                        .role(Role::Button)
+                        .aria_label(fold_label)
+                        .aria_expanded(open)
                         .flex_none()
                         .h(rems(ROW / 16.))
                         .px_1()
@@ -416,12 +445,16 @@ impl Workspace {
                             })
                             .xsmall()
                             .text_color(ui::faint()),
-                        ),
+                        )
+                        .test_support(),
                 )
             })
             .child(
                 h_flex()
                     .id(("workspace-select", index))
+                    .role(Role::Button)
+                    .aria_label(name.clone())
+                    .aria_toggled(space.current.into())
                     .flex_1()
                     .min_w_0()
                     .h_full()
@@ -467,11 +500,14 @@ impl Workspace {
                             .text_size(ui::code_rems(ui::SIDEBAR_METADATA_SIZE))
                             .text_color(ui::faint())
                             .child(space.tabs.to_string()),
-                    ),
+                    )
+                    .test_support(),
             )
             .child(
                 h_flex()
                     .id(("workspace-new-session", index))
+                    .role(Role::Button)
+                    .aria_label(new_label)
                     .flex_none()
                     .size(rems(22. / 16.))
                     .justify_center()
@@ -496,7 +532,12 @@ impl Workspace {
                             this.open_workspace_add_menu(index, event.position, window, cx);
                         }),
                     )
-                    .child(Icon::new(IconName::Plus).xsmall().text_color(ui::muted())),
+                    // A screen reader acts through a click, which GPUI offers
+                    // only on elements listening for one; its click then
+                    // presses the mouse down above.
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(Icon::new(IconName::Plus).xsmall().text_color(ui::muted()))
+                    .test_support(),
             )
             .on_drag(
                 WorkspaceDrag {
@@ -515,7 +556,7 @@ impl Workspace {
             }))
             .drag_over::<WorkspaceDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))
             .on_drop(cx.listener(move |this, drag: &WorkspaceDrag, window, cx| {
-                this.move_workspace(drag.index, index, window, cx);
+                this.drop_workspace_on_row(drag.index, index, window, cx);
             }))
     }
 }
