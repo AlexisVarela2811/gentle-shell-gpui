@@ -794,7 +794,10 @@ impl SessionView {
             | DesktopMethod::GetSnapshot
             | DesktopMethod::GetChanges
             | DesktopMethod::GetChangeDiff => {
+                // A refresh that waited behind this request goes out now (or
+                // settles with its error); the Usage screen re-reads its state.
                 let sends = self.desktop.expire(generation);
+                cx.notify();
                 self.send_desktop(sends, cx);
             }
             DesktopMethod::GetPermissionMode | DesktopMethod::SetPermissionMode => {

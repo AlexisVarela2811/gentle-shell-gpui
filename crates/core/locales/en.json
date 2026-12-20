@@ -3778,6 +3778,7 @@
   "session.state.permission.failed_prefix": "The permission mode change failed",
   "session.state.permission.resync": "Gentle Desktop events were lost; resyncing the channel.",
   "session.state.subscription.unsupported": "This Gentle Shell does not support reading subscription usage from Desktop.",
+  "session.state.subscription.refresh_unsupported": "This Gentle Shell does not support refreshing subscription usage from Desktop.",
   "session.state.subscription.timeout": "The subscription usage request timed out.",
   "session.state.subscription.failed_prefix": "The subscription usage request failed",
   "session.state.subscription.resync": "Gentle Desktop events were lost; resyncing subscription usage.",

@@ -838,7 +838,7 @@ pub(in crate::features::session) mod desktop {
             }
             self.abandon();
             Applied {
-                sends: Vec::new(),
+                sends: self.subscription.resume(&mut self.session).sends,
                 report: Some(Report::NotHandled),
             }
         }
@@ -978,7 +978,9 @@ pub(in crate::features::session) mod desktop {
                 return Vec::new();
             }
             self.abandon();
-            Vec::new()
+            // The slot is free and nothing else wakes the Usage screen: a
+            // refresh that waited behind this request goes out now.
+            self.subscription.resume(&mut self.session).sends
         }
 
         /// What the extension offers; kept for the domain slices that follow.
@@ -3049,6 +3051,10 @@ pub(in crate::features::session) mod desktop {
             /// The server answered `unsupported_method` for a method its
             /// capabilities claimed.
             UnsupportedMethod,
+            /// The peer reads subscription usage but does not advertise
+            /// `refresh_subscription_usage`: shown as an error, never a
+            /// legacy-fallback signal, since `get` still works.
+            RefreshUnsupported,
             /// Capabilities are not known yet: the peer may still offer the
             /// method, so this is not a legacy-fallback signal.
             NotReady,
@@ -3066,6 +3072,7 @@ pub(in crate::features::session) mod desktop {
         /// read where there is an `&App`, so the report stays pure state.
         pub(in crate::features::session) struct Words {
             unsupported: String,
+            refresh_unsupported: String,
             not_ready: String,
             timeout: String,
             failed_prefix: String,
@@ -3076,6 +3083,10 @@ pub(in crate::features::session) mod desktop {
             pub(in crate::features::session) fn read(cx: &App) -> Self {
                 Self {
                     unsupported: language::text(cx, "session.state.subscription.unsupported"),
+                    refresh_unsupported: language::text(
+                        cx,
+                        "session.state.subscription.refresh_unsupported",
+                    ),
                     not_ready: language::text(cx, "session.state.still_loading"),
                     timeout: language::text(cx, "session.state.subscription.timeout"),
                     failed_prefix: language::text(cx, "session.state.subscription.failed_prefix"),
@@ -3094,6 +3105,7 @@ pub(in crate::features::session) mod desktop {
                 let text = |key: &'static str| catalog.text("en", key).to_string();
                 Self {
                     unsupported: text("session.state.subscription.unsupported"),
+                    refresh_unsupported: text("session.state.subscription.refresh_unsupported"),
                     not_ready: text("session.state.still_loading"),
                     timeout: text("session.state.subscription.timeout"),
                     failed_prefix: text("session.state.subscription.failed_prefix"),
@@ -3111,6 +3123,7 @@ pub(in crate::features::session) mod desktop {
                     Self::Timeout => words.timeout.clone(),
                     Self::Failure(error) => format!("{} ({error}).", words.failed_prefix),
                     Self::OutOfOrderSequence => words.resync.clone(),
+                    Self::RefreshUnsupported => words.refresh_unsupported.clone(),
                 }
             }
 
@@ -3225,11 +3238,7 @@ pub(in crate::features::session) mod desktop {
                 session: &mut DesktopSession,
             ) -> Applied {
                 if self.seeded {
-                    if !self.refresh_wanted || session.pending().is_some() {
-                        return Applied::default();
-                    }
-                    self.refresh_wanted = false;
-                    return self.issue(session, DesktopMethod::RefreshSubscriptionUsage);
+                    return self.resume(session);
                 }
                 let Some(capabilities) = &self.capabilities else {
                     return Applied {
@@ -3266,6 +3275,19 @@ pub(in crate::features::session) mod desktop {
                 &mut self,
                 session: &mut DesktopSession,
             ) -> Applied {
+                // `get` works but refresh does not: say so, without the
+                // legacy signal that would drop a working peer's RPC path.
+                if let Some(capabilities) = &self.capabilities
+                    && capabilities.supports(DesktopMethod::GetSubscriptionUsage)
+                    && !capabilities.supports(DesktopMethod::RefreshSubscriptionUsage)
+                {
+                    self.refresh_wanted = false;
+                    self.report = Some(Report::RefreshUnsupported);
+                    return Applied {
+                        report: self.report.clone(),
+                        ..Applied::default()
+                    };
+                }
                 let supported = self.capabilities.as_ref().is_some_and(|capabilities| {
                     capabilities.supports(DesktopMethod::RefreshSubscriptionUsage)
                 });
@@ -3275,6 +3297,28 @@ pub(in crate::features::session) mod desktop {
                 }
                 self.refresh_wanted = false;
                 self.issue(session, DesktopMethod::RefreshSubscriptionUsage)
+            }
+
+            /// Send the refresh that waited for the shared slot, once it is
+            /// free. Called by the [`Self::seed`] poll and by the channel when
+            /// its own request is dropped (a timeout or an unhandled prompt),
+            /// which wakes nothing else. A failure to issue it is kept for the
+            /// snapshot, so the screen never stays pending.
+            pub(in crate::features::session) fn resume(
+                &mut self,
+                session: &mut DesktopSession,
+            ) -> Applied {
+                if !self.refresh_wanted || session.pending().is_some() {
+                    return Applied::default();
+                }
+                self.refresh_wanted = false;
+                // A refresh answers with the same snapshot a get would.
+                self.seeded = true;
+                let applied = self.issue(session, DesktopMethod::RefreshSubscriptionUsage);
+                if applied.report.is_some() {
+                    self.report = applied.report.clone();
+                }
+                applied
             }
 
             fn issue(&mut self, session: &mut DesktopSession, method: DesktopMethod) -> Applied {
@@ -6596,6 +6640,79 @@ mod tests {
                 .all(|provider| provider.fetched_at == Some(1788600060000.0))
         );
         assert!(subscription.seed(&mut session).sends.is_empty());
+    }
+
+    #[test]
+    fn subscription_refresh_unsupported_is_shown_without_switching_to_legacy() {
+        // The peer reads subscription usage but cannot refresh it.
+        let mut subscription = Subscription::new();
+        subscription.set_capabilities(supervision_capabilities(&["get_subscription_usage"], &[]));
+        let mut session = DesktopSession::new();
+        let seeded = subscription.seed(&mut session);
+        let id = seeded.sends[0].request.request_id().to_string();
+        subscription.apply(
+            &mut session,
+            &desktop_widget(usage_response_lines(
+                &id,
+                json!([{"provider": "claude", "status": "ok", "limits": []}]),
+            )),
+        );
+
+        // Refresh sends nothing, and says so instead of doing nothing.
+        let refreshed = subscription.refresh(&mut session);
+        assert!(refreshed.sends.is_empty());
+        let report = refreshed
+            .report
+            .expect("an unsupported refresh is reported");
+        assert!(!report.is_legacy(), "get still works: no legacy switch");
+        let snapshot = subscription.snapshot();
+        let expected = gentle_core::locale::Catalog::builtin()
+            .text("en", "session.state.subscription.refresh_unsupported")
+            .to_string();
+        assert_eq!(snapshot.error, Some(expected));
+        assert!(!snapshot.legacy);
+        assert!(!snapshot.pending);
+        assert_eq!(snapshot.providers.len(), 1, "the last good cards stay");
+    }
+
+    #[test]
+    fn subscription_refresh_deferred_behind_a_resync_is_sent_when_the_slot_frees() {
+        let usage = || json!([{"provider": "claude", "status": "ok", "limits": []}]);
+        // The resync snapshot times out, or Pi does not take its prompt:
+        // either way the slot frees with no answer to wake the Usage screen.
+        for timed_out in [true, false] {
+            let mut desktop = config_probed(
+                1,
+                &["get_subscription_usage", "refresh_subscription_usage"],
+                &[],
+            );
+            let seeded = desktop.subscription_seed();
+            let id = seeded.sends[0].request.request_id().to_string();
+            desktop.subscription_apply(&desktop_widget(usage_response_lines(&id, usage())));
+
+            let resync = desktop.resync();
+            assert_eq!(resync[0].request.method(), DesktopMethod::GetSnapshot);
+            let refreshed = desktop.subscription_refresh();
+            assert!(refreshed.sends.is_empty() && refreshed.report.is_none());
+
+            let sends = if timed_out {
+                desktop.expire(resync[0].generation)
+            } else {
+                desktop.outer(resync[0].generation, false).sends
+            };
+            assert_eq!(sends.len(), 1, "the waiting refresh goes out at once");
+            assert_eq!(
+                sends[0].request.method(),
+                DesktopMethod::RefreshSubscriptionUsage
+            );
+
+            // Its answer settles it, and nothing is sent twice.
+            let id = sends[0].request.request_id().to_string();
+            let applied =
+                desktop.subscription_apply(&desktop_widget(usage_response_lines(&id, usage())));
+            assert!(applied.report.is_none());
+            assert!(desktop.subscription_seed().sends.is_empty());
+        }
     }
 
     #[test]
