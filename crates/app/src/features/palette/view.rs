@@ -248,7 +248,11 @@ impl PaletteView {
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::X))
-                                .tooltip(language::text(cx, "palette.row.forget_folder"))
+                                .tooltip(format!(
+                                    "{} ({})",
+                                    language::text(cx, "palette.row.forget_folder"),
+                                    super::keyboard::forget_folder_keys()
+                                ))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.forget_folder(folder.clone(), cx);
@@ -357,6 +361,13 @@ impl Render for PaletteView {
         // Enter and Escape finish a rename in progress (`press_enter`,
         // `press_escape`), so their controls say so.
         let renaming = self.renaming.is_some();
+        // A selected recent folder can be forgotten from the keyboard
+        // (`forget_selected_folder`), so the footer shows its keys.
+        let forgets = !renaming
+            && self
+                .rows
+                .get(self.selected.min(self.rows.len().saturating_sub(1)))
+                .is_some_and(|row| recent_folder(&row.action).is_some());
         let enter_label = language::text(
             cx,
             if renaming {
@@ -447,6 +458,19 @@ impl Render for PaletteView {
                                     .test_support()],
                                 language::text(cx, "palette.footer.run"),
                             ),
+                        ])
+                        .when(forgets, |row| {
+                            row.child(
+                                ui::hint(
+                                    super::keyboard::forget_folder_caps()
+                                        .into_iter()
+                                        .map(ui::kbd),
+                                    language::text(cx, "palette.row.forget_folder"),
+                                )
+                                .debug_selector(|| "palette-forget-hint".into()),
+                            )
+                        })
+                        .children([
                             ui::hint(
                                 ["←", "→"].map(ui::kbd),
                                 language::text(cx, "palette.footer.category"),
