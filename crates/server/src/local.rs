@@ -204,16 +204,10 @@ pub fn lock_held(paths: &Paths) -> bool {
     file_lock_held(&paths.lock())
 }
 
-/// Whether a server currently holds the state-directory ownership lock
-/// (`server.lock`).
-pub fn state_lock_held(paths: &Paths) -> bool {
-    file_lock_held(&paths.state_lock())
-}
-
-/// Whether another process is currently starting or inside `Listener::bind`
-/// publishing an endpoint.
+/// Whether another process is currently inside `Listener::bind` publishing an
+/// endpoint.
 pub fn bind_in_progress(paths: &Paths) -> bool {
-    file_lock_held(&paths.bind_lock()) || state_lock_held(paths)
+    file_lock_held(&paths.bind_lock())
 }
 
 /// Whether a Gentle Shell server actually answers `hello` at `paths`'
