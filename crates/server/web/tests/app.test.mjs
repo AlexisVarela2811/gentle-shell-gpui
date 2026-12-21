@@ -278,9 +278,10 @@ test('with the keyboard open the page fits above it and stays at the top', () =>
   assert.doesNotThrow(() => app.fitKeyboard({}));
 });
 
-test('only the iOS Home Screen shell clears the blurred status bar band', () => {
-  assert.match(rule('html.ios-home .app'), /padding-top: calc\(env\(safe-area-inset-top\) \+ 1.5rem\)/);
+test('the iOS Home Screen shell uses the normal safe-area padding without extra top space', () => {
+  assert.match(rule('.app'), /padding: env\(safe-area-inset-top\) env\(safe-area-inset-right\) env\(safe-area-inset-bottom\) env\(safe-area-inset-left\);/);
   assert.doesNotMatch(rule('.app'), /padding-top:/);
+  assert.doesNotMatch(rule('html.ios-home .app'), /\bpadding(?:-top)?:/);
 });
 
 test('fixed sheet backdrops and dialogs fit the same visible area as the composer', () => {
