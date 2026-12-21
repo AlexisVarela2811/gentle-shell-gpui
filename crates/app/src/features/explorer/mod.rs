@@ -32,7 +32,8 @@ use gpui_kit::*;
 
 use gentle_core::backend::Backend;
 use gentle_core::explorer::{
-    Entry, distro_crumbs, local_crumbs, typed_parent, typed_path, typed_remote_path, visible,
+    Entry, distro_crumbs, local_crumbs, remote_crumbs, typed_parent, typed_path, typed_remote_path,
+    visible,
 };
 
 use crate::shared::ui;
@@ -82,6 +83,9 @@ pub struct ExplorerView {
     remote: Option<RemoteMachine>,
     /// Opened to pick a folder: its main action chooses one.
     pick: bool,
+    /// A folder chosen while picking that the folder shown listed: it is
+    /// listed itself first, and chosen once that works.
+    pick_listed: Option<PathBuf>,
     /// The folder the filter names as an absolute path, which ↵ goes to.
     typed: Option<PathBuf>,
     /// The folder last asked for, as asked (`~` stays `~`): a typed path
@@ -206,6 +210,7 @@ impl ExplorerView {
             backend,
             remote,
             pick: false,
+            pick_listed: None,
             typed: None,
             asked: None,
             keep_filter: false,
@@ -247,6 +252,7 @@ impl ExplorerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pick_listed = None;
         self.listing = cx.spawn_in(window, async move |this, cx| {
             let (dir, select, read) = cx
                 .background_executor()
@@ -272,6 +278,7 @@ impl ExplorerView {
         cx: &mut Context<Self>,
     ) {
         self.asked = Some(PathBuf::from(&path));
+        self.pick_listed = None;
         let Some(machine) = &self.remote else {
             return;
         };
@@ -357,6 +364,9 @@ impl ExplorerView {
             Ok((entries, repos)) => (entries, repos, None),
             Err(error) => (Vec::new(), HashSet::new(), Some(error.to_string())),
         };
+        // Chosen as asked for, now that it listed (empty too); one that
+        // didn't shows with its reason instead.
+        let picked = self.pick_listed.take().filter(|_| error.is_none());
         if self.start.as_os_str().is_empty() {
             self.start = dir.clone();
         }
@@ -369,6 +379,9 @@ impl ExplorerView {
                 .update(cx, |state, cx| state.set_value("", window, cx));
         }
         self.refilter(select, window, cx);
+        if let Some(picked) = picked {
+            cx.emit(ExplorerEvent::Pick(picked));
+        }
     }
 
     fn refilter(&mut self, select: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -472,15 +485,29 @@ impl ExplorerView {
             return self
                 .selected_entry()
                 .filter(|entry| entry.is_dir)
-                .map(|entry| self.dir.join(&entry.name));
+                .map(|entry| self.child(&entry.name));
         }
         if let Some(folder) = self.selected_recent() {
             return Some(folder.clone());
         }
         Some(match self.selected_entry() {
-            Some(entry) if entry.is_dir => self.dir.join(&entry.name),
+            Some(entry) if entry.is_dir => self.child(&entry.name),
             _ => self.dir.clone(),
         })
+    }
+
+    /// The entry `name` of the folder shown: on another machine joined as
+    /// it reads paths ([`gentle_core::remote_path::join`]), never with this
+    /// computer's separator, so a backslash stays part of the name.
+    fn child(&self, name: &str) -> PathBuf {
+        if self.remote.is_some() {
+            PathBuf::from(gentle_core::remote_path::join(
+                &self.dir.to_string_lossy(),
+                name,
+            ))
+        } else {
+            self.dir.join(name)
+        }
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -508,7 +535,7 @@ impl ExplorerView {
         else {
             return;
         };
-        let path = self.dir.join(&entry.name);
+        let path = self.child(&entry.name);
         if entry.is_dir {
             self.load(path, None, window, cx);
         } else if self.remote.is_none() && !self.pick {
@@ -517,6 +544,16 @@ impl ExplorerView {
     }
 
     fn go_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Another machine's folder: the crumb before its own, `/` its only
+        // separator and a Windows server's drive root (`C:/`) whole.
+        if self.remote.is_some() {
+            let mut crumbs = remote_crumbs(&self.dir.to_string_lossy());
+            let from = crumbs.pop().map(|crumb| crumb.label);
+            if let Some(parent) = crumbs.pop() {
+                self.load(PathBuf::from(parent.path), from, window, cx);
+            }
+            return;
+        }
         let Some(parent) = self.dir.parent().map(Path::to_path_buf) else {
             return;
         };
@@ -565,23 +602,28 @@ impl ExplorerView {
             .map_or_else(|| path.to_path_buf(), PathBuf::from)
     }
 
-    fn open_agent(&mut self, cx: &mut Context<Self>) {
-        if let Some(target) = self.target() {
-            if self.pick && !self.pickable(&target) {
-                return;
+    fn open_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.target() else {
+            return;
+        };
+        if !self.pick {
+            cx.emit(ExplorerEvent::OpenAgent(target));
+        } else if target == self.dir {
+            if self.pickable() {
+                cx.emit(ExplorerEvent::Pick(target));
             }
-            cx.emit(if self.pick {
-                ExplorerEvent::Pick(target)
-            } else {
-                ExplorerEvent::OpenAgent(target)
-            });
+        } else {
+            // Seen in another folder's listing, it isn't known to list
+            // itself: it is listed first, and chosen once it does.
+            self.load(target.clone(), None, window, cx);
+            self.pick_listed = Some(target);
         }
     }
 
-    /// Picking, `target` can be chosen: not the folder shown when it
-    /// couldn't be listed (its reason stays shown); one listed empty can.
-    fn pickable(&self, target: &Path) -> bool {
-        self.error.is_none() || target != self.dir
+    /// Picking, the folder shown can be chosen: not when it couldn't be
+    /// listed (its reason stays shown); one listed empty can.
+    fn pickable(&self) -> bool {
+        self.error.is_none()
     }
 
     /// A terminal opens on this computer only: none for a remote machine,
@@ -611,7 +653,7 @@ impl ExplorerView {
                 self.refilter(None, window, cx);
             }
             "escape" => cx.emit(ExplorerEvent::Close),
-            "enter" if secondary => self.open_agent(cx),
+            "enter" if secondary => self.open_agent(window, cx),
             "enter" if m.alt => self.open_terminal(cx),
             // A typed path: into the folder it completes to, else there.
             "enter" => match self.typed.clone() {
@@ -648,19 +690,15 @@ impl ExplorerView {
     /// wider than the row); the earlier segments give way from the first.
     fn render_crumbs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // In the distro: its name, then the Linux path's folders.
-        let mut crumbs: Vec<(String, PathBuf)> =
-            match distro_crumbs(&self.dir.to_string_lossy(), &self.backend)
-                .filter(|_| self.remote.is_none())
-            {
-                Some(crumbs) => crumbs
-                    .into_iter()
-                    .map(|crumb| (crumb.label, PathBuf::from(crumb.path)))
-                    .collect(),
-                None => local_crumbs(&self.dir)
-                    .into_iter()
-                    .map(|crumb| (crumb.label, PathBuf::from(crumb.path)))
-                    .collect(),
-            };
+        // On another machine: its own path format, whatever this computer's.
+        let dir = self.dir.to_string_lossy();
+        let mut crumbs: Vec<(String, PathBuf)> = match &self.remote {
+            Some(_) => remote_crumbs(&dir),
+            None => distro_crumbs(&dir, &self.backend).unwrap_or_else(|| local_crumbs(&self.dir)),
+        }
+        .into_iter()
+        .map(|crumb| (crumb.label, PathBuf::from(crumb.path)))
+        .collect();
         let full = SharedString::from(self.display_path(&self.dir).display().to_string());
         let current = crumbs.pop().map(|(label, path)| {
             self.render_crumb(crumbs.len(), label, path, Some(full), cx)
@@ -942,15 +980,12 @@ impl ExplorerView {
     }
 }
 
-/// `path` as the remote machine reads it: `/` between its parts, whatever
-/// this computer joins them with.
+/// `path` as the remote machine reads it. The remote explorer builds its
+/// paths in that machine's format (`/` between names, [`ExplorerView::child`],
+/// [`remote_crumbs`]), so it is taken as it is: a backslash in it is part of
+/// a name there, never this computer's separator to turn into `/`.
 pub(crate) fn remote_path(path: &Path) -> String {
-    let path = path.to_string_lossy();
-    if cfg!(windows) {
-        path.replace('\\', "/")
-    } else {
-        path.into_owned()
-    }
+    path.to_string_lossy().into_owned()
 }
 
 /// `dir`'s entries (at most [`MAX_ENTRIES`]) and which folders are git repos.
@@ -1148,7 +1183,7 @@ impl Render for ExplorerView {
                             .tooltip(open_tip)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if !this.dir.as_os_str().is_empty()
-                                    && (!this.pick || this.pickable(&this.dir))
+                                    && (!this.pick || this.pickable())
                                 {
                                     cx.emit(if this.pick {
                                         ExplorerEvent::Pick(this.dir.clone())
@@ -1202,9 +1237,9 @@ impl Render for ExplorerView {
                                 ui::hint(
                                     [ui::key_button("explorer-agent", format!("{secondary} ↵"))
                                         .debug_selector(|| "explorer-agent".into())
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.open_agent(cx)),
-                                        )],
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_agent(window, cx)
+                                        }))],
                                     agent_hint,
                                 ),
                                 ui::hint(

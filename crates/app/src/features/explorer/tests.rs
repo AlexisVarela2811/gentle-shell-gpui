@@ -173,14 +173,18 @@ fn nothing_opens_before_the_first_folder_is_read(cx: &mut TestAppContext) {
         })
     });
 
-    view.update(cx, |this, cx| {
-        this.open_agent(cx);
-        this.open_terminal(cx);
-    });
+    window
+        .update(cx, |this, window, cx| {
+            this.open_agent(window, cx);
+            this.open_terminal(cx);
+        })
+        .unwrap();
     assert!(opened.borrow().is_empty());
 
     cx.run_until_parked();
-    view.update(cx, |this, cx| this.open_agent(cx));
+    window
+        .update(cx, |this, window, cx| this.open_agent(window, cx))
+        .unwrap();
     assert_eq!(*opened.borrow(), std::slice::from_ref(&root.0));
 }
 
@@ -309,7 +313,7 @@ fn opens(view: &Entity<ExplorerView>, cx: &mut VisualTestContext) -> Vec<PathBuf
             }
         })
     });
-    view.update(cx, |this, cx| this.open_agent(cx));
+    view.update_in(cx, |this, window, cx| this.open_agent(window, cx));
     opened.take()
 }
 
@@ -547,7 +551,7 @@ fn picking_never_chooses_a_folder_that_couldnt_be_listed(cx: &mut TestAppContext
         let pick = bounds("explorer-pick", cx).center();
         cx.simulate_click(pick, gpui_kit::Modifiers::none());
         cx.run_until_parked();
-        view.update(cx, |this, cx| this.open_agent(cx));
+        view.update_in(cx, |this, window, cx| this.open_agent(window, cx));
         cx.run_until_parked();
     };
 
@@ -563,4 +567,92 @@ fn picking_never_chooses_a_folder_that_couldnt_be_listed(cx: &mut TestAppContext
     cx.run_until_parked();
     choose(cx);
     assert_eq!(*picked.borrow(), [empty.clone(), empty]);
+}
+
+/// Picking, a folder chosen from its parent's listing is chosen once it
+/// lists itself: one that no longer does is shown with its reason and not
+/// chosen; one listed empty is chosen.
+#[gpui_kit::test]
+fn picking_a_folder_from_its_parents_listing_needs_its_own(cx: &mut TestAppContext) {
+    let root = temp("pick-child");
+    let gone = root.0.join("gone");
+    let empty = root.0.join("empty");
+    std::fs::create_dir_all(&gone).unwrap();
+    std::fs::create_dir_all(&empty).unwrap();
+    init(cx);
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        ExplorerView::new(root.0.clone(), Vec::new(), Backend::Local, window, cx).picking()
+    });
+    cx.run_until_parked();
+    let picked = Rc::new(RefCell::new(Vec::new()));
+    let seen = picked.clone();
+    let _subscription = cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, event: &ExplorerEvent, _| {
+            if let ExplorerEvent::Pick(folder) = event {
+                seen.borrow_mut().push(folder.clone());
+            }
+        })
+    });
+    // Listed as a folder, then gone before it is chosen.
+    std::fs::remove_dir(&gone).unwrap();
+    let choose = |name: &str, cx: &mut VisualTestContext| {
+        view.update(cx, |this, _| {
+            let at = this.shown.iter().position(|e| e.name == name).unwrap();
+            this.selected = this.recent_shown + at;
+        });
+        view.update_in(cx, |this, window, cx| this.open_agent(window, cx));
+        cx.run_until_parked();
+    };
+
+    choose("gone", cx);
+    assert!(
+        picked.borrow().is_empty(),
+        "a folder that failed was picked"
+    );
+    assert_eq!(dir(&view, cx), gone);
+    assert!(view.read_with(cx, |this, _| this.error.is_some()));
+
+    load(&view, root.0.clone(), cx);
+    cx.run_until_parked();
+    choose("empty", cx);
+    assert_eq!(*picked.borrow(), [empty]);
+}
+
+/// On another machine a name is joined with `/` whatever this computer
+/// uses, a backslash staying part of it; up from a Windows server's folder
+/// at its drive's root goes to that root, not to the bare drive.
+#[gpui_kit::test]
+fn a_remote_folder_keeps_its_own_path_format(cx: &mut TestAppContext) {
+    init(cx);
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        ExplorerView::remote("box".into(), "box".into(), None, window, cx).picking()
+    });
+    cx.run_until_parked();
+    let listed = |dir: &str, names: &[&str], cx: &mut VisualTestContext| {
+        let entries = names
+            .iter()
+            .map(|name| gentle_core::explorer::Entry {
+                name: name.to_string(),
+                is_dir: true,
+            })
+            .collect();
+        view.update_in(cx, |this, window, cx| {
+            this.show(
+                PathBuf::from(dir),
+                Ok((entries, HashSet::new())),
+                None,
+                window,
+                cx,
+            )
+        });
+    };
+
+    listed("/srv", &[r"a\b"], cx);
+    let target = view.read_with(cx, |this, _| this.target()).unwrap();
+    assert_eq!(super::remote_path(&target), r"/srv/a\b");
+
+    listed("C:/Users", &["me"], cx);
+    view.update_in(cx, |this, window, cx| this.go_up(window, cx));
+    cx.run_until_parked();
+    assert_eq!(super::remote_path(&dir(&view, cx)), "C:/");
 }

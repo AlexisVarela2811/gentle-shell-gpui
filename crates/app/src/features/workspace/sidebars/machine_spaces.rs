@@ -496,10 +496,12 @@ impl Workspace {
     }
 
     /// Forget the workspaces and pins of the machines forgotten from the
-    /// list; those of one merely disconnected, or not read yet, stay. Pins
-    /// of rows a machine no longer lists go once it lists them
-    /// ([`MachineSpaces::prune`]); a shell open in a pane counts as listed.
-    fn forget_removed_machine_spaces(&mut self, cx: &mut Context<Self>) {
+    /// list, here or in an earlier run cut short before it saved without
+    /// them (`Workspace::new` asks at start); those of one merely
+    /// disconnected, or not read yet, stay. Pins of rows a machine no longer
+    /// lists go once it lists them ([`MachineSpaces::prune`]); a shell open
+    /// in a pane counts as listed.
+    pub(in super::super) fn forget_removed_machine_spaces(&mut self, cx: &mut Context<Self>) {
         let Some(state) = remote::get(cx) else {
             return;
         };
@@ -2377,6 +2379,37 @@ mod tests {
         cx.update(|_, cx| remote::remove_machine(&saved.fingerprint, cx));
         draw(&mut cx);
         assert_eq!(machines(&mut cx), ["not-loaded".to_string()]);
+    }
+
+    /// A machine removed in a run that stopped before its workspaces were
+    /// saved without them takes them at the next start, as `Workspace::new`
+    /// forgets them; a machine merely not listed keeps its own.
+    #[gpui_kit::test]
+    fn a_removal_cut_short_still_forgets_at_the_next_start(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, scratch, _received) =
+            served(cx, "removed-early", Vec::new());
+        std::fs::create_dir_all(scratch.0.join("remote")).unwrap();
+        cx.update(|_, cx| remote::remove_machine(&saved.fingerprint, cx));
+        // As read back from a `workspaces.json` saved before the removal.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx);
+                ws.add_machine_space("not-loaded", "/srv/app", cx);
+            })
+        });
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        cx.update(|_, cx| {
+            remote::load(Some(store), Some(dir), false, cx);
+            workspace.update(cx, |ws, cx| ws.forget_removed_machine_spaces(cx));
+        });
+        let machines: Vec<String> = workspace.read_with(&cx, |ws, cx| {
+            ws.snapshot(cx)
+                .machine_workspaces
+                .into_iter()
+                .map(|space| space.machine)
+                .collect()
+        });
+        assert_eq!(machines, ["not-loaded".to_string()]);
     }
 
     /// While searching, a machine whose only match is one of its

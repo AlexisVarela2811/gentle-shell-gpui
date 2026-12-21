@@ -61,6 +61,11 @@ const HOST_FILE: &str = "machines-host";
 /// The host's machine list as this computer last heard it, beside the list.
 const SHARED_FILE: &str = "machines-shared.json";
 
+/// The keys of the machines removed here and not added again, beside the
+/// list: saved with each removal, so what the app kept for one goes even
+/// after a restart cut its cleanup short.
+const REMOVED_FILE: &str = "machines-removed.json";
+
 /// How long a machine waits before it is tried again.
 const RETRY: Duration = Duration::from_secs(5);
 
@@ -195,9 +200,10 @@ pub(super) struct Machines {
     first_host: Option<FirstHostAttempt>,
     /// Numbers `open` requests.
     opens: u64,
-    /// The machines removed here while the app runs: what the app kept for
-    /// them goes too. One gone from the host's list isn't: it may come back,
-    /// and what was kept for it shows again then.
+    /// The machines removed here and not added again since, in this run or
+    /// an earlier one ([`REMOVED_FILE`]): what the app kept for them goes
+    /// too. One gone from the host's list isn't: it may come back, and what
+    /// was kept for it shows again then.
     pub(super) forgotten: Vec<String>,
     _adding: Task<()>,
 }
@@ -246,6 +252,7 @@ impl Machines {
             forgotten: Vec::new(),
             _adding: Task::ready(()),
         };
+        machines.forgotten = machines.dir.as_deref().map_or_else(Vec::new, read_removed);
         machines.host = machines
             .dir
             .as_deref()
@@ -295,6 +302,19 @@ impl Machines {
         let identity = Identity::load_or_create(dir).map_err(|err| format!("{err:#}"))?;
         self.identity = Some(identity.clone());
         Ok(identity)
+    }
+
+    /// Keep only the removals `keep` says still stand, saving them when
+    /// that changes any; a save that fails is kept in the list's error.
+    fn keep_removals(&mut self, keep: impl Fn(&str) -> bool) {
+        let before = self.forgotten.len();
+        self.forgotten.retain(|gone| keep(gone));
+        if self.forgotten.len() != before
+            && let Some(dir) = self.dir.as_deref()
+            && let Err(error) = write_removed(dir, &self.forgotten)
+        {
+            self.error = Some(error);
+        }
     }
 
     /// Read the saved list, `edit` it and save it; the list saved.
@@ -2484,9 +2504,7 @@ fn adopt(heard: Vec<Saved>, cx: &mut App) {
     }
     machines.list.retain(listed);
     // Listed again (added back elsewhere): no longer one removed here.
-    machines
-        .forgotten
-        .retain(|gone| !list.iter().any(|saved| saved.fingerprint == *gone));
+    machines.keep_removals(|gone| !list.iter().any(|saved| saved.fingerprint == gone));
     for machine in &mut machines.list {
         if let Some(saved) = list
             .iter()
@@ -3639,7 +3657,7 @@ fn added(
     };
     machines.error = None;
     // Added again: no longer one removed here, whatever comes of it later.
-    machines.forgotten.retain(|gone| *gone != saved.fingerprint);
+    machines.keep_removals(|gone| gone != saved.fingerprint);
     machines.added = Some(format!("Added {}.", saved.name));
     machines.adds += 1;
     share(&shared, cx);
@@ -3665,6 +3683,20 @@ pub fn remove(fingerprint: &str, cx: &mut App) {
         return;
     }
     let machines = &mut cx.global_mut::<Remote>().machines;
+    // The removal is saved before the list changes, so a machine gone from
+    // the list is never one a restart forgets was removed here (and the
+    // workspaces and pins kept for it come back when it is added again).
+    let mut forgotten = machines.forgotten.clone();
+    if !forgotten.iter().any(|gone| gone == fingerprint) {
+        forgotten.push(fingerprint.to_owned());
+    }
+    if let Some(dir) = machines.dir.as_deref()
+        && let Err(error) = write_removed(dir, &forgotten)
+    {
+        machines.error = Some(error);
+        cx.refresh_windows();
+        return;
+    }
     match machines.change(|list| list.retain(|saved| saved.fingerprint != fingerprint)) {
         Ok(list) => {
             // The host removed: the list is this computer's alone again.
@@ -3685,9 +3717,15 @@ pub fn remove(fingerprint: &str, cx: &mut App) {
             machines
                 .list
                 .retain(|machine| machine.saved.fingerprint != fingerprint);
-            machines.forgotten.push(fingerprint.to_owned());
+            machines.forgotten = forgotten;
         }
-        Err(error) => machines.error = Some(error),
+        Err(error) => {
+            // Not removed: neither is it one removed here, as saved.
+            if let Some(dir) = machines.dir.as_deref() {
+                let _ = write_removed(dir, &machines.forgotten);
+            }
+            machines.error = Some(error);
+        }
     }
     cx.refresh_windows();
 }
@@ -3741,10 +3779,30 @@ fn read(dir: &Path, file: &str) -> Result<Vec<Saved>, String> {
 
 /// Save `list` in `file` atomically: a temp file renamed over it.
 fn write(dir: &Path, file: &str, list: &[Saved]) -> Result<(), String> {
+    write_text(dir, file, &remote_machines::to_text(list))
+}
+
+/// The keys of the machines removed here ([`REMOVED_FILE`]); none when it
+/// doesn't exist yet or can't be read (then nothing more is forgotten than
+/// before it was kept).
+fn read_removed(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join(REMOVED_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Save the keys of the machines removed here, atomically.
+fn write_removed(dir: &Path, removed: &[String]) -> Result<(), String> {
+    write_text(dir, REMOVED_FILE, &json!(removed).to_string())
+}
+
+/// Save `text` in `file` atomically: a temp file renamed over it.
+fn write_text(dir: &Path, file: &str, text: &str) -> Result<(), String> {
     let path = dir.join(file);
     let temp = dir.join(format!(".{file}.{}.tmp", std::process::id()));
     let written = std::fs::create_dir_all(dir)
-        .and_then(|()| std::fs::write(&temp, remote_machines::to_text(list)))
+        .and_then(|()| std::fs::write(&temp, text))
         .and_then(|()| std::fs::rename(&temp, &path));
     written.map_err(|e| {
         let _ = std::fs::remove_file(&temp);

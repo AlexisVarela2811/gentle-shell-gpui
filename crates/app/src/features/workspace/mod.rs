@@ -986,6 +986,9 @@ impl Workspace {
         if let Some(url) = url {
             this.open_agent_page(url, None, false, window, cx);
         }
+        // A machine removed in a run that stopped before saving without its
+        // workspaces: they go now ([`remote::Remote::forgot_machine`]).
+        this.forget_removed_machine_spaces(cx);
         this.schedule_save(cx);
         // First run: the welcome screen, from the very first frame (it looks
         // at the machine itself while its banner writes in), so the chat

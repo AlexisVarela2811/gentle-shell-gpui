@@ -160,11 +160,48 @@ pub fn distro_crumbs(dir: &str, backend: &Backend) -> Option<Vec<Crumb>> {
     Some(crumbs)
 }
 
+/// `dir`'s segments as another machine reads it, one crumb per folder:
+/// its root first (`/`, or a Windows server's drive root `C:/`), then each
+/// name between `/`s. A backslash there is part of a name, never a
+/// separator ([`crate::remote_path`]).
+pub fn remote_crumbs(dir: &str) -> Vec<Crumb> {
+    let drive = |part: &str| {
+        let mut chars = part.chars();
+        part.len() == 2
+            && chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.next() == Some(':')
+    };
+    let (root, rest) = match dir.find('/') {
+        Some(0) => ("/", &dir[1..]),
+        Some(at) if drive(&dir[..at]) => (&dir[..=at], &dir[at + 1..]),
+        _ => ("", dir),
+    };
+    let mut crumbs = Vec::new();
+    let mut path = root.to_string();
+    if !root.is_empty() {
+        crumbs.push(Crumb {
+            label: root.to_string(),
+            path: path.clone(),
+        });
+    }
+    for part in rest.split('/').filter(|part| !part.is_empty()) {
+        if !path.is_empty() && !path.ends_with('/') {
+            path.push('/');
+        }
+        path.push_str(part);
+        crumbs.push(Crumb {
+            label: part.to_string(),
+            path: path.clone(),
+        });
+    }
+    crumbs
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Crumb, Entry, distro_crumbs, local_crumbs, typed_parent, typed_path, typed_remote_path,
-        visible,
+        Crumb, Entry, distro_crumbs, local_crumbs, remote_crumbs, typed_parent, typed_path,
+        typed_remote_path, visible,
     };
     use crate::backend::Backend;
 
@@ -390,5 +427,36 @@ mod tests {
             distro_crumbs(r"\\wsl.localhost\Ubuntu-24.04\home", &Backend::Local),
             None
         );
+    }
+
+    /// Another machine's folders split on `/` only, from its root (a
+    /// Windows server's drive root whole), whatever this computer uses.
+    #[test]
+    fn remote_crumbs_split_on_slashes_from_the_root() {
+        let crumbs = |dir: &str| -> Vec<(String, String)> {
+            remote_crumbs(dir)
+                .into_iter()
+                .map(|crumb| (crumb.label, crumb.path))
+                .collect()
+        };
+        let pair = |label: &str, path: &str| (label.to_string(), path.to_string());
+        assert_eq!(
+            crumbs(r"/srv/a\b"),
+            [
+                pair("/", "/"),
+                pair("srv", "/srv"),
+                pair(r"a\b", r"/srv/a\b")
+            ]
+        );
+        assert_eq!(crumbs("/"), [pair("/", "/")]);
+        assert_eq!(
+            crumbs("C:/Users/me"),
+            [
+                pair("C:/", "C:/"),
+                pair("Users", "C:/Users"),
+                pair("me", "C:/Users/me")
+            ]
+        );
+        assert_eq!(crumbs("C:/"), [pair("C:/", "C:/")]);
     }
 }

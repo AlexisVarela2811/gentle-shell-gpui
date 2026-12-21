@@ -438,6 +438,57 @@ fn re_adding_a_removed_machine_ends_its_removal(cx: &mut TestAppContext) {
     });
 }
 
+/// A removal is saved with it: after a restart the machine is still one
+/// removed here, so what was kept for it goes even when the app stopped
+/// before forgetting it; added again, it no longer is, after a restart too.
+#[gpui_kit::test]
+fn a_removal_outlives_a_restart_until_the_machine_is_added_again(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("machines-removal-saved");
+    start(&scratch, cx);
+    let other = Other::new(&scratch, "studio");
+    assert_eq!(add(&other.link(), cx), None);
+    connected(cx);
+    let fingerprint = other.host.identity().fingerprint();
+    cx.update(|cx| remove_machine(&fingerprint, cx));
+
+    scratch.start(cx);
+    cx.update(|cx| assert!(get(cx).unwrap().forgot_machine(&fingerprint)));
+
+    assert_eq!(add(&other.link(), cx), None);
+    connected(cx);
+    scratch.start(cx);
+    cx.update(|cx| {
+        cx.global_mut::<Remote>()
+            .machines
+            .list
+            .retain(|machine| machine.saved.fingerprint != fingerprint);
+        assert!(!get(cx).unwrap().forgot_machine(&fingerprint));
+    });
+}
+
+/// A removal whose record can't be saved doesn't happen: the machine stays
+/// listed and saved, and the list says why.
+#[gpui_kit::test]
+fn a_removal_that_cant_be_recorded_keeps_the_machine(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("machines-removal-unsaved");
+    start(&scratch, cx);
+    let other = Other::new(&scratch, "studio");
+    assert_eq!(add(&other.link(), cx), None);
+    connected(cx);
+    let fingerprint = other.host.identity().fingerprint();
+    // A folder where the record goes: it can't be written over.
+    std::fs::create_dir_all(scratch.0.join("remote/machines-removed.json/x")).unwrap();
+
+    cx.update(|cx| remove_machine(&fingerprint, cx));
+    cx.update(|cx| {
+        let remote = get(cx).unwrap();
+        assert_eq!(remote.machines().len(), 1);
+        assert!(!remote.forgot_machine(&fingerprint));
+        assert!(remote.machines_error().is_some());
+    });
+    assert_eq!(saved(&scratch).len(), 1);
+}
+
 #[gpui_kit::test]
 fn renaming_a_machine_saves_its_new_name(cx: &mut TestAppContext) {
     let scratch = Scratch::new("machines-rename");
