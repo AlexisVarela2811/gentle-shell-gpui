@@ -84,8 +84,9 @@ impl Server {
             .collect()
     }
 
-    /// The next message the app sent of `kind`.
-    fn next(&self, kind: &str, cx: &mut VisualTestContext) -> Value {
+    /// The next message the app sent of `kind`, keeping the messages seen
+    /// before it in `log` so no queued traffic skips past the assertions.
+    fn next(&mut self, kind: &str, cx: &mut VisualTestContext) -> Value {
         let mut found = None;
         until(cx, kind, |_| {
             while let Ok(message) = self.heard.try_recv() {
@@ -93,6 +94,7 @@ impl Server {
                     found = Some(message);
                     return true;
                 }
+                self.log.push(message);
             }
             false
         });
@@ -257,7 +259,7 @@ fn opening_a_session_shows_its_snapshot_then_its_events(cx: &mut TestAppContext)
 #[gpui_kit::test]
 fn a_prompt_from_a_remote_tab_reaches_the_host_and_its_answer_comes_back(cx: &mut TestAppContext) {
     let scratch = Scratch::new("tabs-prompt");
-    let (machine, _other, server, cx) = paired(&scratch, vec![session(SESSION, "agent")], cx);
+    let (machine, _other, mut server, cx) = paired(&scratch, vec![session(SESSION, "agent")], cx);
     let tab = remote_tab(&scratch, &machine, cx);
     until(cx, "the snapshot", |cx| named(&tab, cx).is_some());
 
@@ -290,7 +292,7 @@ fn a_prompt_from_a_remote_tab_reaches_the_host_and_its_answer_comes_back(cx: &mu
 #[gpui_kit::test]
 fn a_question_is_answered_from_a_remote_tab_and_resolved_by_its_host(cx: &mut TestAppContext) {
     let scratch = Scratch::new("tabs-answer");
-    let (machine, _other, server, cx) = paired(&scratch, vec![session(SESSION, "agent")], cx);
+    let (machine, _other, mut server, cx) = paired(&scratch, vec![session(SESSION, "agent")], cx);
     let tab = remote_tab(&scratch, &machine, cx);
     until(cx, "the snapshot", |cx| named(&tab, cx).is_some());
     let ask = |id: &str| {
@@ -324,7 +326,7 @@ fn a_question_is_answered_from_a_remote_tab_and_resolved_by_its_host(cx: &mut Te
 #[gpui_kit::test]
 fn closing_a_remote_tab_detaches_it(cx: &mut TestAppContext) {
     let scratch = Scratch::new("tabs-close");
-    let (machine, _other, server, cx) = paired(&scratch, vec![session(SESSION, "agent")], cx);
+    let (machine, _other, mut server, cx) = paired(&scratch, vec![session(SESSION, "agent")], cx);
     let tab = remote_tab(&scratch, &machine, cx);
     until(cx, "the snapshot", |cx| named(&tab, cx).is_some());
     drop(tab);
