@@ -5703,7 +5703,7 @@ fn a_close_while_another_client_follows_ends_cleanly_for_both() {
         assert!(detached.get("stderr").is_none(), "{detached}");
     }
     other.send(&json!({"type": "list"})).unwrap();
-    assert_eq!(next(&other, "sessions")["sessions"], json!([]));
+    listed_where(&other, |l| l["sessions"] == json!([]));
 }
 
 #[test]
