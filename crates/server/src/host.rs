@@ -4237,6 +4237,17 @@ impl Server {
         if client.attached.iter().any(|a| a.session == session) {
             return Err("this client is already attached to that session".into());
         }
+        // Attached again: a close waiting to stop it is undone; one already
+        // under way (`closing`) is not undoable and ends this attachment cleanly.
+        let undone = !closing
+            && state
+                .session(&session)
+                .is_some_and(|found| found.closed.take().is_some());
+        if undone {
+            eprintln!("session {session}: close undone");
+            state.persist(&self.saved_path());
+            state.announce();
+        }
         let (sink, records) = async_channel::bounded(BACKLOG);
         process.tap(sink);
         let asked = (|| {
@@ -4249,6 +4260,7 @@ impl Server {
         let paging = history_paging.then(crate::history::History::default);
         let gate = Gate::default();
         let records = Arc::new(records);
+        let client = state.client(number).ok_or(NOT_ATTACHED)?;
         let forwarder = Forwarder {
             session: session.clone(),
             tag: serial,
@@ -4268,14 +4280,6 @@ impl Server {
             paging,
             forwarding: Some(Forwarding { gate, records }),
         });
-        // Attached again: a close waiting to stop it is undone.
-        if let Some(found) = state.session(&session)
-            && found.closed.take().is_some()
-        {
-            eprintln!("session {session}: close undone");
-            state.persist(&self.saved_path());
-            state.announce();
-        }
         drop(state);
         let server = self.clone();
         std::thread::Builder::new()

@@ -5586,6 +5586,51 @@ fn a_session_closed_with_undo_runs_hidden_until_attached_again_or_its_time_ends(
     );
 }
 
+/// An undoable close undone by an attach within its window leaves the
+/// session live: a later genuine crash still tells the follower the stop
+/// details (exit code and stderr, the card with Restart), never a clean
+/// close.
+#[test]
+fn an_undoable_close_undone_by_attach_keeps_the_stop_details_on_a_crash() {
+    let scratch = Scratch::new("undo-crash");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Closed with an undo window, then attached again inside it: the close
+    // is undone and the same agent keeps running.
+    client.send(&relay::close_undoable(&session, 60)).unwrap();
+    client.send(&relay::attach(&session)).unwrap();
+    loop {
+        let message =
+            plain::first_message(&client, Duration::from_secs(10)).expect("the attach's snapshot");
+        if message["type"] == "snapshot" {
+            break;
+        }
+    }
+
+    // The agent crashes on its own: the follower gets the stop and its
+    // details, not SESSION_CLOSED.
+    client
+        .send(&relay::request(&session, "1", json!({"type": "crash"})))
+        .unwrap();
+    let detached = loop {
+        let message =
+            plain::first_message(&client, Duration::from_secs(10)).expect("the crash's detach");
+        if message["type"] == "detached" && message["session"] == session.as_str() {
+            break message;
+        }
+    };
+    assert_eq!(detached["reason"], "the session's agent stopped");
+    assert_eq!(detached["exitCode"], 3);
+}
+
 #[test]
 fn an_attach_or_a_restart_within_the_undo_window_keeps_the_agent_past_its_end() {
     let scratch = Scratch::new("kept");
