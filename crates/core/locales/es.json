@@ -4022,6 +4022,7 @@
   "shortcut.copy_selection_alternative": "Copiar la selección (alternativa)",
   "shortcut.paste_alternative": "Pegar (alternativa)",
   "shortcut.paste_windows": "Pegar (Windows)",
+  "keymap.earlier_global": "Una entrada global anterior también configura \"{keys}\".",
   "keymap.action.browser::RestoreCard": "Restaurar la tarjeta de navegador maximizada",
   "keymap.action.canvas::Cancel": "Cancelar",
   "keymap.action.canvas::Copy": "Copiar",

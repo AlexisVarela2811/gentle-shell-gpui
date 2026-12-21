@@ -493,15 +493,45 @@ pub(crate) fn bind_keys_from(user: keymap::Keymap, cx: &mut App) -> Vec<String> 
         user: user.bindings.clone(),
     });
     let mut active = defaults;
-    let mut bindings = Vec::new();
+    let mut bindings: Vec<KeyBinding> = Vec::new();
     for entry in &user.bindings {
-        if let Some(issue) = keymap::contextual_override_warning(entry, &globals) {
+        let binding = user_binding(entry, cx);
+        // Use the same spelling as bound_keys, but keep the original in LoadedKeymap.
+        let canonical;
+        let (entry, global) = if let Ok(b) = &binding
+            && let Some(predicate) = b.predicate()
+        {
+            canonical = keymap::Binding {
+                context: Some(predicate.to_string()),
+                ..entry.clone()
+            };
+            // Unlike active, the registered bindings retain global NoAction entries.
+            let prior = bindings
+                .iter()
+                .rev()
+                .find(|prior| prior.predicate().is_none() && prior.keystrokes() == b.keystrokes());
+            (
+                &canonical,
+                prior.map(|p| p.action().name() != b.action().name()),
+            )
+        } else {
+            (entry, None)
+        };
+        let warning = match global {
+            Some(true) => Some(keymap::Issue {
+                index: Some(entry.index),
+                message: language::text(cx, "keymap.earlier_global").replace("{keys}", &entry.keys),
+            }),
+            Some(false) => None,
+            None => keymap::contextual_override_warning(entry, &globals),
+        };
+        if let Some(issue) = warning {
             messages.push(issue.describe());
         }
         if let Some(issue) = keymap::replaced_warning(entry, &active) {
             messages.push(issue.describe());
         }
-        match user_binding(entry, cx) {
+        match binding {
             Ok(binding) => {
                 keymap::apply_binding(&mut active, entry);
                 bindings.push(binding);
@@ -946,6 +976,59 @@ mod tests {
                 "keymap.json bindings[1]: \"ctrl-alt-8\" now runs gentle::ClosePane instead of gentle::NewTab"
             ]
         );
+    }
+
+    #[gpui::test]
+    fn equivalent_contexts_unbind_the_same_shortcut(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        for context in ["Input", "(Input)"] {
+            let file = r#"{"bindings": [
+                {"keys":"ctrl-alt-8", "action":"gentle::NewTab", "context":"CONTEXT"},
+                {"keys":"ctrl-alt-8", "action":null, "context":"Input"},
+                {"keys":"ctrl-alt-8", "action":"gentle::ClosePane"}
+            ]}"#
+            .replace("CONTEXT", context);
+            let messages = cx.update(|cx| bind_keys_from(keymap::parse(&file), cx));
+            assert!(messages.is_empty(), "{context}: {messages:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn contextual_shortcuts_report_earlier_global_entries(cx: &mut TestAppContext) {
+        use gpui::{KeyContext, Keystroke};
+
+        cx.update(gpui_kit::init);
+        cx.update(|cx| cx.bind_keys([KeyBinding::new("ctrl-alt-9", Probe, Some("Input"))]));
+        let user = keymap::parse(
+            r#"{"bindings": [
+                {"keys":"ctrl-alt-9", "action":"gentle::NewTab"},
+                {"keys":"ctrl-alt-9", "action":"gentle::ClosePane", "context":"Input"},
+                {"keys":"ctrl-alt-8", "action":null},
+                {"keys":"ctrl-alt-8", "action":"gentle::NewTab", "context":"Input"}
+            ]}"#,
+        );
+        let messages = cx.update(|cx| bind_keys_from(user, cx));
+        assert_eq!(
+            messages,
+            [
+                "keymap.json bindings[0]: \"ctrl-alt-9\" now runs gentle::NewTab instead of keymap_test::Probe (in Input)",
+                "keymap.json bindings[1]: An earlier global entry also sets \"ctrl-alt-9\".",
+                "keymap.json bindings[3]: An earlier global entry also sets \"ctrl-alt-8\".",
+            ]
+        );
+        let input = [
+            KeyContext::parse("GentleWorkspace").unwrap(),
+            KeyContext::parse("Input").unwrap(),
+        ];
+        let first = cx.update(|cx| {
+            cx.key_bindings()
+                .borrow()
+                .bindings_for_input(&[Keystroke::parse("ctrl-alt-9").unwrap()], &input)
+                .0
+                .first()
+                .map(|b| b.action().name().to_string())
+        });
+        assert_eq!(first.as_deref(), Some("gentle::ClosePane"));
     }
 
     /// Keys a user entry or the leader take from another action are reported
