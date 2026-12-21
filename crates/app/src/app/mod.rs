@@ -495,44 +495,41 @@ pub(crate) fn bind_keys_from(user: keymap::Keymap, cx: &mut App) -> Vec<String> 
     let mut active = defaults;
     let mut bindings: Vec<KeyBinding> = Vec::new();
     for entry in &user.bindings {
-        let binding = user_binding(entry, cx);
-        // Use the same spelling as bound_keys, but keep the original in LoadedKeymap.
-        let canonical;
-        let (entry, global) = if let Ok(b) = &binding
-            && let Some(predicate) = b.predicate()
-        {
-            canonical = keymap::Binding {
-                context: Some(predicate.to_string()),
-                ..entry.clone()
-            };
-            // Unlike active, the registered bindings retain global NoAction entries.
-            let prior = bindings
-                .iter()
-                .rev()
-                .find(|prior| prior.predicate().is_none() && prior.keystrokes() == b.keystrokes());
-            (
-                &canonical,
-                prior.map(|p| p.action().name() != b.action().name()),
-            )
-        } else {
-            (entry, None)
-        };
-        let warning = match global {
-            Some(true) => Some(keymap::Issue {
-                index: Some(entry.index),
-                message: language::text(cx, "keymap.earlier_global").replace("{keys}", &entry.keys),
-            }),
-            Some(false) => None,
-            None => keymap::contextual_override_warning(entry, &globals),
-        };
-        if let Some(issue) = warning {
-            messages.push(issue.describe());
-        }
-        if let Some(issue) = keymap::replaced_warning(entry, &active) {
-            messages.push(issue.describe());
-        }
-        match binding {
+        match user_binding(entry, cx) {
             Ok(binding) => {
+                // Use the same spelling as bound_keys, but keep the original in LoadedKeymap.
+                let canonical;
+                let (entry, global) = if let Some(predicate) = binding.predicate() {
+                    canonical = keymap::Binding {
+                        context: Some(predicate.to_string()),
+                        ..entry.clone()
+                    };
+                    // Unlike active, the registered bindings retain global NoAction entries.
+                    let prior = bindings.iter().rev().find(|prior| {
+                        prior.predicate().is_none() && prior.keystrokes() == binding.keystrokes()
+                    });
+                    (
+                        &canonical,
+                        prior.map(|p| p.action().name() != binding.action().name()),
+                    )
+                } else {
+                    (entry, None)
+                };
+                let warning = match global {
+                    Some(true) => Some(keymap::Issue {
+                        index: Some(entry.index),
+                        message: language::text(cx, "keymap.earlier_global")
+                            .replace("{keys}", &entry.keys),
+                    }),
+                    Some(false) => None,
+                    None => keymap::contextual_override_warning(entry, &globals),
+                };
+                if let Some(issue) = warning {
+                    messages.push(issue.describe());
+                }
+                if let Some(issue) = keymap::replaced_warning(entry, &active) {
+                    messages.push(issue.describe());
+                }
                 keymap::apply_binding(&mut active, entry);
                 bindings.push(binding);
             }
@@ -991,6 +988,27 @@ mod tests {
             let messages = cx.update(|cx| bind_keys_from(keymap::parse(&file), cx));
             assert!(messages.is_empty(), "{context}: {messages:?}");
         }
+    }
+
+    #[gpui::test]
+    fn invalid_entries_do_not_emit_replacement_or_context_warnings(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let user = keymap::parse(
+            r#"{"bindings": [
+                {"keys": "leader x", "action": "gentle::NoSuchAction"},
+                {"keys": "ctrl-space h", "action": "gentle::NewTab", "context": "not a ( context"}
+            ]}"#,
+        );
+        let messages = cx.update(|cx| bind_keys_from(user, cx));
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(
+            messages[0].starts_with("keymap.json bindings[0]: unknown action"),
+            "{messages:?}"
+        );
+        assert!(
+            messages[1].starts_with("keymap.json bindings[1]: context"),
+            "{messages:?}"
+        );
     }
 
     #[gpui::test]
