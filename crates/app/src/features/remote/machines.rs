@@ -261,7 +261,15 @@ impl Machines {
             .filter(|host| !host.is_empty());
         let saved = match machines.dir.as_deref().map(|dir| read(dir, FILE)) {
             None => Vec::new(),
-            Some(Ok(saved)) => saved,
+            Some(Ok(saved)) => {
+                // A removal recorded for a machine still saved didn't happen
+                // (the app stopped before the list changed): it no longer
+                // stands, so that machine leaving the host's list later
+                // forgets nothing. A machine removed isn't saved: its own
+                // stands until it is added again.
+                machines.keep_removals(|gone| !saved.iter().any(|s| s.fingerprint == gone));
+                saved
+            }
             Some(Err(error)) => {
                 machines.error = Some(error);
                 Vec::new()
@@ -306,6 +314,9 @@ impl Machines {
 
     /// Keep only the removals `keep` says still stand, saving them when
     /// that changes any; a save that fails is kept in the list's error.
+    /// They change here even then: each one dropped is a machine listed
+    /// again, whose workspaces must not go, and a record left behind for a
+    /// listed machine is dropped at the next start ([`Self::load`]).
     fn keep_removals(&mut self, keep: impl Fn(&str) -> bool) {
         let before = self.forgotten.len();
         self.forgotten.retain(|gone| keep(gone));
@@ -3720,11 +3731,17 @@ pub fn remove(fingerprint: &str, cx: &mut App) {
             machines.forgotten = forgotten;
         }
         Err(error) => {
-            // Not removed: neither is it one removed here, as saved.
-            if let Some(dir) = machines.dir.as_deref() {
-                let _ = write_removed(dir, &machines.forgotten);
-            }
-            machines.error = Some(error);
+            // Not removed: neither is it one removed here, as saved. When
+            // that can't be saved either, both reasons show; the record left
+            // is dropped at the next start, the machine still saved.
+            let rollback = match machines.dir.as_deref() {
+                Some(dir) => write_removed(dir, &machines.forgotten),
+                None => Ok(()),
+            };
+            machines.error = Some(match rollback {
+                Ok(()) => error,
+                Err(rollback) => format!("{error}\n{rollback}"),
+            });
         }
     }
     cx.refresh_windows();

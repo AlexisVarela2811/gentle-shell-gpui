@@ -162,19 +162,25 @@ pub fn distro_crumbs(dir: &str, backend: &Backend) -> Option<Vec<Crumb>> {
 
 /// `dir`'s segments as another machine reads it, one crumb per folder:
 /// its root first (`/`, or a Windows server's drive root `C:/`), then each
-/// name between `/`s. A backslash there is part of a name, never a
-/// separator ([`crate::remote_path`]).
+/// name between `/`s. A backslash in a `/`-rooted folder is part of a name,
+/// never a separator ([`crate::remote_path`]); in a drive-rooted one (a
+/// Windows server may report `C:\Users\me`) it separates too, and the
+/// crumbs are spelled with `/`, as [`crate::paths::absolute_folder`] does.
 pub fn remote_crumbs(dir: &str) -> Vec<Crumb> {
-    let drive = |part: &str| {
-        let mut chars = part.chars();
-        part.len() == 2
-            && chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-            && chars.next() == Some(':')
+    let windows = match dir.as_bytes() {
+        [drive, b':'] | [drive, b':', b'/' | b'\\', ..] => drive.is_ascii_alphabetic(),
+        _ => false,
+    };
+    let dir = if windows {
+        let dir = dir.replace('\\', "/");
+        if dir.len() == 2 { dir + "/" } else { dir }
+    } else {
+        dir.to_string()
     };
     let (root, rest) = match dir.find('/') {
         Some(0) => ("/", &dir[1..]),
-        Some(at) if drive(&dir[..at]) => (&dir[..=at], &dir[at + 1..]),
-        _ => ("", dir),
+        Some(at) if windows && at == 2 => (&dir[..=at], &dir[at + 1..]),
+        _ => ("", dir.as_str()),
     };
     let mut crumbs = Vec::new();
     let mut path = root.to_string();
@@ -458,5 +464,37 @@ mod tests {
             ]
         );
         assert_eq!(crumbs("C:/"), [pair("C:/", "C:/")]);
+    }
+
+    /// A Windows server's folder reported with backslashes splits on them
+    /// too, its crumbs spelled with `/` from its drive root (as
+    /// `paths::absolute_folder` spells its roots); a `/`-rooted folder
+    /// never splits on a backslash.
+    #[test]
+    fn remote_crumbs_split_a_drive_rooted_folder_on_backslashes_too() {
+        let crumbs = |dir: &str| -> Vec<(String, String)> {
+            remote_crumbs(dir)
+                .into_iter()
+                .map(|crumb| (crumb.label, crumb.path))
+                .collect()
+        };
+        let pair = |label: &str, path: &str| (label.to_string(), path.to_string());
+        let users_me = [
+            pair("C:/", "C:/"),
+            pair("Users", "C:/Users"),
+            pair("me", "C:/Users/me"),
+        ];
+        assert_eq!(crumbs(r"C:\Users\me"), users_me);
+        assert_eq!(crumbs(r"C:\Users/me\"), users_me);
+        assert_eq!(crumbs(r"C:\"), [pair("C:/", "C:/")]);
+        assert_eq!(crumbs("C:"), [pair("C:/", "C:/")]);
+        assert_eq!(
+            crumbs(r"/srv\x/a\b"),
+            [
+                pair("/", "/"),
+                pair(r"srv\x", r"/srv\x"),
+                pair(r"a\b", r"/srv\x/a\b")
+            ]
+        );
     }
 }

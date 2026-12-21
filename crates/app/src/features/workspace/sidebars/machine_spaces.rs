@@ -1890,6 +1890,42 @@ mod tests {
         );
     }
 
+    /// A folder picked in a machine's picker is stored as that machine
+    /// spells it: a Unix folder named `a\b` stays `/srv/a\b` (a backslash
+    /// is part of a name there) and the agent starts in it; a Windows
+    /// server's `C:\work\app` is `C:/work/app`, as its roots always are.
+    #[gpui_kit::test]
+    fn a_picked_folder_is_stored_as_its_machine_spells_it(cx: &mut TestAppContext) {
+        use crate::features::explorer::ExplorerEvent;
+
+        let (workspace, mut cx, saved, _scratch, received) =
+            served_with(cx, "pick-format", Vec::new(), false);
+        for (picked, root) in [(r"/srv/a\b", r"/srv/a\b"), (r"C:\work\app", "C:/work/app")] {
+            let machine = saved.fingerprint.clone();
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.pick_machine_space(machine, "box".into(), window, cx)
+                })
+            });
+            let view = workspace.read_with(&cx, |ws, _| match &ws.overlay {
+                Some((super::super::super::Overlay::Explorer(view), _)) => view.clone(),
+                _ => panic!("the picker isn't shown"),
+            });
+            view.update(&mut cx, |_, cx| {
+                cx.emit(ExplorerEvent::Pick(std::path::PathBuf::from(picked)))
+            });
+            let (open, _) = sent(&received, "open");
+            assert_eq!(open["cwd"], root);
+            let stored = workspace.read_with(&cx, |ws, _| {
+                ws.machine_spaces
+                    .list
+                    .last()
+                    .map(|space| space.root.clone())
+            });
+            assert_eq!(stored.as_deref(), Some(root));
+        }
+    }
+
     /// A picked folder named with a trailing space is the workspace's root
     /// and the agent starts in it, the space kept; only its name, a label,
     /// is trimmed as every workspace name is.

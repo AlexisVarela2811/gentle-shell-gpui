@@ -655,4 +655,57 @@ fn a_remote_folder_keeps_its_own_path_format(cx: &mut TestAppContext) {
     view.update_in(cx, |this, window, cx| this.go_up(window, cx));
     cx.run_until_parked();
     assert_eq!(super::remote_path(&dir(&view, cx)), "C:/");
+
+    // A Windows server's folder reported with backslashes goes up too.
+    listed(r"C:\Users\me", &[], cx);
+    view.update_in(cx, |this, window, cx| this.go_up(window, cx));
+    cx.run_until_parked();
+    assert_eq!(super::remote_path(&dir(&view, cx)), "C:/Users");
+}
+
+/// Picking, a folder waiting on its own listing to be chosen isn't once the
+/// picker closes (Esc), nor once another folder is chosen first (Pick).
+#[gpui_kit::test]
+fn a_pick_waiting_on_its_listing_ends_with_close_or_another_pick(cx: &mut TestAppContext) {
+    let root = temp("pick-pending");
+    std::fs::create_dir_all(root.0.join("child")).unwrap();
+    init(cx);
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        ExplorerView::new(root.0.clone(), Vec::new(), Backend::Local, window, cx).picking()
+    });
+    cx.run_until_parked();
+    let picked = Rc::new(RefCell::new(Vec::new()));
+    let seen = picked.clone();
+    let _subscription = cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, event: &ExplorerEvent, _| {
+            if let ExplorerEvent::Pick(folder) = event {
+                seen.borrow_mut().push(folder.clone());
+            }
+        })
+    });
+    // The child chosen: its listing is asked for, not answered yet.
+    let choose_child = |cx: &mut VisualTestContext| {
+        view.update(cx, |this, _| {
+            let at = this.shown.iter().position(|e| e.name == "child").unwrap();
+            this.selected = this.recent_shown + at;
+        });
+        view.update_in(cx, |this, window, cx| this.open_agent(window, cx));
+    };
+
+    choose_child(cx);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(picked.borrow().is_empty(), "picked after the picker closed");
+
+    load(&view, root.0.clone(), cx);
+    cx.run_until_parked();
+    // Pick clicked on the folder shown while the child's listing is out
+    // (between press and release, as no listing runs then).
+    let pick = bounds("explorer-pick", cx).center();
+    let none = gpui_kit::Modifiers::none();
+    cx.simulate_mouse_down(pick, gpui_kit::MouseButton::Left, none);
+    choose_child(cx);
+    cx.simulate_mouse_up(pick, gpui_kit::MouseButton::Left, none);
+    cx.run_until_parked();
+    assert_eq!(*picked.borrow(), std::slice::from_ref(&root.0));
 }

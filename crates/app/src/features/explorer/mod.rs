@@ -545,7 +545,8 @@ impl ExplorerView {
 
     fn go_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Another machine's folder: the crumb before its own, `/` its only
-        // separator and a Windows server's drive root (`C:/`) whole.
+        // separator (a backslash too in a Windows server's `C:\Users`) and its
+        // drive root (`C:/`) whole ([`remote_crumbs`]).
         if self.remote.is_some() {
             let mut crumbs = remote_crumbs(&self.dir.to_string_lossy());
             let from = crumbs.pop().map(|crumb| crumb.label);
@@ -610,7 +611,7 @@ impl ExplorerView {
             cx.emit(ExplorerEvent::OpenAgent(target));
         } else if target == self.dir {
             if self.pickable() {
-                cx.emit(ExplorerEvent::Pick(target));
+                self.choose(target, cx);
             }
         } else {
             // Seen in another folder's listing, it isn't known to list
@@ -624,6 +625,20 @@ impl ExplorerView {
     /// listed (its reason stays shown); one listed empty can.
     fn pickable(&self) -> bool {
         self.error.is_none()
+    }
+
+    /// Choose `folder`: one still waiting on its own listing
+    /// ([`Self::pick_listed`]) no longer is, so only this one is picked.
+    fn choose(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        self.pick_listed = None;
+        cx.emit(ExplorerEvent::Pick(folder));
+    }
+
+    /// Close the explorer: a folder still waiting on its own listing to be
+    /// chosen ([`Self::pick_listed`]) never is.
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.pick_listed = None;
+        cx.emit(ExplorerEvent::Close);
     }
 
     /// A terminal opens on this computer only: none for a remote machine,
@@ -652,7 +667,7 @@ impl ExplorerView {
                     .update(cx, |state, cx| state.set_value("", window, cx));
                 self.refilter(None, window, cx);
             }
-            "escape" => cx.emit(ExplorerEvent::Close),
+            "escape" => self.close(cx),
             "enter" if secondary => self.open_agent(window, cx),
             "enter" if m.alt => self.open_terminal(cx),
             // A typed path: into the folder it completes to, else there.
@@ -1185,11 +1200,11 @@ impl Render for ExplorerView {
                                 if !this.dir.as_os_str().is_empty()
                                     && (!this.pick || this.pickable())
                                 {
-                                    cx.emit(if this.pick {
-                                        ExplorerEvent::Pick(this.dir.clone())
+                                    if this.pick {
+                                        this.choose(this.dir.clone(), cx);
                                     } else {
-                                        ExplorerEvent::OpenAgent(this.dir.clone())
-                                    })
+                                        cx.emit(ExplorerEvent::OpenAgent(this.dir.clone()));
+                                    }
                                 }
                             })),
                     ),
@@ -1259,7 +1274,7 @@ impl Render for ExplorerView {
                     .child(ui::hint(
                         [ui::key_button("explorer-close", "esc")
                             .debug_selector(|| "explorer-close".into())
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ExplorerEvent::Close)))],
+                            .on_click(cx.listener(|this, _, _, cx| this.close(cx)))],
                         hint_close,
                     )),
             );
@@ -1274,7 +1289,7 @@ impl Render for ExplorerView {
             .p(px(32.))
             .occlude()
             .capture_key_down(cx.listener(Self::on_key_down))
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(ExplorerEvent::Close)))
+            .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
             .child(ui::pop_in(
                 "explorer-in",
                 div().flex().max_w_full().max_h_full().child(panel),
