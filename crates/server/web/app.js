@@ -1636,8 +1636,11 @@ export function conversation(machineId, sessionId) {
     input.blur();
   });
   tx.addEventListener('scroll', () => {
-    const settling = Date.now() - resizedAt < 500 && !dragging && touchedAt < resizedAt;
+    const noInput = !dragging && touchedAt < resizedAt;
+    const settling = Date.now() - resizedAt < 500 && noInput;
     if (tx.clientHeight !== height || settling) return hold();
+    // A late event at the clamped top is not a new reader position.
+    if (pending && tx.scrollTop === 0 && noInput) return;
     height = tx.clientHeight;
     measure();
     c.stick = gap < 80;

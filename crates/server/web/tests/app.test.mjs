@@ -305,11 +305,12 @@ function phoneViewport(standalone, localStorage, userAgent = 'iPhone') {
   const scrolls = [];
   // Timers run only when the test lets time pass (settle).
   const timers = new Map();
+  const delays = [];
   let nextTimer = 1;
   const win = { document: doc, navigator: { standalone, userAgent }, innerWidth: 393, innerHeight: 852,
     visualViewport: vv, addEventListener: on('win'), localStorage, scrollY: 0,
     scrollTo: (x, y) => { scrolls.push([x, y]); win.scrollY = y; },
-    setTimeout: (fn) => { timers.set(nextTimer, fn); return nextTimer++; },
+    setTimeout: (fn, delay) => { delays.push(delay); timers.set(nextTimer, fn); return nextTimer++; },
     clearTimeout: (id) => { timers.delete(id); } };
   app.fitKeyboard(win);
   const fire = (name) => { for (const target of Object.values(handlers)) target[name]?.({ type: name }); };
@@ -320,7 +321,7 @@ function phoneViewport(standalone, localStorage, userAgent = 'iPhone') {
       fn();
     }
   };
-  return { win, doc, vv, classes, scrolls, fire, fireOn, settle, height: () => styles.get('--vvh') };
+  return { win, doc, vv, classes, scrolls, fire, fireOn, settle, delays, height: () => styles.get('--vvh') };
 }
 
 // What an iPhone 15 Pro on iOS 27 reports in a Home Screen app: the layout
@@ -443,6 +444,7 @@ test('a tap that takes the focus from the field keeps the layout until the click
   keyboard(env, 456);
   env.doc.activeElement = null;
   env.fire('focusout');
+  assert.deepEqual(env.delays, [250], 'focusout schedules one 250 ms hold');
   assert.equal(env.height(), '456px', 'the button stays under the finger');
   env.win.innerHeight = env.vv.height = 852;
   env.fire('resize');
@@ -2107,6 +2109,32 @@ test('lines that make a fitting transcript scroll again keep where the reader wa
   size.box = 600;
   resize();
   assert.equal(tx.scrollTop, 400, 'still 200 px above the end');
+});
+
+test('a late scroll from a clamped restoration keeps where the reader was', async (t) => {
+  const { tx, size, resize } = await shortTranscript(t);
+  size.box = 950;
+  resize();
+  assert.equal(tx.scrollTop, 0, 'the saved position is out of reach');
+  t.mock.timers.tick(500);
+  await tx.fire('scroll');
+  size.box = 700;
+  resize();
+  assert.equal(tx.scrollTop, 200, 'the late event did not replace the saved position');
+});
+
+test('a reader scroll while restoration is clamped sets a new position', async (t) => {
+  const { tx, size, resize } = await shortTranscript(t);
+  size.box = 910;
+  resize();
+  assert.equal(tx.scrollTop, 0, 'the saved position is out of reach');
+  t.mock.timers.tick(500);
+  await tx.fire('wheel');
+  tx.scrollTop = 5;
+  await tx.fire('scroll');
+  size.box = 700;
+  resize();
+  assert.equal(tx.scrollTop, 215, 'the reader is now 85 px above the end');
 });
 
 test('lines arriving as the box grows are all counted', async (t) => {
