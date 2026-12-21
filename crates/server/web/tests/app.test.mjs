@@ -176,6 +176,379 @@ test('only the lists scroll: the page stays put and the keyboard resizes the lay
   }
 });
 
+// #1338: on the iOS home screen 100% stops short of the screen's bottom, so the
+// page is 100dvh tall and the shell and the full sheet take the page's height.
+test('the shell is exactly as tall as the page that clips it', () => {
+  assert.match(rule('html'), /height: 100%; height: 100dvh/);
+  assert.match(rule('.app'), /height: 100%/);
+  assert.doesNotMatch(rule('.app'), /[dsl]?vh/);
+  assert.match(rule('.sheet-back.full .sheet'), /height: 100%/);
+  assert.doesNotMatch(rule('.sheet-back.full .sheet'), /[dsl]?vh/);
+});
+
+// #1338: iOS ignores resizes-content, so with the keyboard open the page takes
+// the visible viewport's height instead of shifting the header off the top.
+test('with the keyboard open the page fits above it and stays at the top', () => {
+  assert.match(rule('html.keyboard'), /height: var\(--vvh\)/);
+  assert.match(rule('html.keyboard body'), /height: var\(--vvh\)/);
+  assert.match(rule('html.keyboard .app'), /padding-bottom: 0/);
+
+  const listeners = {};
+  const props = new Map();
+  const classes = new Set();
+  const scrolls = [];
+  const vv = { height: 852, offsetTop: 0, addEventListener: (name, fn) => { listeners[name] = fn; } };
+  const win = {
+    innerWidth: 393,
+    innerHeight: 852,
+    scrollY: 0,
+    visualViewport: vv,
+    scrollTo: (x, y) => { scrolls.push([x, y]); win.scrollY = y; },
+    document: { documentElement: {
+      style: { setProperty: (k, v) => props.set(k, v), removeProperty: (k) => props.delete(k) },
+      classList: { toggle: (k, on) => (on ? classes.add(k) : classes.delete(k)) },
+    } },
+  };
+  app.fitKeyboard(win);
+  assert.equal(classes.has('keyboard'), false);
+  assert.equal(props.has('--vvh'), false);
+  // The status bar's height is not a keyboard: the page keeps its 100dvh.
+  vv.height = 793;
+  listeners.resize();
+  assert.equal(classes.has('keyboard'), false);
+  // The keyboard opens and iOS scrolls the page to reveal the composer.
+  vv.height = 500;
+  win.scrollY = 300;
+  listeners.resize();
+  assert.equal(classes.has('keyboard'), true);
+  assert.equal(props.get('--vvh'), '500px');
+  assert.deepEqual(scrolls.at(-1), [0, 0]);
+  vv.offsetTop = 40;
+  listeners.scroll();
+  assert.deepEqual(scrolls.at(-1), [0, 0]);
+  vv.offsetTop = 0;
+  // It closes.
+  vv.height = 852;
+  listeners.resize();
+  assert.equal(classes.has('keyboard'), false);
+  assert.equal(props.has('--vvh'), false);
+  // Turning the phone is not a keyboard either.
+  win.innerWidth = 852;
+  vv.height = 393;
+  listeners.resize();
+  assert.equal(classes.has('keyboard'), false);
+  // Pinch zoom shrinks the visual viewport without a keyboard: the page keeps
+  // its height and safe area, is not scrolled, and the zoom sets no baseline.
+  win.innerWidth = 393;
+  vv.height = 852;
+  listeners.resize();
+  const before = scrolls.length;
+  vv.scale = 2;
+  vv.height = 426;
+  win.scrollY = 200;
+  listeners.resize();
+  listeners.scroll();
+  assert.equal(classes.has('keyboard'), false);
+  assert.equal(props.has('--vvh'), false);
+  assert.equal(scrolls.length, before, 'a zoomed page is not scrolled back');
+  vv.scale = 0.5;
+  vv.height = 1704;
+  listeners.resize();
+  // Back at scale 1 the keyboard is still told from the real height.
+  vv.scale = 1;
+  vv.height = 852;
+  win.scrollY = 0;
+  listeners.resize();
+  vv.height = 793;
+  listeners.resize();
+  assert.equal(classes.has('keyboard'), false, 'a zoomed-out height is no baseline');
+  vv.height = 500;
+  listeners.resize();
+  assert.equal(classes.has('keyboard'), true);
+  assert.equal(props.get('--vvh'), '500px');
+  // Zooming back out, iOS can report scale 1 with a zoomed-out height for a
+  // moment: no baseline above the page's own height, so 852 is no keyboard.
+  vv.height = 1704;
+  listeners.resize();
+  vv.height = 852;
+  listeners.resize();
+  assert.equal(classes.has('keyboard'), false, 'a stale zoomed-out height is no baseline');
+  assert.equal(props.has('--vvh'), false);
+  // No visualViewport: nothing to do.
+  assert.doesNotThrow(() => app.fitKeyboard({}));
+});
+
+test('the iOS Home Screen shell uses the normal safe-area padding without extra top space', () => {
+  assert.match(rule('.app'), /padding: env\(safe-area-inset-top\) env\(safe-area-inset-right\) env\(safe-area-inset-bottom\) env\(safe-area-inset-left\);/);
+  assert.doesNotMatch(rule('.app'), /padding-top:/);
+  assert.doesNotMatch(rule('html.ios-home .app'), /\bpadding(?:-top)?:/);
+});
+
+test('fixed sheet backdrops and dialogs fit the same visible area as the composer', () => {
+  assert.match(rule('html.keyboard .sheet-back'), /bottom: auto; height: var\(--vvh\)/);
+  assert.match(rule('html.keyboard .sheet'), /max-height: 100%; padding-bottom: 0/);
+  assert.match(rule('.sheet-body'), /overflow-y: auto/);
+  assert.match(rule('.sheet'), /padding-bottom: env\(safe-area-inset-bottom\)/);
+});
+
+function phoneViewport(standalone, localStorage, userAgent = 'iPhone') {
+  // One listener table per target: a window scroll is not a viewport scroll.
+  const handlers = { vv: {}, doc: {}, win: {} };
+  const on = (target) => (name, fn) => { handlers[target][name] = fn; };
+  const classes = new Set(), styles = new Map();
+  const root = {
+    classList: { toggle: (key, on) => on ? classes.add(key) : classes.delete(key) },
+    style: { setProperty: (k, v) => styles.set(k, v), removeProperty: (k) => styles.delete(k) },
+  };
+  const vv = { height: 852, scale: 1, addEventListener: on('vv') };
+  const doc = { documentElement: root, addEventListener: on('doc') };
+  const scrolls = [];
+  // Timers run only when the test lets time pass (settle).
+  const timers = new Map();
+  const delays = [];
+  let nextTimer = 1;
+  const win = { document: doc, navigator: { standalone, userAgent }, innerWidth: 393, innerHeight: 852,
+    visualViewport: vv, addEventListener: on('win'), localStorage, scrollY: 0,
+    scrollTo: (x, y) => { scrolls.push([x, y]); win.scrollY = y; },
+    setTimeout: (fn, delay) => { delays.push(delay); timers.set(nextTimer, fn); return nextTimer++; },
+    clearTimeout: (id) => { timers.delete(id); } };
+  app.fitKeyboard(win);
+  const fire = (name) => { for (const target of Object.values(handlers)) target[name]?.({ type: name }); };
+  const fireOn = (target, name) => handlers[target][name]?.({ type: name });
+  const settle = () => {
+    for (const [id, fn] of [...timers]) {
+      timers.delete(id);
+      fn();
+    }
+  };
+  return { win, doc, vv, classes, scrolls, fire, fireOn, settle, delays, height: () => styles.get('--vvh') };
+}
+
+// What an iPhone 15 Pro on iOS 27 reports in a Home Screen app: the layout
+// itself shrinks with the keyboard (innerHeight and vv both 852 -> 456), and
+// after a rotation both report 784 while the keyboard still covers ~396 px.
+const memory = () => {
+  const items = new Map();
+  return { getItem: (k) => items.get(k) ?? null, setItem: (k, v) => items.set(k, String(v)) };
+};
+const keyboard = (env, height) => {
+  env.doc.activeElement = { tagName: 'TEXTAREA' };
+  env.fire('focusin');
+  env.win.innerHeight = env.vv.height = height;
+  env.fire('resize');
+};
+const dismiss = (env) => {
+  env.doc.activeElement = null;
+  env.fire('focusout');
+  env.win.innerHeight = env.vv.height = 852;
+  env.fire('resize');
+  env.settle();
+};
+const rotate = (env) => {
+  Object.assign(env.win, { innerWidth: 852, innerHeight: 393 });
+  env.vv.height = 393;
+  env.fire('orientationchange');
+  Object.assign(env.win, { innerWidth: 393, innerHeight: 852 });
+  env.vv.height = 852;
+  env.fire('resize');
+};
+
+test('a Home Screen iPhone learns the keyboard when the whole layout shrinks with it', () => {
+  const env = phoneViewport(true, memory());
+  keyboard(env, 456);
+  assert.equal(env.height(), '456px', 'a 396 px drop is a keyboard, even with innerHeight down too');
+  dismiss(env);
+  rotate(env);
+  keyboard(env, 784);
+  assert.equal(env.height(), '456px', 'the 784 WebKit reports after a rotation is not the visible area');
+  dismiss(env);
+  assert.equal(env.height(), undefined);
+});
+
+// Seen on the iPhone: after a rotation WebKit also reported a live keyboard
+// 26 px too short (481.65625 instead of 456), covering the composer's edge.
+test('after a rotation the keyboard WebKit reports is not learned, nor beats a real one', () => {
+  const storage = memory();
+  const env = phoneViewport(true, storage);
+  keyboard(env, 456);
+  dismiss(env);
+  rotate(env);
+  keyboard(env, 481.65625);
+  assert.equal(env.height(), '456px', 'the smaller, measured height wins');
+  assert.deepEqual(JSON.parse(storage.getItem('gentle-shell.keyboard'))[393], { full: 852, height: 456 });
+  dismiss(env);
+  keyboard(env, 420);
+  assert.equal(env.height(), '420px', 'a taller keyboard still fits above it');
+});
+
+// Seen on an iPad (it reports a Mac user agent): its page keeps 768 px with
+// the keyboard and vv reports the keyboard truthfully (360), but rotated
+// with the keyboard open the page was never seen unfocused in landscape, and
+// its keyboard key hides the keyboard without blurring the field.
+test('an iPad keeps the composer above a keyboard it rotated with', () => {
+  const env = phoneViewport(true, memory(), 'Macintosh');
+  Object.assign(env.win, { innerWidth: 768, innerHeight: 1024 });
+  env.vv.height = 1024;
+  env.fire('resize');
+  env.doc.activeElement = { tagName: 'TEXTAREA' };
+  env.fire('focusin');
+  env.vv.height = 704;
+  env.fire('resize');
+  assert.equal(env.height(), '704px');
+  Object.assign(env.win, { innerWidth: 1024, innerHeight: 768 });
+  env.vv.height = 360;
+  env.fire('orientationchange');
+  env.fire('resize');
+  assert.equal(env.height(), '360px', 'landscape, never seen unfocused');
+  env.vv.height = 768;
+  env.fire('resize');
+  assert.equal(env.height(), undefined, 'keyboard hidden, field still focused');
+  env.vv.height = 360;
+  env.fire('resize');
+  assert.equal(env.height(), '360px');
+});
+
+// Focus moving between two fields passes through the body with the keyboard
+// still up, when a Home Screen app's innerHeight already reads the shrunken
+// page: that is not the page without the keyboard.
+// Seen on an iPhone 15 Pro: turned on its side with nothing focused, iOS
+// reported a half-turned page (393 wide, 393 tall), which became the upright
+// page's height; back upright with the keyboard, its 68 px sliver then matched
+// nothing and the composer stayed under the keyboard.
+test('a half-turned reading does not become the upright page height', () => {
+  const env = phoneViewport(true, memory());
+  keyboard(env, 456);
+  dismiss(env);
+  Object.assign(env.win, { innerWidth: 393, innerHeight: 393 });
+  env.vv.height = 393;
+  env.fire('orientationchange');
+  Object.assign(env.win, { innerWidth: 852, innerHeight: 393 });
+  env.fire('resize');
+  env.doc.activeElement = { tagName: 'TEXTAREA' };
+  env.fire('focusin');
+  env.win.innerHeight = env.vv.height = 325;
+  env.fire('resize');
+  Object.assign(env.win, { innerWidth: 393, innerHeight: 784 });
+  env.vv.height = 784;
+  env.fire('orientationchange');
+  env.fire('resize');
+  assert.equal(env.height(), '456px', 'upright again, above the keyboard it measured');
+});
+
+// Reported by fisidj on an iPhone 17 Pro Max: with the keyboard open, every
+// button took two taps. Tapping one takes the focus from the field; dropping
+// the layout at once moved the button from under the finger before iOS
+// delivered the click.
+test('a tap that takes the focus from the field keeps the layout until the click lands', () => {
+  const env = phoneViewport(true, memory());
+  keyboard(env, 456);
+  env.doc.activeElement = null;
+  env.fire('focusout');
+  assert.deepEqual(env.delays, [250], 'focusout schedules one 250 ms hold');
+  assert.equal(env.height(), '456px', 'the button stays under the finger');
+  env.win.innerHeight = env.vv.height = 852;
+  env.fire('resize');
+  assert.equal(env.height(), '456px', 'the keyboard sliding away does not drop it early');
+  env.settle();
+  assert.equal(env.height(), undefined, 'then the composer goes back down');
+  keyboard(env, 456);
+  assert.equal(env.height(), '456px', 'the page height was learned again once it closed');
+});
+
+test('moving focus between fields keeps the keyboard fitted', () => {
+  const env = phoneViewport(true, memory());
+  keyboard(env, 456);
+  env.doc.activeElement = null;
+  env.fire('focusout');
+  env.doc.activeElement = { tagName: 'INPUT', type: 'search' };
+  env.fire('focusin');
+  assert.equal(env.height(), '456px', 'still above the keyboard in the second field');
+  dismiss(env);
+  assert.equal(env.height(), undefined);
+  keyboard(env, 456);
+  assert.equal(env.height(), '456px', 'the page height was learned again once it closed');
+});
+
+test('a Home Screen iPhone remembers the keyboard across launches', () => {
+  const storage = memory();
+  keyboard(phoneViewport(true, storage), 456);
+  // A later launch: landscape first, then portrait, never opened upright.
+  const env = phoneViewport(true, storage);
+  rotate(env);
+  keyboard(env, 784);
+  assert.equal(env.height(), '456px');
+  // Without anything remembered, there is nothing safe to guess.
+  const fresh = phoneViewport(true, memory());
+  rotate(fresh);
+  keyboard(fresh, 784);
+  assert.equal(fresh.height(), undefined);
+  // A storage the browser refuses is no memory, not an error.
+  const refused = { getItem() { throw new Error('denied'); }, setItem() { throw new Error('denied'); } };
+  assert.doesNotThrow(() => keyboard(phoneViewport(true, refused), 456));
+});
+
+test('the page iOS scrolls up when the keyboard comes back is put back, unless zoomed', () => {
+  const env = phoneViewport(true, memory());
+  keyboard(env, 456);
+  env.win.scrollY = 511;
+  env.fireOn('win', 'scroll');
+  assert.deepEqual(env.scrolls.at(-1), [0, 0]);
+  assert.equal(env.win.scrollY, 0);
+  env.vv.scale = 1.5;
+  env.win.scrollY = 120;
+  const before = env.scrolls.length;
+  env.fireOn('win', 'scroll');
+  assert.equal(env.scrolls.length, before, 'a pinch-zoomed page pans freely');
+});
+
+test('an installed iPhone can recover a measured keyboard after rotating back', () => {
+  const { win, doc, vv, fire, height, classes } = phoneViewport(true);
+  doc.activeElement = { tagName: 'TEXTAREA' };
+  vv.height = 466;
+  fire('resize');
+  assert.equal(height(), '466px');
+  doc.activeElement = null;
+  fire('focusout');
+  win.innerWidth = 852;
+  win.innerHeight = vv.height = 393;
+  fire('orientationchange');
+  win.innerWidth = 393;
+  win.innerHeight = vv.height = 852;
+  fire('resize');
+  doc.activeElement = { tagName: 'TEXTAREA' };
+  fire('focusin');
+  win.innerHeight = vv.height = 784;
+  fire('resize');
+  assert.equal(height(), '466px');
+  assert.equal(classes.has('ios-home'), true);
+  win.innerHeight = vv.height = 852;
+  fire('resize');
+  assert.equal(height(), undefined, 'dismissal with focus retained');
+  fire('pageshow');
+  assert.equal(height(), undefined, 'a hardware keyboard needs no inset');
+});
+
+test('Safari releases a stale keyboard inset on blur or return without an editor', () => {
+  const { doc, vv, fire, settle, height, classes } = phoneViewport(false);
+  doc.activeElement = { tagName: 'INPUT' };
+  vv.height = 390;
+  fire('resize');
+  assert.equal(height(), '390px');
+  doc.activeElement = null;
+  fire('focusout');
+  settle();
+  assert.equal(height(), undefined);
+  fire('resize');
+  assert.equal(height(), undefined, 'permission prompt, no editor');
+  doc.activeElement = { tagName: 'TEXTAREA' };
+  fire('focusin');
+  assert.equal(height(), '390px');
+  doc.activeElement = null;
+  fire('visibilitychange');
+  assert.equal(height(), undefined);
+  assert.equal(classes.has('ios-home'), false);
+});
+
 test('toolLine gives each tool call one short line: name, subject and result', () => {
   const lines = (n) => Array.from({ length: n }, (_, i) => `line ${i}`).join('\n');
   assert.deepEqual(
@@ -219,7 +592,7 @@ class FakeElement extends FakeNode {
   get hidden() { return this.attrs.has('hidden'); }
   set hidden(on) { if (on) this.attrs.set('hidden', ''); else this.attrs.delete('hidden'); }
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
-  fire(type) { return Promise.all((this.listeners[type] || []).map((fn) => fn({ type, currentTarget: this, preventDefault() {} }))); }
+  fire(type, extra = {}) { return Promise.all((this.listeners[type] || []).map((fn) => fn({ type, currentTarget: this, preventDefault() {}, ...extra }))); }
   click() { return this.fire('click'); }
   focus() { document.activeElement = this; }
   set textContent(value) { this.replaceChildren(value); }
@@ -1549,6 +1922,332 @@ test('opening transcript disclosures reveals only their content; closing does no
   detail.bounds = { top: 300, bottom: 500 };
   await tool.click();
   assert.equal(tx.scrollTop, 862, 'already visible output does not move the transcript');
+});
+
+// #1338: the keyboard resizes the transcript and iOS resets its scroll on the
+// way; that is not the reader scrolling up, so it stays at the end (or as far
+// above it as the reader left it).
+test('the keyboard opening or closing keeps the transcript where the reader left it', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
+  const env = page(t, [studio([{ id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' }])]);
+  let resize = () => {};
+  globalThis.ResizeObserver = class { constructor(fn) { resize = fn; } observe() {} disconnect() {} };
+  const view = app.conversation('m', 's8');
+  env.leaves.push(() => view.leave());
+  env.sources.find((s) => s.url.startsWith('api/session')).fire('snapshot', { messages: turn, state: { isStreaming: true }, questions: [] });
+  await settle();
+  const tx = ofClass(env.root, 'tx')[0];
+  let top = 0;
+  Object.assign(tx, { scrollHeight: 3000, clientHeight: 700 });
+  Object.defineProperty(tx, 'scrollTop', {
+    get: () => top,
+    set: (v) => { top = Math.max(0, Math.min(v, tx.scrollHeight - tx.clientHeight)); },
+  });
+  resize();
+  assert.equal(tx.scrollTop, 2300, 'it starts at the end');
+  t.mock.timers.tick(1000);
+  // The keyboard opens: the transcript shrinks and iOS resets its scroll
+  // before the resize is observed, and again once it is.
+  tx.clientHeight = 400;
+  top = 0;
+  await tx.fire('scroll');
+  resize();
+  assert.equal(tx.scrollTop, 2600, 'back at the end above the keyboard');
+  top = 0;
+  await tx.fire('scroll');
+  assert.equal(tx.scrollTop, 2600, 'a reset while the keyboard settles is not the reader');
+  // The reader scrolls up 600 px from the end, then the keyboard closes.
+  t.mock.timers.tick(1000);
+  await tx.fire('touchstart');
+  tx.scrollTop = 2000;
+  await tx.fire('scroll');
+  tx.clientHeight = 700;
+  resize();
+  assert.equal(tx.scrollTop, 1700, 'still 600 px above the end');
+  // A scroll the reader makes right after a resize is theirs.
+  await tx.fire('touchstart');
+  tx.scrollTop = 2300;
+  await tx.fire('scroll');
+  tx.clientHeight = 400;
+  resize();
+  assert.equal(tx.scrollTop, 2600, 'they went back to the end, so it follows it');
+});
+
+test('new lines arriving while the transcript resizes keep the reader where they were', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
+  const env = page(t, [studio([{ id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' }])]);
+  let resize = () => {};
+  globalThis.ResizeObserver = class { constructor(fn) { resize = fn; } observe() {} disconnect() {} };
+  const view = app.conversation('m', 's8');
+  env.leaves.push(() => view.leave());
+  const events = env.sources.find((s) => s.url.startsWith('api/session'));
+  events.fire('snapshot', { messages: turn, state: { isStreaming: true }, questions: [] });
+  await settle();
+  const tx = ofClass(env.root, 'tx')[0];
+  let top = 0;
+  Object.assign(tx, { scrollHeight: 3000, clientHeight: 700 });
+  Object.defineProperty(tx, 'scrollTop', {
+    get: () => top,
+    set: (v) => { top = Math.max(0, Math.min(v, tx.scrollHeight - tx.clientHeight)); },
+  });
+  resize();
+  t.mock.timers.tick(1000);
+  // The reader scrolls up 600 px from the end.
+  await tx.fire('touchstart');
+  await tx.fire('touchend');
+  tx.scrollTop = 1700;
+  await tx.fire('scroll');
+  t.mock.timers.tick(1000);
+  // In one frame 500 px of new lines arrive below and the keyboard takes 300 px.
+  Object.assign(tx, { scrollHeight: 3500, clientHeight: 400 });
+  events.fire('record', { type: 'message_start', message: { role: 'user', content: 'and the docs' } });
+  await settle();
+  assert.ok(tx.textContent.includes('and the docs'), 'the new line was drawn');
+  resize();
+  assert.equal(tx.scrollTop, 2000, 'the same lines stay at the bottom of the shorter box');
+});
+
+// A 1000 px transcript in a 700 px box, read 200 px down (100 px above its
+// end). Like a browser, scrollHeight is never less than the box.
+async function shortTranscript(t) {
+  t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
+  const env = page(t, [studio([{ id: 's8', state: 'working', title: 'Busy', cwd: '/work/x' }])]);
+  let resize = () => {};
+  globalThis.ResizeObserver = class { constructor(fn) { resize = fn; } observe() {} disconnect() {} };
+  const view = app.conversation('m', 's8');
+  env.leaves.push(() => view.leave());
+  const events = env.sources.find((s) => s.url.startsWith('api/session'));
+  events.fire('snapshot', { messages: turn, state: { isStreaming: true }, questions: [] });
+  await settle();
+  const tx = ofClass(env.root, 'tx')[0];
+  const size = { content: 1000, box: 700 };
+  let top = 0;
+  Object.defineProperty(tx, 'scrollHeight', { get: () => Math.max(size.content, size.box) });
+  Object.defineProperty(tx, 'clientHeight', { get: () => size.box });
+  Object.defineProperty(tx, 'scrollTop', {
+    get: () => top,
+    set: (v) => { top = Math.max(0, Math.min(v, tx.scrollHeight - tx.clientHeight)); },
+  });
+  resize();
+  t.mock.timers.tick(1000);
+  await tx.fire('touchstart');
+  await tx.fire('touchend');
+  tx.scrollTop = 200;
+  await tx.fire('scroll');
+  t.mock.timers.tick(1000);
+  const redraw = async () => {
+    events.fire('record', { type: 'message_start', message: { role: 'user', content: 'and the docs' } });
+    await settle();
+  };
+  const turnOf = () => { t.mock.timers.tick(1000); };
+  return { tx, size, resize, redraw, turnOf };
+}
+
+test('a box that grows past a short transcript is not counted as new lines', async (t) => {
+  const { tx, size, resize, redraw, turnOf } = await shortTranscript(t);
+  // The keyboard closes as a line is redrawn: the box outgrows the transcript.
+  size.box = 1100;
+  await redraw();
+  resize();
+  turnOf();
+  // The keyboard comes back.
+  size.box = 700;
+  resize();
+  assert.equal(tx.scrollTop, 200, 'back where the reader was');
+});
+
+test('a redraw while the whole transcript fits keeps where the reader was', async (t) => {
+  const { tx, size, resize, redraw, turnOf } = await shortTranscript(t);
+  size.box = 1100;
+  resize();
+  turnOf();
+  await redraw();
+  turnOf();
+  size.box = 700;
+  resize();
+  assert.equal(tx.scrollTop, 200, 'not sent to the end by a box that could not scroll');
+});
+
+// Lines that arrive while it all fits can't be measured (scrollHeight is the
+// box then); they are counted once it scrolls again.
+test('lines arriving while the whole transcript fits keep the same line on top', async (t) => {
+  const { tx, size, resize, redraw, turnOf } = await shortTranscript(t);
+  size.box = 1100;
+  resize();
+  turnOf();
+  size.content += 80;
+  await redraw();
+  turnOf();
+  size.box = 700;
+  resize();
+  assert.equal(tx.scrollTop, 200, 'the 80 new pixels went below the reader');
+});
+
+test('lines that make a fitting transcript scroll again keep where the reader was', async (t) => {
+  const { tx, size, resize, redraw, turnOf } = await shortTranscript(t);
+  size.box = 1100;
+  resize();
+  turnOf();
+  // More lines than the grown box holds, with the box unchanged: the place
+  // is still out of reach (only 100 px to scroll), and stays kept through
+  // another redraw.
+  size.content = 1200;
+  await redraw();
+  turnOf();
+  await redraw();
+  turnOf();
+  size.box = 700;
+  resize();
+  assert.equal(tx.scrollTop, 200, 'the 200 new pixels went below the reader');
+  // A scroll the reader makes afterwards sets a new place.
+  turnOf();
+  await tx.fire('touchstart');
+  await tx.fire('touchend');
+  tx.scrollTop = 300;
+  await tx.fire('scroll');
+  turnOf();
+  size.box = 600;
+  resize();
+  assert.equal(tx.scrollTop, 400, 'still 200 px above the end');
+});
+
+test('a late scroll from a clamped restoration keeps where the reader was', async (t) => {
+  const { tx, size, resize } = await shortTranscript(t);
+  size.box = 950;
+  resize();
+  assert.equal(tx.scrollTop, 0, 'the saved position is out of reach');
+  t.mock.timers.tick(500);
+  await tx.fire('scroll');
+  size.box = 700;
+  resize();
+  assert.equal(tx.scrollTop, 200, 'the late event did not replace the saved position');
+});
+
+test('a reader scroll while restoration is clamped sets a new position', async (t) => {
+  const { tx, size, resize } = await shortTranscript(t);
+  size.box = 910;
+  resize();
+  assert.equal(tx.scrollTop, 0, 'the saved position is out of reach');
+  t.mock.timers.tick(500);
+  await tx.fire('wheel');
+  tx.scrollTop = 5;
+  await tx.fire('scroll');
+  size.box = 700;
+  resize();
+  assert.equal(tx.scrollTop, 215, 'the reader is now 85 px above the end');
+});
+
+test('lines arriving as the box grows are all counted', async (t) => {
+  const { tx, size, resize, redraw, turnOf } = await shortTranscript(t);
+  Object.assign(size, { content: 1500, box: 1100 });
+  await redraw();
+  resize();
+  turnOf();
+  size.box = 700;
+  resize();
+  assert.equal(tx.scrollTop, 200, 'the same lines on top, the 500 new ones below');
+});
+
+test('a drag that began before a resize keeps scrolling, and its momentum too', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
+  const env = page(t, [studio([{ id: 's9', state: 'working', title: 'Busy', cwd: '/work/x' }])]);
+  let resize = () => {};
+  globalThis.ResizeObserver = class { constructor(fn) { resize = fn; } observe() {} disconnect() {} };
+  const view = app.conversation('m', 's9');
+  env.leaves.push(() => view.leave());
+  env.sources.find((s) => s.url.startsWith('api/session')).fire('snapshot', { messages: turn, state: { isStreaming: true }, questions: [] });
+  await settle();
+  const tx = ofClass(env.root, 'tx')[0];
+  let top = 0;
+  Object.assign(tx, { scrollHeight: 3000, clientHeight: 700 });
+  Object.defineProperty(tx, 'scrollTop', {
+    get: () => top,
+    set: (v) => { top = Math.max(0, Math.min(v, tx.scrollHeight - tx.clientHeight)); },
+  });
+  resize();
+  t.mock.timers.tick(1000);
+  // The reader starts dragging up; as the native pan takes over, the browser
+  // cancels the finger's pointer while it stays down. A question card then
+  // shrinks the transcript.
+  await tx.fire('pointerdown', { pointerType: 'touch' });
+  await tx.fire('touchstart');
+  await tx.fire('pointercancel', { pointerType: 'touch' });
+  tx.scrollTop = 2000;
+  await tx.fire('scroll');
+  t.mock.timers.tick(50);
+  tx.clientHeight = 500;
+  resize();
+  assert.equal(tx.scrollTop, 2200, 'still 300 px above the end');
+  // The same finger keeps dragging.
+  t.mock.timers.tick(50);
+  tx.scrollTop = 1500;
+  await tx.fire('scroll');
+  assert.equal(tx.scrollTop, 1500, 'the drag is the reader’s, not the resize’s');
+  // The finger lifts and the page coasts on.
+  t.mock.timers.tick(50);
+  await tx.fire('touchend');
+  t.mock.timers.tick(50);
+  tx.scrollTop = 1200;
+  await tx.fire('scroll');
+  assert.equal(tx.scrollTop, 1200, 'momentum after the drag is the reader’s');
+  // With no finger on it, a reset right after a resize is put back (#1338).
+  t.mock.timers.tick(1000);
+  tx.clientHeight = 700;
+  resize();
+  assert.equal(tx.scrollTop, 1000, 'still 1300 px above the end');
+  top = 0;
+  await tx.fire('scroll');
+  assert.equal(tx.scrollTop, 1000, 'a reset while it settles is not the reader');
+});
+
+test('releasing the mouse outside the transcript ends the drag before a resize', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
+  const env = page(t, [studio([{ id: 'mouse', state: 'working', title: 'Busy', cwd: '/work/x' }])]);
+  const outside = new EventTarget();
+  document.addEventListener = outside.addEventListener.bind(outside);
+  document.removeEventListener = outside.removeEventListener.bind(outside);
+  let resize;
+  globalThis.ResizeObserver = class { constructor(fn) { resize = fn; } observe() {} disconnect() {} };
+  const view = app.conversation('m', 'mouse');
+  env.leaves.push(() => view.leave());
+  const tx = ofClass(env.root, 'tx')[0];
+  Object.assign(tx, { scrollHeight: 3000, clientHeight: 700 });
+  resize();
+  t.mock.timers.tick(1000);
+  const pointer = { pointerType: 'mouse', pointerId: 1 };
+  await tx.fire('pointerdown', pointer);
+  tx.scrollTop = 2000;
+  await tx.fire('scroll');
+  outside.dispatchEvent(Object.assign(new Event('pointerup'), pointer));
+  t.mock.timers.tick(50);
+  tx.clientHeight = 500;
+  resize();
+  tx.scrollTop = 0;
+  await tx.fire('scroll');
+  assert.equal(tx.scrollTop, 2200, 'restore the 300px gap after the resize');
+});
+
+test('a tap on transcript text dismisses the composer without disturbing selection or controls', async (t) => {
+  const { root } = conversationOf(t, { id: 'tap', state: 'idle', title: 'Tap', cwd: '/work/x' });
+  const tx = classed(root, 'tx')[0];
+  const field = byTag(classed(root, 'composer')[0], 'TEXTAREA')[0];
+  field.focus();
+  field.blur = () => { document.activeElement = null; };
+  const target = new Dom('p');
+  const selection = { isCollapsed: false };
+  document.getSelection = () => selection;
+  await tx.fire('click', { target });
+  assert.equal(document.activeElement, field, 'selecting text');
+  selection.isCollapsed = true;
+  await tx.fire('touchmove', { target });
+  await tx.fire('touchend', { target });
+  assert.equal(document.activeElement, field, 'scrolling');
+  // A whole selector: `textarea` must not pass for `a`.
+  const link = { closest: (selector) => selector.split(',').map((s) => s.trim()).includes('a') ? link : null };
+  await tx.fire('click', { target: link });
+  assert.equal(document.activeElement, field, 'link');
+  await tx.fire('click', { target });
+  assert.equal(document.activeElement, null, 'plain text');
 });
 
 test('one action in the composer: Stop while the agent works and nothing is typed, Send otherwise', async (t) => {
