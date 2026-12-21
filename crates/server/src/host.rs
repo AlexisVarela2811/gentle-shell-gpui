@@ -4092,6 +4092,9 @@ impl Server {
                     );
                     break;
                 }
+                // A hosted agent's stream never carries it: only a device's
+                // followed remote session does.
+                Incoming::Closed => {}
             }
         }
         let mut state = self.state.lock().unwrap();
@@ -4220,9 +4223,15 @@ impl Server {
         if let Some(refusal) = state.stopped_refusal(via, &session) {
             return Err(refusal);
         }
-        let process = match state.session(&session) {
+        // A client admitted while the session is being closed on purpose
+        // follows it to the same clean end: its attachment is marked so the
+        // agent's end tells it SESSION_CLOSED, never the stop details.
+        let (process, closing) = match state.session(&session) {
             None => return Err(NO_SESSION.into()),
-            Some(found) => found.process.clone().ok_or("that session hibernated")?,
+            Some(found) => (
+                found.process.clone().ok_or("that session hibernated")?,
+                found.closing,
+            ),
         };
         let client = state.client(number).ok_or(NOT_ATTACHED)?;
         if client.attached.iter().any(|a| a.session == session) {
@@ -4254,7 +4263,7 @@ impl Server {
         client.attached.push(Attachment {
             session: session.clone(),
             number: serial,
-            closed_on_purpose: false,
+            closed_on_purpose: closing,
             pending,
             paging,
             forwarding: Some(Forwarding { gate, records }),

@@ -60,6 +60,10 @@ pub enum Incoming {
     Stderr(String),
     /// The child exited; `None` when it was killed by a signal.
     Exited(Option<i32>),
+    /// The host closed a followed remote session on purpose: the device ends
+    /// its tab cleanly. Only a remote session's relay makes it; an agent
+    /// record always arrives as [`Incoming::Event`], whatever its `type`.
+    Closed,
 }
 
 type Pending = Arc<Mutex<HashMap<String, async_channel::Sender<Response>>>>;

@@ -1685,7 +1685,7 @@ mod remote_session {
         assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
         tab.deliver(&relay::detached("s", relay::SESSION_CLOSED));
         assert!(!tab.following());
-        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == session::CLOSED));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Closed)));
         assert!(
             rx.try_recv().is_err(),
             "a stderr line or an exit came after the close"
@@ -1705,7 +1705,7 @@ mod remote_session {
         assert_eq!(next(&served), relay::paged_attach("s"));
         tab.deliver(&relay::detached("s", relay::SESSION_CLOSED));
         assert!(!tab.following());
-        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == session::CLOSED));
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Closed)));
         assert!(
             rx.try_recv().is_err(),
             "a stderr line or an exit came after the close"
@@ -1714,6 +1714,24 @@ mod remote_session {
             first_within(served.incoming(), Duration::from_millis(200)).is_none(),
             "the tab attached again"
         );
+    }
+
+    #[test]
+    fn an_agent_record_named_like_the_old_close_event_cannot_close_the_tab() {
+        let temp = TempDir::new("session-record-not-close");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        snapshot(&tab);
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
+        // An agent record named like the relay's old close event is just an
+        // agent record: the tab keeps following, and no clean end is made.
+        tab.deliver(&relay::event("s", json!({"type": "remote_closed"})));
+        assert!(tab.following());
+        assert!(matches!(rx.try_recv(),
+            Ok(Incoming::Event(v)) if v["type"] == "remote_closed"));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

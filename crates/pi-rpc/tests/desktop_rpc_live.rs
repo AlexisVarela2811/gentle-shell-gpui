@@ -313,6 +313,7 @@ impl Probe {
                 }
                 PumpItem::Message(Incoming::Ui(ui)) => return Ok(LiveRecord::Ui(ui)),
                 PumpItem::Message(Incoming::Event(_)) => return Ok(LiveRecord::Event),
+                PumpItem::Message(Incoming::Closed) => anyhow::bail!("backend closed"),
                 PumpItem::Closed => anyhow::bail!("backend closed"),
                 PumpItem::Timeout => anyhow::bail!("timed out waiting for backend output"),
             }
@@ -490,6 +491,7 @@ impl Probe {
                     None => {}
                 },
                 PumpItem::Message(Incoming::Event(_)) => continue,
+                PumpItem::Message(Incoming::Closed) => anyhow::bail!("backend closed"),
                 PumpItem::Closed => anyhow::bail!("backend closed"),
                 PumpItem::Timeout => return Ok(()),
             }

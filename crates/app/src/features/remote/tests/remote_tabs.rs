@@ -360,6 +360,13 @@ fn a_session_closed_on_the_host_closes_its_remote_tab_cleanly(cx: &mut TestAppCo
 
     server.send(wire::detached(SESSION, wire::SESSION_CLOSED));
     until(cx, "the tab to ask to close", |_| closes.get() == 1);
+    // Synchronise: a later app message answers on this same connection, so
+    // anything the close could have queued (an attach or a detach, had the
+    // close caused one) reached the host before the log is read.
+    cx.update(|_, cx| {
+        super::super::machines::close(&machine, SESSION, None, cx).unwrap();
+    });
+    server.next("close", cx);
     // Nothing attaches again, as it would for a stopped agent, and nothing
     // detaches: the host already let the tab go.
     assert_eq!(server.seen("attach", cx).len(), attaches);

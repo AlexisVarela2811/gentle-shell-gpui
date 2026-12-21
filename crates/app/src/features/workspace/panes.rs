@@ -1834,15 +1834,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let space = self.current;
-        let Some(index) = self
-            .space()
-            .and_then(|s| s.tabs.iter().position(|t| t.state.contains(&pane)))
-        else {
+        // The pane may live in a workspace other than the one on screen (a
+        // remote close reaches it after the user switched away): find its
+        // own.
+        let Some((space, index)) = self.spaces.iter().enumerate().find_map(|(space, s)| {
+            s.tabs
+                .iter()
+                .position(|t| t.state.contains(&pane))
+                .map(|index| (space, index))
+        }) else {
             return;
         };
         if self.spaces[space].tabs[index].state.len() == 1 {
-            self.close_tab_now(index, window, cx);
+            self.close_tab_now_in_space(space, index, window, cx);
         } else {
             self.close_panes_now_in_tab(space, index, &[pane], window, cx);
         }
@@ -2052,16 +2056,7 @@ impl Workspace {
         self.finish_tab_close(space, index, window, cx);
     }
 
-    pub(super) fn close_tab_now(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.close_tab_now_in_space(self.current, index, window, cx);
-    }
-
-    fn close_tab_now_in_space(
+    pub(super) fn close_tab_now_in_space(
         &mut self,
         space: usize,
         index: usize,
@@ -2814,6 +2809,32 @@ mod tests {
                 assert_eq!(holders, 1, "pane {pane}");
             }
             assert!(tabs[0].state.contains(&kept));
+        });
+    }
+
+    /// A remote close can reach a tab in a workspace the user switched away
+    /// from: the pane is removed there, not looked for on screen.
+    #[gpui::test]
+    fn close_pane_now_finds_its_pane_in_another_workspace(cx: &mut TestAppContext) {
+        let a = Space::new("A".into(), std::env::temp_dir());
+        let b = Space::new("B".into(), std::env::temp_dir());
+        with_workspace(cx, vec![a, b], 0, |ws, window, cx| {
+            ws.current = 1;
+            let (_, first) = open_terminal_tab(ws, window, cx);
+            ws.split(SplitAxis::Horizontal, None, false, window, cx);
+            let second = ws.focused_pane().unwrap();
+            assert_ne!(first, second);
+            ws.current = 0;
+
+            ws.close_pane_now(second, window, cx);
+
+            assert!(!ws.panes.contains_key(&second), "the pane stayed open");
+            let tabs = &ws.spaces[1].tabs;
+            assert_eq!(tabs.len(), 1);
+            assert!(tabs[0].state.contains(&first));
+            assert!(!tabs[0].state.contains(&second));
+            assert_eq!(ws.current, 0, "another workspace came on screen");
+            assert!(ws.spaces[0].tabs.is_empty());
         });
     }
 

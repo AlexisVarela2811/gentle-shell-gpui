@@ -1,10 +1,11 @@
 //! The device side of the session relay: one of a host's sessions followed
 //! through this computer's [`Connection`] to it, as a tab follows its own
 //! backend. What the host sends for the session comes out as the
-//! [`Incoming`] items a [`crate::PiProcess`] gives, plus five events of
+//! [`Incoming`] items a [`crate::PiProcess`] gives, plus four events of
 //! the relay's own ([`SNAPSHOT`], [`RESOLVED`], [`RECONNECTING`],
-//! [`RECORD_DROPPED`], [`CLOSED`]); requests go out as `request` messages and come
-//! back by id, answers as `answer`.
+//! [`RECORD_DROPPED`]); a deliberate close ends the channel with
+//! [`Incoming::Closed`]. Requests go out as `request` messages and come back
+//! by id, answers as `answer`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,10 +30,6 @@ pub const RECONNECTING: &str = "remote_reconnecting";
 /// limit; the session goes on, and the [`SNAPSHOT`] just before this
 /// brought the tab up to date without it.
 pub const RECORD_DROPPED: &str = "remote_record_dropped";
-/// The session was closed on purpose (by a `close`, from this machine or
-/// another client): the tab ends as a deliberate close does, with no stopped
-/// card and no reattach. It is the last item, before the channel closes.
-pub const CLOSED: &str = "remote_closed";
 
 /// The `detached` reason a host gives when a session's agent stopped on its
 /// own.
@@ -301,8 +298,11 @@ impl RemoteSession {
         }
     }
 
-    /// The host closed the session on purpose: the tab ends as a deliberate
-    /// local close does, without the stopped card, stderr or exit.
+    /// The host closed the session on purpose (by a `close`, from this
+    /// machine or another client): the tab ends as a deliberate local close
+    /// does, without the stopped card, stderr or exit. It is the
+    /// [`Incoming::Closed`] item, never an agent record, and the last one
+    /// before the channel closes.
     fn closed(&self, link: &mut Link) {
         if !link.following {
             return;
@@ -310,9 +310,7 @@ impl RemoteSession {
         link.following = false;
         link.disconnect();
         // The slot reserved beyond the backlog, as for the tab's other ends.
-        let _ = self
-            .incoming
-            .try_send(Incoming::Event(json!({"type": CLOSED})));
+        let _ = self.incoming.try_send(Incoming::Closed);
         self.incoming.close();
     }
 

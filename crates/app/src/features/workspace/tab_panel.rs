@@ -1517,7 +1517,7 @@ pub(super) mod tests {
                 assert!(ws.panes.contains_key(&pane));
                 ws.switch_workspace(1, window, cx);
                 assert_eq!(ws.focused_pane(), Some(pane));
-                ws.close_tab_now(0, window, cx);
+                ws.close_tab_now_in_space(1, 0, window, cx);
                 assert!(ws.space().unwrap().tabs.is_empty());
                 assert!(!ws.panes.contains_key(&pane));
             },
