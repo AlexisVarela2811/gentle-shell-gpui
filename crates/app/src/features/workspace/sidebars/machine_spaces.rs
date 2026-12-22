@@ -16,7 +16,7 @@
 use super::super::badge::BadgeTarget;
 use super::super::badge::{Mark, workspace_avatar};
 use super::super::{AddMenu, AddMenuAction, SpaceMenuItem, deferred_item};
-use super::parts::ROW;
+use super::parts::{INDENT, ROW};
 use super::*;
 use crate::features::explorer::{ExplorerEvent, ExplorerView};
 use crate::features::remote::{
@@ -739,7 +739,10 @@ impl Workspace {
                 // While searching, a workspace shows what matches in it,
                 // folded or not; its saved fold comes back after.
                 let open = space.sidebar_expanded || !query.is_empty();
-                self.machine_space_row(ix, w, saved, space, inside, (connected, open), cx)
+                // Empty for real: a search may only be hiding its rows, and
+                // a machine that's away can't tell.
+                let bare = connected && machine_found && inside.is_empty();
+                self.machine_space_row(ix, w, saved, space, inside, (connected, open, bare), cx)
             })
             .collect();
         (rows, flat)
@@ -869,7 +872,7 @@ impl Workspace {
     /// connected a `+` that opens its menu
     /// ([`Self::open_machine_space_add_menu`]). A click folds it; a right
     /// click opens its menu ([`space_menu`]). Its sessions, then its shells,
-    /// follow, unless folded (`open`).
+    /// follow, unless folded (`open`); with none (`bare`), a line says so.
     #[allow(clippy::too_many_arguments)]
     fn machine_space_row(
         &self,
@@ -878,7 +881,7 @@ impl Workspace {
         saved: &SavedMachine,
         space: SavedMachineWorkspace,
         inside: MachineList,
-        (connected, open): (bool, bool),
+        (connected, open, bare): (bool, bool, bool),
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let renaming = self
@@ -1043,6 +1046,15 @@ impl Workspace {
             .border_color(ui::border().opacity(0.6))
             .gap_px();
         if open {
+            if bare {
+                guide = guide.child(
+                    Self::quiet_row(
+                        language::text(cx, "workspace.sidebar.no_sessions"),
+                        INDENT - 14.,
+                    )
+                    .debug_selector(move || format!("machine-workspace-no-sessions-{ix}-{w}")),
+                );
+            }
             let MachineList {
                 sessions,
                 open: open_shells,
@@ -2508,6 +2520,79 @@ mod tests {
         assert!(cx.debug_bounds("machine-workspace-0-0").is_some());
         assert!(
             cx.debug_bounds("machine-workspace-new-session-0-0")
+                .is_none()
+        );
+    }
+
+    /// A machine workspace with nothing inside says so, as a local one
+    /// does: not when folded, holding a session, listed by a search that
+    /// may hide its sessions, or while its machine is away and can't tell.
+    #[gpui_kit::test]
+    fn an_empty_machine_workspace_says_it_has_no_sessions(cx: &mut TestAppContext) {
+        let sessions = vec![listed("inside", Some("/srv/app/src"))];
+        let (workspace, mut cx, saved, _scratch, _received) = served(cx, "empty", sessions);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx);
+                ws.add_machine_space(&saved.fingerprint, "/srv/empty", cx);
+            })
+        });
+        let toggle = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.toggle_machine_space(&saved.fingerprint, "/srv/empty", cx)
+                })
+            });
+            draw(cx);
+        };
+        draw(&mut cx);
+        assert!(
+            cx.debug_bounds("machine-workspace-no-sessions-0-1")
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds("machine-workspace-no-sessions-0-0")
+                .is_none()
+        );
+        toggle(&mut cx);
+        assert!(
+            cx.debug_bounds("machine-workspace-no-sessions-0-1")
+                .is_none()
+        );
+        toggle(&mut cx);
+        assert!(
+            cx.debug_bounds("machine-workspace-no-sessions-0-1")
+                .is_some()
+        );
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.tab_search
+                    .update(cx, |state, cx| state.set_value("empt", window, cx))
+            })
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds("machine-workspace-0-1").is_some());
+        assert!(
+            cx.debug_bounds("machine-workspace-no-sessions-0-1")
+                .is_none()
+        );
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.tab_search
+                    .update(cx, |state, cx| state.set_value("", window, cx))
+            })
+        });
+        cx.update(|_, cx| {
+            remote::set_machine_state(
+                &saved.fingerprint,
+                remote::MachineState::Unreachable("gone".into()),
+                cx,
+            );
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds("machine-workspace-0-1").is_some());
+        assert!(
+            cx.debug_bounds("machine-workspace-no-sessions-0-1")
                 .is_none()
         );
     }
