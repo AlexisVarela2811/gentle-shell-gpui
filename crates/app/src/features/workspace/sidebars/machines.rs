@@ -65,7 +65,6 @@ type Listed = (
     MachineList,
     bool,
     bool,
-    bool,
     Option<String>,
     bool,
 );
@@ -144,7 +143,6 @@ impl Workspace {
                     })
                     .cloned()
                     .collect();
-                let has_terminals = !open.is_empty() || !detached.is_empty();
                 let listing = MachineList {
                     sessions,
                     open: open
@@ -169,7 +167,6 @@ impl Workspace {
                         listing.len(),
                         listing,
                         machine.supports_terminals(),
-                        has_terminals,
                         machine.inventory_known(),
                         machine
                             .terminals_error
@@ -203,7 +200,6 @@ impl Workspace {
                 total,
                 listing,
                 can_terminal,
-                has_terminals,
                 inventory_known,
                 terminals_error,
                 ignore_case,
@@ -231,7 +227,7 @@ impl Workspace {
             ) = self.machine_space_rows(ix, &saved, &connection, listing, search, cx);
             let has_spaces = !spaces.is_empty();
             guide = guide.children(spaces);
-            if sessions.is_empty() && !has_terminals && !has_spaces && inventory_known {
+            if total == 0 && !has_spaces && inventory_known {
                 guide = guide.child(
                     Self::quiet_row(
                         language::text(cx, "workspace.sidebar.no_sessions"),

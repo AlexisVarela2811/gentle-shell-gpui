@@ -1624,6 +1624,27 @@ mod tests {
         }
     }
 
+    /// Searching a bot's name shows its machine, whose sessions don't match.
+    #[gpui_kit::test]
+    fn a_machine_found_by_its_bot_doesnt_say_it_has_no_sessions(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("bot-found");
+        let (workspace, mut cx) = window(cx, scratch.0.clone(), 1280., 1.);
+        let defs = json!({"botDefinitions": true});
+        let relay = attach(&mut cx, &studio(), &defs);
+        listed(&mut cx, &relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        let mut session = SessionInfo::named("0000000000000009", "App");
+        session.cwd = Some("/srv/app".into());
+        sessions(&mut cx, &relay, STUDIO, &[session]);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.tab_search
+                    .update(cx, |state, cx| state.set_value("notes", window, cx))
+            })
+        });
+        redraw_until(&mut cx, |cx| drawn(cx, &format!("bot-{STUDIO}-{BOT}")));
+        assert!(!drawn(&mut cx, "machine-no-sessions"));
+    }
+
     #[gpui_kit::test]
     fn a_bot_is_created_with_a_folder_picked_on_this_machine_or_another(cx: &mut TestAppContext) {
         let scratch = Scratch::new("pick");
