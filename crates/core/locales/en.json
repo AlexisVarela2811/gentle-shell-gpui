@@ -2652,6 +2652,7 @@
   "palette.placeholder.files": "Find a file…",
   "palette.placeholder.tabs": "Find a tab by title or workspace…",
   "palette.placeholder.workspaces": "Find or create a workspace…",
+  "palette.row.forget_folder": "Remove from recent folders",
   "palette.row.delete_workspace": "Delete workspace",
   "palette.row.rename": "Rename",
   "palette.soon": "SOON",

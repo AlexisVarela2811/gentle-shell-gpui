@@ -2652,6 +2652,7 @@
   "palette.placeholder.files": "Encuentra un archivo…",
   "palette.placeholder.tabs": "Encuentra una pestaña por título o espacio de trabajo…",
   "palette.placeholder.workspaces": "Encuentra o crea un espacio de trabajo…",
+  "palette.row.forget_folder": "Quitar de las carpetas recientes",
   "palette.row.delete_workspace": "Eliminar el espacio de trabajo",
   "palette.row.rename": "Renombrar",
   "palette.soon": "PRONTO",
