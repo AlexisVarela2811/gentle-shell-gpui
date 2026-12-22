@@ -2298,6 +2298,70 @@ test('a photo attached while the agent works turns Stop into Send: the tap sends
   assert.equal(act.getAttribute('aria-label'), 'Stop the agent');
 });
 
+// The working line says what the Inbox says: a session whose agent waits on a
+// subagent or a background process is working, with no turn of its own running.
+test('the working line shows while the Inbox says Working with no turn running, the composer still sends a prompt, and the line goes when the Inbox stops saying it', async (t) => {
+  const busy = { id: 's7', state: 'working', title: 'Waits on a worker', since: Date.now() - 60000, cwd: '/work/x' };
+  const { root, stream, view } = conversationOf(t, busy);
+  stream.fire('snapshot', { messages: [{ role: 'user', content: 'port it' }], state: { isStreaming: false }, questions: [] });
+  await settle();
+  const strip = classed(root, 'strip')[0];
+  assert.equal(strip.hidden, false, 'the Inbox says Working: so does the conversation');
+  assert.equal(textOf(all(strip).find((n) => n.getAttribute?.('role') === 'status')), 'Working');
+  // What is sent is a prompt, not a steer: no turn of the agent's own runs.
+  const act = classed(root, 'act')[0];
+  assert.equal(act.getAttribute('aria-label'), 'Send');
+  const field = all(classed(root, 'composer')[0]).find((n) => n.tagName === 'TEXTAREA');
+  assert.equal(field.placeholder, 'Message the agent…');
+  field.value = 'and then the docs';
+  await field.fire('input');
+  assert.equal(act.getAttribute('aria-label'), 'Send');
+  const commands = () => globalThis.fetch.mock.calls
+    .filter(({ arguments: [path] }) => path === 'api/command')
+    .map(({ arguments: [, request] }) => JSON.parse(request.body).command);
+  const before = commands().length; // the screen's own reads
+  await classed(root, 'composer')[0].fire('submit');
+  await settle();
+  assert.deepEqual(commands().slice(before), [{ type: 'prompt', message: 'and then the docs' }]);
+  app.state.machines = [studio([{ ...busy, state: 'idle' }])];
+  view.machines();
+  assert.equal(strip.hidden, true, 'the Inbox says it is done: the line goes');
+});
+
+// Once the host goes quiet the Inbox no longer says Working: neither does the
+// conversation, unless a turn of the agent's own runs.
+test('the working line the Inbox gave goes when the host goes quiet, and a running turn keeps it', async (t) => {
+  const busy = { id: 's8', state: 'working', title: 'Waits on a worker', since: Date.now() - 60000, cwd: '/work/x' };
+  const { root, stream, view } = conversationOf(t, busy);
+  stream.fire('snapshot', { messages: [{ role: 'user', content: 'port it' }], state: { isStreaming: false }, questions: [] });
+  await settle();
+  const strip = classed(root, 'strip')[0];
+  assert.equal(strip.hidden, false, 'connected, the Inbox says Working');
+  Object.assign(app.state, { linked: false, tried: true });
+  view.machines();
+  assert.equal(strip.hidden, true, 'the Inbox no longer says Working: the line goes');
+  stream.fire('snapshot', { messages: [{ role: 'user', content: 'port it' }], state: { isStreaming: true }, questions: [] });
+  await settle();
+  assert.equal(strip.hidden, false, 'a turn of its own runs: the line stays');
+});
+
+// The Inbox puts an unreachable machine's sessions in Offline, whatever state
+// they were last in: the conversation doesn't say Working for them either.
+test('the working line the Inbox gave goes when the session\'s machine is out of reach, and a running turn keeps it', async (t) => {
+  const busy = { id: 's9', state: 'working', title: 'Waits on a worker', since: Date.now() - 60000, cwd: '/work/x' };
+  const { root, stream, view } = conversationOf(t, busy);
+  stream.fire('snapshot', { messages: [{ role: 'user', content: 'port it' }], state: { isStreaming: false }, questions: [] });
+  await settle();
+  const strip = classed(root, 'strip')[0];
+  assert.equal(strip.hidden, false, 'reachable, the Inbox says Working');
+  app.state.machines = [studio([busy], { status: 'unreachable' })];
+  view.machines();
+  assert.equal(strip.hidden, true, 'the Inbox says Offline: the line goes');
+  stream.fire('snapshot', { messages: [{ role: 'user', content: 'port it' }], state: { isStreaming: true }, questions: [] });
+  await settle();
+  assert.equal(strip.hidden, false, 'a turn of its own runs: the line stays');
+});
+
 test('answering an approval leaves «Approved · time» where it was asked; denying leaves «Denied»', async (t) => {
   const { root, stream } = conversationOf(t, { id: 's3', state: 'waiting', title: 'Prune', cwd: '/work/engram' });
   const ask = { id: 'q1', method: 'confirm', title: 'Run this command?', message: 'engram prune --older-than 90d' };
