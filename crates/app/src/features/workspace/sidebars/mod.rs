@@ -151,6 +151,33 @@ fn tone_status(
     }
 }
 
+/// The words for what [`tone_status`] draws, for a screen reader.
+fn tone_text(tone: gentle_core::remote_machines::Tone, cx: &App) -> Option<String> {
+    use gentle_core::remote_machines::Tone;
+    let key = match tone {
+        Tone::Working => "workspace.sidebar.entry.working",
+        Tone::Waiting => "workspace.sidebar.entry.needs_you",
+        Tone::Error => "workspace.sidebar.entry.failed",
+        Tone::Asleep => "workspace.sidebar.entry.asleep",
+        Tone::Quiet => return None,
+    };
+    Some(language::text(cx, key))
+}
+
+/// A row over several sessions of another machine, described for a screen
+/// reader: its folder's `path`, which tells two of one name apart, and
+/// while folded the state its indicator shows (`tone`).
+fn folder_description(
+    path: &str,
+    tone: Option<gentle_core::remote_machines::Tone>,
+    cx: &App,
+) -> SharedString {
+    match tone.and_then(|tone| tone_text(tone, cx)) {
+        Some(state) => format!("{path} · {state}").into(),
+        None => path.to_owned().into(),
+    }
+}
+
 /// One workspace as the sidebar draws it.
 pub(super) struct SpaceEntry {
     pub index: usize,

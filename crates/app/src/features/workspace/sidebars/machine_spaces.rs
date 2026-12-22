@@ -900,12 +900,14 @@ impl Workspace {
                 .filter_map(|session| session.status.as_ref().map(|status| status.tone)),
         );
         // Folded, its sessions' most urgent state stays visible on the row.
-        let indicator = super::tone_status(tone.filter(|_| !open), cx.reduce_motion());
+        let tone = tone.filter(|_| !open);
+        let indicator = super::tone_status(tone, cx.reduce_motion());
         let (machine, root) = (space.machine.clone(), space.root.clone());
         let row = h_flex()
             .id(SharedString::from(format!("machine-workspace-{ix}-{w}")))
             .role(Role::Button)
             .aria_label(fold_label)
+            .aria_description(super::folder_description(&space.root, tone, cx))
             .aria_expanded(open)
             .debug_selector(move || format!("machine-workspace-{ix}-{w}"))
             .flex_none()
@@ -922,11 +924,12 @@ impl Workspace {
             })
             .when(!renaming, |d| {
                 let (machine, root) = (machine.clone(), root.clone());
-                d.on_click(
-                    cx.listener(move |this, _, _, cx| {
+                d.on_click(cx.listener(move |this, _, _, cx| {
+                    // A search shows it open whatever its fold, kept for after.
+                    if !this.searching(cx) {
                         this.toggle_machine_space(&machine, &root, cx)
-                    }),
-                )
+                    }
+                }))
             })
             .on_mouse_down(MouseButton::Right, {
                 let (machine, root) = (machine.clone(), root.clone());
@@ -3415,6 +3418,114 @@ mod tests {
             "open-relay-terminal",
             "machine-workspace-terminal-0-1-0"
         ));
+    }
+
+    /// The rows over a machine's sessions, a workspace's and a folder's, say
+    /// where their folder is and, only while folded, their most urgent state.
+    #[gpui_kit::test]
+    fn a_folded_row_describes_its_folder_and_state(cx: &mut TestAppContext) {
+        use pi_rpc::remote::relay::Activity;
+
+        let waiting = |id: &str, cwd: &str| SessionInfo {
+            activity: Some(Activity::Waiting),
+            ..listed(id, Some(cwd))
+        };
+        let sessions = vec![waiting("one", "/one/app"), waiting("two", "/two/app")];
+        let (workspace, mut cx, saved, _scratch, _received) = served(cx, "described", sessions);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/one/app", cx)
+            })
+        });
+        cx.simulate_accessibility_activation();
+        draw(&mut cx);
+        let folder = format!("sidebar-remote-folder-{}\u{1}/two/app", saved.fingerprint);
+        let described = |cx: &mut VisualTestContext| -> Vec<String> {
+            draw(cx);
+            let tree: serde_json::Value = cx
+                .update(|window, _| window.debug_a11y_tree_json())
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .expect("an accessibility tree");
+            ["machine-workspace-0-0", &folder]
+                .iter()
+                .map(|id| {
+                    let element = format!("Name({id:?})");
+                    let node = tree["nodes"]
+                        .as_object()
+                        .and_then(|nodes| {
+                            nodes.values().find(|node| node["element_id"] == *element)
+                        })
+                        .unwrap_or_else(|| panic!("no node for {element}"));
+                    node["aria"]["description"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("no description in {node}"))
+                        .to_owned()
+                })
+                .collect()
+        };
+        assert_eq!(described(&mut cx), ["/one/app", "/two/app"]);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.toggle_machine_space(&saved.fingerprint, "/one/app", cx);
+                ws.remote_closed
+                    .insert(format!("{}\u{1}/two/app", saved.fingerprint));
+            })
+        });
+        assert_eq!(
+            described(&mut cx),
+            [
+                "/one/app · An agent here needs you",
+                "/two/app · An agent here needs you"
+            ]
+        );
+    }
+
+    /// A search shows every row open: a click on one then changes nothing,
+    /// neither on screen nor in the fold that comes back after.
+    #[gpui_kit::test]
+    fn a_click_while_searching_keeps_the_folds(cx: &mut TestAppContext) {
+        let sessions = vec![
+            listed("found one", Some("/one/app")),
+            listed("found two", Some("/two/app")),
+        ];
+        let (workspace, mut cx, saved, _scratch, _received) = served(cx, "search-click", sessions);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/one/app", cx)
+            })
+        });
+        let search = |query: &'static str, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.tab_search
+                        .update(cx, |state, cx| state.set_value(query, window, cx))
+                })
+            });
+            draw(cx);
+        };
+        search("found", &mut cx);
+        // A folder's row is the one right above its first session.
+        let click_both = |cx: &mut VisualTestContext| {
+            let session = cx.debug_bounds("sidebar-remote-session-0-0-0").unwrap();
+            let folder = gpui_kit::point(session.center().x, session.top() - gpui_kit::px(10.));
+            let space = cx.debug_bounds("machine-workspace-0-0").unwrap().center();
+            cx.simulate_click(folder, gpui_kit::Modifiers::none());
+            cx.simulate_click(space, gpui_kit::Modifiers::none());
+            draw(cx);
+        };
+        let shown = |cx: &mut VisualTestContext| {
+            [
+                "sidebar-remote-session-0-w0-0",
+                "sidebar-remote-session-0-0-0",
+            ]
+            .map(|row| cx.debug_bounds(row).is_some())
+        };
+        click_both(&mut cx);
+        search("", &mut cx);
+        assert_eq!(shown(&mut cx), [true, true]);
+        // The same clicks fold them once the search is over.
+        click_both(&mut cx);
+        assert_eq!(shown(&mut cx), [false, false]);
     }
 
     /// A machine workspace's `+` tells a screen reader whether its menu is

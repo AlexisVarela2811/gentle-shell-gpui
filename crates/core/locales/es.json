@@ -2137,6 +2137,8 @@
   "workspace.shell.tabs_behind": "pestañas abiertas todavía corren una versión anterior. Reinicialas para cambiar; sus conversaciones se conservan.",
   "workspace.shell.updated": "Gentle Shell se actualizó",
   "workspace.sidebar.compact": "Compactar la barra de workspaces",
+  "workspace.sidebar.entry.asleep": "Sus sesiones están en reposo",
+  "workspace.sidebar.entry.failed": "Un agente aquí se detuvo con un error",
   "workspace.sidebar.entry.needs_you": "Un agente aquí te necesita",
   "workspace.sidebar.entry.working": "Hay agentes trabajando aquí",
   "workspace.sidebar.expand": "Expandir la barra de workspaces",
