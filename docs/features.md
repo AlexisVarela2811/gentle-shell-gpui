@@ -467,9 +467,9 @@ Never for short answers, small edits or when you want text only; an open surface
 
 ### Agents (⌘⇧A) — Every helper, live
 
-Gentle Agents helpers: status, last step and the thread (Activity tab). With Gentle Shell 4.8+ the list comes from its Desktop channel (`list_subagents` and live `agents_update`), with each helper's model, tokens and cost, and **Stop** cancels it host-side (`cancel_subagent`); the thread, prompt and live progress still come from Shell's `gentle-agents` activity widget, joined by task id.
+Gentle Agents helpers: status, last step and the thread (Activity tab). With Gentle Shell 4.8+ the list comes from its Desktop channel (`list_subagents` and live `agents_update`), with each helper's model, tokens and cost (an in-flight helper's cost reads "unavailable" until known), and **Stop** cancels it host-side (`cancel_subagent`); the thread, prompt and live progress still come from Shell's `gentle-agents` activity widget, joined by task id.
 
-The activity rail's **Agents** tool docks the same list in the right sidebar, beside Files and Engram: a live header (`N active · N done` and what they spent) and one row per helper of the shown tab's agent (status, agent and label, `model · effort`, tokens, cost, time). Click a row to read that helper's activity right there; the arrow goes back to the list.
+The activity rail's **Agents** tool docks the same list in the right sidebar, beside Files and Engram: a live header (`N active · N done` and what is known of what they spent) and one row per helper of the shown tab's agent (status, agent and label, `model · effort`, tokens, cost while known, time). Click a row to read that helper's activity right there; the arrow goes back to the list.
 
 <details>
 <summary><kbd>More</kbd> <strong>Desktop channel, jobs and background subagents</strong></summary>
