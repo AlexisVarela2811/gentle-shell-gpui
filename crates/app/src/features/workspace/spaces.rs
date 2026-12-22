@@ -88,6 +88,16 @@ impl Workspace {
         );
     }
 
+    /// The user removed `folder` from the recent folders: it isn't offered
+    /// again until it is opened or closed as a workspace. `folder` is the
+    /// stored entry and is matched as is: canonicalizing it could pick a
+    /// different entry (a symlink to another remembered folder).
+    pub(super) fn forget_folder(&mut self, folder: &Path, cx: &mut Context<Self>) {
+        gentle_core::workspaces::forget_folder(&mut self.recent_folders, folder);
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
     /// The recent folders that still exist, most recent first. One gone from
     /// disk stays remembered (an unplugged drive may come back).
     pub(super) fn recent_folders(&self) -> Vec<PathBuf> {
@@ -883,6 +893,55 @@ mod tests {
             assert_eq!(ws.recent_folders(), [a.clone(), c.clone()]);
             assert_eq!(ws.snapshot(cx).recent_folders, remembered);
         });
+    }
+
+    /// Issue #1075: a recent folder the user removes is gone from the list
+    /// and from what is saved, until it is opened as a workspace again.
+    #[gpui::test]
+    fn a_removed_recent_folder_is_forgotten(cx: &mut TestAppContext) {
+        let (fa, fb) = (Folder::new("forget-a"), Folder::new("forget-b"));
+        let (a, b) = (fa.0.clone(), fb.0.clone());
+        let spaces = vec![
+            Space::new("A".into(), a.clone()),
+            Space::new("B".into(), b.clone()),
+        ];
+        with_workspace(cx, spaces, 0, move |ws, window, cx| {
+            ws.switch_workspace(1, window, cx);
+            ws.delete_workspace(0, window, cx);
+            assert_eq!(
+                ws.recent_folders_without_workspace(),
+                std::slice::from_ref(&a)
+            );
+            ws.forget_folder(&a, cx);
+            assert!(ws.recent_folders_without_workspace().is_empty());
+            assert!(!ws.snapshot(cx).recent_folders.contains(&a));
+        });
+    }
+
+    /// Removing a recent folder removes exactly the stored entry: one saved
+    /// as a symlink to another remembered folder goes, and the folder it
+    /// points to stays.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_removed_recent_folder_is_matched_as_stored(cx: &mut TestAppContext) {
+        let ft = Folder::new("forget-target");
+        let target = ft.0.clone();
+        let link = std::env::temp_dir().join(format!(
+            "gentle-forget-link-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_ne!(workspaces::root_key(link.clone()), link);
+        let spaces = vec![Space::new("A".into(), target.clone())];
+        let (stored_link, kept) = (link.clone(), target.clone());
+        with_workspace(cx, spaces, 0, move |ws, _window, cx| {
+            ws.recent_folders = vec![stored_link.clone(), kept.clone()];
+            ws.forget_folder(&stored_link, cx);
+            assert_eq!(ws.snapshot(cx).recent_folders, std::slice::from_ref(&kept));
+        });
+        std::fs::remove_file(&link).unwrap();
     }
 
     /// A launch remembers the folder it shows.

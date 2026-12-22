@@ -27,7 +27,7 @@ use crate::shared::ui;
 use crate::shared::ui::ScrollArea as _;
 use gentle_core::activity::{
     AgentTally, AgentTask, Progress, ProjectedProgress, Thread, ThreadItem, format_cost,
-    helper_progress, is_active_status,
+    helper_progress, is_active_status, known_cost,
 };
 use gentle_core::gentle_state::{Job, JobOutcome, JobTally};
 use gentle_core::header_layout::label_width;
@@ -188,10 +188,11 @@ impl<'a> Helper<'a> {
         self.live()?.summary.label.as_deref()
     }
 
-    /// What it spent, where the structured channel carries it.
+    /// What it spent, where the structured channel carries it and the
+    /// figure is known ([`known_cost`]).
     pub(super) fn cost(&self) -> Option<f64> {
         match self {
-            Self::Structured(agent, _) => Some(agent.usage.cost),
+            Self::Structured(agent, _) => known_cost(&agent.status, agent.usage.cost),
             Self::Legacy(_) => None,
         }
     }
@@ -306,6 +307,15 @@ fn plural(cx: &App, count: u64, one: &'static str, other: &'static str) -> Strin
 /// A count (turns, tools) neither source carries for this helper.
 fn count(value: Option<u64>) -> String {
     value.map_or_else(|| "–".into(), |value| value.to_string())
+}
+
+/// The card's cost: the reported amount, or the honest placeholder while an
+/// in-flight helper has none yet.
+fn cost_value(cost: Option<f64>, cx: &App) -> String {
+    cost.map_or_else(
+        || language::text(cx, "session.agents.unavailable"),
+        format_cost,
+    )
 }
 
 /// Panel state kept on the session.
@@ -709,11 +719,9 @@ impl SessionView {
                 .iter()
                 .map(|helper| {
                     let (model, cost, tokens) = match helper {
-                        Helper::Structured(agent, _) => (
-                            agent.model.clone(),
-                            Some(agent.usage.cost),
-                            Some(agent.usage.total),
-                        ),
+                        Helper::Structured(agent, _) => {
+                            (agent.model.clone(), helper.cost(), Some(agent.usage.total))
+                        }
                         Helper::Legacy(_) => (None, None, None),
                     };
                     json!({
@@ -1100,7 +1108,8 @@ impl SessionView {
         cx.notify();
     }
 
-    /// The docked panel's header: how many helpers work, ended and spent.
+    /// The docked panel's header: how many helpers work, ended and spent
+    /// (only costs that are known: an in-flight helper's 0.0 is not one).
     pub fn agents_tally(&self) -> AgentTally {
         AgentTally::of(
             self.helpers()
@@ -1855,7 +1864,7 @@ impl SessionView {
                     ))
                     .child(stats().child(stat(
                         language::text(cx, "session.agents.detail.cost"),
-                        format_cost(agent.usage.cost),
+                        cost_value(helper.cost(), cx),
                     )))
                     .when(helper.live().is_some() || agent.turns.is_some(), |d| {
                         d.child(
@@ -2296,5 +2305,44 @@ mod tests {
         assert_eq!(lines[2].1, "unavailable");
         assert_eq!(lines[3].1, "unavailable");
         assert_eq!(lines[4].1, "unavailable");
+    }
+
+    #[test]
+    fn an_in_flight_helper_with_zero_cost_is_unknown_not_free() {
+        use super::Helper;
+        let usage = |cost| DesktopAgentUsage {
+            total: 188_000,
+            cost,
+            input: None,
+            output: None,
+            cache: None,
+            reasoning: None,
+        };
+
+        let mut in_flight = agent(None, usage(0.0));
+        let helper = Helper::Structured(&in_flight, None);
+        assert_eq!(helper.cost(), None);
+        assert_eq!(helper.figures(0), "188k");
+
+        // A settled helper's $0.0000 is a real cost (a free or local model).
+        in_flight.status = "completed".into();
+        let settled = Helper::Structured(&in_flight, None);
+        assert_eq!(settled.cost(), Some(0.0));
+        assert_eq!(settled.figures(0), "188k · $0.0000");
+
+        // A cost already reported while it runs is shown.
+        in_flight.status = "running".into();
+        in_flight.usage.cost = 0.0421;
+        let priced = Helper::Structured(&in_flight, None);
+        assert_eq!(priced.cost(), Some(0.0421));
+        assert_eq!(priced.figures(0), "188k · $0.0421");
+    }
+
+    #[gpui::test]
+    fn the_detail_card_shows_unavailable_while_the_cost_is_unknown(cx: &mut TestAppContext) {
+        use super::cost_value;
+        assert_eq!(cx.read(|cx| cost_value(None, cx)), "unavailable");
+        assert_eq!(cx.read(|cx| cost_value(Some(0.0), cx)), "$0.0000");
+        assert_eq!(cx.read(|cx| cost_value(Some(0.0421), cx)), "$0.0421");
     }
 }
