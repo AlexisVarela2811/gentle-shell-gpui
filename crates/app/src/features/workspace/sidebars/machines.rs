@@ -542,11 +542,13 @@ impl Workspace {
         let tip: SharedString = folder.path.clone().into();
         let toggle = key.clone();
         // Folded, its sessions' most urgent state stays visible on the row.
-        let indicator = super::tone_status(tone.filter(|_| !open), cx.reduce_motion());
+        let tone = tone.filter(|_| !open);
+        let indicator = super::tone_status(tone, cx.reduce_motion());
         h_flex()
             .id(SharedString::from(format!("sidebar-remote-folder-{key}")))
             .role(Role::Button)
             .aria_label(folder.name.clone())
+            .aria_description(super::folder_description(&folder.path, tone, cx))
             .aria_expanded(open)
             .flex_none()
             .w_full()
@@ -561,6 +563,10 @@ impl Workspace {
                 d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             })
             .on_click(cx.listener(move |this, _, _, cx| {
+                // A search shows it open whatever its fold, kept for after.
+                if this.searching(cx) {
+                    return;
+                }
                 if !this.remote_closed.remove(&toggle) {
                     this.remote_closed.insert(toggle.clone());
                 }

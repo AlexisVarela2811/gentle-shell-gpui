@@ -2137,6 +2137,8 @@
   "workspace.shell.tabs_behind": "open tabs still run an older version. Restart them to switch; their conversations are kept.",
   "workspace.shell.updated": "Gentle Shell was updated",
   "workspace.sidebar.compact": "Compact workspace sidebar",
+  "workspace.sidebar.entry.asleep": "Its sessions are asleep",
+  "workspace.sidebar.entry.failed": "An agent here stopped with an error",
   "workspace.sidebar.entry.needs_you": "An agent here needs you",
   "workspace.sidebar.entry.working": "Agents are working here",
   "workspace.sidebar.expand": "Expand workspace sidebar",
