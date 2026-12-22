@@ -9,9 +9,13 @@
 //!   `/icon.svg`: the client, built into the server (`crates/server/web`).
 //! - `GET /api/events`: Server-Sent Events, `machines` with every machine
 //!   of the hub (`hub.rs`) on connect and on every change.
-//! - `GET /api/workspaces`: the host desktop's saved `{workspaces:[{root,name,color}]}`.
-//! - `POST /api/workspaces/rename` `{name,root,newName}`: `{ok:true}` from live Desktop.
-//! - `POST /api/workspaces/create` `{name}` or `{root}`: the live Desktop selection `{name,root}`.
+//! - `GET /api/workspaces`: the host's saved `{owner,workspaces:[{root,name,color}]}`,
+//!   with `cwd` where the root's canonical folder reads otherwise. `owner`
+//!   keeps them: `desktop`, or `server` on a host without the app.
+//! - `POST /api/workspaces/rename` `{name,root,newName}`: `{ok:true}` from the
+//!   owner, a running Desktop or this server.
+//! - `POST /api/workspaces/create` `{name}` or `{root}`: the live Desktop
+//!   selection `{name,root}`; this server saves only a `{root}`.
 //! - `GET /api/session?machine=<id>&session=<id>`: Server-Sent Events,
 //!   `snapshot` `{messages,state,questions}`, then `record` per Pi record,
 //!   `resolved` `{id}`, and `ended` `{reason}` last.
@@ -818,9 +822,9 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         ("POST", "/api/command") => command(hub, &request),
         ("POST", "/api/answer") => answer(hub, &request),
         ("GET", "/api/browse") => browse(hub, &request),
-        ("GET", "/api/workspaces") => workspaces::catalog(),
-        ("POST", "/api/workspaces/rename") => workspaces::rename(&request),
-        ("POST", "/api/workspaces/create") => workspaces::create(&request),
+        ("GET", "/api/workspaces") => workspaces::catalog(hub.state()),
+        ("POST", "/api/workspaces/rename") => workspaces::rename(hub.state(), &request),
+        ("POST", "/api/workspaces/create") => workspaces::create(hub.state(), &request),
         ("GET", "/api/bots") => bots(hub, &request),
         ("POST", "/api/bot-create") => create_bot(hub, &request),
         ("GET", "/api/bot-assignments") => bot_history(hub, &request),

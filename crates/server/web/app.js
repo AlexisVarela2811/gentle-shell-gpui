@@ -619,7 +619,7 @@ export function inbox(spaces = false) {
     'aria-label': createLabel, title: createLabel, 'aria-describedby': 'spaces-create-status', onclick: () => {
       if (!workspaceCreationHost || workspaceCreation || creation?.body.isConnected) return;
       const from = location.hash;
-      creation = workspaceCreationSheet(() => catalog?.workspaces || [], (result) => {
+      creation = workspaceCreationSheet(() => catalog, (result) => {
         if (result && !left && location.hash === from) {
           history.pushState(null, '', workspaceHref('saved', result.name, result.root));
           route(result);
@@ -757,7 +757,9 @@ export function inbox(spaces = false) {
     leave() { left = true; creation?.close(); stopTick(); } };
 }
 
-function workspaceCreationSheet(saved, changed) {
+function workspaceCreationSheet(catalog, changed) {
+  // Without the desktop app there is no focused folder for a name alone.
+  const folderOnly = () => catalog()?.owner === 'server';
   const inputLabel = ui('workspace_create_name');
   const input = h('input', { type: 'text', autocomplete: 'off', 'aria-label': inputLabel,
     'aria-describedby': 'workspace-create-context', oninput: () => { failure.textContent = ''; refresh(); } });
@@ -808,14 +810,14 @@ function workspaceCreationSheet(saved, changed) {
   let reading = false;
   let readFailed = false;
   refresh();
-  input.focus();
+  if (!pane.contains(browser)) input.focus();
 
   function nameProblem() {
     const name = input.value.trim();
     if (!name || /\p{Cc}/u.test(name)) return 'workspace_create_invalid_name';
     // Match Desktop's eq_ignore_ascii_case, rather than folding Unicode names.
     const fold = (value) => value.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
-    return saved().some((row) => fold(row.name) === fold(name)) ? 'workspace_create_duplicate' : null;
+    return (catalog()?.workspaces || []).some((row) => fold(row.name) === fold(name)) ? 'workspace_create_duplicate' : null;
   }
 
   function showFailure(message) {
@@ -828,6 +830,11 @@ function workspaceCreationSheet(saved, changed) {
     if (!sheet.body.isConnected) return;
     const host = workspaceCreationHost;
     const locked = Boolean(workspaceCreation);
+    nameBack.hidden = folderOnly();
+    if (folderOnly() && host && !locked && !pane.contains(browser)) {
+      browse('');
+      return;
+    }
     if (source && source !== host?.id) {
       // Don't offer a folder from before a disconnect or host change.
       ++browseId;
@@ -902,9 +909,10 @@ function workspaceCreationSheet(saved, changed) {
       if (typeof data?.name !== 'string' || !data.name.trim() || typeof data.root !== 'string' || !data.root.trim()) throw new Error();
       result = { name: data.name, root: data.root };
     } catch (error) {
-      const message = [400, 422].includes(error.status) ? 'workspace_create_invalid'
+      const message = [400, 422].includes(error.status) ? folderOnly() ? 'workspace_folder_invalid' : 'workspace_create_invalid'
         : error.status === 409 ? 'workspace_create_conflict'
-          : [401, 403, 404, 405, 501, 503].includes(error.status) ? 'workspace_create_unavailable' : 'workspace_create_unknown';
+          : error.status === 503 && folderOnly() ? 'workspace_save_failed'
+            : [401, 403, 404, 405, 501, 503].includes(error.status) ? 'workspace_create_unavailable' : 'workspace_create_unknown';
       workspaceCreation = message === 'workspace_create_unknown' ? message : null;
       showFailure(message);
       changed();
@@ -919,13 +927,15 @@ function workspaceCreationSheet(saved, changed) {
 }
 
 const SPACE_COLORS = new Set(['accent', 'info', 'teal', 'success', 'champagne', 'warning', 'danger', 'purple']);
+// The folder sessions of a saved workspace report: its root may be a symlink.
+const workspaceCwd = (row) => typeof row?.cwd === 'string' ? row.cwd : row?.root;
 async function readWorkspaces() {
   const data = await request('api/workspaces').catch(() => null);
   if (!Array.isArray(data?.workspaces)) return { workspaces: [], notice: 'spaces_unavailable' };
   const workspaces = data.workspaces.filter((row) => typeof row?.root === 'string' && row.root.trim() &&
     typeof row.name === 'string' && row.name.trim() && SPACE_COLORS.has(row.color));
   const notice = workspaces.length === data.workspaces.length ? null : workspaces.length ? 'spaces_partial' : 'spaces_unavailable';
-  return { workspaces, notice };
+  return { workspaces, notice, owner: data.owner };
 }
 
 // A connected machine can have an empty placeholder before its first list.
@@ -938,7 +948,7 @@ function spaceGroups(machines, sessions, saved, query) {
   const perMachine = new Map(machines.map((machine) => [machine, new Map()]));
   if (saved.length && !host) perMachine.set(null, new Map());
   const savedPerRoot = new Map();
-  for (const { root } of saved) savedPerRoot.set(root, (savedPerRoot.get(root) || 0) + 1);
+  for (const row of saved) savedPerRoot.set(workspaceCwd(row), (savedPerRoot.get(workspaceCwd(row)) || 0) + 1);
   // Only exact working directories belong to a saved row. Descendants can
   // already be workspaces of their own, and another machine can share a path.
   for (const item of sessions) {
@@ -949,8 +959,9 @@ function spaceGroups(machines, sessions, saved, query) {
   }
   const matches = (text) => text?.toLowerCase().includes(query);
   return [...perMachine].flatMap(([machine, byRoot]) => {
-    const folders = machine === host ? saved.map(({ root, name, color }) => ({
-      root, name, color, items: byRoot.get(root)?.items || [], shared: savedPerRoot.get(root) > 1,
+    const folders = machine === host ? saved.map((row) => ({
+      root: row.root, name: row.name, color: row.color, items: byRoot.get(workspaceCwd(row))?.items || [],
+      shared: savedPerRoot.get(workspaceCwd(row)) > 1,
     })) : [];
     for (const folder of byRoot.values()) {
       if (machine !== host || !savedPerRoot.has(folder.root)) folders.push(folder);
@@ -1050,6 +1061,7 @@ function workspaceDetail(kind, id, root, requested, acknowledgedWorkspace) {
   screen.replaceChildren(detail);
 
   const savedRow = () => saved && catalog?.workspaces.find((row) => row.root === root && row.name === id);
+  const cwd = () => workspaceCwd(savedRow()) ?? root;
   // Only the just-created view can use the acknowledgement while it lacks a complete catalog.
   const confirmedRow = () => saved && acknowledgedWorkspace?.name === id && acknowledgedWorkspace.root === root ? acknowledgedWorkspace : null;
   const online = (m) => !isStale() && m?.status === 'connected';
@@ -1066,7 +1078,7 @@ function workspaceDetail(kind, id, root, requested, acknowledgedWorkspace) {
 
   function canStop(target) {
     const { machine, session } = findSession(target.machine, target.session.id);
-    return sameTarget(target) && online(machine) && session && (session.cwd || '') === root;
+    return sameTarget(target) && online(machine) && session && (session.cwd || '') === cwd();
   }
 
   function focusReturn() {
@@ -1093,7 +1105,7 @@ function workspaceDetail(kind, id, root, requested, acknowledgedWorkspace) {
     if (known || rememberedMachine !== machine?.id) remembered.clear();
     rememberedMachine = machine?.id;
     for (const session of reported) {
-      if ((session.cwd || '') === root) remembered.set(session.id, session);
+      if ((session.cwd || '') === cwd()) remembered.set(session.id, session);
       else remembered.delete(session.id);
     }
     if (!saved && remembered.size) seenFolder = true;
@@ -1425,7 +1437,7 @@ function workspaceDetail(kind, id, root, requested, acknowledgedWorkspace) {
         if (left) return;
         // The rename was confirmed; a failed read must not discard its row or deep link.
         catalog = refreshed.notice === 'spaces_unavailable' ? {
-          ...refreshed,
+          ...refreshed, owner: catalog.owner,
           workspaces: catalog.workspaces.map((known) => known === row ? { ...row, name: newName } : known),
         } : refreshed;
         id = newName;
@@ -1436,7 +1448,8 @@ function workspaceDetail(kind, id, root, requested, acknowledgedWorkspace) {
         const status = err.status;
         const message = [400, 422].includes(status) ? 'workspace_rename_invalid'
           : status === 409 ? 'workspace_rename_conflict'
-            : [404, 405, 501, 503].includes(status) ? 'workspace_rename_unavailable' : 'workspace_rename_unknown';
+            : status === 503 && catalog?.owner === 'server' ? 'workspace_save_failed'
+              : [404, 405, 501, 503].includes(status) ? 'workspace_rename_unavailable' : 'workspace_rename_unknown';
         renameUnknown = message === 'workspace_rename_unknown';
         failure.textContent = ui(message);
         if (!sheet.body.isConnected || renameUnknown) error.textContent = ui(message);

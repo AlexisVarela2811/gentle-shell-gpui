@@ -2421,6 +2421,8 @@
   "phone.ui.workspace_create_unavailable": "Workspace creation is unavailable. Check that a compatible Desktop app is running on the host.",
   "phone.ui.workspace_create_unknown": "Workspace creation couldn’t be confirmed. Check Spaces or Desktop before trying again.",
   "phone.ui.workspace_creating": "Saving the workspace in Desktop…",
+  "phone.ui.workspace_save_failed": "The host couldn’t save its workspaces.",
+  "phone.ui.workspace_folder_invalid": "The host couldn’t use that folder.",
   "phone.ui.workspace_folder_host": "Folders on {machine}",
   "phone.ui.workspace_folder_context": "Choose an existing folder to open its saved workspace or save a new one.",
   "phone.ui.workspace_folder_up": "Up",

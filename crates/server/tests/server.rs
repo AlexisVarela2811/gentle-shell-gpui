@@ -7666,7 +7666,7 @@ fn phone_workspace_catalog_is_ordered_read_only_and_owner_only() {
 
     let expected = (
         200,
-        json!({"workspaces": [
+        json!({"owner": "desktop", "workspaces": [
             {"root": "/synthetic/z", "name": "Zulu alias", "color": "teal"},
             {"root": "/synthetic/a", "name": "Alpha", "color": "info"},
             {"root": "/synthetic/c", "name": "Café", "color": "success"},
@@ -7681,7 +7681,32 @@ fn phone_workspace_catalog_is_ordered_read_only_and_owner_only() {
     assert_eq!(std::fs::read_to_string(&catalog).unwrap(), saved);
 
     std::fs::write(&catalog, r#"{"workspaces":[]}"#).unwrap();
-    assert_eq!(get(route), (200, json!({"workspaces": []})));
+    assert_eq!(
+        get(route),
+        (200, json!({"owner": "desktop", "workspaces": []}))
+    );
+
+    // Sessions report their canonical folder; the saved root stays as it is.
+    let folder = scratch.project().join("linked folder");
+    std::fs::create_dir(&folder).unwrap();
+    let link = scratch.project().join("link");
+    std::os::unix::fs::symlink(&folder, &link).unwrap();
+    std::fs::write(
+        &catalog,
+        json!({"workspaces":[{"root": link, "name": "Linked", "badge": {"color": "teal"}}]})
+            .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        get(route),
+        (
+            200,
+            json!({"owner": "desktop", "workspaces": [{
+                "root": link, "name": "Linked", "color": "teal",
+                "cwd": folder.canonicalize().unwrap()
+            }]})
+        )
+    );
 
     for malformed in [
         r#"{"workspaces": "private""#,
@@ -7695,11 +7720,11 @@ fn phone_workspace_catalog_is_ordered_read_only_and_owner_only() {
         );
         assert_eq!(std::fs::read_to_string(&catalog).unwrap(), malformed);
     }
-    // A missing file differs from an unreadable location; neither is an empty catalog.
+    // A missing file is a host without the app; an unreadable one is not.
     std::fs::rename(&catalog, desktop.join("saved-fixture.json")).unwrap();
     assert_eq!(
         get(route),
-        (404, json!({"error": "workspace catalog is unavailable"}))
+        (200, json!({"owner": "server", "workspaces": []}))
     );
     assert!(!catalog.exists());
     std::fs::create_dir(&catalog).unwrap();
@@ -7882,6 +7907,7 @@ fn phone_workspace_rename_requires_the_owner_and_sends_one_guarded_request() {
         "record exists, but connect failed before sending"
     );
     assert_eq!(std::fs::read_to_string(&catalog).unwrap(), saved);
+    assert!(!scratch.0.join("state/workspaces.json").exists());
 }
 
 #[test]
@@ -8062,7 +8088,10 @@ fn phone_workspace_create_uses_one_typed_host_request_and_returns_the_selected_w
     assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     drop(listener);
     assert_eq!(create(&name), unavailable);
+    let folder = json!({"root": scratch.project()});
+    assert_eq!(create(&folder), unavailable, "a closed app stays the owner");
     assert_eq!(std::fs::read_to_string(&catalog).unwrap(), saved);
+    assert!(!scratch.0.join("state/workspaces.json").exists());
 }
 
 #[test]
@@ -8110,7 +8139,7 @@ fn phone_workspace_catalog_and_writes_do_not_reach_the_default_desktop_with_an_i
     assert_eq!((web.on, web.error), (true, None));
     assert_eq!(
         http((port, &web.prefix), "GET", "/api/workspaces", None, None),
-        (404, json!({"error": "workspace catalog is unavailable"}))
+        (200, json!({"owner": "server", "workspaces": []}))
     );
     assert_eq!(
         http(
@@ -8121,8 +8150,8 @@ fn phone_workspace_catalog_and_writes_do_not_reach_the_default_desktop_with_an_i
             Some(&json!({"name":"Private", "root":"/synthetic/private", "newName":"Other"})),
         ),
         (
-            503,
-            json!({"error":"Desktop is unavailable for workspace rename"})
+            409,
+            json!({"error":"workspace rename conflicts with the saved workspaces"})
         )
     );
     assert_eq!(
@@ -8134,8 +8163,8 @@ fn phone_workspace_catalog_and_writes_do_not_reach_the_default_desktop_with_an_i
             Some(&json!({"name":"Other"})),
         ),
         (
-            503,
-            json!({"error":"Desktop is unavailable for workspace creation"})
+            409,
+            json!({"error":"without the desktop app a workspace needs a folder"})
         )
     );
     assert_eq!(
@@ -8143,6 +8172,206 @@ fn phone_workspace_catalog_and_writes_do_not_reach_the_default_desktop_with_an_i
         std::io::ErrorKind::WouldBlock
     );
     assert_eq!(std::fs::read_to_string(catalog).unwrap(), fixture);
+}
+
+/// Phone access on a host whose desktop data folder, `desktop`, has no
+/// saved workspaces, for `--web-local` requests.
+fn headless_host(scratch: &Scratch, desktop: &Path) -> (u16, String) {
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .env("GENTLE_SHELL_GPUI_DATA_DIR", desktop)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.on, web.error), (true, None));
+    (port, web.prefix)
+}
+
+#[test]
+fn phone_workspaces_on_a_host_without_the_app_are_kept_by_the_server() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let scratch = Scratch::new("whead");
+    let project = scratch.project().canonicalize().unwrap();
+    let desktop = project.join("no-app");
+    let state = scratch.0.join("state");
+    let catalog = state.join("workspaces.json");
+    let (port, prefix) = headless_host(&scratch, &desktop);
+    let list = || http((port, &prefix), "GET", "/api/workspaces", None, None);
+    let post = |action: &str, body: Value| {
+        let target = format!("/api/workspaces/{action}");
+        http((port, &prefix), "POST", &target, None, Some(&body))
+    };
+    assert_eq!(list(), (200, json!({"owner": "server", "workspaces": []})));
+
+    // Only an existing absolute folder can be saved.
+    let shop = project.join("Shop");
+    let other = project.join("other/shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let file = project.join("file");
+    std::fs::write(&file, "").unwrap();
+    for root in [
+        json!("relative"),
+        json!(project.join("missing")),
+        json!(file),
+    ] {
+        assert_eq!(
+            post("create", json!({"root": root})),
+            (400, json!({"error": "invalid workspace creation"}))
+        );
+    }
+    assert_eq!(
+        post("create", json!({"name": "Shop"})),
+        (
+            409,
+            json!({"error": "without the desktop app a workspace needs a folder"})
+        )
+    );
+    assert!(!catalog.exists(), "nothing refused is saved");
+
+    let link = project.join("link");
+    std::os::unix::fs::symlink(&shop, &link).unwrap();
+    let saved = (200, json!({"name": "Shop", "root": shop}));
+    assert_eq!(post("create", json!({"root": link})), saved);
+    let mode = std::fs::metadata(&catalog).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let once = std::fs::read(&catalog).unwrap();
+    assert_eq!(post("create", json!({"root": shop})), saved);
+    assert_eq!(std::fs::read(&catalog).unwrap(), once);
+    assert_eq!(
+        post("create", json!({"root": other})),
+        (200, json!({"name": "shop 2", "root": other}))
+    );
+    let rows = || {
+        let (status, body) = list();
+        assert_eq!((status, &body["owner"]), (200, &json!("server")));
+        let rows = body["workspaces"].as_array().unwrap().clone();
+        assert!(rows.iter().all(|row| row["color"].is_string()), "{rows:?}");
+        rows.iter()
+            .map(|row| json!([row["name"], row["root"]]))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(), [json!(["Shop", shop]), json!(["shop 2", other])]);
+
+    let rename = |name: &str, root: &Path, new: &str| {
+        post(
+            "rename",
+            json!({"name": name, "root": root, "newName": new}),
+        )
+    };
+    let before = std::fs::read(&catalog).unwrap();
+    for invalid in ["", " Store", "Sto\nre"] {
+        assert_eq!(
+            rename("Shop", &shop, invalid),
+            (400, json!({"error": "invalid workspace rename"}))
+        );
+    }
+    for (name, root, new) in [
+        ("shop", &shop, "Store"),
+        ("Shop", &other, "Store"),
+        ("Shop", &link, "Store"),
+        ("Shop", &shop, "SHOP 2"),
+    ] {
+        assert_eq!(
+            rename(name, root, new),
+            (
+                409,
+                json!({"error": "workspace rename conflicts with the saved workspaces"})
+            )
+        );
+    }
+    assert_eq!(std::fs::read(&catalog).unwrap(), before);
+    assert_eq!(rename("Shop", &shop, "SHOP"), (200, json!({"ok": true})));
+    assert_eq!(rename("SHOP", &shop, "Store"), (200, json!({"ok": true})));
+    assert_eq!(rows(), [json!(["Store", shop]), json!(["shop 2", other])]);
+
+    // A save that fails is said, and leaves what was saved.
+    let kept = std::fs::read(&catalog).unwrap();
+    let unavailable = (503, json!({"error": "workspace catalog is unavailable"}));
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let refused = [
+        post("create", json!({"root": project})),
+        rename("Store", &shop, "Lost"),
+    ];
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(refused, [unavailable.clone(), unavailable]);
+    assert_eq!(std::fs::read(&catalog).unwrap(), kept);
+
+    // The app, once it keeps workspaces here, is their only owner.
+    std::fs::create_dir(&desktop).unwrap();
+    let app = desktop.join("workspaces.json");
+    for (text, status) in [(r#"{"workspaces":[]}"#, 200), (r#"{"workspaces":"#, 503)] {
+        std::fs::write(&app, text).unwrap();
+        let (listed, body) = list();
+        assert_eq!(listed, status);
+        if status == 200 {
+            assert_eq!(body, json!({"owner": "desktop", "workspaces": []}));
+        }
+        assert_eq!(post("create", json!({"root": project})).0, 503);
+        assert_eq!(rename("Store", &shop, "Lost").0, 503);
+        assert_eq!(std::fs::read_to_string(&app).unwrap(), text);
+        assert_eq!(std::fs::read(&catalog).unwrap(), kept);
+    }
+}
+
+#[test]
+fn a_corrupt_server_workspace_catalog_is_refused_and_never_replaced() {
+    let scratch = Scratch::new("wbad");
+    let project = scratch.project().canonicalize().unwrap();
+    let (port, prefix) = headless_host(&scratch, &project.join("no-app"));
+    let catalog = scratch.0.join("state/workspaces.json");
+    for text in ["{", "{}", r#"{"workspaces":[{"name":"Shop"}]}"#] {
+        std::fs::write(&catalog, text).unwrap();
+        for (method, target, body) in [
+            ("GET", "/api/workspaces", None),
+            (
+                "POST",
+                "/api/workspaces/create",
+                Some(json!({"root": project})),
+            ),
+            (
+                "POST",
+                "/api/workspaces/rename",
+                Some(json!({"name": "Shop", "root": project, "newName": "Store"})),
+            ),
+        ] {
+            assert_eq!(
+                http((port, &prefix), method, target, None, body.as_ref()),
+                (503, json!({"error": "workspace catalog is unavailable"})),
+                "{method} {target} with {text}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&catalog).unwrap(), text);
+    }
+}
+
+#[test]
+fn workspaces_created_at_once_on_a_host_without_the_app_are_all_kept() {
+    let scratch = Scratch::new("wmany");
+    let project = scratch.project().canonicalize().unwrap();
+    let (port, prefix) = headless_host(&scratch, &project.join("no-app"));
+    let phone = (port, prefix.as_str());
+    std::thread::scope(|scope| {
+        for n in 0..12 {
+            let root = project.join(format!("p{n}"));
+            std::fs::create_dir(&root).unwrap();
+            scope.spawn(move || {
+                let body = json!({"root": root});
+                let target = "/api/workspaces/create";
+                let (status, _) = http(phone, "POST", target, None, Some(&body));
+                assert_eq!(status, 200);
+            });
+        }
+    });
+    let (_, body) = http(phone, "GET", "/api/workspaces", None, None);
+    assert_eq!(body["workspaces"].as_array().unwrap().len(), 12);
 }
 
 /// Through `tailscale serve`, only this machine's owner in Tailscale gets

@@ -2421,6 +2421,8 @@
   "phone.ui.workspace_create_unavailable": "No se puede crear el espacio. Comprueba que haya una versión compatible de la aplicación de escritorio abierta en el equipo anfitrión.",
   "phone.ui.workspace_create_unknown": "No se pudo confirmar la creación. Revisa Espacios o la aplicación de escritorio antes de intentarlo de nuevo.",
   "phone.ui.workspace_creating": "Guardando el espacio en la aplicación de escritorio…",
+  "phone.ui.workspace_save_failed": "El equipo anfitrión no pudo guardar sus espacios.",
+  "phone.ui.workspace_folder_invalid": "El equipo anfitrión no pudo usar esa carpeta.",
   "phone.ui.workspace_folder_host": "Carpetas en {machine}",
   "phone.ui.workspace_folder_context": "Elige una carpeta existente para abrir su espacio guardado o guardar uno nuevo.",
   "phone.ui.workspace_folder_up": "Subir",

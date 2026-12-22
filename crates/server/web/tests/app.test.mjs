@@ -2454,6 +2454,40 @@ test('same-root aliases open their exact host agents inline, and the index total
   assert.ok(!buttonNamed(root, 'Add agent').disabled);
 });
 
+test('a workspace saved through a symlink counts, lists and keeps the sessions of its real folder', async (t) => {
+  const saved = [
+    { root: '/link/shop', cwd: '/real/shop', name: 'Shop', color: 'teal' },
+    { root: '/real/shop', name: 'Same folder', color: 'info' },
+  ];
+  const writes = [];
+  const { root, sources, go, follow } = await phoneViews(t, 'en-x-symlink', (path, options) => {
+    if (path === 'api/workspaces') return answer({ workspaces: saved });
+    assert.equal(path, 'api/open');
+    writes.push(JSON.parse(options.body));
+    return answer({ session: 'added' });
+  });
+  const live = { id: 'live', cwd: '/real/shop', title: 'Draft memo', state: 'idle' };
+  const host = (sessions) => studio(sessions, { sessionsKnown: true });
+  sources[0].fire('machines', [host([live])]);
+  go('#/spaces');
+  await nextTurn();
+  assert.deepEqual(spaceRows(root).map(({ name, path, count }) => [name, path, count]),
+    [['Shop', '/link/shop', '1'], ['Same folder', '/real/shop', '1']]);
+  assert.equal(summaryOf(root), '2 spaces · 1 session');
+  await follow(workspaceLink(root, 'Shop'));
+  await nextTurn();
+  assert.deepEqual(agentNames(root), ['Draft memo']);
+  await agentActions(root, 'Draft memo').click();
+  assert.equal(workspaceItem(root, 'Stop agent…').getAttribute('aria-disabled'), null);
+  await workspaceMenu(root).fire('keydown', { key: 'Escape' });
+  await chooseWorkspaceAgent(root);
+  assert.deepEqual(writes, [{ machine: 'm', cwd: '/link/shop' }]);
+  await nextTurn();
+  assert.equal(agentLinks(root).length, 2);
+  sources[0].fire('machines', [host([live, { ...live, id: 'added', title: 'Added agent' }])]);
+  assert.deepEqual(agentNames(root).sort(), ['Added agent', 'Draft memo']);
+});
+
 test('Spaces keeps sessions while the saved catalog is pending or incomplete and never displays server error details', async (t) => {
   let finish;
   const pending = new Promise((resolve) => { finish = resolve; });
@@ -2665,6 +2699,58 @@ test('Espacios browses only host folders and opens the actual existing alias wit
   assert.deepEqual(routeParts(location.hash), ['spaces', 'saved', selected.name, `@${selected.root}`]);
   assert.equal(textOf(byTag(root, 'H1')[0]), selected.name);
   assert.equal(sources.length, 1);
+});
+
+test('without the desktop app New workspace goes straight to the host folders and says what the server refused', async (t) => {
+  const writes = [];
+  const outcomes = [answer({ error: 'private detail' }, 400), answer({ error: 'private detail' }, 503),
+    answer({ name: 'project', root: '/host/project' })];
+  let finishCatalog;
+  const pendingCatalog = new Promise((resolve) => { finishCatalog = resolve; });
+  let reads = 0;
+  const { root, appEl, sources, go } = await phoneViews(t, 'en-x-create-headless', (path, options) => {
+    if (path === 'api/workspaces') return reads++ ? pendingCatalog : answer({ owner: 'server', workspaces: [] });
+    if (path.startsWith('api/browse?')) return answer({ path: '/host/project', entries: [] });
+    writes.push([path, JSON.parse(options.body)]);
+    return outcomes.shift();
+  });
+  sources[0].fire('machines', [studio([], { sessionsKnown: true })]);
+  go('#/spaces');
+  await nextTurn();
+  await buttonNamed(root, 'New workspace').click();
+  await nextTurn();
+  const dialog = workspaceCreationDialog(appEl);
+  assert.deepEqual(byTag(dialog, 'INPUT'), [], 'a name alone cannot be saved there');
+  assert.ok(!buttonNamed(dialog, 'Back to workspace name') || buttonNamed(dialog, 'Back to workspace name').hidden);
+  assert.match(dialog.textContent, /\/host\/project/);
+  assert.equal(document.activeElement.textContent, 'Folders on studio');
+  const choose = buttonNamed(dialog, 'Use this folder');
+  for (const message of ['The host couldn’t use that folder.', 'The host couldn’t save its workspaces.']) {
+    await choose.click();
+    assert.equal(workspaceCreationError(dialog), message);
+  }
+  await choose.click();
+  assert.deepEqual(writes, Array.from({ length: 3 }, () => ['api/workspaces/create', { root: '/host/project' }]));
+  assert.deepEqual(routeParts(location.hash), ['spaces', 'saved', 'project', '@/host/project']);
+  finishCatalog(answer({ owner: 'server', workspaces: [] }));
+  await nextTurn();
+});
+
+test('a catalog that arrives with the sheet open moves it to the host folders', async (t) => {
+  let finish;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  const { root, appEl, sources, go } = await phoneViews(t, 'en-x-create-late-owner', (path) =>
+    path === 'api/workspaces' ? pending : answer({ path: '/host', entries: [] }));
+  sources[0].fire('machines', [studio([], { sessionsKnown: true })]);
+  go('#/spaces');
+  await buttonNamed(root, 'New workspace').click();
+  const dialog = workspaceCreationDialog(appEl);
+  assert.equal(byTag(dialog, 'INPUT').length, 1);
+  finish(answer({ owner: 'server', workspaces: [] }));
+  await nextTurn();
+  await nextTurn();
+  assert.deepEqual(byTag(dialog, 'INPUT'), []);
+  assert.equal(buttonNamed(dialog, 'Use this folder').disabled, false);
 });
 
 test('Spaces refuses offline and stale actions and distinguishes rejected from uncertain creation', async (t) => {
@@ -3210,6 +3296,21 @@ test('a confirmed rename keeps its workspace and selection when the catalog refr
     ['api/workspaces/rename', 'POST', { name: row.name, root: row.root, newName }],
     ['api/workspaces', 'GET', undefined],
   ], 'neither the confirmed rename nor the failed catalog read is retried');
+});
+
+test('without the desktop app a rename that was not saved does not blame Desktop', async (t) => {
+  const env = await phoneViews(t, 'en-x-rename-headless', (path) => path === 'api/workspaces'
+    ? answer({ owner: 'server', workspaces: [{ name: 'Shop', root: '/host/shop', color: 'teal' }] })
+    : answer({ error: 'private detail' }, 503));
+  env.sources[0].fire('machines', [studio([], { sessionsKnown: true })]);
+  env.go('#/spaces');
+  await nextTurn();
+  await env.follow(workspaceLink(env.root, 'Shop'));
+  await nextTurn();
+  const form = await fillWorkspaceRename(env, 'Store');
+  await form.fire('submit');
+  const alert = byTag(env.appEl, 'P').find((p) => p.getAttribute('role') === 'alert' && p.textContent);
+  assert.equal(alert?.textContent, 'The host couldn’t save its workspaces.');
 });
 
 test('rename distinguishes invalid names, conflicts, unavailable Desktop and unknown outcomes', async (t) => {
