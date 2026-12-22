@@ -17,6 +17,8 @@ use gentle_core::theme::{
     parse_pi_theme, pick_default,
 };
 
+use pi_rpc::remote::relay::THEME_NAME_LIMIT;
+
 use crate::scene::{self, Scene};
 
 type Theme = gentle_core::theme::Theme<Scene>;
@@ -177,8 +179,10 @@ pub fn presets() -> serde_json::Value {
 
 fn vars_of(theme: &Theme) -> serde_json::Value {
     let hex = |color: u32| format!("#{color:06x}");
+    // No longer than another host takes it (`relay::parse_theme`).
+    let name = &theme.name[..theme.name.floor_char_boundary(THEME_NAME_LIMIT)];
     let mut vars = serde_json::json!({
-        "name": theme.name.clone(),
+        "name": name,
         "light": theme.light,
         "vars": {
             "bg": hex(theme.bg),
@@ -424,6 +428,16 @@ mod tests {
         assert_eq!(worn(json!({"scene": "koi-pond.js.js"})), None);
         let _ = std::fs::remove_dir_all(app);
         let _ = std::fs::remove_dir_all(agent);
+    }
+
+    #[test]
+    fn a_theme_with_a_long_name_still_reaches_other_machines() {
+        use pi_rpc::remote::relay;
+        let mut theme = resolve(None, Path::new("/nowhere"), None);
+        theme.name = format!("{}é", "n".repeat(relay::THEME_NAME_LIMIT - 1));
+        let read = relay::parse_theme(&relay::theme_answer("t", Some(vars_of(&theme))));
+        let read = read.flatten().expect("its colors are taken");
+        assert_eq!(read["name"], "n".repeat(relay::THEME_NAME_LIMIT - 1));
     }
 
     #[test]

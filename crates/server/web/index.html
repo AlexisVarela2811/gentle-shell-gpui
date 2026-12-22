@@ -103,21 +103,26 @@ var gentleTheme = (function () {
   }
   apply();
 
+  // The last request to the host and to a machine: an answer to one before
+  // comes too late, as does a machine's once another theme is chosen.
+  var last = { host: 0, machine: 0 };
   function choose(theme) {
+    last.machine++;
     choice = theme;
     keep(CHOICE, choice);
     apply();
   }
   // Asks `path` for a theme; without a whole one, what is kept stays.
-  function ask(path, take) {
+  function ask(from, path, take) {
+    var asked = ++last[from];
     fetch(path).then(function (response) { return response.ok ? response.json() : null; }).then(function (answer) {
-      if (!clean(answer)) return;
+      if (asked !== last[from] || !clean(answer)) return;
       take(answer);
       if (look.refreshed) look.refreshed();
     }).catch(function () {});
   }
   function askHost() {
-    ask('api/theme', function (answer) {
+    ask('host', 'api/theme', function (answer) {
       host = hosted(answer);
       keep(HOST, host);
       apply();
@@ -125,8 +130,7 @@ var gentleTheme = (function () {
   }
   function askMachine() {
     var id = choice.id;
-    ask('api/theme?machine=' + encodeURIComponent(id), function (theme) {
-      if (!choice || choice.id !== id) return; // another was chosen meanwhile
+    ask('machine', 'api/theme?machine=' + encodeURIComponent(id), function (theme) {
       choose(chosen(Object.assign({}, theme, { kind: 'machine', id: id, machine: choice.machine })));
     });
   }

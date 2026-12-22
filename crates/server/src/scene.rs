@@ -100,14 +100,18 @@ pub fn parse(
     dir: Option<&Path>,
     resolve: &dyn Fn(&Value) -> Option<u32>,
 ) -> Option<Scene> {
-    let background = theme.get("background")?;
+    // What it doesn't say may be at the theme's top level.
+    let background = theme.get("background").unwrap_or(&Value::Null);
     if ["sceneCode", "layers", "image", "video"]
         .iter()
         .any(|key| background.get(key).is_some())
     {
         return None;
     }
-    let written = background.get("scene")?.as_str()?;
+    let written = background
+        .get("scene")
+        .and_then(Value::as_str)
+        .or_else(|| theme.get("wallpaper")?.as_str())?;
     let name = shipped(written.trim_end_matches(".js"))?;
     // A file of that name beside the theme is the one the app runs.
     let file = if written.ends_with(".js") {
@@ -121,10 +125,17 @@ pub fn parse(
     let mut sky: Vec<u32> = match background.get("sky") {
         Some(Value::Array(colors)) => colors.iter().filter_map(resolve).collect(),
         Some(Value::String(css)) => hex_colors(css),
-        _ => Vec::new(),
+        _ => theme
+            .pointer("/vars/wall-sky")
+            .and_then(Value::as_str)
+            .map(hex_colors)
+            .unwrap_or_default(),
     };
     sky.truncate(THEME_SKY_LIMIT);
-    let number = |key: &str| background.get(key).and_then(Value::as_f64);
+    let number = |key: &str| {
+        let field = background.get(key).or_else(|| theme.get(key));
+        field.and_then(Value::as_f64)
+    };
     Some(Scene {
         name,
         sky,
@@ -136,6 +147,26 @@ pub fn parse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scene_is_read_from_the_top_of_the_theme_too_as_the_app_does() {
+        let read = |theme: Value| parse(&theme, None, &|_| None).map(|scene| scene.data());
+        assert_eq!(
+            read(json!({"wallpaper": "aurora", "speed": 0, "veil": 1, "vars":
+                {"wall-sky": "linear-gradient(#010203, #040506)"}})),
+            Some(json!({"name": "aurora", "sky": ["#010203", "#040506"],
+                "speed": 0.0, "veil": 1.0}))
+        );
+        // What the background says comes first.
+        assert_eq!(
+            read(json!({"wallpaper": "aurora", "speed": 0, "veil": 1,
+                "vars": {"wall-sky": "#010203"},
+                "background": {"scene": "petals", "sky": "#0a0b0c", "speed": 2, "veil": 0.5}})),
+            Some(json!({"name": "petals", "sky": ["#0a0b0c"], "speed": 2.0, "veil": 0.5}))
+        );
+        assert_eq!(read(json!({"wallpaper": "mine"})), None);
+        assert_eq!(read(json!({})), None);
+    }
 
     #[test]
     fn every_scene_the_app_ships_is_embedded_unmodified_with_its_license() {

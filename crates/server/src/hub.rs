@@ -1040,7 +1040,7 @@ impl Hub {
             .send(&message)
             .map_err(|_| Failure::Unreachable("the machine did not answer".into()))?;
         let after = self.next("browse");
-        viewer.ask(&after, &wire::browse(&after, ""))?;
+        let answered = viewer.ask(&after, &wire::browse(&after, ""));
         if let Ok(error) = refused.try_recv() {
             return Err(refusal(&error));
         }
@@ -1048,7 +1048,17 @@ impl Hub {
             .records
             .try_iter()
             .find_map(|message| message["error"].as_str().map(str::to_string));
-        failed.map_or(Ok(()), |why| Err(Failure::Refused(why)))
+        if let Some(why) = failed {
+            return Err(Failure::Refused(why));
+        }
+        // It may have restarted all the same, or failed to in a record missed.
+        if answered.is_err() || watching.fell_behind() {
+            return Err(Failure::Unreachable(
+                "the machine did not confirm the restart; check the session before trying again"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Answer `session`'s question `id` on `machine` with `answer`'s

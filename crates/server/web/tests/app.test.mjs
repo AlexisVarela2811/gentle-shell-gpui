@@ -4834,6 +4834,27 @@ test('choosing to follow the host shows its last theme at once and asks for the 
   assert.equal(env.bg(), '#fafafa', 'offline, the last one stays');
 });
 
+test('a theme asked for earlier never replaces one that arrived later', async () => {
+  for (const choice of [undefined, beeChoice(palette('Old', '#101010'))]) {
+    const waiting = [];
+    const env = themed(choice ? { choice } : {}, (path) => (choice && path === 'api/theme' ? Promise.reject(new Error('offline')) : new Promise((done) => waiting.push(done))));
+    await env.show('visible');
+    assert.equal(waiting.length, 2);
+    waiting[1](answer(palette('New', '#222222')));
+    await settle();
+    waiting[0](answer(palette('Late', '#333333')));
+    await settle();
+    assert.equal(env.bg(), '#222222');
+    if (!choice) continue;
+    // Settings read it meanwhile.
+    await env.show('visible');
+    env.theme.choose('machine', palette('Newest', '#444444'), { id: BEE, name: 'bee' });
+    waiting[2](answer(palette('Late', '#333333')));
+    await settle();
+    assert.equal(env.bg(), '#444444');
+  }
+});
+
 test('nothing of a theme stays when the page goes back to a host that never answered', async () => {
   const env = themed({ choice: { kind: 'preset', ...palette('Day', '#ffffff', true) } });
   await settle();

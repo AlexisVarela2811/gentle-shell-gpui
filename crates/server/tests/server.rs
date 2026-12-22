@@ -5192,6 +5192,25 @@ fn phone_access_does_not_take_a_close_for_the_restart() {
     );
 }
 
+/// More of the session's events than the phone keeps can hide why the new
+/// agent did not start: that is not told as a success.
+#[test]
+fn phone_access_does_not_confirm_a_restart_whose_outcome_it_missed() {
+    let scratch = Scratch::new("webmissed");
+    assert_eq!(
+        restart_over_ssh(
+            &scratch,
+            r#""restartIfIdle":true"#,
+            r#"i=0; while [ $i -lt 300 ]; do printf '{"type":"event","session":"s1","record":{"type":"tick"}}\n'; i=$((i+1)); done
+      printf '{"type":"detached","session":"s1","reason":"restarted","error":"no agent"}\n'"#,
+        ),
+        (
+            502,
+            json!({"error": "the machine did not confirm the restart; check the session before trying again"})
+        )
+    );
+}
+
 /// A machine whose server doesn't say it knows `ifIdle` would restart a
 /// working session: it is never asked, and the phone is told to update it.
 #[test]
