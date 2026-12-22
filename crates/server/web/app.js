@@ -1,7 +1,8 @@
 // Gentle Shell on the phone: the host's sessions across every machine, by
 // state; a session's conversation; and new sessions. It speaks the host
 // server's HTTP API: Server-Sent Events in (api/events, api/session) and JSON
-// POSTs out (api/command, api/answer, api/open, api/bot-create), plus api/browse.
+// POSTs out (api/command, api/answer, api/open, api/restart, api/bot-create),
+// plus api/browse.
 // Agent text is untrusted: it only ever reaches the page as text nodes.
 
 import { h, append, icon, s } from './dom.js';
@@ -195,6 +196,7 @@ function stream(url, handlers, onLink) {
   open();
   return {
     revive,
+    reopen: open,
     close() {
       stopped = true;
       clearTimeout(timer);
@@ -283,7 +285,8 @@ async function request(url, body) {
     // An empty or non-JSON body; the status says the rest.
   }
   if (!response.ok || data?.success === false || data?.error || data?.type === 'error') {
-    const error = new Error(data?.error || data?.message || `${hostName()} answered ${response.status} ${response.statusText}`.trim());
+    // An extension's refusal is an object, the host's a text.
+    const error = new Error(data?.error?.message || data?.error?.code || data?.error || data?.message || `${hostName()} answered ${response.status} ${response.statusText}`.trim());
     error.status = response.status;
     error.refused = response.ok && typeof data?.error === 'string';
     throw error;
@@ -1460,6 +1463,9 @@ export function conversation(machineId, sessionId) {
   Object.assign(c, {
     linked: true,
     sending: false,
+    reloading: false, // `/reload` is restarting its agent
+    switching: false, // `/resume` asked for another conversation
+    replaced: false, // and the one on screen may not be the session's any more
     refusals: 0, // the host refused the stream this many times in a row
     gone: false, // and lists no such session
     asked: null, // the questions as last drawn
@@ -1847,7 +1853,7 @@ export function conversation(machineId, sessionId) {
       act.dataset.mode = mode;
       act.replaceChildren(...(mode === 'stop' ? [icon('stop', 'fill')] : [icon('up')]));
     }
-    act.disabled = mode === 'send' && (blocked || c.sending);
+    act.disabled = mode === 'send' && (blocked || c.sending || c.switching || c.replaced);
     act.classList.toggle('idle', mode === 'send' && empty);
     act.setAttribute('aria-label', mode === 'stop' ? 'Stop the agent' : working ? 'Send to the running agent' : 'Send');
   }
@@ -1924,7 +1930,10 @@ export function conversation(machineId, sessionId) {
 
   async function send() {
     const text = input.value.trim();
-    if ((!text && !images.length) || c.sending || input.disabled) return;
+    if ((!text && !images.length) || c.sending || c.switching || c.replaced || input.disabled) return;
+    // Alone, as on the desktop; with anything more it is a message.
+    if (!images.length && text === '/resume') return showResume();
+    if (!images.length && text === '/reload') return reload();
     const steer = isWorking();
     c.sending = true;
     sendError.textContent = '';
@@ -1954,6 +1963,129 @@ export function conversation(machineId, sessionId) {
       stopError.textContent = `Couldn't stop it: ${error.message}`;
     }
     drawAct();
+  }
+
+  // Clear the composer of the command it ran, unless it was edited since.
+  function ran(name) {
+    if (input.value.trim() === name) input.value = '';
+    grow();
+  }
+
+  // `/reload`: the session's agent starts again as it was. Its old stream ends
+  // on the way, which is not the session's end.
+  async function reload() {
+    sendError.textContent = '';
+    if (isWorking()) {
+      sendError.textContent = ui('busy');
+      return;
+    }
+    c.sending = true;
+    c.reloading = true;
+    drawChrome();
+    try {
+      await request('api/restart', { machine: machineId, session: sessionId });
+      ran('/reload');
+      live.reopen();
+    } catch (error) {
+      sendError.textContent = ui('reload_failed', { error: error.message });
+    }
+    c.sending = false;
+    c.reloading = false;
+    drawChrome();
+  }
+
+  // `/resume`: the past conversations of the session's folder, newest first,
+  // as its Gentle Shell lists them; the one chosen replaces this one.
+  async function showResume() {
+    sendError.textContent = '';
+    const sheet = openSheet(ui('resume_title'), []);
+    const list = h('ul', { class: 'opts' });
+    const note = h('p', { class: 'loading', role: 'status' });
+    const problem = h('p', { class: 'err', role: 'alert' });
+    const older = h('button', { class: 'btn sec', type: 'button', hidden: true, onclick: () => load() }, ui('resume_older'));
+    append(sheet.body, [problem, list, note, older]);
+    // Above the list, and in view however far down the reader is.
+    const fail = (text) => {
+      problem.textContent = text;
+      problem.scrollIntoView?.({ block: 'nearest' });
+    };
+    let cursor = null;
+    const entries = [];
+    // Only a fresh snapshot shows the conversation the session has now, and
+    // nothing is sent to it before.
+    const replaced = () => {
+      c.replaced = true;
+      live.reopen();
+    };
+
+    async function choose(entry) {
+      if (c.switching) return;
+      problem.textContent = '';
+      if (!entry.current) {
+        if (isWorking()) {
+          fail(ui('busy'));
+          return;
+        }
+        c.switching = true;
+        drawChrome();
+        try {
+          const result = await ask('switch_session', { scope: 'project', id: entry.id });
+          if (result?.cancelled) {
+            fail(ui('resume_cancelled'));
+            return;
+          }
+          if (result?.changed) {
+            expanded.clear();
+            replaced();
+          }
+        } catch (error) {
+          fail(ui('resume_failed', { error: error.message }));
+          // Not refused but unanswered: it may have switched all the same, so
+          // none of them is known to be the current one.
+          if (error.status !== 200) {
+            replaced();
+            for (const known of entries) known.current = false;
+            list.replaceChildren(...entries.map(row));
+          }
+          return;
+        } finally {
+          c.switching = false;
+          drawChrome();
+        }
+      }
+      ran('/resume');
+      drawChrome();
+      sheet.close();
+    }
+
+    const row = (entry) => h('li', {}, h('button', {
+      class: `opt compact${entry.current ? ' on' : ''}`, type: 'button', 'aria-current': entry.current ? 'true' : null,
+      onclick: () => choose(entry),
+    }, h('span', { class: 'ol' }, h('b', {}, entry.name || entry.firstMessage),
+      h('span', { class: 'd' }, [entry.current ? ui('resume_current') : '', ago(entry.modified),
+        entry.messageCount != null ? ui('resume_messages', { n: entry.messageCount }) : ''].filter(Boolean).join(' · '))),
+    entry.current ? icon('check', 'go') : null));
+
+    async function load() {
+      older.hidden = true;
+      problem.textContent = '';
+      note.hidden = false;
+      note.replaceChildren(icon('spin', 'spin'), ui('resume_loading'));
+      try {
+        const page = await ask('list_sessions', cursor ? { scope: 'project', cursor } : { scope: 'project' });
+        cursor = page?.nextCursor || null;
+        const found = page?.sessions || [];
+        entries.push(...found);
+        list.append(...found.map(row));
+        note.hidden = list.childNodes.length > 0;
+        note.replaceChildren(ui('resume_empty'));
+      } catch (error) {
+        note.hidden = true;
+        fail(ui('resume_list_failed', { error: error.message }));
+      }
+      older.hidden = !cursor;
+    }
+    await load();
   }
 
   // -- closing
@@ -2396,6 +2528,7 @@ export function conversation(machineId, sessionId) {
     `api/session?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}`,
     {
       snapshot(snap) {
+        c.replaced = false;
         loadSnapshot(snap);
         schedule();
         refreshAll();
@@ -2412,8 +2545,11 @@ export function conversation(machineId, sessionId) {
         drawChrome();
       },
       ended(data) {
+        // The browser reconnects by itself if the restart then fails.
+        if (c.reloading) return;
         c.ended = data?.reason || true;
         c.working = false;
+        c.replaced = false;
         live.close();
         c.linked = true;
         showBanner();
@@ -2430,6 +2566,11 @@ export function conversation(machineId, sessionId) {
     (up, refusals) => {
       c.linked = up;
       c.refusals = refusals;
+      // Refused, no snapshot is on its way; a dropped one the browser retries.
+      if (refusals && c.replaced) {
+        c.replaced = false;
+        drawChrome();
+      }
       showBanner();
       checkGone();
     },

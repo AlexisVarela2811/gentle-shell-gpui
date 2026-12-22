@@ -4819,6 +4819,374 @@ fn the_tailnet_listener_lets_in_the_machine_owner_only() {
     );
 }
 
+/// A client over the tailnet (the phone's host, for this machine) starts a
+/// session again as it was, resuming its own conversation, and chooses
+/// neither another conversation nor how the agent starts.
+#[test]
+fn a_tailnet_client_restarts_a_session_only_with_its_own_conversation() {
+    let scratch = Scratch::new("tailre");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    tailnet_caller(&scratch, 7);
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--tailnet={port}"))
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let (owner, greeted) = dial_tailnet(port).unwrap();
+    assert!(greeted.unwrap().is_some());
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let cwd = project.to_str().unwrap();
+    owner.send(&relay::open("o1", cwd)).unwrap();
+    let session = next(&owner, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    owner.send(&relay::attach(&session)).unwrap();
+    next(&owner, "snapshot");
+
+    let own = project.join("conversation.jsonl");
+    let own = own.to_str().unwrap();
+    let launch = relay::Launch::default();
+    for refused in [
+        relay::restart(&session, cwd, None, Some("/elsewhere/other.jsonl")),
+        relay::restart(&session, cwd, Some(&launch), Some(own)),
+    ] {
+        owner.send(&refused).unwrap();
+        assert_eq!(
+            next(&owner, "error")["message"],
+            "only a client on this machine may choose how an agent starts"
+        );
+    }
+    assert_eq!(agent_pids(&scratch).len(), 1);
+
+    owner
+        .send(&relay::restart(&session, cwd, None, Some(own)))
+        .unwrap();
+    assert_eq!(
+        next(&owner, "detached")["reason"],
+        "the session's agent restarted"
+    );
+    owner.send(&relay::attach(&session)).unwrap();
+    assert_eq!(
+        next(&owner, "snapshot")["messages"][0]["content"],
+        format!("resumed {own}")
+    );
+}
+
+/// A server listening on the tailnet, and a session in its project opened by
+/// the machine's owner over it, its conversation file saved: its client, the
+/// session and the project folder.
+fn tailnet_session(scratch: &Scratch) -> (Connection, String, PathBuf) {
+    let tailscale = stand_in_tailscale(scratch);
+    tailnet_status(scratch, json!(null));
+    tailnet_caller(scratch, 7);
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--tailnet={port}"))
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let (owner, greeted) = dial_tailnet(port).unwrap();
+    assert!(greeted.unwrap().is_some());
+    let (session, project) = open_attached(scratch, &owner);
+    waiting_for_its_file(scratch);
+    (owner, session, project)
+}
+
+/// A session `client` opened in the scratch project and follows, and the
+/// project folder.
+fn open_attached(scratch: &Scratch, client: &Connection) -> (String, PathBuf) {
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(client, "snapshot");
+    (session, project)
+}
+
+/// An awake agent that won't say its conversation is not restarted from
+/// elsewhere on the file it had before, which may no longer be its own.
+#[test]
+fn a_tailnet_restart_is_refused_when_the_agent_does_not_say_its_conversation() {
+    let scratch = Scratch::new("tailstale");
+    let (owner, session, project) = tailnet_session(&scratch);
+    owner
+        .send(&relay::request(&session, "n", json!({"type": "no-state"})))
+        .unwrap();
+    next(&owner, "response");
+    quiet();
+    let own = project.join("conversation.jsonl");
+    owner
+        .send(&relay::restart(
+            &session,
+            project.to_str().unwrap(),
+            None,
+            own.to_str(),
+        ))
+        .unwrap();
+    assert_eq!(
+        next(&owner, "error")["message"],
+        "could not read the session's conversation; it was not restarted"
+    );
+    assert_eq!(agent_pids(&scratch).len(), 1);
+    assert_eq!(running_agents(&scratch), 1);
+}
+
+/// Nor does a client elsewhere continue its conversation in another folder.
+#[test]
+fn a_tailnet_restart_is_refused_in_another_folder() {
+    let scratch = Scratch::new("tailcwd");
+    let (owner, session, project) = tailnet_session(&scratch);
+    let own = project.join("conversation.jsonl");
+    let elsewhere = std::fs::canonicalize(&scratch.0).unwrap();
+    owner
+        .send(&relay::restart(
+            &session,
+            elsewhere.to_str().unwrap(),
+            None,
+            own.to_str(),
+        ))
+        .unwrap();
+    assert_eq!(
+        next(&owner, "error")["message"],
+        "only a client on this machine may choose how an agent starts"
+    );
+    assert_eq!(agent_pids(&scratch).len(), 1);
+    assert_eq!(running_agents(&scratch), 1);
+}
+
+/// `restart` with `ifIdle`, from a client on the machine too (the phone's
+/// hub): a folder and a conversation the session doesn't have together are
+/// refused.
+#[test]
+fn an_if_idle_restart_takes_only_the_folder_and_conversation_the_session_has() {
+    let scratch = Scratch::new("ifown");
+    let client = scratch.client();
+    let (session, project) = open_attached(&scratch, &client);
+    let own = project.join("conversation.jsonl");
+    let elsewhere = std::fs::canonicalize(&scratch.0).unwrap();
+    let restart = |cwd: &Path, file: &Path| {
+        let message = json!({"type": "restart", "session": session, "cwd": cwd.to_str(),
+            "resume": file.to_str(), "ifIdle": true});
+        client.send(&message).unwrap();
+    };
+    for (cwd, file) in [
+        (elsewhere.as_path(), own.as_path()),
+        (project.as_path(), Path::new("/elsewhere/other.jsonl")),
+    ] {
+        restart(cwd, file);
+        assert_eq!(
+            next(&client, "error")["message"],
+            "the session's folder or conversation changed; it was not restarted"
+        );
+    }
+    assert_eq!(agent_pids(&scratch).len(), 1);
+    restart(&project, &own);
+    next(&client, "detached");
+    client.send(&relay::attach(&session)).unwrap();
+    assert_eq!(
+        next(&client, "snapshot")["messages"][0]["content"],
+        format!("resumed {}", own.display())
+    );
+}
+
+/// The server itself refuses `restart` with `ifIdle` while the agent works or
+/// a question is open, before it detaches or stops anything. A `restart`
+/// without it (the desktop's) goes ahead as always.
+#[test]
+fn an_if_idle_restart_leaves_a_working_or_waiting_session_alone() {
+    let scratch = Scratch::new("ifidle");
+    let client = scratch.client();
+    let (session, project) = open_attached(&scratch, &client);
+    let own = project.join("conversation.jsonl");
+    let phone = scratch.client();
+    let refused = |why: &str| {
+        let message = json!({"type": "restart", "session": session, "cwd": project.to_str(),
+            "resume": own.to_str(), "ifIdle": true});
+        phone.send(&message).unwrap();
+        assert_eq!(next(&phone, "error")["message"], why);
+        // Still followed, by the same agent.
+        client
+            .send(&relay::request(&session, "s", json!({"type": "get_state"})))
+            .unwrap();
+        loop {
+            let message = plain::first_message(&client, Duration::from_secs(10)).unwrap();
+            assert_ne!(message["type"], "detached");
+            if message["type"] == "response" && message["id"] == "s" {
+                break;
+            }
+        }
+        assert_eq!(agent_pids(&scratch).len(), 1);
+        assert_eq!(running_agents(&scratch), 1);
+    };
+    let command = |command: Value| {
+        client
+            .send(&relay::request(&session, "c", command))
+            .unwrap();
+        next(&client, "response");
+    };
+    command(json!({"type": "run"}));
+    refused("that session is running a turn");
+    command(json!({"type": "settle"}));
+    command(json!({"type": "ask", "tag": "q1"}));
+    refused("that session is waiting for an answer");
+
+    client
+        .send(&relay::restart(
+            &session,
+            project.to_str().unwrap(),
+            None,
+            own.to_str(),
+        ))
+        .unwrap();
+    assert_eq!(
+        next(&client, "detached"),
+        relay::detached(&session, "the session's agent restarted")
+    );
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    assert_eq!(agent_pids(&scratch).len(), 2);
+}
+
+/// A server with phone access on, as the host of `machines`: a client on it
+/// and where its page is served.
+fn phone_host(
+    scratch: &Scratch,
+    machines: &[Value],
+    prepare: impl FnOnce(&mut Command),
+) -> (Connection, u16, String) {
+    let port = free_port();
+    let mut command = scratch.command("start");
+    command.arg(format!("--web={port}")).arg("--web-local");
+    prepare(&mut command);
+    let started = command.output().unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(machines)).unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.on, web.error), (true, None));
+    (client, port, web.prefix)
+}
+
+/// Wait until the phone's list has an idle session on the machine at `index`.
+fn listed_idle(port: (u16, &str), index: usize) {
+    let mut events = Events::open(port, "/api/events");
+    while events.next_of("machines")[index]["sessions"][0]["state"] != "idle" {}
+}
+
+/// Another client's prompt the list doesn't show as work yet: the phone's
+/// `/reload` is refused by the session's server, and its agent stays.
+#[test]
+fn phone_access_does_not_restart_a_session_another_client_just_gave_work() {
+    let scratch = Scratch::new("webrace");
+    let (client, port, prefix) = phone_host(&scratch, &[], |_| ());
+    let port = (port, prefix.as_str());
+    let (session, _) = open_attached(&scratch, &client);
+    listed_idle(port, 0);
+    let prompt = json!({"type": "prompt", "message": "held-turn"});
+    client.send(&relay::request(&session, "p", prompt)).unwrap();
+    next(&client, "response");
+    let body = json!({"machine": "this", "session": session});
+    assert_eq!(
+        http(port, "POST", "/api/restart", None, Some(&body)),
+        (200, json!({"error": "that session is running a turn"}))
+    );
+    assert_eq!(agent_pids(&scratch).len(), 1);
+    assert_eq!(running_agents(&scratch), 1);
+}
+
+/// The new agent can't start: the phone is told why, not that it restarted.
+/// Whoever followed the session gets the `detached` it always got.
+#[test]
+fn phone_access_says_when_the_restarted_agent_does_not_start() {
+    let scratch = Scratch::new("webgone");
+    let (client, port, prefix) = phone_host(&scratch, &[], |_| ());
+    let port = (port, prefix.as_str());
+    let (session, _) = open_attached(&scratch, &client);
+    listed_idle(port, 0);
+    std::fs::rename(scratch.0.join("gentle-shell"), scratch.0.join("moved")).unwrap();
+    let body = json!({"machine": "this", "session": session});
+    let (status, answer) = http(port, "POST", "/api/restart", None, Some(&body));
+    assert_eq!(status, 200, "{answer}");
+    let why = answer["error"].as_str().unwrap_or_default();
+    assert!(
+        why.starts_with("could not start the agent again: "),
+        "{answer}"
+    );
+    let detached = next(&client, "detached");
+    assert_eq!(detached["session"], session.as_str());
+    assert_eq!(detached["reason"], "the session's agent restarted");
+}
+
+/// A machine whose server doesn't say it knows `ifIdle` would restart a
+/// working session: it is never asked, and the phone is told to update it.
+#[test]
+fn phone_access_never_asks_an_older_server_to_restart() {
+    let scratch = Scratch::new("webold");
+    let bin = scratch.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(SERVER, bin.join("gentle-shell-server")).unwrap();
+    let log = bin.join("restarts.log");
+    let ssh = bin.join("ssh");
+    std::fs::write(
+        &ssh,
+        format!(
+            r#"#!/bin/sh
+while read -r line; do
+  case "$line" in
+    *'"type":"hello"'*) printf '%s\n' '{{"type":"hello","version":1,"closeUndo":true}}' ;;
+    *'"type":"list"'*) printf '%s\n' '{{"type":"sessions","sessions":[{{"id":"s1","title":"Old","cwd":"/work","state":"idle"}}]}}' ;;
+    *'"type":"attach"'*) printf '%s\n' '{{"type":"snapshot","session":"s1","messages":[],"state":{{"sessionFile":"/s.jsonl"}},"questions":[]}}' ;;
+    *'"type":"restart"'*)
+      echo "$line" >> '{}'
+      printf '%s\n' '{{"type":"detached","session":"s1","reason":"restarted"}}' ;;
+  esac
+done
+"#,
+            log.display()
+        ),
+    )
+    .unwrap();
+    // The login shell the server reads its search PATH from.
+    let shell = bin.join("login-shell");
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    std::fs::write(
+        &shell,
+        format!("#!/bin/sh\nprintf '__GENTLE_PATH_START__%s__GENTLE_PATH_END__' '{path}'\n"),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    for script in [&ssh, &shell] {
+        std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let old = json!({"name": "old", "host": "me@old", "port": 22, "fingerprint": "ssh://me@old"});
+    let (_client, port, prefix) = phone_host(&scratch, &[old], |start| {
+        start.env("PATH", &path).env("SHELL", &shell);
+    });
+    let port = (port, prefix.as_str());
+    listed_idle(port, 1);
+    let body = json!({"machine": "ssh://me@old", "session": "s1"});
+    assert_eq!(
+        http(port, "POST", "/api/restart", None, Some(&body)),
+        (
+            501,
+            json!({"error": "that machine's server is too old to restart a session only while it is idle; update it"})
+        )
+    );
+    assert!(!log.exists(), "it was asked to restart");
+}
+
 /// The next `hosting`, read.
 fn hosting_of(connection: &Connection) -> relay::Hosting {
     relay::parse_hosting(&next(connection, "hosting")).unwrap()
@@ -6906,6 +7274,129 @@ fn phone_access_streams_machines_and_sessions_and_drives_them() {
     panic!("the closed session is still listed");
 }
 
+/// `/reload` from the phone: the agent starts again with the conversation,
+/// folder and launch it had. While the session works or waits, that and a
+/// switch of conversation are refused and its agent stays.
+#[test]
+fn phone_access_restarts_an_idle_session_as_it_was() {
+    let scratch = Scratch::new("webre");
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.on, web.error), (true, None));
+    let port = (port, web.prefix.as_str());
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let prompt = scratch.0.join("instructions.md");
+    let launch = relay::Launch {
+        env: vec![("GENTLE_UI_MODE".into(), "chosen".into())],
+        system_prompt: Some(prompt.to_string_lossy().into_owned()),
+        ..relay::Launch::default()
+    };
+    client
+        .send(&relay::open_with(
+            "o1",
+            project.to_str().unwrap(),
+            &launch,
+            None,
+        ))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut events = Events::open(port, "/api/events");
+    let mut listed_state = |wanted: &str| loop {
+        if events.next_of("machines")[0]["sessions"][0]["state"] == wanted {
+            break;
+        }
+    };
+    listed_state("idle");
+    let view = format!("/api/session?machine=this&session={session}");
+    let mut viewing = Events::open(port, &view);
+    viewing.next_of("snapshot");
+    let target = json!({"machine": "this", "session": session});
+    let restart = |body: &Value| http(port, "POST", "/api/restart", None, Some(body));
+
+    assert_eq!(restart(&target), (200, json!({"ok": true})));
+    assert_eq!(
+        viewing.next_of("ended")["reason"],
+        "the session's agent restarted"
+    );
+    let mut viewing = Events::open(port, &view);
+    assert_eq!(
+        viewing.next_of("snapshot")["messages"][0]["content"],
+        format!("resumed {}", project.join("conversation.jsonl").display())
+    );
+    let starts = || std::fs::read_to_string(state_dir(&scratch).join("agents.args")).unwrap();
+    let args = starts();
+    assert_eq!(args.lines().count(), 2, "{args}");
+    let again = args.lines().last().unwrap();
+    assert!(again.contains(prompt.to_str().unwrap()), "{again}");
+    let saved = saved_sessions(&scratch);
+    assert!(
+        saved.contains("GENTLE_UI_MODE") && saved.contains(project.to_str().unwrap()),
+        "{saved}"
+    );
+
+    // Working, then waiting for an answer: refused, and nothing restarts.
+    let command = |command: Value| {
+        let body = json!({"machine": "this", "session": session, "command": command});
+        assert_eq!(
+            http(port, "POST", "/api/command", None, Some(&body)).1["success"],
+            true
+        );
+    };
+    let switch = || {
+        let body = json!({"machine": "this", "session": session, "method": "switch_session",
+            "params": {"scope": "project", "id": "5e21"}});
+        http(port, "POST", "/api/desktop", None, Some(&body))
+    };
+    assert_eq!(switch().1["ok"], true, "idle: it reaches the session");
+    let busy = (
+        200,
+        json!({"error": "that session is working or waiting for an answer; try again once it finishes"}),
+    );
+    command(json!({"type": "run"}));
+    listed_state("working");
+    assert_eq!(restart(&target), busy);
+    assert_eq!(switch(), busy);
+    command(json!({"type": "ask", "tag": "q1"}));
+    listed_state("waiting");
+    assert_eq!(restart(&target), busy);
+    assert_eq!(switch(), busy);
+    assert_eq!(starts(), args);
+
+    // The same doors as every other change.
+    let gone = json!({"machine": "this", "session": "nope"});
+    assert_eq!(
+        restart(&gone),
+        (200, json!({"error": "there is no such session"}))
+    );
+    assert_eq!(restart(&json!({"machine": "this"})).0, 400);
+    assert_eq!(http(port, "GET", "/api/restart", None, None).0, 405);
+    let body = target.to_string();
+    let elsewhere = raw(
+        port.0,
+        &format!(
+            "POST /{}/api/restart HTTP/1.1\r\nHost: localhost:{}\r\n\
+             Origin: https://elsewhere.invalid\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            port.1,
+            port.0,
+            body.len()
+        ),
+    );
+    assert!(elsewhere.starts_with("HTTP/1.1 403"), "{elsewhere}");
+}
+
 /// Phone access has no way to run a program on the machine: no route of
 /// its own, and an `exec` sent as a session's command or a Desktop request
 /// runs nothing. Nor to read its Engram (`engram`): no route, no Desktop
@@ -8463,6 +8954,23 @@ fn the_host_follows_its_machines_over_ssh_and_keeps_the_last_known_when_one_goes
         json!([reply["assignment"]])
     );
     assert!(!other.0.join("project/bot-launches").exists());
+
+    // Its agent started again through the host, with its conversation.
+    let body = json!({"machine": "ssh://me@box", "session": session});
+    assert_eq!(
+        http(port, "POST", "/api/restart", None, Some(&body)),
+        (200, json!({"ok": true}))
+    );
+    let mut viewing = Events::open(
+        port,
+        &format!("/api/session?machine=ssh%3A%2F%2Fme%40box&session={session}"),
+    );
+    let resumed = viewing.next_of("snapshot")["messages"][0]["content"].clone();
+    assert!(
+        resumed.as_str().unwrap().starts_with("resumed "),
+        "{resumed}"
+    );
+    drop(viewing);
 
     // Driven through the host.
     let body = json!({"machine": "ssh://me@box", "session": session,
