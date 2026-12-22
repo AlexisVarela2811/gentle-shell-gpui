@@ -699,6 +699,27 @@ fn picking_a_link_on_another_machine_chooses_the_folder_it_lists(cx: &mut TestAp
     assert_eq!(*picked.borrow(), [PathBuf::from("/srv/releases/7")]);
 }
 
+/// A folder of another machine named `\` isn't the one holding it, though
+/// a Windows computer compares both paths as equal: it is listed first too.
+#[gpui_kit::test]
+fn picking_a_remote_folder_named_as_a_separator_lists_it_first(cx: &mut TestAppContext) {
+    init(cx);
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        ExplorerView::remote("box".into(), "box".into(), None, window, cx).picking()
+    });
+    cx.run_until_parked();
+    view.update_in(cx, |this, window, cx| {
+        let entries = vec![gentle_core::explorer::Entry {
+            name: r"\".into(),
+            is_dir: true,
+        }];
+        let read = Ok((entries, HashSet::new()));
+        this.show(PathBuf::from("/srv"), read, None, window, cx);
+        this.open_agent(window, cx);
+        assert!(this.pick_listed, "picked without its own listing");
+    });
+}
+
 /// Picking, a folder waiting on its own listing to be chosen isn't once the
 /// picker closes (Esc), nor once another folder is chosen first (Pick).
 #[gpui_kit::test]

@@ -610,7 +610,7 @@ impl ExplorerView {
         };
         if !self.pick {
             cx.emit(ExplorerEvent::OpenAgent(target));
-        } else if target == self.dir {
+        } else if self.is_shown(&target) {
             if self.pickable() {
                 self.choose(target, cx);
             }
@@ -619,6 +619,17 @@ impl ExplorerView {
             // itself: it is listed first, and chosen once it does.
             self.load(target, None, window, cx);
             self.pick_listed = true;
+        }
+    }
+
+    /// Whether `folder` is the one shown. Another machine's compare as text:
+    /// a Windows computer reads the `\` that names a Unix folder as a
+    /// separator, and would take that folder for the one holding it.
+    fn is_shown(&self, folder: &Path) -> bool {
+        if self.remote.is_some() {
+            folder.as_os_str() == self.dir.as_os_str()
+        } else {
+            folder == self.dir
         }
     }
 
