@@ -36,6 +36,7 @@ pub(super) struct Detached {
 }
 
 /// One of another machine's sessions, as its section lists it.
+#[derive(Clone)]
 pub(super) struct ListedSession {
     pub id: String,
     pub title: String,
@@ -56,15 +57,13 @@ impl ListedSession {
     }
 }
 
-/// A machine's header and matching agents, open panes, and detached shells.
+/// A machine's header and all it lists, whatever the search.
 type Listed = (
     SavedMachine,
     MachineState,
     usize,
-    Vec<ListedSession>,
-    Vec<(PaneId, SharedString)>,
+    MachineList,
     bool,
-    Vec<TerminalInfo>,
     bool,
     Option<String>,
     bool,
@@ -122,9 +121,6 @@ impl Workspace {
                 let sessions: Vec<_> = machine
                     .sessions
                     .iter()
-                    .filter(|info| {
-                        named || found(&info.title) || info.cwd.as_deref().is_some_and(found)
-                    })
                     .map(|info| ListedSession {
                         id: info.id.clone(),
                         title: info.title.clone(),
@@ -136,13 +132,6 @@ impl Workspace {
                 let open = open_terminals
                     .get(fingerprint)
                     .map_or(&[][..], Vec::as_slice);
-                let matching_open: Vec<_> = open
-                    .iter()
-                    .filter_map(|(pane, _)| {
-                        let title = self.pane_title(*pane);
-                        (named || found(&title)).then_some((*pane, title))
-                    })
-                    .collect();
                 let detached: Vec<_> = machine
                     .terminals
                     .iter()
@@ -152,19 +141,20 @@ impl Workspace {
                             terminal.follows_terminal(fingerprint, &info.terminal)
                         })
                     })
-                    .collect();
-                let total = machine.sessions.len() + open.len() + detached.len();
-                let has_terminals = !open.is_empty() || !detached.is_empty();
-                let matching_detached: Vec<_> = detached
-                    .into_iter()
-                    .filter(|info| named || found(&info.cwd) || found(&info.terminal))
                     .cloned()
                     .collect();
+                let has_terminals = !open.is_empty() || !detached.is_empty();
+                let listing = MachineList {
+                    sessions,
+                    open: open
+                        .iter()
+                        .map(|(pane, _)| (*pane, self.pane_title(*pane)))
+                        .collect(),
+                    detached,
+                };
                 (named
-                    || !sessions.is_empty()
                     || self.machine_spaces.named_on(fingerprint, found)
-                    || !matching_open.is_empty()
-                    || !matching_detached.is_empty()
+                    || !listing.clone().matching(found).is_empty()
                     || machine
                         .bots
                         .listed
@@ -175,11 +165,9 @@ impl Workspace {
                     (
                         machine.saved.clone(),
                         machine.state.clone(),
-                        total,
-                        sessions,
-                        matching_open,
+                        listing.len(),
+                        listing,
                         machine.supports_terminals(),
-                        matching_detached,
                         has_terminals,
                         machine
                             .terminals_error
@@ -211,10 +199,8 @@ impl Workspace {
                 saved,
                 connection,
                 total,
-                sessions,
-                open,
+                listing,
                 can_terminal,
-                detached,
                 has_terminals,
                 terminals_error,
                 ignore_case,
@@ -232,11 +218,6 @@ impl Workspace {
             let mut guide = Self::indent_guide();
             // Its workspaces first, each with the sessions and shells inside it.
             let search = (query.as_str(), found(&saved.name));
-            let listing = MachineList {
-                sessions,
-                open,
-                detached,
-            };
             let (
                 spaces,
                 MachineList {

@@ -33,7 +33,7 @@ use gentle_core::workspaces::reorder_workspaces;
 
 /// What Machines lists of a machine: its sessions, its shells open in a
 /// pane (and their titles), and those open in none.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct MachineList {
     pub sessions: Vec<ListedSession>,
     pub open: Vec<(PaneId, SharedString)>,
@@ -41,12 +41,23 @@ pub(super) struct MachineList {
 }
 
 impl MachineList {
+    /// The rows `found` matches: a session by its title or folder, a shell
+    /// by its title, or by its folder or id while it has none.
+    pub fn matching(mut self, found: impl Fn(&str) -> bool) -> Self {
+        self.sessions
+            .retain(|info| found(&info.title) || info.cwd.as_deref().is_some_and(&found));
+        self.open.retain(|(_, title)| found(title));
+        self.detached
+            .retain(|info| found(&info.cwd) || found(&info.terminal));
+        self
+    }
+
     /// How many rows it lists.
-    fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.sessions.len() + self.open.len() + self.detached.len()
     }
 
-    fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 }
@@ -680,7 +691,8 @@ impl Workspace {
     /// `listing` (sessions and shells) runs inside its folder, and what
     /// none holds, for the machine's own list. While searching (`query`,
     /// and the machine's name doesn't match: `!machine_found`), a workspace
-    /// shows when its name or one of its rows matches.
+    /// whose name matches shows with all it holds, another with its rows
+    /// that match, if any does; the machine's own list keeps those too.
     pub(super) fn machine_space_rows(
         &self,
         ix: usize,
@@ -697,8 +709,10 @@ impl Workspace {
             .filter(|space| space.machine == saved.fingerprint)
             .cloned()
             .collect();
+        let found =
+            |text: &str| query.is_empty() || machine_found || text.to_lowercase().contains(query);
         if spaces.is_empty() {
-            return (Vec::new(), listing);
+            return (Vec::new(), listing.matching(found));
         }
         let machine = saved.fingerprint.as_str();
         let placed = self.place_in_machine_spaces(machine, &spaces, &listing.sessions, cx);
@@ -731,23 +745,23 @@ impl Workspace {
             .into_iter()
             .zip(nested)
             .enumerate()
-            .filter(|(_, (space, inside))| {
-                query.is_empty()
-                    || machine_found
-                    || !inside.is_empty()
-                    || space.name.to_lowercase().contains(query)
-            })
-            .map(|(w, (space, inside))| {
+            .filter_map(|(w, (space, inside))| {
+                let inside = if found(&space.name) {
+                    inside
+                } else {
+                    Some(inside.matching(found)).filter(|inside| !inside.is_empty())?
+                };
                 // While searching, a workspace shows what matches in it,
                 // folded or not; its saved fold comes back after.
                 let open = space.sidebar_expanded || !query.is_empty();
                 // Empty for real: a search may only be hiding its rows, and
                 // a machine that's away can't tell.
                 let bare = connected && machine_found && inside.is_empty();
-                self.machine_space_row(ix, w, saved, space, inside, (connected, open, bare), cx)
+                let state = (connected, open, bare);
+                Some(self.machine_space_row(ix, w, saved, space, inside, state, cx))
             })
             .collect();
-        (rows, flat)
+        (rows, flat.matching(found))
     }
 
     /// Where each of `machine`'s `sessions` lists among its workspaces
@@ -2519,6 +2533,47 @@ mod tests {
                 assert_eq!(cx.debug_bounds(row).is_some(), inside, "{row} on {os}");
             }
         }
+    }
+
+    /// Searching a workspace by its name shows all it holds, though none of
+    /// it matches; the machine's other rows stay out.
+    #[gpui_kit::test]
+    fn searching_a_machine_workspace_by_name_shows_what_it_holds(cx: &mut TestAppContext) {
+        let sessions = vec![
+            listed("one", Some("/srv/app/src")),
+            listed("two", Some("/srv/other")),
+        ];
+        let (workspace, mut cx, saved, _scratch, _received) =
+            served_with(cx, "search-name", sessions, true);
+        cx.update(|window, cx| {
+            remote::set_terminal_list(
+                &saved.fingerprint,
+                shells(&[("shell", "/srv/app"), ("away", "/srv/other")]),
+                cx,
+            );
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx);
+                ws.machine_spaces
+                    .rename(&saved.fingerprint, "/srv/app", "Storefront");
+                ws.tab_search
+                    .update(cx, |state, cx| state.set_value("storef", window, cx))
+            })
+        });
+        draw(&mut cx);
+        for row in [
+            "machine-workspace-0-0",
+            "sidebar-remote-session-0-w0-0",
+            "machine-workspace-terminal-0-0-0",
+        ] {
+            assert!(cx.debug_bounds(row).is_some(), "{row} isn't drawn");
+        }
+        assert!(cx.debug_bounds("sidebar-remote-session-0-0-0").is_none());
+        // The last shell drawn is the workspace's: no other one follows it.
+        assert!(drawn_inside(
+            &mut cx,
+            "detached-relay-terminal",
+            "machine-workspace-terminal-0-0-0"
+        ));
     }
 
     /// A machine workspace's `+` shows only while its machine is
