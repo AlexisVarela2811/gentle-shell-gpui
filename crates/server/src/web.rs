@@ -22,7 +22,8 @@
 //!   wears now; 404 when it has none or doesn't answer.
 //! - `GET /api/machine-themes`: `{machines:[{id,name,theme}]}`, the other
 //!   connected machines that have the desktop app.
-//! - `GET /api/themes`: `{themes}`, the ones a phone can choose instead, alike.
+//! - `GET /api/themes`: `{themes,animated}`, the ones a phone can choose
+//!   instead, alike; the animated ones have a scene behind the page.
 //! - `POST /api/open` `{machine,cwd}`: `{session}`.
 //! - `GET /api/bots?machine=<id>`: the machine's private bot names and ids.
 //! - `POST /api/bot-create` `{machine,name,cwd,instructions}`: create that bot
@@ -142,7 +143,7 @@ const MACHINE_FOR: Duration = Duration::from_secs(5 * 60);
 
 /// The client, by path: its type and its bytes, from `crates/server/web/`,
 /// which is committed with the server and built into it (no build step).
-const FILES: [(&str, &str, &[u8]); 12] = [
+const FILES: [(&str, &str, &[u8]); 14] = [
     (
         "/",
         "text/html; charset=utf-8",
@@ -167,6 +168,16 @@ const FILES: [(&str, &str, &[u8]); 12] = [
         "/surfaces.js",
         "text/javascript; charset=utf-8",
         include_bytes!("../web/surfaces.js"),
+    ),
+    (
+        "/sky.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../web/sky.js"),
+    ),
+    (
+        "/scenes.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../web/scenes.js"),
     ),
     (
         "/app.css",
@@ -864,6 +875,9 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
             let _ = match FILES.iter().find(|(served, _, _)| *served == path) {
                 Some(("/", kind, bytes)) => {
                     send(&mut stream, 200, kind, localized_index(bytes), false)
+                }
+                Some(("/scenes.js", kind, bytes)) => {
+                    send(&mut stream, 200, kind, crate::scene::script(bytes), false)
                 }
                 Some((_, kind, bytes)) => send(&mut stream, 200, kind, bytes, false),
                 None => send(

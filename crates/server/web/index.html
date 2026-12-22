@@ -41,7 +41,19 @@ var gentleTheme = (function () {
       if (typeof color !== 'string' || !/^#[0-9a-f]{6}$/i.test(color)) return null;
       vars[ROLES[i]] = color;
     }
-    return { name: theme.name, light: theme.light, vars: vars };
+    var whole = { name: theme.name, light: theme.light, vars: vars };
+    var scene = cleanScene(theme.scene);
+    if (scene) whole.scene = scene;
+    return whole;
+  }
+  // What a theme says of the scene behind it (drawn by sky.js), or null.
+  function cleanScene(scene) {
+    if (!scene || typeof scene.name !== 'string' || !/^[a-z0-9-]{1,64}$/.test(scene.name)) return null;
+    if (!Array.isArray(scene.sky) || scene.sky.length > 16) return null;
+    if (!scene.sky.every(function (color) { return typeof color === 'string' && /^#[0-9a-f]{6}$/i.test(color); })) return null;
+    if (!(typeof scene.speed === 'number' && scene.speed >= 0 && scene.speed <= 16)) return null;
+    if (!(typeof scene.veil === 'number' && scene.veil >= 0 && scene.veil <= 1)) return null;
+    return { name: scene.name, sky: scene.sky, speed: scene.speed, veil: scene.veil };
   }
   function read(key) {
     try { return JSON.parse(localStorage.getItem(key)); } catch (e) { return null; }
@@ -65,10 +77,10 @@ var gentleTheme = (function () {
     if (!theme) return null;
     if (stored.kind === 'machine') {
       if (!stored.id || typeof stored.id !== 'string' || typeof stored.machine !== 'string') return null;
-      return { kind: 'machine', id: stored.id, machine: stored.machine, name: theme.name, light: theme.light, vars: theme.vars };
+      return Object.assign({ kind: 'machine', id: stored.id, machine: stored.machine }, theme);
     }
     if (stored.kind !== 'preset' && stored.kind !== 'custom') return null;
-    return { kind: stored.kind, name: theme.name, light: theme.light, vars: theme.vars };
+    return Object.assign({ kind: stored.kind }, theme);
   }
 
   var host = hosted(read(HOST));
@@ -76,8 +88,9 @@ var gentleTheme = (function () {
   var custom = clean(read(CUSTOM)) || (choice && choice.kind === 'custom' ? clean(choice) : null);
   var draft = null; // the theme being edited, over any other
 
+  function worn() { return draft || choice || host; }
   function apply() {
-    var theme = draft || choice || host;
+    var theme = worn();
     ROLES.forEach(function (role) {
       if (theme) style.setProperty('--' + role, theme.vars[role]);
       else style.removeProperty('--' + role);
@@ -86,6 +99,7 @@ var gentleTheme = (function () {
     style.colorScheme = scheme || '';
     themeColor.setAttribute('content', theme ? theme.vars.bg : builtin.color);
     colorScheme.setAttribute('content', scheme || builtin.scheme);
+    if (look && look.changed) look.changed(theme);
   }
   apply();
 
@@ -113,7 +127,7 @@ var gentleTheme = (function () {
     var id = choice.id;
     ask('api/theme?machine=' + encodeURIComponent(id), function (theme) {
       if (!choice || choice.id !== id) return; // another was chosen meanwhile
-      choose(chosen({ kind: 'machine', id: id, machine: choice.machine, name: theme.name, light: theme.light, vars: theme.vars }));
+      choose(chosen(Object.assign({}, theme, { kind: 'machine', id: id, machine: choice.machine })));
     });
   }
   askHost();
@@ -127,12 +141,15 @@ var gentleTheme = (function () {
   var look = {
     roles: ROLES,
     clean: clean,
+    // The theme on the page now, if any, and who to tell, when set, of each change.
+    worn: worn,
+    changed: null,
     host: function () { return host; },
     choice: function () { return choice; },
     custom: function () { return custom; },
     // `kind` and its theme, for `machine` with its `{id, name}`; nothing: follow the host.
     choose: function (kind, theme, machine) {
-      choose(kind ? chosen({ kind: kind, id: machine && machine.id, machine: machine && machine.name, name: theme.name, light: theme.light, vars: theme.vars }) : null);
+      choose(kind ? chosen(Object.assign({}, theme, { kind: kind, id: machine && machine.id, machine: machine && machine.name })) : null);
     },
     // Called, when set, once a theme asked for has arrived.
     refreshed: null,
@@ -147,8 +164,10 @@ var gentleTheme = (function () {
 <link rel="stylesheet" href="app.css">
 <script id="bot-text" type="application/json"><!--BOT_TEXT--></script>
 <script type="module" src="app.js"></script>
+<script type="module" src="sky.js"></script>
 </head>
 <body>
+<canvas id="sky" aria-hidden="true" hidden></canvas>
 <svg aria-hidden="true" width="0" height="0" style="position:absolute">
 <defs>
 <symbol id="i-inbox" viewBox="0 0 24 24"><path d="M3 13h5l1.5 3h5l1.5-3h5"/><path d="M5 5h14l2 8v6H3v-6Z"/></symbol>

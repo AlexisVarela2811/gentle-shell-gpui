@@ -71,6 +71,12 @@ body {
   font: var(--body-size)/1.5 var(--ui);
   -webkit-text-size-adjust: 100%;
 }
+/* The theme's scene (sky.js), over the page's background and behind all of it.
+   Panels let a little of it through; their text keeps a calm ground. */
+#sky { position: fixed; inset: 0; z-index: -1; width: 100%; height: 100%; pointer-events: none }
+html.sky { --surface: color-mix(in srgb, color-mix(in srgb, var(--bg) 91%, var(--tint)) 86%, transparent) }
+/* A drawing's shapes cover its lines with this color, so there it stays opaque. */
+html.sky .surface { --surface: color-mix(in srgb, var(--bg) 91%, var(--tint)) }
 button, input, textarea { font: inherit; color: inherit }
 button { border: 0; background: none; cursor: pointer; padding: 0; text-align: left }
 button:disabled { cursor: not-allowed }

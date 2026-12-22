@@ -209,8 +209,10 @@
 //!   [`FOLDER_LIMIT`].
 //! - `{"type":"theme","id":"…","theme":{"name":"Nord","light":false,"vars":{"bg":"#2e3440",…}}}`:
 //!   the theme `theme` `id` asked for, a name and its colors as
-//!   `#rrggbb` ([`THEME_ROLES`]) and nothing else; `"theme":null` when
-//!   that machine has no desktop app.
+//!   `#rrggbb` ([`THEME_ROLES`]), and `"scene":{"name":"rosefall",
+//!   "sky":["#281622",…],"speed":1,"veil":0.34}` when it has one of the
+//!   scenes the app ships (its name, never code); `"theme":null` when that
+//!   machine has no desktop app.
 //! - `{"type":"snapshot","session":"…","messages":[…],"state":{…},"questions":[…]}`:
 //!   the backend's `get_messages` and `get_state` data and the open
 //!   questions (`extension_ui_request` records). With `historyPaging:true` on
@@ -3120,6 +3122,9 @@ pub const THEME_ROLES: [&str; 9] = [
 /// The longest theme name taken from another machine, in bytes.
 pub const THEME_NAME_LIMIT: usize = 256;
 
+/// The most colors the sky behind a theme's scene has.
+pub const THEME_SKY_LIMIT: usize = 16;
+
 /// Whether the server whose `hello` this is says what its machine's desktop
 /// app wears (`"theme": true`): one that doesn't say so answers `theme`
 /// "unknown message type".
@@ -3139,8 +3144,9 @@ pub fn theme_answer(id: &str, theme: Option<Value>) -> Value {
 }
 
 /// The theme a server's `theme` answer carries, down to its name and
-/// [`THEME_ROLES`]: `Some(None)` when that machine has no app, `None` when
-/// `message` isn't a whole answer.
+/// [`THEME_ROLES`], and its scene when that is whole ([`parse_theme_scene`]):
+/// `Some(None)` when that machine has no app, `None` when `message` isn't a
+/// whole answer.
 pub fn parse_theme(message: &Value) -> Option<Option<Value>> {
     if message["type"] != "theme" {
         return None;
@@ -3155,14 +3161,46 @@ pub fn parse_theme(message: &Value) -> Option<Option<Value>> {
     let light = theme["light"].as_bool()?;
     let mut vars = serde_json::Map::new();
     for role in THEME_ROLES {
-        let color = theme["vars"][role].as_str()?;
-        let digits = color.strip_prefix('#')?;
-        if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        vars.insert(role.into(), json!(color));
+        vars.insert(role.into(), json!(theme_color(&theme["vars"][role])?));
     }
-    Some(Some(json!({"name": name, "light": light, "vars": vars})))
+    let mut parsed = json!({"name": name, "light": light, "vars": vars});
+    if let Some(scene) = parse_theme_scene(&theme["scene"]) {
+        parsed["scene"] = scene;
+    }
+    Some(Some(parsed))
+}
+
+/// `value` when it is a `#rrggbb` color.
+fn theme_color(value: &Value) -> Option<&str> {
+    let digits = value.as_str()?.strip_prefix('#')?;
+    (digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| value.as_str())
+        .flatten()
+}
+
+/// What a theme says of the scene behind it, never its code: the name of one
+/// the app ships, its sky's colors, its speed and its veil. Whether this
+/// server has that scene is its own to check.
+fn parse_theme_scene(scene: &Value) -> Option<Value> {
+    let name = scene["name"].as_str().filter(|name| {
+        (1..=64).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })?;
+    let sky = scene["sky"]
+        .as_array()
+        .filter(|sky| sky.len() <= THEME_SKY_LIMIT)?
+        .iter()
+        .map(theme_color)
+        .collect::<Option<Vec<_>>>()?;
+    let number = |key: &str, most: f64| {
+        scene[key]
+            .as_f64()
+            .filter(|number| (0. ..=most).contains(number))
+    };
+    let (speed, veil) = (number("speed", 16.)?, number("veil", 1.)?);
+    Some(json!({"name": name, "sky": sky, "speed": speed, "veil": veil}))
 }
 
 /// `cwd` as typed, with `~` as `home`, when it is a folder: its absolute
@@ -4944,6 +4982,39 @@ mod tests {
             with("/vars/fg", json!("#0a0bég")),
         ] {
             assert_eq!(read(&bad), None, "{bad}");
+        }
+
+        // A scene is plain data too; one that isn't whole leaves the colors.
+        let scene =
+            json!({"name": "koi-pond", "sky": ["#0a0b0c", "#0d0e0f"], "speed": 1.5, "veil": 0.5});
+        let wearing = |scene: &Value| {
+            let mut theme = nord.clone();
+            theme["scene"] = scene.clone();
+            theme
+        };
+        assert_eq!(read(&wearing(&scene)), Some(Some(wearing(&scene))));
+        let mut more = scene.clone();
+        more["code"] = json!("alert(1)");
+        assert_eq!(read(&wearing(&more)), Some(Some(wearing(&scene))));
+        let with = |key: &str, value: Value| {
+            let mut scene = scene.clone();
+            scene[key] = value;
+            scene
+        };
+        for bad in [
+            json!("koi-pond"),
+            json!({"name": "koi-pond"}),
+            with("name", json!("")),
+            with("name", json!("../koi")),
+            with("name", json!("n".repeat(65))),
+            with("sky", json!("#0a0b0c")),
+            with("sky", json!(["#0a0b0c", "url(x)"])),
+            with("sky", json!(vec!["#0a0b0c"; THEME_SKY_LIMIT + 1])),
+            with("speed", json!(17)),
+            with("speed", json!("1")),
+            with("veil", json!(-0.1)),
+        ] {
+            assert_eq!(read(&wearing(&bad)), Some(Some(nord.clone())), "{bad}");
         }
         for other in [
             json!({"type": "theme", "id": "t1"}),

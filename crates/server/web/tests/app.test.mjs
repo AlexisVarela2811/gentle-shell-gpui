@@ -2734,6 +2734,33 @@ test('stored theme data that isn’t whole falls back to following the host', ()
   assert.equal(env.styles.size, 0, 'a broken host theme leaves the page’s own palette');
 });
 
+const ROSES = { name: 'rosefall', sky: ['#281622', '#100b12'], speed: 1, veil: 0.34 };
+
+test('a theme keeps its scene as plain data, and one that isn’t whole leaves its colors', async () => {
+  const pink = { kind: 'preset', ...palette('Rosefall Pink', '#1a101a'), scene: ROSES };
+  const env = themed({ choice: pink });
+  assert.deepEqual(env.theme.worn(), pink, 'from storage, before any answer');
+  const told = [];
+  env.theme.changed = (theme) => told.push(theme?.scene?.name ?? null);
+  env.theme.preview(palette('Draft', '#101010'));
+  env.theme.preview(null);
+  env.theme.choose(null);
+  assert.deepEqual(told, [null, 'rosefall', null], 'whoever draws it is told of each change');
+  assert.deepEqual(env.theme.clean({ ...pink, scene: { ...ROSES, code: 'alert(1)' } }).scene, ROSES);
+  for (const scene of ['rosefall', { name: 'rosefall' }, { ...ROSES, name: '../x' }, { ...ROSES, name: 7 }, { ...ROSES, sky: 'red' }, { ...ROSES, sky: ['url(x)'] },
+    { ...ROSES, sky: Array(17).fill('#101010') }, { ...ROSES, speed: 99 }, { ...ROSES, speed: '1' }, { ...ROSES, veil: -1 }, { ...ROSES, veil: null }]) {
+    const { scene: kept, ...rest } = themed({ choice: { ...pink, scene } }).theme.choice();
+    assert.equal(kept, undefined, JSON.stringify(scene));
+    assert.equal(rest.vars.bg, '#1a101a');
+  }
+  // A machine's and the host's scene are kept with the rest of the theme.
+  const worn = { ...palette('Bee', '#202020'), scene: ROSES };
+  const followed = themed({ choice: beeChoice(palette('Bee', '#202020')) }, () => answer(worn));
+  await settle();
+  assert.deepEqual(followed.read('choice'), beeChoice(worn));
+  assert.deepEqual(followed.read('host'), worn);
+});
+
 const BEE = 'ssh://me@bee';
 const beeChoice = (theme) => ({ kind: 'machine', id: BEE, machine: 'bee', ...theme });
 const BEE_ROUTE = `api/theme?machine=${encodeURIComponent(BEE)}`;
@@ -2857,6 +2884,25 @@ test('Settings lists Follow the host and the five themes, and a tap applies and 
   assert.equal(env.look.bg(), HOST_THEME.vars.bg);
   assert.equal(env.look.read('choice'), null);
   assert.ok(env.calls.every(([, method]) => method === 'GET'), 'the host is never told');
+});
+
+test('the animated themes are a group of their own, in the host’s order, and are chosen like the others', async (t) => {
+  const animated = [{ ...palette('Rosefall Pink', '#1a101a'), scene: ROSES }, { ...palette('Aurora', '#070a14'), scene: { ...ROSES, name: 'aurora' } }];
+  const env = await openSettings(t, {}, { themes: () => answer({ themes: PRESETS, animated }) });
+  assert.deepEqual(env.names(), ['Follow the host', ...FIVE, 'Rosefall Pink', 'Aurora']);
+  const group = all(env.root).find((n) => n.getAttribute?.('role') === 'group');
+  assert.equal(textOf(all(env.root).find((n) => n.getAttribute?.('id') === group.getAttribute('aria-labelledby'))), 'Animated');
+  assert.deepEqual(all(group).filter((n) => n.getAttribute?.('role') === 'radio').length, 2);
+  await env.pick('Rosefall Pink');
+  assert.deepEqual(env.look.read('choice'), { kind: 'preset', ...animated[0] });
+  assert.deepEqual(env.checked(), ['Rosefall Pink']);
+});
+
+test('the animated theme applied stays in its group when the host can’t be read', async (t) => {
+  const pink = { kind: 'preset', ...palette('Rosefall Pink', '#1a101a'), scene: ROSES };
+  const env = await openSettings(t, { choice: pink }, { themes: () => answer({ error: 'no' }, 404) });
+  assert.deepEqual(env.names(), ['Follow the host', 'Rosefall Pink']);
+  assert.ok(all(env.root).some((n) => n.getAttribute?.('role') === 'group'));
 });
 
 const bee = (extra = {}) => ({ id: BEE, name: 'bee', os: 'linux', host: false, status: 'connected', lastSeen: Date.now(), sessions: [], ...extra });

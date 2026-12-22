@@ -2431,6 +2431,7 @@
   "phone.ui.theme_host_no_app": "No desktop app there: {theme}",
   "phone.ui.theme_machine": "Like {machine}",
   "phone.ui.theme_machine_away": "Not available now. Last theme: {theme}",
+  "phone.ui.theme_animated": "Animated",
   "phone.ui.theme_custom_hint": "Your own",
   "phone.ui.theme_loading": "Loading themes…",
   "phone.ui.theme_failed": "The other themes couldn’t be read: {error}",

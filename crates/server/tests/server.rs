@@ -7089,6 +7089,17 @@ fn phone_theme_presets_are_the_embedded_five_for_the_owner_only() {
         assert_eq!(theme["light"], false);
         assert_eq!(theme["vars"].as_object().unwrap().len(), 9);
     }
+    // The shipped scene themes, in a list of their own.
+    let animated = answer["animated"].as_array().unwrap();
+    assert_eq!(
+        (&animated[0]["name"], &animated[0]["scene"]),
+        (
+            &json!("Rosefall Pink"),
+            &json!({"name": "rosefall", "sky": ["#281622", "#190f18", "#100b12"],
+                "speed": 1.0, "veil": 0.34})
+        )
+    );
+    assert!(themes.iter().all(|theme| theme.get("scene").is_none()));
     assert_eq!(http(phone, "GET", "/api/themes", None, None).0, 403);
     let other = Some("other@example.com");
     assert_eq!(http(phone, "GET", "/api/themes", other, None).0, 403);
@@ -7119,6 +7130,12 @@ fn the_phone_is_offered_the_theme_of_each_machine_that_has_the_app() {
     std::fs::create_dir_all(&bin).unwrap();
     std::os::unix::fs::symlink(SERVER, bin.join("gentle-shell-server")).unwrap();
     let ssh = bin.join("ssh");
+    // Whole colors, with a scene this server doesn't ship.
+    let color = "#102030";
+    let sly = json!({"name": "Sly", "light": false, "vars": {"bg": color, "fg": color,
+        "muted": color, "petal": color, "raised": color, "warning": color,
+        "success": color, "info": color, "error": color},
+        "scene": {"name": "mine", "sky": [color], "speed": 1, "veil": 0.5}});
     // `says <hello> <answer>`: a server that answers each `theme` with
     // `answer` (nothing when empty) and any other message with nothing.
     std::fs::write(
@@ -7142,6 +7159,7 @@ case "$*" in
   *me@old*) says '{{"type":"hello","version":1}}' '{{"name":"Old"}}' ;;
   *me@mute*) says '{{"type":"hello","version":1,"theme":true}}' '' ;;
   *me@liar*) says '{{"type":"hello","version":1,"theme":true}}' '{{"name":"Liar","light":false,"vars":{{"bg":"url(x)"}}}}' ;;
+  *me@sly*) says '{{"type":"hello","version":1,"theme":true}}' '{sly}' ;;
   *me@app*) dir='{app}' ;;
   *) dir='{bare}' ;;
 esac
@@ -7150,6 +7168,7 @@ export GENTLE_SHELL_GPUI_DATA_DIR="$dir/app-data"
 exec sh -c "$last"
 "##,
             log = bin.join("asked.log").display(),
+            sly = sly,
             app = app.0.display(),
             bare = bare.0.display(),
         ),
@@ -7182,7 +7201,7 @@ exec sh -c "$last"
         .unwrap();
     assert!(started.status.success(), "{started:?}");
     let client = scratch.client();
-    let names = ["mute", "bare", "old", "liar", "app"];
+    let names = ["mute", "bare", "old", "liar", "app", "sly"];
     let machines = names.map(|name| {
         json!({"name": name, "host": format!("me@{name}"), "port": 22,
             "fingerprint": format!("ssh://me@{name}")})
@@ -7196,7 +7215,7 @@ exec sh -c "$last"
     while events
         .next_of("machines")
         .as_array()
-        .is_none_or(|all| all.len() != 6 || all.iter().any(|m| m["status"] != "connected"))
+        .is_none_or(|all| all.len() != 7 || all.iter().any(|m| m["status"] != "connected"))
     {}
     let get = |target: &str| http(phone, "GET", target, owner, None);
 
@@ -7206,7 +7225,7 @@ exec sh -c "$last"
     assert!(asked.elapsed() < Duration::from_secs(20), "held back");
     assert_eq!(status, 200);
     let listed = answer["machines"].as_array().unwrap();
-    assert_eq!(listed.len(), 1, "{answer}");
+    assert_eq!(listed.len(), 2, "{answer}");
     let entry = &listed[0];
     assert_eq!(
         (&entry["id"], &entry["name"]),
@@ -7219,12 +7238,19 @@ exec sh -c "$last"
     );
     assert_eq!(nord.as_object().unwrap().len(), 3, "a name and colors only");
     let log = std::fs::read_to_string(bin.join("asked.log")).unwrap();
-    assert_eq!(log.lines().count(), 2, "only mute and liar: {log}");
+    assert_eq!(log.lines().count(), 3, "only mute, liar and sly: {log}");
+    // A scene this server doesn't ship: that theme's colors alone.
+    let mut plain = sly.clone();
+    plain.as_object_mut().unwrap().remove("scene");
+    assert_eq!(listed[1]["theme"], plain);
 
     let of = |name: &str| get(&format!("/api/theme?machine=ssh%3A%2F%2Fme%40{name}"));
     assert_eq!(of("app"), (200, nord.clone()));
     choose(&app, "Dracula");
     assert_eq!(of("app").1["name"], "Dracula", "the one it wears now");
+    choose(&app, "Rosefall Pink");
+    assert_eq!(of("app").1["scene"]["name"], "rosefall");
+    assert_eq!(of("sly"), (200, plain));
     for none in ["bare", "old", "liar", "gone"] {
         let (status, answer) = of(none);
         assert_eq!(status, 404, "{none}: {answer}");

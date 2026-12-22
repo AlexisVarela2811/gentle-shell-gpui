@@ -13,9 +13,13 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use gentle_core::theme::{
-    Source, Theme, builtin_themes, catalog, chosen_name, embedded_gentle, is_theme_file,
+    Source, builtin_themes, catalog, chosen_name, embedded_gentle, example_themes, is_theme_file,
     parse_pi_theme, pick_default,
 };
+
+use crate::scene::{self, Scene};
+
+type Theme = gentle_core::theme::Theme<Scene>;
 
 /// The app's data folder, as `crates/app/src/shared/data_dir.rs` resolves it:
 /// `GENTLE_SHELL_GPUI_DATA_DIR` when set (an isolated copy beside the
@@ -37,7 +41,8 @@ fn setting_theme(path: &Path) -> Option<String> {
 
 /// Every theme file in `dir` (`*.json`, and for the app's own folder shared
 /// `*.gentletheme` files too), sorted by name; unreadable files are skipped.
-/// The app's reader, `crates/app/src/shared/themes.rs`, without backdrops.
+/// The app's reader, `crates/app/src/shared/themes.rs`, with only the scene of
+/// a backdrop.
 fn read_theme_dir(dir: &Path, source: Source) -> Vec<Theme> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -48,7 +53,7 @@ fn read_theme_dir(dir: &Path, source: Source) -> Vec<Theme> {
         .filter(|path| is_theme_file(path, source))
         .filter_map(|path| {
             let text = std::fs::read_to_string(&path).ok()?;
-            parse_pi_theme(&text, source, Some(&path), |_, _, _| None)
+            parse_pi_theme(&text, source, Some(&path), scene::parse)
         })
         .collect();
     themes.sort_by_key(|theme| theme.name.to_lowercase());
@@ -87,7 +92,7 @@ fn resolve(app_dir: Option<&Path>, agent: &Path, gentle_root: Option<&Path>) -> 
         embedded_gentle(),
         gentle,
         user.into_iter()
-            .chain(gentle_core::theme::example_themes(|_, _, _| None))
+            .chain(example_themes(scene::parse))
             .chain(builtin_themes())
             .collect(),
     );
@@ -111,8 +116,8 @@ pub fn active() -> Theme {
 
 /// The active theme as the phone's base CSS-var roles: `name`, `light` (which
 /// way the client mixes) and the nine roles `app.css` consumes, as
-/// lowercase `#rrggbb`; and `app`, whether this host has the app whose
-/// theme it is.
+/// lowercase `#rrggbb`; its `scene` ([`Scene::data`]), if any; and `app`,
+/// whether this host has the app whose theme it is.
 pub fn vars() -> serde_json::Value {
     let mut vars = vars_of(&active());
     vars["app"] = app_settings(app_data_dir().as_deref()).is_some().into();
@@ -135,8 +140,19 @@ const PRESETS: [&str; 5] = [
     "Catppuccin Mocha",
 ];
 
+/// The animated theme listed first.
+const FIRST: &str = "Rosefall Pink";
+
+/// Scenes not offered: they paint the page 5 to 12 times over each frame, and
+/// take over twice a frame's 33 ms where a canvas is drawn without a GPU
+/// on a processor four times slower than a laptop's. A machine wearing one is
+/// followed all the same.
+const TOO_HEAVY: [&str; 3] = ["heavy-rain-forest", "tube-amp", "egdev-pulso"];
+
 /// [`PRESETS`] as [`vars`] answers one, in their embedded colors: never the
-/// host's theme files, which can hold another theme under the same name.
+/// host's theme files, which can hold another theme under the same name. And
+/// apart, as `animated`, the shipped themes with a scene but those
+/// [`TOO_HEAVY`], [`FIRST`] first.
 pub fn presets() -> serde_json::Value {
     let embedded: Vec<Theme> = embedded_gentle()
         .into_iter()
@@ -147,12 +163,21 @@ pub fn presets() -> serde_json::Value {
         .filter_map(|name| embedded.iter().find(|theme| theme.name == *name))
         .map(vars_of)
         .collect();
-    serde_json::json!({ "themes": themes })
+    let mut animated = example_themes(scene::parse);
+    animated.retain(|theme| {
+        theme
+            .background
+            .as_ref()
+            .is_some_and(|scene| !TOO_HEAVY.contains(&scene.name()))
+    });
+    animated.sort_by_key(|theme| theme.name != FIRST);
+    let animated: Vec<_> = animated.iter().map(vars_of).collect();
+    serde_json::json!({ "themes": themes, "animated": animated })
 }
 
 fn vars_of(theme: &Theme) -> serde_json::Value {
     let hex = |color: u32| format!("#{color:06x}");
-    serde_json::json!({
+    let mut vars = serde_json::json!({
         "name": theme.name.clone(),
         "light": theme.light,
         "vars": {
@@ -166,7 +191,11 @@ fn vars_of(theme: &Theme) -> serde_json::Value {
             "info": hex(theme.info),
             "error": hex(theme.danger),
         }
-    })
+    });
+    if let Some(scene) = &theme.background {
+        vars["scene"] = scene.data();
+    }
+    vars
 }
 
 #[cfg(test)]
@@ -328,6 +357,76 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(app);
         let _ = std::fs::remove_dir_all(agent);
+    }
+
+    #[test]
+    fn a_theme_carries_a_shipped_scene_and_nothing_else_it_draws() {
+        let (app, agent) = (scratch("scene"), scratch("scene-pi"));
+        choose(&app, "Mine");
+        let themes = theme_dir(&app);
+        let worn = |background: serde_json::Value| {
+            let theme = json!({"name": "Mine", "bg": "#102030", "text": "#ddeeff",
+                "background": background});
+            std::fs::write(themes.join("mine.json"), theme.to_string()).unwrap();
+            let vars = vars_of(&resolve(Some(&app), &agent, None));
+            assert_eq!(vars["vars"]["bg"], "#102030");
+            vars.get("scene").cloned()
+        };
+        assert_eq!(
+            worn(
+                json!({"scene": "koi-pond", "sky": ["#010203", "nope", "#040506"],
+                "speed": 99, "veil": 0.25})
+            ),
+            Some(json!({"name": "koi-pond", "sky": ["#010203", "#040506"],
+                "speed": 16.0, "veil": 0.25}))
+        );
+        assert_eq!(
+            worn(json!({"scene": "koi-pond.js"})),
+            Some(json!({"name": "koi-pond", "sky": [], "speed": 1.0, "veil": 0.5}))
+        );
+        for colors_only in [
+            json!({"sky": ["#010203"]}),
+            json!({"scene": "mine"}),
+            json!({"scene": "../koi-pond"}),
+            json!({"scene": "koi-pond", "sceneCode": "SCENES.x = {}"}),
+            json!({"scene": "koi-pond", "image": "koi.png"}),
+            json!({"scene": "koi-pond", "video": "koi.mp4"}),
+            json!({"scene": "koi-pond", "layers": [{"type": "shader", "shader": "stars"}]}),
+        ] {
+            assert_eq!(worn(colors_only.clone()), None, "{colors_only}");
+        }
+        // The person's own scene file replaces the shipped one in the app.
+        std::fs::write(themes.join("koi-pond.js"), "SCENES.koi = {}").unwrap();
+        assert_eq!(worn(json!({"scene": "koi-pond"})), None);
+        let _ = std::fs::remove_dir_all(app);
+        let _ = std::fs::remove_dir_all(agent);
+    }
+
+    #[test]
+    fn the_animated_themes_are_the_shipped_scenes_with_rosefall_pink_first() {
+        let presets = presets();
+        let animated = presets["animated"].as_array().unwrap();
+        let names: Vec<_> = animated
+            .iter()
+            .map(|theme| theme["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names[..3], ["Rosefall Pink", "Aurora", "Petals"]);
+        for theme in animated {
+            let scene = theme["scene"]["name"].as_str().unwrap();
+            assert!(crate::scene::shipped(scene).is_some(), "{scene}");
+        }
+        // Layers alone or a picture under the scene aren't drawn, and some
+        // scenes cost a phone too much.
+        for left_out in [
+            "Boreal",
+            "Gentle Panda Yozakura",
+            "Heavy Rain Forest",
+            "Tube Amp",
+            "EGDEV Pulso",
+        ] {
+            assert!(!names.contains(&left_out), "{left_out}");
+        }
+        assert_eq!(names.len(), 18);
     }
 
     #[test]

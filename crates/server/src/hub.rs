@@ -264,7 +264,15 @@ impl Link {
     /// The theme its machine's app wears; `None` without the app.
     fn theme(&self, id: &str) -> Result<Option<Value>, Failure> {
         let reply = self.ask_within(id, &wire::theme(id), THEME_DEADLINE)?;
-        wire::parse_theme(&reply).ok_or_else(|| refusal(&reply))
+        let mut theme = wire::parse_theme(&reply).ok_or_else(|| refusal(&reply))?;
+        // A scene this server doesn't ship never runs: the colors stay.
+        if let Some(Value::Object(theme)) = &mut theme
+            && let Some(name) = theme.get("scene").and_then(|scene| scene["name"].as_str())
+            && crate::scene::shipped(name).is_none()
+        {
+            theme.remove("scene");
+        }
+        Ok(theme)
     }
 
     fn ask_within(&self, id: &str, message: &Value, deadline: Duration) -> Result<Value, Failure> {

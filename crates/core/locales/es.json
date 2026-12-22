@@ -2431,6 +2431,7 @@
   "phone.ui.theme_host_no_app": "Allí no hay app de escritorio: {theme}",
   "phone.ui.theme_machine": "Como {machine}",
   "phone.ui.theme_machine_away": "No disponible ahora. Último tema: {theme}",
+  "phone.ui.theme_animated": "Animados",
   "phone.ui.theme_custom_hint": "El tuyo",
   "phone.ui.theme_loading": "Cargando temas…",
   "phone.ui.theme_failed": "No se pudieron leer los demás temas: {error}",

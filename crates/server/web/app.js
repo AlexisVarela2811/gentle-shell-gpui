@@ -3881,12 +3881,13 @@ export function settingsScreen() {
   const look = globalThis.gentleTheme;
   const looks = h('div', { class: 'looks' });
   const lookSection = () => (look ? h('div', {}, h('h2', { class: 'label eyebrow', id: 'theme-of' }, ui('theme')), looks) : null);
-  const presets = { list: null, error: '' };
+  const presets = { list: null, animated: [], error: '' };
   const worn = { list: null, error: '' }; // each machine's `{id, name, theme}`
   let editor = null;
   async function readPresets() {
     try {
-      presets.list = (await request('api/themes')).themes.map(look.clean).filter(Boolean);
+      const { themes, animated = [] } = await request('api/themes');
+      [presets.list, presets.animated] = [themes, animated].map((list) => list.map(look.clean).filter(Boolean));
     } catch (error) {
       presets.error = error.message;
     }
@@ -3920,8 +3921,9 @@ export function settingsScreen() {
     const host = look.host();
     const custom = look.custom();
     const list = [...(presets.list || [])];
+    const animated = [...presets.animated];
     // The one applied stays listed when the host can't be read.
-    if (choice?.kind === 'preset' && !list.some((theme) => theme.name === choice.name)) list.push(choice);
+    if (choice?.kind === 'preset' && ![...list, ...animated].some((theme) => theme.name === choice.name)) (choice.scene ? animated : list).push(choice);
     const row = (kind, theme, name, note, machine) => {
       const checked = kind === (choice?.kind ?? null) && (kind !== 'preset' || theme.name === choice.name) && machine?.id === choice?.id;
       return h('li', {}, h('button', {
@@ -3945,7 +3947,10 @@ export function settingsScreen() {
         row(null, host, ui('theme_host'), hostNote),
         machineRows(choice, row),
         list.map((theme) => row('preset', theme, theme.name)),
-        custom ? row('custom', custom, custom.name, ui('theme_custom_hint')) : null),
+        custom ? row('custom', custom, custom.name, ui('theme_custom_hint')) : null,
+        animated.length ? h('li', { role: 'group', 'aria-labelledby': 'theme-animated' },
+          h('h3', { class: 'label eyebrow', id: 'theme-animated' }, ui('theme_animated')),
+          h('ul', { class: 'opts' }, animated.map((theme) => row('preset', theme, theme.name)))) : null),
       failed ? h('p', { class: 'err', role: 'alert' }, ui('theme_failed', { error: failed }))
         : presets.list && worn.list ? null : h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('theme_loading')),
       h('button', { class: 'btn sec small', type: 'button', 'data-key': 'theme-edit', onclick: () => {
