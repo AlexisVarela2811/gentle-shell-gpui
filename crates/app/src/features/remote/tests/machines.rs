@@ -1029,11 +1029,11 @@ mod host_role {
         });
     }
 
-    /// A removal ended while its record couldn't be saved is saved with the
-    /// next list: the machine dropping out of the host's list then isn't
-    /// taken at the next start for one removed here.
+    /// A removal that ended while its record couldn't be saved leaves no
+    /// record: the machine dropping out of the host's list, with saving
+    /// still failing, isn't taken at the next start for one removed here.
     #[gpui_kit::test]
-    fn an_ended_removal_that_couldnt_be_saved_is_saved_with_the_next_list(cx: &mut TestAppContext) {
+    fn an_ended_removal_that_couldnt_be_saved_leaves_no_record(cx: &mut TestAppContext) {
         use pi_rpc::remote::relay::{self as wire, MachineList};
 
         let scratch = Scratch::new("machines-removal-retry");
@@ -1070,13 +1070,14 @@ mod host_role {
         let blocked = remote.join(format!(".machines-removed.json.{}.tmp", std::process::id()));
         std::fs::create_dir(&blocked).unwrap();
         hear(&[&home, &far], cx);
-        assert_eq!(removals(&scratch), std::slice::from_ref(&far.fingerprint));
+        assert!(removals(&scratch).is_empty());
         cx.update(|cx| assert!(get(cx).unwrap().machines_error().is_some()));
 
-        std::fs::remove_dir(&blocked).unwrap();
         hear(&[&home], cx);
         assert_eq!(saved(&scratch), std::slice::from_ref(&home));
-        assert!(removals(&scratch).is_empty());
+        std::fs::remove_dir(&blocked).unwrap();
+        scratch.start(cx);
+        cx.update(|cx| assert!(!get(cx).unwrap().forgot_machine(&far.fingerprint)));
     }
 
     #[gpui_kit::test]

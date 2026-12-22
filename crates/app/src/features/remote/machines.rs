@@ -271,6 +271,8 @@ impl Machines {
                 saved
             }
             Some(Err(error)) => {
+                // Which removals still stand can't be told without the list.
+                machines.forgotten.clear();
                 machines.error = Some(error);
                 Vec::new()
             }
@@ -314,16 +316,18 @@ impl Machines {
 
     /// Keep only the removals `keep` says still stand, saving them when
     /// the saved ones differ (one dropped now, or before in a save that
-    /// failed); a save that fails is kept in the list's error.
+    /// failed); a save that fails is kept in the list's error, and the
+    /// record goes: a stale one would forget workspaces still wanted, and
+    /// none only keeps some of a machine removed.
     /// They change here even then: each one dropped is a machine listed
-    /// again, whose workspaces must not go, and a record left behind for a
-    /// listed machine is dropped at the next start ([`Self::load`]).
+    /// again, whose workspaces must not go.
     fn keep_removals(&mut self, keep: impl Fn(&str) -> bool) {
         self.forgotten.retain(|gone| keep(gone));
         if let Some(dir) = self.dir.as_deref()
             && read_removed(dir) != self.forgotten
             && let Err(error) = write_removed(dir, &self.forgotten)
         {
+            let _ = std::fs::remove_file(dir.join(REMOVED_FILE));
             self.error = Some(error);
         }
     }

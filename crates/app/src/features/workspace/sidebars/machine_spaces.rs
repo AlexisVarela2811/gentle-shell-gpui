@@ -2486,6 +2486,83 @@ mod tests {
         assert_eq!(machines, ["not-loaded".to_string()]);
     }
 
+    /// Every session lists once: in its workspace, else in its folder's
+    /// group, else loose, in that order.
+    #[gpui_kit::test]
+    fn every_session_lists_once_and_in_order(cx: &mut TestAppContext) {
+        let sessions = vec![
+            listed("loose-a", None),
+            listed("g1-a", Some("/srv/other")),
+            listed("root", Some("/")),
+            listed("in", Some("/srv/app")),
+            listed("g2-a", Some("/srv/apps")),
+            listed("deep", Some("/srv/app/web/x")),
+            listed("g1-b", Some("/srv/other/")),
+        ];
+        let (workspace, mut cx, saved, _scratch, _received) = served(cx, "spaces-once", sessions);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx);
+                ws.add_machine_space(&saved.fingerprint, "/srv/app/web", cx);
+            })
+        });
+        draw(&mut cx);
+        let mut drawn = Vec::new();
+        for a in ["w0", "w1", "w2", "0", "1", "2", "3", "loose"] {
+            for b in 0..8 {
+                let row: &'static str =
+                    Box::leak(format!("sidebar-remote-session-0-{a}-{b}").into_boxed_str());
+                if let Some(at) = cx.debug_bounds(row) {
+                    drawn.push((f32::from(at.origin.y) as i32, row));
+                }
+            }
+        }
+        let order: Vec<_> = drawn.iter().map(|(_, r)| *r).collect();
+        drawn.sort();
+        let by_y: Vec<_> = drawn.iter().map(|(_, r)| *r).collect();
+        assert_eq!(order, by_y);
+        assert_eq!(
+            by_y,
+            [
+                "sidebar-remote-session-0-w0-0",
+                "sidebar-remote-session-0-w1-0",
+                "sidebar-remote-session-0-0-0",
+                "sidebar-remote-session-0-0-1",
+                "sidebar-remote-session-0-1-0",
+                "sidebar-remote-session-0-loose-0",
+                "sidebar-remote-session-0-loose-1",
+            ]
+        );
+    }
+
+    /// With the machines' list unreadable at start, no removal recorded
+    /// stands: one left behind for a machine still theirs forgets nothing.
+    #[gpui_kit::test]
+    fn an_unreadable_machine_list_forgets_no_workspace(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, scratch, _received) =
+            served(cx, "spaces-list-unreadable", Vec::new());
+        let dir = scratch.0.join("remote");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("machines.json"), "{ not json").unwrap();
+        std::fs::write(
+            dir.join("machines-removed.json"),
+            serde_json::json!([saved.fingerprint]).to_string(),
+        )
+        .unwrap();
+        let store = scratch.0.join("settings.json");
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx);
+            });
+            remote::load(Some(store), Some(dir), false, cx);
+            workspace.update(cx, |ws, cx| ws.forget_removed_machine_spaces(cx));
+        });
+        assert_eq!(
+            workspace.read_with(&cx, |ws, _| ws.machine_spaces.list.len()),
+            1
+        );
+    }
+
     /// While searching, a machine whose only match is one of its
     /// workspaces' names still lists, with that workspace and not the
     /// others; a workspace holding a matching session lists too.
