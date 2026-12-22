@@ -52,10 +52,12 @@ mod push;
 mod role;
 mod rpc;
 mod saved;
+mod scene;
 mod service;
 mod tailnet;
 #[cfg(unix)]
 mod terminal;
+mod theme;
 mod web;
 
 use std::process::ExitCode;
