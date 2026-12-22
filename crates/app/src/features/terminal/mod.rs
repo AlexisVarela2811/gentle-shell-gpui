@@ -287,6 +287,9 @@ pub struct TerminalView {
     /// path is typed as this computer writes it; a pane's shell runs where
     /// the workspace's agents do and reads it as that backend spells it.
     local_shell: bool,
+    /// Whether the shell's first output already told the PTY its grid a
+    /// second time ([`Self::tell_grid_again`]).
+    grid_told_again: bool,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -718,6 +721,7 @@ impl TerminalView {
             stream_pace: Default::default(),
             shell_kind,
             local_shell,
+            grid_told_again: false,
         }
     }
 
@@ -1148,8 +1152,35 @@ impl TerminalView {
             // New content (`TerminalDamaged`, which redraws the pane) tells
             // this computer's shell wrote; the window-level events a pane
             // doesn't use.
-            RioEvent::TerminalDamaged(_) => self.tell_shell_wrote(cx),
+            RioEvent::TerminalDamaged(_) => {
+                self.tell_grid_again();
+                self.tell_shell_wrote(cx);
+            }
             _ => {}
+        }
+    }
+
+    /// The shell has spoken, so its backend is up: tell the PTY the grid the
+    /// pane measured once more. The resize the first paint sent can be lost
+    /// while a backend like `wsl.exe` is still starting, and the pane would
+    /// keep the grid it invented until the window changed (#1528). Only the
+    /// first output does it: every later change is told by the paint.
+    fn tell_grid_again(&mut self) {
+        if self.grid_told_again {
+            return;
+        }
+        let size = {
+            let geometry = self.geometry.borrow();
+            if geometry.engine_size.is_none() {
+                // Not measured yet: the paint tells it, and the next output
+                // repeats that one.
+                return;
+            }
+            geometry.window_size()
+        };
+        self.grid_told_again = true;
+        if let Some(pty) = &self.pty {
+            let _ = pty.send(Msg::Resize(size));
         }
     }
 
@@ -3746,6 +3777,70 @@ mod tests {
             }
         }
         typed
+    }
+
+    /// Every grid the pane told its PTY, as rows and columns.
+    fn told_grids(rx: &channel::Receiver<rio_vt::event::Msg>) -> Vec<(u16, u16)> {
+        let mut grids = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let rio_vt::event::Msg::Resize(size) = msg {
+                grids.push((size.rows, size.cols));
+            }
+        }
+        grids
+    }
+
+    /// A batch of the shell's output reaches the pane.
+    fn shell_output(view: &gpui_kit::Entity<super::TerminalView>, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.on_term_event(RioEvent::TerminalDamaged(0), cx)
+            })
+        });
+    }
+
+    /// The pane tells the PTY its grid once more when the shell first
+    /// speaks: the resize the first paint sent can be lost while a backend
+    /// like `wsl.exe` is still starting, and the pane would keep the grid it
+    /// invented until the window changed (#1528). Output after that leaves
+    /// the PTY at the grid the paint keeps.
+    #[gpui::test]
+    fn the_shells_first_output_tells_the_pty_the_measured_grid_again(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (host, cx, rx) = captured_pane(cx, None, Vec::new());
+        let view = host.read_with(cx, |host, _| host.terminal.clone());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("terminal-input").is_some(),
+            "the pane is drawn"
+        );
+        let measured = view.read_with(cx, |view, _| {
+            let geometry = view.geometry.borrow();
+            assert!(
+                geometry.engine_size.is_some(),
+                "the paint measured the pane"
+            );
+            (geometry.lines as u16, geometry.columns as u16)
+        });
+        assert_eq!(
+            told_grids(&rx),
+            vec![measured],
+            "the first paint told the PTY the grid it measured"
+        );
+
+        shell_output(&view, cx);
+        assert_eq!(
+            told_grids(&rx),
+            vec![measured],
+            "the shell is up: the PTY is told the measured grid again"
+        );
+
+        shell_output(&view, cx);
+        assert!(
+            told_grids(&rx).is_empty(),
+            "later output leaves the PTY at the grid the paint keeps"
+        );
     }
 
     /// A row dragged from the Files panel onto a local pane types its path
