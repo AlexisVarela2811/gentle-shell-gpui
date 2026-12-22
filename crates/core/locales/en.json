@@ -108,6 +108,8 @@
   "settings.appearance.theme.background_summary_image": "Your image replaces the theme's picture; the theme's colors stay.",
   "settings.appearance.theme.background_summary_video": "Your video plays silently behind the panes; the theme's colors stay.",
   "settings.appearance.theme.background_file": "File",
+  "settings.appearance.theme.background_animate": "Animate the picture",
+  "settings.appearance.theme.background_animate_hint": "Its falling water, leaves, sky and lamps move, found in the picture itself, under a slow camera.",
   "settings.appearance.theme.background_change": "Change…",
   "settings.appearance.theme.background_remove": "Remove",
   "settings.appearance.theme.background_prompt_image": "Choose a background image",

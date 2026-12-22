@@ -48,6 +48,13 @@ No tool detects malicious code reliably. The checks narrow down what a person mu
 - **Starting with the machine.** `install` acts only for the account that runs it and needs no administrator: a systemd **user** unit (never root's or a system unit) with linger on Linux, a launchd agent in `~/Library/LaunchAgents` on macOS, the account's `HKCU\…\Run` value on Windows; `uninstall` removes it and stops the running server. The systemd unit sets the PATH `install` found, keeping only absolute folders: the server starts sessions in folders its clients pick, and an empty, `.` or other relative entry would find `node` or `git` inside the opened project. An entry systemd can't hold as written (a newline, not UTF-8) is dropped, and `%`, `\` and `"` are escaped.
 - **Install scripts.** `install.sh` and `install.ps1` download only from the project's GitHub releases over HTTPS (or `GENTLE_SHELL_SERVER_BASE_URL`, which a person sets), check the archive's SHA-256 against the release's `SHA256SUMS` and stop on a mismatch, install without root by default (`sudo` only for `--system` or an unwritable `--prefix`), and print every command under `--dry-run`. `curl | sh` trusts the script as served from `main`; the same scripts are attached to each release, and `SHA256SUMS` covers them, for anyone who wants to check before running. The binaries are ad-hoc signed on macOS (not notarized; `curl` sets no quarantine attribute) and unsigned on Windows.
 
+## Shared themes
+
+A `.gentletheme` file can carry code, and people import it from links:
+
+- Its scene (JavaScript) runs in QuickJS without files, network or timers, each frame time-boxed and its memory capped (`shared/backdrop/scene.rs`).
+- Its shaders (WGSL) run on the GPU the whole desktop uses (`shared/backdrop/gpu/wgsl.rs`). A shader only computes a color: declaring bindings, overrides or entry points is refused. Its calls are bounded, every loop is rewritten to stop at a budget per pixel, and a layer that is still far too slow in a tiny trial frame is left out. Weakening any of these lets a theme freeze the person's screen.
+
 ## Automatic checks
 
 `security.yml` (pull requests, pushes to `main`, Mondays for new advisories):

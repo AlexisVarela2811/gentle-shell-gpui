@@ -474,17 +474,18 @@ impl SettingsView {
         let shown = backdrop::shown(cx);
         // Blur softens the theme's own picture or scene; a sky gradient is
         // already soft, and without a backdrop there is nothing to blur.
-        let blurrable = shown.is_some_and(|b| b.image.is_some() || b.scene.is_some());
+        let drawn = |b: &backdrop::Backdrop| b.scene.is_some() || b.layers.is_some();
+        let blurrable = shown.is_some_and(|b| b.image.is_some() || drawn(b));
         let moves = shown.is_some_and(backdrop::Backdrop::moves);
         let blur_note = match shown {
             None if active.background.is_some() => {
                 language::text(cx, "settings.appearance.theme.blur_hidden")
             }
             _ if !blurrable => language::text(cx, "settings.appearance.theme.blur_none"),
-            Some(b) if b.scene.is_some() && b.image.is_none() => {
+            Some(b) if drawn(b) && b.image.is_none() => {
                 language::text(cx, "settings.appearance.theme.blur_scene")
             }
-            Some(b) if b.scene.is_some() => {
+            Some(b) if drawn(b) => {
                 language::text(cx, "settings.appearance.theme.blur_picture_and_scene")
             }
             _ => language::text(cx, "settings.appearance.theme.blur_hint"),
@@ -1167,7 +1168,8 @@ impl SettingsView {
             .active_theme()
             .background
             .as_ref()
-            .is_some_and(|b| b.scene.is_some());
+            .is_some_and(|b| b.scene.is_some() || b.layers.is_some());
+        let animates = kind == MediaKind::Image && custom.fit == Fit::Cover;
         let controls = &self.custom_background;
         let mut rows = vec![
             setting(
@@ -1217,7 +1219,26 @@ impl SettingsView {
                 language::text(cx, "settings.appearance.theme.background_dim_hint"),
                 true,
             ),
-            slider_row(
+        ];
+        if animates {
+            rows.push(setting(
+                language::text(cx, "settings.appearance.theme.background_animate"),
+                Some(
+                    language::text(cx, "settings.appearance.theme.background_animate_hint").into(),
+                ),
+                switch(
+                    "background-animate",
+                    custom.animate,
+                    cx.listener(|_, on: &bool, _, cx| {
+                        edit_background(cx, |c| c.animate = *on);
+                        cx.notify();
+                    }),
+                ),
+            ));
+        }
+        // An animated picture moves by itself, not with the pointer.
+        if !(animates && custom.animate) {
+            rows.push(slider_row(
                 language::text(cx, "settings.appearance.theme.background_parallax"),
                 &controls.parallax,
                 if custom.parallax > 0. {
@@ -1227,8 +1248,8 @@ impl SettingsView {
                 },
                 language::text(cx, "settings.appearance.theme.background_parallax_hint"),
                 true,
-            ),
-        ];
+            ));
+        }
         if theme_scene {
             rows.push(setting(
                 language::text(cx, "settings.appearance.theme.background_keep_scene"),

@@ -6,7 +6,7 @@
 //! "customBackground": {
 //!   "path": "/abs/file.(png|jpg|gif|webp|mp4|mov|m4v|webm)",
 //!   "fit": "cover", "position": [0.5, 0.5], "dim": 0.2, "parallax": 0,
-//!   "videoSpeed": 1, "loop": true, "pauseOnBattery": false, "keepScene": true
+//!   "videoSpeed": 1, "loop": true, "pauseOnBattery": false, "keepScene": true, "animate": false
 //! }
 //! ```
 //!
@@ -15,6 +15,7 @@
 //! effects make way.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gentle_core::backdrop_layout::MAX_PARALLAX;
 use gpui_kit::{App, Global};
@@ -51,6 +52,10 @@ pub struct CustomBackground {
     pub pause_on_battery: bool,
     /// The theme's scene keeps drawing over it.
     pub keep_scene: bool,
+    /// What could move in a picture does: its water, leaves, sky and lamps
+    /// ([`model::auto_effects`]), under a slow camera. Only where it covers
+    /// the window.
+    pub animate: bool,
 }
 
 impl Default for CustomBackground {
@@ -65,6 +70,7 @@ impl Default for CustomBackground {
             looping: true,
             pause_on_battery: false,
             keep_scene: true,
+            animate: false,
         }
     }
 }
@@ -126,6 +132,7 @@ impl CustomBackground {
                 looping: flag("loop", d.looping),
                 pause_on_battery: flag("pauseOnBattery", d.pause_on_battery),
                 keep_scene: flag("keepScene", d.keep_scene),
+                animate: flag("animate", d.animate),
             }
             .clamped(),
         )
@@ -142,6 +149,7 @@ impl CustomBackground {
             "loop": self.looping,
             "pauseOnBattery": self.pause_on_battery,
             "keepScene": self.keep_scene,
+            "animate": self.animate,
         })
     }
 }
@@ -266,8 +274,9 @@ fn refresh(cx: &mut App) {
 /// `theme`'s backdrop with `custom` over it: the custom picture (`picture`,
 /// once read) or video replaces the theme's picture and video, with the
 /// custom fit, position, dim and parallax; the theme's camera and effects
-/// leave with its picture, its sky stays, and its scene stays while
-/// `keep_scene` is on. `None` when nothing is left to draw.
+/// leave with its picture, its sky stays, and its scene and layers stay
+/// while `keep_scene` is on, but for the layers the custom background takes
+/// the place of (`Layer::ground`). `None` when nothing is left to draw.
 fn over(
     theme: Option<&Backdrop>,
     custom: Option<&CustomBackground>,
@@ -294,8 +303,33 @@ fn over(
     backdrop.parallax = custom.parallax;
     if !custom.keep_scene {
         backdrop.scene = None;
+        backdrop.layers = None;
     }
+    if custom.animate && !video && custom.fit == Fit::Cover {
+        backdrop.effects = model::auto_effects();
+        // And the air it calls for, under what the theme draws over it.
+        let mut layers = backdrop.layers.as_deref().cloned().unwrap_or_default();
+        layers.stage.auto = true;
+        backdrop.layers = Some(Arc::new(layers));
+        // The camera moves it instead of the pointer.
+        backdrop.parallax = 0.;
+        backdrop.camera = Some(model::Camera {
+            zoom: 0.05,
+            pan: 0.012,
+            period: 110.,
+            focus: custom.position,
+            at: custom.position,
+        });
+    }
+    backdrop.layers = backdrop.layers.map(|layers| {
+        let mut over = (*layers).clone();
+        let mut kept = layers.stage.layers.iter().map(|layer| !layer.ground);
+        over.art.retain(|_| kept.next().unwrap_or(true));
+        over.stage.layers.retain(|layer| !layer.ground);
+        Arc::new(over)
+    });
     let nothing = backdrop.scene.is_none()
+        && backdrop.layers.is_none()
         && backdrop.image.is_none()
         && backdrop.video.is_none()
         && backdrop.sky.is_empty();
@@ -320,7 +354,6 @@ mod tests {
     use super::*;
     use crate::shared::backdrop::model::SceneCode;
     use gpui_kit::Image;
-    use std::sync::Arc;
 
     fn picture() -> Picture {
         (
@@ -345,6 +378,7 @@ mod tests {
             pan: 0.02,
             period: 60.,
             focus: (0.5, 0.5),
+            at: (0.5, 0.5),
         });
         theme.sky = vec![0x102030];
         theme.dim = 0.5;
@@ -402,6 +436,51 @@ mod tests {
                 .scene,
             None
         );
+    }
+
+    #[test]
+    fn animating_a_picture_moves_what_it_finds_only_where_it_covers() {
+        let custom = CustomBackground {
+            animate: true,
+            position: (0.5, 1.),
+            parallax: 0.04,
+            ..CustomBackground::for_file("/me/photo.png".into())
+        };
+        let shown = over(None, Some(&custom), Some(&picture())).unwrap();
+        assert!(shown.picture_moves() && shown.effects.iter().all(|e| e.key.is_some()));
+        assert_eq!(shown.camera.unwrap().at, (0.5, 1.), "its anchor stays");
+        assert_eq!(
+            CustomBackground::from_json(&custom.to_json()),
+            Some(custom.clone())
+        );
+        let whole = CustomBackground {
+            fit: Fit::Contain,
+            ..custom
+        };
+        let shown = over(None, Some(&whole), Some(&picture())).unwrap();
+        assert!(!shown.picture_moves());
+    }
+
+    #[test]
+    fn a_custom_picture_takes_the_place_of_the_layer_the_others_lie_on() {
+        let background = json!({"layers": [
+            {"type": "shader", "shader": "nebula"},
+            {"type": "particles", "shape": "star"}
+        ]});
+        let theme = model::parse(&json!({ "background": background }), None, |_| None).unwrap();
+        let custom = CustomBackground::for_file("/me/photo.png".into());
+        let shown = over(Some(&theme), Some(&custom), Some(&picture())).unwrap();
+        let layers = shown.layers.unwrap();
+        assert_eq!(layers.stage.layers.len(), 1);
+        assert_eq!(layers.stage.layers[0].at, "layers[1]");
+        assert_eq!(layers.art, [model::Art::None]);
+
+        let alone = CustomBackground {
+            keep_scene: false,
+            ..custom
+        };
+        let shown = over(Some(&theme), Some(&alone), Some(&picture())).unwrap();
+        assert_eq!(shown.layers, None);
     }
 
     #[test]
