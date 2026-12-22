@@ -1585,6 +1585,56 @@ mod tests {
         assert_eq!(rows[0].2, "running");
     }
 
+    /// A helper retained while running stops counting as active once a later
+    /// document reports it completed with the same id: the chip returns to
+    /// `0/1`, keeping the row and its final status.
+    #[gpui::test]
+    fn the_helpers_chip_returns_to_zero_when_a_retained_helper_completes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let cwd = std::env::temp_dir();
+        let (view, cx) =
+            cx.add_window_view(|window, cx| SessionView::new(cwd, None, window, cx, false));
+        view.update(cx, |view, _| {
+            let doc = |summary: serde_json::Value, tasks: serde_json::Value| {
+                gentle_core::activity::parse(&[json!({
+                    "schema": gentle_core::activity::SCHEMA,
+                    "summary": summary,
+                    "tasks": tasks,
+                })
+                .to_string()])
+            };
+            let running = doc(
+                json!({"running": 1}),
+                json!([{"summary": {"id": "t1", "agent": "worker", "status": "running"}}]),
+            );
+            let missed = gentle_core::activity::retain_finished(running, doc(json!({}), json!([])));
+            let missed = gentle_core::activity::retain_finished(
+                Some(missed),
+                gentle_core::activity::parse(&["not json".to_string()]),
+            );
+            let completed = doc(
+                json!({"finished": 1}),
+                json!([{"summary": {
+                    "id": "t1",
+                    "agent": "worker",
+                    "status": "completed",
+                    "endedAt": 1732000004200u64
+                }}]),
+            );
+            view.activity.agents = Some(gentle_core::activity::retain_finished(
+                Some(missed),
+                completed,
+            ));
+        });
+        let (active, total, rows) = view.read_with(cx, |view, _| {
+            let (active, rows) = view.helper_rows();
+            (active, view.helper_total(), rows)
+        });
+        assert_eq!((active, total), (0, 1));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].2, "completed");
+    }
+
     #[test]
     fn rate_limit_warnings_parse() {
         assert_eq!(

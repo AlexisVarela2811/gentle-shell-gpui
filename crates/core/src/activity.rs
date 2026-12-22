@@ -415,6 +415,31 @@ mod tests {
         assert_eq!(merged.tasks[0].summary.ended_at, Some(1732000000400));
     }
 
+    /// A helper first seen running, missed through an empty and an unparseable
+    /// document, and later reported completed with the same id: the newest
+    /// document wins, keeping its own `ended_at` instead of an invented one.
+    #[test]
+    fn a_completed_document_after_missed_ones_wins_with_its_ended_at() {
+        let running = parse(&[PAYLOAD.to_string()]);
+        let empty = parse(&[
+            r#"{"schema":"gentle-agents.activity/v1","summary":{},"tasks":[]}"#.to_string(),
+        ]);
+        let merged = retain_finished(running, empty);
+        let merged = retain_finished(Some(merged), parse(&["not json".to_string()]));
+        assert_eq!(merged.tasks.len(), 1);
+        assert_eq!(merged.tasks[0].summary.status, "running");
+
+        // The final document lists the same id as completed with its real
+        // endedAt (older than the last activity seen while running).
+        let completed = parse(&[
+            r#"{"schema":"gentle-agents.activity/v1","summary":{"finished":1},"tasks":[{"summary":{"id":"t_abc123","agent":"explore","status":"completed","createdAt":1732000000000,"startedAt":1732000000100,"endedAt":1732000004200,"lastActivityAt":1732000005000,"turns":2,"toolCalls":3}}]}"#.to_string(),
+        ]);
+        let merged = retain_finished(Some(merged), completed);
+        assert_eq!(merged.tasks.len(), 1);
+        assert_eq!(merged.tasks[0].summary.status, "completed");
+        assert_eq!(merged.tasks[0].summary.ended_at, Some(1732000004200));
+    }
+
     /// A widget frame that never arrived (dropped, cleared or unparseable)
     /// loses nothing, and the next document that lists the helper again is
     /// the newest word on it; a helper first seen there keeps its own status.
