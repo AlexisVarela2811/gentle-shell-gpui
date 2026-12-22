@@ -17,9 +17,11 @@ use gpui_kit::ImageFormat;
 use resvg::{tiny_skia, usvg};
 
 use super::effects::{Effects, Patch, Picture};
-use super::model::EffectKind;
+use super::gpu::{Look as Finish, Moment, Stage};
 use super::model::image_rect;
-use super::scene::{Engine, STRIDE, pace};
+use super::model::{EffectKind, Fit, Key};
+use super::runner::GPU_SHARE;
+use super::scene::{AppState, Engine, Pace, STRIDE, pace};
 use super::subpaths;
 use crate::shared::themes::Theme;
 
@@ -39,6 +41,21 @@ const GAP: u32 = 4;
 /// More shapes than this in a frame is called out as heavy.
 const HEAVY: usize = 4000;
 
+/// GPU time per frame past which a preview says the layers are heavy.
+const HEAVY_GPU: Duration = Duration::from_millis(7);
+
+/// A moment of the layers in the preview's window.
+fn moment(time: f64, picture: Option<[f32; 4]>) -> Moment {
+    Moment {
+        size: WINDOW,
+        time,
+        picture,
+        pointer: (0., 0.),
+        app: AppState::default(),
+        look: Finish::default(),
+    }
+}
+
 /// What the preview of one theme came to.
 pub struct Look {
     /// The 2 × 2 grid as PNG, unless the scene failed before drawing.
@@ -46,8 +63,8 @@ pub struct Look {
     pub report: String,
 }
 
-/// Draw `theme`'s scene (or its picture's camera and effects), or `None`
-/// when it has neither.
+/// Draw `theme`'s layers and scene (or its picture's camera and effects),
+/// or `None` when it has none of them.
 pub fn render(theme: &Theme) -> Option<Look> {
     let backdrop = theme.background.as_ref()?;
     let natural = backdrop.image.as_ref().and(backdrop.image_size);
@@ -58,6 +75,7 @@ pub fn render(theme: &Theme) -> Option<Look> {
             "none (the picture's camera and effects only)",
             super::STILL.clone(),
         ),
+        None if backdrop.layers.is_some() => ("none", super::STILL.clone()),
         None => return None,
     };
     let mut effects = backdrop
@@ -90,6 +108,37 @@ pub fn render(theme: &Theme) -> Option<Look> {
             "Effects: {} on the picture; see <stem>.effects.png for each one at four moments a quarter cycle apart.",
             backdrop.effects.len()
         );
+    }
+    let covers = backdrop.layers_cover(natural.is_some() && backdrop.fit == Fit::Cover);
+    let mut stage = None;
+    if let Some(setup) = backdrop.stage(theme, covers, 0.) {
+        match Stage::new(&setup, None) {
+            Ok((ready, notes)) => {
+                if covers {
+                    effects = None;
+                }
+                if backdrop.layers.is_some() {
+                    let _ = writeln!(
+                        report,
+                        "Layers: {} drawn: {}.",
+                        ready.count(),
+                        if notes.is_empty() {
+                            "nothing to fix"
+                        } else {
+                            "fix what follows"
+                        }
+                    );
+                }
+                for note in &notes {
+                    let _ = writeln!(report, "Fix: {note}");
+                }
+                stage = Some(ready);
+            }
+            Err(error) => {
+                let notes = setup.layers.notes.join("\nFix: ");
+                let _ = writeln!(report, "\nThe layers can't be drawn: {error}\n{notes}");
+            }
+        }
     }
     let colors = super::model::scene_colors(theme);
     let engine = match Engine::new(&code, &colors, backdrop.cell) {
@@ -124,7 +173,30 @@ pub fn render(theme: &Theme) -> Option<Look> {
             .as_mut()
             .map(|e| e.render(t, shown))
             .unwrap_or_default();
-        let svg = frame_svg(theme, &commands, &points, image, &patches);
+        let layers = match stage.as_mut().map(|s| s.render(&moment(t, image))) {
+            Some(Ok(frame)) => {
+                let (width, height) = frame.pixels.dimensions();
+                let mut rgba = frame.pixels.into_raw();
+                for pixel in rgba.as_chunks_mut::<4>().0 {
+                    pixel.swap(0, 2);
+                }
+                png_image(width, height, rgba, 0., 0., WINDOW.0, WINDOW.1)
+            }
+            Some(Err(error)) => {
+                let _ = writeln!(report, "\nThe layers failed at t = {t} s: {error}");
+                stage = None;
+                None
+            }
+            None => None,
+        };
+        let svg = frame_svg(
+            theme,
+            &commands,
+            &points,
+            image,
+            &patches,
+            layers.as_deref(),
+        );
         match rasterize(&svg) {
             Ok(tile) => tiles.push(tile),
             Err(error) => {
@@ -140,7 +212,26 @@ pub fn render(theme: &Theme) -> Option<Look> {
     let costs = timed(&engine, effects.as_mut(), shown, WINDOW);
     let average = costs.iter().sum::<Duration>() / costs.len().max(1) as u32;
     let worst = costs.iter().max().copied().unwrap_or_default();
-    let rate = |cost: Duration, motion: super::Motion| 1. / pace(cost, motion.pace()).as_secs_f64();
+    // The GPU's part, over a second's worth of frames.
+    let picture = natural.map(|n| image_rect(WINDOW, n, backdrop.camera.as_ref(), 20.));
+    let gpu = stage.as_mut().map(|stage| {
+        let took: Vec<Duration> = (0..TIMED)
+            .filter_map(|i| {
+                let t = 20. + i as f64 / 24.;
+                Some(stage.render(&moment(t, picture)).ok()?.gpu)
+            })
+            .collect();
+        took.iter().sum::<Duration>() / took.len().max(1) as u32
+    });
+    let rate = |cost: Duration, motion: super::Motion| {
+        let limit = motion.pace();
+        let drawn = Pace {
+            share: GPU_SHARE,
+            ..limit
+        };
+        let interval = pace(cost, limit).max(pace(gpu.unwrap_or_default(), drawn));
+        1. / interval.as_secs_f64()
+    };
     let (fps, fluid) = (
         rate(average, super::Motion::Smooth),
         rate(average, super::Motion::Fluid),
@@ -162,6 +253,19 @@ pub fn render(theme: &Theme) -> Option<Look> {
         large.as_secs_f64() * 1000.,
     );
     let mut notes = Vec::new();
+    if let Some(gpu) = gpu {
+        let _ = writeln!(
+            report,
+            "GPU time: {:.1} ms a frame at 1280 x 800, on this machine (under 4 is light; a larger window costs up to 1.4 times that and no more).",
+            gpu.as_secs_f64() * 1000.
+        );
+        if gpu > HEAVY_GPU {
+            notes.push(format!(
+                "{:.1} ms of GPU a frame is heavy: slower machines will draw the layers smaller and softer. Use fewer loop turns and noise octaves, or give a layer an `area` no larger than what it draws.",
+                gpu.as_secs_f64() * 1000.
+            ));
+        }
+    }
     if !empty.is_empty() {
         notes.push(format!(
             "Nothing is drawn at t = {}: the scene looks empty then.",
@@ -221,7 +325,7 @@ pub fn refresh(themes: &[Theme], dir: &std::path::Path, drawn: &mut HashMap<Stri
             .image
             .as_ref()
             .filter(|_| backdrop.image_size.is_some());
-        if backdrop.scene.is_none() && picture.is_none() {
+        if backdrop.scene.is_none() && backdrop.layers.is_none() && picture.is_none() {
             continue;
         }
         if file.parent() != Some(dir) || drawn.get(&theme.name) == Some(theme) {
@@ -235,8 +339,24 @@ pub fn refresh(themes: &[Theme], dir: &std::path::Path, drawn: &mut HashMap<Stri
             .scene
             .as_ref()
             .map(|s| dir.join(format!("{}.js", s.name)));
+        let layer_files = backdrop.layers.iter().flat_map(|layers| {
+            use gentle_core::backdrop_layers::Kind;
+            layers
+                .stage
+                .layers
+                .iter()
+                .zip(&layers.art)
+                .filter_map(|(layer, art)| match (&layer.kind, art) {
+                    (Kind::Image { file, .. }, _) if !file.starts_with("data:") => {
+                        Some(dir.join(file))
+                    }
+                    (_, super::model::Art::Shader { name, .. }) => Some(dir.join(name)),
+                    _ => None,
+                })
+        });
         let newest_input = std::iter::once(file.to_path_buf())
             .chain(scene_file)
+            .chain(layer_files)
             .filter_map(|p| modified(&p))
             .max();
         let marker = if picture.is_some() {
@@ -319,12 +439,33 @@ fn coordinate_grid(theme: &Theme) -> Option<Vec<u8>> {
             r##"<line x1="{x}" y1="0" x2="{x}" y2="{h}" stroke="#ffffff" stroke-opacity="0.45" stroke-width="1"/><line x1="0" y1="{y}" x2="{w}" y2="{y}" stroke="#ffffff" stroke-opacity="0.45" stroke-width="1"/><text x="{x}" y="16" font-size="14" text-anchor="middle" fill="#ffff00" stroke="#000000" stroke-width="3" paint-order="stroke">{k:.1}</text><text x="6" y="{y}" font-size="14" dominant-baseline="central" fill="#ffff00" stroke="#000000" stroke-width="3" paint-order="stroke">{k:.1}</text>"##
         );
     }
+    let tint = |effect: &super::model::Effect| match effect.kind {
+        _ if effect.key == Some(Key::Sky) => "#b48cff",
+        EffectKind::Flow { .. } => "#00e5ff",
+        EffectKind::Sway { .. } => "#7dff5a",
+        EffectKind::Light { .. } => "#ffc83d",
+    };
+    // What the effects that look for their pixels found.
+    let picture = Picture::decode(&image.bytes, 0.)?;
+    for map in Effects::new(picture, &backdrop.effects).maps() {
+        if map.effect.key.is_none() {
+            continue;
+        }
+        let color = u32::from_str_radix(&tint(&map.effect)[1..], 16).ok()?;
+        let [_, r, g, b] = color.to_be_bytes();
+        let found = map
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [r, g, b, (u16::from(p[3]) * 3 / 5) as u8])
+            .collect();
+        let [x, y, dw, dh] = map.area;
+        let (x, y, dw, dh) = (x * w, y * h, dw * w, dh * h);
+        svg.push_str(&png_image(map.width, map.height, found, x, y, dw, dh)?);
+    }
     for (n, effect) in backdrop.effects.iter().enumerate() {
-        let color = match effect.kind {
-            EffectKind::Flow { .. } => "#00e5ff",
-            EffectKind::Sway { .. } => "#7dff5a",
-            EffectKind::Light { .. } => "#ffc83d",
-        };
+        let color = tint(effect);
         let points: Vec<String> = effect
             .region
             .iter()
@@ -585,13 +726,15 @@ fn escape(ch: char) -> String {
 }
 
 /// One frame as the window shows it: background, sky, image (at `image`,
-/// `[x, y, w, h]`, when its size is known), the scene's commands, then the veil.
+/// `[x, y, w, h]`, when its size is known), the layers (an `<image>`), the
+/// scene's commands, then the veil.
 fn frame_svg(
     theme: &Theme,
     commands: &[f64],
     points: &[f64],
     image: Option<[f32; 4]>,
     patches: &[Patch],
+    layers: Option<&str>,
 ) -> String {
     let (w, h) = WINDOW;
     let mut svg = Svg::default();
@@ -653,6 +796,7 @@ fn frame_svg(
             }
         }
     }
+    svg.body.push_str(layers.unwrap_or_default());
     for c in commands.as_chunks::<STRIDE>().0 {
         command(&mut svg, c, points);
     }

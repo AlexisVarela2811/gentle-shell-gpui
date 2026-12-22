@@ -1,5 +1,6 @@
 //! The active theme's backdrop, drawn behind the panes: a sky gradient, an
-//! image (animated GIFs play) or a video, and a scene, the theme's own
+//! image (animated GIFs play) or a video, the layers the theme describes,
+//! drawn on the GPU with the image's effects ([`gpu`]), and a scene, the theme's own
 //! JavaScript run sandboxed in [`scene`]. The panes are glass, so it shows
 //! through them at the window's transparency. The person's own picture or
 //! video ([`custom`]) replaces the theme's.
@@ -12,8 +13,10 @@
 
 pub mod custom;
 mod effects;
+pub mod gpu;
 pub mod model;
 pub mod preview;
+mod runner;
 mod scene;
 
 use std::collections::HashMap;
@@ -26,11 +29,13 @@ use gentle_core::theme_decorations::{self, ThemeDecorations};
 use gpui_kit::*;
 
 use crate::platform::power::{self, Power};
+use crate::platform::underlay::Underlay;
 use crate::platform::video::{PlayOptions, VideoError, VideoFrame, VideoPlayer};
 use crate::shared::themes::Themes;
 use crate::shared::ui;
 pub use model::{Backdrop, SHARE_EXTENSION};
-use model::{Fit, VideoSource};
+use model::{Fit, LayerSource, VideoSource};
+use runner::{Pointer, Runner, RunnerSetup, Status, Wish};
 pub use scene::AppState;
 use scene::{Pace, STRIDE, Scene, Setup};
 
@@ -168,6 +173,20 @@ fn report(theme: &str, error: Option<String>) {
     }
 }
 
+/// Write what is wrong in the layers of `theme` where the agent that wrote
+/// them looks ([`error_file`]); nothing wrong removes what was said of them.
+fn note_layers(theme: &str, notes: &[String]) {
+    let Some(path) = error_file() else {
+        return;
+    };
+    let title = format!("Theme \"{theme}\": in its layers,\n");
+    if !notes.is_empty() {
+        let _ = std::fs::write(path, format!("{title}{}\n", notes.join("\n")));
+    } else if std::fs::read_to_string(&path).is_ok_and(|said| said.starts_with(&title)) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Why the scene of the theme called `theme` stopped, if it did.
 pub fn scene_error(theme: &str) -> Option<String> {
     SCENE_ERROR
@@ -185,8 +204,25 @@ pub fn scene_error(theme: &str) -> Option<String> {
 struct Slot {
     running: Option<Running>,
     patches: Option<(usize, Vec<Arc<RenderImage>>)>,
+    stage: Option<Staged>,
+    /// The stage's picture last painted, where the window paints it.
+    layers: Option<Arc<RenderImage>>,
     blurred: Option<Blurred>,
     video: Option<Playing>,
+}
+
+impl Slot {
+    /// Free the stage's picture when the backdrop leaves the window: each
+    /// is as large as the window.
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.on_release_in(window, |slot, window, _| {
+            if let Some(image) = slot.layers.take() {
+                let _ = window.drop_image(image);
+            }
+        })
+        .detach();
+        Self::default()
+    }
 }
 
 /// The backdrop's video in this window, and the task that redraws the
@@ -262,6 +298,17 @@ struct Running {
     code: Arc<str>,
     key: String,
     scene: Scene,
+    _redraw: Task<()>,
+}
+
+/// What the GPU draws for this window, what it was started from, and the
+/// task that redraws the window when it has something for it.
+struct Staged {
+    layers: Option<Arc<LayerSource>>,
+    key: String,
+    runner: Runner,
+    /// Where its frames go without the window being drawn.
+    underlay: Option<Underlay>,
     _redraw: Task<()>,
 }
 
@@ -714,6 +761,8 @@ pub struct Shell {
     drifts: bool,
     /// Where the pointer was last seen in the window.
     pointer: Option<Point<Pixels>>,
+    /// The same for the GPU's thread, which reads it as it draws.
+    followed: Pointer,
     /// How far the picture has drifted, and when that was worked out.
     drift: (f32, f32),
     drift_at: Instant,
@@ -736,6 +785,7 @@ impl Shell {
             quiet: None,
             drifts: false,
             pointer: None,
+            followed: Pointer::default(),
             drift: (0., 0.),
             drift_at: Instant::now(),
         }
@@ -803,7 +853,7 @@ impl Render for Shell {
         };
         self.drifts = parallax > 0.;
         let drift = self.drift_now(parallax, window);
-        let layer = layer(self.idle, resting, app, drift, window, cx);
+        let layer = layer(self.idle, resting, app, drift, &self.followed, window, cx);
         if !self.idle && layer.as_ref().is_some_and(|l| l.moves) {
             redraw_at(&mut self.check, self.last_input + IDLE, cx);
         }
@@ -818,9 +868,15 @@ impl Render for Shell {
                 this.touched(cx);
             }))
             .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, cx| this.touched(cx)))
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 this.touched(cx);
                 this.pointer = Some(event.position);
+                let viewport = window.viewport_size();
+                let from_middle = |at: Pixels, side: Pixels| (at / side * 2. - 1.).clamp(-1., 1.);
+                *this.followed.lock().unwrap() = (
+                    from_middle(event.position.x, viewport.width),
+                    from_middle(event.position.y, viewport.height),
+                );
                 if this.drifts {
                     cx.notify();
                 }
@@ -884,12 +940,13 @@ struct Placement {
 /// still. `working`: the person types or the shown agent works, so they
 /// hold still too, also behind the window. `app`: the shown conversation,
 /// which the scene reads without restarting. `drift`: how far the picture
-/// has drifted with the pointer.
+/// has drifted with the pointer; `pointer`: where that is, as it moves.
 fn layer(
     idle: bool,
     working: bool,
     app: AppState,
     drift: (f32, f32),
+    pointer: &Pointer,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<Layer> {
@@ -916,22 +973,15 @@ fn layer(
     let video_moves = backdrop.video.as_ref().is_some_and(|v| moves(v.speed)) && !battery_rest;
 
     // Kept while the layer renders, so the scene stops with the window or the theme.
-    let slot = window.use_keyed_state("theme-backdrop", cx, |_, _| Slot::default());
+    let slot = window.use_keyed_state("theme-backdrop", cx, Slot::new);
     let video_on = play(backdrop.video.as_ref(), video_moves, &slot, window, cx);
     // A playing video replaces the picture: it is only its poster then,
     // shown sharp until the first frame.
     let picture = backdrop.image.clone();
     let blur = cx.global::<Themes>().glass.blur;
-    let blurred = blurred_picture(
-        picture.as_ref().filter(|_| !video_on),
-        blur,
-        &slot,
-        window,
-        cx,
-    );
     // A scene is redrawn every frame: it is faded toward the background
     // instead of blurred (no CPU blur per frame).
-    let fade = if backdrop.scene.is_some() {
+    let fade = if backdrop.scene.is_some() || backdrop.layers.is_some() {
         gentle_core::glass::scene_fade(blur)
     } else {
         0.
@@ -939,10 +989,69 @@ fn layer(
     // A camera or effects move the picture on the scene's clock, so they run
     // a scene that draws nothing when the theme has none.
     let picture_moves = !video_on && backdrop.picture_moves();
-    // Effects move the picture's own pixels: they start from the same
-    // blurred picture, so a new strength restarts them.
-    let effects_blur = if picture_moves && !backdrop.effects.is_empty() {
+    let centered =
+        backdrop.fit == Fit::Cover && backdrop.position == (0.5, 0.5) && backdrop.parallax == 0.;
+    // The GPU draws the layers and what moves the picture's own pixels; the
+    // picture goes to it blurred as the slider says, so a new strength
+    // starts it again.
+    let placed = !video_on && (picture_moves || centered);
+    let covers = !video_on && backdrop.layers_cover(backdrop.image_size.is_some() && placed);
+    let percent = if picture.is_some() {
         gentle_core::glass::blur_percent(blur)
+    } else {
+        0
+    };
+    // With no scene over it, it also does what the window would paint last.
+    let whole = covers && backdrop.scene.is_none();
+    let look = if whole {
+        gpu::Look {
+            veil: backdrop.veil,
+            fade,
+        }
+    } else {
+        gpu::Look::default()
+    };
+    // Under a scene, which the window is drawn for anyway, what flows and
+    // sways slowly needs fewer frames.
+    let mut pace = motion.pace();
+    if backdrop.scene.is_some() {
+        pace.period = pace.period.mul_f64(UNDER_SCENE);
+    }
+    let viewport = window.viewport_size();
+    let wish = Wish {
+        size: (f32::from(viewport.width), f32::from(viewport.height)),
+        moving,
+        pace,
+        look,
+        app,
+    };
+    let stage = backdrop
+        .stage(&theme, covers, percent as f32 / 100.)
+        .map(|setup| (setup, format!("{percent}|{}", backdrop.speed)));
+    let stage = staged(
+        stage,
+        &theme.name,
+        &backdrop,
+        wish,
+        pointer,
+        &slot,
+        window,
+        cx,
+    );
+    let on_gpu = covers && stage.is_some();
+    let whole = whole && on_gpu;
+    let gpu_shows = on_gpu && stage.as_ref().is_some_and(|s| s.status == Status::Showing);
+    let blurred = blurred_picture(
+        picture.as_ref().filter(|_| !video_on && !on_gpu),
+        blur,
+        &slot,
+        window,
+        cx,
+    );
+    // Effects on the CPU start from the same blurred picture.
+    let picture_moves = picture_moves && !on_gpu;
+    let effects_blur = if picture_moves && !backdrop.effects.is_empty() {
+        percent
     } else {
         0
     };
@@ -954,19 +1063,20 @@ fn layer(
     // With a scene running, a picture it can place (covering the window,
     // centered, still or moved by the camera) is painted where each frame
     // puts it, so what the scene draws on it stays on it.
-    let centered =
-        backdrop.fit == Fit::Cover && backdrop.position == (0.5, 0.5) && backdrop.parallax == 0.;
+    let camera = backdrop.camera.filter(|_| backdrop.picture_moves());
     let natural = backdrop.image_size.filter(|_| {
-        picture.is_some() && !video_on && code.is_some() && (picture_moves || centered)
+        // Whoever paints it: a scene draws on it either way.
+        picture.is_some() && code.is_some() && placed
     });
+    let clock = stage.as_ref().filter(|_| on_gpu).map(|s| s.clock.clone());
     let scene = code.as_ref().map(|code| {
         let key = format!(
-            "{}|{}|{}|{:?}|{:?}|{:?}|{effects_blur}",
+            "{}|{}|{}|{:?}|{:?}|{:?}|{effects_blur}|{on_gpu}",
             model::scene_colors(&theme),
             backdrop.cell,
             backdrop.speed,
             natural,
-            backdrop.camera.filter(|_| picture_moves),
+            camera,
             backdrop
                 .effects
                 .iter()
@@ -996,13 +1106,13 @@ fn layer(
                         cell: backdrop.cell,
                         speed: backdrop.speed,
                         colors: model::scene_colors(&theme),
-                        image: natural
-                            .map(|size| (size, backdrop.camera.filter(|_| picture_moves))),
+                        image: natural.map(|size| (size, camera)),
                         effects: picture
                             .clone()
                             .filter(|_| picture_moves && !backdrop.effects.is_empty())
                             .map(|image| (image, backdrop.effects.clone())),
                         blur: effects_blur as f32 / 100.,
+                        clock,
                     },
                     motion.pace(),
                 );
@@ -1064,9 +1174,9 @@ fn layer(
     let size_slot = slot.clone();
     let patch_slot = slot.clone();
     let video_slot = slot.clone();
-    let framed_image = picture.clone().filter(|_| natural.is_some());
+    let framed_image = picture.clone().filter(|_| natural.is_some() && !on_gpu);
     // Otherwise the picture (or the video's poster) is placed by its fit.
-    let poster = picture.filter(|_| natural.is_none());
+    let poster = picture.filter(|_| natural.is_none() && !on_gpu);
     let poster_size = backdrop.image_size;
     let poster_blurred = blurred.clone();
     let placement = Placement {
@@ -1077,7 +1187,8 @@ fn layer(
     };
 
     let mut layer = div().absolute().inset_0();
-    if !sky.is_empty() {
+    // What the GPU shows covers the sky, or lies under the window's contents.
+    if !sky.is_empty() && !gpu_shows {
         layer = layer.child(
             canvas(
                 |_, _, _| {},
@@ -1119,7 +1230,18 @@ fn layer(
             .inset_0(),
         );
     }
-    if code.is_some() {
+    if let Some(image) = stage.as_ref().and_then(|s| s.image.clone()) {
+        let slot = slot.clone();
+        layer = layer.child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| paint_stage(image, bounds, &slot, window, cx),
+            )
+            .absolute()
+            .inset_0(),
+        );
+    }
+    if code.is_some() || (stage.is_some() && !whole) {
         layer = layer.child(
             canvas(
                 move |bounds, window, cx| {
@@ -1185,6 +1307,133 @@ fn layer(
         moves: moving || video_moves,
     })
 }
+
+/// What the window needs of its stage this time.
+struct StageView {
+    status: Status,
+    clock: Arc<runner::Clock>,
+    /// The picture to paint, where frames don't go to the screen by
+    /// themselves.
+    image: Option<Arc<RenderImage>>,
+}
+
+/// Keep the window's stage running from `setup` (with what else it depends
+/// on, as text), showing `wish`; start it again when what it draws changed,
+/// and end it without one. `None` when there is none, or this machine can't
+/// draw it: the window then draws what it can by itself.
+#[allow(clippy::too_many_arguments)]
+fn staged(
+    setup: Option<(gpu::StageSetup, String)>,
+    theme: &str,
+    backdrop: &Backdrop,
+    wish: Wish,
+    pointer: &Pointer,
+    slot: &Entity<Slot>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<StageView> {
+    let Some((setup, more)) = setup else {
+        let stale = slot.update(cx, |slot, _| {
+            slot.stage = None;
+            slot.layers.take()
+        });
+        if let Some(stale) = stale {
+            let _ = window.drop_image(stale);
+        }
+        return None;
+    };
+    let picture = setup.picture.as_ref().filter(|_| setup.covers);
+    let key = format!(
+        "{more}|{}|{:?}|{:?}|{}|{:?}|{:?}|{:?}",
+        setup.covers,
+        setup.sky,
+        setup.tones,
+        setup.dim,
+        setup.effects,
+        backdrop.camera,
+        picture.map(|(image, _)| image.id()),
+    );
+    // Themes read again (any file in the folder changed) don't restart one
+    // whose own files are the same.
+    let same = slot.read(cx).stage.as_ref().is_some_and(|s| {
+        s.key == key
+            && match (&s.layers, &backdrop.layers) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+                (a, b) => a.is_none() && b.is_none(),
+            }
+    });
+    if !same {
+        // The old one leaves the window before the new one enters it.
+        slot.update(cx, |slot, _| slot.stage = None);
+        let underlay = setup.covers.then(|| Underlay::new(window)).flatten();
+        let runner = Runner::start(
+            RunnerSetup {
+                theme: theme.to_string(),
+                layer: underlay.as_ref().map(Underlay::layer),
+                picture: picture
+                    .and(backdrop.image_size)
+                    .map(|size| (size, backdrop.camera)),
+                speed: backdrop.speed,
+                pointer: pointer.clone(),
+                stage: setup,
+            },
+            wish,
+        );
+        slot.update(cx, |slot, cx| {
+            let ready = runner.ready();
+            let redraw = cx.spawn(async move |slot, cx| {
+                while ready.recv().await.is_ok() {
+                    // A moving scene draws the window at its own rate and
+                    // takes the picture along: a draw for each would be twice
+                    // as many. This is for when it doesn't.
+                    let waits = |slot: &Slot| {
+                        let stage = slot.stage.as_ref();
+                        slot.running.is_some() && stage.is_some_and(|s| s.runner.waiting())
+                    };
+                    if slot.read_with(cx, |slot, _| waits(slot)).unwrap_or(false) {
+                        cx.background_executor().timer(SCENE_TAKES).await;
+                        if !slot.read_with(cx, |slot, _| waits(slot)).unwrap_or(false) {
+                            continue;
+                        }
+                    }
+                    crate::shared::diagnostics::frame_at(std::panic::Location::caller());
+                    if slot.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            });
+            slot.stage = Some(Staged {
+                layers: backdrop.layers.clone(),
+                key,
+                runner,
+                underlay,
+                _redraw: redraw,
+            });
+        });
+    }
+    slot.update(cx, |slot, _| {
+        let stage = slot.stage.as_mut()?;
+        stage.layers = backdrop.layers.clone();
+        let status = stage.runner.status();
+        if status == Status::Failed {
+            stage.underlay = None;
+            return None;
+        }
+        stage.runner.wish(wish);
+        Some(StageView {
+            status,
+            clock: stage.runner.clock(),
+            image: stage.runner.image(),
+        })
+    })
+}
+
+/// How much longer the stage's frames last with a scene over them: 12 a
+/// second at Smooth instead of 20.
+const UNDER_SCENE: f64 = 5. / 3.;
+
+/// How long a new picture of the stage waits for the scene's own redraw.
+const SCENE_TAKES: Duration = Duration::from_millis(60);
 
 /// Open, keep or close the window's video for `source`, and play or pause
 /// it. A new file opens a new player; new options reach the one playing.
@@ -1486,6 +1735,22 @@ fn paint_patches(
         );
         let _ = window.paint_image(clip, at, Corners::default(), image, 0, false);
     }
+}
+
+/// Paint the stage's picture over `bounds`; the one painted before it
+/// leaves GPUI's atlas.
+fn paint_stage(
+    image: Arc<RenderImage>,
+    bounds: Bounds<Pixels>,
+    slot: &Entity<Slot>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let stale = slot.update(cx, |slot, _| slot.layers.replace(image.clone()));
+    if let Some(stale) = stale.filter(|stale| stale.id != image.id) {
+        let _ = window.drop_image(stale);
+    }
+    let _ = window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
 }
 
 /// The frame of an animated image (a GIF) to show now, by the wall clock,

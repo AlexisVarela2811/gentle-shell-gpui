@@ -108,6 +108,8 @@
   "settings.appearance.theme.background_summary_image": "Tu imagen reemplaza la imagen del tema; los colores del tema se mantienen.",
   "settings.appearance.theme.background_summary_video": "Tu video se reproduce sin sonido detrás de los paneles; los colores del tema se mantienen.",
   "settings.appearance.theme.background_file": "Archivo",
+  "settings.appearance.theme.background_animate": "Animar la imagen",
+  "settings.appearance.theme.background_animate_hint": "Se mueven sus cascadas, hojas, cielo y luces, detectados en la propia imagen, con una cámara lenta.",
   "settings.appearance.theme.background_change": "Cambiar…",
   "settings.appearance.theme.background_remove": "Quitar",
   "settings.appearance.theme.background_prompt_image": "Elige una imagen de fondo",

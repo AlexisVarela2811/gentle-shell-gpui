@@ -14,6 +14,21 @@ pub enum Power {
     Saving,
 }
 
+/// Say that the thread this runs on draws or computes nothing a person waits
+/// for, so the system gives it its efficient cores (macOS; elsewhere the
+/// scheduler decides).
+pub fn background_thread() {
+    #[cfg(target_os = "macos")]
+    {
+        const UTILITY: u32 = 0x11;
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+        }
+        // SAFETY: it only changes the calling thread's own class.
+        unsafe { pthread_set_qos_class_self_np(UTILITY, 0) };
+    }
+}
+
 /// The power state now. Cheap enough to poll every few seconds.
 pub fn current() -> Power {
     imp::current()

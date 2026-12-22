@@ -294,6 +294,10 @@ pub struct Setup {
     /// The Blur slider (0–1): the effects work on the picture blurred as
     /// the window shows it.
     pub blur: f32,
+    /// The time of the picture under the scene, when the GPU draws it
+    /// ([`super::runner`]): the scene goes by it, so what it draws on the
+    /// picture stays on it.
+    pub clock: Option<Arc<super::runner::Clock>>,
 }
 
 impl Scene {
@@ -657,6 +661,9 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
         } else if drawn.is_none() {
             // A still scene shows a moment into it, not its empty start.
             time = 20.;
+        }
+        if let Some(clock) = &setup.clock {
+            time = clock.now();
         }
         let image = setup.image.map(|(natural, camera)| {
             super::model::image_rect(size, natural, camera.as_ref(), time)
@@ -1331,6 +1338,7 @@ mod tests {
                 image: None,
                 effects: None,
                 blur: 0.,
+                clock: None,
             },
             limit,
         )

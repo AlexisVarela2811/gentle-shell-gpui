@@ -66,6 +66,10 @@ pub fn read_theme_dir(dir: &Path, source: Source) -> Vec<Theme> {
 /// Themes with backdrops the app ships as examples (its `theme-examples`):
 /// the user's or the agent's own app themes of the same name replace them.
 const EXAMPLES: &[&str] = &[
+    include_str!("../../themes/examples/boreal.json"),
+    include_str!("../../themes/examples/deep-field.json"),
+    include_str!("../../themes/examples/rainy-window.json"),
+    include_str!("../../themes/examples/hanami.json"),
     include_str!("../../themes/examples/aurora.json"),
     include_str!("../../themes/examples/petals.json"),
     include_str!("../../themes/examples/moonlit.json"),
@@ -1263,13 +1267,15 @@ mod tests {
     }
 
     #[test]
-    fn example_themes_ship_with_scenes_and_yield_to_user_ones() {
+    fn example_themes_ship_with_a_scene_or_layers_and_yield_to_user_ones() {
         let examples = example_themes();
         assert!(examples.len() >= 10);
         assert!(
             examples
                 .iter()
-                .all(|t| t.background.as_ref().is_some_and(|b| b.scene.is_some()))
+                .all(|t| t.background.as_ref().is_some_and(|b| {
+                    b.scene.is_some() || b.layers.as_ref().is_some_and(|l| l.notes.is_empty())
+                }))
         );
         // None hides behind (or hides) a popular scheme's name.
         for example in &examples {
