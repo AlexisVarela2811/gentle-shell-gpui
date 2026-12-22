@@ -632,6 +632,8 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
     let mut last = Instant::now();
     let mut failures = 0;
     let mut drawn: Option<(f32, f32)> = None;
+    // The last frame was drawn for a moment yet to come.
+    let mut ahead = false;
     // A running average of what a frame costs.
     let mut cost = Duration::ZERO;
     while !shared.stop.load(Ordering::Relaxed) {
@@ -649,8 +651,10 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
         }
         // Held still: draw once per size, then rest until the window changes
         // the size, the motion or the conversation, or stops the scene (each
-        // wakes this thread; the check runs again after any wake).
-        if size.0 < 1. || size.1 < 1. || (!moving && !app_changed && drawn == Some(size)) {
+        // wakes this thread; the check runs again after any wake). A frame
+        // drawn ahead of the picture is drawn again where it stopped.
+        let done = !moving && !app_changed && !ahead && drawn == Some(size);
+        if size.0 < 1. || size.1 < 1. || done {
             std::thread::park();
             // Scene time doesn't run while it rests.
             last = Instant::now();
@@ -667,7 +671,8 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
             // half behind when it moves between frames ([`Scene::tweened`]):
             // it is drawn for when it will be seen.
             let tween = shared.tween.lock().unwrap().is_some();
-            let behind = if moving && shared.latest.lock().unwrap().ticking(tween) {
+            ahead = moving && shared.latest.lock().unwrap().ticking(tween);
+            let behind = if ahead {
                 previous * 3 / 2
             } else {
                 Duration::ZERO
