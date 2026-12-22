@@ -387,6 +387,17 @@ mod tests {
             worn(json!({"scene": "koi-pond.js"})),
             Some(json!({"name": "koi-pond", "sky": [], "speed": 1.0, "veil": 0.5}))
         );
+        // A sky written as CSS, as the app reads it, and no longer than a list's.
+        assert_eq!(
+            worn(json!({"scene": "koi-pond", "sky": "linear-gradient(#1A2a5e, red, #090f24 60%)"}))
+                .unwrap()["sky"],
+            json!(["#1a2a5e", "#090f24"])
+        );
+        let long = format!("linear-gradient({})", ["#010203"; 20].join(", "));
+        assert_eq!(
+            worn(json!({"scene": "koi-pond", "sky": long})).unwrap()["sky"],
+            json!(vec!["#010203"; 16])
+        );
         for colors_only in [
             json!({"sky": ["#010203"]}),
             json!({"scene": "mine"}),
@@ -406,6 +417,11 @@ mod tests {
         // The person's own scene file replaces the shipped one in the app.
         std::fs::write(themes.join("koi-pond.js"), "SCENES.koi = {}").unwrap();
         assert_eq!(worn(json!({"scene": "koi-pond"})), None);
+        assert_eq!(worn(json!({"scene": "koi-pond.js"})), None);
+        // By the name the theme writes: only one `.js` is the extension.
+        assert!(worn(json!({"scene": "koi-pond.js.js"})).is_some());
+        std::fs::write(themes.join("koi-pond.js.js"), "SCENES.koi = {}").unwrap();
+        assert_eq!(worn(json!({"scene": "koi-pond.js.js"})), None);
         let _ = std::fs::remove_dir_all(app);
         let _ = std::fs::remove_dir_all(agent);
     }

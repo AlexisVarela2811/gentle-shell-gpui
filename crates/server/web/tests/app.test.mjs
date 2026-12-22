@@ -4710,6 +4710,27 @@ test('a machine answering after another theme was chosen changes nothing', async
   assert.equal(env.read('choice').name, 'Nord');
 });
 
+test('choosing to follow the host shows its last theme at once and asks for the one it wears now', async () => {
+  const nord = palette('Nord', '#2e3440');
+  let wears = palette('Old', '#101010');
+  const env = themed({}, () => (wears ? answer(wears) : Promise.reject(new Error('offline'))));
+  await settle();
+  env.theme.choose('preset', nord);
+  assert.equal(env.asked.length, 1, 'a preset asks for nothing');
+  wears = HOST_THEME;
+  env.theme.choose(null);
+  assert.equal(env.bg(), '#101010', 'before any answer');
+  await settle();
+  assert.deepEqual(env.asked, ['api/theme', 'api/theme']);
+  assert.equal(env.bg(), '#fafafa');
+  assert.deepEqual(env.read('host'), HOST_THEME);
+  env.theme.choose('preset', nord);
+  wears = null;
+  env.theme.choose(null);
+  await settle();
+  assert.equal(env.bg(), '#fafafa', 'offline, the last one stays');
+});
+
 test('nothing of a theme stays when the page goes back to a host that never answered', async () => {
   const env = themed({ choice: { kind: 'preset', ...palette('Day', '#ffffff', true) } });
   await settle();
@@ -4841,6 +4862,39 @@ test('a machine that comes back while Settings is open is offered again, with it
   env.view.machines(app.state.machines);
   await settle();
   assert.equal(asked(), 2, 'asked again only when one comes back');
+});
+
+test('machine themes that arrive after a newer request, or after leaving Settings, change nothing', async (t) => {
+  const last = palette('Rosefall', '#2a1523');
+  const says = (theme) => answer({ machines: [{ id: BEE, name: 'bee', theme }] });
+  const replies = [];
+  const env = await openSettings(t, { choice: beeChoice(last) }, { host: null, worn: () => new Promise((resolve) => replies.push(resolve)), machines: [studio([]), bee({ status: 'unreachable' })] });
+  const connect = (status) => { app.state.machines = [studio([]), bee({ status })]; env.view.machines(app.state.machines); };
+  connect('connected');
+  assert.equal(replies.length, 2);
+  replies[1](says(palette('Aurora', '#070a14')));
+  await settle();
+  replies[0](says(palette('Older', '#111111')));
+  await settle();
+  assert.equal(env.look.bg(), '#070a14');
+  assert.equal(noteOf(env.radios()[1]), 'There now: Aurora');
+  // An older failure isn't told over a newer answer either.
+  connect('unreachable');
+  connect('connected');
+  connect('unreachable');
+  connect('connected');
+  replies[3](says(palette('Aurora', '#070a14')));
+  await settle();
+  replies[2](answer({ error: 'too slow' }, 500));
+  await settle();
+  assert.doesNotMatch(textOf(env.root), /too slow/);
+  connect('unreachable');
+  connect('connected');
+  env.view.leave();
+  replies[4](says(palette('Older', '#111111')));
+  await settle();
+  assert.equal(env.look.bg(), '#070a14');
+  assert.equal(env.look.read('choice').name, 'Aurora');
 });
 
 test('Settings names the theme the page wears now when a followed machine changes it', async (t) => {

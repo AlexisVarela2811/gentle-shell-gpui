@@ -175,6 +175,26 @@ fn parse_hex(text: &str) -> Option<u32> {
     }
 }
 
+/// Every `#rrggbb` in `text`, in order (a CSS gradient's stops, say).
+pub fn hex_colors(text: &str) -> Vec<u32> {
+    let bytes = text.as_bytes();
+    let mut colors = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#'
+            && bytes.len() >= i + 7
+            && bytes[i + 1..i + 7].iter().all(u8::is_ascii_hexdigit)
+            && !bytes.get(i + 7).is_some_and(u8::is_ascii_hexdigit)
+        {
+            colors.extend(u32::from_str_radix(&text[i + 1..i + 7], 16).ok());
+            i += 7;
+        } else {
+            i += 1;
+        }
+    }
+    colors
+}
+
 // ── Pi theme files ─────────────────────────────────────────────────────────
 
 /// Pi's theme format (`theme-schema.json`): `vars` of hex colors or 256-color
@@ -633,6 +653,13 @@ mod tests {
     /// A color-only parse, as the server does.
     fn parse(text: &str, source: Source) -> Option<Theme> {
         parse_pi_theme(text, source, None, |_, _, _| None)
+    }
+
+    #[test]
+    fn hex_colors_are_the_whole_six_digit_ones_in_order() {
+        let css = "linear-gradient(#1A2a5e, red, #fff, #12345678, #090f24 60%) é#0d1530";
+        assert_eq!(hex_colors(css), [0x1a2a5e, 0x090f24, 0x0d1530]);
+        assert!(hex_colors("#12345").is_empty());
     }
 
     #[test]

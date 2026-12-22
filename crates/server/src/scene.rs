@@ -7,6 +7,7 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
+use gentle_core::theme::hex_colors;
 use pi_rpc::remote::relay::THEME_SKY_LIMIT;
 use serde_json::{Value, json};
 
@@ -106,24 +107,27 @@ pub fn parse(
     {
         return None;
     }
-    let name = shipped(background.get("scene")?.as_str()?.trim_end_matches(".js"))?;
+    let written = background.get("scene")?.as_str()?;
+    let name = shipped(written.trim_end_matches(".js"))?;
     // A file of that name beside the theme is the one the app runs.
-    if dir.is_some_and(|dir| dir.join(format!("{name}.js")).is_file()) {
+    let file = if written.ends_with(".js") {
+        written.to_string()
+    } else {
+        format!("{name}.js")
+    };
+    if dir.is_some_and(|dir| dir.join(file).is_file()) {
         return None;
     }
+    let mut sky: Vec<u32> = match background.get("sky") {
+        Some(Value::Array(colors)) => colors.iter().filter_map(resolve).collect(),
+        Some(Value::String(css)) => hex_colors(css),
+        _ => Vec::new(),
+    };
+    sky.truncate(THEME_SKY_LIMIT);
     let number = |key: &str| background.get(key).and_then(Value::as_f64);
     Some(Scene {
         name,
-        sky: background
-            .get("sky")
-            .and_then(Value::as_array)
-            .map(|sky| {
-                sky.iter()
-                    .filter_map(resolve)
-                    .take(THEME_SKY_LIMIT)
-                    .collect()
-            })
-            .unwrap_or_default(),
+        sky,
         speed: number("speed").unwrap_or(1.).clamp(0., 16.),
         veil: number("veil").unwrap_or(0.5).clamp(0., 1.),
     })

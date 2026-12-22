@@ -147,9 +147,11 @@ var gentleTheme = (function () {
     host: function () { return host; },
     choice: function () { return choice; },
     custom: function () { return custom; },
-    // `kind` and its theme, for `machine` with its `{id, name}`; nothing: follow the host.
+    // `kind` and its theme, for `machine` with its `{id, name}`; nothing: follow
+    // the host, whose theme kept here may be old by now.
     choose: function (kind, theme, machine) {
       choose(kind ? chosen(Object.assign({}, theme, { kind: kind, id: machine && machine.id, machine: machine && machine.name })) : null);
+      if (!kind) askHost();
     },
     // Called, when set, once a theme asked for has arrived.
     refreshed: null,

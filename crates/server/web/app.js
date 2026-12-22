@@ -4923,14 +4923,19 @@ export function settingsScreen() {
     }
     drawLooks();
   }
+  let asking = 0; // the last request; an answer to any other comes too late
   async function readWorn() {
+    const asked = ++asking;
     try {
-      worn.list = (await request('api/machine-themes')).machines.map(({ id, name, theme }) => ({ id, name, theme: look.clean(theme) })).filter((m) => m.theme);
+      const { machines } = await request('api/machine-themes');
+      if (asked !== asking) return;
+      worn.list = machines.map(({ id, name, theme }) => ({ id, name, theme: look.clean(theme) })).filter((m) => m.theme);
       worn.error = '';
       // The one followed, as it is now.
       const followed = worn.list.find((m) => m.id === look.choice()?.id);
       if (followed) look.choose('machine', followed.theme, followed);
     } catch (error) {
+      if (asked !== asking) return;
       worn.error = error.message;
     }
     drawLooks();
@@ -5063,6 +5068,7 @@ export function settingsScreen() {
       if ([...answering].some((id) => !before.has(id))) readWorn();
     },
     leave() {
+      asking++;
       if (look) look.refreshed = null;
       editor?.close();
     },
