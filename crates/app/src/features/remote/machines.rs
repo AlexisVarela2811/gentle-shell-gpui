@@ -680,6 +680,12 @@ impl Machine {
         remote_machines::host_offer(&self.saved, self.os.as_deref())
     }
 
+    /// Whether its folders compare without case: its own file system, as
+    /// its `hello` said which system its server runs on.
+    pub fn ignore_case(&self) -> bool {
+        remote_machines::ignore_case(self.os.as_deref())
+    }
+
     /// How its session `info` reads now: what it does, or, while this
     /// machine is unreachable, what it did when last seen.
     pub fn status(&self, info: &SessionInfo) -> Option<remote_machines::SessionStatus> {

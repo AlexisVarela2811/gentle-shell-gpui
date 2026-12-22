@@ -18,8 +18,9 @@ use crate::features::remote::{
 use crate::features::terminal::{INITIAL_GRID, TerminalView};
 use gentle_core::remote_machines::{self as machines, Placement, SessionStatus, Tone};
 
-/// Whether folders compare without case: the file system doesn't tell
-/// `Repo` from `repo` apart.
+/// Whether this computer's folders compare without case: its own file
+/// system doesn't tell `Repo` from `repo` apart. Another machine's folders
+/// compare as its own system says (`Machine::ignore_case`).
 const IGNORE_CASE: bool = cfg!(any(windows, target_os = "macos"));
 
 /// One of this machine's sessions no tab holds, as the sidebar lists it.
@@ -32,17 +33,39 @@ pub(super) struct Detached {
     pub placement: Placement,
 }
 
+/// One of another machine's sessions, as its section lists it.
+struct ListedSession {
+    id: String,
+    title: String,
+    status: Option<SessionStatus>,
+    /// The folder it runs in, on its own machine: what groups it.
+    cwd: Option<String>,
+}
+
+impl ListedSession {
+    /// It, as a row opens it: that machine's, by its id and title.
+    fn at(&self, machine: &SavedMachine) -> SessionRef {
+        SessionRef {
+            machine: machine.fingerprint.clone(),
+            machine_name: machine.name.clone(),
+            session: self.id.clone(),
+            title: self.title.clone(),
+        }
+    }
+}
+
 /// A machine's header and matching agents, open panes, and detached shells.
 type Listed = (
     SavedMachine,
     MachineState,
     usize,
-    Vec<(String, String, Option<SessionStatus>)>,
+    Vec<ListedSession>,
     Vec<(PaneId, SharedString)>,
     bool,
     Vec<TerminalInfo>,
     bool,
     Option<String>,
+    bool,
 );
 
 impl Workspace {
@@ -93,11 +116,19 @@ impl Workspace {
             .filter(|machine| machines::in_machines(&machine.saved))
             .filter_map(|machine| {
                 let named = found(&machine.saved.name);
+                let ignore_case = machine.ignore_case();
                 let sessions: Vec<_> = machine
                     .sessions
                     .iter()
-                    .filter(|info| named || found(&info.title))
-                    .map(|info| (info.id.clone(), info.title.clone(), machine.status(info)))
+                    .filter(|info| {
+                        named || found(&info.title) || info.cwd.as_deref().is_some_and(found)
+                    })
+                    .map(|info| ListedSession {
+                        id: info.id.clone(),
+                        title: info.title.clone(),
+                        status: machine.status(info),
+                        cwd: info.cwd.clone(),
+                    })
                     .collect();
                 let fingerprint = machine.saved.fingerprint.as_str();
                 let open = open_terminals
@@ -151,6 +182,7 @@ impl Workspace {
                             .terminals_error
                             .clone()
                             .filter(|_| machine.supports_terminals()),
+                        ignore_case,
                     )
                 })
             })
@@ -182,6 +214,7 @@ impl Workspace {
                 detached,
                 has_terminals,
                 terminals_error,
+                ignore_case,
             ),
         ) in machines.into_iter().enumerate()
         {
@@ -193,13 +226,7 @@ impl Workspace {
                 can_terminal,
                 cx,
             ));
-            let mut guide = v_flex()
-                .flex_none()
-                .ml(rems(10. / 16.))
-                .pl(rems(4. / 16.))
-                .border_l_1()
-                .border_color(ui::border().opacity(0.6))
-                .gap_px();
+            let mut guide = Self::indent_guide();
             if sessions.is_empty() && !has_terminals && connection == MachineState::Connected {
                 guide = guide.child(
                     Self::quiet_row(
@@ -209,15 +236,61 @@ impl Workspace {
                     .debug_selector(|| "machine-no-sessions".into()),
                 );
             }
-            for (n, (id, title, status)) in sessions.into_iter().enumerate() {
-                let at = SessionRef {
-                    machine: saved.fingerprint.clone(),
-                    machine_name: saved.name.clone(),
-                    session: id,
-                    title,
-                };
-                guide =
-                    guide.child(self.remote_session_row(format!("{ix}-{n}"), at, status, None, cx));
+            // Its sessions group by the folder each one runs in on that
+            // machine, as this computer's group by workspace; the ones
+            // whose server didn't say where they run list flat, as they
+            // always did.
+            let (folders, loose) = machines::group_by_folder(
+                sessions
+                    .into_iter()
+                    .map(|session| (session.cwd.clone(), session))
+                    .collect(),
+                ignore_case,
+            );
+            let searching = !query.is_empty();
+            for (n, group) in folders.into_iter().enumerate() {
+                let key = format!("{}\u{1}{}", saved.fingerprint, group.folder.key);
+                let folder_open = searching || !self.remote_closed.contains(&key);
+                let count = group.sessions.len();
+                let tone = machines::folder_tone(
+                    group
+                        .sessions
+                        .iter()
+                        .filter_map(|session| session.status.as_ref().map(|status| status.tone)),
+                );
+                guide = guide.child(self.remote_folder_row(
+                    key,
+                    &group.folder,
+                    count,
+                    folder_open,
+                    tone,
+                    cx,
+                ));
+                if !folder_open {
+                    continue;
+                }
+                let mut nested = Self::indent_guide();
+                for (m, session) in group.sessions.into_iter().enumerate() {
+                    let at = session.at(&saved);
+                    nested = nested.child(self.remote_session_row(
+                        format!("{ix}-{n}-{m}"),
+                        at,
+                        session.status,
+                        None,
+                        cx,
+                    ));
+                }
+                guide = guide.child(nested);
+            }
+            for (n, session) in loose.into_iter().enumerate() {
+                let at = session.at(&saved);
+                guide = guide.child(self.remote_session_row(
+                    format!("{ix}-loose-{n}"),
+                    at,
+                    session.status,
+                    None,
+                    cx,
+                ));
             }
             for (pane, title) in open {
                 guide = guide.child(
@@ -421,17 +494,100 @@ impl Workspace {
                     .text_color(ui::muted())
                     .child(language::text(cx, "workspace.sidebar.other_folders")),
             );
-        let mut guide = v_flex()
+        let mut guide = Self::indent_guide();
+        for d in rows {
+            guide = guide.child(self.detached_row(d, cx));
+        }
+        Some(v_flex().gap_px().child(header).child(guide))
+    }
+
+    /// The indent guide a machine's sessions, and each of its folders'
+    /// sessions, hang from.
+    fn indent_guide() -> Div {
+        v_flex()
             .flex_none()
             .ml(rems(10. / 16.))
             .pl(rems(4. / 16.))
             .border_l_1()
             .border_color(ui::border().opacity(0.6))
-            .gap_px();
-        for d in rows {
-            guide = guide.child(self.detached_row(d, cx));
-        }
-        Some(v_flex().gap_px().child(header).child(guide))
+            .gap_px()
+    }
+
+    /// A folder of another machine as a row: a chevron that opens or closes
+    /// its sessions, its name, and how many it holds. The row a workspace of
+    /// this computer gets, without what only this computer's has (its badge,
+    /// its menu, the tabs to drop on it). Its tooltip says where the folder
+    /// is, which tells two of the same name apart.
+    fn remote_folder_row(
+        &self,
+        key: String,
+        folder: &machines::Folder,
+        sessions: usize,
+        open: bool,
+        tone: Option<Tone>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let tip: SharedString = folder.path.clone().into();
+        let toggle = key.clone();
+        // Folded, its sessions' most urgent state stays visible on the row.
+        let indicator = match tone.filter(|_| !open) {
+            Some(Tone::Working) => super::expanded_agent_status(true, false, cx.reduce_motion()),
+            Some(Tone::Waiting) => super::expanded_agent_status(false, true, cx.reduce_motion()),
+            Some(Tone::Error) => Some(super::failed_agent_status()),
+            Some(Tone::Asleep) => Some(super::asleep_agent_status()),
+            Some(Tone::Quiet) | None => None,
+        };
+        h_flex()
+            .id(SharedString::from(format!("sidebar-remote-folder-{key}")))
+            .role(Role::Button)
+            .aria_label(folder.name.clone())
+            .aria_expanded(open)
+            .flex_none()
+            .w_full()
+            .h(rems(ROW / 16.))
+            .pl(rems(4. / 16.))
+            .pr_2()
+            .gap_1p5()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|d| d.bg(ui::surface_hover()))
+            .when(!self.popups_open(), |d| {
+                d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.remote_closed.remove(&toggle) {
+                    this.remote_closed.insert(toggle.clone());
+                }
+                cx.notify();
+            }))
+            .child(
+                Icon::new(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .xsmall()
+                .text_color(ui::faint()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(rems(ui::SIDEBAR_TEXT_SIZE / 16.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ui::muted())
+                    .child(folder.name.clone()),
+            )
+            .when_some(indicator, |d, indicator| d.child(indicator))
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(ui::mono())
+                    .text_size(ui::code_rems(ui::SIDEBAR_METADATA_SIZE))
+                    .text_color(ui::faint())
+                    .child(sessions.to_string()),
+            )
     }
 
     /// One of this machine's detached sessions as a row.

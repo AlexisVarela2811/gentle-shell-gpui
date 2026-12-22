@@ -698,6 +698,10 @@ pub struct Workspace {
     /// show it instead of its own folder there while its focus is on that
     /// machine, until it closes or another folder is picked.
     tab_remote_roots: HashMap<usize, crate::features::git::Folder>,
+    /// The folders of other machines the sidebar shows closed, their
+    /// machine's key then the folder's (`remote_machines::Folder::key`):
+    /// open by default, and kept for as long as the app runs.
+    remote_closed: std::collections::HashSet<String>,
     /// The which-key panel for a sequence GPUI holds pending (`gg`); the
     /// leader and pane mode draw their own.
     which_key: Option<which_key::WhichKey>,
@@ -929,6 +933,7 @@ impl Workspace {
             leader: None,
             selected_machine: None,
             tab_remote_roots: HashMap::new(),
+            remote_closed: Default::default(),
             which_key: None,
             tab_list: sidebars::TabList::new(cx),
             closed: Vec::new(),

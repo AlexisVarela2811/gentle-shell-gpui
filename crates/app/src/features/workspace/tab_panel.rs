@@ -1480,6 +1480,7 @@ pub(super) mod tests {
                         leader: None,
                         selected_machine: None,
                         tab_remote_roots: HashMap::new(),
+                        remote_closed: Default::default(),
                         which_key: None,
                         tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                         closed: Vec::new(),
