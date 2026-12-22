@@ -1271,6 +1271,8 @@ fn is_node_script(path: &str) -> bool {
 ///   folder: `"%~dp0\<path>"` (pnpm, which doubles `%` since 11, and yarn),
 ///   `"%dp0%\<path>"` (npm), `"$basedir/<path>"`, `"$basedir_win/<path>"`,
 ///   or absolute when it is on another drive.
+/// - a shell wrapper may quote a literal script path with single or double
+///   quotes: `exec node '/abs/x.mjs' "$@"`.
 /// - a shell wrapper may name it through a variable: `CHECKOUT="/abs"` then
 ///   `REAL="$CHECKOUT/bin/x.mjs"`; only an absolute folder counts.
 fn shim_script(text: &str, dir: &Path) -> Option<PathBuf> {
@@ -1282,7 +1284,7 @@ fn shim_script(text: &str, dir: &Path) -> Option<PathBuf> {
     }
     let variables = shell_variables(text);
     text.lines()
-        .flat_map(|line| line.split('"').skip(1).step_by(2))
+        .flat_map(quoted_words)
         .filter_map(move |quoted| {
             let expanded = variables.iter().rev().find_map(|(name, value)| {
                 quoted
@@ -1309,6 +1311,57 @@ fn shim_script(text: &str, dir: &Path) -> Option<PathBuf> {
                     .then(|| PathBuf::from(quoted)),
             }
         })
+}
+
+/// The quoted words of one line: double-quoted words first, then
+/// single-quoted words that are not a Node option's value. A quote of the
+/// other kind inside is literal, as a shell reads it; comments are skipped.
+fn quoted_words(line: &str) -> Vec<&str> {
+    if line.trim_start().starts_with('#') {
+        return Vec::new();
+    }
+    let (mut double, mut single) = (Vec::new(), Vec::new());
+    let mut rest = line;
+    while let Some(start) = rest.find(['"', '\'']) {
+        let quote = rest.as_bytes()[start];
+        let Some(len) = rest[start + 1..].find(quote as char) else {
+            break;
+        };
+        let word = &rest[start + 1..start + 1 + len];
+        if quote == b'"' {
+            double.push(word);
+        } else {
+            let before = rest[..start].trim_end();
+            let option = before
+                .rsplit([' ', '\t'])
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('=');
+            let takes_value = [
+                "-r",
+                "--require",
+                "--import",
+                "--loader",
+                "--experimental-loader",
+                "--env-file",
+                "--env-file-if-exists",
+                "-e",
+                "--eval",
+                "-p",
+                "--print",
+                "--input-type",
+                "--conditions",
+                "-C",
+                "--title",
+            ];
+            if !takes_value.contains(&option) {
+                single.push(word);
+            }
+        }
+        rest = &rest[start + 1 + len + 1..];
+    }
+    double.extend(single);
+    double
 }
 
 /// The `NAME="/abs"` (or `export NAME=/abs`) assignments of a shell wrapper,
@@ -3537,6 +3590,28 @@ mod managed_tests {
     }
 
     #[test]
+    fn a_single_quoted_literal_script_path_resolves() {
+        let script = std::env::temp_dir().join("gentle-shell.mjs");
+        let wrapper = format!("#!/bin/sh\nexec node '{}' \"$@\"\n", script.display());
+        assert_eq!(
+            shim_script(&wrapper, Path::new("/unused")),
+            Some(script.clone())
+        );
+        // A preload passed through a Node option, a comment, and a trailing
+        // positional argument are not the script.
+        let preload = std::env::temp_dir().join("preload.mjs");
+        let argument = std::env::temp_dir().join("argument.mjs");
+        let noisy = format!(
+            "#!/bin/sh\n# exec node '{}'\nexec node -r '{}' '{}' \"$@\" '{}'\n",
+            argument.display(),
+            preload.display(),
+            script.display(),
+            argument.display()
+        );
+        assert_eq!(shim_script(&noisy, Path::new("/unused")), Some(script));
+    }
+
+    #[test]
     fn shell_wrapper_naming_its_script_through_a_variable_resolves() {
         let dir = Path::new("/home/me/.local/bin");
         let wrapper = [
@@ -3555,6 +3630,18 @@ mod managed_tests {
         assert_eq!(
             shim_script(&wrapper, dir).as_deref(),
             Some(Path::new("/opt/src/gentle-shell/bin/gentle-shell.mjs"))
+        );
+        // A hand-written wrapper may single-quote the literal script path.
+        let single = [
+            r#"#!/bin/sh"#,
+            r#"exec node '/opt/prefix/lib/node_modules/gentle-pi/bin/gentle-shell.mjs' "$@""#,
+        ]
+        .join("\n");
+        assert_eq!(
+            shim_script(&single, dir).as_deref(),
+            Some(Path::new(
+                "/opt/prefix/lib/node_modules/gentle-pi/bin/gentle-shell.mjs"
+            ))
         );
         // Only an absolute folder counts: a relative or computed one is not resolved.
         let relative = [

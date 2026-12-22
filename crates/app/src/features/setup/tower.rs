@@ -363,6 +363,14 @@ mod tests {
         assert_eq!(found.package, Some(dunce::canonicalize(&package).unwrap()));
         assert_eq!(found.version.as_deref(), Some("5.4.0"));
         assert!(found.built);
+        // A hand-written wrapper may single-quote the literal script path.
+        fs::write(
+            &launcher,
+            format!("#!/bin/sh\nexec node '{}' \"$@\"\n", script.display()),
+        )
+        .unwrap();
+        let found = status();
+        assert_eq!(found.package, Some(dunce::canonicalize(&package).unwrap()));
         let _ = fs::remove_dir_all(&root);
     }
 
