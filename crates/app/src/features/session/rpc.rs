@@ -647,17 +647,18 @@ impl SessionView {
     }
 
     /// Ask the server for the whole-account subscription usage once (the Usage
-    /// screen opened). Idempotent: a later call is a no-op.
+    /// screen opened), and send a refresh that waited for the request slot.
     pub(crate) fn subscription_seed(&mut self, cx: &mut Context<Self>) {
         let applied = self.desktop.subscription_seed();
         self.send_desktop(applied.sends, cx);
     }
 
     /// Refresh the whole-account subscription usage (the Usage screen's
-    /// refresh button).
+    /// refresh button). It waits while another request is in flight; a
+    /// failure is reported, never dropped.
     pub(crate) fn subscription_refresh(&mut self, cx: &mut Context<Self>) {
         let applied = self.desktop.subscription_refresh();
-        self.send_desktop(applied.sends, cx);
+        self.apply_subscription(applied, cx);
     }
 
     /// Reset the Gentle Desktop channel when the conversation changes on the
@@ -793,7 +794,10 @@ impl SessionView {
             | DesktopMethod::GetSnapshot
             | DesktopMethod::GetChanges
             | DesktopMethod::GetChangeDiff => {
+                // A refresh that waited behind this request goes out now (or
+                // settles with its error); the Usage screen re-reads its state.
                 let sends = self.desktop.expire(generation);
+                cx.notify();
                 self.send_desktop(sends, cx);
             }
             DesktopMethod::GetPermissionMode | DesktopMethod::SetPermissionMode => {
@@ -1301,7 +1305,7 @@ impl SessionView {
 
     /// Re-read the model, thinking level and default after a profile apply
     /// or a model or thinking-level command.
-    fn refresh_model(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_model(&mut self, cx: &mut Context<Self>) {
         self.request(json!({"type": "get_state"}), cx, |this, result, _| {
             this.models.provisional = Provisional::Off;
             if let Some(state) = this.report(result) {
@@ -1960,21 +1964,25 @@ impl SessionView {
     /// adding a turn: Pi runs extension commands at once, even mid-stream.
     /// `done` gets `Ok` only when Pi reports the command as `handled`, so a
     /// missing or renamed command surfaces instead of being sent as a prompt.
+    /// It gets this tab itself, borrowed: the answer arrives inside the tab's
+    /// own update, so updating the tab through a weak handle from there would
+    /// re-enter it, which GPUI refuses with a panic.
     pub fn run_extension_command(
         &mut self,
         text: String,
         cx: &mut Context<Self>,
-        done: impl FnOnce(Result<(), String>, &mut App) + 'static,
+        done: impl FnOnce(Result<(), String>, &mut Self, &mut Context<Self>) + 'static,
     ) {
         if self.link().is_none() {
             done(
                 Err("Gentle Shell is still starting in this tab; try again in a moment.".into()),
+                self,
                 cx,
             );
             return;
         }
         let command = json!({"type": "prompt", "message": text});
-        self.request(command, cx, move |_, result, cx| {
+        self.request(command, cx, move |this, result, cx| {
             let outcome = match result {
                 Ok(data) if data["disposition"] == "handled" => Ok(()),
                 Ok(data) => Err(format!(
@@ -1983,7 +1991,7 @@ impl SessionView {
                 )),
                 Err(error) => Err(format!("{error:#}")),
             };
-            done(outcome, cx);
+            done(outcome, this, cx);
         });
     }
 
@@ -2001,7 +2009,7 @@ impl SessionView {
             return;
         }
         self.genui_mode = mode;
-        self.run_extension_command(mode.command(), cx, |result, _| {
+        self.run_extension_command(mode.command(), cx, |result, _, _| {
             if let Err(error) = result {
                 eprintln!("gentle-shell-gpui: could not apply Agent UI: {error}");
             }

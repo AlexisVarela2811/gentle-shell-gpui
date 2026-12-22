@@ -723,7 +723,7 @@ impl SessionView {
                 }
             });
         }
-        self.voice_writing = false;
+        self.voice_done_writing(cx);
         cx.notify();
         true
     }
@@ -752,7 +752,7 @@ impl SessionView {
                 state.insert(text.clone(), window, cx);
             }
         });
-        self.voice_writing = false;
+        self.voice_done_writing(cx);
         let start = region.map_or(cursor, |(start, _)| start);
         self.voice_provisional = Some(super::voice::Provisional {
             start,
@@ -778,7 +778,7 @@ impl SessionView {
             state.set_selected_range(provisional.start..end, cx);
             state.replace("", window, cx);
         });
-        self.voice_writing = false;
+        self.voice_done_writing(cx);
         cx.notify();
     }
 

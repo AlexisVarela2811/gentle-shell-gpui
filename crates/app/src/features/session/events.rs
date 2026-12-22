@@ -96,6 +96,22 @@ impl SessionView {
         }
     }
 
+    /// Pi emits no event when the session's model changes (an extension
+    /// fallback calling `setModel` only records it in the session); the next
+    /// assistant message names the model that answered. Another one means
+    /// the model chip's state is stale, so `get_state` is read again.
+    fn message_from_another_model(&self, message: &Value) -> bool {
+        let Some(current) = self.models.current.as_ref() else {
+            return false;
+        };
+        message["provider"]
+            .as_str()
+            .is_some_and(|provider| provider != current.provider)
+            || message["model"]
+                .as_str()
+                .is_some_and(|model| model != current.id)
+    }
+
     fn handle_event(&mut self, event: &Value, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(
             event["type"].as_str(),
@@ -186,6 +202,12 @@ impl SessionView {
             }
             Some("thinking_level_changed") => {
                 self.models.thinking = event["level"].as_str().unwrap_or("off").to_string();
+            }
+            Some("message_start" | "message_end")
+                if event["message"]["role"] == "assistant"
+                    && self.message_from_another_model(&event["message"]) =>
+            {
+                self.refresh_model(cx);
             }
             Some("bash_execution_update") => {
                 if let (Some(index), Some(delta)) = (self.active_shell, event["delta"].as_str()) {
@@ -926,7 +948,7 @@ impl SessionView {
             // the conversation for the agent.
             DiagramEvent::Send(command) => {
                 let surface = surface.clone();
-                self.run_extension_command(command.clone(), cx, move |result, cx| {
+                self.run_extension_command(command.clone(), cx, move |result, _, cx| {
                     surface.sent(result, cx);
                 });
             }
@@ -950,15 +972,14 @@ impl SessionView {
                 cx.notify();
             }
             DiagramEvent::Request(command) => {
-                let this = cx.entity().downgrade();
-                self.run_extension_command(command.clone(), cx, move |result, cx| {
+                self.run_extension_command(command.clone(), cx, move |result, this, cx| {
                     let note = match result {
                         Ok(()) => {
                             Notification::success(language::text(cx, "session.events.docs_asked"))
                         }
                         Err(error) => Notification::warning(error),
                     };
-                    let _ = this.update(cx, |this, cx| this.toast(note, cx));
+                    this.toast(note, cx);
                 });
             }
             DiagramEvent::OpenRef(code_ref) => {
@@ -1043,10 +1064,9 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         let command = self.genui.insert_command(template);
-        let this = cx.entity().downgrade();
-        self.run_extension_command(command, cx, move |result, cx| {
+        self.run_extension_command(command, cx, |result, this, cx| {
             if let Err(error) = result {
-                let _ = this.update(cx, |this, cx| this.toast(Notification::warning(error), cx));
+                this.toast(Notification::warning(error), cx);
             }
         });
     }

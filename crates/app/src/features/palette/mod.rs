@@ -137,6 +137,8 @@ pub enum PaletteAction {
     },
     /// Show the workspace at a recent folder, creating it when there is none.
     OpenFolder(PathBuf),
+    /// Remove a folder from the recent folders; the palette stays open.
+    ForgetFolder(PathBuf),
     /// Select the machine whose key it is, as its row in the sidebar's
     /// Machines does: ⌘O browses its folders.
     SelectMachine(String),

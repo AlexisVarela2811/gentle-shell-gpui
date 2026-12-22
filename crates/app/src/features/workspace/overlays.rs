@@ -78,6 +78,10 @@ impl Workspace {
                     // Renaming happens in place; the switcher stays open.
                     this.rename_workspace(*index, name.clone(), cx);
                 }
+                PaletteEvent::Run(PaletteAction::ForgetFolder(folder)) => {
+                    // Removed in place too; the switcher stays open.
+                    this.forget_folder(folder, cx);
+                }
                 PaletteEvent::Run(action) => {
                     this.close_overlay(window, cx);
                     this.run_palette_action(action.clone(), window, cx);
@@ -341,6 +345,7 @@ impl Workspace {
                 self.create_workspace(Some(name), root, window, cx);
             }
             PaletteAction::OpenFolder(folder) => self.show_folder(folder, window, cx),
+            PaletteAction::ForgetFolder(folder) => self.forget_folder(&folder, cx),
             PaletteAction::SelectMachine(fingerprint) => {
                 self.selected_machine = Some(fingerprint);
                 cx.notify();
@@ -1255,20 +1260,20 @@ impl Workspace {
                 }
                 SettingsEvent::ShellCommand(text) => {
                     let view = view.downgrade();
-                    let report = move |result: Result<(), String>, cx: &mut App| {
-                        let _ = view.update(cx, |view, cx| view.shell_done(result, cx));
-                    };
                     match this.active_session() {
                         Some(session) => session.update(cx, |session, cx| {
-                            session.run_extension_command(text.clone(), cx, report)
+                            let view = view.clone();
+                            session.run_extension_command(text.clone(), cx, move |result, _, cx| {
+                                let _ = view.update(cx, |view, cx| view.shell_done(result, cx));
+                            })
                         }),
-                        None => report(
-                            Err(language::text(
+                        None => {
+                            let result = Err(language::text(
                                 cx,
                                 "workspace.overlay.need_agent_tab_setting",
-                            )),
-                            cx,
-                        ),
+                            ));
+                            let _ = view.update(cx, |view, cx| view.shell_done(result, cx));
+                        }
                     }
                 }
             },

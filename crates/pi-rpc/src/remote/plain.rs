@@ -108,6 +108,13 @@ pub fn supports_first_host_recovery(hello: &Value) -> bool {
     hello["firstHostRecovery"] == true
 }
 
+/// Whether the server whose `hello` this is runs with Windows'
+/// RedirectionGuard ([`crate::redirection_guard`]), which every agent it
+/// starts inherits; one that doesn't say so is taken as without it.
+pub fn redirection_guarded(hello: &Value) -> bool {
+    hello["redirectionGuard"] == true
+}
+
 /// Whether the server whose `hello` this is is the host: it keeps the
 /// machine list (`make_host`).
 pub fn is_host(hello: &Value) -> bool {

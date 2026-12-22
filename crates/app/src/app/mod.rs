@@ -281,6 +281,29 @@ pub fn run(
                         let _ = reply.send(result);
                         continue;
                     }
+                    instance::Incoming::GuardedRename { request, reply } => {
+                        let answered = handle.update(cx, |_, _, cx| {
+                            workspace.update(cx, |w, cx| w.guarded_workspace_rename(request, cx))
+                        });
+                        let result = match answered {
+                            Ok(Ok(result)) => result,
+                            _ => pi_rpc::workspace_ipc::RenameOutcome::Unavailable,
+                        };
+                        let _ = reply.send(result);
+                        continue;
+                    }
+                    instance::Incoming::GuardedCreate { request, reply } => {
+                        let answered = handle.update(cx, |_, window, cx| {
+                            workspace
+                                .update(cx, |w, cx| w.guarded_workspace_create(request, window, cx))
+                        });
+                        let result = match answered {
+                            Ok(Ok(result)) => result,
+                            _ => pi_rpc::workspace_ipc::CreateOutcome::Unavailable,
+                        };
+                        let _ = reply.send(result);
+                        continue;
+                    }
                     // An agent driving a page doesn't pull the window forward.
                     instance::Incoming::Browser { op, reply } => {
                         let answered = handle.update(cx, |_, window, cx| {
@@ -390,6 +413,19 @@ pub fn live_keymap(cx: &App) -> LiveKeymap {
     }
 }
 
+/// Whether this live binding was explicitly supplied by the user.
+pub(crate) fn is_user_binding(binding: &KeyBinding, cx: &App) -> bool {
+    cx.try_global::<Bound>().is_some_and(|bound| {
+        bound.user.iter().any(|entry| {
+            user_binding(entry, cx).is_ok_and(|user| {
+                user.action().name() == binding.action().name()
+                    && user.keystrokes() == binding.keystrokes()
+                    && user.predicate() == binding.predicate()
+            })
+        })
+    })
+}
+
 /// Every registered action a keymap entry can name (actions that need data
 /// can't be built by name).
 fn bindable_actions(cx: &App) -> Vec<String> {
@@ -479,16 +515,47 @@ pub(crate) fn bind_keys_from(user: keymap::Keymap, cx: &mut App) -> Vec<String> 
         defaults: defaults.clone(),
         user: user.bindings.clone(),
     });
-    let mut bindings = Vec::new();
+    let mut active = defaults;
+    let mut bindings: Vec<KeyBinding> = Vec::new();
     for entry in &user.bindings {
-        if let Some(issue) = keymap::contextual_override_warning(entry, &globals) {
-            messages.push(issue.describe());
-        }
-        if let Some(issue) = keymap::replaced_warning(entry, &defaults) {
-            messages.push(issue.describe());
-        }
         match user_binding(entry, cx) {
-            Ok(binding) => bindings.push(binding),
+            Ok(binding) => {
+                // Use the same spelling as bound_keys, but keep the original in LoadedKeymap.
+                let canonical;
+                let (entry, global) = if let Some(predicate) = binding.predicate() {
+                    canonical = keymap::Binding {
+                        context: Some(predicate.to_string()),
+                        ..entry.clone()
+                    };
+                    // Unlike active, the registered bindings retain global NoAction entries.
+                    let prior = bindings.iter().rev().find(|prior| {
+                        prior.predicate().is_none() && prior.keystrokes() == binding.keystrokes()
+                    });
+                    (
+                        &canonical,
+                        prior.map(|p| p.action().name() != binding.action().name()),
+                    )
+                } else {
+                    (entry, None)
+                };
+                let warning = match global {
+                    Some(true) => Some(keymap::Issue {
+                        index: Some(entry.index),
+                        message: language::text(cx, "keymap.earlier_global")
+                            .replace("{keys}", &entry.keys),
+                    }),
+                    Some(false) => None,
+                    None => keymap::contextual_override_warning(entry, &globals),
+                };
+                if let Some(issue) = warning {
+                    messages.push(issue.describe());
+                }
+                if let Some(issue) = keymap::replaced_warning(entry, &active) {
+                    messages.push(issue.describe());
+                }
+                keymap::apply_binding(&mut active, entry);
+                bindings.push(binding);
+            }
             Err(e) => messages.push(
                 keymap::Issue {
                     index: Some(entry.index),
@@ -652,6 +719,9 @@ crate::app::shortcuts::define_shortcuts! {
     ("Navigation", "Restore maximized browser card", "escape", crate::features::browser::RestoreCard, Some(crate::features::browser::CONTEXT)),
     ("Agents", "Dismiss, or press twice to stop the response", "escape", session::Abort, Some("GentleSession && !pane_mode")),
     ("Agents", "Stop response", command("cmd-.", "ctrl-."), session::Stop, Some(session::CONTEXT)),
+    ("Agents", "Delete to line start", "ctrl-u", session::DeleteToLineStart, Some(session::CONTEXT)),
+    ("Agents", "Delete to line end", if cfg!(target_os = "macos") { "ctrl-k" } else { "ctrl-shift-k" }, session::DeleteToLineEnd, Some(session::CONTEXT)),
+    ("Agents", "Clear composer", "ctrl-c", session::ClearComposer, Some(session::CONTEXT)),
     // The composer's mic toggle, while the composer has the keyboard (the
     // handler keeps the keys for any other focus). Clear of the ctrl-space
     // leader: shift makes it another chord.
@@ -875,6 +945,131 @@ mod tests {
         });
         assert_eq!(first.as_deref(), Some("gentle::TogglePaneMode"));
         assert!(!pending);
+    }
+
+    /// Explicitly unbinding a default (`"action": null`) before assigning those
+    /// keys to another action produces no startup warning, while two user
+    /// bindings on the same keys still report the collision.
+    #[gpui::test]
+    fn unbound_default_reassigned_produces_no_warning(cx: &mut TestAppContext) {
+        use gpui::{KeyContext, Keystroke};
+
+        cx.update(gpui_kit::init);
+        cx.update(|cx| cx.bind_keys([KeyBinding::new("ctrl-alt-9", Probe, Some("Input"))]));
+        let user = keymap::parse(
+            r#"{"bindings": [
+                {"keys": "leader x", "action": null},
+                {"keys": "leader x", "action": "gentle::NewTab"},
+                {"keys": "ctrl-alt-9", "action": null, "context": "Input"},
+                {"keys": "ctrl-alt-9", "action": "gentle::NewTab"}
+            ]}"#,
+        );
+        let messages = cx.update(|cx| bind_keys_from(user, cx));
+        assert!(messages.is_empty(), "{messages:?}");
+
+        let input = [
+            KeyContext::parse("GentleWorkspace").unwrap(),
+            KeyContext::parse("Input").unwrap(),
+        ];
+        let resolved = cx.update(|cx| {
+            cx.key_bindings()
+                .borrow()
+                .bindings_for_input(&[Keystroke::parse("ctrl-alt-9").unwrap()], &input)
+                .0
+                .into_iter()
+                .map(|b| b.action().name().to_string())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(resolved.first().map(String::as_str), Some("gentle::NewTab"));
+
+        // Two user bindings on the same keys still warn on the second entry.
+        let colliding = keymap::parse(
+            r#"{"bindings": [
+                {"keys": "ctrl-alt-8", "action": "gentle::NewTab"},
+                {"keys": "ctrl-alt-8", "action": "gentle::ClosePane"}
+            ]}"#,
+        );
+        let messages = cx.update(|cx| bind_keys_from(colliding, cx));
+        assert_eq!(
+            messages,
+            [
+                "keymap.json bindings[1]: \"ctrl-alt-8\" now runs gentle::ClosePane instead of gentle::NewTab"
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn equivalent_contexts_unbind_the_same_shortcut(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        for context in ["Input", "(Input)"] {
+            let file = r#"{"bindings": [
+                {"keys":"ctrl-alt-8", "action":"gentle::NewTab", "context":"CONTEXT"},
+                {"keys":"ctrl-alt-8", "action":null, "context":"Input"},
+                {"keys":"ctrl-alt-8", "action":"gentle::ClosePane"}
+            ]}"#
+            .replace("CONTEXT", context);
+            let messages = cx.update(|cx| bind_keys_from(keymap::parse(&file), cx));
+            assert!(messages.is_empty(), "{context}: {messages:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn invalid_entries_do_not_emit_replacement_or_context_warnings(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let user = keymap::parse(
+            r#"{"bindings": [
+                {"keys": "leader x", "action": "gentle::NoSuchAction"},
+                {"keys": "ctrl-space h", "action": "gentle::NewTab", "context": "not a ( context"}
+            ]}"#,
+        );
+        let messages = cx.update(|cx| bind_keys_from(user, cx));
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(
+            messages[0].starts_with("keymap.json bindings[0]: unknown action"),
+            "{messages:?}"
+        );
+        assert!(
+            messages[1].starts_with("keymap.json bindings[1]: context"),
+            "{messages:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn contextual_shortcuts_report_earlier_global_entries(cx: &mut TestAppContext) {
+        use gpui::{KeyContext, Keystroke};
+
+        cx.update(gpui_kit::init);
+        cx.update(|cx| cx.bind_keys([KeyBinding::new("ctrl-alt-9", Probe, Some("Input"))]));
+        let user = keymap::parse(
+            r#"{"bindings": [
+                {"keys":"ctrl-alt-9", "action":"gentle::NewTab"},
+                {"keys":"ctrl-alt-9", "action":"gentle::ClosePane", "context":"Input"},
+                {"keys":"ctrl-alt-8", "action":null},
+                {"keys":"ctrl-alt-8", "action":"gentle::NewTab", "context":"Input"}
+            ]}"#,
+        );
+        let messages = cx.update(|cx| bind_keys_from(user, cx));
+        assert_eq!(
+            messages,
+            [
+                "keymap.json bindings[0]: \"ctrl-alt-9\" now runs gentle::NewTab instead of keymap_test::Probe (in Input)",
+                "keymap.json bindings[1]: An earlier global entry also sets \"ctrl-alt-9\".",
+                "keymap.json bindings[3]: An earlier global entry also sets \"ctrl-alt-8\".",
+            ]
+        );
+        let input = [
+            KeyContext::parse("GentleWorkspace").unwrap(),
+            KeyContext::parse("Input").unwrap(),
+        ];
+        let first = cx.update(|cx| {
+            cx.key_bindings()
+                .borrow()
+                .bindings_for_input(&[Keystroke::parse("ctrl-alt-9").unwrap()], &input)
+                .0
+                .first()
+                .map(|b| b.action().name().to_string())
+        });
+        assert_eq!(first.as_deref(), Some("gentle::ClosePane"));
     }
 
     /// Keys a user entry or the leader take from another action are reported
@@ -1664,10 +1859,41 @@ mod tests {
         assert_eq!(resolve(cx, new_tab), [NewTab.name()]);
     }
 
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn native_macos_palette_and_delete_to_line_end_are_distinct(cx: &mut gpui_kit::TestAppContext) {
+        use gpui::{KeyContext, Keystroke};
+        use gpui_kit::Action as _;
+
+        use crate::features::{session, workspace::OpenPalette};
+
+        cx.update(gpui_kit::init);
+        cx.update(super::bind_keys);
+        let in_agent = [
+            KeyContext::parse("GentleWorkspace").unwrap(),
+            KeyContext::parse(session::CONTEXT).unwrap(),
+        ];
+        let resolve = |cx: &mut gpui_kit::TestAppContext, keys: &'static str| {
+            let input = [Keystroke::parse(keys).unwrap()];
+            cx.update(|cx| {
+                cx.key_bindings()
+                    .borrow()
+                    .bindings_for_input(&input, &in_agent)
+                    .0
+                    .iter()
+                    .map(|b| b.action().name().to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(resolve(cx, "cmd-k"), [OpenPalette.name()]);
+        assert_eq!(resolve(cx, "ctrl-k"), [session::DeleteToLineEnd.name()]);
+    }
+
     /// With Super as the command key the app's shortcuts answer to Super and
     /// their Ctrl chords reach terminals and the composer; a chord the
     /// desktop keeps stays on Ctrl, and choosing Ctrl again binds the keys
-    /// back at once. The desktop is GNOME whatever the system running this.
+    /// back at once. The desktop is GNOME on non-macOS hosts.
+    #[cfg(not(target_os = "macos"))]
     #[gpui::test]
     fn super_as_the_command_key_frees_ctrl_and_moves_back(cx: &mut gpui_kit::TestAppContext) {
         use gentle_core::command_key::{CommandKey, Desktop};

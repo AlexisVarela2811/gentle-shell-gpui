@@ -1,16 +1,29 @@
 //! Matching: the rows and group headers shown for the current query and
 //! category, from each source.
 
-use gpui_kit::App;
+use std::path::PathBuf;
+
 use gpui_kit::assets::IconName;
+use gpui_kit::{App, Context};
 
 use crate::shared::language;
 use crate::shared::ui;
 use gentle_core::fuzzy::{Needle, fuzzy_score, rank_files};
 
-use super::{Branch, Category, Line, PaletteAction, PaletteView, Row, TabRow, WorkspaceRow};
+use super::{
+    Branch, Category, Line, PaletteAction, PaletteEvent, PaletteView, Row, TabRow, WorkspaceRow,
+};
 
 impl PaletteView {
+    /// Drop `folder` from the recent folders listed here and tell the
+    /// workspace to forget it; the palette stays open.
+    pub(super) fn forget_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        self.recent.retain(|known| *known != folder);
+        self.refresh_rows(cx);
+        cx.emit(PaletteEvent::Run(PaletteAction::ForgetFolder(folder)));
+        cx.notify();
+    }
+
     /// Re-match the rows against the current query and category.
     pub(super) fn refresh_rows(&mut self, cx: &App) {
         let query = self.query.read(cx).value();
@@ -442,7 +455,9 @@ mod tests {
 
     use std::path::PathBuf;
 
-    use super::super::{Category, PaletteAction, PaletteInput, PaletteView, WorkspaceRow};
+    use super::super::{
+        Category, PaletteAction, PaletteEvent, PaletteInput, PaletteView, WorkspaceRow,
+    };
     use crate::features::workspaces::TabLayout;
 
     fn workspaces(cx: &mut TestAppContext) -> (Entity<PaletteView>, &mut VisualTestContext) {
@@ -556,6 +571,127 @@ mod tests {
             [&("beta".to_string(), PaletteAction::OpenFolder(beta))]
         );
         assert_eq!(rows.last().map(|(title, _)| title.as_str()), Some("beta"));
+    }
+
+    /// Issue #1075: removing a recent folder takes its row out at once and
+    /// keeps the switcher open on the others.
+    #[gpui::test]
+    fn a_recent_folder_can_be_removed_from_the_switcher(cx: &mut TestAppContext) {
+        let notes = PathBuf::from("/x/notes-app");
+        let beta = PathBuf::from("/y/beta");
+        let (view, cx) = open(
+            cx,
+            Category::Workspaces,
+            Vec::new(),
+            vec![notes.clone(), beta.clone()],
+        );
+        let ran = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = ran.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &PaletteEvent, _| {
+                if let PaletteEvent::Run(action) = event {
+                    seen.borrow_mut().push(action.clone());
+                }
+            })
+            .detach();
+        });
+        view.update(cx, |this, cx| this.forget_folder(notes.clone(), cx));
+        let recent: Vec<_> = titled(&view, cx)
+            .into_iter()
+            .filter(|(_, action)| matches!(action, PaletteAction::OpenFolder(_)))
+            .collect();
+        assert_eq!(
+            recent,
+            [("beta".to_string(), PaletteAction::OpenFolder(beta))]
+        );
+        assert_eq!(*ran.borrow(), [PaletteAction::ForgetFolder(notes)]);
+    }
+
+    /// The query the palette's search field holds.
+    fn query(view: &Entity<PaletteView>, cx: &VisualTestContext) -> String {
+        view.read_with(cx, |this, cx| this.query.read(cx).value().to_string())
+    }
+
+    /// Issue #1075, by keyboard: ⌘⇧⌫ (Ctrl+Shift+Backspace elsewhere) on a
+    /// selected recent folder forgets it and keeps the switcher open, while
+    /// Backspace and the field's own delete keys keep editing the query.
+    #[gpui::test]
+    fn a_selected_recent_folder_is_removed_with_the_keyboard(cx: &mut TestAppContext) {
+        let notes = PathBuf::from("/x/notes-app");
+        let beta = PathBuf::from("/y/beta");
+        let (view, cx) = open(
+            cx,
+            Category::Workspaces,
+            Vec::new(),
+            vec![notes.clone(), beta.clone()],
+        );
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = events.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &PaletteEvent, _| {
+                seen.borrow_mut().push(match event {
+                    PaletteEvent::Run(action) => Some(action.clone()),
+                    PaletteEvent::Close => None,
+                });
+            })
+            .detach();
+        });
+        let (forget, line) = if cfg!(target_os = "macos") {
+            ("cmd-shift-backspace", "cmd-backspace")
+        } else {
+            ("ctrl-shift-backspace", "ctrl-backspace")
+        };
+        let recent = |cx: &VisualTestContext| -> Vec<PathBuf> {
+            titled(&view, cx)
+                .into_iter()
+                .filter_map(|(_, action)| match action {
+                    PaletteAction::OpenFolder(folder) => Some(folder),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // The footer shows the keys only while a recent folder is selected.
+        let hinted = |cx: &mut VisualTestContext| {
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            cx.debug_bounds("palette-forget-hint").is_some()
+        };
+        assert!(!hinted(cx), "Browse folders… is selected");
+
+        // Browse folders…, then notes-app: select notes-app and forget it.
+        cx.simulate_keystrokes("down");
+        assert!(hinted(cx), "notes-app is selected");
+        cx.simulate_keystrokes(forget);
+        assert_eq!(recent(cx), std::slice::from_ref(&beta));
+        assert_eq!(*events.borrow(), [Some(PaletteAction::ForgetFolder(notes))]);
+
+        // Plain Backspace edits the query with a recent folder selected.
+        cx.simulate_input("bet");
+        let selected = |cx: &VisualTestContext| {
+            view.read_with(cx, |this, _| this.rows[this.selected].action.clone())
+        };
+        for _ in 0..4 {
+            if selected(cx) == PaletteAction::OpenFolder(beta.clone()) {
+                break;
+            }
+            cx.simulate_keystrokes("down");
+        }
+        assert_eq!(selected(cx), PaletteAction::OpenFolder(beta.clone()));
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(query(&view, cx), "be");
+        // So does the field's delete-to-start (or word) key.
+        cx.simulate_keystrokes(line);
+        assert_eq!(query(&view, cx), "");
+        assert_eq!(recent(cx), std::slice::from_ref(&beta));
+        assert_eq!(events.borrow().len(), 1, "{:?}", events.borrow());
+
+        // On a row that is not a recent folder the shortcut does nothing.
+        assert_eq!(selected(cx), PaletteAction::OpenExplorer);
+        assert!(!hinted(cx), "Browse folders… is selected again");
+        cx.simulate_keystrokes(forget);
+        assert_eq!(recent(cx), [beta]);
+        assert_eq!(events.borrow().len(), 1, "{:?}", events.borrow());
     }
 
     /// All keeps to the open workspaces: recent folders are a Workspaces row.
