@@ -45,9 +45,10 @@ use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
+use pi_rpc::desktop_rpc::{DesktopRecord, decode_widget};
 use pi_rpc::remote::relay::{self as wire, Activity, DeviceMessage, Launch, SessionInfo};
 use pi_rpc::remote::{Connection, Stream, plain};
-use pi_rpc::{Incoming, LaunchSpec, PiProcess, StderrTail, UiAnswer, UiMethod, UiRequest};
+use pi_rpc::{Incoming, LaunchSpec, PiProcess, StderrTail, UiAnswer, UiRequest};
 use serde_json::{Value, json};
 
 use crate::activations;
@@ -973,26 +974,18 @@ fn note_agents_ended(
     background: &mut std::collections::BTreeSet<String>,
     request: &UiRequest,
 ) -> bool {
-    let UiMethod::SetWidget {
-        key,
-        lines: Some(lines),
-        ..
-    } = &request.method
-    else {
-        return false;
-    };
-    if key != pi_rpc::desktop_rpc::WIDGET_KEY || background.is_empty() {
+    if background.is_empty() {
         return false;
     }
-    let Some(record) = lines
-        .first()
-        .and_then(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|record| record["event"] == "agents_update")
-    else {
+    // Only a record of the protocol counts, as in the app.
+    let Ok(Some(DesktopRecord::Event(record))) = decode_widget(request) else {
         return false;
     };
+    if record.event != "agents_update" {
+        return false;
+    }
     let before = background.len();
-    for agent in record["data"]["agents"].as_array().into_iter().flatten() {
+    for agent in record.data["agents"].as_array().into_iter().flatten() {
         if let (Some(id), Some("completed" | "failed" | "cancelled" | "timed_out")) =
             (agent["id"].as_str(), agent["status"].as_str())
         {
@@ -3995,6 +3988,8 @@ impl Server {
         session.closing = false;
         session.questions.clear();
         session.running = false;
+        session.background.clear();
+        session.cancels.clear();
         session.restored = false;
         session.stderr_tail = StderrTail::new();
         session.exit_code = None;

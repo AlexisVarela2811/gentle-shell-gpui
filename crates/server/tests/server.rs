@@ -168,7 +168,8 @@ while IFS= read -r line; do
     *'"type":"agentsays"'*) printf '{"type":"message_end","message":{"role":"custom","details":{"gentleAgents":{"taskId":"a1","kind":"query"}}}}\n' ;;
     *'"type":"agentcancel"'*) printf '%s\n' '{"type":"tool_execution_start","toolCallId":"c1","toolName":"subagent_cancel","args":{"task_id":"a1"}}' '{"type":"tool_execution_end","toolCallId":"c1","toolName":"subagent_cancel","result":{"details":{}},"isError":false}' ;;
     *'"type":"agentkept"'*) printf '%s\n' '{"type":"tool_execution_start","toolCallId":"c2","toolName":"subagent_cancel","args":{"task_id":"a1"}}' '{"type":"tool_execution_end","toolCallId":"c2","toolName":"subagent_cancel","result":{"details":{}},"isError":true}' ;;
-    *'"type":"agentstopped"'*) printf '{"type":"extension_ui_request","id":"e","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"kind\\":\\"event\\",\\"event\\":\\"agents_update\\",\\"data\\":{\\"agents\\":[{\\"id\\":\\"a1\\",\\"status\\":\\"cancelled\\"}]}}"]}\n' ;;
+    *'"type":"agentstopped"'*) printf '{"type":"extension_ui_request","id":"e","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"schema\\":\\"gentle-shell.desktop-rpc/v1\\",\\"kind\\":\\"event\\",\\"seq\\":1,\\"event\\":\\"agents_update\\",\\"data\\":{\\"agents\\":[{\\"id\\":\\"a1\\",\\"status\\":\\"cancelled\\"}]}}"]}\n' ;;
+    *'"type":"agentstray"'*) printf '{"type":"extension_ui_request","id":"e","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"kind\\":\\"event\\",\\"event\\":\\"agents_update\\",\\"data\\":{\\"agents\\":[{\\"id\\":\\"a1\\",\\"status\\":\\"cancelled\\"}]}}"]}\n' ;;
     *'"type":"jobend"'*) printf '{"type":"tool_execution_end","result":{"details":{"gentleJobs":{"jobId":"j1","status":"completed"}}}}\n' ;;
     *gentle:desktop*)
       request=$(printf '%s' "$line" | sed -n 's/.*\\"requestId\\":\\"\([^\\]*\)\\".*/\1/p')
@@ -9764,8 +9765,8 @@ fn hibernation_is_refused_with_background_work() {
     hibernated(&client, &session);
 }
 
-/// A subagent that writes to its session, or whose cancel call never ran,
-/// still runs; one that is cancelled, by the agent's tool or by its owner,
+/// A subagent that writes to its session, whose cancel call never ran, or
+/// that a record outside the Desktop protocol says ended, still runs; one that is cancelled, by the agent's tool or by its owner,
 /// ends without a notice.
 #[test]
 fn a_session_works_until_its_subagent_ends_or_is_cancelled() {
@@ -9790,7 +9791,7 @@ fn a_session_works_until_its_subagent_ends_or_is_cancelled() {
             json!({"type": "subagent"}),
             "working",
         );
-        for (id, still) in [("2", "agentsays"), ("3", "agentkept")] {
+        for (id, still) in [("2", "agentsays"), ("3", "agentkept"), ("5", "agentstray")] {
             let request = relay::request(&session, id, json!({"type": still}));
             assert_eq!(run_request(&client, &request)["record"]["success"], true);
             let error = refused(&client, &relay::hibernate(&session));
@@ -9801,6 +9802,41 @@ fn a_session_works_until_its_subagent_ends_or_is_cancelled() {
         }
         sent(&client, &session, "4", json!({"type": end}), "idle");
     }
+}
+
+/// What the stopped agent left running is not the new one's.
+#[test]
+fn a_restarted_agent_does_not_keep_the_previous_ones_subagent() {
+    let scratch = Scratch::new("agr");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    sent(
+        &client,
+        &session,
+        "1",
+        json!({"type": "subagent"}),
+        "working",
+    );
+    client
+        .send(&relay::restart(
+            &session,
+            project.to_str().unwrap(),
+            None,
+            None,
+        ))
+        .unwrap();
+    next(&client, "detached");
+    client.send(&json!({"type": "list"})).unwrap();
+    assert_eq!(next(&client, "sessions")["sessions"][0]["state"], "idle");
 }
 
 #[test]
