@@ -6028,8 +6028,8 @@ fn a_device_pairs_with_the_server_and_only_this_machine_manages_pairing() {
     // not the machine list's role, which a paired device may not read.
     let paired_hello = json!({"type": "hello", "version": 1,
         "server": env!("CARGO_PKG_VERSION"), "closeUndo": true, "exec": true,
-        "engram": true, "files": true, "login": true, "terminalSessions": true,
-        "os": std::env::consts::OS});
+        "engram": true, "files": true, "login": true, "theme": true,
+        "terminalSessions": true, "os": std::env::consts::OS});
     assert_eq!(hello, paired_hello);
     assert!(plain::runs_exec(&hello));
     assert!(plain::runs_login(&hello));
@@ -7094,6 +7094,167 @@ fn phone_theme_presets_are_the_embedded_five_for_the_owner_only() {
     assert_eq!(http(phone, "GET", "/api/themes", other, None).0, 403);
     let posted = http(phone, "POST", "/api/themes", owner, Some(&json!({})));
     assert_eq!(posted.0, 405);
+}
+
+/// The host asks its connected machines for their app's theme: one without
+/// the app, one too old to say, one that never answers and one whose answer
+/// isn't a theme are left out, and none of them holds the others back.
+#[test]
+fn the_phone_is_offered_the_theme_of_each_machine_that_has_the_app() {
+    let scratch = Scratch::new("themes");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    // Each machine is a server of its own, with its own state, home and app
+    // data; stopped when dropped.
+    let app = Scratch::new("thapp");
+    let bare = Scratch::new("thbare");
+    let choose = |machine: &Scratch, theme: &str| {
+        let dir = machine.0.join("app-data");
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = json!({"theme": theme}).to_string();
+        std::fs::write(dir.join("settings.json"), settings).unwrap();
+    };
+    choose(&app, "Nord");
+    let bin = scratch.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(SERVER, bin.join("gentle-shell-server")).unwrap();
+    let ssh = bin.join("ssh");
+    // `says <hello> <answer>`: a server that answers each `theme` with
+    // `answer` (nothing when empty) and any other message with nothing.
+    std::fs::write(
+        &ssh,
+        format!(
+            r##"#!/bin/sh
+for last; do :; done
+says() {{
+  read -r hello || exit 1
+  printf '%s\n' "$1" '{{"type":"sessions","sessions":[]}}'
+  while read -r line; do
+    case "$line" in *'"type":"theme"'*)
+      echo "$line" >> '{log}'
+      id=${{line#*'"id":"'}}; id=${{id%%'"'*}}
+      [ -z "$2" ] || printf '{{"type":"theme","id":"%s","theme":%s}}\n' "$id" "$2" ;;
+    esac
+  done
+  exit 0
+}}
+case "$*" in
+  *me@old*) says '{{"type":"hello","version":1}}' '{{"name":"Old"}}' ;;
+  *me@mute*) says '{{"type":"hello","version":1,"theme":true}}' '' ;;
+  *me@liar*) says '{{"type":"hello","version":1,"theme":true}}' '{{"name":"Liar","light":false,"vars":{{"bg":"url(x)"}}}}' ;;
+  *me@app*) dir='{app}' ;;
+  *) dir='{bare}' ;;
+esac
+export HOME="$dir" GENTLE_SHELL_SERVER_DIR="$dir/state" GENTLE_SHELL_BIN="$dir/gentle-shell"
+export GENTLE_SHELL_GPUI_DATA_DIR="$dir/app-data"
+exec sh -c "$last"
+"##,
+            log = bin.join("asked.log").display(),
+            app = app.0.display(),
+            bare = bare.0.display(),
+        ),
+    )
+    .unwrap();
+    // The login shell the server reads its search PATH from.
+    let shell = bin.join("login-shell");
+    std::fs::write(
+        &shell,
+        format!(
+            "#!/bin/sh\nprintf '__GENTLE_PATH_START__%s__GENTLE_PATH_END__' '{}:/usr/bin:/bin'\n",
+            bin.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    for script in [&ssh, &shell] {
+        std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("SHELL", &shell)
+        .env("HOME", &scratch.0)
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .env("GENTLE_SHELL_GPUI_DATA_DIR", scratch.0.join("app-data"))
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    let names = ["mute", "bare", "old", "liar", "app"];
+    let machines = names.map(|name| {
+        json!({"name": name, "host": format!("me@{name}"), "port": 22,
+            "fingerprint": format!("ssh://me@{name}")})
+    });
+    client.send(&relay::make_host(&machines)).unwrap();
+    let web = web_of(&client);
+    assert_eq!(web.error, None);
+    let phone = (port, web.prefix.as_str());
+    let owner = Some("me@example.com");
+    let mut events = Events::open_with_login(phone, "/api/events", owner);
+    while events
+        .next_of("machines")
+        .as_array()
+        .is_none_or(|all| all.len() != 6 || all.iter().any(|m| m["status"] != "connected"))
+    {}
+    let get = |target: &str| http(phone, "GET", target, owner, None);
+
+    let asked = std::time::Instant::now();
+    let (status, answer) = get("/api/machine-themes");
+    // Well under the 30 s the hub gives a machine for anything else.
+    assert!(asked.elapsed() < Duration::from_secs(20), "held back");
+    assert_eq!(status, 200);
+    let listed = answer["machines"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{answer}");
+    let entry = &listed[0];
+    assert_eq!(
+        (&entry["id"], &entry["name"]),
+        (&json!("ssh://me@app"), &json!("app"))
+    );
+    let nord = &entry["theme"];
+    assert_eq!(
+        (&nord["name"], &nord["light"], &nord["vars"]["bg"]),
+        (&json!("Nord"), &json!(false), &json!("#2e3440"))
+    );
+    assert_eq!(nord.as_object().unwrap().len(), 3, "a name and colors only");
+    let log = std::fs::read_to_string(bin.join("asked.log")).unwrap();
+    assert_eq!(log.lines().count(), 2, "only mute and liar: {log}");
+
+    let of = |name: &str| get(&format!("/api/theme?machine=ssh%3A%2F%2Fme%40{name}"));
+    assert_eq!(of("app"), (200, nord.clone()));
+    choose(&app, "Dracula");
+    assert_eq!(of("app").1["name"], "Dracula", "the one it wears now");
+    for none in ["bare", "old", "liar", "gone"] {
+        let (status, answer) = of(none);
+        assert_eq!(status, 404, "{none}: {answer}");
+        assert!(answer["error"].is_string());
+    }
+
+    // The host's own says whether there is an app to follow.
+    let (_, host) = get("/api/theme");
+    assert_eq!(
+        (&host["name"], &host["app"]),
+        (&json!("Gentleman-Cute"), &json!(false))
+    );
+    choose(&scratch, "Nord");
+    let (_, host) = get("/api/theme");
+    assert_eq!(
+        (&host["name"], &host["app"], &host["vars"]),
+        (&json!("Nord"), &json!(true), &nord["vars"])
+    );
+
+    let other = Some("other@example.com");
+    for target in [
+        "/api/machine-themes",
+        "/api/theme?machine=ssh%3A%2F%2Fme%40app",
+    ] {
+        for login in [None, other] {
+            assert_eq!(http(phone, "GET", target, login, None).0, 403);
+        }
+        let posted = http(phone, "POST", target, owner, Some(&json!({})));
+        assert_eq!(posted.0, 405);
+    }
 }
 
 #[test]

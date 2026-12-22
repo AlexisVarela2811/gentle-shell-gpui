@@ -431,6 +431,8 @@ pub fn hello(terminals: bool) -> Value {
     hello["files"] = json!(true);
     // It signs in to providers here for the same clients (plain::runs_login).
     hello["login"] = json!(true);
+    // It says what its desktop app wears (wire::supports_theme).
+    hello["theme"] = json!(true);
     if terminals {
         hello["terminalSessions"] = json!(true);
     }
@@ -2474,6 +2476,14 @@ impl Server {
                 let (path, entries) = browse(&path)?;
                 Ok(Some(wire::folder(&id, &path, &entries)))
             }
+            // On a thread of its own: the first one may wait for a login
+            // shell to find the installed themes.
+            DeviceMessage::Theme { id } => self
+                .answer_apart(number, "theme", move |_| {
+                    wire::theme_answer(&id, crate::theme::of_app())
+                })
+                .map(|()| None)
+                .map_err(|error| Refusal::from(format!("could not read the theme: {error}"))),
             DeviceMessage::Close { session, undo } => {
                 let mut state = self.state.lock().unwrap();
                 // Another client still follows it: a close it could undo

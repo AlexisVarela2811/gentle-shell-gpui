@@ -6,7 +6,8 @@
 //! (a headless server) has no theme to follow: Gentleman-Cute, whatever Pi's
 //! terminal wears. [`vars`] is the base CSS-var roles
 //! `crates/server/web/app.css` consumes; derived mixes stay client-side.
-//! [`presets`] is the ones a phone can choose instead (`/api/themes`).
+//! [`presets`] is the ones a phone can choose instead (`/api/themes`), and
+//! [`of_app`] what this machine tells another host (the relay's `theme`).
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -59,15 +60,20 @@ fn read_theme_dir(dir: &Path, source: Source) -> Vec<Theme> {
 /// thread), so never per request.
 static GENTLE_ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
 
+/// The app's settings file in `app_dir`, when this machine has the app.
+fn app_settings(app_dir: Option<&Path>) -> Option<PathBuf> {
+    app_dir
+        .map(|dir| dir.join("settings.json"))
+        .filter(|path| path.exists())
+}
+
 /// The active theme, with every path injected so tests use temp dirs: the
 /// app's persisted choice, then Pi's (only where the app has settings, as
 /// it is the app's own fallback), over the installed Gentle themes, the
 /// user's themes and the popular schemes. The embedded Gentle themes are
 /// the catalog's base, so Gentleman-Cute always exists to fall back to.
 fn resolve(app_dir: Option<&Path>, agent: &Path, gentle_root: Option<&Path>) -> Theme {
-    let app_settings = app_dir
-        .map(|dir| dir.join("settings.json"))
-        .filter(|path| path.exists());
+    let app_settings = app_settings(app_dir);
     let persisted = app_settings.as_deref().and_then(setting_theme);
     let pi = app_settings.and_then(|_| setting_theme(&agent.join("settings.json")));
     let gentle = gentle_root
@@ -105,9 +111,19 @@ pub fn active() -> Theme {
 
 /// The active theme as the phone's base CSS-var roles: `name`, `light` (which
 /// way the client mixes) and the nine roles `app.css` consumes, as
-/// lowercase `#rrggbb`.
+/// lowercase `#rrggbb`; and `app`, whether this host has the app whose
+/// theme it is.
 pub fn vars() -> serde_json::Value {
-    vars_of(&active())
+    let mut vars = vars_of(&active());
+    vars["app"] = app_settings(app_data_dir().as_deref()).is_some().into();
+    vars
+}
+
+/// The theme this machine's app wears, as [`presets`] gives one; `None`
+/// without the app.
+pub fn of_app() -> Option<serde_json::Value> {
+    app_settings(app_data_dir().as_deref())?;
+    Some(vars_of(&active()))
 }
 
 /// The themes a phone can choose, in the order it lists them.

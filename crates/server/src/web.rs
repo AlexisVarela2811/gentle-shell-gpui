@@ -16,7 +16,12 @@
 //! - `POST /api/answer` `{machine,session,id,value|confirmed|cancelled}`:
 //!   `{ok:true}`, or `{error}`.
 //! - `GET /api/browse?machine=<id>&path=<path>`: the server's `folder`.
-//! - `GET /api/theme`: the host's active terminal theme as CSS-var roles.
+//! - `GET /api/theme`: the host's active terminal theme as CSS-var roles, and
+//!   `app`, whether the host has the desktop app whose theme it is.
+//! - `GET /api/theme?machine=<id>`: the theme that machine's desktop app
+//!   wears now; 404 when it has none or doesn't answer.
+//! - `GET /api/machine-themes`: `{machines:[{id,name,theme}]}`, the other
+//!   connected machines that have the desktop app.
 //! - `GET /api/themes`: `{themes}`, the ones a phone can choose instead, alike.
 //! - `POST /api/open` `{machine,cwd}`: `{session}`.
 //! - `GET /api/bots?machine=<id>`: the machine's private bot names and ids.
@@ -826,7 +831,8 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         ("GET", "/api/bot-daily") => bot_daily(hub, &request),
         ("POST", "/api/bot-daily") => set_bot_daily(hub, &request),
         ("POST", "/api/bot-delete") => delete_bot(hub, &request),
-        ("GET", "/api/theme") => Ok(crate::theme::vars()),
+        ("GET", "/api/theme") => theme(hub, &request),
+        ("GET", "/api/machine-themes") => Ok(json!({"machines": hub.themes()})),
         ("GET", "/api/themes") => Ok(crate::theme::presets()),
         ("POST", "/api/open") => open(hub, &request),
         ("POST", "/api/desktop") => desktop(hub, &request),
@@ -846,6 +852,7 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
             | "/api/bot-delete"
             | "/api/bot-create"
             | "/api/theme"
+            | "/api/machine-themes"
             | "/api/themes",
         )
         | (_, "/api/command" | "/api/answer" | "/api/open" | "/api/desktop")
@@ -1199,6 +1206,22 @@ fn browse(hub: &Hub, request: &Request) -> Answer {
         .ok_or((400, "machine is missing".to_string()))?;
     hub.browse(machine, request.query("path").unwrap_or_default())
         .or_else(failed)
+}
+
+fn theme(hub: &Hub, request: &Request) -> Answer {
+    let Some(machine) = request.query("machine") else {
+        return Ok(crate::theme::vars());
+    };
+    match hub.theme(machine) {
+        Ok(Some(theme)) => Ok(theme),
+        Ok(None) => Err((404, "that machine has no desktop app".into())),
+        Err(
+            Failure::Unknown(why)
+            | Failure::Unreachable(why)
+            | Failure::Refused(why)
+            | Failure::Unsupported(why),
+        ) => Err((404, why)),
+    }
 }
 
 fn open(hub: &Hub, request: &Request) -> Answer {

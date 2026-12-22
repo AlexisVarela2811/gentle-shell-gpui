@@ -3876,12 +3876,13 @@ export function settingsScreen() {
       h('div', {}, h('h2', { class: 'label eyebrow' }, 'Notifications'), notes),
     ]);
   };
-  // This phone's theme: the host's, one of the presets it answers, or the
-  // reader's own. An older shell still cached has no `gentleTheme`.
+  // This phone's theme: the host's, another machine's, one of the presets the
+  // host answers, or the reader's own. An older shell still cached has no `gentleTheme`.
   const look = globalThis.gentleTheme;
   const looks = h('div', { class: 'looks' });
   const lookSection = () => (look ? h('div', {}, h('h2', { class: 'label eyebrow', id: 'theme-of' }, ui('theme')), looks) : null);
   const presets = { list: null, error: '' };
+  const worn = { list: null, error: '' }; // each machine's `{id, name, theme}`
   let editor = null;
   async function readPresets() {
     try {
@@ -3891,19 +3892,42 @@ export function settingsScreen() {
     }
     drawLooks();
   }
+  async function readWorn() {
+    try {
+      worn.list = (await request('api/machine-themes')).machines.map(({ id, name, theme }) => ({ id, name, theme: look.clean(theme) })).filter((m) => m.theme);
+      // The one followed, as it is now.
+      const followed = worn.list.find((m) => m.id === look.choice()?.id);
+      if (followed) look.choose('machine', followed.theme, followed);
+    } catch (error) {
+      worn.error = error.message;
+    }
+    drawLooks();
+  }
+  function machineRows(choice, row) {
+    const away = (id) => (state.machines && state.machines.find((m) => m.id === id)?.status !== 'connected')
+      || Boolean(worn.list && !worn.list.some((m) => m.id === id));
+    const followed = choice?.kind === 'machine' ? { id: choice.id, name: choice.machine, theme: choice } : null;
+    const list = (worn.list || []).filter((m) => m.id === followed?.id || !away(m.id)).map((m) => (m.id === followed?.id ? followed : m));
+    // The one followed stays listed while it can't be asked.
+    if (followed && !list.includes(followed)) list.push(followed);
+    return list.map((m) => row('machine', m.theme, ui('theme_machine', { machine: m.name }),
+      ui(away(m.id) ? 'theme_machine_away' : 'theme_host_named', { theme: m.theme.name }), m));
+  }
   function drawLooks() {
+    // The editor gives the focus back to its button here, and draws on closing.
+    if (editor) return;
     const choice = look.choice();
     const host = look.host();
     const custom = look.custom();
     const list = [...(presets.list || [])];
     // The one applied stays listed when the host can't be read.
     if (choice?.kind === 'preset' && !list.some((theme) => theme.name === choice.name)) list.push(choice);
-    const row = (kind, theme, name, note) => {
-      const checked = kind === (choice?.kind ?? null) && (kind !== 'preset' || theme.name === choice.name);
+    const row = (kind, theme, name, note, machine) => {
+      const checked = kind === (choice?.kind ?? null) && (kind !== 'preset' || theme.name === choice.name) && machine?.id === choice?.id;
       return h('li', {}, h('button', {
-        class: 'opt', type: 'button', role: 'radio', 'aria-checked': String(checked), tabindex: checked ? '0' : '-1', 'data-key': `theme-${kind}-${kind === 'preset' ? name : ''}`,
+        class: 'opt', type: 'button', role: 'radio', 'aria-checked': String(checked), tabindex: checked ? '0' : '-1', 'data-key': `theme-${kind}-${machine?.id ?? (kind === 'preset' ? name : '')}`,
         onclick: () => {
-          look.choose(kind, theme);
+          look.choose(kind, theme, machine);
           drawLooks();
         },
       },
@@ -3914,13 +3938,16 @@ export function settingsScreen() {
       h('span', { class: 'ol' }, h('b', {}, name), note ? h('span', {}, note) : null),
       h('span', { class: 'radio' })));
     };
+    const hostNote = !host ? ui('theme_host_hint') : ui(host.app === false ? 'theme_host_no_app' : 'theme_host_named', { theme: host.name });
+    const failed = presets.error || worn.error;
     refill(looks, [
       h('ul', { class: 'opts', role: 'radiogroup', 'aria-labelledby': 'theme-of', onkeydown: radioKeys },
-        row(null, host, ui('theme_host'), host ? ui('theme_host_named', { theme: host.name }) : ui('theme_host_hint')),
+        row(null, host, ui('theme_host'), hostNote),
+        machineRows(choice, row),
         list.map((theme) => row('preset', theme, theme.name)),
         custom ? row('custom', custom, custom.name, ui('theme_custom_hint')) : null),
-      presets.error ? h('p', { class: 'err', role: 'alert' }, ui('theme_failed', { error: presets.error }))
-        : presets.list ? null : h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('theme_loading')),
+      failed ? h('p', { class: 'err', role: 'alert' }, ui('theme_failed', { error: failed }))
+        : presets.list && worn.list ? null : h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('theme_loading')),
       h('button', { class: 'btn sec small', type: 'button', 'data-key': 'theme-edit', onclick: () => {
         editor = themeEditor(() => {
           editor = null;
@@ -3984,8 +4011,19 @@ export function settingsScreen() {
   if (look) {
     drawLooks();
     readPresets();
+    readWorn();
+    look.refreshed = drawLooks;
   }
-  return { machines: draw, leave() { editor?.close(); } };
+  return {
+    machines() {
+      draw();
+      if (look) drawLooks();
+    },
+    leave() {
+      if (look) look.refreshed = null;
+      editor?.close();
+    },
+  };
 }
 
 // The base64url `key` as the bytes `subscribe` takes.

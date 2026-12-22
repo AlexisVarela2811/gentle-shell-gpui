@@ -2657,7 +2657,8 @@ const FALLBACK = Object.fromEntries([...rule(':root').matchAll(/--(bg|fg|muted|p
 const THEME_KEYS = { host: 'gentle-shell-theme', choice: 'gentle-shell-theme.choice', custom: 'gentle-shell-theme.custom' };
 
 // Runs index.html's own bootstrap script on a page whose storage holds
-// `stored`; `host` answers api/theme (absent: the host can't be reached).
+// `stored`; `host` answers api/theme (absent: the host can't be reached), as
+// one theme for every request or a function of its path.
 function themed(stored = {}, host) {
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   const code = /<script>([\s\S]*?)<\/script>/.exec(html)[1];
@@ -2669,11 +2670,19 @@ function themed(stored = {}, host) {
   const kept = new Map(Object.entries(stored).map(([key, value]) => [THEME_KEYS[key], typeof value === 'string' ? value : JSON.stringify(value)]));
   const localStorage = { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v), removeItem: (k) => kept.delete(k) };
   const root = { style };
-  const doc = { documentElement: root, querySelector: (sel) => node(/name="([^"]+)"/.exec(sel)[1]) };
-  const fetched = async () => { if (!host) throw new Error('offline'); return typeof host === 'function' ? host() : answer(host); };
+  const seen = [];
+  const doc = { documentElement: root, visibilityState: 'visible', querySelector: (sel) => node(/name="([^"]+)"/.exec(sel)[1]),
+    addEventListener: (name, fn) => { if (name === 'visibilitychange') seen.push(fn); } };
+  const asked = [];
+  const fetched = async (path) => { asked.push(path); if (!host) throw new Error('offline'); return typeof host === 'function' ? host(path) : answer(host); };
+  const show = async (visibilityState) => {
+    doc.visibilityState = visibilityState;
+    for (const fn of seen) fn();
+    await settle();
+  };
   const theme = new Function('document', 'localStorage', 'fetch', `${code}; return gentleTheme;`)(doc, localStorage, fetched);
   const read = (key) => (kept.has(THEME_KEYS[key]) ? JSON.parse(kept.get(THEME_KEYS[key])) : null);
-  return { theme, root, styles, style, metas, read, bg: () => styles.get('--bg') };
+  return { theme, root, styles, style, metas, read, asked, show, bg: () => styles.get('--bg') };
 }
 
 test('with nothing chosen the page follows the host: its last theme before first paint, then the one it answers', async () => {
@@ -2711,7 +2720,7 @@ test('stored theme data that isn’t whole falls back to following the host', ()
   const { error: _, ...eight } = good.vars;
   const broken = [
     '{ oops', 'null', '[]', '"Nord"',
-    { ...good, kind: 'other' }, { ...good, name: 7 }, { ...good, light: 'no' }, { ...good, vars: eight }, { ...good, vars: null },
+    { ...good, kind: 'other' }, { ...good, kind: 'machine' }, { ...good, kind: 'machine', id: 7, machine: 'bee' }, { ...good, kind: 'machine', id: 'ssh://bee' }, { ...good, name: 7 }, { ...good, light: 'no' }, { ...good, vars: eight }, { ...good, vars: null },
     { ...good, vars: { ...good.vars, fg: 'red' } }, { ...good, vars: { ...good.vars, bg: '#fff' } }, { ...good, vars: { ...good.vars, bg: '#2e3440;x' } },
   ];
   for (const choice of broken) {
@@ -2723,6 +2732,68 @@ test('stored theme data that isn’t whole falls back to following the host', ()
   assert.equal(themed({ custom: '{', choice: { ...good, kind: 'custom' } }).theme.custom().name, 'Nord', 'the applied one survives losing its own copy');
   const env = themed({ host: { ...host, vars: { bg: '#101010' } } });
   assert.equal(env.styles.size, 0, 'a broken host theme leaves the page’s own palette');
+});
+
+const BEE = 'ssh://me@bee';
+const beeChoice = (theme) => ({ kind: 'machine', id: BEE, machine: 'bee', ...theme });
+const BEE_ROUTE = `api/theme?machine=${encodeURIComponent(BEE)}`;
+
+test('a followed machine’s last theme shows before first paint, then the one it answers; nothing of the host is applied', async () => {
+  const env = themed({ host: palette('Old', '#101010'), choice: beeChoice(palette('Bee Old', '#202020')) },
+    (path) => answer(path === BEE_ROUTE ? palette('Bee New', '#eeeeff', true) : HOST_THEME));
+  assert.equal(env.bg(), '#202020', 'applied by the script itself, before any answer');
+  await settle();
+  assert.equal(env.bg(), '#eeeeff');
+  assert.equal(env.metas['color-scheme'], 'light');
+  assert.deepEqual(env.read('choice'), beeChoice(palette('Bee New', '#eeeeff', true)));
+  assert.deepEqual(env.read('host'), HOST_THEME);
+});
+
+test('a followed machine that can’t say its theme keeps the last one it gave', async () => {
+  const kept = beeChoice(palette('Bee', '#202020'));
+  const { error: _, ...eight } = kept.vars;
+  const failures = [null, () => answer({ error: 'that machine has no desktop app' }, 404), () => answer({ ...palette('Bad', '#303030'), vars: eight })];
+  for (const host of failures) {
+    const env = themed({ choice: kept }, host);
+    await settle();
+    await env.show('visible');
+    assert.equal(env.bg(), '#202020');
+    assert.deepEqual(env.read('choice'), kept);
+  }
+});
+
+test('back in the foreground the page asks again for the theme it follows, and only for that', async () => {
+  let bg = '#111111';
+  const answering = () => answer(palette('Now', bg));
+  for (const [choice, route] of [[null, 'api/theme'], [beeChoice(palette('Bee', '#202020')), BEE_ROUTE]]) {
+    bg = '#111111';
+    const env = themed(choice ? { choice } : {}, answering);
+    await settle();
+    env.asked.length = 0;
+    bg = '#222222';
+    await env.show('hidden');
+    assert.deepEqual(env.asked, []);
+    await env.show('visible');
+    assert.deepEqual(env.asked, [route]);
+    assert.equal(env.bg(), '#222222');
+  }
+  const preset = themed({ choice: { kind: 'preset', ...palette('Nord', '#2e3440') } }, answering);
+  await settle();
+  preset.asked.length = 0;
+  await preset.show('visible');
+  assert.deepEqual(preset.asked, []);
+});
+
+test('a machine answering after another theme was chosen changes nothing', async () => {
+  let reply;
+  const env = themed({ choice: beeChoice(palette('Bee', '#202020')) },
+    (path) => (path === BEE_ROUTE ? new Promise((resolve) => { reply = () => resolve(answer(palette('Late', '#abcdef'))); }) : answer(HOST_THEME)));
+  await settle();
+  env.theme.choose('preset', palette('Nord', '#2e3440'));
+  reply();
+  await settle();
+  assert.equal(env.bg(), '#2e3440');
+  assert.equal(env.read('choice').name, 'Nord');
 });
 
 test('nothing of a theme stays when the page goes back to a host that never answered', async () => {
@@ -2742,13 +2813,13 @@ test('panel edges are drawn from the text color, so a light theme shows them too
 
 const PRESETS = [palette('Gentleman-Cute', '#060407'), palette('Dracula', '#282a36'), palette('Tokyo Night', '#1a1b26'), palette('Nord', '#2e3440'), palette('Catppuccin Mocha', '#1e1e2e')];
 // The settings screen over a page wearing the theme `stored` says.
-async function openSettings(t, stored = {}, { host = HOST_THEME, themes = () => answer({ themes: PRESETS }), machines = [studio([])] } = {}) {
+async function openSettings(t, stored = {}, { host = HOST_THEME, themes = () => answer({ themes: PRESETS }), machines = [studio([])], worn = () => answer({ machines: [] }) } = {}) {
   const look = themed(stored, host);
   await settle();
   const calls = [];
   const env = page(t, machines, async (path, request) => {
     calls.push([path, request?.method ?? 'GET']);
-    return path === 'api/themes' ? themes() : answer({});
+    return path === 'api/themes' ? themes() : path === 'api/machine-themes' ? worn() : answer({});
   });
   document.documentElement = look.root;
   globalThis.gentleTheme = look.theme;
@@ -2786,6 +2857,56 @@ test('Settings lists Follow the host and the five themes, and a tap applies and 
   assert.equal(env.look.bg(), HOST_THEME.vars.bg);
   assert.equal(env.look.read('choice'), null);
   assert.ok(env.calls.every(([, method]) => method === 'GET'), 'the host is never told');
+});
+
+const bee = (extra = {}) => ({ id: BEE, name: 'bee', os: 'linux', host: false, status: 'connected', lastSeen: Date.now(), sessions: [], ...extra });
+const noteOf = (radio) => textOf(ofClass(radio, 'ol')[0].children[1]);
+
+test('Settings offers each machine’s theme after the host’s, and a tap follows that machine', async (t) => {
+  const worn = [{ id: BEE, name: 'bee', theme: palette('Rosefall', '#2a1523') }, { id: 'ssh://me@ant', name: 'ant', theme: palette('Nord', '#2e3440') },
+    { id: 'ssh://me@liar', name: 'liar', theme: { name: 'Liar', light: false, vars: { bg: 'url(x)' } } }];
+  const env = await openSettings(t, {}, { worn: () => answer({ machines: worn }), machines: [studio([]), ...worn.map(({ id, name }) => bee({ id, name }))] });
+  assert.deepEqual(env.names(), ['Follow the host', 'Like bee', 'Like ant', ...FIVE], 'what isn’t a theme is not offered');
+  assert.equal(noteOf(env.radios()[1]), 'There now: Rosefall');
+  assert.match(ofClass(env.radios()[1], 'swatch')[0].getAttribute('style'), /#2a1523/);
+  await env.pick('Like bee');
+  assert.equal(env.look.bg(), '#2a1523');
+  assert.deepEqual(env.checked(), ['Like bee']);
+  assert.deepEqual(env.look.read('choice'), beeChoice(worn[0].theme));
+  assert.ok(env.calls.every(([, method]) => method === 'GET'), 'no machine is told');
+});
+
+test('the machine followed stays listed while it is offline, and says so', async (t) => {
+  const last = palette('Rosefall', '#2a1523');
+  const env = await openSettings(t, { choice: beeChoice(last) }, { host: null, machines: [studio([]), bee({ status: 'unreachable' })] });
+  assert.deepEqual(env.names(), ['Follow the host', 'Like bee', ...FIVE]);
+  assert.deepEqual(env.checked(), ['Like bee']);
+  assert.equal(noteOf(env.radios()[1]), 'Not available now. Last theme: Rosefall');
+  assert.equal(env.look.bg(), '#2a1523');
+});
+
+test('a machine that goes while Settings is open says so at once', async (t) => {
+  const theme = palette('Rosefall', '#2a1523');
+  const env = await openSettings(t, { choice: beeChoice(theme) }, { host: () => answer(theme), worn: () => answer({ machines: [{ id: BEE, name: 'bee', theme }] }), machines: [studio([]), bee()] });
+  assert.equal(noteOf(env.radios()[1]), 'There now: Rosefall');
+  app.state.machines = [studio([]), bee({ status: 'unreachable' })];
+  env.view.machines(app.state.machines);
+  assert.equal(noteOf(env.radios()[1]), 'Not available now. Last theme: Rosefall');
+});
+
+test('Settings names the theme the page wears now when a followed machine changes it', async (t) => {
+  let theme = palette('Rosefall', '#2a1523');
+  const env = await openSettings(t, { choice: beeChoice(theme) }, { host: () => answer(theme), worn: () => answer({ machines: [{ id: BEE, name: 'bee', theme }] }), machines: [studio([]), bee()] });
+  theme = palette('Aurora', '#070a14');
+  await env.look.show('visible');
+  assert.equal(env.look.bg(), '#070a14');
+  assert.equal(noteOf(env.radios()[1]), 'There now: Aurora');
+});
+
+test('a host without the app is not said to wear a theme of its own', async (t) => {
+  const env = await openSettings(t, {}, { host: { ...PRESETS[0], app: false } });
+  assert.equal(noteOf(env.radios()[0]), 'No desktop app there: Gentleman-Cute');
+  assert.equal(themed({ host: env.look.read('host') }).theme.host().app, false, 'known offline too');
 });
 
 test('the themes are one radio group for the keyboard: one tab stop, and the arrows move and choose', async (t) => {

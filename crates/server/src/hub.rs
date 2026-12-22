@@ -50,6 +50,9 @@ const LAST_RETRY: Duration = Duration::from_secs(60);
 /// How long a machine has to answer what the phone asks.
 const ANSWER_DEADLINE: Duration = Duration::from_secs(30);
 
+/// How long a machine has to say its theme: the phone's list waits for all.
+const THEME_DEADLINE: Duration = Duration::from_secs(5);
+
 /// How long this machine's own server has to say `hello`.
 const HELLO_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -214,7 +217,7 @@ pub enum Failure {
     Unreachable(String),
     /// The machine's server refused, and said why.
     Refused(String),
-    /// The connection does not advertise the required private bot API.
+    /// The connection does not advertise the API it needs (private bots, themes).
     Unsupported(String),
 }
 
@@ -226,6 +229,7 @@ struct Peer {
     bot_assignment_runs: bool,
     bot_activations: bool,
     bot_delete: bool,
+    theme: bool,
 }
 
 /// One machine the hub keeps connected.
@@ -254,6 +258,16 @@ impl Link {
     /// Send `message`, which carries `id`, and wait for the message
     /// answering it.
     fn ask(&self, id: &str, message: &Value) -> Result<Value, Failure> {
+        self.ask_within(id, message, ANSWER_DEADLINE)
+    }
+
+    /// The theme its machine's app wears; `None` without the app.
+    fn theme(&self, id: &str) -> Result<Option<Value>, Failure> {
+        let reply = self.ask_within(id, &wire::theme(id), THEME_DEADLINE)?;
+        wire::parse_theme(&reply).ok_or_else(|| refusal(&reply))
+    }
+
+    fn ask_within(&self, id: &str, message: &Value, deadline: Duration) -> Result<Value, Failure> {
         let name = self.name.lock().unwrap().clone();
         let (answer, answered) = mpsc::channel();
         self.pending.lock().unwrap().insert(id.to_string(), answer);
@@ -296,6 +310,12 @@ impl Link {
                         "private bot deletion is not available on this connection".into(),
                     ));
                 }
+                if message["type"] == "theme" && !peer.theme {
+                    self.pending.lock().unwrap().remove(id);
+                    return Err(Failure::Unsupported(
+                        "the machine's server is too old to say its theme".into(),
+                    ));
+                }
                 let allowed = match message["type"].as_str() {
                     Some("bot_list" | "bot_create") => peer.bot_definitions,
                     Some("bot_assignment_list" | "bot_assignment_submit") => peer.bot_assignments,
@@ -312,7 +332,7 @@ impl Link {
             None => false,
         };
         let reply = if sent {
-            answered.recv_timeout(ANSWER_DEADLINE).ok()
+            answered.recv_timeout(deadline).ok()
         } else {
             None
         };
@@ -723,6 +743,44 @@ impl Hub {
         }
     }
 
+    /// The theme `machine`'s app wears now; `None` without the app.
+    pub fn theme(&self, machine: &str) -> Result<Option<Value>, Failure> {
+        self.link(machine)?.theme(&self.next("theme"))
+    }
+
+    /// The theme of each connected machine but this one that has the app,
+    /// as `{id,name,theme}`: all asked at once, and one that fails, is too
+    /// old to say or has no app is left out.
+    pub fn themes(&self) -> Vec<Value> {
+        let links: Vec<Arc<Link>> = self
+            .links
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|link| link.target != Target::This && !link.itself.load(Ordering::SeqCst))
+            .cloned()
+            .collect();
+        std::thread::scope(|scope| {
+            let asked: Vec<_> = links
+                .iter()
+                .filter_map(|link| {
+                    std::thread::Builder::new()
+                        .name("hub-theme".into())
+                        .spawn_scoped(scope, move || {
+                            let theme = link.theme(&self.next("theme")).ok()??;
+                            let name = link.name.lock().unwrap().clone();
+                            Some(json!({"id": link.id, "name": name, "theme": theme}))
+                        })
+                        .ok()
+                })
+                .collect();
+            asked
+                .into_iter()
+                .filter_map(|asked| asked.join().ok()?)
+                .collect()
+        })
+    }
+
     /// Attach to `session` on `machine` as one more client: its snapshot,
     /// then its records, until the returned viewer is dropped.
     pub fn view(&self, machine: &str, session: &str) -> Result<Watching, Failure> {
@@ -1096,6 +1154,7 @@ fn keep(hub: &Weak<Hub>, link: &Arc<Link>, woken: &mpsc::Receiver<()>) {
                     bot_assignment_runs: wire::supports_bot_assignment_runs(&hello),
                     bot_activations: hello["botActivations"] == true,
                     bot_delete: wire::supports_bot_delete(&hello),
+                    theme: wire::supports_theme(&hello),
                 });
                 if link.stopped.load(Ordering::SeqCst) {
                     link.connection.lock().unwrap().take();

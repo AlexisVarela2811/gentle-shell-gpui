@@ -16,10 +16,12 @@
 <link rel="apple-touch-icon" href="icon-192.png">
 <script>
 // The page's theme, as CSS variables set before first paint: the one chosen
-// on this phone (Settings, app.js) or, with none, the host's, whose last
-// answer is kept. app.css holds the built-in palette (Gentleman-Cute): when
-// there is no theme, the server is old or offline, or storage can't be read
-// (private mode), nothing is applied and that palette stays. No noise, no UI.
+// on this phone (Settings, app.js) or, with none, the host's. The host's and
+// a chosen machine's are asked for when the page opens and when it comes back
+// to the foreground, and their last answer is kept. app.css holds the
+// built-in palette (Gentleman-Cute): when there is no theme, the server is old
+// or offline, or storage can't be read (private mode), nothing is applied and
+// that palette stays. No noise, no UI.
 var gentleTheme = (function () {
   var HOST = 'gentle-shell-theme';
   var CHOICE = 'gentle-shell-theme.choice';
@@ -51,13 +53,25 @@ var gentleTheme = (function () {
       else localStorage.removeItem(key);
     } catch (e) {}
   }
+  // The host's theme; `app` false when it has no desktop app to wear one.
+  function hosted(answer) {
+    var theme = clean(answer);
+    if (theme && answer.app === false) theme.app = false;
+    return theme;
+  }
+  // A machine's choice also has that machine's `id` and name (`machine`).
   function chosen(stored) {
     var theme = clean(stored);
-    if (!theme || (stored.kind !== 'preset' && stored.kind !== 'custom')) return null;
+    if (!theme) return null;
+    if (stored.kind === 'machine') {
+      if (!stored.id || typeof stored.id !== 'string' || typeof stored.machine !== 'string') return null;
+      return { kind: 'machine', id: stored.id, machine: stored.machine, name: theme.name, light: theme.light, vars: theme.vars };
+    }
+    if (stored.kind !== 'preset' && stored.kind !== 'custom') return null;
     return { kind: stored.kind, name: theme.name, light: theme.light, vars: theme.vars };
   }
 
-  var host = clean(read(HOST));
+  var host = hosted(read(HOST));
   var choice = chosen(read(CHOICE));
   var custom = clean(read(CUSTOM)) || (choice && choice.kind === 'custom' ? clean(choice) : null);
   var draft = null; // the theme being edited, over any other
@@ -74,32 +88,60 @@ var gentleTheme = (function () {
     colorScheme.setAttribute('content', scheme || builtin.scheme);
   }
   apply();
-  fetch('api/theme').then(function (response) { return response.ok ? response.json() : null; }).then(function (answer) {
-    var theme = clean(answer);
-    if (!theme) return;
-    host = theme;
-    keep(HOST, host);
-    apply();
-  }).catch(function () {});
 
   function choose(theme) {
     choice = theme;
     keep(CHOICE, choice);
     apply();
   }
-  return {
+  // Asks `path` for a theme; without a whole one, what is kept stays.
+  function ask(path, take) {
+    fetch(path).then(function (response) { return response.ok ? response.json() : null; }).then(function (answer) {
+      if (!clean(answer)) return;
+      take(answer);
+      if (look.refreshed) look.refreshed();
+    }).catch(function () {});
+  }
+  function askHost() {
+    ask('api/theme', function (answer) {
+      host = hosted(answer);
+      keep(HOST, host);
+      apply();
+    });
+  }
+  function askMachine() {
+    var id = choice.id;
+    ask('api/theme?machine=' + encodeURIComponent(id), function (theme) {
+      if (!choice || choice.id !== id) return; // another was chosen meanwhile
+      choose(chosen({ kind: 'machine', id: id, machine: choice.machine, name: theme.name, light: theme.light, vars: theme.vars }));
+    });
+  }
+  askHost();
+  if (choice && choice.kind === 'machine') askMachine();
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState !== 'visible') return;
+    if (!choice) askHost();
+    else if (choice.kind === 'machine') askMachine();
+  });
+
+  var look = {
     roles: ROLES,
     clean: clean,
     host: function () { return host; },
     choice: function () { return choice; },
     custom: function () { return custom; },
-    // `kind` and its theme; nothing: follow the host.
-    choose: function (kind, theme) { choose(kind ? chosen({ kind: kind, name: theme.name, light: theme.light, vars: theme.vars }) : null); },
+    // `kind` and its theme, for `machine` with its `{id, name}`; nothing: follow the host.
+    choose: function (kind, theme, machine) {
+      choose(kind ? chosen({ kind: kind, id: machine && machine.id, machine: machine && machine.name, name: theme.name, light: theme.light, vars: theme.vars }) : null);
+    },
+    // Called, when set, once a theme asked for has arrived.
+    refreshed: null,
     // Shows `theme` without keeping it; null puts back the applied one.
     preview: function (theme) { draft = theme; apply(); },
     // Keeps `theme` as this phone's one custom theme; null deletes it.
     setCustom: function (theme) { custom = theme; keep(CUSTOM, custom); },
   };
+  return look;
 })();
 </script>
 <link rel="stylesheet" href="app.css">
