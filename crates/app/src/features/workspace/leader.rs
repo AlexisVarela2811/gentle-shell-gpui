@@ -25,10 +25,14 @@ pub(super) enum Choice {
 }
 
 /// The window's keystroke interceptor: a leader pressed with no overlay open
-/// and outside pane mode starts the guide, whatever has focus.
+/// and outside pane mode starts the guide, whatever has focus. An Esc pressed
+/// while a screen is open is the screen's, whichever part of it handles it.
 pub(super) fn watch_leader_keys(weak: WeakEntity<Workspace>, cx: &mut App) -> Subscription {
     cx.intercept_keystrokes(move |event, window, cx| {
-        let _ = weak.update(cx, |this, cx| this.leader_key(&event.keystroke, window, cx));
+        let _ = weak.update(cx, |this, cx| {
+            this.escape_over_screen(&event.keystroke, cx);
+            this.leader_key(&event.keystroke, window, cx)
+        });
     })
 }
 
@@ -138,6 +142,15 @@ impl Workspace {
                     // Restore the original focus/scope before dispatch; an
                     // action may move focus elsewhere.
                     self.cancel_leader(window, cx);
+                    // Parking focus can dismiss the workspace rename field.
+                    // Its handle survives, but the action can no longer reach
+                    // the empty workspace through it.
+                    if self.tab().is_none()
+                        && !window.is_action_available(action.as_ref(), cx)
+                        && window.is_action_available_in(action.as_ref(), &self.focus, cx)
+                    {
+                        self.focus.focus(window, cx);
+                    }
                     window.dispatch_action(action, cx);
                 }
             }

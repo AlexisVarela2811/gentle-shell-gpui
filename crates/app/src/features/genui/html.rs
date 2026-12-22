@@ -27,6 +27,7 @@ use gentle_core::genui::apps::{self, Ask, Bridge};
 use gentle_core::genui::html::{self as spec, HtmlSpec};
 use gentle_core::genui::{self, Outcome, Snapshot};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -34,7 +35,7 @@ use serde_json::{Value, json};
 
 use super::diagram::{DiagramEvent, SendState};
 use crate::features::browser::{Sandbox, SandboxPage, WebSurface, sandbox_url};
-use crate::shared::ui;
+use crate::shared::{language, ui};
 
 /// The relay document the page runs in.
 const HOST_PAGE: &str = include_str!("html-host.html");
@@ -833,17 +834,24 @@ impl HtmlView {
     /// The card in the conversation: what the page is and a way in.
     fn render_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let note = match (&self.error, &self.send) {
-            (Some(error), _) => (ui::danger(), error.lines().next().unwrap_or_default().to_string()),
-            (None, SendState::Sent) => (ui::success(), "Your message from the page reached the agent".into()),
-            (None, SendState::Failed(error)) => (ui::danger(), error.clone()),
-            _ => (
-                ui::faint(),
-                "An interactive page from the agent. Open it to use it; what you do there can reach the agent."
-                    .into(),
+            (Some(error), _) => (
+                ui::danger(),
+                error.lines().next().unwrap_or_default().to_string(),
             ),
+            (None, SendState::Sent) => {
+                (ui::success(), language::text(cx, "genui.html.card_reached"))
+            }
+            (None, SendState::Failed(error)) => (ui::danger(), error.clone()),
+            _ => (ui::faint(), language::text(cx, "genui.html.card_note")),
         };
         v_flex()
             .id("genui-html-card")
+            .role(Role::Button)
+            .aria_label(format!(
+                "{} {}",
+                language::text(cx, "genui.html.open"),
+                self.display_title()
+            ))
             .size_full()
             .px_3()
             .py_2()
@@ -871,7 +879,7 @@ impl HtmlView {
                                 .primary()
                                 .xsmall()
                                 .icon(Icon::new(IconName::Maximize2))
-                                .label("Open")
+                                .label(language::text(cx, "genui.html.open"))
                                 .on_click(cx.listener(|_, _, _, cx| {
                                     cx.stop_propagation();
                                     cx.emit(DiagramEvent::Expand);
@@ -887,6 +895,8 @@ impl HtmlView {
                     .text_color(note.0)
                     .child(note.1),
             )
+            .test_support()
+            .a11y_disabled(self.spec.is_none())
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -903,7 +913,7 @@ impl HtmlView {
                     .xsmall()
                     .text_color(ui::muted())
                     .icon(Icon::new(IconName::Minimize2))
-                    .tooltip("Back to the conversation")
+                    .tooltip(language::text(cx, "genui.html.back_to_conversation"))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(DiagramEvent::Collapse))),
             )
     }
@@ -973,7 +983,7 @@ impl HtmlView {
                 div()
                     .text_size(rems(13. / 16.))
                     .text_color(ui::fg())
-                    .child("The page wants to open a link"),
+                    .child(language::text(cx, "genui.html.link_title")),
             )
             .child(
                 div()
@@ -995,7 +1005,7 @@ impl HtmlView {
                         ActionButton::new("genui-html-link-cancel")
                             .secondary()
                             .small()
-                            .label("Cancel")
+                            .label(language::text(cx, "genui.html.link_cancel"))
                             .on_click(cx.listener(|this, _, _, cx| this.answer_link(false, cx))),
                     )
                     .child(
@@ -1003,7 +1013,7 @@ impl HtmlView {
                             .primary()
                             .small()
                             .icon(Icon::new(IconName::Globe))
-                            .label("Open in the browser card")
+                            .label(language::text(cx, "genui.html.link_open"))
                             .on_click(cx.listener(|this, _, _, cx| this.answer_link(true, cx))),
                     ),
             )
@@ -1020,11 +1030,11 @@ impl HtmlView {
             SendState::Sending { .. } => footer
                 .text_color(ui::muted())
                 .child(ui::spinner(Size::XSmall, ui::info()))
-                .child("Sending the page's message to the agent…"),
+                .child(language::text(cx, "genui.html.sending")),
             SendState::Sent => footer
                 .text_color(ui::success())
                 .child(Icon::new(IconName::CircleCheck).xsmall())
-                .child("Sent to the agent"),
+                .child(language::text(cx, "genui.html.sent")),
             SendState::Failed(error) => footer
                 .text_color(ui::danger())
                 .child(Icon::new(IconName::CircleAlert).xsmall())
@@ -1035,7 +1045,7 @@ impl HtmlView {
                             ActionButton::new("genui-html-discard")
                                 .secondary()
                                 .xsmall()
-                                .label("Discard")
+                                .label(language::text(cx, "genui.html.discard"))
                                 .on_click(cx.listener(|this, _, _, cx| this.discard(cx))),
                         )
                         .child(
@@ -1043,7 +1053,7 @@ impl HtmlView {
                                 .primary()
                                 .xsmall()
                                 .icon(Icon::new(IconName::RefreshCw))
-                                .label("Retry")
+                                .label(language::text(cx, "genui.html.retry"))
                                 .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
                         )
                 }),
@@ -1052,7 +1062,7 @@ impl HtmlView {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .child("Runs isolated from your files and the app · messages from the page go to the agent"),
+                    .child(language::text(cx, "genui.html.isolated")),
             ),
         }
     }

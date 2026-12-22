@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::file_cache::Stamp;
-use crate::launch::{LaunchSpec, extra_args, find_program, launcher_script};
+use crate::launch::{LaunchSpec, extra_args, find_program, launcher_script, missing_managed_files};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Homes {
@@ -320,15 +320,64 @@ fn package_named(script: &Path, name: &str) -> Option<PathBuf> {
 
 const PI_PACKAGE: &str = "@earendil-works/pi-coding-agent";
 
-/// The built Pi package `command` runs: Pi's CLI itself, a link to it, or an
-/// npm, pnpm or yarn shim that starts it ([`launcher_script`]).
+/// The built Pi package `command` runs: Pi's CLI itself, a link to it, an
+/// npm, pnpm or yarn shim that starts it ([`launcher_script`]), or the
+/// launcher of Pi's own managed install ([`managed_pi_release`]).
 fn pi_package_of(command: &Path) -> Option<PathBuf> {
-    let package = package_named(&launcher_script(command)?, PI_PACKAGE)?;
+    let package = launcher_script(command)
+        .and_then(|script| package_named(&script, PI_PACKAGE))
+        .or_else(|| managed_pi_release(command))?;
     package
         .join("dist")
         .join("index.js")
         .is_file()
         .then_some(package)
+}
+
+/// The Pi package of Pi's own managed install (its installer's
+/// `releases-v1`, #799), when `command` is that install's `<agent>/bin/pi`
+/// or a link to it: the launcher runs
+/// `<agent>/install/releases/<current-version>/node_modules/.bin/pi`. The
+/// marker and `current-version` are checked as that launcher and `pi update`
+/// check them (a plain folder name, never `.`, `..` or a path).
+fn managed_pi_release(command: &Path) -> Option<PathBuf> {
+    const MAX_BYTES: u64 = 4096;
+    let read = |path: &Path| -> Option<String> {
+        let meta = std::fs::metadata(path).ok()?;
+        (meta.is_file() && meta.len() <= MAX_BYTES)
+            .then(|| std::fs::read_to_string(path).ok())
+            .flatten()
+    };
+    // Its links followed, as the launcher follows `$0`'s.
+    let launcher = dunce::canonicalize(command).ok()?;
+    let bin = launcher.parent()?;
+    if bin.file_name()? != "bin" {
+        return None;
+    }
+    let install = bin.parent()?.join("install");
+    let marker = read(&install.join("managed-install.json"))?;
+    let marker: serde_json::Value =
+        serde_json::from_str(marker.trim_start_matches('\u{feff}')).ok()?;
+    if marker["kind"] != "pi-managed-install"
+        || marker["schemaVersion"] != 1
+        || marker["layout"] != "releases-v1"
+    {
+        return None;
+    }
+    let current = read(&install.join("current-version"))?;
+    // `IFS= read -r`: the first line, as written.
+    let version = current.split('\n').next()?;
+    let plain = !matches!(version, "" | "." | "..")
+        && version
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c));
+    plain.then(|| {
+        install
+            .join("releases")
+            .join(version)
+            .join("node_modules")
+            .join(PI_PACKAGE)
+    })
 }
 
 /// The command `GENTLE_SHELL_PI` names, found as the launcher spawns it: a
@@ -383,6 +432,15 @@ fn pi_package_with(
     pi_override: Option<OsString>,
     find_program: impl Fn(&str) -> Option<PathBuf>,
 ) -> anyhow::Result<PathBuf> {
+    pi_package_with_candidates(spec, pi_override, find_program, |_| true)
+}
+
+fn pi_package_with_candidates(
+    spec: &LaunchSpec,
+    pi_override: Option<OsString>,
+    find_program: impl Fn(&str) -> Option<PathBuf>,
+    include_candidate: impl Fn(&Path) -> bool,
+) -> anyhow::Result<PathBuf> {
     let launcher = spec.launcher.display();
     let own_pi_only = spec.bundled.is_some();
     if !own_pi_only && let Some(pi) = pi_override.filter(|pi| !pi.is_empty()) {
@@ -403,7 +461,7 @@ fn pi_package_with(
     let located = locate(spec);
     let mut tried = String::new();
     if let Some(root) = &located.root {
-        for candidate in pi_candidates(root) {
+        for candidate in pi_candidates(root).filter(|candidate| include_candidate(candidate)) {
             if candidate.join("dist").join("index.js").is_file() {
                 return Ok(candidate);
             }
@@ -411,13 +469,17 @@ fn pi_package_with(
             tried.push_str(&candidate.to_string_lossy());
         }
     }
-    if !own_pi_only && let Some(pi) = find_program("pi").as_deref().and_then(pi_package_of) {
+    let on_path = (!own_pi_only).then(|| find_program("pi")).flatten();
+    if let Some(pi) = on_path.as_deref().and_then(pi_package_of) {
         return Ok(pi);
     }
-    let path = if own_pi_only {
-        ""
-    } else {
-        ", and no pi on the PATH"
+    let path = match (&on_path, own_pi_only) {
+        (_, true) => String::new(),
+        (Some(pi), false) => format!(
+            ", and the pi on the PATH ({}) is not a Pi install the app can read",
+            pi.display()
+        ),
+        (None, false) => ", and no pi on the PATH".to_owned(),
     };
     Err(match (located.root, located.script) {
         (Some(root), _) => anyhow::anyhow!(
@@ -430,11 +492,25 @@ fn pi_package_with(
              which is not in a gentle-pi package{path}",
             script.display()
         ),
-        (None, None) => anyhow::anyhow!(
-            "could not locate the Pi package: the launcher {launcher} is neither a \
-             link to gentle-pi's bin/gentle-shell.mjs nor an npm, pnpm or yarn shim \
-             that runs it{path}"
-        ),
+        (None, None) => match missing_managed_files(&spec.launcher) {
+            // gentle-ai's own install, broken: say what is gone, not that
+            // the launcher is of a kind the app doesn't know.
+            Some(missing) => anyhow::anyhow!(
+                "could not locate the Pi package: the launcher {launcher} is gentle-ai's \
+                 managed Gentle Shell install, which is missing {}; repair or reinstall it \
+                 from gentle-ai",
+                missing
+                    .iter()
+                    .map(|file| file.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            None => anyhow::anyhow!(
+                "could not locate the Pi package: the launcher {launcher} is neither a \
+                 link to gentle-pi's bin/gentle-shell.mjs nor an npm, pnpm or yarn shim \
+                 that runs it{path}"
+            ),
+        },
     })
 }
 
@@ -882,6 +958,31 @@ mod tests {
     }
 
     #[test]
+    fn production_resolves_pi_above_the_launcher_fixture() {
+        let root = scratch("ancestor-pi");
+        let fixture = root.join("fixture");
+        gentle_pi_at(&fixture.join("node_modules").join("gentle-pi"));
+        let shim = fixture.join("gentle-shell.ps1");
+        write(
+            &shim,
+            "& \"node$exe\"  \"$basedir/node_modules/gentle-pi/bin/gentle-shell.mjs\" $args\n",
+        );
+        let ancestor_pi = root.join("node_modules/@earendil-works/pi-coding-agent");
+        pi_at(&ancestor_pi);
+        let spec = path_spec(shim);
+        assert_eq!(
+            dunce::canonicalize(pi_without_overrides(&spec).unwrap()).unwrap(),
+            dunce::canonicalize(&ancestor_pi).unwrap()
+        );
+        let fixture = dunce::canonicalize(&fixture).unwrap();
+        assert!(
+            pi_package_with_candidates(&spec, None, |_| None, |path| path.starts_with(&fixture))
+                .is_err()
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn a_missing_pi_names_the_launcher_and_what_was_tried() {
         let root = scratch("missing");
         // Not a link nor a shim.
@@ -910,12 +1011,17 @@ mod tests {
             &shim,
             "& \"node$exe\"  \"$basedir/node_modules/gentle-pi/bin/gentle-shell.mjs\" $args\n",
         );
-        let error = pi_without_overrides(&path_spec(shim.clone()))
-            .unwrap_err()
-            .to_string();
+        let real = dunce::canonicalize(&root).unwrap();
+        let error = pi_package_with_candidates(
+            &path_spec(shim.clone()),
+            None,
+            |_| None,
+            |path| path.starts_with(&real),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains(&shim.display().to_string()), "{error}");
         assert!(error.contains("no pi on the PATH"), "{error}");
-        let real = dunce::canonicalize(&root).unwrap();
         for tried in [
             "node_modules/gentle-pi/node_modules/@earendil-works/pi-coding-agent",
             "node_modules/@earendil-works/pi-coding-agent",
@@ -966,11 +1072,15 @@ mod tests {
             "@node \"%dp0%\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\cli.js\" %*\r\n",
         );
         let real = |path: &Path| dunce::canonicalize(path).unwrap();
+        let fixture = real(&root);
         let found = |pi: Option<&str>, on_path: Option<&Path>| {
             let on_path = on_path.map(Path::to_path_buf);
-            pi_package_with(&spec, pi.map(OsString::from), move |name| {
-                (name == "pi").then(|| on_path.clone()).flatten()
-            })
+            pi_package_with_candidates(
+                &spec,
+                pi.map(OsString::from),
+                move |name| (name == "pi").then(|| on_path.clone()).flatten(),
+                |path| path.starts_with(&fixture),
+            )
             .map(|pi| real(&pi))
         };
 
@@ -1010,6 +1120,91 @@ mod tests {
 
         std::fs::remove_dir_all(&adjacent).unwrap();
         assert_eq!(found(None, Some(&other_shim)).unwrap(), real(&other));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Issue #799: with Pi from its own installer (`releases-v1`), gentle-pi
+    /// in `<agent>/npm` reaches no Pi through Node, so the launcher runs
+    /// `pi` from the PATH, Pi's `<agent>/bin/pi`, which runs the release
+    /// `install/current-version` names. The Pi package is that release.
+    #[test]
+    fn a_managed_pi_install_runs_its_current_release() {
+        let root = scratch("pi-managed");
+        let agent = root.join("agent");
+        let package = agent.join("npm").join("node_modules").join("gentle-pi");
+        gentle_pi_at(&package);
+        write(
+            &agent.join("npm").join("gentle-shell.cmd"),
+            "@node \"%dp0%\\node_modules\\gentle-pi\\bin\\gentle-shell.mjs\" %*\r\n",
+        );
+        let mut spec = path_spec(agent.join("npm").join("gentle-shell.cmd"));
+        spec.cwd = root.clone();
+        let launcher = agent.join("bin").join("pi");
+        write(&launcher, "#!/bin/sh\nexec \"$pi_release_bin\" \"$@\"\n");
+        let install = agent.join("install");
+        let release = |version: &str| {
+            install
+                .join("releases")
+                .join(version)
+                .join("node_modules")
+                .join("@earendil-works")
+                .join("pi-coding-agent")
+        };
+        pi_at(&release("1.7.0"));
+        pi_at(&release("1.8.0"));
+        let marker = |layout: &str| {
+            format!(
+                "\u{feff}{{\"kind\":\"pi-managed-install\",\"schemaVersion\":1,\"layout\":\"{layout}\"}}"
+            )
+        };
+        write(
+            &install.join("managed-install.json"),
+            &marker("releases-v1"),
+        );
+        write(&install.join("current-version"), "1.8.0\n");
+        let real = |path: &Path| dunce::canonicalize(path).unwrap();
+        let fixture = real(&root);
+        let found = |pi: Option<&Path>| {
+            let on_path = launcher.clone();
+            pi_package_with_candidates(
+                &spec,
+                pi.map(|pi| pi.as_os_str().to_owned()),
+                move |name| (name == "pi").then(|| on_path.clone()),
+                |path| path.starts_with(&fixture),
+            )
+            .map(|pi| real(&pi))
+        };
+
+        // `pi` on the PATH, and the same launcher named by GENTLE_SHELL_PI.
+        assert_eq!(found(None).unwrap(), real(&release("1.8.0")));
+        assert_eq!(found(Some(&launcher)).unwrap(), real(&release("1.8.0")));
+        #[cfg(unix)]
+        {
+            // Through the link the installer puts on the PATH.
+            let link = root.join("path-bin").join("pi");
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&launcher, &link).unwrap();
+            assert_eq!(found(Some(&link)).unwrap(), real(&release("1.8.0")));
+        }
+
+        // A version that isn't a plain folder name, or another layout, is
+        // not followed.
+        for current in ["../1.7.0\n", "1.8.0/../1.7.0\n", "\n", "..\n"] {
+            write(&install.join("current-version"), current);
+            assert!(found(None).is_err(), "{current:?}");
+        }
+        write(&install.join("current-version"), "1.7.0\n");
+        assert_eq!(found(None).unwrap(), real(&release("1.7.0")));
+        write(
+            &install.join("managed-install.json"),
+            &marker("releases-v2"),
+        );
+        let error = found(None).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("the pi on the PATH ({})", launcher.display())),
+            "{error}"
+        );
+
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

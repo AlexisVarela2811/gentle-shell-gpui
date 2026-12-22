@@ -18,11 +18,14 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// success, `get_messages` with one message ("hello", or `$GENTLE_UI_MODE`
 /// when set, with ` prompt=<file>` when started with
 /// `--append-system-prompt <file>`, or "resumed <file>" when started with
-/// `--session <file>`), `get_state` naming its conversation file
+/// `--session <file>`, or a 300 KB image when its folder holds `big-image`),
+/// `get_state` naming its conversation file
 /// `conversation.jsonl` in its folder, `ask` with a confirm dialog whose id
 /// is the command's `tag`, `run` and `settle` with a run's start and end,
 /// `say` with the user's prompt "Fix the titles", `name` with the session
-/// named "Auth fixes", `crash` by exiting with 3, `job` with a background job
+/// named "Auth fixes", `crash` by exiting with 3, `crash-with-stderr` by
+/// writing two stderr lines and exiting with 3, `warn` by writing two stderr
+/// lines, `job` with a background job
 /// that runs and `jobend` with that job done, `latestart` with an
 /// `agent_start` a second after it was written, `held-turn` answering at
 /// once and starting only when told, `slow-turn` answering after three
@@ -60,8 +63,41 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   tag=$(printf '%s' "$line" | sed -n 's/.*"tag":"\([^"]*\)".*/\1/p')
   data='{}'
+  command=x
   case "$line" in
-    *'"type":"get_messages"'*) data="{\"messages\":[{\"role\":\"user\",\"content\":\"$message\"}]}" ;;
+    *'"type":"get_messages"'*)
+      command=get_messages
+      if [ -f pages ]; then
+        printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":' "$id"
+        cat pages
+        printf '}}\n'
+        continue
+      fi
+      if [ -f oversized ]; then
+        printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":[{"role":"user","content":"' "$id"
+        cat oversized
+        printf '"},{"role":"user","content":"recent"}]}}\n'
+        continue
+      fi
+      if [ -f big-image ]; then
+        big=$(head -c 300000 /dev/zero | tr '\0' A)
+        data="{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"$big\"}]}]}"
+      else
+        data="{\"messages\":[{\"role\":\"user\",\"content\":\"$message\"}]}"
+      fi ;;
+    *'"type":"large-event"'*)
+      printf '{"type":"message_update","content":"'
+      cat oversized
+      printf '"}\n' ;;
+    *'"type":"large-ask"'*)
+      printf '{"type":"extension_ui_request","id":"%s","method":"confirm","title":"Go?","message":"' "$tag"
+      cat oversized
+      printf '"}\n' ;;
+    *'"type":"large-reply"'*)
+      printf '{"type":"response","id":"%s","command":"large-reply","success":true,"data":"' "$id"
+      cat oversized
+      printf '"}\n'
+      continue ;;
     *'"type":"no-state"'*) [ -d "$GENTLE_SHELL_SERVER_DIR" ] && : > "$GENTLE_SHELL_SERVER_DIR/no-state" ;;
     *'"type":"slow-state"'*) [ -d "$GENTLE_SHELL_SERVER_DIR" ] && : > "$GENTLE_SHELL_SERVER_DIR/slow-state" ;;
     *'"type":"get_state"'*)
@@ -140,9 +176,11 @@ while IFS= read -r line; do
     *'"type":"say"'*) printf '{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"Fix the titles\\nmore"}]}}\n' ;;
     *'"type":"name"'*) printf '{"type":"session_info_changed","name":"Auth fixes"}\n' ;;
     *'"type":"crash"'*) exit 3 ;;
+    *'"type":"crash-with-stderr"'*) printf 'first stderr line\nsecond stderr line\n' >&2; exit 3 ;;
+    *'"type":"warn"'*) printf 'warn line one\nwarn line two\n' >&2 ;;
     *'"type":"prompt"'*) data='{"disposition":"handled"}' ;;
   esac
-  printf '{"type":"response","id":"%s","command":"x","success":true,"data":%s}\n' "$id" "$data"
+  printf '{"type":"response","id":"%s","command":"%s","success":true,"data":%s}\n' "$id" "$command" "$data"
 done
 "#;
 
@@ -222,6 +260,9 @@ impl Scratch {
             .env("GENTLE_SHELL_SERVER_DIR", self.0.join("state"))
             .env("GENTLE_SHELL_BIN", self.0.join("gentle-shell"))
             .env("GENTLE_SHELL_SERVER_TEST_IDLE_FLOOR_SECS", "1");
+        if self.0.join("no-tmp").exists() {
+            command.env("TMPDIR", self.0.join("no-tmp"));
+        }
         let bot_launcher = self.0.join("bot-launcher");
         if bot_launcher.is_file() {
             // The account's own `gentle-shell` and Gentle Shell home, here
@@ -2246,6 +2287,692 @@ fn private_bot_replies_keep_last_good_data_on_storage_failure() {
     }
     assert_assignment_replies(&client, &bot, id, &[reply]);
     assert_assignment_list(&client, &bot, &[assignment]);
+}
+
+#[test]
+fn a_large_image_travels_by_reference_and_is_fetched_without_the_agent() {
+    let scratch = Scratch::new("images");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    std::fs::write(project.join("big-image"), "").unwrap();
+
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+
+    // The history carries a reference, not the image's 300 KB.
+    let snapshot = next(&client, "snapshot");
+    let image = &snapshot["messages"][0]["content"][0];
+    assert_eq!(image["mimeType"], "image/png");
+    assert!(image.get("data").is_none(), "{image}");
+    let reference = image["ref"].as_str().unwrap().to_string();
+
+    // So does a `get_messages` answer.
+    client
+        .send(&relay::request(
+            &session,
+            "m1",
+            json!({"type": "get_messages"}),
+        ))
+        .unwrap();
+    let messages = next(&client, "response");
+    assert_eq!(
+        messages["record"]["data"]["messages"][0]["content"][0]["ref"],
+        reference
+    );
+
+    // The server answers `get_image` from what it kept, the agent unasked.
+    std::fs::remove_file(project.join("big-image")).unwrap();
+    client
+        .send(&relay::request(
+            &session,
+            "i1",
+            json!({"type": "get_image", "ref": reference}),
+        ))
+        .unwrap();
+    let fetched = next(&client, "response");
+    assert_eq!(fetched["id"], "i1");
+    assert_eq!(fetched["record"]["success"], true);
+    assert_eq!(fetched["record"]["data"]["mimeType"], "image/png");
+    assert_eq!(fetched["record"]["data"]["data"], "A".repeat(300_000));
+
+    client
+        .send(&relay::request(
+            &session,
+            "i2",
+            json!({"type": "get_image", "ref": "unknown"}),
+        ))
+        .unwrap();
+    let missing = next(&client, "response");
+    assert_eq!(missing["record"]["success"], false);
+}
+
+fn oversized_fixture(name: &str) -> (Scratch, Connection, String, String) {
+    let scratch = Scratch::new(name);
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let sibling = open_for_sweep(&client, &cwd);
+    let normal = attach_for_sweep(&client, &sibling);
+    assert_eq!(
+        normal["messages"],
+        json!([{"role":"user","content":"hello"}])
+    );
+    assert!(normal.get("omittedMessages").is_none());
+    let session = open_for_sweep(&client, &cwd);
+    (scratch, client, session, sibling)
+}
+
+fn history_request(client: &Connection, session: &str, command: Value) -> Value {
+    let answer = run_request(client, &relay::request(session, "page", command.clone()));
+    assert_eq!(answer["type"], "response");
+    assert_eq!(answer["record"]["id"], "page");
+    assert_eq!(answer["record"]["command"], command["type"]);
+    answer["record"].clone()
+}
+
+fn history_attach(client: &Connection, session: &str) -> Value {
+    client
+        .send(&json!({"type":"attach","session":session,"historyPaging":true}))
+        .unwrap();
+    next(client, "snapshot")
+}
+
+#[test]
+fn paged_history_reports_unavailable_storage_on_attach() {
+    let scratch = Scratch::new("no-storage");
+    std::fs::write(scratch.0.join("no-tmp"), b"not a directory").unwrap();
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    let messages = vec![json!({"role":"user","content":"hello"}); 51];
+    std::fs::write(cwd.join("pages"), serde_json::to_vec(&messages).unwrap()).unwrap();
+    let snapshot = history_attach(&client, &session);
+    assert_eq!(snapshot["historyError"], "paging_unavailable");
+    assert!(snapshot.get("historyPage").is_none());
+    assert_eq!(snapshot["messages"], json!(messages));
+}
+
+#[test]
+fn paged_history_recovers_after_failed_refresh() {
+    let scratch = Scratch::new("recover");
+    let tmp = scratch.0.join("no-tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    let messages = json!([{"role":"toolResult","toolName":"read","toolCallId":"c",
+        "content":"x".repeat(1_100_000)}, {"role":"user","content":"end"}]);
+    std::fs::write(cwd.join("pages"), serde_json::to_vec(&messages).unwrap()).unwrap();
+    let snap = history_attach(&client, &session);
+    std::fs::rename(&tmp, scratch.0.join("saved")).unwrap();
+    let refresh = || history_request(&client, &session, json!({"type":"get_messages"}));
+    let fallback = refresh();
+    assert_eq!(fallback["success"], true);
+    assert_eq!(fallback["data"]["historyError"], "paging_unavailable");
+    assert_eq!(fallback["data"]["messages"], messages);
+    assert!(fallback["data"]["historyPage"].is_null());
+    let before = json!({"type":"get_history_page","cursor":snap["historyPage"]["before"]});
+    let page = history_request(&client, &session, before);
+    let tool = &page["data"]["messages"][0];
+    assert_eq!(tool["role"], "toolResult");
+    assert_eq!(tool["toolCallId"], "c");
+    assert_eq!(tool["toolName"], "read");
+    std::fs::create_dir(&tmp).unwrap();
+    let recovered = refresh();
+    assert_eq!(recovered["success"], true);
+    assert!(recovered["data"]["historyPage"]["before"].is_string());
+}
+
+#[test]
+fn paged_history_single_image_window_without_text() {
+    let (scratch, client, session, _) = oversized_fixture("imagesonly");
+    let image = json!({"type":"image","mimeType":"image/png","data":"A".repeat(200_000)});
+    let messages = json!([{"role":"user","content":vec![image.clone();7]}]);
+    let path = scratch.project().join("project/pages");
+    std::fs::write(path, messages.to_string()).unwrap();
+    let giant = &history_attach(&client, &session)["messages"][0];
+    assert_eq!(giant["historyBytes"], 0);
+    assert_eq!(giant["historyImageTail"], 1);
+    let get = |command| history_request(&client, &session, command);
+    let chunk = get(json!({"type":"get_history_chunk","ref":giant["historyRef"],"offset":0}));
+    assert_eq!(chunk["data"]["text"], "");
+    let images = chunk["data"]["historyImages"].as_array().unwrap();
+    assert_eq!(images.len(), 7);
+    for block in images {
+        let fetched = get(json!({"type":"get_image","ref":block["ref"]}));
+        assert_eq!(fetched["data"]["data"], image["data"]);
+    }
+}
+
+#[test]
+fn paged_history_round_trips_and_expires_across_attachments_and_refresh() {
+    let (scratch, client, session, _) = oversized_fixture("paging");
+    let path = scratch.project().join("project/pages");
+    let messages: Vec<_> = (0..51)
+        .map(|i| json!({"role":"user","content":i.to_string()}))
+        .collect();
+    std::fs::write(&path, serde_json::to_vec(&messages).unwrap()).unwrap();
+    let snap = history_attach(&client, &session);
+    assert_eq!(snap["historyPage"]["start"], 1);
+    assert_eq!(snap["historyPage"]["total"], 51);
+    assert_eq!(snap["messages"], json!(&messages[1..]));
+    let before = json!({"type":"get_history_page","cursor":snap["historyPage"]["before"]});
+    let older = history_request(&client, &session, before.clone());
+    assert_eq!(older["data"]["messages"], json!(&messages[..1]));
+    assert_eq!(older["data"]["historyPage"]["before"], Value::Null);
+    let newer = history_request(
+        &client,
+        &session,
+        json!({"type":"get_history_page","cursor":older["data"]["historyPage"]["after"]}),
+    );
+    assert_eq!(newer["data"]["messages"], snap["messages"]);
+    assert_eq!(newer["data"]["historyPage"], snap["historyPage"]);
+    let other = scratch.client();
+    history_attach(&other, &session);
+    assert_eq!(
+        history_request(&other, &session, before.clone())["success"],
+        false
+    );
+    let legacy = scratch.client();
+    let old = attach_for_sweep(&legacy, &session);
+    assert!(old.get("historyPage").is_none());
+    assert_eq!(old["messages"], json!(messages));
+    assert_eq!(
+        history_request(&legacy, &session, before.clone())["success"],
+        false
+    );
+    let refresh = history_request(&client, &session, json!({"type":"get_messages"}));
+    assert_eq!(refresh["data"]["messages"], snap["messages"]);
+    assert_ne!(
+        refresh["data"]["historyPage"]["generation"],
+        snap["historyPage"]["generation"]
+    );
+    assert_eq!(history_request(&client, &session, before)["success"], false);
+    std::fs::write(path, serde_json::to_vec(&messages[..50]).unwrap()).unwrap();
+    let short = history_request(&client, &session, json!({"type":"get_messages"}));
+    assert_eq!(short["data"], json!({"messages":&messages[..50]}));
+}
+
+#[test]
+fn paged_history_mixed_blocks_keep_images_and_readable_tool_calls() {
+    let (scratch, client, session, _) = oversized_fixture("mixed");
+    let image = json!({"type":"image","mimeType":"image/png","data":"A".repeat(300_000)});
+    let inline = json!({"type":"image","mimeType":"image/png","data":"B".repeat(200_000)});
+    let mut blocks = vec![
+        json!({"type":"text","text":"intro"}),
+        json!({"type":"toolCall","name":"lookup","arguments":{"query":"needle"}}),
+        json!({"type":"other","nested":{"type":"image","data":"not-for-text"}}),
+    ];
+    blocks.extend(vec![inline.clone(); 7]);
+    blocks.push(image.clone());
+    let opaque = "q".repeat(600);
+    let mime = format!("image/png;meta={}", "b".repeat(450));
+    blocks.push(json!({"type":"image","ref":opaque,"mimeType":mime}));
+    let messages = json!([{"role":"user","content":"u".repeat(1_100_000)}, {"role":"assistant","content":blocks}]);
+    std::fs::write(
+        scratch.project().join("project/pages"),
+        serde_json::to_vec(&messages).unwrap(),
+    )
+    .unwrap();
+    let snap = history_attach(&client, &session);
+    let giant = &snap["messages"][0];
+    assert_eq!(giant["role"], "assistant");
+    assert!(serde_json::to_vec(&snap["messages"]).unwrap().len() <= 1024 * 1024);
+    let images = giant["historyImages"].as_array().unwrap();
+    assert_eq!(images.len(), 9);
+    assert_eq!(images[8]["ref"], opaque);
+    assert_eq!(images[8]["mimeType"], mime);
+    for block in &images[..7] {
+        let command = json!({"type":"get_image","ref":block["ref"]});
+        let fetched = history_request(&client, &session, command);
+        assert_eq!(fetched["data"]["data"], inline["data"]);
+    }
+    let detached = &images[7];
+    assert!(detached.get("data").is_none());
+    let fetched = run_request(
+        &client,
+        &relay::request(
+            &session,
+            "fetch",
+            json!({"type":"get_image","ref":detached["ref"]}),
+        ),
+    );
+    assert_eq!(fetched["record"]["success"], true);
+    assert_eq!(fetched["record"]["data"]["data"], image["data"]);
+    let chunk = history_request(
+        &client,
+        &session,
+        json!({"type":"get_history_chunk","ref":giant["historyRef"],"offset":0}),
+    );
+    let text = chunk["data"]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("intro")
+            && text.contains("lookup")
+            && text.contains("needle")
+            && text.contains("other")
+    );
+    assert!(!text.contains("not-for-text") && !text.contains("BBBB"));
+    assert!(chunk["data"]["next"].is_null());
+    let older = history_request(
+        &client,
+        &session,
+        json!({"type":"get_history_page","cursor":snap["historyPage"]["before"]}),
+    );
+    let user = &older["data"]["messages"][0];
+    assert_eq!(user["role"], "user");
+    assert!(user.get("historyImages").is_none());
+}
+
+#[test]
+fn paged_history_windows_twenty_thousand_inline_images() {
+    let (scratch, client, session, _) = oversized_fixture("many-images");
+    let mut blocks = vec![json!({"type":"text","text":"界"})];
+    // A one-pixel PNG with a distinct synthetic suffix after IEND.
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII";
+    for i in 0..20_000 {
+        blocks.push(json!({"type":"image","mimeType":"image/png","data":format!("{png}A{i:08}")}));
+    }
+    let messages = json!([{"role":"user","content":"older"},
+        {"role":"toolResult","toolCallId":"c","toolName":"read","content":blocks}]);
+    std::fs::write(
+        scratch.project().join("project/pages"),
+        serde_json::to_vec(&messages).unwrap(),
+    )
+    .unwrap();
+    let snap = history_attach(&client, &session);
+    let giant = &snap["messages"][0];
+    assert_eq!(giant["role"], "toolResult");
+    assert_eq!(giant["historyBytes"], 3);
+    assert!(giant.get("historyImages").is_none());
+    assert!(serde_json::to_vec(giant).unwrap().len() < 1024);
+    let chunk = |offset: u64| {
+        history_request(
+            &client,
+            &session,
+            json!({"type":"get_history_chunk","ref":giant["historyRef"],"offset":offset}),
+        )
+    };
+    let mut offset = 0;
+    let mut refs = Vec::new();
+    let mut starts = Vec::new();
+    loop {
+        let data = &chunk(offset)["data"];
+        assert_eq!(data["start"], offset);
+        assert_eq!(data["previous"], json!(starts.last()));
+        assert_eq!(data["text"], if offset == 0 { "界" } else { "" });
+        let images = data["historyImages"].as_array().unwrap();
+        assert!((1..=64).contains(&images.len()));
+        assert!(serde_json::to_vec(images).unwrap().len() <= 65536);
+        for image in images {
+            assert!(image.get("data").is_none());
+            assert_eq!(image["mimeType"], "image/png");
+            let reference = image["ref"].as_str().unwrap();
+            assert!(!reference.is_empty());
+            refs.push(reference.to_owned());
+        }
+        starts.push(offset);
+        let Some(next) = data["next"].as_u64() else {
+            break;
+        };
+        assert!(next > offset);
+        offset = next;
+    }
+    assert_eq!(refs.len(), 20_000);
+    assert_eq!(giant["historyLast"], offset);
+    for (i, start) in starts.iter().enumerate().rev() {
+        let data = &chunk(*start)["data"];
+        assert_eq!(data["next"], json!(starts.get(i + 1)));
+        assert_eq!(data["previous"], json!(i.checked_sub(1).map(|p| starts[p])));
+        for image in data["historyImages"].as_array().unwrap().iter().rev() {
+            assert_eq!(image["ref"], refs.pop().unwrap());
+            let fetched = history_request(
+                &client,
+                &session,
+                json!({"type":"get_image","ref":image["ref"]}),
+            );
+            assert_eq!(fetched["data"]["data"], blocks[refs.len() + 1]["data"]);
+        }
+    }
+    assert!(refs.is_empty());
+    assert_eq!(chunk(offset + 1)["success"], false);
+    let older = history_request(
+        &client,
+        &session,
+        json!({"type":"get_history_page","cursor":snap["historyPage"]["before"]}),
+    );
+    assert_eq!(older["data"]["messages"][0]["content"], "older");
+}
+
+#[test]
+fn paged_history_one_mib_text_keeps_detached_image_fetchable() {
+    let (scratch, client, session, _) = oversized_fixture("giantpng");
+    let png = "A".repeat(300_000);
+    let messages = json!([{"role":"user","content":[{"type":"text","text":"x".repeat(1_048_576)}, {"type":"image","mimeType":"image/png","data":png}]}]);
+    std::fs::write(
+        scratch.project().join("project/pages"),
+        serde_json::to_vec(&messages).unwrap(),
+    )
+    .unwrap();
+    let snap = history_attach(&client, &session);
+    let giant = &snap["messages"][0];
+    assert_eq!(giant["role"], "user");
+    assert_eq!(giant["historyBytes"], 1_048_576);
+    let image = &giant["historyImages"][0];
+    assert_eq!(image["mimeType"], "image/png");
+    assert!(image.get("data").is_none());
+    let reference = image["ref"].as_str().unwrap();
+    let fetched = run_request(
+        &client,
+        &relay::request(
+            &session,
+            "fetch",
+            json!({"type":"get_image","ref":reference}),
+        ),
+    );
+    assert_eq!(fetched["record"]["success"], true);
+    assert_eq!(fetched["record"]["data"]["data"], png);
+}
+
+#[test]
+fn paged_history_isolates_giant_utf8_and_limits_page_bytes() {
+    let (scratch, client, session, _) = oversized_fixture("fragments");
+    let body = "界".repeat(400000);
+    let large = json!({"role":"user","content":"b".repeat(600000)});
+    let messages = json!([{"role":"user","content":"old"},{"role":"assistant","content":[{"type":"text","text":body}]},large,large]);
+    std::fs::write(
+        scratch.project().join("project/pages"),
+        serde_json::to_vec(&messages).unwrap(),
+    )
+    .unwrap();
+    let mut page = history_attach(&client, &session);
+    for ordinal in [3, 2, 1] {
+        assert_eq!(page["historyPage"]["start"], ordinal);
+        assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+        if ordinal > 1 {
+            page = history_request(
+                &client,
+                &session,
+                json!({"type":"get_history_page","cursor":page["historyPage"]["before"]}),
+            )["data"]
+                .take();
+        }
+    }
+    let giant = &page["messages"][0];
+    assert_eq!(giant["historyBytes"], body.len());
+    let chunk = |offset: usize| {
+        history_request(
+            &client,
+            &session,
+            json!({"type":"get_history_chunk","ref":giant["historyRef"],"offset":offset}),
+        )
+    };
+    assert_eq!(chunk(1)["success"], false);
+    let mut all = String::new();
+    let mut previous = Value::Null;
+    loop {
+        let part = chunk(all.len());
+        let data = &part["data"];
+        assert_eq!(data["start"], all.len());
+        assert_eq!(data["previous"], previous);
+        previous = data["start"].clone();
+        let text = data["text"].as_str().unwrap();
+        assert!(!text.is_empty() && text.len() <= 65536);
+        all.push_str(text);
+        if data["next"].is_null() {
+            break;
+        }
+        assert_eq!(data["next"], all.len());
+    }
+    assert_eq!(all, body);
+    assert_eq!(giant["historyLast"], previous);
+    history_request(&client, &session, json!({"type":"get_messages"}));
+    assert_eq!(chunk(0)["success"], false);
+}
+
+fn oversized_payload(scratch: &Scratch) {
+    std::fs::write(
+        scratch.project().join("project/oversized"),
+        vec![b'x'; 32 * 1024 * 1024],
+    )
+    .unwrap();
+}
+
+fn assert_sibling_rpc(client: &Connection, sibling: &str) {
+    let reply = run_request(
+        client,
+        &relay::request(sibling, "still-live", json!({"type":"get_state"})),
+    );
+    assert_eq!(reply["session"], sibling);
+    assert_eq!(reply["record"]["id"], "still-live");
+    assert_eq!(reply["record"]["data"]["isStreaming"], false);
+}
+
+#[test]
+fn oversized_snapshot_preserves_recent_history_state_and_questions() {
+    let (scratch, client, session, sibling) = oversized_fixture("big-snap");
+    let other = scratch.client();
+    attach_for_sweep(&other, &session);
+    run_request(
+        &other,
+        &relay::request(&session, "ask", json!({"type":"ask","tag":"q1"})),
+    );
+    oversized_payload(&scratch);
+    let snapshot = attach_for_sweep(&client, &session);
+    assert_eq!(snapshot["omittedMessages"], 1);
+    assert_eq!(
+        snapshot["messages"],
+        json!([{"role":"user","content":"recent"}])
+    );
+    assert_eq!(snapshot["state"]["isStreaming"], false);
+    assert_eq!(snapshot["questions"][0]["id"], "q1");
+    assert_sibling_rpc(&client, &sibling);
+}
+
+#[test]
+fn oversized_history_reply_keeps_both_ids_and_recent_messages() {
+    let (scratch, client, session, sibling) = oversized_fixture("big-rpc");
+    attach_for_sweep(&client, &session);
+    let request = relay::request(&session, "history", json!({"type":"get_messages"}));
+    let normal = run_request(&client, &request);
+    assert_eq!(
+        normal["record"]["data"],
+        json!({"messages":[{"role":"user","content":"hello"}]})
+    );
+    let switch = json!({"type":"switch_session","sessionPath":"saved.jsonl"});
+    let switched = run_request(&client, &relay::request(&session, "switch", switch));
+    assert_eq!(switched["record"]["success"], true);
+    // A real suffix still spans many MiB. Keep complete messages in order,
+    // not just the final small entry or part of the oldest one.
+    let n = 11 * 1024 * 1024;
+    let payload =
+        ["a".repeat(n), "b".repeat(n), "c".repeat(n)].join(r#""},{"role":"user","content":""#);
+    let file = scratch.project().join("project/oversized");
+    std::fs::write(&file, &payload).unwrap();
+    let reply = run_request(&client, &request);
+    assert_eq!(reply["session"], session);
+    assert_eq!(reply["record"]["id"], "history");
+    assert_eq!(reply["record"]["success"], true);
+    let data = &reply["record"]["data"];
+    assert_eq!(data["omittedMessages"], 1);
+    let messages = data["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    for (message, byte) in messages.iter().zip(*b"bc") {
+        let content = message["content"].as_str().unwrap();
+        assert_eq!(content.len(), n);
+        assert!(content.bytes().all(|b| b == byte));
+    }
+    assert_eq!(messages[2]["content"], "recent");
+    assert!(std::fs::read(file).unwrap() == payload.as_bytes());
+    assert_sibling_rpc(&client, &sibling);
+}
+
+#[test]
+fn oversized_non_history_reply_returns_correlated_error() {
+    let (scratch, client, session, sibling) = oversized_fixture("big-reply");
+    attach_for_sweep(&client, &session);
+    oversized_payload(&scratch);
+    let reply = run_request(
+        &client,
+        &relay::request(&session, "large", json!({"type":"large-reply"})),
+    );
+    assert_eq!(
+        reply,
+        json!({"type":"error","session":session,"id":"large","message":"session record exceeds the relay line limit"})
+    );
+    assert_sibling_rpc(&client, &sibling);
+}
+
+#[test]
+fn oversized_event_reports_only_its_session() {
+    let (scratch, client, session, sibling) = oversized_fixture("big-event");
+    attach_for_sweep(&client, &session);
+    oversized_payload(&scratch);
+    client
+        .send(&relay::request(
+            &session,
+            "event",
+            json!({"type":"large-event"}),
+        ))
+        .unwrap();
+    assert_eq!(
+        next(&client, "error"),
+        json!({"type":"error","session":session,"message":"session record exceeds the relay line limit"})
+    );
+    assert_eq!(next(&client, "response")["id"], "event");
+    // The attachment goes on: the session's next records still arrive.
+    client
+        .send(&relay::request(&session, "run", json!({"type":"run"})))
+        .unwrap();
+    let event = next(&client, "event");
+    assert_eq!(event["session"], session);
+    assert_eq!(event["record"]["type"], "agent_start");
+    assert_eq!(next(&client, "response")["id"], "run");
+    assert_sibling_rpc(&client, &sibling);
+}
+
+/// The user's case end to end: a huge tool result is dropped live, and the
+/// snapshot its tab resyncs to, with that result as the newest message,
+/// still fits a line (its page holds a placeholder), so the tab warns and
+/// keeps following instead of waiting for a snapshot that never comes.
+#[test]
+fn a_tab_resyncs_past_a_dropped_giant_record_that_is_now_the_newest_message() {
+    use pi_rpc::Incoming;
+    use pi_rpc::remote::{RECORD_DROPPED, RemoteSession, SNAPSHOT};
+    use std::sync::Arc;
+
+    let (scratch, client, session, _sibling) = oversized_fixture("big-resync");
+    let client = Arc::new(client);
+    let (tab, rx) = RemoteSession::new(&session);
+    // What the app's follow loop does: hand the tab its session's messages.
+    let follow = |until: &dyn Fn(&Incoming) -> bool| -> Vec<Incoming> {
+        let mut seen = Vec::new();
+        loop {
+            while let Ok(item) = rx.try_recv() {
+                let done = until(&item);
+                seen.push(item);
+                if done {
+                    return seen;
+                }
+            }
+            let message = plain::first_message(&client, Duration::from_secs(20))
+                .expect("the tab is waiting for its session");
+            if message["session"] == session {
+                tab.deliver(&message);
+            }
+        }
+    };
+    let event = |kind: &'static str| move |item: &Incoming| matches!(item, Incoming::Event(v) if v["type"] == kind);
+    tab.attach(client.clone());
+    follow(&event(SNAPSHOT));
+
+    oversized_payload(&scratch);
+    let giant = json!({"role":"toolResult","toolCallId":"t1","toolName":"bash",
+        "content":[{"type":"text","text":"x".repeat(33 * 1024 * 1024)}]});
+    std::fs::write(
+        scratch.project().join("project/pages"),
+        serde_json::to_vec(&json!([{"role":"user","content":"hello"}, giant])).unwrap(),
+    )
+    .unwrap();
+    client
+        .send(&relay::request(
+            &session,
+            "big",
+            json!({"type":"large-event"}),
+        ))
+        .unwrap();
+    let seen = follow(&event(RECORD_DROPPED));
+    assert!(
+        !seen
+            .iter()
+            .any(|item| matches!(item, Incoming::Stderr(_) | Incoming::Exited(_)))
+    );
+    let snapshot = seen
+        .iter()
+        .find_map(|item| match item {
+            Incoming::Event(v) if v["type"] == SNAPSHOT => Some(v),
+            _ => None,
+        })
+        .expect("the resync's snapshot");
+    let newest = snapshot["messages"].as_array().unwrap().last().unwrap();
+    assert!(newest["historyRef"].is_string(), "{newest}");
+    assert_eq!(newest["toolCallId"], "t1");
+    assert!(tab.following());
+
+    // The session goes on through the same tab.
+    client
+        .send(&relay::request(&session, "run", json!({"type":"run"})))
+        .unwrap();
+    follow(&|item| matches!(item, Incoming::Event(v) if v["type"] == "agent_start"));
+    assert!(tab.following());
+}
+
+/// An open question over the line limit is in every snapshot of its
+/// session, so the tab's resync after it was dropped live can't succeed:
+/// the tab says why and stops instead of waiting for a snapshot.
+#[test]
+fn a_tab_whose_replacement_snapshot_is_too_large_stops_with_the_reason() {
+    use pi_rpc::Incoming;
+    use pi_rpc::remote::{RemoteSession, SNAPSHOT};
+    use std::sync::Arc;
+
+    let (scratch, client, session, _sibling) = oversized_fixture("big-ask");
+    let client = Arc::new(client);
+    let (tab, rx) = RemoteSession::new(&session);
+    tab.attach(client.clone());
+    let mut seen = Vec::new();
+    let mut follow = |until: &dyn Fn(&Incoming) -> bool| loop {
+        if let Ok(item) = rx.try_recv() {
+            let done = until(&item);
+            seen.push(item);
+            if done {
+                return;
+            }
+            continue;
+        }
+        let message = plain::first_message(&client, Duration::from_secs(20))
+            .expect("the tab is waiting for its session");
+        if message["session"] == session {
+            tab.deliver(&message);
+        }
+    };
+    follow(&|item| matches!(item, Incoming::Event(v) if v["type"] == SNAPSHOT));
+    oversized_payload(&scratch);
+    client
+        .send(&relay::request(
+            &session,
+            "ask",
+            json!({"type":"large-ask","tag":"q1"}),
+        ))
+        .unwrap();
+    follow(&|item| matches!(item, Incoming::Exited(_)));
+    assert!(matches!(&seen[seen.len() - 2],
+        Incoming::Stderr(why) if why == "The server refused this session: session record exceeds the relay line limit."));
+    assert!(!tab.following());
 }
 
 #[test]
@@ -4632,6 +5359,142 @@ fn the_list_says_what_each_agent_does_and_keeps_one_that_failed() {
             break;
         }
     }
+}
+
+#[test]
+fn a_stopped_agent_explains_its_exit_and_stderr_to_an_owner() {
+    let scratch = Scratch::new("stop-details");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    client
+        .send(&relay::request(
+            &session,
+            "1",
+            json!({"type": "crash-with-stderr"}),
+        ))
+        .unwrap();
+
+    // The attached client is detached with the exit code and the last stderr
+    // lines; the reason text is unchanged.
+    let (mut failed, mut detached) = (None, None);
+    while failed.is_none() || detached.is_none() {
+        let message = plain::first_message(&client, Duration::from_secs(10))
+            .unwrap_or_else(|| panic!("crash not seen: {failed:?}, {detached:?}"));
+        match message["type"].as_str() {
+            Some("sessions") if message["sessions"][0]["state"] == "error" => {
+                failed = Some(message["sessions"][0].clone());
+            }
+            Some("detached") if message["session"] == session.as_str() => {
+                detached = Some(message);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(failed.unwrap()["error"], "the agent exited with code 3");
+    let detached = detached.unwrap();
+    assert_eq!(detached["reason"], "the session's agent stopped");
+    assert_eq!(detached["exitCode"], 3);
+    assert_eq!(
+        detached["stderr"],
+        json!(["first stderr line", "second stderr line"])
+    );
+
+    // An owner at the local endpoint is refused the attach with the same
+    // details and the existing message text.
+    let owner = scratch.client();
+    owner.send(&relay::attach(&session)).unwrap();
+    let refused = next(&owner, "error");
+    assert_eq!(
+        refused["message"],
+        "that session's agent stopped: the agent exited with code 3"
+    );
+    assert_eq!(refused["exitCode"], 3);
+    assert_eq!(
+        refused["stderr"],
+        json!(["first stderr line", "second stderr line"])
+    );
+}
+
+#[test]
+fn a_restarted_or_woken_agent_does_not_leak_its_previous_stderr() {
+    // Restarted after a noisy crash: the new run starts with no old lines.
+    let scratch = Scratch::new("stop-restart");
+    let cwd = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", cwd.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    client
+        .send(&relay::request(
+            &session,
+            "1",
+            json!({"type": "crash-with-stderr"}),
+        ))
+        .unwrap();
+    listed_as(&client, "error");
+    client
+        .send(&relay::restart(&session, cwd.to_str().unwrap(), None, None))
+        .unwrap();
+    listed_as(&client, "idle");
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    client
+        .send(&relay::request(&session, "2", json!({"type": "crash"})))
+        .unwrap();
+    listed_as(&client, "error");
+    let owner = scratch.client();
+    owner.send(&relay::attach(&session)).unwrap();
+    let refused = next(&owner, "error");
+    assert_eq!(refused["exitCode"], 3);
+    assert!(refused.get("stderr").is_none(), "{refused}");
+
+    // Woken after writing stderr: the new run does not inherit those lines.
+    let scratch = Scratch::new("stop-wake");
+    let cwd = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o2", cwd.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    client
+        .send(&relay::request(&session, "3", json!({"type": "warn"})))
+        .unwrap();
+    next(&client, "response");
+    quiet();
+    hibernated(&client, &session);
+    client
+        .send(&relay::request(&session, "4", json!({"type": "other"})))
+        .unwrap();
+    next(&client, "response");
+    client
+        .send(&relay::request(&session, "5", json!({"type": "crash"})))
+        .unwrap();
+    listed_as(&client, "error");
+    let owner = scratch.client();
+    owner.send(&relay::attach(&session)).unwrap();
+    let refused = next(&owner, "error");
+    assert_eq!(refused["exitCode"], 3);
+    assert!(refused.get("stderr").is_none(), "{refused}");
 }
 
 /// The next `sessions`, its first entry once it matches `holds`.

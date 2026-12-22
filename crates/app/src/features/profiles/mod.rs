@@ -1103,9 +1103,6 @@ impl ProfilesView {
         self.loading = false;
         self.error = None;
         let dirty = self.change_count() > 0;
-        let pin_winner = evaluate_pin(loaded.pin.as_ref(), &loaded.file)
-            .winner
-            .map(|w| w.1);
         self.file = loaded.file;
         self.names = loaded.names;
         self.pin = loaded.pin;
@@ -1115,10 +1112,17 @@ impl ProfilesView {
             self.say(status, Tone::Info);
             cx.emit(ProfilesEvent::Changed);
         }
+        self.reselect(dirty);
+    }
+
+    /// After `file` (and `pin`) changed: keep the shown profile while it
+    /// still exists, and its unsaved edits (`dirty`) against the fresh store;
+    /// otherwise show the pin winner, the active profile or the first one.
+    fn reselect(&mut self, dirty: bool) {
         let keep = self.selected.clone().filter(|s| self.file.has(s));
         let target = keep
             .clone()
-            .or(pin_winner)
+            .or_else(|| self.pin_winner())
             .or_else(|| self.file.active.clone().filter(|a| self.file.has(a)))
             .or_else(|| self.file.names().next().map(str::to_string));
         let keep_draft = dirty && keep.is_some() && keep == target;

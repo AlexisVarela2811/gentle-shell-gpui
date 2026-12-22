@@ -23,15 +23,16 @@ use crate::shared::language;
 use crate::shared::overlay::LiveSlots;
 use crate::shared::ui;
 use gentle_core::input_style::InputStyle;
-use gentle_core::todo_view::TodoStyle;
+use gentle_core::todo_view::{RAIL_GUTTER, TodoStyle};
 use gentle_core::tools;
 use gentle_core::transcript::steps::{self, StepKind};
-use gentle_core::transcript::{Block, Item, NoticeLevel, ToolStatus, assistant_visible};
+use gentle_core::transcript::{Block, Item, NoticeLevel, ToolStatus, UserImage, assistant_visible};
 
 mod activity;
 mod cards;
 mod composer;
 mod dialogs;
+mod editor_keys;
 mod effort;
 mod history_picker;
 mod links;
@@ -47,13 +48,12 @@ mod session_details;
 mod slash_menu;
 mod todo_board;
 mod todo_island;
-/// Room the message rail takes on the conversation's left edge.
-const RAIL_GUTTER: f32 = 18.;
 pub(super) mod todo_styles;
 mod transcript_list;
+mod voice;
 
 pub(super) use activity::parse_rate_limit;
-pub(super) use cards::markdown_custom;
+pub(super) use cards::{custom_markdown, markdown_custom};
 use live::{ConfirmedSkill, Span, TICK, label_stamp, ticker_needed, track};
 pub(super) use live::{Live, RateLimit};
 pub(super) use path_menu::PathMenu;
@@ -107,6 +107,9 @@ const NARROW: f32 = 520.;
 const TINY: f32 = 420.;
 /// The composer's widest width (rem-scaled, as `NARROW`).
 const COMPOSER_MAX: f32 = 720.;
+/// Stderr lines the stopped card shows: the agent's whole tail (12 lines)
+/// plus the reason line the remote relay appends after them.
+const STOPPED_CARD_STDERR_LINES: usize = 13;
 
 /// The space between the pane's sides and the composer: less in a narrow
 /// pane.
@@ -236,6 +239,49 @@ impl SessionView {
         self.transcript.items.is_empty() && self.live.pending.is_none()
     }
 
+    /// Capture at projection time, not request time: the reader may still
+    /// be scrolling while a page is in flight. Row zero is the header.
+    pub(super) fn history_capture_anchor(&mut self) {
+        let mut top = self.list.state().logical_scroll_top();
+        top.item_ix = top.item_ix.max(1);
+        self.list.history_anchor = Some(top);
+    }
+
+    pub(super) fn history_restore_anchor(&mut self, row_delta: isize, cx: &mut Context<Self>) {
+        let count = self.transcript.items.len();
+        let retained = |ix: usize| ix.checked_add_signed(row_delta).filter(|&ix| ix < count);
+        // Folds change row heights too. Keep them on the surviving items,
+        // never on the unrelated items now occupying their old indices.
+        self.expanded = self
+            .expanded
+            .drain()
+            .filter_map(|key| {
+                retained(key >> 16).map(|ix| fold_key(ix, (key >> 2) & 0x3fff, key & 3))
+            })
+            .collect();
+        let code = std::mem::take(&mut self.expanded_code);
+        self.live.glide = None;
+        self.live.rail_thumb = None;
+        self.live.rail_content = None;
+        // Consume the projection's reset and invalidate the old row caches
+        // before scrolling; otherwise the next render resets the anchor.
+        self.sync_view(cx);
+        self.expanded_code = code
+            .into_iter()
+            .filter_map(|(ix, block, part)| retained(ix).map(|ix| (ix, block, part)))
+            .collect();
+        if let Some(mut top) = self.list.history_anchor.take() {
+            if let Some(ix) = retained(top.item_ix - 1) {
+                top.item_ix = ix + 1;
+            } else {
+                top.item_ix = if row_delta < 0 { 0 } else { count };
+                top.offset_in_item = px(0.);
+            }
+            self.list.state().scroll_to(top);
+        }
+        cx.notify();
+    }
+
     /// Bring everything derived from the transcript up to date: Markdown,
     /// live spans, decoded images, card data, generative UI surfaces and
     /// the list's measurements. Only items from the first changed one on
@@ -340,24 +386,26 @@ impl SessionView {
         let mut jobs = Vec::new();
         let items = self.transcript.items.get(from..).unwrap_or_default();
         for (item_ix, item) in (from..).zip(items) {
-            let texts: Vec<(usize, &str)> = match item {
+            let texts: Vec<(usize, std::borrow::Cow<str>)> = match item {
                 Item::Assistant { blocks, .. } => blocks
                     .iter()
                     .enumerate()
                     .filter_map(|(ix, block)| match block {
-                        Block::Text(text) => Some((ix, text.as_str())),
+                        Block::Text(text) => Some((ix, text.as_str().into())),
                         _ => None,
                     })
                     .collect(),
                 // Helpers answer in Markdown, like the assistant.
-                Item::Custom { kind, text, .. } if markdown_custom(kind) => vec![(0, text)],
+                Item::Custom { kind, text, .. } if markdown_custom(kind) => {
+                    vec![(0, custom_markdown(kind, text))]
+                }
                 _ => continue,
             };
             for (block_ix, text) in texts {
                 if !self.markdown.contains_key(&(item_ix, block_ix)) {
                     continue;
                 }
-                let (shown, drawn) = shown_markdown(&self.diagrams, &env, text, &mut jobs);
+                let (shown, drawn) = shown_markdown(&self.diagrams, &env, &text, &mut jobs);
                 sync_markdown_block(&mut self.markdown, (item_ix, block_ix), (&shown, drawn), cx);
             }
         }
@@ -387,7 +435,8 @@ impl SessionView {
             Some(Item::Custom { kind, text, .. })
                 if markdown_custom(kind) && !self.markdown.contains_key(&(ix, 0)) =>
             {
-                let shown = shown_markdown(&self.diagrams, &env, text, &mut jobs);
+                let text = custom_markdown(kind, text);
+                let shown = shown_markdown(&self.diagrams, &env, &text, &mut jobs);
                 ensure_markdown_block(&mut self.markdown, (ix, 0), (&shown.0, shown.1), cx);
             }
             _ => {}
@@ -602,6 +651,9 @@ impl SessionView {
                                                     h_flex()
                                                         .id(SharedString::from(selector.clone()))
                                                         .debug_selector(move || selector.clone())
+                                                        .role(Role::Button)
+                                                        .aria_label(label.clone())
+                                                        .aria_expanded(open)
                                                         .cursor_pointer()
                                                         .gap_1()
                                                         .hover(|s| s.text_color(ui::fg()))
@@ -639,7 +691,8 @@ impl SessionView {
                                                                 );
                                                                 cx.notify();
                                                             },
-                                                        )),
+                                                        ))
+                                                        .test_support(),
                                                 )
                                                 .child(
                                                     div()
@@ -864,6 +917,49 @@ impl SessionView {
             .flatten();
         let jobs = self.image_cache.request(shown, prune);
         self.image_cache.release_evicted(cx);
+        let (fetch, decode): (Vec<_>, Vec<_>) = jobs
+            .into_iter()
+            .partition(|image| image.reference.is_some());
+        for image in fetch {
+            self.fetch_image(image, cx);
+        }
+        self.decode_images(decode, cx);
+    }
+
+    /// Fetch an image the server sent by reference, then decode it under
+    /// the key it was shown with; one it no longer has shows as no image.
+    fn fetch_image(&mut self, image: UserImage, cx: &mut Context<Self>) {
+        let Some(reference) = image.reference.clone() else {
+            return;
+        };
+        let command = serde_json::json!({"type": "get_image", "ref": &*reference});
+        self.request(command, cx, move |this, result, cx| {
+            let result_error = result.as_ref().err().map(|error| format!("{error:#}"));
+            let fetched = result.ok().and_then(|data| {
+                let bytes = data["data"].as_str()?;
+                let mime_type = data["mimeType"].as_str().unwrap_or(&image.mime_type);
+                Some(UserImage {
+                    mime_type: mime_type.to_string(),
+                    data: bytes.into(),
+                    ..image.clone()
+                })
+            });
+            match (fetched, result_error) {
+                (Some(fetched), _) => this.decode_images(vec![fetched], cx),
+                // The server no longer has it: shown as missing.
+                (None, Some(error)) if error.contains(pi_rpc::remote::relay::IMAGE_GONE) => {
+                    this.image_cache.finish(vec![(image.key, None)]);
+                }
+                // Lost on the way (a reconnect): asked again once the session
+                // is followed again (`retry_pending`).
+                (None, _) => {}
+            }
+        });
+    }
+
+    /// Decode `jobs` (from [`attachments::ImageCache::request`]) off the UI
+    /// thread and file them.
+    fn decode_images(&mut self, jobs: Vec<UserImage>, cx: &mut Context<Self>) {
         if jobs.is_empty() {
             return;
         }
@@ -1084,6 +1180,33 @@ impl SessionView {
             })
     }
 
+    /// The stopped card's title and body: the exit code (or "unknown"),
+    /// then the agent's last stderr lines.
+    pub(super) fn stopped_card_text(&self, cx: &App) -> Option<(String, String)> {
+        let BackendStatus::Exited(code) = &self.backend.status else {
+            return None;
+        };
+        let exit = language::text(cx, "session.view.exit_code");
+        let code = code.map_or_else(
+            || language::text(cx, "session.view.unknown"),
+            |c| c.to_string(),
+        );
+        let stderr = self
+            .backend
+            .stderr
+            .iter()
+            .rev()
+            .take(STOPPED_CARD_STDERR_LINES)
+            .rev()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some((
+            language::text(cx, "session.view.stopped"),
+            format!("{exit} {code}.\n{stderr}"),
+        ))
+    }
+
     fn render_backend_state(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         // A backend that couldn't start is tried again; one that stopped is
         // restarted on the tab's conversation.
@@ -1129,27 +1252,7 @@ impl SessionView {
                 language::text(cx, "session.view.could_not_start"),
                 error.clone(),
             ),
-            BackendStatus::Exited(code) => {
-                let exit = language::text(cx, "session.view.exit_code");
-                let code = code.map_or_else(
-                    || language::text(cx, "session.view.unknown"),
-                    |c| c.to_string(),
-                );
-                let stderr = self
-                    .backend
-                    .stderr
-                    .iter()
-                    .rev()
-                    .take(12)
-                    .rev()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                (
-                    language::text(cx, "session.view.stopped"),
-                    format!("{exit} {code}.\n{stderr}"),
-                )
-            }
+            BackendStatus::Exited(_) => self.stopped_card_text(cx).expect("the backend is Exited"),
         };
         Some(
             ui::card()
@@ -1389,6 +1492,9 @@ impl SessionView {
                 if let Some(error) = error {
                     column = column.child(notice_card(NoticeLevel::Error, error));
                 }
+                if let Some(hint) = self.balance_hint(ix, cx) {
+                    column = column.child(hint);
+                }
                 if !*streaming && has_text {
                     column = column
                         .group("assistant")
@@ -1433,13 +1539,7 @@ impl SessionView {
                 kind,
                 text,
                 details,
-            } => {
-                let lines = match self.list.prepared(ix) {
-                    Some(Prepared::Lines(lines)) => *lines,
-                    _ => line_count(text),
-                };
-                self.render_custom(ix, kind, text, details, lines, cx)
-            }
+            } => self.render_custom(ix, kind, text, details, cx),
             Item::CommandOutput { command, notices } => {
                 let lines = match self.list.prepared(ix) {
                     Some(Prepared::Lines(lines)) => *lines,
@@ -1447,8 +1547,44 @@ impl SessionView {
                 };
                 self.render_command_output(ix, command, notices, lines, cx)
             }
-            Item::Notice { level, text } => notice_card(*level, text).into_any_element(),
+            Item::Notice { level, text } => match self.balance_hint(ix, cx) {
+                Some(hint) => v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(notice_card(*level, text))
+                    .child(hint)
+                    .into_any_element(),
+                None => notice_card(*level, text).into_any_element(),
+            },
         }
+    }
+
+    /// Under a request that failed with Z.AI's balance error (code 1113),
+    /// what it means in plain words: the endpoint answered, so the key has no
+    /// plan or balance there. Once per failure: an attempt that is retried
+    /// (the next item repeats the error) leaves it to the last word.
+    fn balance_hint(&self, ix: usize, cx: &App) -> Option<Div> {
+        use gentle_core::provider_region::is_balance_error;
+        let items = &self.transcript.items;
+        let failed = match items.get(ix)? {
+            Item::Assistant {
+                error: Some(error), ..
+            } => is_balance_error(error),
+            Item::Notice {
+                level: NoticeLevel::Error,
+                text,
+            } => is_balance_error(text),
+            _ => false,
+        };
+        let retried =
+            matches!(items.get(ix + 1), Some(Item::Notice { text, .. }) if is_balance_error(text));
+        (failed && !retried).then(|| {
+            notice_card(
+                NoticeLevel::Info,
+                &language::text(cx, "session.view.balance_hint"),
+            )
+            .debug_selector(move || format!("balance-hint-{ix}"))
+        })
     }
 
     /// How far answer `ix` has settled: 0 while the agent writes, rising
@@ -1528,6 +1664,13 @@ impl SessionView {
                 h_flex()
                     .id(("thinking", key))
                     .debug_selector(move || format!("thinking-{ix}-{block_ix}"))
+                    .role(Role::Button)
+                    .aria_label(if live {
+                        language::text(cx, "session.view.thinking")
+                    } else {
+                        language::text(cx, "session.view.thought")
+                    })
+                    .aria_expanded(open)
                     .gap_1p5()
                     .cursor_pointer()
                     .text_size(rems(13. / 16.))
@@ -1560,7 +1703,8 @@ impl SessionView {
                         })
                         .xsmall()
                         .text_color(ui::faint()),
-                    ),
+                    )
+                    .test_support(),
             )
             .when(open, |this| {
                 // Trimmed once per change of the item, not per frame.
@@ -1669,20 +1813,26 @@ impl SessionView {
                 ),
             )
             .when(foldable, |this| {
-                this.child(div().pb_1().child(self.fold_toggle(
-                    key,
-                    if open {
-                        language::text(cx, "session.cards.show_less")
-                    } else {
-                        format!(
-                            "{} {}",
-                            lines - SHOWN_LINES,
-                            language::text(cx, "session.cards.more_lines")
+                this.child(
+                    div().pb_1().child(
+                        self.fold_toggle(
+                            key,
+                            if open {
+                                language::text(cx, "session.cards.show_less")
+                            } else {
+                                format!(
+                                    "{} {}",
+                                    lines - SHOWN_LINES,
+                                    language::text(cx, "session.cards.more_lines")
+                                )
+                            },
+                            open,
+                            cx,
                         )
-                    },
-                    open,
-                    cx,
-                )))
+                        .aria_expanded(open)
+                        .test_support(),
+                    ),
+                )
             })
             .into_any_element()
     }
@@ -1789,6 +1939,8 @@ impl SessionView {
                 .map(str::to_string);
             return self
                 .step_line(ix, spec, duration, None, cx)
+                .role(Role::Button)
+                .aria_label(format!("{} {}", spec.title, spec.subject))
                 .cursor_pointer()
                 .rounded_lg()
                 .hover(|s| s.bg(ui::surface_hover()))
@@ -1796,6 +1948,7 @@ impl SessionView {
                     let helper = this.helper_for_run(&agent, prompt.as_deref());
                     this.open_agents(helper, cx);
                 }))
+                .test_support()
                 .into_any_element();
         }
         // A finished tool step shows its quiet line first; a click unfolds
@@ -1805,13 +1958,16 @@ impl SessionView {
         if !step_open {
             return self
                 .step_line(ix, spec, duration, Some((step_key, false)), cx)
+                .test_support()
                 .into_any_element();
         }
         let header = if matches!(item, Item::Shell { .. }) {
             self.card_header(ix, spec, out_key, foldable, cx)
+                .test_support()
                 .into_any_element()
         } else {
             self.step_line(ix, spec, duration, Some((step_key, true)), cx)
+                .test_support()
                 .into_any_element()
         };
         ui::card()
@@ -1970,8 +2126,11 @@ impl SessionView {
             .py_2()
             .gap_2()
             .min_w_0()
-            .when_some(fold, |this, (key, _)| {
-                this.cursor_pointer()
+            .when_some(fold, |this, (key, up)| {
+                this.role(Role::Button)
+                    .aria_label(format!("{} {}", spec.title, spec.subject))
+                    .aria_expanded(up)
+                    .cursor_pointer()
                     .rounded_lg()
                     .hover(|s| s.bg(ui::surface_hover()))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(key, cx)))
@@ -2014,6 +2173,8 @@ impl SessionView {
                     div()
                         .id(path_id)
                         .debug_selector(|| format!("tool-path:{}", spec.subject))
+                        .role(Role::Link)
+                        .aria_label(spec.subject.clone())
                         .max_w_full()
                         .cursor_pointer()
                         .font_family(cx.theme().font_family.clone())
@@ -2149,16 +2310,22 @@ impl SessionView {
                 )))
             })
             .when(more > 0, |this| {
-                this.child(div().pb_1().child(self.fold_toggle(
-                    key,
-                    if open {
-                        language::text(cx, "session.cards.show_less")
-                    } else {
-                        format!("{more} {}", language::text(cx, "session.cards.more_lines"))
-                    },
-                    open,
-                    cx,
-                )))
+                this.child(
+                    div().pb_1().child(
+                        self.fold_toggle(
+                            key,
+                            if open {
+                                language::text(cx, "session.cards.show_less")
+                            } else {
+                                format!("{more} {}", language::text(cx, "session.cards.more_lines"))
+                            },
+                            open,
+                            cx,
+                        )
+                        .aria_expanded(open)
+                        .test_support(),
+                    ),
+                )
             })
     }
 
@@ -2184,19 +2351,23 @@ impl SessionView {
             .pt_1p5()
             .pb_1()
             .when(more > 0, |this| {
-                this.child(self.fold_toggle(
-                    key,
-                    if open {
-                        language::text(cx, "session.view.show_fewer_lines")
-                    } else {
-                        format!(
-                            "{more} {}",
-                            language::text(cx, "session.view.earlier_lines")
-                        )
-                    },
-                    !open,
-                    cx,
-                ))
+                this.child(
+                    self.fold_toggle(
+                        key,
+                        if open {
+                            language::text(cx, "session.view.show_fewer_lines")
+                        } else {
+                            format!(
+                                "{more} {}",
+                                language::text(cx, "session.view.earlier_lines")
+                            )
+                        },
+                        !open,
+                        cx,
+                    )
+                    .aria_expanded(open)
+                    .test_support(),
+                )
             })
             .child(
                 v_flex()
@@ -2240,7 +2411,7 @@ impl SessionView {
                 language::text(cx, "session.cards.more_lines")
             )
         };
-        Some(self.fold_toggle(key, label, open, cx))
+        Some(self.fold_toggle(key, label, open, cx).aria_expanded(open))
     }
 
     /// The row of a skill's expansion in a message you sent: the skill's
@@ -2257,7 +2428,8 @@ impl SessionView {
         let open = self.expanded.contains(&key);
         Some((
             open,
-            self.fold_toggle(key, skill.name.to_string(), open, cx),
+            self.fold_toggle(key, skill.name.to_string(), open, cx)
+                .aria_expanded(open),
         ))
     }
 
@@ -2270,6 +2442,8 @@ impl SessionView {
     ) -> Stateful<Div> {
         h_flex()
             .id(("fold", key))
+            .role(Role::Button)
+            .aria_label(label.clone())
             .gap_1()
             .px_3()
             .py_0p5()
@@ -2316,6 +2490,7 @@ impl SessionView {
                 _ => None,
             })
             .sum();
+        let mut run_label = String::new();
         let parts: Vec<AnyElement> = steps::run_summary(items, run)
             .into_iter()
             .enumerate()
@@ -2323,6 +2498,10 @@ impl SessionView {
                 let icon = kind_icon(kind);
                 let label =
                     language::text(cx, kind.label_key(count)).replace("{}", &count.to_string());
+                if !run_label.is_empty() {
+                    run_label.push_str(", ");
+                }
+                run_label.push_str(&label);
                 let separator =
                     (n > 0).then(|| div().text_color(ui::faint()).child("·").into_any_element());
                 separator.into_iter().chain([h_flex()
@@ -2335,6 +2514,9 @@ impl SessionView {
             .collect();
         h_flex()
             .id(("run", start))
+            .role(Role::Button)
+            .aria_label(run_label)
+            .aria_expanded(open)
             .w_full()
             .px_3()
             .py_2()
@@ -2417,12 +2599,15 @@ impl SessionView {
                     return div().into_any_element();
                 }
                 let element = match group {
-                    Some(GroupRow::Summary) => self.run_line(i, false, cx).into_any_element(),
+                    Some(GroupRow::Summary) => self
+                        .run_line(i, false, cx)
+                        .test_support()
+                        .into_any_element(),
                     // Unfolded: the summary line above the first step.
                     Some(GroupRow::Open) => v_flex()
                         .w_full()
                         .when(!self.step_collapsed(i, item), |d| d.gap(rems(8. / 16.)))
-                        .child(self.run_line(i, true, cx))
+                        .child(self.run_line(i, true, cx).test_support())
                         .child(self.render_item(i, item, narrow, cx))
                         .into_any_element(),
                     _ => self.render_item(i, item, narrow, cx),
@@ -2515,7 +2700,10 @@ impl SessionView {
                     .min_w_0()
                     // The reading width, or the pane's (Configuration ›
                     // Appearance › Conversation width).
-                    .when_some(super::chat_width::cap(760., cx), |d, max| d.max_w(max))
+                    .when_some(
+                        super::chat_width::cap(gentle_core::chat_width::READING_WIDTH, cx),
+                        |d, max| d.max_w(max),
+                    )
                     .map(|d| if narrow { d.px_3() } else { d.px_6() })
                     // The column's top padding before each row.
                     .when(!tight, |d| d.pt(rems(24. / 16.)))
@@ -2547,7 +2735,7 @@ impl Render for SessionView {
         // the composer holds one (see `path_menu`).
         self.ensure_path_files(cx);
         self.watch_surfaces(window, cx);
-        self.step_glide(window);
+        self.step_glide(window, cx);
         // Timed effects (the composer's, answers fading) ask for each next
         // frame only while they play.
         let composing = self.composer_animating();
@@ -2581,7 +2769,7 @@ impl Render for SessionView {
         }
         // Where the task list shows (Configuration › Appearance).
         let todo_look = self.todo_style_now(rem_size, cx);
-        let todo_floats = self.todo_panel_floats(rem_size);
+        let todo_floats = self.todo_panel_floats(rem_size, cx);
         let main = v_flex()
             .relative()
             .flex_1()
@@ -2657,7 +2845,35 @@ impl Render for SessionView {
                         .min_h_0()
                         // A wheel or trackpad scroll takes over from a glide and
                         // shows the rail's thumb.
-                        .on_scroll(cx.listener(|this, _, _, cx| this.on_user_scroll(cx)))
+                        .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                            this.on_user_scroll(cx);
+                            this.page_on_scroll(
+                                event.delta.pixel_delta(window.line_height()).y,
+                                cx,
+                            );
+                        }))
+                        // A plain click on the conversation's text takes the
+                        // keyboard into that text view, where typing goes
+                        // nowhere: it goes back to the composer (or the
+                        // question waiting for an answer). A selection keeps
+                        // it, for the copy that follows. A field, a button or
+                        // a link the click focused keeps its focus: this runs
+                        // last, after theirs, and only undoes a text view's.
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                                let in_text = window
+                                    .context_stack()
+                                    .last()
+                                    .is_some_and(|context| context.contains("TextView"));
+                                if in_text
+                                    && gpui_kit::base::TextSelection::selected_text(window, cx)
+                                        .is_empty()
+                                {
+                                    window.focus(&this.keyboard_target(cx), cx);
+                                }
+                            }),
+                        )
                         // A gutter for the message rail on the left edge.
                         .child(
                             div()
@@ -2674,6 +2890,31 @@ impl Render for SessionView {
                                 ),
                         )
                         .children(self.render_rail(&scroll, cx))
+                        // Outside the list: showing progress must not move its rows.
+                        .children(self.history_status().map(|status| {
+                            h_flex()
+                                .absolute()
+                                .top_2()
+                                .left_4()
+                                .right_4()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .id("history-status")
+                                        .min_w_0()
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(ui::popover_bg())
+                                        .text_color(ui::fg())
+                                        .text_sm()
+                                        .cursor_pointer()
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.history_retry(cx)),
+                                        )
+                                        .child(status),
+                                )
+                        }))
                         // Text fades out as it reaches the composer, after
                         // Tern's, instead of cutting off on a hard edge. As
                         // tall as the column's bottom padding, so the last
@@ -2787,12 +3028,20 @@ impl Render for SessionView {
             // No `occlude()`: a drop anywhere on the tab must still reach it.
             .children(veil.then(|| self.render_drop_veil(cx)));
 
+        // A node, so a dialog's highlighted option, under the focused
+        // session, can claim it (`aria_active_descendant`).
         h_flex()
+            .id("session-view")
+            .role(Role::Group)
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::abort))
             .on_action(cx.listener(Self::on_stop))
             .on_action(cx.listener(Self::toggle_agents))
+            .on_action(cx.listener(Self::on_toggle_voice))
+            .on_action(cx.listener(Self::delete_to_line_start))
+            .on_action(cx.listener(Self::delete_to_line_end))
+            .on_action(cx.listener(Self::clear_composer))
             .capture_action(cx.listener(Self::copy_selection))
             .capture_key_down(cx.listener(Self::on_dialog_key))
             .capture_key_up(cx.listener(Self::on_key_up))
@@ -3505,7 +3754,7 @@ fn user_bubble(
                 this.child(
                     // The row's own padding, undone so its label lines up
                     // with the text.
-                    div().ml(rems(-12. / 16.)).child(row),
+                    div().ml(rems(-12. / 16.)).child(row.test_support()),
                 )
             })
             .when(!images.is_empty() || !files.is_empty(), |this| {
@@ -3552,9 +3801,12 @@ fn user_bubble(
                 )
             })
             // The toggle's own padding, undone so its label lines up with the text.
-            .children(
-                toggle.map(|toggle| div().ml(rems(-12. / 16.)).mt(rems(-4. / 16.)).child(toggle)),
-            )
+            .children(toggle.map(|toggle| {
+                div()
+                    .ml(rems(-12. / 16.))
+                    .mt(rems(-4. / 16.))
+                    .child(toggle.test_support())
+            }))
             .when_some(skill_body, |this, body| {
                 this.child(
                     div()
@@ -3801,6 +4053,8 @@ fn native_code_header(block: &gpui_kit::base::text::CodeBlock, cx: &App) -> Div 
         .child(
             div()
                 .id("copy")
+                .role(Role::Button)
+                .aria_label(language::text(cx, "session.view.copy"))
                 .cursor_pointer()
                 .hover(|s| s.text_color(ui::fg()))
                 .child(language::text(cx, "session.view.copy"))
@@ -3813,7 +4067,8 @@ fn native_code_header(block: &gpui_kit::base::text::CodeBlock, cx: &App) -> Div 
                         )),
                         cx,
                     );
-                }),
+                })
+                .test_support(),
         )
 }
 
@@ -3932,6 +4187,7 @@ fn working_indicator(
         .items_center()
         .child(slots.slot(key, move || {
             h_flex()
+                .debug_selector(|| "working-indicator".into())
                 .gap_2()
                 .items_center()
                 .child(ui::pulse(
@@ -4717,7 +4973,8 @@ mod tests {
                 let mut view =
                     super::SessionView::new(std::env::temp_dir(), None, window, cx, false);
                 view.backend.started = true;
-                view.activity.queued = 2;
+                view.activity.queue =
+                    gentle_core::message_queue::parse(&serde_json::json!({"steering": ["a", "b"]}));
                 view.extension
                     .widgets
                     .insert("lint".into(), vec!["ok".into()]);

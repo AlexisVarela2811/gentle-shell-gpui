@@ -1,0 +1,26 @@
+{
+  "name": "Rainy Window",
+  "bg": "#0a0f18",
+  "text": "#eef2f7",
+  "accent": "#ffb469",
+  "background": {
+    "sky": ["#0a1120", "#121c30", "#241f33", "#120f18"],
+    "veil": 0.35,
+    "layers": [
+      { "type": "gradient", "kind": "radial", "colors": ["#5a3a34", "#241d30", "#000000"], "center": [0.2, 0.78], "radius": 0.9, "blend": "screen" },
+      { "type": "gradient", "kind": "radial", "colors": ["#1d4a63", "#13203a", "#000000"], "center": [0.86, 0.6], "radius": 0.8, "blend": "screen" },
+      { "type": "shader", "shader": "bokeh", "blend": "screen", "depth": 0.5,
+        "params": { "street": 0.7, "amount": 0.7, "size": 0.9 } },
+      { "type": "particles", "shape": "dot", "count": 260, "size": [2, 6], "speed": 0, "softness": 0.3, "twinkle": 0.25,
+        "alpha": [0.5, 1], "area": [0, 0.44, 1, 0.3], "feather": 0.08, "blend": "add", "depth": 0.4,
+        "colors": ["#ffd59a", "#ffb35c", "#fff1d6", "#8fd0ff", "#ff7a5c"], "seed": 21 },
+      { "type": "particles", "shape": "dot", "count": 26, "size": [5, 11], "speed": [14, 40], "direction": [1, 0], "softness": 0.3,
+        "alpha": [0.7, 1], "area": [0, 0.72, 1, 0.035], "blend": "add", "colors": ["#ff3b30", "#ff5a48"], "seed": 3 },
+      { "type": "particles", "shape": "dot", "count": 26, "size": [6, 13], "speed": [16, 46], "direction": [-1, 0], "softness": 0.3,
+        "alpha": [0.7, 1], "area": [0, 0.765, 1, 0.035], "blend": "add", "colors": ["#fff4dc", "#ffe7bd"], "seed": 8 },
+      { "type": "shader", "shader": "rain-glass",
+        "params": { "amount": 0.75, "speed": 0.5, "mist": 0.7, "bend": 1.0, "fog": "#9db2cc" } }
+    ],
+    "post": { "bloom": 0.35, "threshold": 0.7, "vignette": 0.4, "grain": 0.04, "contrast": 1.05 }
+  }
+}

@@ -189,6 +189,7 @@ fn step_row(step: Step) -> AnyElement {
             .map(|n| figure(format!("{sign}{n}"), color))
     };
     h_flex()
+        .debug_selector(|| "todo-board-step".into())
         .h(px16(ROW))
         .gap_2()
         .items_center()
@@ -259,7 +260,7 @@ impl SessionView {
 
     /// The task at work (or what the run is doing), the turn's clock, the
     /// helpers' marks and the fold.
-    fn board_header(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn board_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tasks = &self.todo.tasks;
         let progress = Progress::of(tasks);
         let busy = self.busy();
@@ -305,6 +306,9 @@ impl SessionView {
         h_flex()
             .id("todo-board-head")
             .debug_selector(|| "todo-board-head".into())
+            .role(Role::Button)
+            .aria_label(language::text(cx, fold_key))
+            .aria_expanded(!folded)
             .px_3()
             .py_2()
             .gap_2()
@@ -349,11 +353,11 @@ impl SessionView {
                         std::f32::consts::PI
                     })),
             )
+            .test_support()
     }
 
-    /// The sections: To-dos beside Activity, then Agents beside Background
-    /// and the files, where the composer is wide enough and both sides have
-    /// something; one column otherwise. Space parts them, not lines.
+    /// To-dos and Agents stack independently of Activity, Background and Files
+    /// when both columns fit and have content; otherwise use reading order.
     fn board_body(&self, rem_size: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let todos = self.board_todos(cx);
         let activity = self.board_activity(cx);
@@ -366,37 +370,13 @@ impl SessionView {
         let split = two
             && (todos.is_some() || agents.is_some())
             && (activity.is_some() || jobs.is_some() || files.is_some());
-        let half = |sections: Vec<AnyElement>| {
-            v_flex()
-                .flex_1()
-                .flex_basis(relative(0.))
-                .min_w_0()
-                .gap_3()
-                .children(sections)
-        };
         let content = if split {
-            let mut right_low: Vec<AnyElement> = jobs.into_iter().collect();
-            right_low.extend(files);
-            let rows = [
-                (
-                    todos.into_iter().collect::<Vec<_>>(),
-                    activity.into_iter().collect(),
-                ),
-                (agents.into_iter().collect(), right_low),
-            ];
-            v_flex().gap_3().children(
-                rows.into_iter()
-                    .filter(|(left, right): &(Vec<AnyElement>, Vec<AnyElement>)| {
-                        !left.is_empty() || !right.is_empty()
-                    })
-                    .map(|(left, right)| {
-                        h_flex()
-                            .items_start()
-                            .gap_6()
-                            .child(half(left))
-                            .child(half(right))
-                    }),
-            )
+            let column = || v_flex().flex_1().flex_basis(relative(0.)).min_w_0().gap_3();
+            h_flex()
+                .items_start()
+                .gap_6()
+                .child(column().children(todos).children(agents))
+                .child(column().children(activity).children(jobs).children(files))
         } else {
             v_flex().gap_3().children(
                 todos
@@ -434,6 +414,9 @@ impl SessionView {
             .child(
                 h_flex()
                     .id(SharedString::from(format!("todo-board-section-{bit}")))
+                    .role(Role::Button)
+                    .aria_label(name.clone())
+                    .aria_expanded(!shut)
                     .h(px16(20.))
                     .gap_1p5()
                     .items_center()
@@ -452,7 +435,8 @@ impl SessionView {
                                 .xsmall()
                                 .text_color(ui::faint()),
                         )
-                    }),
+                    })
+                    .test_support(),
             )
             .when(!shut, |d| d.children(rows))
             .into_any_element()
@@ -713,7 +697,7 @@ impl SessionView {
     /// How many files the working tree changed and by how much, as one
     /// quiet line; a click opens the review.
     fn board_files(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let files = &self.git.snapshot.as_ref()?.files;
+        let files = &self.git.snapshot()?.files;
         if files.is_empty() {
             return None;
         }
@@ -737,6 +721,8 @@ impl SessionView {
             h_flex()
                 .id("todo-board-files")
                 .debug_selector(|| "todo-board-files".into())
+                .role(Role::Button)
+                .aria_label(tip.clone())
                 .group("todo-board-files")
                 .h(px16(20.))
                 .gap_1p5()
@@ -762,6 +748,7 @@ impl SessionView {
                         .group_hover("todo-board-files", |s| s.text_color(ui::muted()))
                         .child(Icon::new(IconName::ChevronRight).xsmall()),
                 )
+                .test_support()
                 .into_any_element(),
         )
     }

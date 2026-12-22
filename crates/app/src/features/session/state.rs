@@ -12,7 +12,7 @@ use pi_rpc::{PiProcess, Response, UiAnswer, UiMethod};
 use serde_json::Value;
 
 use super::view;
-use crate::features::git::GitSnapshot;
+use crate::features::git::Observation;
 use gentle_core::tools::TodoTask;
 
 /// Thinking levels a reasoning model has before the backend lists its own
@@ -129,6 +129,9 @@ pub(super) struct Backend {
     pub(super) pending_prompt: Option<String>,
     /// Resumed once the backend is up (a session opened from another project).
     pub(super) pending_session: Option<PathBuf>,
+    /// The file the current start is resuming, kept after `pending_session` is
+    /// taken until the launch succeeds (`session_file` takes over) or fails.
+    pub(super) launching_session: Option<PathBuf>,
     /// A new Gentle Shell was installed mid-turn: restart on it once idle.
     pub(super) restart_pending: bool,
     /// How far its last start got, for the diagnostics.
@@ -163,6 +166,9 @@ pub(super) struct Preloaded {
     /// file seeded is not the backend's.
     pub(super) history: gentle_core::prompt_history::PromptHistory,
     pub(super) todo: Vec<TodoTask>,
+    /// The prompt history as the file left it: one that changed since (a
+    /// prompt sent meanwhile) is not put back.
+    pub(super) seeded: gentle_core::prompt_history::PromptHistory,
 }
 
 impl Backend {
@@ -175,6 +181,7 @@ impl Backend {
             stderr: VecDeque::new(),
             pending_prompt: prompt,
             pending_session: None,
+            launching_session: None,
             restart_pending: false,
             startup: Default::default(),
             preload: Preload::Off,
@@ -195,6 +202,8 @@ pub(super) struct ModelInfo {
     pub(super) reasoning: bool,
     /// `input` lists `"image"` (assumed when Pi does not say).
     pub(super) images: bool,
+    /// `$input/$output` per million tokens; `None` without a price.
+    pub(super) price: Option<String>,
 }
 
 impl ModelInfo {
@@ -212,6 +221,12 @@ impl ModelInfo {
             images: value["input"]
                 .as_array()
                 .is_none_or(|input| input.iter().any(|kind| kind == "image")),
+            price: value["cost"]["input"].as_f64().and_then(|input| {
+                gentle_core::profiles::format_model_price(
+                    input,
+                    value["cost"]["output"].as_f64().unwrap_or(0.),
+                )
+            }),
         })
     }
 }
@@ -372,7 +387,11 @@ pub(super) struct ExtensionUi {
 #[derive(Default)]
 pub(super) struct TurnActivity {
     pub(super) phase: Option<&'static str>,
-    pub(super) queued: usize,
+    /// Messages waiting behind the turn (`queue_update`), in delivery order.
+    pub(super) queue: Vec<gentle_core::message_queue::QueuedMessage>,
+    /// The backend an edit of a queued message waits on for `clear_queue`
+    /// (see `SessionView::edit_waiting`).
+    pub(super) editing: Option<WeakLink>,
     pub(super) jobs: Vec<gentle_core::gentle_state::Job>,
     /// `bash_background`/`monitor` commands by tool call, to label their jobs.
     pub(super) job_commands: HashMap<String, String>,
@@ -485,15 +504,19 @@ impl TodoIsland {
 /// The working tree's state and the pacing of its refreshes.
 #[derive(Default)]
 pub(super) struct GitStatus {
-    pub(super) snapshot: Option<GitSnapshot>,
-    /// Shortened path of the repository when the session folder sits inside a larger one.
-    pub(super) repository: Option<String>,
+    pub(super) observed: Option<Observation>,
+    /// Also advances on failure, even when the previous dirty result stays visible.
+    pub(super) latest_scan: Option<Instant>,
     /// When the working tree was last refreshed.
     pub(super) at: Option<Instant>,
-    /// Bumped per refresh; a deferred refresh runs only if none ran since.
+    /// Bumped per refresh request.
     pub(super) seq: u64,
-    /// A deferred refresh is waiting.
-    pub(super) scheduled: bool,
+    /// Even a later ordinary refresh must see the last requested edit.
+    pub(super) required_after: Option<Instant>,
+    /// Only a published result supersedes earlier reads, not a pending request.
+    pub(super) applied_seq: u64,
+    /// While a timer is pending, the refresh sequence at the latest edit.
+    pub(super) scheduled: Option<u64>,
 }
 
 /// Gentle Desktop's RPC channel (`gentle-shell.desktop-rpc/v1`) in one tab.
@@ -527,6 +550,8 @@ pub(in crate::features::session) mod desktop {
     pub(in crate::features::session) mod reads;
     pub(in crate::features::session) mod review;
     pub(in crate::features::session) mod sections;
+    /// Voice dictation, in `state/desktop/voice.rs`.
+    pub(in crate::features::session) mod voice;
 
     /// A request the tab must hand to its backend, with the generation of the
     /// pending timeout that guards it: a timer only expires its own generation.
@@ -708,6 +733,8 @@ pub(in crate::features::session) mod desktop {
         output: output::Output,
         /// The review-mode switch (`get_review_mode`/`set_review_mode`).
         review: review::Review,
+        /// The composer's voice dictation (`voice_*` and `voice_update`).
+        voice: voice::Voice,
     }
 
     impl Default for Desktop {
@@ -738,6 +765,7 @@ pub(in crate::features::session) mod desktop {
                 snapshot_sections: false,
                 output: output::Output::default(),
                 review: review::Review::default(),
+                voice: voice::Voice::default(),
             }
         }
 
@@ -764,6 +792,7 @@ pub(in crate::features::session) mod desktop {
             self.snapshot_sections = false;
             self.output.reset();
             self.review.reset();
+            self.voice.reset();
         }
 
         /// The backend is ready and Pi listed (or did not list) the extension's
@@ -842,6 +871,7 @@ pub(in crate::features::session) mod desktop {
                             self.sections.set_capabilities(&capabilities);
                             self.output.set_capabilities(capabilities.clone());
                             self.review.set_capabilities(capabilities.clone());
+                            self.voice.set_capabilities(capabilities.clone());
                             self.design.set_capabilities(capabilities);
                             Applied {
                                 sends: self.issue(DesktopMethod::GetSnapshot, Step::Snapshot),
@@ -878,9 +908,9 @@ pub(in crate::features::session) mod desktop {
                         Err(error) => self.unavailable(Report::Snapshot(error)),
                     },
                     // The permission, supervision, subscription, design,
-                    // config, review, changes and output (job output,
-                    // subagent thread) methods are served by their own
-                    // slices; this channel only probes and sequences.
+                    // config, review, changes, output (job output,
+                    // subagent thread) and voice methods are served by their
+                    // own slices; this channel only probes and sequences.
                     Some(DesktopMethod::GetPermissionMode)
                     | Some(DesktopMethod::SetPermissionMode)
                     | Some(DesktopMethod::ListSubagents)
@@ -912,7 +942,12 @@ pub(in crate::features::session) mod desktop {
                     | Some(DesktopMethod::GetAuthStatus)
                     | Some(DesktopMethod::ReloadCredentials)
                     | Some(DesktopMethod::GetTelemetry)
-                    | Some(DesktopMethod::SetTelemetry) => Applied::default(),
+                    | Some(DesktopMethod::SetTelemetry)
+                    | Some(DesktopMethod::VoiceStatus)
+                    | Some(DesktopMethod::VoiceInstall)
+                    | Some(DesktopMethod::VoiceStart)
+                    | Some(DesktopMethod::VoiceStop)
+                    | Some(DesktopMethod::VoiceCancel) => Applied::default(),
                     None => Applied::default(),
                 },
                 Ok(Some(DesktopRecord::Event(event))) => {
@@ -1623,6 +1658,81 @@ pub(in crate::features::session) mod desktop {
             self.review.outer(&mut self.session, generation, handled)
         }
 
+        /// The dictation state, as the composer's mic reads it.
+        pub(in crate::features::session) fn voice(&self) -> &voice::Voice {
+            &self.voice
+        }
+
+        /// The mic toggle: start, stop, or the install confirmation.
+        pub(in crate::features::session) fn voice_toggle(&mut self) -> bool {
+            self.voice.toggle()
+        }
+
+        /// The human approved the install confirmation.
+        pub(in crate::features::session) fn voice_confirm_install(&mut self) -> bool {
+            self.voice.confirm_install()
+        }
+
+        /// The human declined the install confirmation.
+        pub(in crate::features::session) fn voice_dismiss_install(&mut self) {
+            self.voice.dismiss_install();
+        }
+
+        /// Esc while the mic is opening or open: discard the audio.
+        pub(in crate::features::session) fn voice_cancel(&mut self) -> bool {
+            self.voice.cancel()
+        }
+
+        /// A send while the mic is opening or open: cut the transcription.
+        pub(in crate::features::session) fn voice_stop(&mut self) -> bool {
+            self.voice.stop()
+        }
+
+        /// Send what the voice slice owes once the probe has landed, no
+        /// resync is owed and no other request is in flight.
+        pub(in crate::features::session) fn voice_pump(&mut self) -> voice::Applied {
+            if self.step != Step::Ready || self.pending_resync {
+                return voice::Applied::default();
+            }
+            self.voice.pump(&mut self.session)
+        }
+
+        /// [`Self::voice_apply_decoded`] for the raw request.
+        #[cfg(test)]
+        pub(in crate::features::session) fn voice_apply(
+            &mut self,
+            request: &UiRequest,
+        ) -> voice::Applied {
+            self.voice_apply_decoded(pi_rpc::desktop_rpc::decode_widget(request))
+        }
+
+        /// One incoming UI request for the voice slice.
+        /// `decoded` is the request's [`pi_rpc::desktop_rpc::decode_widget`]
+        /// result, so the record is not decoded again.
+        pub(in crate::features::session) fn voice_apply_decoded(
+            &mut self,
+            decoded: Result<Option<DesktopRecord>, DesktopRpcError>,
+        ) -> voice::Applied {
+            self.voice.apply_decoded(&mut self.session, decoded)
+        }
+
+        /// The pending timeout for a voice request.
+        pub(in crate::features::session) fn voice_expire(
+            &mut self,
+            generation: u64,
+        ) -> voice::Applied {
+            self.voice.expire(&mut self.session, generation)
+        }
+
+        /// Pi answered the outer prompt of a voice request.
+        pub(in crate::features::session) fn voice_outer(
+            &mut self,
+            generation: u64,
+            handled: bool,
+        ) -> voice::Applied {
+            self.voice.outer(&mut self.session, generation, handled)
+        }
+
         /// Stop asking this backend and say why once: the channel is unusable
         /// here until the backend is replaced.
         fn unavailable(&mut self, report: Report) -> Applied {
@@ -1646,6 +1756,7 @@ pub(in crate::features::session) mod desktop {
             self.design.rearm();
             self.config.rearm();
             self.review.rearm();
+            self.voice.rearm();
             if self.session.pending().is_some() {
                 // A request is in flight. A channel probe or resync already
                 // covers the gap; a permission request owes one resync once it
