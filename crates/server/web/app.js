@@ -234,6 +234,12 @@ function openEvents() {
             listedAgents.add(agent);
             pendingWorkspaceAgents.delete(agent);
           }
+          // A machine lists a session before it answers its open: one that a
+          // later complete list leaves out was closed.
+          if (!sessionsKnown(machine, false)) continue;
+          for (const [agent, pending] of pendingWorkspaceAgents) {
+            if (pending.machine === machine.id) pendingWorkspaceAgents.delete(agent);
+          }
         }
         state.machines = list;
         workspaceCreationHost = list.find((m) => m?.host === true && m.status === 'connected') || null;
@@ -2378,7 +2384,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     sending: false,
     reloading: false, // `/reload` is restarting its agent
     switching: false, // `/resume` asked for another conversation
-    replaced: false, // and the one on screen may not be the session's any more
+    replaced: null, // and the one on screen may not be the session's any more: 'waiting' for its snapshot, or 'loaded' and not drawn yet
     refusals: 0, // the host refused the stream this many times in a row
     gone: false, // and lists no such session
     asked: null, // the questions as last drawn
@@ -2397,7 +2403,11 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     fetchImage: async (ref) => (await command({ type: 'get_image', ref }))?.data,
     surfaceCtx: (snap) => ({
       ui,
-      send: (changes, summary, spec) => command({ type: 'prompt', message: eventMessage(snap, changes, summary, spec) }),
+      send: async (changes, summary, spec) => {
+        // The surface on screen may be another conversation's by now.
+        if (c.switching || c.replaced) throw new Error(ui('switching'));
+        return command({ type: 'prompt', message: eventMessage(snap, changes, summary, spec) });
+      },
       expand: (title, build) => openSheet(title, build(), { full: true }),
     }),
   };
@@ -2652,6 +2662,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
       }
     }
     c.dirty.clear();
+    if (c.replaced === 'loaded') c.replaced = null;
     groupTools();
     drawChrome();
   }
@@ -2927,9 +2938,9 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     let cursor = null;
     const entries = [];
     // Only a fresh snapshot shows the conversation the session has now, and
-    // nothing is sent to it before.
+    // nothing is sent to it before it is drawn.
     const replaced = () => {
-      c.replaced = true;
+      c.replaced = 'waiting';
       live.reopen();
     };
 
@@ -3431,7 +3442,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     `api/session?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}`,
     {
       snapshot(snap) {
-        c.replaced = false;
+        if (c.replaced) c.replaced = 'loaded';
         loadSnapshot(snap);
         schedule();
         refreshAll();
@@ -3452,7 +3463,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
         if (c.reloading) return;
         c.ended = data?.reason || true;
         c.working = false;
-        c.replaced = false;
+        c.replaced = null;
         live.close();
         c.linked = true;
         showBanner();
@@ -3469,11 +3480,6 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     (up, refusals) => {
       c.linked = up;
       c.refusals = refusals;
-      // Refused, no snapshot is on its way; a dropped one the browser retries.
-      if (refusals && c.replaced) {
-        c.replaced = false;
-        drawChrome();
-      }
       showBanner();
       checkGone();
     },
@@ -3487,6 +3493,7 @@ export function conversation(machineId, sessionId, { backHref = '#/', backLabel 
     if (session || (machine && machine.status !== 'connected')) return;
     live.close();
     c.linked = true;
+    c.replaced = null;
     showBanner();
     if (c.loaded) {
       c.ended = true;

@@ -5129,32 +5129,29 @@ fn phone_access_says_when_the_restarted_agent_does_not_start() {
     assert_eq!(detached["reason"], "the session's agent restarted");
 }
 
-/// A machine whose server doesn't say it knows `ifIdle` would restart a
-/// working session: it is never asked, and the phone is told to update it.
-#[test]
-fn phone_access_never_asks_an_older_server_to_restart() {
-    let scratch = Scratch::new("webold");
+/// The phone's `/reload` of the one session, idle, of a machine reached over
+/// ssh whose server's `hello` adds `says` and which runs `restarts`, a shell
+/// command, when asked to restart it (its request in `$line`, its id in `$id`).
+fn restart_over_ssh(scratch: &Scratch, says: &str, restarts: &str) -> (u16, Value) {
     let bin = scratch.0.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::os::unix::fs::symlink(SERVER, bin.join("gentle-shell-server")).unwrap();
-    let log = bin.join("restarts.log");
     let ssh = bin.join("ssh");
     std::fs::write(
         &ssh,
         format!(
             r#"#!/bin/sh
 while read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   case "$line" in
-    *'"type":"hello"'*) printf '%s\n' '{{"type":"hello","version":1,"closeUndo":true}}' ;;
+    *'"type":"hello"'*) printf '%s\n' '{{"type":"hello","version":1,{says}}}' ;;
     *'"type":"list"'*) printf '%s\n' '{{"type":"sessions","sessions":[{{"id":"s1","title":"Old","cwd":"/work","state":"idle"}}]}}' ;;
     *'"type":"attach"'*) printf '%s\n' '{{"type":"snapshot","session":"s1","messages":[],"state":{{"sessionFile":"/s.jsonl"}},"questions":[]}}' ;;
-    *'"type":"restart"'*)
-      echo "$line" >> '{}'
-      printf '%s\n' '{{"type":"detached","session":"s1","reason":"restarted"}}' ;;
+    *'"type":"browse"'*) printf '{{"type":"folder","id":"%s","path":"/","entries":[]}}\n' "$id" ;;
+    *'"type":"restart"'*) {restarts} ;;
   esac
 done
-"#,
-            log.display()
+"#
         ),
     )
     .unwrap();
@@ -5171,14 +5168,42 @@ done
         std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let old = json!({"name": "old", "host": "me@old", "port": 22, "fingerprint": "ssh://me@old"});
-    let (_client, port, prefix) = phone_host(&scratch, &[old], |start| {
+    let (_client, port, prefix) = phone_host(scratch, &[old], |start| {
         start.env("PATH", &path).env("SHELL", &shell);
     });
     let port = (port, prefix.as_str());
     listed_idle(port, 1);
     let body = json!({"machine": "ssh://me@old", "session": "s1"});
+    http(port, "POST", "/api/restart", None, Some(&body))
+}
+
+/// Another client closes the session just before its restart: that `detached`
+/// is not the restart's, whose refusal is what the phone is told.
+#[test]
+fn phone_access_does_not_take_a_close_for_the_restart() {
+    let scratch = Scratch::new("webclosed");
     assert_eq!(
-        http(port, "POST", "/api/restart", None, Some(&body)),
+        restart_over_ssh(
+            &scratch,
+            r#""restartIfIdle":true"#,
+            r#"printf '{"type":"detached","session":"s1","reason":"closed"}\n{"type":"error","message":"there is no such session","session":"s1","id":"%s"}\n' "$id""#,
+        ),
+        (200, json!({"error": "there is no such session"}))
+    );
+}
+
+/// A machine whose server doesn't say it knows `ifIdle` would restart a
+/// working session: it is never asked, and the phone is told to update it.
+#[test]
+fn phone_access_never_asks_an_older_server_to_restart() {
+    let scratch = Scratch::new("webold");
+    let log = scratch.0.join("restarts.log");
+    assert_eq!(
+        restart_over_ssh(
+            &scratch,
+            r#""closeUndo":true"#,
+            &format!("echo \"$line\" >> '{}'", log.display()),
+        ),
         (
             501,
             json!({"error": "that machine's server is too old to restart a session only while it is idle; update it"})
