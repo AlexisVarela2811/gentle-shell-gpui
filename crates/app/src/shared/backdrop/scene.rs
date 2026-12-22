@@ -666,13 +666,14 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
             // A still scene shows a moment into it, not its empty start.
             time = 20.;
         }
+        let mut early = false;
         if let Some(clock) = &setup.clock {
             // The window shows the picture as it is, and this a frame and a
             // half behind when it moves between frames ([`Scene::tweened`]):
             // it is drawn for when it will be seen.
             let tween = shared.tween.lock().unwrap().is_some();
-            ahead = moving && shared.latest.lock().unwrap().ticking(tween);
-            let behind = if ahead {
+            early = moving && shared.latest.lock().unwrap().ticking(tween);
+            let behind = if early {
                 previous * 3 / 2
             } else {
                 Duration::ZERO
@@ -689,6 +690,7 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
                     super::report(&setup.theme, super::Part::Scene, None);
                 }
                 drawn = Some(size);
+                ahead = early;
                 // Effects render no finer than the window shows the picture.
                 let shown = match (image, setup.image) {
                     (Some(rect), Some(((natural, _), _))) => rect[2] / natural,

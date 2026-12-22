@@ -629,9 +629,13 @@ impl Gpu {
         }
     }
 
+    fn gone(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
+
     /// What went wrong since it was last asked.
     fn trouble(&self) -> Option<String> {
-        if self.lost.load(Ordering::Relaxed) {
+        if self.gone() {
             return Some("the GPU went away".into());
         }
         self.error.lock().unwrap().take()
@@ -1125,7 +1129,7 @@ impl Stage {
             return Ok(());
         }
         // The first frame also waits for the driver to finish the pipelines.
-        self.draw(TRIAL, &moment, None)?;
+        self.trial(&moment, None)?;
         if self.trial(&moment, None)? > TRIAL_LIMIT {
             let mut kept = Vec::new();
             for (i, name) in names.iter().enumerate() {
@@ -1149,14 +1153,20 @@ impl Stage {
 
     /// How long a tiny frame takes with every shader in it drawn, also those
     /// that are kept from then on: the quickest of [`TRIES`], or the first
-    /// that is quick enough.
+    /// that is quick enough. One the GPU doesn't finish in time is too slow,
+    /// and isn't tried again behind itself.
     fn trial(&mut self, moment: &Moment, only: Option<usize>) -> Result<Duration, String> {
-        let mut best = Duration::MAX;
+        let mut best = TIMEOUT;
         for _ in 0..TRIES {
             if let Some(targets) = &mut self.targets {
                 targets.kept = false;
             }
-            best = best.min(self.draw(TRIAL, moment, only)?.gpu);
+            let started = Instant::now();
+            match self.draw(TRIAL, moment, only) {
+                Ok(drawn) => best = best.min(drawn.gpu),
+                Err(_) if started.elapsed() >= TIMEOUT && !self.gpu.gone() => break,
+                Err(error) => return Err(error),
+            }
             if best <= TRIAL_LIMIT {
                 break;
             }
