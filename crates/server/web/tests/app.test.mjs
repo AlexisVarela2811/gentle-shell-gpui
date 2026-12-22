@@ -2957,7 +2957,7 @@ test('two agents opened before the next machine list both remain openable until 
   assert.deepEqual(hrefs(), expected, 'both provisional rows survive an Open and Back');
   const first = { id: 'first / agent', cwd: saved.root, title: 'First agent', state: 'idle' };
   const second = { id: 'second / agent', cwd: saved.root, title: 'Second agent', state: 'idle' };
-  feed([second]);
+  sources[0].fire('machines', [studio([second], { sessionsKnown: false })]);
   assert.deepEqual(hrefs(), expected, 'acknowledging one open does not discard the other');
   assert.equal(currentAgent(root)?.getAttribute('href'), firstHref);
   feed([first, second]);
@@ -2991,6 +2991,28 @@ test('an open answered after the machine listed and dropped its session leaves n
   finish(answer({ session: 'brief' }));
   await opening;
   await nextTurn();
+  assert.deepEqual(agentLinks(root), []);
+  assert.match(root.textContent, /No agents yet/);
+  assert.equal(location.hash, workspace);
+});
+
+test('a provisional agent no feed ever lists goes with the first complete feed after its open', async (t) => {
+  const saved = { name: 'JefCom', root: '/fixture/jefcom', color: 'teal' };
+  const { root, sources, go, follow } = await phoneViews(t, 'en-IE-x-never-listed', (path) =>
+    answer(path === 'api/workspaces' ? { workspaces: [saved] } : { session: 'brief' }));
+  const feed = (sessionsKnown) => sources[0].fire('machines', [studio([], { sessionsKnown })]);
+  feed(true);
+  go('#/spaces');
+  await nextTurn();
+  await follow(workspaceLink(root, saved.name));
+  await nextTurn();
+  const workspace = location.hash;
+  await chooseWorkspaceAgent(root);
+  await nextTurn();
+  assert.equal(agentLinks(root).length, 1, 'the feed read before the answer does not drop it');
+  feed(false);
+  assert.equal(agentLinks(root).length, 1, 'nor one that does not know the sessions yet');
+  feed(true);
   assert.deepEqual(agentLinks(root), []);
   assert.match(root.textContent, /No agents yet/);
   assert.equal(location.hash, workspace);
@@ -3401,7 +3423,7 @@ test('rename distinguishes invalid names, conflicts, unavailable Desktop and unk
   for (const [i, message] of [
     'Enter a valid workspace name.',
     'That name is already in use or the workspace has changed.',
-    'Rename is unavailable without the live Desktop.',
+    'Couldn’t rename it. Check that the host is connected and, if it has the desktop app, that the app is open.',
     'Rename could not be confirmed. Go back to Spaces to check the name before trying again.',
   ].entries()) {
     await form.fire('submit', { preventDefault() {} });
@@ -4286,7 +4308,7 @@ test('after a switch whose answer is lost, the conversation marked before can be
   assert.equal(env.streams().length, 3, 'a fresh stream');
 });
 
-test('from a switch until its conversation shows nothing typed is sent; a refusal, or a stream refused or over, ends the wait', async (t) => {
+test('from a switch until its conversation shows nothing typed is sent, however often its stream is refused; a refused switch, or a stream that is over, ends the wait', async (t) => {
   let finish;
   const env = await slashOf(t, { desktop: (method) => (method === 'list_sessions'
     ? listing(past('b'))
@@ -4328,7 +4350,9 @@ test('from a switch until its conversation shows nothing typed is sent; a refusa
   env.streams().at(-1).readyState = 2;
   env.streams().at(-1).fire('error', {});
   await settle();
-  assert.equal(await sends('its stream was refused'), true);
+  assert.equal(await sends('its stream was refused'), false, 'the stream tries again by itself');
+  await env.says('talk b, back');
+  assert.equal(await sends('it shows after the refusal'), true);
 
   await pick();
   finish.resolve(changed);
@@ -4336,6 +4360,85 @@ test('from a switch until its conversation shows nothing typed is sent; a refusa
   env.streams().at(-1).fire('ended', { reason: 'the machine stopped' });
   await settle();
   assert.equal(classed(env.root, 'ended')[0].hidden, false, 'over, not waiting');
+});
+
+// Pick the one conversation `/resume` lists, and let the switch end.
+async function switched(env) {
+  await env.submit('/resume');
+  await byTag(sheetBodyOf(env), 'BUTTON').find((b) => hasClass(b, 'opt')).click();
+  await settle();
+}
+const switching = (method, params) => (method === 'list_sessions' ? listing(past('b')) : { ok: true, data: { id: params.id, changed: true } });
+
+test('the wait for a switched conversation ends when it is drawn, not when it arrives nor by an earlier frame', async (t) => {
+  const env = await slashOf(t, { desktop: switching });
+  await switched(env);
+  const frames = [];
+  globalThis.requestAnimationFrame = (fn) => frames.push(fn);
+  const draw = () => frames.splice(0).forEach((fn) => fn());
+  const sends = async (text) => {
+    env.sent.length = 0;
+    await env.submit(text);
+    return env.sent.length > 0;
+  };
+  env.streams().at(-1).fire('record', { type: 'agent_start' });
+  env.streams().at(-1).fire('record', { type: 'agent_settled' });
+  assert.equal(frames.length, 1);
+  draw();
+  assert.equal(await sends('after an unrelated frame'), false);
+  await env.says('talk b');
+  assert.doesNotMatch(env.transcript(), /talk b/);
+  assert.equal(await sends('before it is drawn'), false);
+  draw();
+  assert.match(env.transcript(), /talk b/);
+  assert.equal(await sends('once it is drawn'), true);
+});
+
+test('a switched session whose stream is refused until its machine no longer lists it is over, not waiting', async (t) => {
+  const env = await slashOf(t, { desktop: switching });
+  await switched(env);
+  const refuse = () => {
+    env.streams().at(-1).readyState = 2;
+    env.streams().at(-1).fire('error', {});
+  };
+  for (let i = 0; i < 3; i++) refuse();
+  const composer = classed(env.root, 'composer')[0];
+  assert.equal(Boolean(composer.hidden), false, 'still listed: it goes on trying');
+  app.state.machines = [studio([], { sessionsKnown: true })];
+  refuse();
+  assert.equal(composer.hidden, true);
+  assert.equal(classed(env.root, 'ended')[0].hidden, false);
+});
+
+test('a form is not sent while the conversation changes, says why, and can be sent once it shows', async (t) => {
+  let finish;
+  const env = await slashOf(t, { desktop: (method) => (method === 'list_sessions'
+    ? listing(past('b')) : new Promise((resolve) => { finish = resolve; })) });
+  const show = async () => {
+    env.streams().at(-1).fire('snapshot', { messages: [
+      { role: 'assistant', content: [{ type: 'toolCall', id: 'g1', name: 'gentle_ui', arguments: {} }] },
+      { role: 'toolResult', toolCallId: 'g1', content: 'drawn', details: { id: 'f', version: 1, kind: 'form', spec: { fields: [{ id: 'name', label: 'Name', default: 'Ana' }] } } },
+    ], state: {}, questions: [] });
+    await settle();
+  };
+  await show();
+  const submit = async () => {
+    env.sent.length = 0;
+    const form = classed(env.root, 'gform')[0];
+    await form.fire('submit');
+    await settle();
+    return [env.sent.length, textOf(classed(form, 'err')[0]), textOf(byTag(form, 'BUTTON').at(-1))];
+  };
+  const refused = [0, 'This session is changing its conversation. Try again once it shows.', 'Submit'];
+  await env.submit('/resume');
+  byTag(sheetBodyOf(env), 'BUTTON').find((b) => hasClass(b, 'opt')).click();
+  await settle();
+  assert.deepEqual(await submit(), refused, 'while it switches');
+  finish({ ok: true, data: { id: 'b', changed: true } });
+  await settle();
+  assert.deepEqual(await submit(), refused, 'before it shows');
+  await show();
+  assert.deepEqual(await submit(), [1, '', 'Submitted']);
 });
 
 test('/resume says in the sheet why there is nothing to resume or why a switch did not happen', async (t) => {

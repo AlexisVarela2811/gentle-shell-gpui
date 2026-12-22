@@ -943,7 +943,7 @@ impl Hub {
     pub fn restart(&self, machine: &str, session: &str) -> Result<(), Failure> {
         let listed = self.idle(machine, session)?;
         // An attachment of its own: its snapshot names the conversation, and
-        // `detached` or `error` says how the restart went.
+        // its `detached` says when the new agent could not start.
         let watching = self.view(machine, session)?;
         if !watching.viewer.restarts_if_idle {
             return Err(Failure::Unsupported(
@@ -959,30 +959,30 @@ impl Hub {
                     .into(),
             ));
         };
-        let unanswered = || Failure::Unreachable("the machine did not answer".into());
-        watching
-            .viewer
+        // A refusal carries the restart's id; a success has no answer of its
+        // own, and a `detached` can be another client's close or restart. The
+        // server takes a client's messages in order, so once it answers the
+        // `browse` sent next, a restart it did not refuse is done.
+        let viewer = &watching.viewer;
+        let id = self.next("restart");
+        let mut message = wire::restart_if_idle(session, cwd, file);
+        message["id"] = json!(id);
+        let (answer, refused) = mpsc::channel();
+        viewer.pending.lock().unwrap().insert(id, answer);
+        viewer
             .connection
-            .send(&wire::restart_if_idle(session, cwd, file))
-            .map_err(|_| unanswered())?;
-        let until = Instant::now() + ANSWER_DEADLINE;
-        loop {
-            let left = until.saturating_duration_since(Instant::now());
-            let message = watching
-                .records
-                .recv_timeout(left)
-                .map_err(|_| unanswered())?;
-            match message["type"].as_str() {
-                Some("detached") => {
-                    return match message["error"].as_str() {
-                        Some(why) => Err(Failure::Refused(why.to_string())),
-                        None => Ok(()),
-                    };
-                }
-                Some("error") => return Err(refusal(&message)),
-                _ => {}
-            }
+            .send(&message)
+            .map_err(|_| Failure::Unreachable("the machine did not answer".into()))?;
+        let after = self.next("browse");
+        viewer.ask(&after, &wire::browse(&after, ""))?;
+        if let Ok(error) = refused.try_recv() {
+            return Err(refusal(&error));
         }
+        let failed = watching
+            .records
+            .try_iter()
+            .find_map(|message| message["error"].as_str().map(str::to_string));
+        failed.map_or(Ok(()), |why| Err(Failure::Refused(why)))
     }
 
     /// Answer `session`'s question `id` on `machine` with `answer`'s
