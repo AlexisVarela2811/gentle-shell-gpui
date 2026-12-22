@@ -255,7 +255,8 @@ impl Workspace {
                         } else {
                             this.reveal_pane(pane, window, cx);
                         }
-                    })),
+                    }))
+                    .test_support(),
                 );
             }
             for info in detached {
@@ -434,7 +435,7 @@ impl Workspace {
     }
 
     /// One of this machine's detached sessions as a row.
-    pub(super) fn detached_row(&self, d: &Detached, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn detached_row(&self, d: &Detached, cx: &mut Context<Self>) -> impl IntoElement {
         self.remote_session_row(
             format!("here-{}", d.at.session),
             d.at.clone(),
@@ -475,7 +476,7 @@ impl Workspace {
         sessions: usize,
         can_terminal: bool,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> impl IntoElement {
         let address = saved.address();
         let (status, why) = match connection {
             MachineState::Connecting => ("settings.remote.machines.connecting", None),
@@ -515,6 +516,9 @@ impl Workspace {
         let fingerprint = saved.fingerprint.clone();
         h_flex()
             .id(("sidebar-machine", ix))
+            .role(Role::Button)
+            .aria_label(saved.name.clone())
+            .aria_toggled(selected.into())
             .debug_selector(|| format!("sidebar-machine-{ix}"))
             .flex_none()
             .w_full()
@@ -669,12 +673,15 @@ impl Workspace {
                         ),
                 )
             })
+            .test_support()
     }
 
-    fn add_machine_action(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn add_machine_action(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tip = language::text(cx, "workspace.machines.add");
         h_flex()
             .id("sidebar-add-machine")
+            .role(Role::Button)
+            .aria_label(tip.clone())
             .flex_none()
             .size(rems(22. / 16.))
             .justify_center()
@@ -690,6 +697,7 @@ impl Workspace {
                 this.open_remote_access(window, cx)
             }))
             .child(Icon::new(IconName::Plus).xsmall().text_color(ui::muted()))
+            .test_support()
     }
 
     fn detached_terminal_row(
@@ -697,7 +705,7 @@ impl Workspace {
         machine: &str,
         info: TerminalInfo,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> impl IntoElement {
         let fingerprint = machine.to_owned();
         let terminal = info.terminal.clone();
         let label = format!("{} · {}", info.cwd, terminal).into();
@@ -733,6 +741,7 @@ impl Workspace {
                 cx,
             );
         }))
+        .test_support()
     }
 
     fn terminal_row(
@@ -746,6 +755,9 @@ impl Workspace {
         let close_tip = language::text(cx, "terminal.relay.end");
         h_flex()
             .id(id)
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .aria_toggled(shown.into())
             .h(rems(ROW / 16.))
             .min_w_0()
             .gap_1p5()
@@ -771,6 +783,8 @@ impl Workspace {
             .child(
                 h_flex()
                     .id("close-relay-terminal")
+                    .role(Role::Button)
+                    .aria_label(close_tip.clone())
                     .debug_selector(|| "close-relay-terminal".into())
                     .flex_none()
                     .size(rems(18. / 16.))
@@ -784,7 +798,8 @@ impl Workspace {
                         cx.stop_propagation();
                         end(this, window, cx);
                     }))
-                    .child(Icon::new(IconName::X).xsmall()),
+                    .child(Icon::new(IconName::X).xsmall())
+                    .test_support(),
             )
     }
 
@@ -806,7 +821,7 @@ impl Workspace {
         status: Option<SessionStatus>,
         folder: Option<&str>,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> impl IntoElement {
         let pane = self.remote_session_pane(&at.machine, &at.session, cx);
         let open = pane.is_some();
         let shown = pane.is_some()
@@ -836,6 +851,7 @@ impl Workspace {
             Some(Tone::Working) => super::expanded_agent_status(true, false, cx.reduce_motion()),
             Some(Tone::Waiting) => super::expanded_agent_status(false, true, cx.reduce_motion()),
             Some(Tone::Error) => Some(super::failed_agent_status()),
+            Some(Tone::Asleep) => Some(super::asleep_agent_status()),
             Some(Tone::Quiet) | None => None,
         };
         let title = at.title.clone();
@@ -851,6 +867,9 @@ impl Workspace {
         let (machine, session) = (at.machine.clone(), at.session.clone());
         h_flex()
             .id(SharedString::from(format!("sidebar-remote-session-{key}")))
+            .role(Role::Button)
+            .aria_label(title.clone())
+            .aria_toggled(shown.into())
             .flex_none()
             .w_full()
             .h(rems(ROW / 16.))
@@ -892,6 +911,8 @@ impl Workspace {
                     .id(SharedString::from(format!(
                         "sidebar-close-remote-session-{key}"
                     )))
+                    .role(Role::Button)
+                    .aria_label(close_tip.clone())
                     .flex_none()
                     .size(rems(18. / 16.))
                     .flex()
@@ -913,8 +934,10 @@ impl Workspace {
                             window.push_notification(Notification::error(why), cx);
                         }
                     }))
-                    .child(Icon::new(IconName::X).xsmall()),
+                    .child(Icon::new(IconName::X).xsmall())
+                    .test_support(),
             )
+            .test_support()
     }
 }
 
@@ -2524,6 +2547,71 @@ pub(super) mod launcher_tests {
         assert_eq!(count(&mut cx), before + 1);
     }
 
+    #[gpui_kit::test]
+    fn a_tab_with_a_remote_session_listed_asleep_marks_it_asleep(cx: &mut TestAppContext) {
+        use pi_rpc::remote::relay::{Activity, SessionInfo};
+        use remote::{OpenSession, SessionRef};
+
+        let (workspace, mut cx) = drawn_workspace(
+            cx,
+            Space::new("app".into(), std::env::temp_dir()),
+            1280.,
+            1.,
+        );
+        let studio = SavedMachine {
+            name: "studio".into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+            fingerprint: "ssh://me@studio".into(),
+        };
+        let (desktop, _relay) = relay_pair();
+        cx.update(|window, cx| {
+            remote::load(None, None, false, cx);
+            let mut session = SessionInfo::named("s1", "agent");
+            session.activity = Some(Activity::Idle);
+            session.hibernated = true;
+            remote::serve_machine(
+                studio.clone(),
+                desktop,
+                &serde_json::json!({}),
+                vec![session],
+                cx,
+            );
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(
+                    &OpenSession(SessionRef {
+                        machine: studio.fingerprint,
+                        machine_name: studio.name,
+                        session: "s1".into(),
+                        title: "agent".into(),
+                    }),
+                    window,
+                    cx,
+                );
+                assert!(
+                    ws.tab_asleep(ws.tab().unwrap(), cx),
+                    "the remote session has no strip asleep mark"
+                );
+
+                // The remote pane lists under Machines when focused. In a split
+                // with a local pane focused, the whole tab also lists under its workspace.
+                let root = ws.root();
+                ws.tile(Some((PaneKind::Terminal, root)), window, cx);
+                let tab = ws.tab().unwrap();
+                let entry = ws
+                    .sidebar_tabs(ws.current, cx)
+                    .into_iter()
+                    .find(|row| row.id == tab.id)
+                    .unwrap();
+                assert!(
+                    entry.asleep,
+                    "the remote session has no sidebar asleep mark"
+                );
+                assert!(!entry.failed);
+            });
+        });
+    }
+
     pub(in crate::features::workspace::sidebars) fn relay_pair() -> (Connection, Connection) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let desktop = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -3530,6 +3618,8 @@ mod tests {
         assert!(
             asked.contains(&serde_json::json!([
                 "git",
+                "-c",
+                "core.fsmonitor=false",
                 "diff",
                 "--no-color",
                 "--no-ext-diff",

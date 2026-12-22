@@ -37,7 +37,7 @@
 //! (`--web`, or `web` from this machine), serves the phone on loopback
 //! ([`crate::web`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -47,12 +47,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, bail};
 use pi_rpc::remote::relay::{self as wire, Activity, DeviceMessage, Launch, SessionInfo};
 use pi_rpc::remote::{Connection, Stream, plain};
-use pi_rpc::{Incoming, LaunchSpec, PiProcess, UiAnswer, UiRequest};
+use pi_rpc::{Incoming, LaunchSpec, PiProcess, StderrTail, UiAnswer, UiRequest};
 use serde_json::{Value, json};
 
 use crate::activations;
 use crate::assignments::{self, Outcome, Run};
 use crate::hub::Hub;
+use crate::images::{FileIndex, Images};
 use crate::local;
 use crate::pairing::Pairing;
 use crate::paths::{self, Paths};
@@ -168,10 +169,74 @@ const NOT_OWNER_LOGIN: &str = "only this machine's owner may sign in to its prov
 /// How long an agent has to say which conversation file it writes.
 const FILE_DEADLINE: Duration = Duration::from_secs(5);
 
+const DEFAULT_IDLE_TIMEOUT: u64 = 30 * 60;
+const IDLE_SWEEP_STEP: Duration = Duration::from_secs(1);
+const IDLE_TIMEOUT_FILE: &str = "idle-timeout.json";
+const IDLE_SWEEP_FLOOR: u64 = 5 * 60;
+
+fn idle_sweep_floor() -> u64 {
+    #[cfg(debug_assertions)]
+    if let Some(seconds) = std::env::var("GENTLE_SHELL_SERVER_TEST_IDLE_FLOOR_SECS")
+        .ok()
+        .and_then(|seconds| seconds.parse().ok())
+    {
+        return seconds;
+    }
+    IDLE_SWEEP_FLOOR
+}
+
+fn load_idle_timeout(dir: &Path) -> u64 {
+    let path = dir.join(IDLE_TIMEOUT_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str::<u64>(&text) {
+            Ok(seconds) => return seconds,
+            Err(error) => eprintln!("could not read {}: {error}", path.display()),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => eprintln!("could not read {}: {error}", path.display()),
+    }
+    DEFAULT_IDLE_TIMEOUT
+}
+
+/// How quiet a session must be before an explicit `hibernate` takes it:
+/// longer than the instant between a prompt's response and the `agent_start`
+/// that says its turn began, and longer than a settled turn takes to look
+/// idle, so neither is slept on. Short next to the idle timeout the server
+/// sweeps by (minutes), so it never delays a session that is really idle.
+const QUIET: Duration = Duration::from_secs(2);
+
+#[cfg(test)]
+struct NotifyWriteProbe {
+    dir: PathBuf,
+    ready: mpsc::Sender<()>,
+    reached: mpsc::Sender<()>,
+    release: Mutex<mpsc::Receiver<()>>,
+    clients: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+#[cfg(test)]
+static NOTIFY_WRITE_PROBE: Mutex<Option<Arc<NotifyWriteProbe>>> = Mutex::new(None);
+
+#[cfg(test)]
+fn notify_write_probe(dir: &Path) -> Option<Arc<NotifyWriteProbe>> {
+    NOTIFY_WRITE_PROBE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|probe| probe.dir == dir)
+        .cloned()
+}
+
 /// Serve at the endpoint in `paths`, and on the tailnet when `options` say
 /// so, until a client asks the server to stop.
 pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     paths.create()?;
+    // Keep the lock file stable: the OS releases its lock when the last
+    // holder closes it, including after an unexpected process exit.
+    let ownership = Arc::new(local::acquire_state_lock(paths)?);
+    // An older server may not participate in the lock but can still answer.
+    // Check without publishing our endpoint before fallible initialization.
+    local::ensure_available(paths)?;
     // With --tailnet it listens there or doesn't start; else as this
     // machine's programs last switched it.
     let mut switch = tailnet::Switch::load(&paths.dir);
@@ -205,7 +270,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
             eprintln!("could not save the phone access switch: {error:#}");
         }
     }
-    let listener = local::Listener::bind(paths)?;
+    let listener = local::Listener::bind_checked(paths)?;
     eprintln!(
         "gentle-shell-server {} listening at {}",
         crate::VERSION,
@@ -221,8 +286,13 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     #[cfg(not(unix))]
     let has_terminals = false;
     let server = Arc::new(Server {
+        _ownership: Some(ownership.clone()),
         paths: paths.clone(),
-        state: Mutex::default(),
+        state: Mutex::new(State {
+            idle_timeout: load_idle_timeout(&paths.dir),
+            idle_floor: idle_sweep_floor(),
+            ..State::default()
+        }),
         assignment_writes: Mutex::default(),
         counter: AtomicU64::new(0),
         pairing: Mutex::new(Pairing::load(&paths.dir, hello(has_terminals))),
@@ -251,6 +321,9 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     // session it starts is not started again. What it queues starts once,
     // through the owner's start path.
     server.reconcile_activations();
+    if let Err(error) = server.ensure_idle_worker(&mut server.state.lock().unwrap()) {
+        eprintln!("could not start the idle session sweep: {error}");
+    }
     server.apply_hosting(None);
     // Its own endpoint listens: the hub reaches this machine there.
     server.apply_web(None, None);
@@ -280,10 +353,19 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         })
         .inspect_err(|error| eprintln!("could not start daily bot activation checks: {error}"));
     let token: Option<Arc<str>> = listener.token().map(Arc::from);
+    #[cfg(test)]
+    if let Some(probe) = notify_write_probe(&paths.dir) {
+        let _ = probe.ready.send(());
+    }
     loop {
         let socket = listener.accept();
         if server.stopping() {
             drop(activation_stop);
+            let worker = server.state.lock().unwrap().idle_worker.take();
+            if let Some((stop, task)) = worker {
+                drop(stop);
+                let _ = task.join();
+            }
             if let Ok(task) = activation_task {
                 let _ = task.join();
             }
@@ -310,8 +392,18 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
                 }
                 server.admit(connection, Via::Local, None);
             });
-        if let Err(error) = spawned {
-            eprintln!("could not serve a client: {error}");
+        match spawned {
+            #[cfg(test)]
+            Ok(task) if notify_write_probe(&paths.dir).is_some() => {
+                notify_write_probe(&paths.dir)
+                    .unwrap()
+                    .clients
+                    .lock()
+                    .unwrap()
+                    .push(task);
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!("could not serve a client: {error}"),
         }
     }
     // Dropping the listener removes the endpoint.
@@ -343,6 +435,11 @@ pub fn hello(terminals: bool) -> Value {
         hello["terminalSessions"] = json!(true);
     }
     hello["os"] = json!(std::env::consts::OS);
+    // Its agents inherit it and can't follow pnpm's junctions
+    // (plain::redirection_guarded): the app starts one without it.
+    if pi_rpc::redirection_guard() {
+        hello["redirectionGuard"] = json!(true);
+    }
     hello
 }
 
@@ -379,8 +476,8 @@ struct Server {
     paths: Paths,
     state: Mutex<State>,
     /// Serialize assignment and reply writes and consistent reply reads without session state.
-    /// It holds the assignments whose launch is in flight: reserved, not yet a session.
-    assignment_writes: Mutex<HashSet<String>>,
+    /// It holds the assignments whose launch is in flight, by their reserved session id.
+    assignment_writes: Mutex<HashMap<String, String>>,
     /// Numbers clients and attachments; sessions have saved ids.
     counter: AtomicU64,
     /// Its pairing host, for devices that pair with a code.
@@ -400,6 +497,8 @@ struct Server {
     terminals: Option<crate::terminal::Terminals>,
     /// Sign-in helpers ([`crate::login`]), for the same clients.
     logins: Arc<crate::login::Logins>,
+    // Drop last: detached client workers and other fields may still write.
+    _ownership: Option<Arc<std::fs::File>>,
 }
 
 /// Phone access: how it is switched, and while it serves, where.
@@ -475,6 +574,57 @@ impl Via {
     }
 }
 
+/// What a stopped agent leaves for a client that came in as `via`: its exit
+/// code when known, and its last stderr lines only when the client may run
+/// programs here ([`Via::runs_programs`]). Deny by default: an unknown client
+/// (or one that cannot be proven to be an owner) gets no lines.
+fn stop_details(
+    via: Option<Via>,
+    tail: &StderrTail,
+    code: Option<i32>,
+) -> (Option<i32>, Vec<String>) {
+    let lines = if via.is_some_and(Via::runs_programs) {
+        tail.lines()
+    } else {
+        Vec::new()
+    };
+    (code, lines)
+}
+
+/// [`stop_details`] of `session` when its agent stopped; nothing while it
+/// runs.
+fn session_stop_details(via: Option<Via>, session: &Session) -> (Option<i32>, Vec<String>) {
+    if session.ended.is_none() {
+        return (None, Vec::new());
+    }
+    stop_details(via, &session.stderr_tail, session.exit_code)
+}
+
+/// A refused client message: why, and for a stopped agent's attach refusal
+/// its exit code and last stderr lines, already passed through
+/// [`stop_details`], from the same state snapshot as the reason.
+struct Refusal {
+    reason: String,
+    exit_code: Option<i32>,
+    stderr: Vec<String>,
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            exit_code: None,
+            stderr: Vec::new(),
+        }
+    }
+}
+
+impl From<&str> for Refusal {
+    fn from(reason: &str) -> Self {
+        reason.to_string().into()
+    }
+}
+
 #[derive(Default)]
 struct State {
     sessions: Vec<Session>,
@@ -482,6 +632,9 @@ struct State {
     /// whose agent could not be restored. Keep both in the normal store.
     parked_bots: Vec<(Saved, Option<&'static str>)>,
     clients: Vec<Client>,
+    idle_timeout: u64,
+    idle_floor: u64,
+    idle_worker: Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
     stopping: bool,
 }
 
@@ -489,10 +642,21 @@ struct Session {
     id: String,
     title: String,
     cwd: PathBuf,
-    process: Arc<PiProcess>,
-    /// Bumped each time the agent is replaced (`restart`), so the follower
-    /// of an agent that was replaced leaves the session alone.
+    /// Its agent, while it is awake. `None` while it hibernates: nothing of
+    /// it runs, its conversation stays, and it stays listed until a client
+    /// attaches to it or writes to it, which starts the agent again
+    /// ([`Server::wake_locked`]).
+    process: Option<Arc<PiProcess>>,
+    /// Bumped each time the agent is replaced or put to sleep (`restart`,
+    /// `hibernate`, `wake`), so the follower of an agent that was replaced
+    /// leaves the session alone, and the exit of one that hibernated is
+    /// neither a failure nor its end.
     generation: u64,
+    /// Held while its agent starts again ([`Server::wake_locked`]) and
+    /// while it is put to sleep ([`Server::hibernate`]): several clients
+    /// waking it at once start one agent, and a wake never meets a hibernate
+    /// halfway.
+    wake: Arc<Mutex<()>>,
     /// How its agent was started, when a client on this machine chose
     /// (`open` with `launch`): a restart starts it the same way.
     launch: Option<Launch>,
@@ -508,6 +672,11 @@ struct Session {
     /// Why the agent stopped on its own, failing. The session stays listed
     /// with it until a client closes it.
     ended: Option<String>,
+    /// What explains why its agent stopped: a bounded tail of its stderr
+    /// lines and its exit code (none when a signal ended it). Both reset when
+    /// a new agent starts.
+    stderr_tail: StderrTail,
+    exit_code: Option<i32>,
     /// A client closed it, so its agent's exit is no failure.
     closing: bool,
     /// A client closed it with an undo window: its agent runs on, listed
@@ -515,9 +684,15 @@ struct Session {
     /// its window ends ([`Server::close_later`]). Dropping it (an undo, a
     /// newer close, the session gone) ends that close's timer at once.
     closed: Option<mpsc::Sender<()>>,
-    /// What the list last said it was doing, and since when (Unix ms).
+    /// What the list last said it was doing and when activity last changed,
+    /// work was started or continued, or the agent was started (Unix ms).
     activity: Activity,
     since: u64,
+    /// Idle age starts here until the agent first does work. Starting an
+    /// agent alone does not impose the explicit hibernate quiet window.
+    awake_since: Instant,
+    last_activity: Option<Instant>,
+    work: Work,
     /// Its conversation file, as `get_state` last said: what a restart
     /// resumes.
     session_file: Option<String>,
@@ -526,6 +701,12 @@ struct Session {
     /// Its title is the name its agent gave it, which a prompt never
     /// replaces.
     named: bool,
+    /// The large images of the history last sent to a client, which it
+    /// fetches by reference ([`Images`]).
+    images: Images,
+    /// Where its conversation file holds each large image, for the ones
+    /// `images` no longer keeps: shared with the `get_image` reads.
+    image_file: Arc<Mutex<FileIndex>>,
 }
 
 impl Session {
@@ -556,6 +737,141 @@ impl Session {
         } else {
             Activity::Idle
         }
+    }
+
+    /// Whether an agent of it runs now.
+    fn awake(&self) -> bool {
+        self.process.is_some()
+    }
+
+    /// Whether a client could attach to it now, waking it when it
+    /// hibernated.
+    fn available(&self) -> bool {
+        !self.closing
+            && self.ended.is_none()
+            && self.process.as_ref().is_none_or(|process| !process.ended())
+    }
+
+    fn note_activity(&mut self) {
+        self.since = now_ms();
+        self.last_activity = Some(Instant::now());
+        self.work.probe_delay = 0;
+        self.work.probe_skips = 0;
+    }
+
+    fn sync_work(&mut self) {
+        if self.work.sync() {
+            self.note_activity();
+        }
+    }
+
+    fn idle_past(&self, seconds: u64) -> bool {
+        seconds != 0
+            && self.awake()
+            && self.available()
+            && self.last_activity.unwrap_or(self.awake_since).elapsed()
+                > Duration::from_secs(seconds)
+    }
+
+    /// Why it may not hibernate now (S4), or nothing: never one with a run,
+    /// background work or a question it waits on, one closing or closed,
+    /// nor one that ended. The server also checks an assignment's launch
+    /// reservation: after launch, its activity says whether it works.
+    fn hibernate_refusal(&self) -> Option<String> {
+        if self.ended.is_some() || self.process.as_ref().is_some_and(|process| process.ended()) {
+            return Some("that session has ended".into());
+        }
+        if self.closed.is_some() {
+            return Some("that session is closed".into());
+        }
+        if self.closing {
+            return Some("that session is closing".into());
+        }
+        if self.running {
+            return Some("that session is running a turn".into());
+        }
+        if !self.questions.is_empty() {
+            return Some("that session is waiting for an answer".into());
+        }
+        if !self.background.is_empty() {
+            return Some("that session has background work running".into());
+        }
+        None
+    }
+}
+/// The agent generation's outstanding work, independent of relay clients.
+#[derive(Default)]
+struct Work {
+    records: Option<async_channel::Receiver<Value>>,
+    pending: HashMap<String, Instant>,
+    probe_delay: u8,
+    probe_skips: u8,
+}
+
+impl Work {
+    fn track(process: &PiProcess) -> Self {
+        let (send, receive) = async_channel::unbounded();
+        process.tap(send);
+        Self {
+            records: Some(receive),
+            ..Self::default()
+        }
+    }
+
+    fn relay(&mut self, process: &PiProcess, command: Value) -> anyhow::Result<String> {
+        let id = process.relay(command)?;
+        self.pending.insert(id.clone(), Instant::now());
+        Ok(id)
+    }
+
+    /// Whether the agent emitted an event or answered a non-read request.
+    /// All other Desktop widget records are replies or widget clears.
+    fn sync(&mut self) -> bool {
+        let Some(records) = &self.records else {
+            return false;
+        };
+        let mut active = false;
+        for _ in 0..records.len() {
+            let Ok(record) = records.try_recv() else {
+                break;
+            };
+            active |= match record["type"].as_str() {
+                // The tap synthesizes these for answers and expiry. The
+                // server already records those at the source.
+                Some("extension_ui_response") => false,
+                Some("response") => record["id"]
+                    .as_str()
+                    .is_some_and(|id| self.pending.remove(id).is_some()),
+                Some("extension_ui_request")
+                    if record["widgetKey"] == pi_rpc::desktop_rpc::WIDGET_KEY =>
+                {
+                    record["widgetLines"][0]
+                        .as_str()
+                        .and_then(|line| serde_json::from_str::<Value>(line).ok())
+                        .is_some_and(|line| line["kind"] == "event")
+                }
+                _ => true,
+            };
+        }
+        active
+    }
+
+    fn busy(&mut self, timeout: u64) -> bool {
+        let stale_after = Duration::from_secs(timeout.max(DEFAULT_IDLE_TIMEOUT));
+        self.pending.retain(|_, sent| sent.elapsed() < stale_after);
+        !self.pending.is_empty()
+    }
+
+    fn defer_probe(&mut self) {
+        // 1, 2, 4, … up to 128 passes (about two minutes at the normal cadence).
+        self.probe_delay = self.probe_delay.saturating_mul(2).clamp(1, 128);
+        self.probe_skips = self.probe_delay;
+    }
+
+    fn skip_probe(&mut self) -> bool {
+        let skipped = self.probe_skips != 0;
+        self.probe_skips = self.probe_skips.saturating_sub(1);
+        skipped
     }
 }
 
@@ -628,12 +944,10 @@ fn run_summary(state: &State, run: Option<&Run>) -> (Value, Option<Activity>) {
     let session_id = run.and_then(|run| run.session_id.as_deref());
     let (outcome, reason) = run.map_or(("queued", None), |run| run.outcome.status());
     let live = session_id.and_then(|id| {
-        state.sessions.iter().find(|session| {
-            session.id == id
-                && !session.closing
-                && session.ended.is_none()
-                && !session.process.ended()
-        })
+        state
+            .sessions
+            .iter()
+            .find(|session| session.id == id && session.available())
     });
     let unavailable = session_id.and_then(|id| {
         state
@@ -671,6 +985,24 @@ struct Client {
     /// until it is sent, so answers go one at a time: however many end
     /// together, at most one large answer is queued beyond [`WINDOW`].
     exec_turn: Arc<Mutex<()>>,
+    /// Its `get_image` requests, answered in order by one worker of its own
+    /// ([`Server::image_worker`]), started at its first.
+    image_asks: Option<mpsc::Sender<ImageAsk>>,
+}
+
+/// A client's `get_image`: the image `reference` of `session`, answered
+/// under the client's request `id`.
+struct ImageAsk {
+    session: String,
+    id: String,
+    reference: String,
+}
+
+/// The conversation and whether the agent can safely stop, from `get_state`.
+struct AgentState {
+    file: Option<String>,
+    name: Option<String>,
+    busy: bool,
 }
 
 /// What starting a session's agent takes.
@@ -687,38 +1019,74 @@ struct Start {
 struct Attachment {
     session: String,
     number: u64,
-    /// The client's id of each request in flight, by the agent's.
+    /// The client's id of each request in flight, by the agent's id.
     pending: Pending,
-    gate: Gate,
-    process: Weak<PiProcess>,
-    /// Its forwarder's records: closed when it ends, so a forwarder waiting
-    /// on a quiet agent stops now and lets go of the client's connection.
-    records: async_channel::Receiver<Value>,
+    paging: Option<crate::history::History>,
+    /// What sends this client this session's records, while its agent is
+    /// awake. `None` once the session hibernated and until a wake starts the
+    /// agent again: the client stays attached, so what it sends next is
+    /// written to the new agent, and what that agent says follows through
+    /// the forwarder of the new [`Forwarding`].
+    forwarding: Option<Forwarding>,
 }
 
-impl Drop for Attachment {
+/// One client's follow of one session's agent: its forwarder's records and
+/// the gate that ends it.
+struct Forwarding {
+    gate: Gate,
+    /// Its forwarder's records: closed when it ends, so a forwarder waiting
+    /// on a quiet agent stops now and lets go of the client's connection.
+    records: Arc<async_channel::Receiver<Value>>,
+}
+
+impl Drop for Forwarding {
     fn drop(&mut self) {
         self.gate.close();
         self.records.close();
     }
 }
 
-type Pending = Arc<Mutex<HashMap<String, String>>>;
+struct PendingRequest {
+    id: String,
+    history: Option<u64>,
+}
+
+type Pending = Arc<Mutex<HashMap<String, PendingRequest>>>;
 
 /// Whether an attachment's forwarder may still send. A send holds it, and
 /// it is closed before the client is told it was detached, so nothing the
 /// forwarder sends follows that message.
 #[derive(Clone, Default)]
-struct Gate(Arc<Mutex<bool>>);
+struct Gate(Arc<Mutex<GateState>>);
+
+#[derive(Default)]
+struct GateState {
+    /// Closed: the attachment is gone, or its agent is replaced.
+    closed: bool,
+    /// The session hibernated: its forwarder parks, waiting for the agent to
+    /// start again, instead of ending and letting go of the client.
+    parked: bool,
+}
 
 impl Gate {
     fn close(&self) {
-        *self.0.lock().unwrap() = true;
+        self.0.lock().unwrap().closed = true;
+    }
+
+    /// Park the forwarder: its agent is asleep, and it follows the one a
+    /// wake starts.
+    fn park(&self) {
+        self.0.lock().unwrap().parked = true;
+    }
+
+    /// Whether it was parked by a session that hibernated.
+    fn parked(&self) -> bool {
+        self.0.lock().unwrap().parked
     }
 
     fn send(&self, connection: &Connection, message: &Value) -> Result<(), End> {
         let closed = self.0.lock().unwrap();
-        if *closed {
+        if closed.closed {
             return Err(End::Detached);
         }
         connection.send(message).map_err(|_| End::Behind)
@@ -733,6 +1101,9 @@ enum End {
     Stopped,
     /// The attachment is gone: its gate closed.
     Detached,
+    /// Its agent hibernated: the attachment stays, and a wake starts a
+    /// forwarder for it again.
+    Parked,
 }
 
 impl State {
@@ -742,24 +1113,89 @@ impl State {
             .find(|client| client.number == number)
     }
 
+    fn attachment(&mut self, number: u64, session: &str) -> Option<&Attachment> {
+        self.client(number)?
+            .attached
+            .iter()
+            .find(|a| a.session == session)
+    }
+
     /// Session `id` while generation `generation` of its agent runs.
     fn live(&mut self, id: &str, generation: u64) -> Option<&mut Session> {
         self.session(id)
             .filter(|session| session.generation == generation)
     }
 
-    /// Whether session `id` runs and can be attached to.
+    /// Whether session `id` is listed and can be attached to, waking it when
+    /// it hibernated.
     fn available(&self, id: &str) -> bool {
-        self.sessions.iter().any(|session| {
-            session.id == id
-                && !session.closing
-                && session.ended.is_none()
-                && !session.process.ended()
-        })
+        self.sessions
+            .iter()
+            .any(|session| session.id == id && session.available())
+    }
+
+    fn has_idle_worker(&self) -> bool {
+        !self.stopping
+            && self
+                .idle_worker
+                .as_ref()
+                .is_some_and(|(_, task)| !task.is_finished())
+    }
+
+    fn sweep_timeout(&self) -> u64 {
+        if self.idle_timeout == 0 {
+            0
+        } else {
+            self.idle_timeout.max(self.idle_floor)
+        }
+    }
+
+    /// Whether session `id` is quiet and has no busy work, and during an
+    /// automatic sweep whether its idle time exceeds the effective timeout.
+    fn may_hibernate(&mut self, id: &str, sweep: bool) -> Result<(), String> {
+        let (timeout, stopping) = (self.sweep_timeout(), self.stopping);
+        let session = self.session(id).ok_or(NO_SESSION)?;
+        session.sync_work();
+        if sweep && (stopping || !session.idle_past(timeout)) {
+            return Err("that session is no longer due to hibernate".into());
+        }
+        if let Some(reason) = session.hibernate_refusal() {
+            return Err(reason);
+        }
+        if session.work.busy(timeout)
+            || session.last_activity.is_some_and(|at| at.elapsed() < QUIET)
+        {
+            return Err("that session is running a turn".into());
+        }
+        let written = self
+            .clients
+            .iter()
+            .flat_map(|client| client.attached.iter())
+            .any(|attachment| {
+                attachment.session == id && !attachment.pending.lock().unwrap().is_empty()
+            });
+        if written {
+            return Err("that session is running a turn".into());
+        }
+        Ok(())
     }
 
     fn session(&mut self, id: &str) -> Option<&mut Session> {
         self.sessions.iter_mut().find(|session| session.id == id)
+    }
+
+    /// Why client `via` may not attach to `id` because its agent stopped,
+    /// with its stop details from this same snapshot; nothing when the
+    /// session is unknown or its agent didn't stop.
+    fn stopped_refusal(&self, via: Option<Via>, id: &str) -> Option<Refusal> {
+        let session = self.sessions.iter().find(|session| session.id == id)?;
+        let why = session.ended.as_deref()?;
+        let (exit_code, stderr) = stop_details(via, &session.stderr_tail, session.exit_code);
+        Some(Refusal {
+            reason: format!("that session's agent stopped: {why}"),
+            exit_code,
+            stderr,
+        })
     }
 
     fn sessions(&self) -> Value {
@@ -775,6 +1211,8 @@ impl State {
                 error: s.ended.clone(),
                 restored: s.restored,
                 closed: s.closed.is_some(),
+                hibernated: !s.awake(),
+                session_file: s.session_file.clone(),
             })
             .collect();
         wire::sessions(&list)
@@ -791,7 +1229,7 @@ impl State {
             return false;
         }
         session.activity = now;
-        session.since = now_ms();
+        session.note_activity();
         true
     }
 
@@ -834,6 +1272,7 @@ impl State {
                 session_file: s.session_file.clone(),
                 launch: s.launch.clone(),
                 bot_id: s.bot_id.clone(),
+                hibernated: !s.awake(),
             })
             .chain(self.parked_bots.iter().map(|(saved, _)| saved.clone()))
             .collect();
@@ -877,26 +1316,49 @@ impl Server {
             // their own conversation.
             let resume = entry
                 .session_file
+                .clone()
                 .filter(|file| entry.bot_id.is_some() || Path::new(file).is_file());
             let started = if entry.bot_id.is_some() && resume.is_none() {
                 Err(
                     "the bot conversation file is unavailable; assignment input was not replayed"
                         .into(),
                 )
-            } else if cwd.is_dir() {
+            } else if !cwd.is_dir() {
+                Err(format!("its folder {} is gone", entry.cwd))
+            } else if entry.hibernated {
+                // Asleep when the server stopped: listed, and nothing of it
+                // starts until a client attaches to it or writes to it —
+                // unless it is a bot whose conversation is gone, which is not
+                // brought back either, on the rule the awake restore applies
+                // by starting it.
+                if let Some(bot_id) = &entry.bot_id
+                    && !resume.as_deref().is_some_and(|file| {
+                        bot_conversation(self.legacy_bot_sessions(bot_id).as_deref(), file, true)
+                    })
+                {
+                    Err(
+                        "the bot conversation file is unavailable in this account's sessions folder"
+                            .into(),
+                    )
+                } else {
+                    self.restore_hibernated(&entry, cwd, resume);
+                    Ok(())
+                }
+            } else {
                 self.start(Start {
                     id: entry.id.clone(),
-                    title: entry.title,
+                    title: entry.title.clone(),
                     cwd,
-                    launch: entry.launch,
-                    bot_id: entry.bot_id,
+                    launch: entry.launch.clone(),
+                    bot_id: entry.bot_id.clone(),
                     resume,
                     restored: true,
                 })
-            } else {
-                Err(format!("its folder {} is gone", entry.cwd))
             };
             match started {
+                Ok(()) if entry.hibernated => {
+                    eprintln!("session {}: restored, hibernated", entry.id)
+                }
                 Ok(()) => eprintln!("session {}: restored", entry.id),
                 Err(why) => {
                     eprintln!("session {}: not restored: {why}", entry.id);
@@ -918,6 +1380,46 @@ impl Server {
         self.state.lock().unwrap().persist(&self.saved_path());
     }
 
+    /// List the saved session `entry` without starting its agent: it was
+    /// hibernated when this server last stopped, so it comes back asleep,
+    /// its conversation ready and nothing of it running, until a client
+    /// attaches to it or writes to it ([`Self::wake_locked`]).
+    fn restore_hibernated(&self, entry: &Saved, cwd: PathBuf, resume: Option<String>) {
+        let mut state = self.state.lock().unwrap();
+        state.sessions.push(Session {
+            id: entry.id.clone(),
+            title: entry.title.clone(),
+            cwd,
+            process: None,
+            generation: 0,
+            wake: Arc::default(),
+            launch: entry.launch.clone(),
+            bot_id: entry.bot_id.clone(),
+            questions: Vec::new(),
+            running: false,
+            background: Default::default(),
+            ended: None,
+            stderr_tail: StderrTail::new(),
+            exit_code: None,
+            closing: false,
+            closed: None,
+            activity: Activity::Idle,
+            since: now_ms(),
+            awake_since: Instant::now(),
+            last_activity: None,
+            work: Work::default(),
+            session_file: resume,
+            // Nothing of it was interrupted: it was asleep.
+            restored: false,
+            named: false,
+            images: Images::default(),
+            image_file: Arc::default(),
+        });
+        // It is listed, not a bot session whose agent could not be brought
+        // back.
+        state.parked_bots.retain(|(saved, _)| saved.id != entry.id);
+    }
+
     /// Ask session `id`'s agent for its conversation file, on a thread of
     /// its own, and save it when it changed.
     fn remember_file_later(self: &Arc<Self>, id: &str) {
@@ -934,24 +1436,9 @@ impl Server {
 
     /// [`Self::remember_file_later`], waiting for the answer here.
     fn remember_file(&self, id: &str) {
-        let process = {
-            let mut state = self.state.lock().unwrap();
-            let Some(session) = state.session(id) else {
-                return;
-            };
-            session.process.clone()
+        let Some(AgentState { file, name, .. }) = self.read_agent_state(id) else {
+            return;
         };
-        let (file, name) =
-            match process.request_blocking(json!({"type": "get_state"}), FILE_DEADLINE) {
-                Ok(response) => (
-                    response.data["sessionFile"].as_str().map(str::to_string),
-                    response.data["sessionName"].as_str().map(str::to_string),
-                ),
-                Err(error) => {
-                    eprintln!("session {id}: could not read its conversation file: {error:#}");
-                    return;
-                }
-            };
         let mut state = self.state.lock().unwrap();
         let Some(session) = state.session(id) else {
             return;
@@ -965,6 +1452,26 @@ impl Server {
         state.persist(&self.saved_path());
         if renamed {
             state.announce();
+        }
+    }
+
+    /// Ask about the agent's conversation and busy flags without changing
+    /// or saving anything. Absent when there is no agent or no answer.
+    fn read_agent_state(&self, id: &str) -> Option<AgentState> {
+        let process = {
+            let mut state = self.state.lock().unwrap();
+            state.session(id)?.process.clone()
+        }?;
+        match process.request_blocking(json!({"type": "get_state"}), FILE_DEADLINE) {
+            Ok(response) => Some(AgentState {
+                file: response.data["sessionFile"].as_str().map(str::to_string),
+                name: response.data["sessionName"].as_str().map(str::to_string),
+                busy: response.data["isStreaming"] == true || response.data["isCompacting"] == true,
+            }),
+            Err(error) => {
+                eprintln!("session {id}: could not read its conversation file: {error:#}");
+                None
+            }
         }
     }
 
@@ -1152,6 +1659,9 @@ impl Server {
         hello["host"] = role["host"].clone();
         hello["hostMoved"] = role["hostMoved"].clone();
         hello["instance"] = json!(self.instance);
+        if cfg!(windows) && via == Via::Local {
+            hello["firstHostRecovery"] = json!(true);
+        }
         if via.is_owner() {
             hello["botDefinitions"] = json!(true);
             hello["botAssignments"] = json!(true);
@@ -1159,6 +1669,9 @@ impl Server {
             hello["botAssignmentRuns"] = json!(true);
             hello["botActivations"] = json!(true);
             hello["botDelete"] = json!(true);
+            if self.state.lock().unwrap().has_idle_worker() {
+                hello["idleTimeout"] = json!(true);
+            }
         }
         if connection.send(&hello).is_err() {
             return;
@@ -1178,6 +1691,7 @@ impl Server {
             attached: Vec::new(),
             via,
             exec_turn: Arc::default(),
+            image_asks: None,
         });
         while let Ok(message) = messages.recv_blocking() {
             // Only this machine's own programs stop the server.
@@ -1484,21 +1998,37 @@ impl Server {
         };
         for client in &clients {
             for attachment in &client.attached {
-                attachment.gate.close();
-                let _ = client
-                    .connection
-                    .send(&wire::detached(&attachment.session, "the server stopped"));
+                if let Some(forwarding) = &attachment.forwarding {
+                    forwarding.gate.close();
+                }
+                let (code, stderr) = sessions
+                    .iter()
+                    .find(|session| session.id == attachment.session)
+                    .map(|session| session_stop_details(Some(client.via), session))
+                    .unwrap_or((None, Vec::new()));
+                let _ = client.connection.send(&wire::detached_with_details(
+                    &attachment.session,
+                    "the server stopped",
+                    code,
+                    &stderr,
+                ));
             }
             client.connection.finish();
         }
         for session in &sessions {
-            session.process.shutdown(STOP_GRACE);
+            if let Some(process) = &session.process {
+                process.shutdown(STOP_GRACE);
+            }
         }
         // Wait for them, so a service manager stopping the server next
         // finds nothing left to kill.
         for session in &sessions {
             for _ in 0..(STOP_GRACE.as_millis() / 50 + 20) {
-                if session.process.ended() {
+                if session
+                    .process
+                    .as_ref()
+                    .is_none_or(|process| process.ended())
+                {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -1552,10 +2082,10 @@ impl Server {
     /// flight or its session runs. Called under the assignment lock.
     fn running_assignment<'a>(
         &'a self,
-        launching: &'a HashSet<String>,
+        launching: &'a HashMap<String, String>,
     ) -> impl Fn(&str, Option<&str>) -> bool + 'a {
         move |assignment, session| {
-            launching.contains(assignment)
+            launching.contains_key(assignment)
                 || session.is_some_and(|id| self.state.lock().unwrap().available(id))
         }
     }
@@ -1583,14 +2113,20 @@ impl Server {
         if self.state.lock().unwrap().client(number).is_none() {
             return false;
         }
-        let reply = match DeviceMessage::parse(message) {
+        let parsed = DeviceMessage::parse(message);
+        let reply = match parsed {
             Ok(parsed) => self.act(number, parsed),
-            Err(reason) => Err(reason),
+            Err(reason) => Err(reason.into()),
         };
         let reply = match reply {
             Ok(None) => return true,
             Ok(Some(reply)) => reply,
-            Err(reason) => wire::error(message, &reason),
+            Err(refusal) => wire::error_with_details(
+                message,
+                &refusal.reason,
+                refusal.exit_code,
+                &refusal.stderr,
+            ),
         };
         if let Some(client) = self.state.lock().unwrap().client(number) {
             let _ = client.connection.send(&reply);
@@ -1598,7 +2134,11 @@ impl Server {
         true
     }
 
-    fn act(self: &Arc<Self>, number: u64, message: DeviceMessage) -> Result<Option<Value>, String> {
+    fn act(
+        self: &Arc<Self>,
+        number: u64,
+        message: DeviceMessage,
+    ) -> Result<Option<Value>, Refusal> {
         // How an agent starts is for this machine's own programs to choose.
         let via = || {
             let mut state = self.state.lock().unwrap();
@@ -1639,6 +2179,24 @@ impl Server {
         };
         match message {
             DeviceMessage::List => Ok(Some(self.state.lock().unwrap().sessions())),
+            DeviceMessage::IdleTimeout { id, seconds } => {
+                owner("configure the server's idle timeout")?;
+                let mut state = self.state.lock().unwrap();
+                if seconds.is_some_and(|seconds| seconds != 0) {
+                    self.ensure_idle_worker(&mut state).map_err(|error| {
+                        format!("could not start the idle session sweep: {error}")
+                    })?;
+                }
+                if let Some(seconds) = seconds.filter(|seconds| *seconds != state.idle_timeout) {
+                    saved::write_private(
+                        &self.paths.dir.join(IDLE_TIMEOUT_FILE),
+                        &seconds.to_string(),
+                    )
+                    .map_err(|error| format!("could not save the idle timeout: {error:#}"))?;
+                    state.idle_timeout = seconds;
+                }
+                Ok(Some(wire::idle_timeout_value(&id, state.idle_timeout)))
+            }
             DeviceMessage::BotCreate { id, mut bot } => {
                 owner("create a private bot")?;
                 let cwd = folder(&bot.cwd)
@@ -1856,7 +2414,9 @@ impl Server {
                         .client(number)
                         .map(|client| client.connection.clone())
                         .ok_or("terminal connection is closed")?;
-                    return terminals.act(number, &connection, message);
+                    return terminals
+                        .act(number, &connection, message)
+                        .map_err(Refusal::from);
                 }
                 Err("terminal sessions are unavailable".into())
             }
@@ -1906,7 +2466,9 @@ impl Server {
                 resume,
             } => {
                 choose(&launch, &resume)?;
-                self.restart(&session, &cwd, launch, resume).map(|()| None)
+                self.restart(&session, &cwd, launch, resume)
+                    .map(|()| None)
+                    .map_err(Refusal::from)
             }
             DeviceMessage::Browse { id, path } => {
                 let (path, entries) = browse(&path)?;
@@ -1919,61 +2481,196 @@ impl Server {
                 let followed = state.clients.iter().any(|client| {
                     client.number != number && client.attached.iter().any(|a| a.session == session)
                 });
-                let found = state.session(&session).ok_or(NO_SESSION)?;
-                if found.ended.is_some() {
+                let (ended, process) = match state.session(&session) {
+                    None => return Err(NO_SESSION.into()),
+                    Some(found) => (found.ended.is_some(), found.process.clone()),
+                };
+                if ended {
                     // Its agent is gone already: closing only unlists it.
-                    state.sessions.retain(|s| s.id != session);
-                    state.persist(&self.saved_path());
-                    state.announce();
+                    drop(state);
+                    self.unlist(&session);
                 } else if undo.is_some() && followed {
                     drop(state);
                     return Ok(self.detach(number, &session).unwrap_or(None));
                 } else if let Some(secs) = undo {
-                    // A newer close replaces the timer of an older one.
+                    // A newer close replaces the timer of an older one. It
+                    // keeps the window either way: its agent runs on hidden
+                    // and stops when the window ends, or, asleep, it has
+                    // none and is unlisted then.
                     let (pending, cancelled) = mpsc::channel();
-                    found.closed = Some(pending);
+                    if let Some(found) = state.session(&session) {
+                        found.closed = Some(pending);
+                    }
                     state.persist(&self.saved_path());
                     state.announce();
                     drop(state);
                     eprintln!("session {session}: closed, undoable for {secs} s");
                     self.close_later(&session, cancelled, Duration::from_secs(secs));
+                } else if let Some(process) = process {
+                    if let Some(found) = state.session(&session) {
+                        found.closing = true;
+                    }
+                    process.shutdown(STOP_GRACE);
                 } else {
-                    found.closing = true;
-                    found.process.shutdown(STOP_GRACE);
+                    // Asleep, with no window: there is no agent to stop, and
+                    // nothing that would end it, so it is unlisted now.
+                    drop(state);
+                    self.unlist(&session);
                 }
                 Ok(None)
             }
-            DeviceMessage::Attach { session } => self.attach(number, session).map(|()| None),
-            DeviceMessage::Detach { session } => self.detach(number, &session),
+            DeviceMessage::Hibernate { session } => {
+                self.hibernate(&session, false)?;
+                // Its hibernated state reaches every client in the list.
+                Ok(None)
+            }
+            DeviceMessage::Attach {
+                session,
+                history_paging,
+            } => self.attach(number, session, history_paging).map(|()| None),
+            DeviceMessage::Detach { session } => {
+                self.detach(number, &session).map_err(Refusal::from)
+            }
             DeviceMessage::Request {
                 session,
                 id,
                 command,
-            } => self.request(number, &session, id, |tag| {
-                wire::tagged_command(command, tag)
-            }),
+            } if wire::history_read(&command)
+                || (command["type"] == "get_image"
+                    && command["ref"]
+                        .as_str()
+                        .is_some_and(|r| r.starts_with("history:"))) =>
+            {
+                // Never wait on the attachment's file under the server lock,
+                // or wake an agent to answer a history read.
+                let paging = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .attachment(number, &session)
+                    .ok_or(NOT_ATTACHED)?
+                    .paging
+                    .clone();
+                let record = match paging.and_then(|history| history.read(&command)) {
+                    Some(data) => {
+                        json!({"type":"response","command":command["type"],"success":true,"data":data})
+                    }
+                    None => {
+                        json!({"type":"response","command":command["type"],"success":false,"error":"history page unavailable or expired"})
+                    }
+                };
+                Ok(Some(wire::response(&session, &id, record)))
+            }
+            // An image a history sent by reference: answered here, without
+            // waking or asking the agent.
+            DeviceMessage::Request {
+                session,
+                id,
+                command,
+            } if command["type"] == "get_image" => {
+                let ask = ImageAsk {
+                    session,
+                    id,
+                    reference: command["ref"].as_str().unwrap_or_default().to_string(),
+                };
+                let mut state = self.state.lock().unwrap();
+                state.attachment(number, &ask.session).ok_or(NOT_ATTACHED)?;
+                state.session(&ask.session).ok_or(NO_SESSION)?;
+                let worker = Arc::downgrade(self);
+                let client = state.client(number).ok_or(NOT_ATTACHED)?;
+                let asks = match &client.image_asks {
+                    Some(asks) => asks.clone(),
+                    None => {
+                        let asks = Server::image_worker(
+                            worker,
+                            client.connection.clone(),
+                            client.exec_turn.clone(),
+                        )
+                        .map_err(|error| format!("could not fetch it: {error}"))?;
+                        client.image_asks = Some(asks.clone());
+                        asks
+                    }
+                };
+                drop(state);
+                let _ = asks.send(ask);
+                Ok(None)
+            }
+            DeviceMessage::Request {
+                session,
+                id,
+                command,
+            } => {
+                let pure_read = matches!(
+                    command["type"].as_str(),
+                    Some(
+                        "get_state"
+                            | "get_messages"
+                            | "get_available_models"
+                            | "get_session_stats"
+                            | "get_commands"
+                            | "get_available_thinking_levels"
+                            | "get_last_assistant_text"
+                            | "get_fork_messages"
+                    )
+                );
+                self.request(number, &session, id, pure_read, |tag| {
+                    wire::tagged_command(command, tag)
+                })
+                .map_err(Refusal::from)
+            }
             // Tagged with the attachment, so its answer reaches only it.
             DeviceMessage::Desktop {
                 session,
                 id,
                 payload,
-            } => self.request(number, &session, id, |tag| {
-                wire::desktop_command(&payload, tag)
-            }),
+                pure_read,
+            } => self
+                .request(number, &session, id, pure_read, |tag| {
+                    wire::desktop_command(&payload, tag)
+                })
+                .map_err(Refusal::from),
             DeviceMessage::Answer {
                 session,
                 id,
                 answer,
             } => {
-                let mut state = self.state.lock().unwrap();
-                let attached = state
-                    .client(number)
-                    .is_some_and(|client| client.attached.iter().any(|a| a.session == session));
+                // A hibernated session starts its agent again for this, as
+                // for a prompt, and the answer is not met halfway by another
+                // hibernate.
+                let attached = {
+                    let mut state = self.state.lock().unwrap();
+                    state
+                        .client(number)
+                        .is_some_and(|client| client.attached.iter().any(|a| a.session == session))
+                };
                 if !attached {
                     return Err(NOT_ATTACHED.into());
                 }
+                let gate = self.wake_gate(&session)?;
+                let _answering = gate.lock().unwrap();
+                // Refused before anything wakes: an answer that fits no open
+                // question (already answered, expired, or one that never
+                // was) is not worth an agent.
+                let serial = {
+                    let mut state = self.state.lock().unwrap();
+                    let serial = state
+                        .attachment(number, &session)
+                        .ok_or(NOT_ATTACHED)?
+                        .number;
+                    let found = state.session(&session).ok_or(NO_SESSION)?;
+                    answer_fits(found, &id, &answer)?;
+                    serial
+                };
+                self.wake_locked(number, &session)
+                    .map_err(|refusal| refusal.reason)?;
+                let mut state = self.state.lock().unwrap();
+                state
+                    .attachment(number, &session)
+                    .filter(|a| a.number == serial)
+                    .ok_or(NOT_ATTACHED)?;
                 let found = state.session(&session).ok_or(NO_SESSION)?;
                 answer_question(found, &id, answer)?;
+                found.note_activity();
                 state.touched(&session);
                 Ok(None)
             }
@@ -2000,6 +2697,60 @@ impl Server {
             DeviceMessage::MakeHost { machines } => {
                 owner("make this machine the host")?;
                 self.change_role(|role| role.make_host(machines))
+                    .map_err(Refusal::from)
+            }
+            DeviceMessage::FirstHostApply { id, key, machines } => {
+                only_here("recover a first-host promotion")?;
+                if !cfg!(windows) {
+                    return Err("first-host recovery is available on Windows only".into());
+                }
+                let (outcome, snapshot, changed) = {
+                    let mut role = self.role.lock().unwrap();
+                    let before = wire::machine_list(role.list());
+                    let outcome = role.apply_first_host(&key, machines);
+                    let snapshot = role.list().clone();
+                    let after = wire::machine_list(&snapshot);
+                    (outcome, snapshot, (before != after).then_some(after))
+                };
+                if let Some(list) = changed {
+                    self.tell(&list, |via| via != Via::Paired);
+                    self.apply_web(None, None);
+                }
+                let outcome = match outcome {
+                    Ok(crate::role::FirstHostOutcome::Applied) => wire::FirstHostOutcome::Applied,
+                    Ok(crate::role::FirstHostOutcome::Cancelled) => {
+                        wire::FirstHostOutcome::Cancelled
+                    }
+                    Err(_) => wire::FirstHostOutcome::Unknown,
+                };
+                Ok(Some(if outcome == wire::FirstHostOutcome::Applied {
+                    wire::first_host_applied_with_role(&id, &key, &snapshot)
+                } else {
+                    wire::first_host_result(&id, &key, outcome)
+                }))
+            }
+            DeviceMessage::FirstHostResolve { id, key } => {
+                only_here("recover a first-host promotion")?;
+                if !cfg!(windows) {
+                    return Err("first-host recovery is available on Windows only".into());
+                }
+                let (outcome, snapshot) = {
+                    let mut role = self.role.lock().unwrap();
+                    let outcome = role.resolve_or_cancel(&key);
+                    (outcome, role.list().clone())
+                };
+                let outcome = match outcome {
+                    Ok(crate::role::FirstHostOutcome::Applied) => wire::FirstHostOutcome::Applied,
+                    Ok(crate::role::FirstHostOutcome::Cancelled) => {
+                        wire::FirstHostOutcome::Cancelled
+                    }
+                    Err(_) => wire::FirstHostOutcome::Unknown,
+                };
+                Ok(Some(if outcome == wire::FirstHostOutcome::Applied {
+                    wire::first_host_applied_with_role(&id, &key, &snapshot)
+                } else {
+                    wire::first_host_result(&id, &key, outcome)
+                }))
             }
             DeviceMessage::Machines => {
                 unpaired("read the machine list")?;
@@ -2008,10 +2759,12 @@ impl Server {
             DeviceMessage::PutMachines { machines } => {
                 owner("change the machine list")?;
                 self.change_role(|role| role.put(machines))
+                    .map_err(Refusal::from)
             }
             DeviceMessage::StepDown { host } => {
                 owner("change which machine is the host")?;
                 self.change_role(|role| role.step_down(host))
+                    .map_err(Refusal::from)
             }
             // An ntfy topic's URL is as good as a password: read only by
             // whoever may change it.
@@ -2021,6 +2774,16 @@ impl Server {
                 let mut channels = crate::notify::Channels::load(dir);
                 if let Some(ntfy) = ntfy {
                     channels = channels.with_ntfy(ntfy);
+                    #[cfg(test)]
+                    if let Some(probe) = notify_write_probe(dir) {
+                        let _ = probe.reached.send(());
+                        probe
+                            .release
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(20))
+                            .expect("notify writer released");
+                    }
                     channels.save(dir).map_err(|error| format!("{error:#}"))?;
                 }
                 let phones = crate::push::Store::load(dir).list().len();
@@ -2047,7 +2810,7 @@ impl Server {
                     }
                 })
                 .map(|()| None)
-                .map_err(|error| format!("could not read Engram: {error}"))
+                .map_err(|error| Refusal::from(format!("could not read Engram: {error}")))
             }
             // This machine's files are its owner's too: listed and read,
             // never written, on a thread of their own.
@@ -2066,7 +2829,7 @@ impl Server {
                     }
                 })
                 .map(|()| None)
-                .map_err(|error| format!("could not list it: {error}"))
+                .map_err(|error| Refusal::from(format!("could not list it: {error}")))
             }
             DeviceMessage::FsRead { id, path, limit } => {
                 if !via().is_some_and(Via::runs_programs) {
@@ -2079,7 +2842,7 @@ impl Server {
                     }
                 })
                 .map(|()| None)
-                .map_err(|error| format!("could not read it: {error}"))
+                .map_err(|error| Refusal::from(format!("could not read it: {error}")))
             }
             // Signing in to a provider here writes this machine's
             // credentials: the owner's, as running a program here is.
@@ -2094,19 +2857,28 @@ impl Server {
                     .client(number)
                     .map(|client| client.connection.clone())
                     .ok_or("the client's connection is closed")?;
-                self.logins.open(number, &id, connection).map(|()| None)
+                self.logins
+                    .open(number, &id, connection)
+                    .map(|()| None)
+                    .map_err(Refusal::from)
             }
             DeviceMessage::LoginInput { id, request } => {
                 if !via().is_some_and(Via::runs_programs) {
                     return Err(NOT_OWNER_LOGIN.into());
                 }
-                self.logins.input(number, &id, &request).map(|()| None)
+                self.logins
+                    .input(number, &id, &request)
+                    .map(|()| None)
+                    .map_err(Refusal::from)
             }
             DeviceMessage::LoginClose { id } => {
                 if !via().is_some_and(Via::runs_programs) {
                     return Err(NOT_OWNER_LOGIN.into());
                 }
-                self.logins.close(number, &id).map(|()| None)
+                self.logins
+                    .close(number, &id)
+                    .map(|()| None)
+                    .map_err(Refusal::from)
             }
             // Sent on a thread of its own: a slow service holds up nothing
             // else this client asked for.
@@ -2147,6 +2919,77 @@ impl Server {
         }
     }
 
+    /// A client's `get_image` worker: it answers each ask in turn, looking
+    /// the image up only when it gets to it (kept, else in the session's
+    /// conversation file), and sends it once the client caught up, as
+    /// [`Self::answer_apart`] does. So however many images a client asks for
+    /// at once, one answer is made at a time. It ends with the client.
+    fn image_worker(
+        server: Weak<Server>,
+        connection: Arc<Connection>,
+        turn: Arc<Mutex<()>>,
+    ) -> std::io::Result<mpsc::Sender<ImageAsk>> {
+        let (asks, received) = mpsc::channel::<ImageAsk>();
+        std::thread::Builder::new()
+            .name("get-image".into())
+            .spawn(move || {
+                for ask in received {
+                    let Some(server) = server.upgrade() else {
+                        return;
+                    };
+                    let found = server.find_image(&ask.session, &ask.reference);
+                    drop(server);
+                    let record = match found {
+                        Ok(Some(data)) if !crate::images::sendable(&data) => {
+                            json!({"type": "response", "command": "get_image", "success": false,
+                                "error": format!("{}: it is too large to send", wire::IMAGE_GONE)})
+                        }
+                        Ok(Some(data)) => json!({"type": "response", "command": "get_image",
+                            "success": true, "data": data}),
+                        Ok(None) => json!({"type": "response", "command": "get_image",
+                            "success": false, "error": wire::IMAGE_GONE}),
+                        Err(error) => json!({"type": "response", "command": "get_image",
+                            "success": false, "error": error}),
+                    };
+                    let reply = wire::response(&ask.session, &ask.id, record);
+                    let _turn = turn.lock().unwrap();
+                    while connection.unsent() > WINDOW && !connection.incoming().is_closed() {
+                        std::thread::sleep(WAIT_STEP);
+                    }
+                    if connection.send(&reply).is_err() {
+                        return;
+                    }
+                }
+            })
+            .map(|_| asks)
+    }
+
+    /// Session `id`'s image `reference`: kept, else read from its
+    /// conversation file. A file that can't be read now is an error, not the
+    /// image being gone.
+    fn find_image(&self, id: &str, reference: &str) -> Result<Option<Value>, String> {
+        let (kept, file, index) = {
+            let mut state = self.state.lock().unwrap();
+            let Some(session) = state.session(id) else {
+                return Ok(None);
+            };
+            (
+                session.images.get(reference),
+                session.session_file.clone(),
+                session.image_file.clone(),
+            )
+        };
+        match (kept, file) {
+            (Some(image), _) => Ok(Some(image)),
+            (None, Some(path)) => index
+                .lock()
+                .unwrap()
+                .find(&path, reference)
+                .map_err(|error| format!("could not read its conversation file: {error}")),
+            (None, None) => Ok(None),
+        }
+    }
+
     /// Make client `number`'s answer with `work` on a thread named `name`,
     /// so its other messages go on meanwhile, and send it once made; why
     /// not when no thread can make it. Nothing when the client is gone.
@@ -2183,30 +3026,451 @@ impl Server {
 
     /// Write client `number`'s command to attached `session`'s agent, its
     /// response to come back under the client's `id`; `command` is given
-    /// the attachment's number.
+    /// the attachment's number. A hibernated session starts its agent again
+    /// first, and the attachment follows the one that starts.
     fn request(
-        &self,
+        self: &Arc<Self>,
         number: u64,
         session: &str,
         id: String,
+        pure_read: bool,
         command: impl FnOnce(u64) -> Result<Value, String>,
     ) -> Result<Option<Value>, String> {
+        // Only what a client that follows the session writes wakes it.
+        {
+            let mut state = self.state.lock().unwrap();
+            state.attachment(number, session).ok_or(NOT_ATTACHED)?;
+        }
+        // A hibernated session starts its agent again for this, and the
+        // write is not met halfway by another hibernate.
+        let gate = self.wake_gate(session)?;
+        let _writing = gate.lock().unwrap();
+        // Still followed (it may have detached meanwhile), and a message the
+        // server won't deliver: neither wakes a session for nothing.
+        let serial = self
+            .state
+            .lock()
+            .unwrap()
+            .attachment(number, session)
+            .ok_or(NOT_ATTACHED)?
+            .number;
+        let command = command(serial)?;
+        let history = (command["type"] == "get_messages").then(|| self.next());
+        self.wake_locked(number, session)
+            .map_err(|refusal| refusal.reason)?;
         let mut state = self.state.lock().unwrap();
-        let attachment = state
-            .client(number)
-            .and_then(|client| client.attached.iter().find(|a| a.session == session))
-            .ok_or(NOT_ATTACHED)?;
-        let command = command(attachment.number)?;
-        let process = attachment
-            .process
-            .upgrade()
-            .ok_or("that session's agent stopped")?;
-        // Held while the command is written, so its response can't reach
-        // the forwarder before its id is known.
-        let mut pending = attachment.pending.lock().unwrap();
-        let ours = process.relay(command).map_err(|err| format!("{err:#}"))?;
-        pending.insert(ours, id);
+        // A wake can detach a client if its forwarder could not be started.
+        let pending = state
+            .attachment(number, session)
+            .filter(|a| a.number == serial)
+            .ok_or(NOT_ATTACHED)?
+            .pending
+            .clone();
+        let found = state.session(session).ok_or(NO_SESSION)?;
+        found.sync_work();
+        let process = found.process.as_ref().ok_or("that session hibernated")?;
+        // The state lock keeps the response from being handled before its
+        // id is known.
+        let ours = if pure_read {
+            process.relay(command).map_err(|err| format!("{err:#}"))?
+        } else {
+            let ours = found
+                .work
+                .relay(process, command)
+                .map_err(|err| format!("{err:#}"))?;
+            found.note_activity();
+            ours
+        };
+        pending
+            .lock()
+            .unwrap()
+            .insert(ours, PendingRequest { id, history });
         Ok(None)
+    }
+
+    /// The lock that orders starting session `id`'s agent again with putting
+    /// it to sleep, and with following it; why there is no such session.
+    fn wake_gate(&self, id: &str) -> Result<Arc<Mutex<()>>, String> {
+        let state = self.state.lock().unwrap();
+        let session = state
+            .sessions
+            .iter()
+            .find(|session| session.id == id)
+            .ok_or(NO_SESSION)?;
+        Ok(session.wake.clone())
+    }
+
+    /// Start session `id`'s agent again if it hibernated, resuming the
+    /// conversation it had, or a fresh one in its folder when it never had
+    /// any; awake, nothing happens. The caller holds its wake lock
+    /// ([`Self::wake_gate`]), so however many clients wake it at once, one
+    /// agent starts, and no hibernate meets the start halfway.
+    fn wake_locked(self: &Arc<Self>, number: u64, id: &str) -> Result<(), Refusal> {
+        let (cwd, launch, bot, resume) = {
+            let mut state = self.state.lock().unwrap();
+            let via = state.client(number).map(|client| client.via);
+            let awake = state
+                .sessions
+                .iter()
+                .find(|session| session.id == id)
+                .ok_or(NO_SESSION)?
+                .awake();
+            // Started while this waited for the lock.
+            if awake {
+                return Ok(());
+            }
+            if let Some(refusal) = state.stopped_refusal(via, id) {
+                return Err(refusal);
+            }
+            let session = state.session(id).ok_or(NO_SESSION)?;
+            if session.closing {
+                return Err("that session is closing".into());
+            }
+            (
+                session.cwd.clone(),
+                session.launch.clone(),
+                session.bot_id.clone(),
+                session.session_file.clone(),
+            )
+        };
+        // A conversation that is not there is never resumed: the session
+        // starts fresh in its folder, as one that never got a message does.
+        // A bot resumes only its own, or does not start.
+        let resume = resume.filter(|file| Path::new(file).is_file());
+        if bot.is_some() && resume.is_none() {
+            return Err("the bot conversation file is unavailable".into());
+        }
+        eprintln!("session {id}: waking");
+        let spawned = match bot {
+            Some(bot_id) => bot_backend(&cwd).and_then(|spec| {
+                self.spawn_bot(&spec, &bot_id, resume.as_deref())
+                    .map(|(process, incoming, file)| (process, incoming, Some(file)))
+            }),
+            None => Self::spawn_agent(&cwd, launch.as_ref(), resume.as_deref())
+                .map(|(process, incoming)| (process, incoming, resume)),
+        };
+        let (process, incoming, resume) =
+            spawned.map_err(|why| format!("could not start its agent again: {why}"))?;
+        let mut state = self.state.lock().unwrap();
+        let Some(session) = state.session(id) else {
+            // Closed meanwhile.
+            drop(state);
+            process.shutdown(STOP_GRACE);
+            return Err(NO_SESSION.into());
+        };
+        if session.closing {
+            drop(state);
+            process.shutdown(STOP_GRACE);
+            return Err("that session is closing".into());
+        }
+        // Install the session's tap before any attachment can see replies.
+        session.work = Work::track(&process);
+        session.process = Some(process.clone());
+        session.generation += 1;
+        session.session_file = resume;
+        session.restored = false;
+        session.stderr_tail = StderrTail::new();
+        session.exit_code = None;
+        // Start a new awake interval, whatever woke it. Subsequent reads
+        // of this agent don't change that interval.
+        session.since = now_ms();
+        session.awake_since = Instant::now();
+        session.last_activity = None;
+        let generation = session.generation;
+        // Every client that followed it while it slept follows the agent
+        // that starts: the same attachment, a forwarder on the new tap.
+        let mut following = Vec::new();
+        for client in &mut state.clients {
+            for attachment in &mut client.attached {
+                if attachment.session != id {
+                    continue;
+                }
+                let (sink, records) = async_channel::bounded(BACKLOG);
+                process.tap(sink);
+                let (gate, records) = (Gate::default(), Arc::new(records));
+                following.push((
+                    client.number,
+                    attachment.number,
+                    client.connection.clone(),
+                    attachment.pending.clone(),
+                    attachment.paging.clone(),
+                    gate.clone(),
+                    records.clone(),
+                ));
+                attachment.forwarding = Some(Forwarding { gate, records });
+            }
+        }
+        state.refresh(id);
+        state.persist(&self.saved_path());
+        state.announce();
+        drop(state);
+        eprintln!("session {id}: woken");
+        self.follow_later(id, generation, incoming)?;
+        self.remember_file_later(id);
+        // Their client never detached, so it gets what the new agent says
+        // from where it left off, without a snapshot of its own.
+        for (number, serial, connection, pending, paging, gate, records) in following {
+            let forwarder = Forwarder {
+                session: id.to_string(),
+                tag: serial,
+                connection,
+                records,
+                pending,
+                paging,
+                gate,
+                process: Arc::downgrade(&process),
+                server: Arc::downgrade(self),
+            };
+            let server = self.clone();
+            if let Err(error) =
+                std::thread::Builder::new()
+                    .name("forward".into())
+                    .spawn(move || {
+                        let end = forwarder.run(None);
+                        server.ended(number, serial, end);
+                    })
+            {
+                // Not left attached receiving nothing: it is let go of and
+                // told why, as a client whose agent stopped is, alone.
+                eprintln!("session {id}: could not follow it for a client: {error}");
+                self.unforwarded(number, serial, id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Let go of attachment `serial` of client `number`, whose forwarder
+    /// could not start, telling the client why: the session runs on, but this
+    /// client no longer follows it.
+    fn unforwarded(&self, number: u64, serial: u64, session: &str) {
+        let mut state = self.state.lock().unwrap();
+        let Some(client) = state.client(number) else {
+            return;
+        };
+        let before = client.attached.len();
+        client
+            .attached
+            .retain(|attachment| attachment.number != serial);
+        if client.attached.len() < before {
+            let _ = client.connection.send(&wire::detached(
+                session,
+                "the session's agent could not be followed",
+            ));
+        }
+    }
+
+    /// Called under the state lock so startup and setting retries share one worker.
+    fn ensure_idle_worker(self: &Arc<Self>, state: &mut State) -> std::io::Result<()> {
+        if state.has_idle_worker() {
+            return Ok(());
+        }
+        if state.stopping {
+            return Err(std::io::Error::other("the server is stopping"));
+        }
+        let (stop, wait) = mpsc::channel();
+        let server = Arc::downgrade(self);
+        let task = std::thread::Builder::new()
+            .name("idle-sweep".into())
+            .spawn(move || {
+                while wait.recv_timeout(IDLE_SWEEP_STEP) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    let Some(server) = server.upgrade() else {
+                        break;
+                    };
+                    server.sweep_idle();
+                }
+            })?;
+        state.idle_worker = Some((stop, task));
+        Ok(())
+    }
+
+    /// Observe replies even from agents without attached clients, whether
+    /// or not automatic hibernation is enabled. No shared state or other
+    /// session's wake lock is held during an agent probe.
+    fn sweep_idle(self: &Arc<Self>) {
+        let due: Vec<_> = {
+            let mut state = self.state.lock().unwrap();
+            let timeout = state.sweep_timeout();
+            state
+                .sessions
+                .iter_mut()
+                .filter_map(|session| {
+                    session.sync_work();
+                    let backed_off = session.work.skip_probe();
+                    (!backed_off
+                        && session.idle_past(timeout)
+                        && session.hibernate_refusal().is_none())
+                    .then(|| session.id.clone())
+                })
+                .collect()
+        };
+        for id in due {
+            let _ = self.hibernate(&id, true);
+        }
+    }
+
+    /// Put session `id` to sleep when S4 allows it and it is quiet
+    /// ([`QUIET`]): its conversation file is remembered first (as `stop`
+    /// does), its agent and everything it started stop, and the session stays
+    /// listed, hibernated, with the clients that follow it still attached:
+    /// what one of them writes next starts the agent again
+    /// ([`Self::wake_locked`]). Why not, otherwise — and a refusal changes
+    /// nothing, its saved sessions included.
+    fn hibernate(self: &Arc<Self>, id: &str, sweep: bool) -> Result<(), String> {
+        let gate = self.wake_gate(id)?;
+        // Against a wake of the same session: neither meets the other half
+        // way, and a prompt written now reaches the agent that starts after.
+        let _hibernating = if sweep {
+            gate.try_lock().map_err(|_| "that session is busy")?
+        } else {
+            gate.lock().unwrap()
+        };
+        let check = |launching: &HashMap<String, String>, state: &mut State| {
+            if launching.values().any(|session| session == id) {
+                return Err("that session is starting a bot assignment".into());
+            }
+            state.may_hibernate(id, sweep)
+        };
+        {
+            let launching = self.assignment_writes.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            check(&launching, &mut state)?;
+            let asleep = state
+                .sessions
+                .iter()
+                .find(|session| session.id == id)
+                .is_some_and(|session| !session.awake());
+            if asleep {
+                // Asleep already: left as it is.
+                return Ok(());
+            }
+        }
+        // Its conversation file before it goes, as a stop remembers it, so a
+        // later wake resumes it. Asked here and applied below, under the check
+        // that decides: a refusal writes nothing. A file its agent won't name
+        // is never slept on, since resuming a stale one would bring back the
+        // wrong conversation.
+        let probe_started = Instant::now();
+        let AgentState { file, name, busy } = match self.read_agent_state(id) {
+            Some(remembered) => remembered,
+            None => {
+                // The RPC helper reports errors without a typed timeout;
+                // only failed probes that reached the deadline back off.
+                let timed_out = probe_started.elapsed() >= FILE_DEADLINE;
+                let mut state = self.state.lock().unwrap();
+                let session = state.session(id).ok_or(NO_SESSION)?;
+                if sweep && timed_out && session.last_activity.is_none_or(|at| at < probe_started) {
+                    session.work.defer_probe();
+                }
+                return Err("could not read its conversation file; it was not put to sleep".into());
+            }
+        };
+        if busy {
+            return Err("that session is running a turn".into());
+        }
+        let process = {
+            let launching = self.assignment_writes.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            // Checked again under the lock it shares with `request` and
+            // `answer`, which also hold its wake lock: nothing written in
+            // between is lost.
+            check(&launching, &mut state)?;
+            drop(launching);
+            if state.session(id).is_none() {
+                // Gone meanwhile: a client closed it.
+                return Err(NO_SESSION.into());
+            }
+            // What its agent said of its conversation and name just now,
+            // applied only because it goes.
+            if let Some(session) = state.session(id) {
+                if let Some(name) = name.as_deref() {
+                    session.rename(name);
+                }
+                if file.is_some() {
+                    session.session_file = file;
+                }
+            }
+            // Everyone that follows it keeps following: its forwarder parks
+            // until a wake starts the agent again.
+            for client in &mut state.clients {
+                for attachment in &mut client.attached {
+                    if attachment.session == id
+                        && let Some(forwarding) = &attachment.forwarding
+                    {
+                        forwarding.gate.park();
+                    }
+                }
+            }
+            let process = state.session(id).and_then(|session| session.process.take());
+            if let Some(session) = state.session(id) {
+                // The exit of the agent it just lost is neither its failure
+                // nor its end: its follower is of a generation it left.
+                session.generation += 1;
+                session.work = Work::default();
+                // Asleep, it holds no images: a fetch reads them from its file.
+                session.images = Images::default();
+            }
+            state.refresh(id);
+            state.persist(&self.saved_path());
+            state.announce();
+            process
+        };
+        let Some(process) = process else {
+            return Ok(());
+        };
+        eprintln!("session {id}: hibernated");
+        process.shutdown(STOP_GRACE);
+        // Before a wake may start another agent on the same conversation.
+        for _ in 0..(STOP_GRACE.as_millis() / 50 + 20) {
+            if process.ended() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    }
+
+    /// Unlist session `id`, which has no agent left to stop, and let go of
+    /// every client that follows it, as the exit of a running one does.
+    fn unlist(&self, id: &str) {
+        let mut state = self.state.lock().unwrap();
+        let stopped = state
+            .sessions
+            .iter()
+            .find(|session| session.id == id)
+            .and_then(|session| {
+                session
+                    .ended
+                    .as_ref()
+                    .map(|_| (session.stderr_tail.clone(), session.exit_code))
+            });
+        state.sessions.retain(|session| session.id != id);
+        state.persist(&self.saved_path());
+        state.announce();
+        let mut told = Vec::new();
+        for client in &mut state.clients {
+            let connection = client.connection.clone();
+            let via = client.via;
+            let before = client.attached.len();
+            client
+                .attached
+                .retain(|attachment| attachment.session != id);
+            if client.attached.len() < before {
+                told.push((connection, via));
+            }
+        }
+        drop(state);
+        for (connection, via) in told {
+            let (code, stderr) = stopped
+                .as_ref()
+                .map(|(tail, code)| stop_details(Some(via), tail, *code))
+                .unwrap_or((None, Vec::new()));
+            let _ = connection.send(&wire::detached_with_details(
+                id,
+                "the session's agent stopped",
+                code,
+                &stderr,
+            ));
+        }
     }
 
     /// Start an agent in `cwd` (`~` is this account's home), by `launch`
@@ -2276,7 +3540,10 @@ impl Server {
                 outcome: Outcome::NotDelivered("the assignment prompt was not sent".into()),
             };
             assignments::save_run(&history, assignment_id, &run)?;
-            launching.insert(assignment_id.to_owned());
+            launching.insert(
+                assignment_id.to_owned(),
+                run.session_id.clone().expect("the launch is reserved"),
+            );
             (assignment, run, cwd, spec)
         };
         // Until it is a session or has failed, rotation keeps it.
@@ -2334,11 +3601,36 @@ impl Server {
             "Bot instructions:\n{}\n\nAssignment:\n{}",
             bot.spec.instructions, assignment.text
         );
-        let delivered = process
-            .request_blocking(json!({"type":"prompt", "message":message}), FILE_DEADLINE)
-            .is_ok();
-        self.register(start, process, incoming)?;
-        if delivered {
+        let mut work = Work::track(&process);
+        let (sink, receipts) = async_channel::unbounded();
+        process.tap(sink);
+        let delivered: Result<bool, String> = work
+            .relay(&process, json!({"type":"prompt", "message":message}))
+            .map_or(Ok(false), |id| {
+                // The assignment API has its own deadline, but letting it
+                // expire must not consume the session's eventual reply.
+                let (send, wait) = mpsc::channel();
+                let records = receipts.clone();
+                let task = std::thread::Builder::new()
+                    .name("assignment-receipt".into())
+                    .spawn(move || {
+                        while let Ok(record) = records.recv_blocking() {
+                            if record["type"] == "response" && record["id"] == id {
+                                let _ = send.send(record["success"] == true);
+                                break;
+                            }
+                        }
+                    })
+                    .map_err(|error| format!("could not start the assignment receipt: {error}"))?;
+                let delivered = wait.recv_timeout(FILE_DEADLINE) == Ok(true);
+                receipts.close();
+                let _ = task.join();
+                Ok(delivered)
+            });
+        // A receipt failure doesn't undo the send: list the session before
+        // returning that error, and leave the delivery unconfirmed.
+        self.register(start, process, incoming, work)?;
+        if delivered? {
             save_outcome(run, Outcome::Delivered)?;
         }
         Ok(())
@@ -2364,6 +3656,7 @@ impl Server {
                 session_file: start.resume.clone(),
                 launch: None,
                 bot_id: start.bot_id.clone(),
+                hibernated: false,
             },
             None,
         ));
@@ -2411,6 +3704,24 @@ impl Server {
         Ok((process, incoming, file.to_owned()))
     }
 
+    fn apply_agent_env(env: &mut Vec<(String, std::ffi::OsString)>, launch: Option<&Launch>) {
+        let Some(launch) = launch else { return };
+        env.extend(
+            launch
+                .env
+                .iter()
+                .map(|(key, value)| (key.clone(), value.into())),
+        );
+        // Derive ownership per child. Older servers reject new launch.env keys.
+        if launch
+            .env
+            .iter()
+            .any(|(key, value)| key == "GENTLE_SHELL_GPUI_INSTANCE" && !value.is_empty())
+        {
+            env.push(("GENTLE_SHELL_GPUI_GIT_OWNER".into(), "1".into()));
+        }
+    }
+
     /// Start an agent in `cwd` as the server resolves `gentle-shell`, with
     /// what a local tab's `launch` adds (its allowed variables, the app's
     /// instructions, extensions and toolchain folders), resuming the
@@ -2425,14 +3736,7 @@ impl Server {
             None => pi_rpc::resolve_backend(cwd),
         }
         .map_err(|err| format!("{err:#}"))?;
-        if let Some(launch) = launch {
-            spec.env.extend(
-                launch
-                    .env
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.into())),
-            );
-        }
+        Self::apply_agent_env(&mut spec.env, launch);
         if let Some(file) = resume {
             spec.args.push("--session".into());
             spec.args.push(file.to_string());
@@ -2452,7 +3756,8 @@ impl Server {
         } else {
             Self::spawn_agent(&start.cwd, start.launch.as_ref(), start.resume.as_deref())?
         };
-        self.register(start, process, incoming)
+        let work = Work::track(&process);
+        self.register(start, process, incoming, work)
     }
 
     fn register(
@@ -2460,6 +3765,7 @@ impl Server {
         start: Start,
         process: Arc<PiProcess>,
         incoming: async_channel::Receiver<Incoming>,
+        work: Work,
     ) -> Result<(), String> {
         let id = start.id;
         {
@@ -2472,21 +3778,29 @@ impl Server {
                 id: id.clone(),
                 title: start.title,
                 cwd: start.cwd,
-                process,
+                process: Some(process),
                 generation: 0,
+                wake: Arc::default(),
                 launch: start.launch,
                 bot_id: start.bot_id,
                 questions: Vec::new(),
                 running: false,
                 background: Default::default(),
                 ended: None,
+                stderr_tail: StderrTail::new(),
+                exit_code: None,
                 closing: false,
                 closed: None,
                 activity: Activity::Idle,
                 since: now_ms(),
+                awake_since: Instant::now(),
+                last_activity: None,
+                work,
                 session_file: start.resume,
                 restored: start.restored,
                 named: false,
+                images: Images::default(),
+                image_file: Arc::default(),
             });
             state.parked_bots.retain(|(saved, _)| saved.id != id);
             state.persist(&self.saved_path());
@@ -2526,6 +3840,13 @@ impl Server {
         resume: Option<String>,
     ) -> Result<(), String> {
         let cwd = folder(cwd)?;
+        // Its wake lock, as hibernate, wake and the clients' writes hold it:
+        // a restart, a sleep and a wake of the same session are serialized
+        // per session, so one never starts an agent while another stops the
+        // one in the session, and neither is left following an agent nobody
+        // owns.
+        let gate = self.wake_gate(id)?;
+        let _restarting = gate.lock().unwrap();
         // Out of the way first: the attachments end quietly, and the old
         // agent's exit is no failure.
         let (old, launch, bot, resume, attached) = {
@@ -2558,6 +3879,7 @@ impl Server {
             // Restarted: a close waiting to stop it is undone.
             session.closed = None;
             session.generation += 1;
+            session.work = Work::default();
             let launch = if bot.is_some() {
                 None
             } else {
@@ -2570,7 +3892,9 @@ impl Server {
                     if attachment.session != id {
                         return true;
                     }
-                    attachment.gate.close();
+                    if let Some(forwarding) = &attachment.forwarding {
+                        forwarding.gate.close();
+                    }
                     attached.push(client.connection.clone());
                     false
                 });
@@ -2578,12 +3902,14 @@ impl Server {
             (old, launch, bot, resume, attached)
         };
         // The conversation file is written by one agent at a time.
-        old.shutdown(STOP_GRACE);
-        for _ in 0..(STOP_GRACE.as_millis() / 50 + 20) {
-            if old.ended() {
-                break;
+        if let Some(old) = &old {
+            old.shutdown(STOP_GRACE);
+            for _ in 0..(STOP_GRACE.as_millis() / 50 + 20) {
+                if old.ended() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
             }
-            std::thread::sleep(Duration::from_millis(50));
         }
         let spawned = match bot {
             Some((spec, bot_id)) => self
@@ -2603,14 +3929,20 @@ impl Server {
         session.questions.clear();
         session.running = false;
         session.restored = false;
+        session.stderr_tail = StderrTail::new();
+        session.exit_code = None;
         session.cwd = cwd;
         session.launch = launch;
         let generation = session.generation;
         let started = match spawned {
             Ok((process, incoming)) => {
-                session.process = process;
+                session.work = Work::track(&process);
+                session.process = Some(process);
                 session.ended = None;
                 session.session_file = resume;
+                session.since = now_ms();
+                session.awake_since = Instant::now();
+                session.last_activity = None;
                 Some(incoming)
             }
             Err(why) => {
@@ -2644,12 +3976,16 @@ impl Server {
         let mut exit = None;
         while let Ok(item) = incoming.recv_blocking() {
             match item {
-                Incoming::Ui(request) if request.method.is_dialog() => {
-                    if let Some(timeout) = request.timeout {
-                        self.expire_later(id, request.id.clone(), timeout);
-                    }
+                Incoming::Ui(request) => {
                     let mut state = self.state.lock().unwrap();
                     if let Some(session) = state.live(id, generation) {
+                        session.sync_work();
+                        if !request.method.is_dialog() {
+                            continue;
+                        }
+                        if let Some(timeout) = request.timeout {
+                            self.expire_later(id, request.id.clone(), timeout);
+                        }
                         session.questions.push(request);
                         state.touched(id);
                     }
@@ -2658,6 +3994,7 @@ impl Server {
                     let mut state = self.state.lock().unwrap();
                     let mut retitled = false;
                     if let Some(session) = state.live(id, generation) {
+                        session.sync_work();
                         match event["type"].as_str() {
                             Some("agent_start") => {
                                 session.running = true;
@@ -2716,13 +4053,34 @@ impl Server {
                         state.touched(id);
                     }
                 }
-                Incoming::Stderr(line) => eprintln!("session {id}: {line}"),
+                Incoming::Stderr(line) => {
+                    eprintln!("session {id}: {line}");
+                    let mut state = self.state.lock().unwrap();
+                    if let Some(session) = state.live(id, generation) {
+                        session.stderr_tail.push(&line);
+                    }
+                }
                 Incoming::Exited(code) => {
                     eprintln!("session {id}: agent exited ({code:?})");
                     exit = Some(code);
+                    // The stderr reader may still hand over lines the agent
+                    // wrote before it exited; take them until it closes,
+                    // briefly in case something it left holds stderr open.
+                    let deadline = Instant::now() + Duration::from_millis(50);
+                    drain_stderr(
+                        incoming,
+                        deadline,
+                        || std::thread::sleep(Duration::from_millis(1)),
+                        |line| {
+                            eprintln!("session {id}: {line}");
+                            let mut state = self.state.lock().unwrap();
+                            if let Some(session) = state.live(id, generation) {
+                                session.stderr_tail.push(&line);
+                            }
+                        },
+                    );
                     break;
                 }
-                Incoming::Ui(_) => {}
             }
         }
         let mut state = self.state.lock().unwrap();
@@ -2731,6 +4089,7 @@ impl Server {
         let Some(session) = state.live(id, generation) else {
             return;
         };
+        let code = exit.flatten();
         match ended_by(exit, session.closing || stopping) {
             None => {
                 state.sessions.retain(|session| session.id != id);
@@ -2738,6 +4097,8 @@ impl Server {
             }
             Some(why) => {
                 session.ended = Some(why);
+                session.exit_code = code;
+                session.work = Work::default();
                 session.running = false;
                 session.background.clear();
                 session.questions.clear();
@@ -2781,17 +4142,23 @@ impl Server {
             // Still its close: undone or replaced since, the sender is gone.
             let current = matches!(cancelled.try_recv(), Err(mpsc::TryRecvError::Empty));
             let pending = state.session(&id).filter(|s| current && !s.closing);
-            let Some(session) = pending else {
+            let Some((asleep, process)) = pending.map(|session| {
+                // An agent that stopped on its own, or none at all because
+                // it hibernated, leaves nothing for the close to stop.
+                if session.ended.is_some() || session.process.is_none() {
+                    return (true, None);
+                }
+                session.closing = true;
+                (false, session.process.clone())
+            }) else {
                 return;
             };
             eprintln!("session {id}: closed");
-            if session.ended.is_some() {
-                // Its agent stopped on its own meanwhile.
-                state.sessions.retain(|s| s.id != id);
-                state.announce();
-            } else {
-                session.closing = true;
-                session.process.shutdown(STOP_GRACE);
+            drop(state);
+            if asleep {
+                server.unlist(&id);
+            } else if let Some(process) = process {
+                process.shutdown(STOP_GRACE);
             }
         });
     }
@@ -2811,7 +4178,9 @@ impl Server {
                 let open = session.questions.len();
                 session.questions.retain(|q| q.id != question);
                 if session.questions.len() < open {
-                    session.process.expire_ui(&question);
+                    if let Some(process) = &session.process {
+                        process.expire_ui(&question);
+                    }
                     state.touched(&id);
                 }
             }
@@ -2819,15 +4188,27 @@ impl Server {
     }
 
     /// Attach client `number` to `session`: a tap on its agent, and the
-    /// requests whose answers make the snapshot, before any record goes.
-    fn attach(self: &Arc<Self>, number: u64, session: String) -> Result<(), String> {
+    /// requests whose answers make the snapshot, before any record goes. A
+    /// hibernated session starts its agent again first.
+    fn attach(
+        self: &Arc<Self>,
+        number: u64,
+        session: String,
+        history_paging: bool,
+    ) -> Result<(), Refusal> {
+        // Its wake lock, held while its agent starts and this attachment is
+        // made: a hibernate never slips between the two.
+        let gate = self.wake_gate(&session)?;
+        let _attaching = gate.lock().unwrap();
+        self.wake_locked(number, &session)?;
         let mut state = self.state.lock().unwrap();
+        let via = state.client(number).map(|client| client.via);
+        if let Some(refusal) = state.stopped_refusal(via, &session) {
+            return Err(refusal);
+        }
         let process = match state.session(&session) {
             None => return Err(NO_SESSION.into()),
-            Some(found) => match &found.ended {
-                Some(why) => return Err(format!("that session's agent stopped: {why}")),
-                None => found.process.clone(),
-            },
+            Some(found) => found.process.clone().ok_or("that session hibernated")?,
         };
         let client = state.client(number).ok_or(NOT_ATTACHED)?;
         if client.attached.iter().any(|a| a.session == session) {
@@ -2842,23 +4223,26 @@ impl Server {
         let (messages, state_id) = asked.map_err(|err| format!("{err:#}"))?;
         let serial = self.next();
         let pending = Pending::default();
+        let paging = history_paging.then(crate::history::History::default);
         let gate = Gate::default();
+        let records = Arc::new(records);
         let forwarder = Forwarder {
             session: session.clone(),
             tag: serial,
             connection: client.connection.clone(),
             records: records.clone(),
             pending: pending.clone(),
+            paging: paging.clone(),
             gate: gate.clone(),
             process: Arc::downgrade(&process),
+            server: Arc::downgrade(self),
         };
         client.attached.push(Attachment {
             session: session.clone(),
             number: serial,
             pending,
-            gate,
-            process: Arc::downgrade(&process),
-            records,
+            paging,
+            forwarding: Some(Forwarding { gate, records }),
         });
         // Attached again: a close waiting to stop it is undone.
         if let Some(found) = state.session(&session)
@@ -2873,16 +4257,49 @@ impl Server {
         std::thread::Builder::new()
             .name("forward".into())
             .spawn(move || {
-                let end = forwarder.run(&messages, &state_id);
+                let end = forwarder.run(Some((&messages, &state_id)));
                 server.ended(number, serial, end);
             })
             .map(|_| ())
-            .map_err(|err| err.to_string())
+            .map_err(|err| Refusal::from(err.to_string()))
     }
 
     /// Attachment `serial` of client `number` stopped forwarding: a client
-    /// that fell behind is dropped, one whose agent stopped is told.
+    /// that fell behind is dropped, one whose agent stopped is told, and one
+    /// whose agent hibernated stays attached, waiting for a wake.
     fn ended(&self, number: u64, serial: u64, end: End) {
+        // A stopped forwarder can wake before the follower has recorded the
+        // agent's exit code and tail: give it a moment so the message carries
+        // them.
+        if matches!(end, End::Stopped) {
+            let until = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < until {
+                let pending = {
+                    let mut state = self.state.lock().unwrap();
+                    let session = state
+                        .client(number)
+                        .and_then(|client| {
+                            client
+                                .attached
+                                .iter()
+                                .find(|attachment| attachment.number == serial)
+                        })
+                        .map(|attachment| attachment.session.clone());
+                    let Some(session) = session.and_then(|id| state.session(&id)) else {
+                        break;
+                    };
+                    session.ended.is_none()
+                        && session
+                            .process
+                            .as_ref()
+                            .is_some_and(|process| process.ended())
+                };
+                if !pending {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         let mut state = self.state.lock().unwrap();
         let Some(client) = state.client(number) else {
             return;
@@ -2890,14 +4307,29 @@ impl Server {
         let Some(at) = client.attached.iter().position(|a| a.number == serial) else {
             return;
         };
+        // Parked by a hibernate: it keeps following, and a wake starts its
+        // forwarder again.
+        if matches!(end, End::Parked) {
+            return;
+        }
         let attachment = client.attached.remove(at);
+        let via = client.via;
+        let connection = client.connection.clone();
         match end {
             End::Stopped => {
-                let detached = wire::detached(&attachment.session, "the session's agent stopped");
-                let _ = client.connection.send(&detached);
+                let (code, stderr) = state
+                    .session(&attachment.session)
+                    .map(|session| session_stop_details(Some(via), session))
+                    .unwrap_or((None, Vec::new()));
+                let _ = connection.send(&wire::detached_with_details(
+                    &attachment.session,
+                    "the session's agent stopped",
+                    code,
+                    &stderr,
+                ));
             }
             End::Behind => state.clients.retain(|client| client.number != number),
-            End::Detached => {}
+            End::Detached | End::Parked => {}
         }
     }
 }
@@ -2967,19 +4399,26 @@ fn ended_by(exit: Option<Option<i32>>, asked: bool) -> Option<String> {
 }
 /// Answer `session`'s open question `id`, when `answer` fits it.
 fn answer_question(session: &mut Session, id: &str, answer: UiAnswer) -> Result<(), String> {
+    let process = session.process.clone().ok_or("that session hibernated")?;
+    let index = answer_fits(session, id, &answer)?;
+    session.questions.remove(index);
+    process
+        .respond_ui(id, answer)
+        .map_err(|err| format!("{err:#}"))
+}
+
+/// Where `session`'s open question `id` is, when `answer` fits it, so an
+/// answer the server will refuse is refused before anything wakes for it.
+fn answer_fits(session: &Session, id: &str, answer: &UiAnswer) -> Result<usize, String> {
     let index = session
         .questions
         .iter()
         .position(|question| question.id == id)
         .ok_or("that question was already answered, or it expired")?;
-    if !session.questions[index].method.accepts(&answer) {
+    if !session.questions[index].method.accepts(answer) {
         return Err("that answer does not fit the question".into());
     }
-    session.questions.remove(index);
-    session
-        .process
-        .respond_ui(id, answer)
-        .map_err(|err| format!("{err:#}"))
+    Ok(index)
 }
 
 /// Moves one session's records to one client, on a thread of its own.
@@ -2988,18 +4427,24 @@ struct Forwarder {
     /// The attachment's number: its Desktop requests' tag.
     tag: u64,
     connection: Arc<Connection>,
-    records: async_channel::Receiver<Value>,
+    records: Arc<async_channel::Receiver<Value>>,
     pending: Pending,
+    paging: Option<crate::history::History>,
     gate: Gate,
     process: Weak<PiProcess>,
+    server: Weak<Server>,
 }
 
 impl Forwarder {
-    /// Send the snapshot, then every record, until the client falls behind
-    /// or the agent stops. `messages` and `state` are the ids of the
-    /// `get_messages` and `get_state` requests sent after the tap began.
-    fn run(self, messages: &str, state: &str) -> End {
-        if let Err(end) = self.join(messages, state) {
+    /// Send the snapshot when there is one, then every record, until the
+    /// client falls behind or the agent stops. `messages` and `state` are the
+    /// ids of the `get_messages` and `get_state` requests sent after the tap
+    /// began; a session that woke under a client that never detached has
+    /// neither, and gets what its new agent says from where it left off.
+    fn run(self, snapshot: Option<(&str, &str)>) -> End {
+        if let Some((messages, state)) = snapshot
+            && let Err(end) = self.join(messages, state)
+        {
             return end;
         }
         loop {
@@ -3021,25 +4466,39 @@ impl Forwarder {
         let mut conversation = None;
         let mut held = Vec::new();
         loop {
-            let record = self.next()?;
+            let mut record = self.next()?;
             let answers = |id: &str| record["type"] == "response" && record["id"] == id;
             match &conversation {
                 None if answers(messages) => {
-                    conversation = Some(record["data"]["messages"].clone());
+                    conversation = Some(
+                        record
+                            .pointer_mut("/data/messages")
+                            .map(Value::take)
+                            .unwrap_or_default(),
+                    );
                 }
                 None if is_question(&record) => questions.push(record),
                 None if record["type"] == "extension_ui_response" => {
                     questions.retain(|question| question["id"] != record["id"]);
                 }
                 None if record["type"] != "response" => {}
-                Some(conversation) if answers(state) => {
-                    let snapshot = wire::snapshot(
+                Some(_) if answers(state) => {
+                    let mut conversation = conversation.take().unwrap();
+                    self.keep_large_images(&mut conversation);
+                    let mut snapshot = wire::snapshot(
                         &self.session,
-                        conversation.clone(),
+                        conversation,
                         record["data"].clone(),
                         questions,
                     );
-                    self.send(&snapshot)?;
+                    if let Some(history) = &self.paging
+                        && history.refresh(self.tag, &mut snapshot).is_err()
+                    {
+                        // Keep the bounded fallback usable, but distinguish a storage
+                        // failure from a complete, unpaged conversation.
+                        snapshot["historyError"] = json!("paging_unavailable");
+                    }
+                    self.send(snapshot, true)?;
                     for record in held {
                         self.forward(record)?;
                     }
@@ -3052,13 +4511,19 @@ impl Forwarder {
     }
 
     /// The next record, or why there is none: a tap closed while its agent
-    /// runs was full.
+    /// runs was full, one whose session hibernated parks this forwarder, and
+    /// one whose agent ended stops it.
     fn next(&self) -> Result<Value, End> {
+        if self.gate.parked() {
+            return Err(End::Parked);
+        }
         if self.records.is_closed() && !self.stopped() {
             return Err(End::Behind);
         }
         self.records.recv_blocking().map_err(|_| {
-            if self.stopped() {
+            if self.gate.parked() {
+                End::Parked
+            } else if self.stopped() {
                 End::Stopped
             } else {
                 End::Behind
@@ -3070,17 +4535,64 @@ impl Forwarder {
         self.process.upgrade().is_none_or(|process| process.ended())
     }
 
+    /// Take the large images out of `messages`, a history about to be sent,
+    /// keeping them with the session for `get_image`.
+    fn keep_large_images(&self, messages: &mut Value) {
+        let images = Images::detach(messages);
+        let Some(server) = self.server.upgrade() else {
+            return;
+        };
+        let mut state = server.state.lock().unwrap();
+        // Only for the agent it still runs: one put to sleep meanwhile
+        // keeps none (a fetch reads them from its file).
+        if let Some(session) = state.session(&self.session)
+            && let Some(running) = &session.process
+            && self
+                .process
+                .upgrade()
+                .is_some_and(|ours| Arc::ptr_eq(&ours, running))
+        {
+            session.images.absorb(images);
+        }
+    }
+
     /// Send `record` as the relay message it makes: a response to one of
     /// this client's requests with its id back, an answer as `resolved`,
     /// anything else as an event. Other clients' responses are not sent.
-    fn forward(&self, record: Value) -> Result<(), End> {
+    fn forward(&self, mut record: Value) -> Result<(), End> {
+        let mut history = false;
         let message = match record["type"].as_str() {
             Some("response") => {
                 let ours = record["id"].as_str().unwrap_or_default();
-                let Some(id) = self.pending.lock().unwrap().remove(ours) else {
+                let Some(server) = self.server.upgrade() else {
+                    return Err(End::Stopped);
+                };
+                let mut state = server.state.lock().unwrap();
+                let Some(request) = self.pending.lock().unwrap().remove(ours) else {
                     return Ok(());
                 };
-                wire::response(&self.session, &id, record)
+                if let Some(session) = state.session(&self.session)
+                    && let (Some(current), Some(ours)) = (&session.process, self.process.upgrade())
+                    && Arc::ptr_eq(current, &ours)
+                {
+                    session.sync_work();
+                }
+                drop(state);
+                if let Some(serial) = request.history
+                    && record["success"] == true
+                {
+                    history = true;
+                    if let Some(messages) = record.pointer_mut("/data/messages") {
+                        self.keep_large_images(messages);
+                    }
+                    if let Some(paging) = &self.paging
+                        && let Err(error) = paging.refresh(serial, &mut record["data"])
+                    {
+                        record = json!({"type":"response","command":"get_messages","success":false,"error":error});
+                        history = false;
+                    }
+                }
+                wire::response(&self.session, &request.id, record)
             }
             Some("extension_ui_response") => {
                 wire::resolved(&self.session, record["id"].as_str().unwrap_or_default())
@@ -3095,13 +4607,18 @@ impl Forwarder {
             },
             _ => wire::event(&self.session, record),
         };
-        self.send(&message)
+        self.send(message, history)
     }
 
     /// Send `message` once the client has caught up to [`WINDOW`], unless
-    /// its backlog overflows or its connection closes first.
-    fn send(&self, message: &Value) -> Result<(), End> {
+    /// its backlog overflows, its connection closes, or its agent hibernated
+    /// first.
+    fn send(&self, message: Value, history: bool) -> Result<(), End> {
+        let message = wire::bounded_session_message(message, history);
         while self.connection.unsent() > WINDOW {
+            if self.gate.parked() {
+                return Err(End::Parked);
+            }
             if self.connection.incoming().is_closed()
                 || (self.records.is_closed() && !self.stopped())
             {
@@ -3109,7 +4626,42 @@ impl Forwarder {
             }
             std::thread::sleep(WAIT_STEP);
         }
-        self.gate.send(&self.connection, message)
+        self.gate.send(&self.connection, &message)
+    }
+}
+
+/// Drain the stderr lines the reader still holds after the agent exited,
+/// stopping when its channel closes or `deadline` passes, so a stream that
+/// stays open never holds the exit past it.
+fn drain_stderr(
+    incoming: &async_channel::Receiver<Incoming>,
+    deadline: Instant,
+    mut wait: impl FnMut(),
+    mut on_line: impl FnMut(String),
+) {
+    loop {
+        match incoming.try_recv() {
+            Ok(Incoming::Stderr(line)) => {
+                on_line(line);
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            Ok(_) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            // Queued items always come before `Closed`; only a drained,
+            // sender-less channel ends the drain.
+            Err(async_channel::TryRecvError::Closed) => break,
+            Err(async_channel::TryRecvError::Empty) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                wait();
+            }
+        }
     }
 }
 
@@ -3123,6 +4675,236 @@ fn is_question(record: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_stderr_lines_go_only_to_clients_that_may_run_programs() {
+        let mut tail = StderrTail::new();
+        tail.push("first line");
+        tail.push("second line");
+        let lines = vec!["first line".to_string(), "second line".to_string()];
+        // Any client that may run programs here gets the exit code and the
+        // lines.
+        for via in [Via::Local, Via::Paired, Via::Tailnet { owner: true }] {
+            assert_eq!(
+                stop_details(Some(via), &tail, Some(3)),
+                (Some(3), lines.clone())
+            );
+        }
+        // Everyone else gets only the exit code; an unknown client gets no
+        // lines either (deny by default).
+        for via in [Some(Via::Tailnet { owner: false }), None] {
+            assert_eq!(stop_details(via, &tail, Some(3)), (Some(3), Vec::new()));
+        }
+        // An unknown exit code stays unknown, and no lines means none sent.
+        assert_eq!(
+            stop_details(Some(Via::Local), &StderrTail::new(), None),
+            (None, Vec::new())
+        );
+    }
+
+    /// A server whose session `id` holds a stopped agent that wrote `lines`
+    /// and exited with `code`.
+    fn stopped_agent_server(name: &str, id: &str, lines: &[String], code: i32) -> Arc<Server> {
+        #[cfg(unix)]
+        let server = test_server(name, None);
+        #[cfg(not(unix))]
+        let server = test_server(name);
+        server.restore_hibernated(
+            &Saved {
+                id: id.into(),
+                title: id.into(),
+                cwd: String::new(),
+                session_file: None,
+                launch: None,
+                bot_id: None,
+                hibernated: true,
+            },
+            PathBuf::new(),
+            None,
+        );
+        let (send, incoming) = async_channel::unbounded();
+        for line in lines {
+            send.try_send(Incoming::Stderr(line.clone())).unwrap();
+        }
+        send.try_send(Incoming::Exited(Some(code))).unwrap();
+        drop(send);
+        server.follow(id, 0, &incoming);
+        server
+    }
+
+    #[test]
+    fn a_stopped_agents_stderr_reaches_only_clients_that_may_run_programs() {
+        let lines = vec!["first line".to_string(), "second line".to_string()];
+        let server = stopped_agent_server("stop-details-via", "work", &lines, 3);
+        let reason = "that session's agent stopped: the agent exited with code 3";
+        for (via, expected) in [
+            (
+                Via::Local,
+                json!({
+                    "type": "error",
+                    "session": "work",
+                    "message": reason,
+                    "exitCode": 3,
+                    "stderr": lines.clone(),
+                }),
+            ),
+            (
+                Via::Tailnet { owner: false },
+                json!({
+                    "type": "error",
+                    "session": "work",
+                    "message": reason,
+                    "exitCode": 3,
+                }),
+            ),
+        ] {
+            let (client, _, task) = join(&server, via);
+            client.send(&wire::attach("work")).unwrap();
+            let reply = plain::first_message(&client, HELLO_DEADLINE).unwrap();
+            assert_eq!(reply, expected, "{via:?}");
+            if via == Via::Local {
+                assert_eq!(reply["stderr"], json!(lines));
+            } else {
+                assert!(reply.get("stderr").is_none(), "{via:?}: {reply}");
+            }
+            drop(client);
+            task.join().unwrap();
+        }
+        // A client whose via can no longer be resolved gets the code, no
+        // lines.
+        let refusal = server
+            .state
+            .lock()
+            .unwrap()
+            .stopped_refusal(None, "work")
+            .unwrap();
+        assert_eq!(refusal.reason, reason);
+        assert_eq!(refusal.exit_code, Some(3));
+        assert!(refusal.stderr.is_empty());
+    }
+
+    #[test]
+    fn stopped_refusal_pairs_reason_and_details_from_one_snapshot() {
+        let lines = vec!["first line".to_string(), "second line".to_string()];
+        let server = stopped_agent_server("stop-refusal-snapshot", "work", &lines, 3);
+        let mut state = server.state.lock().unwrap();
+
+        // Owner: unchanged reason with its exit code and lines from this
+        // snapshot.
+        let owner = state.stopped_refusal(Some(Via::Local), "work").unwrap();
+        assert_eq!(
+            owner.reason,
+            "that session's agent stopped: the agent exited with code 3"
+        );
+        assert_eq!(owner.exit_code, Some(3));
+        assert_eq!(owner.stderr, lines);
+
+        // Non-owner: same reason and code, no lines.
+        let other = state
+            .stopped_refusal(Some(Via::Tailnet { owner: false }), "work")
+            .unwrap();
+        assert_eq!(other.reason, owner.reason);
+        assert_eq!(other.exit_code, Some(3));
+        assert!(other.stderr.is_empty());
+
+        // Unknown or not stopped: no refusal, hence no details.
+        assert!(state.stopped_refusal(Some(Via::Local), "missing").is_none());
+
+        // Restarted: ended cleared and tail/code reset, so the old reason is
+        // never paired with the new run's details.
+        {
+            let session = state.session("work").unwrap();
+            session.ended = None;
+            session.stderr_tail = StderrTail::new();
+            session.exit_code = None;
+        }
+        assert!(state.stopped_refusal(Some(Via::Local), "work").is_none());
+
+        // A later stop with another code and lines pairs its own snapshot.
+        {
+            let session = state.session("work").unwrap();
+            session.ended = Some("the agent exited with code 7".into());
+            session.stderr_tail.push("new line");
+            session.exit_code = Some(7);
+        }
+        let again = state.stopped_refusal(Some(Via::Local), "work").unwrap();
+        assert_eq!(
+            again.reason,
+            "that session's agent stopped: the agent exited with code 7"
+        );
+        assert_eq!(again.exit_code, Some(7));
+        assert_eq!(again.stderr, vec!["new line".to_string()]);
+    }
+
+    #[test]
+    fn a_long_and_busy_stderr_tail_reaches_the_owner_bounded() {
+        let lines: Vec<String> = (0..20)
+            .map(|i| format!("{i:02}{}", "x".repeat(998)))
+            .collect();
+        let server = stopped_agent_server("stop-details-tail", "work", &lines, 3);
+        let (client, _, task) = join(&server, Via::Local);
+        client.send(&wire::attach("work")).unwrap();
+        let reply = plain::first_message(&client, HELLO_DEADLINE).unwrap();
+        let stderr = reply["stderr"].as_array().expect("owner sees stderr");
+        assert!(!stderr.is_empty());
+        assert!(stderr.len() <= 12, "{} lines", stderr.len());
+        assert!(
+            stderr.iter().all(|line| line
+                .as_str()
+                .is_some_and(|line| line.chars().count() <= 240)),
+            "{stderr:?}"
+        );
+        drop(client);
+        task.join().unwrap();
+    }
+
+    #[test]
+    fn stopped_details_builders_leave_absent_fields_out() {
+        let empty: &[String] = &[];
+        let plain_detached = wire::detached("work", "the server stopped");
+        let details = wire::detached_with_details("work", "the server stopped", None, empty);
+        assert_eq!(details, plain_detached);
+        assert_eq!(
+            serde_json::to_vec(&details).unwrap(),
+            serde_json::to_vec(&plain_detached).unwrap()
+        );
+        let attach = wire::attach("work");
+        let reason = "that session's agent stopped: the agent exited with code 3";
+        let plain_error = wire::error(&attach, reason);
+        let details = wire::error_with_details(&attach, reason, None, empty);
+        assert_eq!(details, plain_error);
+        assert_eq!(
+            serde_json::to_vec(&details).unwrap(),
+            serde_json::to_vec(&plain_error).unwrap()
+        );
+    }
+
+    #[test]
+    fn git_owner_is_only_on_the_desktop_servers_child() {
+        let mut env = vec![("EXISTING".into(), "kept".into())];
+        let original = env.clone();
+        Server::apply_agent_env(&mut env, None);
+        assert_eq!(env, original);
+        let mut launch = Launch::default();
+        launch.env.push(("GENTLE_UI_MODE".into(), "auto".into()));
+        Server::apply_agent_env(&mut env, Some(&launch));
+        assert_eq!(&env[1..], &[("GENTLE_UI_MODE".into(), "auto".into())]);
+        let mut env = original;
+        launch
+            .env
+            .push(("GENTLE_SHELL_GPUI_INSTANCE".into(), "record".into()));
+        Server::apply_agent_env(&mut env, Some(&launch));
+        assert_eq!(
+            env,
+            vec![
+                ("EXISTING".into(), "kept".into()),
+                ("GENTLE_UI_MODE".into(), "auto".into()),
+                ("GENTLE_SHELL_GPUI_INSTANCE".into(), "record".into()),
+                ("GENTLE_SHELL_GPUI_GIT_OWNER".into(), "1".into()),
+            ]
+        );
+        assert!(!wire::LAUNCH_ENV.contains(&"GENTLE_SHELL_GPUI_GIT_OWNER"));
+    }
 
     #[test]
     fn a_session_works_while_a_subagent_or_job_it_started_runs() {
@@ -3163,15 +4945,22 @@ mod tests {
     }
 
     /// A server for tests in `gss-<name>-<pid>`, with `terminals`.
-    #[cfg(unix)]
-    fn test_server(name: &str, terminals: Option<crate::terminal::Terminals>) -> Arc<Server> {
+    fn test_server(
+        name: &str,
+        #[cfg(unix)] terminals: Option<crate::terminal::Terminals>,
+    ) -> Arc<Server> {
+        #[cfg(unix)]
+        let has_terminals = terminals.is_some();
+        #[cfg(not(unix))]
+        let has_terminals = false;
         let paths =
             Paths::in_dir(&std::env::temp_dir().join(format!("gss-{name}-{}", std::process::id())));
         Arc::new(Server {
+            _ownership: None,
             state: Mutex::default(),
             assignment_writes: Mutex::default(),
             counter: AtomicU64::default(),
-            pairing: Mutex::new(Pairing::load(&paths.dir, hello(terminals.is_some()))),
+            pairing: Mutex::new(Pairing::load(&paths.dir, hello(has_terminals))),
             tailnet: Mutex::new(Tailnet {
                 switch: tailnet::Switch::load(&paths.dir),
                 allow_identified: true,
@@ -3181,6 +4970,7 @@ mod tests {
             role: Mutex::new(Role::load(&paths.dir)),
             instance: "test".into(),
             hub: Mutex::default(),
+            #[cfg(unix)]
             terminals,
             logins: Arc::default(),
             web: Mutex::new(Web {
@@ -3194,6 +4984,394 @@ mod tests {
         })
     }
 
+    const NOTIFY_CHILD_DIR: &str = "GSS_TEST_NOTIFY_CHILD_DIR";
+    const NOTIFY_CHILD_MODE: &str = "GSS_TEST_NOTIFY_CHILD_MODE";
+    const NOTIFY_TEST: &str = "host::tests::ownership_covers_notify_writer_after_shutdown";
+
+    // Never remove the state until this specific child has been reaped.
+    struct NotifyChild {
+        dir: PathBuf,
+        child: Option<std::process::Child>,
+    }
+
+    impl NotifyChild {
+        fn new(mode: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("gss-notify-lock-{}", saved::new_id()));
+            std::fs::create_dir(&dir).unwrap();
+            let mut fixture = Self { dir, child: None };
+            fixture.child = Some(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", NOTIFY_TEST, "--nocapture"])
+                    .env(NOTIFY_CHILD_DIR, &fixture.dir)
+                    .env(NOTIFY_CHILD_MODE, mode)
+                    .spawn()
+                    .unwrap(),
+            );
+            fixture
+        }
+
+        fn wait(&mut self, timeout: Duration) -> (std::process::ExitStatus, bool) {
+            let until = Instant::now() + timeout;
+            let child = self.child.as_mut().unwrap();
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    self.child = None;
+                    return (status, false);
+                }
+                if Instant::now() >= until {
+                    // A failed kill may mean the child just exited: only a
+                    // successful wait proves that it is safe to clean up.
+                    if let Err(error) = child.kill() {
+                        if child.try_wait().ok().flatten().is_some() {
+                            self.child = None;
+                        }
+                        panic!("could not terminate notify test child: {error}");
+                    }
+                    let status = child.wait().expect("reap notify test child");
+                    self.child = None;
+                    return (status, true);
+                }
+                std::thread::park_timeout(Duration::from_millis(20));
+            }
+        }
+    }
+
+    impl Drop for NotifyChild {
+        fn drop(&mut self) {
+            if let Some(child) = &mut self.child {
+                if let Err(error) = child.kill()
+                    && !matches!(child.try_wait(), Ok(Some(_)))
+                {
+                    eprintln!(
+                        "could not terminate notify test child; keeping {}: {error}",
+                        self.dir.display()
+                    );
+                    return;
+                }
+                if let Err(error) = child.wait() {
+                    eprintln!(
+                        "could not reap notify test child; keeping {}: {error}",
+                        self.dir.display()
+                    );
+                    return;
+                }
+            }
+            if let Err(error) = std::fs::remove_dir_all(&self.dir) {
+                if !std::thread::panicking() {
+                    panic!("could not remove {}: {error}", self.dir.display());
+                }
+                eprintln!("could not remove {}: {error}", self.dir.display());
+            }
+        }
+    }
+
+    #[test]
+    fn notify_child_failure_cleanup() {
+        for mode in ["panic", "timeout"] {
+            let mut child = NotifyChild::new(mode);
+            let dir = child.dir.clone();
+            let (status, timed_out) = child.wait(Duration::from_secs(5));
+            assert!(
+                dir.join("writer-reached").exists(),
+                "{mode} did not reach writer"
+            );
+            assert!(!status.success(), "{mode} unexpectedly succeeded");
+            assert_eq!(timed_out, mode == "timeout");
+            drop(child);
+            assert!(!dir.exists(), "{mode} state was not cleaned");
+        }
+    }
+
+    #[test]
+    fn ownership_covers_notify_writer_after_shutdown() {
+        let Some(dir) = std::env::var_os(NOTIFY_CHILD_DIR) else {
+            let mut child = NotifyChild::new("normal");
+            let (status, timed_out) = child.wait(Duration::from_secs(60));
+            assert!(!timed_out, "notify test child timed out");
+            assert!(status.success(), "notify test child failed: {status}");
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let paths = Paths::in_dir(&dir);
+        let (ready_send, ready) = mpsc::channel();
+        let (reached_send, reached) = mpsc::channel();
+        let (release, release_recv) = mpsc::channel();
+        let probe = Arc::new(NotifyWriteProbe {
+            dir: dir.clone(),
+            ready: ready_send,
+            reached: reached_send,
+            release: Mutex::new(release_recv),
+            clients: Mutex::default(),
+        });
+        *NOTIFY_WRITE_PROBE.lock().unwrap() = Some(probe.clone());
+        let (finished_send, finished) = mpsc::channel();
+        let server_paths = paths.clone();
+        let server = std::thread::spawn(move || {
+            let result = serve(&server_paths, &Options::default());
+            let _ = finished_send.send(result);
+        });
+        let timeout = Duration::from_secs(20);
+        ready.recv_timeout(timeout).expect("server ready");
+        let connect = || {
+            let socket = local::connect(&paths).unwrap();
+            let connection = Connection::plain(local::relay_stream(socket), "test".into()).unwrap();
+            connection.send(&plain::hello()).unwrap();
+            let hello = plain::first_message(&connection, timeout).expect("server hello");
+            plain::check_hello(&hello).unwrap();
+            connection
+        };
+        let writer = connect();
+        writer.send(&wire::set_ntfy(None)).unwrap();
+        reached
+            .recv_timeout(timeout)
+            .expect("notify writer reached save");
+        assert!(!dir.join("notify.json").exists());
+        match std::env::var(NOTIFY_CHILD_MODE).as_deref() {
+            Ok("panic") => {
+                std::fs::write(dir.join("writer-reached"), b"reached").unwrap();
+                panic!("controlled notify writer failure");
+            }
+            Ok("timeout") => {
+                std::fs::write(dir.join("writer-reached"), b"reached").unwrap();
+                loop {
+                    std::thread::park();
+                }
+            }
+            _ => {}
+        }
+        let stop = connect();
+        stop.send(&json!({"type": "stop_server"})).unwrap();
+        finished
+            .recv_timeout(timeout)
+            .expect("server shutdown")
+            .unwrap();
+        server.join().unwrap();
+        assert!(!paths.endpoint.exists());
+        let contender = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("server.lock"))
+            .unwrap();
+        assert!(
+            matches!(contender.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+            "writer must retain ownership"
+        );
+        release.send(()).unwrap();
+        for client in std::mem::take(&mut *probe.clients.lock().unwrap()) {
+            client.join().unwrap();
+        }
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(dir.join("notify.json")).unwrap())
+                .unwrap(),
+            json!({"ntfy": null})
+        );
+        contender
+            .try_lock()
+            .expect("ownership released after writer finished");
+        drop((contender, writer, stop));
+        *NOTIFY_WRITE_PROBE.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn ownership_outlives_server_references() {
+        let dir = std::env::temp_dir().join(format!("gss-arc-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("server.lock"))
+            .unwrap();
+        file.try_lock().unwrap();
+        #[cfg(unix)]
+        let mut server = test_server("arc-lock", None);
+        #[cfg(not(unix))]
+        let mut server = test_server("arc-lock");
+        Arc::get_mut(&mut server).unwrap()._ownership = Some(Arc::new(file));
+        let worker = server.clone();
+        drop(server);
+        let contender = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("server.lock"))
+            .unwrap();
+        assert!(contender.try_lock().is_err());
+        drop(worker);
+        contender.try_lock().unwrap();
+        drop(contender);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn work_fixture(server: &Server) {
+        server.restore_hibernated(
+            &Saved {
+                id: "work".into(),
+                title: "work".into(),
+                cwd: String::new(),
+                session_file: None,
+                launch: None,
+                bot_id: None,
+                hibernated: true,
+            },
+            PathBuf::new(),
+            None,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn idle_sweep_late_work_reply_renews_quiet_while_disabled() {
+        let server = test_server("late-work", None);
+        work_fixture(&server);
+        let (send, tap) = async_channel::unbounded();
+        {
+            let mut state = server.state.lock().unwrap();
+            let work = &mut state.session("work").unwrap().work;
+            work.records = Some(tap);
+            let sent = Instant::now() - Duration::from_secs(DEFAULT_IDLE_TIMEOUT + 1);
+            work.pending.insert("late".into(), sent);
+        }
+        server.sweep_idle();
+        send.try_send(json!({"type": "response", "id": "late", "success": true}))
+            .unwrap();
+        assert_eq!(
+            server.hibernate("work", false),
+            Err("that session is running a turn".into())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn idle_sweep_work_is_dropped_when_the_agent_crashes() {
+        let server = test_server("crashed-work", None);
+        work_fixture(&server);
+        let (_, tap) = async_channel::unbounded();
+        let (send, incoming) = async_channel::bounded(1);
+        {
+            let mut state = server.state.lock().unwrap();
+            let session = state.session("work").unwrap();
+            session.work.records = Some(tap);
+            session
+                .work
+                .pending
+                .insert("unanswered".into(), Instant::now());
+        }
+        send.try_send(Incoming::Exited(Some(3))).unwrap();
+        server.follow("work", 0, &incoming);
+        let mut state = server.state.lock().unwrap();
+        let session = state.session("work").unwrap();
+        assert_eq!(session.activity, Activity::Error);
+        assert!(session.work.pending.is_empty());
+        assert!(session.work.records.is_none());
+    }
+
+    #[test]
+    fn exit_drain_keeps_a_line_sent_before_the_channel_closes() {
+        let (send, incoming) = async_channel::unbounded();
+        let send = std::cell::RefCell::new(Some(send));
+        let waits = std::sync::atomic::AtomicUsize::new(0);
+        let mut lines = Vec::new();
+        drain_stderr(
+            &incoming,
+            Instant::now() + Duration::from_millis(50),
+            || {
+                waits.fetch_add(1, Ordering::Relaxed);
+                if let Some(send) = send.borrow_mut().take() {
+                    send.try_send(Incoming::Stderr("last words".into()))
+                        .unwrap();
+                    drop(send);
+                }
+            },
+            |line| lines.push(line),
+        );
+        assert_eq!(lines, vec!["last words".to_string()]);
+        assert_eq!(waits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn exit_drain_yields_every_queued_line_of_a_closed_channel() {
+        let (send, incoming) = async_channel::unbounded();
+        send.try_send(Incoming::Stderr("one".into())).unwrap();
+        send.try_send(Incoming::Stderr("two".into())).unwrap();
+        drop(send);
+        let waits = std::sync::atomic::AtomicUsize::new(0);
+        let mut lines = Vec::new();
+        drain_stderr(
+            &incoming,
+            Instant::now() + Duration::from_millis(50),
+            || {
+                waits.fetch_add(1, Ordering::Relaxed);
+            },
+            |line| lines.push(line),
+        );
+        assert_eq!(lines, vec!["one".to_string(), "two".to_string()]);
+        assert_eq!(waits.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn exit_drain_stops_at_its_deadline_while_the_channel_stays_open() {
+        let (_send, incoming) = async_channel::unbounded();
+        let mut lines = Vec::new();
+        let started = Instant::now();
+        drain_stderr(
+            &incoming,
+            started + Duration::from_millis(20),
+            || std::thread::sleep(Duration::from_millis(1)),
+            |line| lines.push(line),
+        );
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn exit_drain_stops_at_its_deadline_while_stderr_keeps_arriving() {
+        #[cfg(unix)]
+        let server = test_server("exit-drain", None);
+        #[cfg(not(unix))]
+        let server = test_server("exit-drain");
+        let (send, incoming) = async_channel::bounded(100_001);
+        send.try_send(Incoming::Exited(Some(1))).unwrap();
+        for _ in 0..100_000 {
+            send.try_send(Incoming::Stderr(String::new())).unwrap();
+        }
+        let flood = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_millis(250);
+            while Instant::now() < until && !send.is_closed() {
+                let _ = send.try_send(Incoming::Stderr(String::new()));
+            }
+        });
+        let started = Instant::now();
+        server.follow("work", 0, &incoming);
+        let elapsed = started.elapsed();
+        drop(incoming);
+        flood.join().unwrap();
+        assert!(elapsed < Duration::from_millis(200), "{elapsed:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn idle_sweep_probe_delay_grows_to_the_cap_and_activity_resets_it() {
+        let server = test_server("probe-delay", None);
+        work_fixture(&server);
+        let mut state = server.state.lock().unwrap();
+        let session = state.session("work").unwrap();
+        for passes in [1, 2, 4, 8, 16, 32, 64, 128, 128] {
+            session.work.defer_probe();
+            for _ in 0..passes {
+                assert!(session.work.skip_probe());
+            }
+            assert!(!session.work.skip_probe());
+        }
+        session.work.defer_probe();
+        session.note_activity();
+        assert!(!session.work.skip_probe());
+        session.work.defer_probe();
+        assert!(session.work.skip_probe());
+        assert!(!session.work.skip_probe());
+    }
+
     /// A client admitted to `server` as `via`: its connection, the `hello`
     /// it got and the task serving it.
     #[cfg(unix)]
@@ -3205,6 +5383,73 @@ mod tests {
         let task = std::thread::spawn(move || server.admit(accepted, via, None));
         let hello = plain::greet(&client, HELLO_DEADLINE).unwrap().unwrap();
         (client, hello, task)
+    }
+
+    /// [`join`] over a loopback TCP pair where there are no Unix sockets.
+    #[cfg(not(unix))]
+    fn join(server: &Arc<Server>, via: Via) -> (Connection, Value, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        let client = Connection::plain(Stream::Tcp(peer), "test".into()).unwrap();
+        let accepted = Connection::plain(Stream::Tcp(accepted), "test".into()).unwrap();
+        let server = server.clone();
+        let task = std::thread::spawn(move || server.admit(accepted, via, None));
+        let hello = plain::greet(&client, HELLO_DEADLINE).unwrap().unwrap();
+        (client, hello, task)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_host_recovery_is_not_offered_or_authorized_to_remote_peers() {
+        let server = test_server("first-host-via", None);
+        for via in [
+            Via::Paired,
+            Via::Tailnet { owner: false },
+            Via::Tailnet { owner: true },
+        ] {
+            let (client, hello, task) = join(&server, via);
+            assert!(!plain::supports_first_host_recovery(&hello));
+            for message in [
+                wire::first_host_apply("a", "key", &[]),
+                wire::first_host_resolve("r", "key"),
+            ] {
+                client.send(&message).unwrap();
+                assert_eq!(
+                    plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+                    json!({"type":"error", "id":message["id"], "message":"only a client on this machine may recover a first-host promotion"})
+                );
+            }
+            drop(client);
+            task.join().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setting_the_saved_timeout_again_starts_a_missing_idle_worker() {
+        let server = test_server("sweep-retry", None);
+        server.state.lock().unwrap().idle_timeout = DEFAULT_IDLE_TIMEOUT;
+        let (client, before, task) = join(&server, Via::Local);
+        client
+            .send(&wire::idle_timeout("retry", Some(DEFAULT_IDLE_TIMEOUT)))
+            .unwrap();
+        assert_eq!(
+            plain::first_message(&client, HELLO_DEADLINE).unwrap(),
+            wire::idle_timeout_value("retry", DEFAULT_IDLE_TIMEOUT),
+        );
+        drop(client);
+        task.join().unwrap();
+        let (client, after, task) = join(&server, Via::Local);
+        drop(client);
+        task.join().unwrap();
+        assert_eq!(
+            (
+                wire::supports_idle_timeout(&before),
+                wire::supports_idle_timeout(&after)
+            ),
+            (false, true),
+        );
     }
 
     #[cfg(unix)]

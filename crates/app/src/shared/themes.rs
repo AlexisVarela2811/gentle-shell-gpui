@@ -1235,13 +1235,15 @@ mod tests {
     }
 
     #[test]
-    fn example_themes_ship_with_scenes_and_yield_to_user_ones() {
+    fn example_themes_ship_with_a_scene_or_layers_and_yield_to_user_ones() {
         let examples = example_themes();
         assert!(examples.len() >= 10);
         assert!(
             examples
                 .iter()
-                .all(|t| t.background.as_ref().is_some_and(|b| b.scene.is_some()))
+                .all(|t| t.background.as_ref().is_some_and(|b| {
+                    b.scene.is_some() || b.layers.as_ref().is_some_and(|l| l.notes.is_empty())
+                }))
         );
         // None hides behind (or hides) a popular scheme's name.
         for example in &examples {
@@ -1251,6 +1253,12 @@ mod tests {
                     .any(|t| same_name(&t.name, &example.name))
             );
         }
+        // A shipped picture has no folder beside it: it comes built in.
+        let yozakura = examples
+            .iter()
+            .find(|t| t.name == "Gentle Panda Yozakura")
+            .unwrap();
+        assert!(yozakura.background.as_ref().unwrap().image.is_some());
 
         // A user's app theme with an example's name replaces it.
         let mut mine = examples[0].clone();

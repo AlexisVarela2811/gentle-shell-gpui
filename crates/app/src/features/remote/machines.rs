@@ -64,6 +64,9 @@ const SHARED_FILE: &str = "machines-shared.json";
 /// How long a machine waits before it is tried again.
 const RETRY: Duration = Duration::from_secs(5);
 
+/// How long reconnect waits for a fresh session list before using the last one.
+const REATTACH_LIST_WAIT: Duration = Duration::from_secs(3);
+
 const BAD_LINK: &str = "That isn't a pairing link. Copy the whole link the other machine \
                         shows, starting with gentle-shell://pair.";
 const BAD_CODE: &str = "The pairing code is wrong, expired or already used. Create a new \
@@ -94,14 +97,15 @@ pub struct Machine {
     /// Its sessions as it last listed them. They stay while it is
     /// unreachable, as last seen then.
     pub sessions: Vec<SessionInfo>,
-    /// The ids of the sessions a tab closed that its server keeps running
-    /// hidden for a while, so reopening the tab follows them again: listed
-    /// `closed`, never shown.
-    closed: Vec<String>,
+    /// Session ids hidden during the close-with-undo window, with their
+    /// last listed hibernation flag. They never appear in the visible list.
+    closed: Vec<(String, bool)>,
     /// Its server said in its `hello` that a `close` with `undo` keeps the
     /// agent running that long; one that didn't stops it at once.
     close_undo: bool,
     terminal_sessions: bool,
+    /// Present only on a connection whose hello offers this owner setting.
+    pub(crate) idle_timeout: Option<IdleTimeout>,
     pub(crate) bots: BotInventory,
     assignments_supported: bool,
     assignments: HashMap<String, AssignmentInbox>,
@@ -124,6 +128,7 @@ pub struct Machine {
     shell_folders: ShellFolders,
     /// The system its server runs on, as its `hello` said.
     os: Option<String>,
+    first_host_recovery: bool,
     /// Its server said in its `hello` that it runs `exec` for the machine's
     /// owner: its tabs' git runs there ([`session_folder`]).
     exec: bool,
@@ -157,7 +162,7 @@ pub struct Machine {
     pub open_error: Option<String>,
     connection: Option<Arc<Connection>>,
     /// The tabs following its sessions.
-    followers: Vec<Weak<RemoteSession>>,
+    followers: Vec<Follower>,
     /// Connects, reads and reconnects; dropping it closes the connection.
     _follow: Task<()>,
 }
@@ -169,7 +174,7 @@ pub(super) struct Machines {
     /// Why the list could not be read or saved.
     pub(super) error: Option<String>,
     pub(super) adding: bool,
-    pub(super) add_error: Option<String>,
+    pub(super) add_error: Option<AddMachineError>,
     /// What the last add that worked did, said in words.
     pub(super) added: Option<String>,
     /// Counts adds that worked, so the form can clear its field once.
@@ -184,6 +189,7 @@ pub(super) struct Machines {
     pub(super) host: Option<String>,
     /// The Make host sent and not answered yet.
     making: Option<Making>,
+    first_host: Option<FirstHostAttempt>,
     /// Numbers `open` requests.
     opens: u64,
     _adding: Task<()>,
@@ -191,6 +197,19 @@ pub(super) struct Machines {
 
 /// A machine asked to be the host, and the previous host (its name and
 /// connection) to step down to it, at its address when it has one.
+struct FirstHostAttempt {
+    key: String,
+    id: String,
+    connection: Weak<Connection>,
+    phase: FirstHostPhase,
+}
+
+#[derive(Clone, Copy)]
+enum FirstHostPhase {
+    Apply,
+    Resolve,
+}
+
 struct Making {
     name: String,
     fingerprint: String,
@@ -215,6 +234,7 @@ impl Machines {
             identity: None,
             host: None,
             making: None,
+            first_host: None,
             opens: 0,
             _adding: Task::ready(()),
         };
@@ -309,6 +329,68 @@ impl Machines {
             }
         }
         self.host = host;
+    }
+
+    fn windows_first_host_check(&self) -> Result<(), &'static str> {
+        const EXISTING: &str = "settings.remote.machines.windows_host_exists";
+        const UNVERIFIED: &str = "settings.remote.machines.windows_host_unverified";
+        if self.host.is_some() {
+            return Err(EXISTING);
+        }
+        if self.making.is_some() || self.first_host.is_some() || self.adding {
+            return Err(UNVERIFIED);
+        }
+        let dir = self.dir.as_deref().ok_or(UNVERIFIED)?;
+        match std::fs::symlink_metadata(dir.join(HOST_FILE)) {
+            Ok(_) => return Err(EXISTING),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(UNVERIFIED),
+        }
+        if has_other_server(&read(dir, FILE).map_err(|_| UNVERIFIED)?) {
+            return Err(EXISTING);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn host_offer_for(&self, machine: &Machine) -> (HostOffer, Option<&'static str>) {
+        let local = machine.saved.is_this_machine();
+        if local && self.first_host.is_some() {
+            return (
+                HostOffer::Windows,
+                Some("settings.remote.machines.windows_host_confirmation_pending"),
+            );
+        }
+        let local_windows = local && machine.os.as_deref() == Some("windows");
+        let first_host = local_windows.then(|| self.windows_first_host_check());
+        if first_host == Some(Ok(()))
+            && machine.connection.is_some()
+            && !machine.first_host_recovery
+        {
+            return (
+                HostOffer::Windows,
+                Some("settings.remote.machines.windows_host_update_required"),
+            );
+        }
+        let offer = remote_machines::host_offer_with_first_host(
+            &machine.saved,
+            machine.os.as_deref(),
+            first_host == Some(Ok(())),
+        );
+        (offer, first_host.and_then(Result::err))
+    }
+
+    fn resolve_first_host(&mut self, connection: &Arc<Connection>) {
+        let Some(attempt) = self.first_host.as_mut() else {
+            return;
+        };
+        self.opens += 1;
+        attempt.id = format!("host-{}", self.opens);
+        attempt.connection = Arc::downgrade(connection);
+        attempt.phase = FirstHostPhase::Resolve;
+        let _ = send_first_host_resolve(
+            connection,
+            &wire::first_host_resolve(&attempt.id, &attempt.key),
+        );
     }
 
     /// The connection to the host, while it is up.
@@ -614,6 +696,7 @@ impl Machine {
             info.since,
             info.error.as_deref(),
             info.restored,
+            info.hibernated,
             self.last_seen,
             crate::features::usage::now_ms().max(0) as u64,
             crate::features::usage::local_offset_secs(),
@@ -668,6 +751,7 @@ impl Machine {
             closed: Vec::new(),
             close_undo: false,
             terminal_sessions: false,
+            idle_timeout: None,
             bots: BotInventory::default(),
             assignments_supported: false,
             assignments: HashMap::new(),
@@ -682,6 +766,7 @@ impl Machine {
             terminal_refresh: 0,
             shell_folders: ShellFolders::default(),
             os: None,
+            first_host_recovery: false,
             exec: false,
             engram: false,
             files: false,
@@ -705,17 +790,69 @@ impl Machine {
             .into_iter()
             .partition::<Vec<_>, _>(|session| session.closed);
         self.sessions = shown;
-        self.closed = closed.into_iter().map(|session| session.id).collect();
+        self.closed = closed
+            .into_iter()
+            .map(|session| (session.id, session.hibernated))
+            .collect();
+        if !self.listed {
+            self.reattach_waiting();
+        }
         self.listed = true;
         self.sessions_listed += 1;
+    }
+
+    /// Reattach only followers waiting for the list. A sleeping session
+    /// must stay deferred even when attaching would undo a pending close.
+    fn reattach_waiting(&mut self) {
+        let Some(connection) = &self.connection else {
+            return;
+        };
+        for follower in &mut self.followers {
+            if follower.attachment != Attachment::AwaitingList {
+                continue;
+            }
+            let Some(session) = follower.session.upgrade().filter(|s| s.following()) else {
+                continue;
+            };
+            if listed_asleep(&self.sessions, &self.closed, session.session()) {
+                follower.attachment = Attachment::Deferred;
+            } else {
+                session.attach(connection.clone());
+                follower.attachment = Attachment::Sent;
+            }
+        }
     }
 
     /// The tabs following its sessions, while they do.
     fn followers(&mut self) -> Vec<Arc<RemoteSession>> {
         self.followers
-            .retain(|follower| follower.upgrade().is_some_and(|f| f.following()));
-        self.followers.iter().filter_map(Weak::upgrade).collect()
+            .retain(|follower| follower.session.upgrade().is_some_and(|f| f.following()));
+        self.followers
+            .iter()
+            .filter_map(|follower| follower.session.upgrade())
+            .collect()
     }
+}
+
+/// Whether this session's server last listed it asleep.
+fn listed_asleep(sessions: &[SessionInfo], closed: &[(String, bool)], session: &str) -> bool {
+    sessions
+        .iter()
+        .any(|listed| listed.id == session && listed.hibernated)
+        || closed.iter().any(|(id, asleep)| id == session && *asleep)
+}
+
+struct Follower {
+    session: Weak<RemoteSession>,
+    attachment: Attachment,
+}
+
+#[derive(PartialEq, Eq)]
+enum Attachment {
+    Sent,
+    AwaitingList,
+    /// Don't attach until shown, even if another client wakes the session first.
+    Deferred,
 }
 
 /// The machine whose key is `fingerprint`.
@@ -736,6 +873,109 @@ fn machine<'a>(fingerprint: &str, cx: &'a mut App) -> Option<&'a mut Machine> {
 /// are this computer's, not its server's.
 fn terminal_capability(saved: &Saved, hello: &Value) -> bool {
     !saved.is_this_machine() && plain::supports_terminal_sessions(hello)
+}
+
+/// This connection's last confirmed timeout and any request still waiting for a reply.
+#[derive(Default)]
+pub(crate) struct IdleTimeout {
+    pub seconds: Option<u64>,
+    pub error: Option<String>,
+    pending: Option<String>,
+}
+
+impl IdleTimeout {
+    pub(crate) fn reading_or_saving(&self) -> bool {
+        self.pending.is_some()
+    }
+}
+
+fn request_idle_timeout(fingerprint: &str, seconds: Option<u64>, cx: &mut App) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    const REPLY_WAIT: Duration = Duration::from_secs(10);
+
+    let Some(machine) = machine(fingerprint, cx) else {
+        return;
+    };
+    let (Some(setting), Some(connection)) = (&mut machine.idle_timeout, &machine.connection) else {
+        return;
+    };
+    // The cached value may have changed on the server through another owner connection.
+    if setting.pending.is_some() {
+        return;
+    }
+    let id = format!("idle-timeout-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    setting.error = None;
+    if let Err(error) = connection.send(&wire::idle_timeout(&id, seconds)) {
+        setting.error = Some(format!("{error:#}"));
+        return;
+    }
+    setting.pending = Some(id.clone());
+
+    let fingerprint = fingerprint.to_owned();
+    let deadline = cx.background_executor().timer(REPLY_WAIT);
+    cx.spawn(async move |cx| {
+        deadline.await;
+        cx.update(|cx| {
+            let error = language::text(cx, "settings.remote.idle_timeout.no_reply");
+            let Some(setting) = self::machine(&fingerprint, cx)
+                .and_then(|machine| machine.idle_timeout.as_mut())
+                .filter(|setting| setting.pending.as_deref() == Some(id.as_str()))
+            else {
+                return;
+            };
+            // Only the matching request expires. The value is already the
+            // last confirmed one, and clearing the id also ignores late replies.
+            setting.pending = None;
+            setting.error = Some(error);
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+}
+
+pub(crate) fn refresh_idle_timeouts(cx: &mut App) {
+    if let Some(remote) = cx.try_global::<Remote>() {
+        let owners: Vec<_> = remote
+            .machines
+            .list
+            .iter()
+            .filter(|machine| machine.idle_timeout.is_some())
+            .map(|machine| machine.saved.fingerprint.clone())
+            .collect();
+        for fingerprint in owners {
+            request_idle_timeout(&fingerprint, None, cx);
+        }
+    }
+}
+
+pub(crate) fn set_idle_timeout(fingerprint: &str, seconds: u64, cx: &mut App) {
+    request_idle_timeout(fingerprint, Some(seconds), cx);
+    cx.refresh_windows();
+}
+
+fn receive_idle_timeout(fingerprint: &str, message: &Value, cx: &mut App) -> bool {
+    let unavailable = language::text(cx, "settings.remote.idle_timeout.unavailable");
+    let Some(setting) = machine(fingerprint, cx).and_then(|machine| machine.idle_timeout.as_mut())
+    else {
+        return false;
+    };
+    if setting.pending.is_none() || setting.pending.as_deref() != message["id"].as_str() {
+        return false;
+    }
+    setting.pending = None;
+    match (message["type"].as_str(), message["seconds"].as_u64()) {
+        (Some("idle_timeout"), Some(seconds)) => setting.seconds = Some(seconds),
+        _ => {
+            setting.error = Some(
+                message["message"]
+                    .as_str()
+                    .map_or(unavailable, str::to_string),
+            );
+        }
+    }
+    cx.refresh_windows();
+    true
 }
 
 /// Bot request ids are independent of session requests and never reused
@@ -1701,15 +1941,23 @@ async fn serve(
             refused = Some(refused_by_host(reason));
         } else {
             cx.update(|cx| {
+                if message["type"] == "first_host_result" {
+                    receive_first_host_result(fingerprint, source, &message, cx);
+                    return;
+                }
                 let kind = message["type"].as_str();
                 let assignment =
                     matches!(kind, Some("bot_assignments" | "bot_assignment_submitted"));
                 let run = kind == Some("bot_assignment_run");
                 let daily = kind == Some("bot_activation_daily");
+                let idle_timeout = kind == Some("idle_timeout");
                 let error = kind == Some("error");
-                if (assignment || run || daily || error)
+                if (assignment || run || daily || idle_timeout || error)
                     && is_current_connection(fingerprint, source, cx)
                 {
+                    if (idle_timeout || error) && receive_idle_timeout(fingerprint, &message, cx) {
+                        return;
+                    }
                     if (assignment || error) && receive_assignment_reply(fingerprint, &message, cx)
                     {
                         return;
@@ -1751,8 +1999,8 @@ fn is_current_connection(fingerprint: &str, source: &Weak<Connection>, cx: &App)
 
 /// `connection` to the machine is up, its server's `hello` saying how it
 /// closes, whether it runs exec and reads Engram, what it runs on and whether it is the
-/// host: it is asked for its sessions, the host for the machine list, and
-/// the tabs following them attach again. The execs its runner sends over
+/// host: it is asked for its sessions so tabs can attach again, and the
+/// host is asked for the machine list. The execs its runner sends over
 /// it, whose answers whoever reads it gives them ([`serve`]).
 fn attached(
     fingerprint: &str,
@@ -1767,6 +2015,12 @@ fn attached(
     }
     if cx.has_global::<Remote>() {
         let machines = &mut cx.global_mut::<Remote>().machines;
+        if fingerprint == remote_machines::THIS_MACHINE
+            && machines.first_host.is_some()
+            && plain::supports_first_host_recovery(hello)
+        {
+            machines.resolve_first_host(&connection);
+        }
         // Made host from another computer: this one shares its list too.
         if machines.host.is_none() && plain::is_host(hello) {
             machines.set_host(Some(fingerprint.to_string()));
@@ -1779,6 +2033,7 @@ fn attached(
         return execs;
     };
     let close_undo = plain::closes_with_undo(hello);
+    machine.first_host_recovery = plain::supports_first_host_recovery(hello);
     machine.os = plain::server_os(hello).map(str::to_string);
     machine.exec = plain::runs_exec(hello);
     machine.engram = plain::runs_engram(hello);
@@ -1787,12 +2042,19 @@ fn attached(
     machine
         .runner
         .connect(Some((connection.clone(), execs.clone())));
-    for follower in machine.followers() {
-        follower.attach(connection.clone());
+    for follower in &mut machine.followers {
+        if follower.attachment == Attachment::Sent {
+            follower.attachment = Attachment::AwaitingList;
+        }
     }
+    machine.listed = false;
+    let source = Arc::downgrade(&connection);
     machine.connection = Some(connection);
     machine.close_undo = close_undo;
     machine.terminal_sessions = terminal_capability(&machine.saved, hello);
+    // The relay advertises this only to the server's owner. Transport
+    // (local, SSH or tailnet) alone does not grant that role.
+    machine.idle_timeout = wire::supports_idle_timeout(hello).then(IdleTimeout::default);
     machine.bots = BotInventory {
         supported: machine.saved.is_server() && wire::supports_bot_definitions(hello),
         ..BotInventory::default()
@@ -1804,6 +2066,28 @@ fn attached(
     machine.reset_assignment_connection();
     machine.state = State::Connected;
     machine.last_seen = None;
+    if machine
+        .followers
+        .iter()
+        .any(|follower| follower.attachment == Attachment::AwaitingList)
+    {
+        let fingerprint = fingerprint.to_owned();
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(REATTACH_LIST_WAIT).await;
+            cx.update(|cx| {
+                // A silent list must not strand followers. Use the last
+                // listing, but never let a timer act on a newer connection.
+                if is_current_connection(&fingerprint, &source, cx)
+                    && let Some(machine) = self::machine(&fingerprint, cx).filter(|m| !m.listed)
+                {
+                    machine.reattach_waiting();
+                    cx.refresh_windows();
+                }
+            });
+        })
+        .detach();
+    }
+    request_idle_timeout(fingerprint, None, cx);
     refresh_bots(fingerprint, cx);
     refresh_terminals(fingerprint, cx);
     cx.refresh_windows();
@@ -1942,6 +2226,65 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
             }
         }
     }
+}
+
+/// Only the active connection's strictly keyed terminal receipt releases the guard.
+fn receive_first_host_result(
+    fingerprint: &str,
+    source: &Weak<Connection>,
+    message: &Value,
+    cx: &mut App,
+) {
+    if fingerprint != remote_machines::THIS_MACHINE
+        || !is_current_connection(fingerprint, source, cx)
+    {
+        return;
+    }
+    let machines = &mut cx.global_mut::<Remote>().machines;
+    let Some(attempt) = machines.first_host.as_ref() else {
+        return;
+    };
+    if !std::ptr::eq(source.as_ptr(), attempt.connection.as_ptr()) {
+        return;
+    }
+    if wire::parse_first_host_result(message, &attempt.id, &attempt.key)
+        == Some(wire::FirstHostOutcome::Cancelled)
+    {
+        machines.first_host = None;
+        cx.refresh_windows();
+        return;
+    }
+    let Some(role) = wire::parse_first_host_applied_role(message, &attempt.id, &attempt.key) else {
+        return;
+    };
+    if role
+        .machines
+        .iter()
+        .any(|entry| serde_json::from_value::<Saved>(entry.clone()).is_err())
+    {
+        return;
+    }
+    // A snapshot supersedes this machine's earlier hello, but must not
+    // overwrite a different host discovered while the attempt was pending.
+    if role.host {
+        if machines
+            .host
+            .as_deref()
+            .is_some_and(|host| host != fingerprint)
+        {
+            return;
+        }
+        machines.set_host(Some(fingerprint.to_owned()));
+    } else if machines
+        .host
+        .as_deref()
+        .is_some_and(|host| host != fingerprint)
+    {
+        return;
+    }
+    heard_list(fingerprint, role, cx);
+    cx.global_mut::<Remote>().machines.first_host = None;
+    cx.refresh_windows();
 }
 
 /// `message` from `fingerprint` answering its Make host: the host now (the
@@ -2175,6 +2518,39 @@ fn share(list: &[Saved], cx: &App) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static FIRST_HOST_SEND_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FIRST_HOST_RESOLVE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn fail_first_host_apply_once() {
+    FIRST_HOST_SEND_FAILURE.with(|fail| fail.set(true));
+}
+
+#[cfg(test)]
+pub(super) fn fail_first_host_resolve_once() {
+    FIRST_HOST_RESOLVE_FAILURE.with(|fail| fail.set(true));
+}
+
+fn send_first_host_resolve(connection: &Connection, message: &Value) -> anyhow::Result<()> {
+    #[cfg(test)]
+    if FIRST_HOST_RESOLVE_FAILURE.with(|fail| fail.replace(false)) {
+        anyhow::bail!("simulated resolve send failure");
+    }
+    connection.send(message)
+}
+
+fn send_first_host_apply(connection: &Connection, message: &Value) -> anyhow::Result<()> {
+    connection.send(message)?;
+    #[cfg(test)]
+    if FIRST_HOST_SEND_FAILURE.with(|fail| fail.replace(false)) {
+        anyhow::bail!("simulated ambiguous send failure");
+    }
+    Ok(())
+}
+
 /// Make the machine whose key is `fingerprint` the host: its server is
 /// given this computer's machine list and keeps it, and the previous host,
 /// when there is one and it is connected, steps down, pointing to it. From
@@ -2186,17 +2562,39 @@ pub fn make_host(fingerprint: &str, cx: &mut App) -> Result<(), String> {
     }
     let this_machine = this_machine_at(cx);
     let machines = &cx.global::<Remote>().machines;
+    if machines.first_host.is_some() {
+        return Err(language::text(
+            cx,
+            "settings.remote.machines.host_promotion_pending",
+        ));
+    }
     let target = machines
         .list
         .iter()
         .find(|machine| machine.saved.fingerprint == fingerprint)
         .ok_or(GONE)?;
-    match target.host_offer() {
-        HostOffer::Offered => {}
-        HostOffer::Windows => {
-            return Err(language::text(cx, "settings.remote.machines.host_windows"));
+    let windows_first_host =
+        target.saved.is_this_machine() && target.os.as_deref() == Some("windows");
+    if windows_first_host {
+        machines
+            .windows_first_host_check()
+            .map_err(|key| language::text(cx, key))?;
+    } else {
+        match target.host_offer() {
+            HostOffer::Offered => {}
+            HostOffer::Windows => {
+                return Err(language::text(cx, "settings.remote.machines.host_windows"));
+            }
+            HostOffer::Never => {
+                return Err(language::text(cx, "settings.remote.machines.host_paired"));
+            }
         }
-        HostOffer::Never => return Err(language::text(cx, "settings.remote.machines.host_paired")),
+    }
+    if windows_first_host && !target.first_host_recovery {
+        return Err(language::text(
+            cx,
+            "settings.remote.machines.windows_host_unverified",
+        ));
     }
     let connection = target.connection.clone().ok_or_else(|| {
         language::text(cx, "settings.remote.machines.host_not_connected")
@@ -2206,6 +2604,12 @@ pub fn make_host(fingerprint: &str, cx: &mut App) -> Result<(), String> {
         Some(dir) => read(dir, FILE)?,
         None => Vec::new(),
     };
+    if windows_first_host && has_other_server(&list) {
+        return Err(language::text(
+            cx,
+            "settings.remote.machines.windows_host_exists",
+        ));
+    }
     let previous = machines
         .host
         .as_deref()
@@ -2219,6 +2623,26 @@ pub fn make_host(fingerprint: &str, cx: &mut App) -> Result<(), String> {
     let machines = &mut cx.global_mut::<Remote>().machines;
     machines.opens += 1;
     let id = format!("host-{}", machines.opens);
+    if windows_first_host {
+        let nonce = RandomState::new().hash_one(&id);
+        let key = format!("first-host-{nonce:016x}-{id}");
+        machines.first_host = Some(FirstHostAttempt {
+            key: key.clone(),
+            id: id.clone(),
+            connection: Arc::downgrade(&connection),
+            phase: FirstHostPhase::Apply,
+        });
+        // A send failure can still mean the server received the request.
+        let result = send_first_host_apply(
+            &connection,
+            &wire::first_host_apply(&id, &key, &entries(&list)),
+        );
+        if result.is_err() {
+            machines.resolve_first_host(&connection);
+            cx.refresh_windows();
+        }
+        return result.map_err(|err| format!("{err:#}"));
+    }
     let mut message = wire::make_host(&entries(&list));
     message["id"] = json!(id);
     connection
@@ -2233,6 +2657,28 @@ pub fn make_host(fingerprint: &str, cx: &mut App) -> Result<(), String> {
         at,
     });
     Ok(())
+}
+
+/// Retry confirmation of the pending attempt, never its promotion.
+pub(crate) fn retry_first_host(cx: &mut App) {
+    let Some(remote) = cx.try_global::<Remote>() else {
+        return;
+    };
+    if remote.machines.first_host.is_none() {
+        return;
+    }
+    let connection = remote
+        .machines
+        .list
+        .iter()
+        .find(|m| m.saved.is_this_machine() && m.first_host_recovery)
+        .and_then(|m| m.connection.clone());
+    if let Some(connection) = connection {
+        cx.global_mut::<Remote>()
+            .machines
+            .resolve_first_host(&connection);
+        cx.refresh_windows();
+    }
 }
 
 /// Start a session in `folder` on the machine whose key is `fingerprint`
@@ -2267,6 +2713,45 @@ pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(),
     Ok(())
 }
 
+/// Whether the machine whose key is `fingerprint` last listed session
+/// `session` asleep: no agent of its own runs, and a message would start one.
+/// False for a server that doesn't say (one from before hibernation) and for
+/// a session it doesn't list.
+pub fn asleep(fingerprint: &str, session: &str, cx: &App) -> bool {
+    cx.try_global::<Remote>().is_some_and(|remote| {
+        remote
+            .machines
+            .list
+            .iter()
+            .find(|machine| machine.saved.fingerprint == fingerprint)
+            .is_some_and(|machine| listed_asleep(&machine.sessions, &machine.closed, session))
+    })
+}
+
+/// Attach a shown tab that was left out of a reconnect because its session
+/// slept. Once sent, the snapshot is on its way: other frames must not attach
+/// again, even if the session has meanwhile been listed awake.
+pub(crate) fn attach_deferred(fingerprint: &str, session: &str, cx: &mut App) -> bool {
+    let Some(machine) = machine(fingerprint, cx) else {
+        return false;
+    };
+    let Some(connection) = &machine.connection else {
+        return false;
+    };
+    for follower in &mut machine.followers {
+        if follower.attachment == Attachment::Deferred
+            && let Some(remote) = follower.session.upgrade()
+            && remote.following()
+            && remote.session() == session
+        {
+            remote.attach(connection.clone());
+            follower.attachment = Attachment::Sent;
+            return true;
+        }
+    }
+    false
+}
+
 /// Stop the session `session` on the machine whose key is `fingerprint`:
 /// its agent ends there, and the tabs following it are told. With `undo`
 /// (seconds; a server only), its agent runs on hidden that long, and
@@ -2298,8 +2783,9 @@ pub fn close(
         .send(&pi_rpc::remote::relay::close_undoable(session, secs))
         .map_err(|err| format!("{err:#}"))?;
     // Hidden now, not once the server says so: no detached row between.
+    let asleep = listed_asleep(&machine.sessions, &machine.closed, session);
     machine.sessions.retain(|listed| listed.id != session);
-    machine.closed.push(session.to_string());
+    machine.closed.push((session.to_string(), asleep));
     cx.refresh_windows();
     Ok(())
 }
@@ -2390,6 +2876,7 @@ fn lost(fingerprint: &str, cx: &mut App) {
     machine.reset_assignment_connection();
     machine.runner.connect(None);
     machine.terminal_sessions = false;
+    machine.idle_timeout = None;
     machine.terminals = None;
     machine.terminals_error = None;
     machine.listed = false;
@@ -2462,6 +2949,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         closed: Vec::new(),
         close_undo: false,
         terminal_sessions: false,
+        idle_timeout: None,
         bots: BotInventory::default(),
         assignments_supported: false,
         assignments: HashMap::new(),
@@ -2476,6 +2964,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         terminal_refresh: 0,
         shell_folders: ShellFolders::default(),
         os: None,
+        first_host_recovery: false,
         exec: false,
         engram: false,
         files: false,
@@ -2704,6 +3193,7 @@ pub(crate) fn serve_machine(
     machine.connection = Some(Arc::new(connection));
     machine.close_undo = plain::closes_with_undo(hello);
     machine.terminal_sessions = terminal_capability(&machine.saved, hello);
+    machine.first_host_recovery = plain::supports_first_host_recovery(hello);
     machine.os = plain::server_os(hello).map(str::to_string);
     machine.exec = plain::runs_exec(hello);
     machine.engram = plain::runs_engram(hello);
@@ -2770,7 +3260,7 @@ pub fn start_here(
     let (answer, answered) = async_channel::bounded(1);
     let listed = served.filter(|served| {
         machine.sessions.iter().any(|s| s.id == *served)
-            || machine.closed.iter().any(|closed| closed == served)
+            || machine.closed.iter().any(|(closed, _)| closed == served)
     });
     let sent = match listed {
         Some(session) if attach => {
@@ -2797,7 +3287,8 @@ pub fn start_here(
 }
 
 /// Follow `at` in a tab: what its host sends for it comes on the receiver.
-/// It attaches now when its machine is connected, else once it is.
+/// Opening a tab attaches immediately while connected. With no connection,
+/// the next list decides which followers attach and which defer.
 pub fn follow(
     at: &SessionRef,
     cx: &mut App,
@@ -2808,11 +3299,20 @@ pub fn follow(
         return Err(OPEN.into());
     }
     let (follower, incoming) = RemoteSession::new(&at.session);
-    match &machine.connection {
-        Some(connection) => follower.attach(connection.clone()),
-        None => follower.lost(),
-    }
-    machine.followers.push(Arc::downgrade(&follower));
+    let attachment = match &machine.connection {
+        Some(connection) => {
+            follower.attach(connection.clone());
+            Attachment::Sent
+        }
+        None => {
+            follower.lost();
+            Attachment::AwaitingList
+        }
+    };
+    machine.followers.push(Follower {
+        session: Arc::downgrade(&follower),
+        attachment,
+    });
     Ok((follower, incoming))
 }
 
@@ -2890,6 +3390,32 @@ pub(super) fn failure(error: &anyhow::Error, target: &Saved, pairing: bool) -> S
     ))
 }
 
+/// Retains validation origin separately from arbitrary external detail.
+#[derive(Debug, Clone)]
+pub(crate) enum AddMachineError {
+    Validation {
+        message: &'static str,
+        key: &'static str,
+    },
+    Other(String),
+}
+
+impl AddMachineError {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::Validation { message, .. } => message,
+            Self::Other(message) => message,
+        }
+    }
+
+    pub(crate) fn key(&self) -> Option<&'static str> {
+        match self {
+            Self::Validation { key, .. } => Some(key),
+            Self::Other(_) => None,
+        }
+    }
+}
+
 /// Add the machine `text` names, as Add a machine's field holds it: pair
 /// with it when it is a pairing link, this computer named `device` there;
 /// reach its server when it is an SSH or tailnet address. Why not, when it
@@ -2907,7 +3433,13 @@ pub fn add(text: &str, device: &str, cx: &mut App) {
                 return;
             }
             machines.added = None;
-            machines.add_error = Some(why.to_string());
+            let key = if text.trim().starts_with("tailscale://") || text.trim().starts_with("ts://")
+            {
+                "settings.remote.validation.machine_tailnet"
+            } else {
+                "settings.remote.validation.machine_address"
+            };
+            machines.add_error = Some(AddMachineError::Validation { message: why, key });
             cx.refresh_windows();
         }
     }
@@ -2922,11 +3454,21 @@ fn pair(link: &str, device: &str, cx: &mut App) {
     }
     machines.added = None;
     let checked = PairingLink::parse(link.trim())
-        .map_err(|_| BAD_LINK.to_string())
+        .map_err(|_| AddMachineError::Validation {
+            message: BAD_LINK,
+            key: "settings.remote.validation.machine_link",
+        })
         .and_then(|link| {
-            let device = remote_machines::parse_name(device)
-                .map_err(|_| "Enter a name for this computer.".to_string())?;
-            Ok((link, device, machines.identity()?))
+            let device =
+                remote_machines::parse_name(device).map_err(|_| AddMachineError::Validation {
+                    message: "Enter a name for this computer.",
+                    key: "settings.remote.validation.machine_device",
+                })?;
+            Ok((
+                link,
+                device,
+                machines.identity().map_err(AddMachineError::Other)?,
+            ))
         });
     let (link, device, identity) = match checked {
         Ok(checked) => checked,
@@ -2977,6 +3519,12 @@ fn pair(link: &str, device: &str, cx: &mut App) {
 /// Add the machine at `address` (SSH, or `tailscale://`), which runs
 /// `gentle-shell-server`, once this computer reaches it.
 fn add_server(address: &ServerAddress, cx: &mut App) {
+    if cx.global::<Remote>().machines.first_host.is_some() {
+        let error = language::text(cx, "settings.remote.machines.host_promotion_pending");
+        cx.global_mut::<Remote>().machines.add_error = Some(AddMachineError::Other(error));
+        cx.refresh_windows();
+        return;
+    }
     let machines = &mut cx.global_mut::<Remote>().machines;
     if machines.adding {
         return;
@@ -2988,7 +3536,7 @@ fn add_server(address: &ServerAddress, cx: &mut App) {
     let (new, identity) = match checked {
         Ok(checked) => checked,
         Err(error) => {
-            machines.add_error = Some(error);
+            machines.add_error = Some(AddMachineError::Other(error));
             cx.refresh_windows();
             return;
         }
@@ -3033,10 +3581,10 @@ fn added(
     let connection = match reached {
         Ok(connection) => connection,
         Err(error) => {
-            machines.add_error = Some(match failure(&error, &new, true) {
+            machines.add_error = Some(AddMachineError::Other(match failure(&error, &new, true) {
                 State::Unreachable(words) | State::Refused(words) => words,
                 State::Connecting | State::Connected => format!("{error:#}"),
-            });
+            }));
             cx.refresh_windows();
             return;
         }
@@ -3052,9 +3600,9 @@ fn added(
             (saved, list)
         }
         Err(error) => {
-            machines.add_error = Some(format!(
+            machines.add_error = Some(AddMachineError::Other(format!(
                 "Added, but the machine list couldn't be saved: {error}"
-            ));
+            )));
             cx.refresh_windows();
             return;
         }
@@ -3143,6 +3691,11 @@ pub fn rename(fingerprint: &str, name: &str, cx: &mut App) -> Result<(), &'stati
     Ok(())
 }
 
+fn has_other_server(list: &[Saved]) -> bool {
+    list.iter()
+        .any(|machine| machine.is_server() && !machine.is_this_machine())
+}
+
 /// The machines saved in `file`; none when it doesn't exist yet.
 fn read(dir: &Path, file: &str) -> Result<Vec<Saved>, String> {
     let path = dir.join(file);
@@ -3164,4 +3717,19 @@ fn write(dir: &Path, file: &str, list: &[Saved]) -> Result<(), String> {
         let _ = std::fs::remove_file(&temp);
         format!("Couldn't save {}: {e}", path.display())
     })
+}
+
+#[cfg(test)]
+mod host_eligibility_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn offline_configured_server_blocks_windows_first_host() {
+        assert!(!has_other_server(&[]));
+        assert!(!has_other_server(&[Saved::this_machine()]));
+        for address in ["me@other", "tailscale://other"] {
+            let saved = ServerAddress::parse(address).unwrap().machine();
+            assert!(has_other_server(&[Saved::this_machine(), saved]));
+        }
+    }
 }

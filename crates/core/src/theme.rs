@@ -38,6 +38,10 @@ pub const SHARE_EXTENSION: &str = "gentletheme";
 /// every client's catalog holds them; the user's or the agent's own app
 /// themes of the same name replace them.
 pub const EXAMPLES: &[&str] = &[
+    include_str!("../themes/examples/boreal.json"),
+    include_str!("../themes/examples/deep-field.json"),
+    include_str!("../themes/examples/rainy-window.json"),
+    include_str!("../themes/examples/hanami.json"),
     include_str!("../themes/examples/aurora.json"),
     include_str!("../themes/examples/petals.json"),
     include_str!("../themes/examples/moonlit.json"),
@@ -58,6 +62,8 @@ pub const EXAMPLES: &[&str] = &[
     include_str!("../themes/examples/context-rain.json"),
     include_str!("../themes/examples/egdev-pulso.json"),
     include_str!("../themes/examples/panda.json"),
+    include_str!("../themes/examples/gentle-panda.json"),
+    include_str!("../themes/examples/gentle-panda-yozakura.json"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -632,7 +638,7 @@ mod tests {
     #[test]
     fn example_themes_yield_color_only_themes_without_a_backdrop_hook() {
         let examples: Vec<Theme> = example_themes(|_, _, _| None);
-        assert_eq!(examples.len(), 20);
+        assert_eq!(examples.len(), 26);
         assert!(examples.iter().all(|t| t.background.is_none()));
         assert!(examples.iter().all(|t| !t.name.trim().is_empty()));
         assert_eq!(examples[0].name, "Aurora");

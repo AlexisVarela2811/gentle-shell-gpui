@@ -60,8 +60,28 @@ impl Workspace {
             .px(rems(RAIL_INSET / 16.))
             .gap_1();
 
-        for space in self.sidebar_spaces(cx) {
-            let index = space.index;
+        let spaces = self.sidebar_spaces(cx);
+        let sections = self.sidebar_project_sections();
+        let entries = sections.iter().flat_map(|section| {
+            let members = section.visible_members(&self.collapsed_project_groups, false);
+            let header = match section {
+                ProjectSection::Workspace(_) => None,
+                ProjectSection::Group { name, members: all } => {
+                    Some(Err((*name, all.as_slice(), !members.is_empty())))
+                }
+            };
+            header.into_iter().chain(members.iter().copied().map(Ok))
+        });
+        for entry in entries {
+            let index = match entry {
+                Ok(index) => index,
+                Err((name, members, expanded)) => {
+                    list = list
+                        .child(self.project_group_row(name, members, &spaces, expanded, true, cx));
+                    continue;
+                }
+            };
+            let space = &spaces[index];
             let color = space.mark.hue();
             let tabs = self.sidebar_tabs(index, cx);
             let open = self.sidebar_space_open(index);
@@ -79,6 +99,10 @@ impl Workspace {
             let folded = (!open).then_some(&space.activity);
             let row = h_flex()
                 .id(("compact-workspace", index))
+                .role(Role::Button)
+                .aria_label(space.name.clone())
+                .aria_expanded(open)
+                .aria_toggled(space.current.into())
                 .relative()
                 .when(index != 0, |d| d.mt(rems(GROUP_GAP / 16.)))
                 .w(rems(TILE_WIDTH / 16.))
@@ -150,7 +174,8 @@ impl Workspace {
                             .text_color(tone)
                             .child(space.tabs.to_string()),
                     )
-                });
+                })
+                .test_support();
             list = list.child(row);
             if !open {
                 continue;
@@ -187,10 +212,13 @@ impl Workspace {
                     {
                         number += 1;
                         let selected = tab.shown && pane.is_some() && pane == tab.pane;
+                        let asleep = pane.is_some_and(|id| self.pane_asleep(id, cx));
                         let color = if needs_you {
                             ui::warning()
                         } else if running {
                             ui::accent()
+                        } else if asleep {
+                            ui::faint()
                         } else if selected {
                             ui::fg()
                         } else {
@@ -201,6 +229,9 @@ impl Workspace {
                         list = list.child(
                             h_flex()
                                 .id(SharedString::from(format!("compact-pane-{tab_id}-{leaf}")))
+                                .role(Role::Tab)
+                                .aria_label(title)
+                                .aria_selected(selected)
                                 .relative()
                                 .when(leaf == 0, |d| {
                                     d.child(self.track_tab_row(tab_id, TabListKind::Rail))
@@ -249,7 +280,8 @@ impl Workspace {
                                         this.spaces[index].active = tab_index;
                                         this.switch_workspace(index, window, cx);
                                     }
-                                })),
+                                }))
+                                .test_support(),
                         );
                     }
                     continue;
@@ -311,6 +343,11 @@ impl Workspace {
             list = list.child(
                 h_flex()
                     .id(("compact-add-session", index))
+                    .role(Role::Button)
+                    .aria_label(language::text(
+                        cx,
+                        "workspace.sidebar.new_agent_or_terminal_short",
+                    ))
                     .mt_px()
                     .w(rems(TILE_WIDTH / 16.))
                     .h(rems(SESSION_HEIGHT / 16.))
@@ -335,7 +372,10 @@ impl Workspace {
                             this.open_workspace_add_menu(index, event.position, window, cx);
                         }),
                     )
-                    .child(Icon::new(IconName::Plus).small().text_color(ui::muted())),
+                    // Lets a screen reader click it (see `parts.rs`).
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(Icon::new(IconName::Plus).small().text_color(ui::muted()))
+                    .test_support(),
             );
         }
 
@@ -345,7 +385,7 @@ impl Workspace {
             .gap_1()
             .py_2()
             .when(can_expand, |d| {
-                d.child(self.sidebar_compact_button(true, cx))
+                d.child(self.sidebar_compact_button(true, cx).test_support())
             })
             .child(list)
             .child(Self::new_workspace_button(

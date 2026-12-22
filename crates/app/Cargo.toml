@@ -2,12 +2,20 @@
 name = "gentle-shell-gpui"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [[bin]]
 name = "gentle-shell-gpui"
 path = "src/main.rs"
+
+[features]
+# GPUI Kit's driver: a person or a coding agent drives the running app's
+# windows (find, click, type, screenshots) over stdin or a socket. It starts
+# only in debug builds and only when `GPUI_KIT_DRIVER` asks for it; see
+# docs/development.md#driving-the-app.
+driver = ["gpui-kit/driver"]
 
 [dependencies]
 anyhow.workspace = true
@@ -22,12 +30,15 @@ serde.workspace = true
 serde_json.workspace = true
 gentle-core = { path = "../core" }
 pi-rpc = { path = "../pi-rpc" }
-gpui-kit = { version = "0.9.0", features = ["syntect"] }
+gpui-kit = { version = "1.0.0", features = ["syntect"] }
 smol = "2"
 dirs = "7"
 regex.workspace = true
 sha2 = "0.11"
-alacritty_terminal = "0.26"
+# The terminal pane's engine: VT state machine, grid and PTY driver, and, with
+# the `graphics` feature, the Kitty, sixel and iTerm2 image protocols. The pane
+# paints the cells and the decoded images itself.
+rio-vt = { version = "0.5.32", default-features = false, features = ["pty", "graphics"] }
 ignore = "0.4"
 ureq = { version = "3", features = ["platform-verifier"] }
 trash = "5"
@@ -38,12 +49,15 @@ tar = "0.4"
 # Mermaid diagrams in the Markdown preview: the app finds the system sans
 # font (fontdb) that merman's CLI, downloaded on demand, measures text with;
 # its macOS and Linux builds come as .tar.xz (lzma-rs).
-fontdb = "0.23"
+fontdb = "0.24"
 lzma-rs = "0.3"
-rquickjs = "0.14.0"
+rquickjs = "0.15.0"
+# Theme layers (`shared/backdrop/gpu`): the version GPUI already locks for Linux.
+# Per system below, only its own graphics API.
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "naga-ir"] }
 # Theme scene previews for agents: a frame's shapes as SVG, rasterized to PNG
 # (the same resvg GPUI draws icons with).
-resvg = { version = "0.46", default-features = false, features = ["text", "raster-images"] }
+resvg = { version = "0.49", default-features = false, features = ["text", "raster-images"] }
 # A theme image's size without decoding it, for the camera over it.
 imagesize = "0.15"
 # Remote access: the pairing link as a QR code. Only its module matrix; the
@@ -59,13 +73,14 @@ sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 # own `test-support`: the Kit's also names its optional `gpui-fast` backend,
 # whose pinned dependencies Cargo would then resolve into the lockfile.
 [dev-dependencies]
-gpui = { package = "gpui-pre", version = "=0.3.11", features = ["test-support"] }
+gpui = { version = "=0.3.0", features = ["test-support"] }
 
 # The X11 window icon (GPUI's `WindowOptions::icon`), and the in-app browser
 # for the Gentle Design canvas: WebKitGTK as a child of the X11 window (GTK's
 # loop is pumped while it is open; Wayland has no child windows, so under a
 # Wayland session the window runs on XWayland, see `platform/display.rs`).
 [target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "31.0.1", default-features = false, features = ["vulkan", "gles"] }
 wry = { version = "0.57", default-features = false, features = ["os-webview", "x11"] }
 gtk = "0.18"
 raw-window-handle = "0.6"
@@ -82,9 +97,15 @@ gstreamer = "0.24"
 gstreamer-app = "0.24"
 gstreamer-video = "0.24"
 
+# A bounded git read checks how its leader ended before reaping it
+# (`waitid` with `WNOWAIT`, `features/git/bounded.rs`).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # The in-app browser on Windows: WebView2 in a popup owned by the window (GPUI
 # composites above child windows), rounded by DWM on Windows 11.
 [target.'cfg(windows)'.dependencies]
+wgpu = { version = "31.0.1", default-features = false, features = ["dx12"] }
 wry = { version = "0.57", default-features = false }
 raw-window-handle = "0.6"
 # Pictures of a page an agent drives: WebView2's CapturePreview and its
@@ -104,6 +125,9 @@ windows = { version = "0.62", features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
+    # GetCommandLineW: the arguments an app with RedirectionGuard starts
+    # again with (platform::redirection_guard).
+    "Win32_System_Environment",
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
     "Win32_System_Threading",
@@ -116,6 +140,7 @@ windows = { version = "0.62", features = [
 
 # The Dock icon when the binary runs outside its `.app` (`cargo run`).
 [target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "31.0.1", default-features = false, features = ["metal"] }
 core-foundation = "0.10"
 core-text = "21"
 objc2 = "0.6"
@@ -127,7 +152,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 # and its layer, rounded to the card's corners.
 wry = { version = "0.57", default-features = false }
 raw-window-handle = "0.6"
-objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer"] }
+# `CAMetalLayer`: theme layers under the window's contents (`platform/underlay.rs`).
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CAMetalLayer"] }
 # Pictures of a page an agent drives: WKWebView's snapshot takes a block. The
 # version wry already locks.
 block2 = "0.6"

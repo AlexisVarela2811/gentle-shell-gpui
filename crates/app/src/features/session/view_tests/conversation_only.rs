@@ -262,3 +262,47 @@ fn export_does_not_choose_or_reveal_a_local_path_for_a_remote_tab(cx: &mut TestA
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[gpui::test]
+fn a_docs_request_from_a_surface_notices_without_crashing_the_conversation(
+    cx: &mut TestAppContext,
+) {
+    use crate::features::genui::{DiagramEvent, Surface};
+    use serde_json::json;
+
+    if crate::features::workspace::isolate_test_homes(
+        "features::session::view_tests::conversation_only::a_docs_request_from_a_surface_notices_without_crashing_the_conversation",
+    ) {
+        return;
+    }
+    cx.update(gpui_kit::init);
+    let (dir, tab, cx) = conversation(cx, "genui-docs", false);
+    let spec = json!({"nodes": [{"id": "api", "label": "API"}], "edges": []});
+    let view = tab.update(cx, |tab, cx| {
+        tab.transcript.load_messages(&[json!({
+            "role": "custom", "customType": gentle_core::genui::EVENT_MESSAGE,
+            "content": [{"type": "text", "text": "Flow"}],
+            "details": {"inserted": true, "id": "flow", "version": 1, "kind": "diagram",
+                "spec": spec}
+        })]);
+        tab.sync_view(cx);
+        tab.genui.set_expanded(Some("flow".into()), cx);
+        cx.notify();
+        let Some(Surface::Diagram(view)) = tab.genui.expanded() else {
+            panic!("expected a diagram")
+        };
+        view
+    });
+    assert!(drawn(cx, "genui-pin"), "the expanded diagram draws");
+    let command = gentle_core::genui::export::docs_command("flow", "diagram", "Flow", &spec)
+        .expect("a diagram has a docs command");
+    let before = super::warnings(cx);
+    view.update(cx, |_, cx| cx.emit(DiagramEvent::Request(command)));
+    cx.run_until_parked();
+    assert_eq!(
+        super::warnings(cx),
+        before + 1,
+        "the tab stays alive and notices the request"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

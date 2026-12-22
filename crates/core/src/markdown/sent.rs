@@ -21,16 +21,10 @@ pub fn trim_folded(head: &str) -> &str {
     let mut head = head.trim_end();
     loop {
         let (rest, last) = head.rsplit_once('\n').unwrap_or(("", head));
-        let Some(mut indent) = last.strip_suffix('\\') else {
+        let Some(indent) = last.strip_suffix('\\') else {
             return head;
         };
-        while let Some(rest) = indent
-            .strip_prefix("&#32;")
-            .or_else(|| indent.strip_prefix("&#9;"))
-        {
-            indent = rest;
-        }
-        if !indent.is_empty() {
+        if !indent.trim_start_matches(INDENT).is_empty() {
             return head;
         }
         head = rest.trim_end();
@@ -43,9 +37,9 @@ pub fn trim_folded(head: &str) -> &str {
 /// a fragment ends inside raw text the parser kept (an HTML block or code
 /// running past it) holding what could start markup: escaping the fragment
 /// uncovers it.
-fn literal_html(text: &str) -> String {
+pub fn literal_html(text: &str) -> Cow<'_, str> {
     if !text.contains('<') {
-        return text.to_string();
+        return Cow::Borrowed(text);
     }
     let mut options = markdown::ParseOptions::gfm();
     // TextView reparses unclaimed math containing markup as ordinary prose.
@@ -56,7 +50,7 @@ fn literal_html(text: &str) -> String {
     let mut from = 0;
     loop {
         let Ok(root) = markdown::to_mdast(&text, &options) else {
-            return text.into_owned();
+            return text;
         };
         let (mut html, mut raw) = (Vec::new(), Vec::new());
         raw_nodes(&root, &mut html, &mut raw);
@@ -83,7 +77,7 @@ fn literal_html(text: &str) -> String {
         }
         out.push_str(&text[copied..]);
         let Some(at) = resume else {
-            return out;
+            return Cow::Owned(out);
         };
         (text, from) = (Cow::Owned(out), at);
     }
@@ -119,14 +113,26 @@ fn uncovers(text: &str, raw: &[Range<usize>], end: usize) -> bool {
         .is_some_and(|node| end < node.end && text[end..node.end].contains(['<', '`', '~']))
 }
 
+/// What a space of a literal line's indent becomes: a no-break space, as
+/// Markdown would make code of the indent and the bubble drops a line's
+/// leading spaces and tabs.
+const INDENT: char = '\u{a0}';
+
+/// No-break spaces a tab of a literal line's indent becomes.
+const TAB_INDENT: &str = "\u{a0}\u{a0}\u{a0}\u{a0}";
+
 /// `fragment` escaped into `out` so Markdown shows it as typed: punctuation
-/// escaped, a line's indent as character references (it would make code),
-/// and a blank line as a hard break (it would end the paragraph).
+/// escaped, a line's indent as no-break spaces ([`INDENT`]), and a blank line
+/// as a hard break (it would end the paragraph).
 fn escape(fragment: &str, out: &mut String) {
     let mut line_start = false;
     for ch in fragment.chars() {
         if line_start && matches!(ch, ' ' | '\t') {
-            out.push_str(if ch == ' ' { "&#32;" } else { "&#9;" });
+            if ch == ' ' {
+                out.push(INDENT);
+            } else {
+                out.push_str(TAB_INDENT);
+            }
             continue;
         }
         if line_start && ch == '\n' {
@@ -359,12 +365,31 @@ mod tests {
         };
         assert_eq!(head(3), "\\<div\\>  \na");
         assert_eq!(head(4), "\\<div\\>  \na  \n\\\nb");
-        // A blank line with spaces keeps them as character references.
+        // A blank line with spaces keeps them as no-break spaces.
         let markdown = sent_message("<div>\na\n  \nb\n</div>");
         let end = markdown.find("\nb").unwrap();
         assert_eq!(trim_folded(&markdown[..end]), "\\<div\\>  \na");
         // An authored hard break at the end stays.
         assert_eq!(trim_folded("one\\"), "one\\");
+    }
+
+    #[test]
+    fn a_literal_lines_indent_shows_as_no_break_spaces() {
+        // Inside a literal fragment a space of the indent is one no-break
+        // space and a tab four: the bubble drops a line's leading spaces.
+        assert_eq!(
+            literal_html("<div>\n  <p>a</p>\n\t<p>b</p>\n</div>"),
+            "\\<div\\>\n\u{a0}\u{a0}\\<p\\>a\\<\\/p\\>\n\u{a0}\u{a0}\u{a0}\u{a0}\\<p\\>b\\<\\/p\\>\n\\<\\/div\\>"
+        );
+        // Outside one, an indent stays as typed.
+        assert_eq!(
+            sent_message("def f():\n    return 1"),
+            "def f():  \n    return 1"
+        );
+        // A folded start drops a last line that holds only indent.
+        let markdown = sent_message("<div>\na\n \t\nb\n</div>");
+        let end = markdown.find("\nb").unwrap();
+        assert_eq!(trim_folded(&markdown[..end]), "\\<div\\>  \na");
     }
 
     #[test]

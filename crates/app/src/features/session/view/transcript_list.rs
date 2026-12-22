@@ -102,8 +102,11 @@ pub(super) struct HeaderKey {
 pub(super) enum Prepared {
     /// A tool or shell card's data, built when its row first shows.
     Card(OnceCell<Option<CardSpec>>),
-    /// A custom message's line count.
+    /// A command output's line count.
     Lines(usize),
+    /// A custom message's line count, and the Markdown its card renders
+    /// ([`super::custom_markdown`]), made when it first shows as Markdown.
+    Custom(usize, OnceCell<SharedString>),
     /// A message you sent as its bubble shows it, cut when first shown.
     Bubble(OnceCell<BubbleText>),
     /// An answer's thinking blocks by block index, trimmed when first shown
@@ -118,6 +121,8 @@ const APPEAR_WINDOW: Duration = Duration::from_millis(300);
 /// rows are re-measured only from the first changed item on.
 pub(in crate::features::session) struct TranscriptList {
     state: ListState,
+    /// Retained across the list reset that installs a new page window.
+    pub(super) history_anchor: Option<ListOffset>,
     /// The rows `state` was last told about.
     shape: Shape,
     header: Option<HeaderKey>,
@@ -225,6 +230,7 @@ impl TranscriptList {
         state.set_follow_mode(FollowMode::Tail);
         Self {
             state,
+            history_anchor: None,
             shape,
             header: None,
             prepared: HashMap::new(),
@@ -392,7 +398,9 @@ impl TranscriptList {
             }
             let prepared = match item {
                 Item::Tool { .. } | Item::Shell { .. } => Some(Prepared::Card(OnceCell::new())),
-                Item::Custom { text, .. } => Some(Prepared::Lines(line_count(text))),
+                Item::Custom { text, .. } => {
+                    Some(Prepared::Custom(line_count(text), OnceCell::new()))
+                }
                 Item::CommandOutput { notices, .. } => Some(Prepared::Lines(
                     notices.iter().map(|(_, text)| line_count(text)).sum(),
                 )),

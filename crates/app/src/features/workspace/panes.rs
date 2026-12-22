@@ -353,6 +353,7 @@ impl Workspace {
             SessionEvent::OpenMemory(target) => {
                 self.open_memory(Some(session), target.clone(), window, cx)
             }
+            SessionEvent::OpenRunsOn => self.open_runs_on(window, cx),
             SessionEvent::Effort(level) => {
                 if let Some(level) = crate::shared::surge::Level::of(level) {
                     self.play_surge(level, cx)
@@ -1064,8 +1065,13 @@ impl Workspace {
     /// is on the keyboard stays on its handle, so a pane's own keys (Enter,
     /// Tab, Backspace, an IME) can't act; the highlight follows the focused
     /// pane anyway, and every way out of the mode clears it before calling
-    /// this.
+    /// this. An open screen keeps the keyboard: whatever shows a pane behind
+    /// it leaves the keyboard alone, and closing it (`close_overlay`) hands
+    /// the keyboard to the pane shown then (#1179).
     pub(super) fn focus_active(&self, window: &mut Window, cx: &mut App) {
+        if self.overlay.is_some() {
+            return;
+        }
         if self.pane_mode {
             self.pane_mode_focus.focus(window, cx);
             return;
@@ -1076,7 +1082,11 @@ impl Workspace {
             return;
         }
         if let Some(pane) = self.focused_pane().and_then(|id| self.panes.get(&id)) {
-            pane.item.focus.focus(window, cx);
+            // An agent waiting on a question hands the keyboard to it.
+            match &pane.session {
+                Some(session) => session.read(cx).keyboard_target(cx).focus(window, cx),
+                None => pane.item.focus.focus(window, cx),
+            }
         } else {
             self.focus.focus(window, cx);
         }

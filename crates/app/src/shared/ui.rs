@@ -20,8 +20,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, AnimationElement, AnimationExt as _, App, AsKeystroke as _, BoxShadow, Div,
     ElementId, EntityId, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyContext,
-    ParentElement as _, Pixels, Rems, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled, Window, canvas, div, ease_out_quint, point, px, rems, rgb,
+    ParentElement as _, Pixels, Rems, Role, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled, TestSupportExt as _, Window, canvas, div,
+    ease_out_quint, point, px, rems, rgb,
 };
 
 use crate::shared::themes::{self, Glass, Theme, mix};
@@ -474,6 +475,16 @@ pub fn terminal_mono() -> SharedString {
     chosen_or_default(&TERMINAL_FONT)
 }
 
+/// The caret blinks every half second and holds still, visible, after 10 s
+/// without typing, moving it or focusing the field (GTK's
+/// `gtk-cursor-blink-timeout`). The kit's default blinks forever, also while
+/// the window is behind others, and every blink redraws the whole window:
+/// two full frames a second with nothing else moving, which keeps an
+/// integrated GPU busy under a large window.
+const CARET_BLINK: gpui_kit::component::input::CursorBlink =
+    gpui_kit::component::input::CursorBlink::blinking(Duration::from_millis(500))
+        .with_idle_timeout(Duration::from_secs(10));
+
 /// Map the gpui-component theme onto the active palette so stock components
 /// match. Switches gpui-component's light/dark mode with the theme first.
 /// The interface size sets the font size, which gpui-component's root makes
@@ -592,6 +603,7 @@ pub fn apply_theme(cx: &mut App) {
         theme.mono_font_size = px(code_size * scale);
         theme.radius = px(8. * scale);
         theme.radius_lg = px(12. * scale);
+        theme.cursor_blink = CARET_BLINK;
     });
     // Windows only: the acrylic blur comes and goes with what shows through
     // (`themes::window_background`). After this update, so a window being
@@ -822,8 +834,46 @@ pub const fn platform_shortcut(mac: &'static str, other: &'static str) -> &'stat
 /// wherever focus is). A single chord shows before a sequence (the leader
 /// keys), and the binding that wins over the others; `None` when nothing
 /// runs it. Hand-written keys ([`shortcut`]) are only for keys no action
-/// is bound to.
+/// is bound to. Kept until the keymap changes: hints draw on every frame.
 pub fn action_keys(
+    action: &dyn gpui_kit::Action,
+    context: Option<&str>,
+    cx: &App,
+) -> Option<SharedString> {
+    type Known = Vec<(
+        Box<dyn gpui_kit::Action>,
+        Option<String>,
+        Option<SharedString>,
+    )>;
+    thread_local! {
+        static KNOWN: std::cell::RefCell<(Option<gpui_kit::KeymapVersion>, Known)> =
+            Default::default();
+    }
+    let version = cx.key_bindings().borrow().version();
+    KNOWN.with(|known| {
+        let mut known = known.borrow_mut();
+        if known.0 != Some(version) {
+            *known = (Some(version), Vec::new());
+        }
+        if let Some((_, _, keys)) = known
+            .1
+            .iter()
+            .find(|(a, c, _)| a.partial_eq(action) && c.as_deref() == context)
+        {
+            return keys.clone();
+        }
+        let keys = read_action_keys(action, context, cx);
+        known.1.push((
+            action.boxed_clone(),
+            context.map(str::to_string),
+            keys.clone(),
+        ));
+        keys
+    })
+}
+
+/// [`action_keys`], read from the keymap.
+fn read_action_keys(
     action: &dyn gpui_kit::Action,
     context: Option<&str>,
     cx: &App,
@@ -904,11 +954,15 @@ pub fn kbd(text: impl Into<SharedString>) -> Div {
 }
 
 /// A clickable [`kbd`]: same cap, with a pointer and a hover; the caller adds
-/// `.on_click(...)` doing what the key does.
+/// `.on_click(...)` doing what the key does, a better `.aria_label(..)` when
+/// the cap alone ("↵", "esc") doesn't say it, and `.test_support()` last.
 pub fn key_button(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
     use gpui_kit::InteractiveElement as _;
-    kbd(text)
+    let text: SharedString = text.into();
+    kbd(text.clone())
         .id(id)
+        .role(Role::Button)
+        .aria_label(text)
         .cursor_pointer()
         .hover(|d| d.text_color(fg()).border_color(petal().opacity(0.6)))
 }
@@ -1077,7 +1131,8 @@ pub fn search_well(search: &gpui_kit::Entity<InputState>) -> Div {
 }
 
 /// An island picker row. Highlight follows the cursor, while the check marks
-/// the applied choice. The caller supplies the row content and click handler.
+/// the applied choice. The caller supplies the row content, its
+/// `.aria_label(..)` and click handler, and adds `.test_support()` last.
 pub fn picker_row(
     id: impl Into<ElementId>,
     highlighted: bool,
@@ -1088,6 +1143,8 @@ pub fn picker_row(
     use gpui_kit::InteractiveElement as _;
     h_flex()
         .id(id)
+        .role(Role::ListBoxOption)
+        .aria_selected(chosen)
         .w_full()
         .gap_2()
         .px_3()
@@ -1117,11 +1174,14 @@ pub fn accent_bar() -> Div {
 
 /// A full-width choice row of a dialog list (an extension's select, a
 /// sign-in method): a hover surface, and the [`accent_bar`] on the keyboard
-/// cursor. The caller adds the content and the click handler.
+/// cursor. The caller adds the content, its `.aria_label(..)` and the click
+/// handler, and `.test_support()` last.
 pub fn option_row(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
     use gpui_kit::InteractiveElement as _;
     h_flex()
         .id(id)
+        .role(Role::ListBoxOption)
+        .aria_selected(selected)
         .relative()
         .w_full()
         .gap_3()
@@ -1299,14 +1359,17 @@ impl PopoverKeys {
 /// are drawn as given, so a translated text fits: static ones pass as they
 /// are (`&["Off", "On"]`), owned ones as a slice of the texts (`&[String]`,
 /// `&Vec<String>`).
+/// `label` names the group for screen readers ("Theme, tab 2 of 3").
 pub fn segmented(
     id: &'static str,
+    label: impl Into<SharedString>,
     labels: &[impl Into<SharedString> + Clone],
     selected: Option<usize>,
     on_select: impl Fn(&usize, &mut gpui_kit::Window, &mut App) + 'static,
-) -> Div {
+) -> Stateful<Div> {
     segmented_options(
         id,
+        label,
         labels.iter().map(|label| (None, label.clone().into())),
         selected,
         on_select,
@@ -1315,14 +1378,17 @@ pub fn segmented(
 
 /// [`segmented`] with an icon before each label ("📁 This project",
 /// "🌐 All").
+/// `label` names the group for screen readers.
 pub fn segmented_icons(
     id: &'static str,
+    label: impl Into<SharedString>,
     options: &[(IconName, impl Into<SharedString> + Clone)],
     selected: Option<usize>,
     on_select: impl Fn(&usize, &mut gpui_kit::Window, &mut App) + 'static,
-) -> Div {
+) -> Stateful<Div> {
     segmented_options(
         id,
+        label,
         options
             .iter()
             .map(|(icon, label)| (Some(*icon), label.clone().into())),
@@ -1333,13 +1399,17 @@ pub fn segmented_icons(
 
 fn segmented_options(
     id: &'static str,
+    label: impl Into<SharedString>,
     options: impl Iterator<Item = (Option<IconName>, SharedString)>,
     selected: Option<usize>,
     on_select: impl Fn(&usize, &mut gpui_kit::Window, &mut App) + 'static,
-) -> Div {
+) -> Stateful<Div> {
     use gpui_kit::{InteractiveElement as _, StatefulInteractiveElement as _};
     let on_select = std::rc::Rc::new(on_select);
     div()
+        .id(id)
+        .role(Role::TabList)
+        .aria_label(label)
         .flex()
         .flex_row()
         .flex_shrink_0()
@@ -1355,6 +1425,9 @@ fn segmented_options(
             let on_select = on_select.clone();
             div()
                 .id((id, i))
+                .role(Role::Tab)
+                .aria_label(label.clone())
+                .aria_selected(active)
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1395,6 +1468,7 @@ fn segmented_options(
                     }))
                 })
                 .child(label)
+                .test_support()
         }))
 }
 
@@ -1406,8 +1480,11 @@ pub fn header_actions() -> Div {
 
 /// A full segmented selector when space permits, otherwise an icon-only
 /// menu with the same options and current selection.
+/// `label` names the group for screen readers and heads the menu button's
+/// tooltip, which also names that button.
 pub fn adaptive_segmented(
     id: &'static str,
+    label: impl Into<SharedString>,
     labels: &'static [&'static str],
     selected: Option<usize>,
     compact: bool,
@@ -1415,12 +1492,12 @@ pub fn adaptive_segmented(
 ) -> impl IntoElement {
     use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 
+    let label: SharedString = label.into();
     if compact {
         let on_select = std::rc::Rc::new(on_select);
-        let tooltip = selected.and_then(|index| labels.get(index)).map_or_else(
-            || "View mode".to_string(),
-            |label| format!("View mode: {label}"),
-        );
+        let tooltip = selected
+            .and_then(|index| labels.get(index))
+            .map_or_else(|| label.to_string(), |choice| format!("{label}: {choice}"));
         ActionButton::new(id)
             .ghost()
             .xsmall()
@@ -1441,7 +1518,7 @@ pub fn adaptive_segmented(
             })
             .into_any_element()
     } else {
-        segmented(id, labels, selected, on_select).into_any_element()
+        segmented(id, label, labels, selected, on_select).into_any_element()
     }
 }
 
@@ -1568,6 +1645,55 @@ pub(crate) fn live_clock() -> f32 {
 /// Where a loop of `period` seconds is now, 0..1.
 fn live_phase(period: f32) -> f32 {
     (live_clock() / period).fract()
+}
+
+/// Least time between two repaints a stream asks for (an agent's events, a
+/// terminal's output): ~30 a second, as smooth as live indicators. Output
+/// arriving faster (a build log, a token stream at 50+ events a second)
+/// gathers into one repaint instead of redrawing the whole window for each
+/// piece; the first piece after a pause shows at once.
+const STREAM_FRAME: Duration = SLOW_FRAME;
+
+/// When a view's stream last repainted, and whether a repaint is owed.
+#[derive(Default)]
+pub(crate) struct StreamPace {
+    painted: Option<std::time::Instant>,
+    owed: bool,
+}
+
+/// Repaint `view` for what its stream just applied: at once, or, within
+/// [`STREAM_FRAME`] of the last one, once that much time has passed (one
+/// repaint owed however much more arrives meanwhile). What arrived is
+/// applied already; only the drawing waits, so nothing that reacts to it
+/// (an exit, a reply) is held back.
+pub(crate) fn repaint_stream<T: 'static>(
+    view: &mut T,
+    pace: fn(&mut T) -> &mut StreamPace,
+    cx: &mut gpui_kit::Context<T>,
+) {
+    let state = pace(view);
+    if state.owed {
+        return;
+    }
+    let wait = state.painted.map_or(Duration::ZERO, |at| {
+        STREAM_FRAME.saturating_sub(at.elapsed())
+    });
+    if wait.is_zero() {
+        state.painted = Some(std::time::Instant::now());
+        cx.notify();
+        return;
+    }
+    state.owed = true;
+    cx.spawn(async move |this, cx| {
+        cx.background_executor().timer(wait).await;
+        let _ = this.update(cx, |view, cx| {
+            let state = pace(view);
+            state.owed = false;
+            state.painted = Some(std::time::Instant::now());
+            cx.notify();
+        });
+    })
+    .detach();
 }
 
 /// `window.request_animation_frame()`, counted by the resource diagnostics
@@ -1883,7 +2009,8 @@ pub fn orbit(color: Hsla, radius: Rems) -> Div {
         .child(frames_every(SLOW_FRAME))
 }
 
-/// A sidebar section tab: inactive sections are icons, the active one has a label.
+/// A sidebar section tab: inactive sections are icons, the active one has a
+/// label. The caller adds the click handler and `.test_support()` last.
 pub(crate) fn sidebar_section_tab(
     icon: IconName,
     label: impl Into<SharedString>,
@@ -1893,6 +2020,9 @@ pub(crate) fn sidebar_section_tab(
     let label: SharedString = label.into();
     h_flex()
         .id(label.clone())
+        .role(Role::Tab)
+        .aria_label(label.clone())
+        .aria_selected(active)
         .h(rems(26. / 16.))
         .min_w(rems(32. / 16.))
         .px_2()

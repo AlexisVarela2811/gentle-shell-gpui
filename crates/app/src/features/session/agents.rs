@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::App;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::TextViewState;
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -43,6 +44,47 @@ const AGENT_COLUMNS: [(&str, f32); 4] = [
     ("session.agents.column.turns", 40.),
     ("session.agents.column.tools", 40.),
 ];
+
+/// How close to a helper thread's end still counts as at the end, for the
+/// auto-follow: the same read as the transcript's.
+const THREAD_FOLLOW_TOLERANCE: Pixels = px(48.);
+
+/// The auto-follow of one helper thread surface's scroll: its handle (the
+/// area tracks it, so deciding can read and pin the scroll) and the
+/// [`gentle_core::activity::ThreadFollow`] state each render decides with.
+/// The Agents window and the docked panel each keep their own, for the one
+/// thread each of them can show.
+#[derive(Default)]
+pub(crate) struct Follow {
+    pub(crate) scroll: ScrollHandle,
+    state: Cell<gentle_core::activity::ThreadFollow>,
+}
+
+impl Follow {
+    /// One render of the thread's surface: pin the scroll to the thread's
+    /// end while the view sits there, so new output keeps the view at the
+    /// end however long the helper runs; scrolled up, the view holds where
+    /// the user left it, and the end follows again once they return to it.
+    /// The reading is of the last draw: the pin lands at this render's, so
+    /// it reaches the end of the output this render shows.
+    pub(crate) fn follow(&self) {
+        let at_bottom = {
+            let scroll = &self.scroll;
+            -scroll.offset().y + THREAD_FOLLOW_TOLERANCE >= scroll.max_offset().y
+        };
+        let (pin, state) = self.state.get().frame(at_bottom);
+        self.state.set(state);
+        if pin {
+            self.scroll.scroll_to_bottom();
+        }
+    }
+
+    /// Another thread shows, or the surface shows none: follow the next
+    /// thread from its end again, however the last one was left scrolled.
+    pub(crate) fn reset(&self) {
+        self.state.set(Default::default());
+    }
+}
 
 /// The block index the Activity thread's answers take in the session's
 /// Markdown caches (segment plans, open code cards), whose keys are the
@@ -276,6 +318,8 @@ pub struct AgentsPanel {
     pub expanded_tools: std::collections::HashSet<(String, usize)>,
     /// The Markdown of the thread on screen (drawn from `&self`).
     pub(super) thread_markdown: RefCell<ThreadMarkdown>,
+    /// The thread's auto-follow scroll (drawn from `&self`).
+    pub(crate) follow: Follow,
 }
 
 /// The rendered Markdown of the thread the Activity tab shows: one state
@@ -298,6 +342,8 @@ pub(super) struct ThreadMarkdown {
 pub struct AgentsDockState {
     pub open: bool,
     pub activity: Option<String>,
+    /// The thread's auto-follow scroll (drawn from `&self`).
+    pub(crate) follow: Follow,
 }
 
 pub fn status_color(status: &str) -> Hsla {
@@ -615,6 +661,10 @@ impl SessionView {
             self.reset_thread_markdown("");
             self.expanded_code
                 .retain(|&(_, block, _)| block != THREAD_BLOCK);
+            // A new thread shows, or back to a list: follow whatever
+            // appears from its end again, however the last one was read.
+            self.agents_dock.follow.reset();
+            self.agents_panel.follow.reset();
         }
         match wanted {
             Some(id) => self.desktop.output_mut().watch_thread(&id),
@@ -733,12 +783,16 @@ pub(super) fn job_row(
                 .text_color(ui::faint())
                 .child(row.state.clone()),
         );
+    let job_label = row.label.clone();
     let summary = match &tail {
-        JobTail::Unavailable => summary,
+        JobTail::Unavailable => summary.into_any_element(),
         JobTail::Folded | JobTail::Open { .. } => {
             let open = matches!(tail, JobTail::Open { .. });
             let (id, view) = (row.id.clone(), view.clone());
             summary
+                .role(Role::Button)
+                .aria_label(job_label)
+                .aria_expanded(open)
                 .cursor_pointer()
                 .child(
                     Icon::new(if open {
@@ -752,6 +806,8 @@ pub(super) fn job_row(
                 .on_click(move |_, _, cx| {
                     let _ = view.update(cx, |this, cx| this.toggle_job_output(&id, cx));
                 })
+                .test_support()
+                .into_any_element()
         }
     };
     let line = h_flex()
@@ -1255,6 +1311,7 @@ impl SessionView {
             )
             .child(
                 ActionButton::new("agents-close")
+                    .aria_label(language::text(cx, "session.agents.close"))
                     .ghost()
                     .xsmall()
                     .icon(Icon::new(IconName::X))
@@ -1265,6 +1322,7 @@ impl SessionView {
         let view = cx.entity().downgrade();
         let tabs = ui::segmented(
             "agents-tab",
+            language::text(cx, "session.agents.tabs"),
             &[tab_agents, tab_activity, tab_jobs],
             TABS.iter().position(|t| *t == self.agents_panel.tab),
             move |ix, _, cx| {
@@ -1284,7 +1342,12 @@ impl SessionView {
                 self.render_agents_table(&visible, selected_id.as_deref(), now, cx)
             }
             AgentsTab::Activity => match selected {
-                Some(helper) => self.render_helper_activity(helper, cx),
+                Some(helper) => {
+                    // New output of the helper keeps the window's view at
+                    // the thread's end, however long it runs (issue #622).
+                    self.agents_panel.follow.follow();
+                    self.render_helper_activity(helper, cx)
+                }
                 None => no_subagents(),
             },
             AgentsTab::Jobs if jobs.is_empty() => empty_state(IconName::Activity, no_jobs_text),
@@ -1310,14 +1373,27 @@ impl SessionView {
             .p_3()
             .gap_3()
             .child(tabs)
-            .child(
+            .child(if tab == AgentsTab::Activity {
+                // The thread's auto-follow needs the scroll it can pin: an
+                // area that keeps one, as `ui` spells it (issue #622).
+                div()
+                    .id("agents-left")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.agents_panel.follow.scroll)
+                    .child(left_body)
+                    .vertical_scrollbar(&self.agents_panel.follow.scroll)
+                    .into_any_element()
+            } else {
                 div()
                     .id("agents-left")
                     .flex_1()
                     .min_h_0()
                     .scroll_y()
-                    .child(left_body),
-            );
+                    .child(left_body)
+                    .into_any_element()
+            });
 
         let right = v_flex()
             .id("agents-detail")
@@ -1565,6 +1641,9 @@ impl SessionView {
             let running = helper.status() == "running";
             let row = h_flex()
                 .id(SharedString::from(format!("agent-row-{}", helper.id())))
+                .role(Role::ListBoxOption)
+                .aria_label(name.clone())
+                .aria_selected(is_selected)
                 .px_3()
                 .py_2()
                 .gap_3()
@@ -1619,14 +1698,21 @@ impl SessionView {
                                 .gap_1()
                                 .when_some(kind, |d, kind| d.child(kind_chip(kind)))
                                 .when_some(helper.model().map(str::to_string), |d, model| {
+                                    let full = model.clone();
                                     d.child(
                                         div()
+                                            .id(SharedString::from(format!(
+                                                "agent-row-model-{model}"
+                                            )))
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
                                             .text_size(ui::code_rems(12.))
                                             .font_family(ui::mono())
                                             .text_color(ui::info())
+                                            .tooltip(move |window, cx| {
+                                                ui::tooltip(full.clone()).build(window, cx)
+                                            })
                                             .child(model),
                                     )
                                 }),
@@ -1664,7 +1750,7 @@ impl SessionView {
                         .font_family(ui::mono())
                         .text_color(ui::muted()),
                 );
-            ui::appear(("agent-row-in", ix), div().child(row))
+            ui::appear(("agent-row-in", ix), div().child(row.test_support()))
         });
         v_flex()
             .gap_0p5()
@@ -1706,11 +1792,42 @@ impl SessionView {
                         .child(value),
                 )
         };
+        // The model id carries its provider, and the half an ellipsis eats is
+        // the half that tells two providers apart. It gets its own full-width
+        // line instead of a tile sized to its label, wrapping to at most two
+        // rows that end in an ellipsis past that; the hover shows it whole. The
+        // counts below keep one even row.
+        let model_line = |label: String, value: String| {
+            let label = label.to_uppercase();
+            let full = value.clone();
+            let selector = format!("agent-detail-model-{value}");
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_0p5()
+                .child(ui::section_label(label).truncate())
+                .child(
+                    div()
+                        .id(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector.clone())
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .line_clamp(2)
+                        .text_ellipsis()
+                        .text_size(ui::code_rems(14.))
+                        .font_family(ui::mono())
+                        .text_color(ui::fg())
+                        .tooltip(move |window, cx| ui::tooltip(full.clone()).build(window, cx))
+                        .child(value),
+                )
+        };
         let stats = || h_flex().w_full().flex_wrap().gap_2();
         match helper {
             Helper::Structured(agent, _) => {
                 let color = status_color(&agent.status);
                 v_flex()
+                    .debug_selector(|| "agent-detail-card".into())
                     .gap_4()
                     .child(
                         v_flex().gap_1().child(
@@ -1729,19 +1846,17 @@ impl SessionView {
                                 .child(ui::chip(agent.status.clone(), color).flex_shrink_0()),
                         ),
                     )
-                    .child(
-                        stats()
-                            .child(stat(
-                                language::text(cx, "session.agents.detail.model"),
-                                agent.model.clone().unwrap_or_else(|| {
-                                    language::text(cx, "session.agents.unavailable")
-                                }),
-                            ))
-                            .child(stat(
-                                language::text(cx, "session.agents.detail.cost"),
-                                format_cost(agent.usage.cost),
-                            )),
-                    )
+                    .child(model_line(
+                        language::text(cx, "session.agents.detail.model"),
+                        agent
+                            .model
+                            .clone()
+                            .unwrap_or_else(|| language::text(cx, "session.agents.unavailable")),
+                    ))
+                    .child(stats().child(stat(
+                        language::text(cx, "session.agents.detail.cost"),
+                        format_cost(agent.usage.cost),
+                    )))
                     .when(helper.live().is_some() || agent.turns.is_some(), |d| {
                         d.child(
                             stats()
@@ -2008,6 +2123,9 @@ impl SessionView {
                         .child(
                             h_flex()
                                 .id(SharedString::from(format!("thread-{id}-{ix}")))
+                                .role(Role::Button)
+                                .aria_label(name.clone())
+                                .aria_expanded(open)
                                 .px_3()
                                 .py_1p5()
                                 .gap_2()
@@ -2048,7 +2166,8 @@ impl SessionView {
                                         .text_color(ui::muted())
                                         .child(ThreadItem::tool_subject(args)),
                                 )
-                                .child(status),
+                                .child(status)
+                                .test_support(),
                         )
                         .when(!shown.trim().is_empty(), |d| {
                             d.child(
