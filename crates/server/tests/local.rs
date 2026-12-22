@@ -1053,17 +1053,109 @@ fn closing_a_terminal_leaves_other_sessions_alone() {
 
 /// A server that `stdio` run over SSH starts on demand keeps none of that SSH
 /// session's environment, so its sessions don't believe they run over SSH
-/// (issue #1042).
+/// (issue #1042) and don't use the agent it forwarded (issue #1081).
 #[cfg(unix)]
 #[test]
 fn a_server_started_by_stdio_over_ssh_keeps_no_ssh_environment() {
-    let state = State::new("ssh-env");
+    let output = server_shell_env(
+        "ssh-env",
+        &[
+            ("SSH_CLIENT", "203.0.113.7 51234 22"),
+            ("SSH_CONNECTION", "203.0.113.7 51234 198.51.100.2 22"),
+            ("SSH_TTY", "/dev/pts/9"),
+            ("SSH_AUTH_SOCK", "/tmp/ssh-forwarded/agent.1234"),
+        ],
+    );
+    assert!(
+        output.contains("ENV[|||]"),
+        "the server's shell sees SSH_*: {output:?}"
+    );
+}
+
+/// A server started outside SSH keeps the user's own agent (issue #1081).
+#[cfg(unix)]
+#[test]
+fn a_server_started_locally_keeps_the_users_own_agent() {
+    let output = server_shell_env("own-agent", &[("SSH_AUTH_SOCK", "/tmp/own-agent.sock")]);
+    assert!(
+        output.contains("ENV[|||/tmp/own-agent.sock]"),
+        "the server's shell lost the user's agent: {output:?}"
+    );
+}
+
+/// A server run in the foreground (`run`) from inside an SSH session doesn't
+/// hand the agent that session forwarded to its sessions either (issue #1081).
+#[cfg(unix)]
+#[test]
+fn a_server_run_directly_over_ssh_drops_the_forwarded_agent() {
+    let state = State::new("run-ssh-agent");
     std::fs::create_dir(&state.0).unwrap();
-    let bridge = state
-        .command("stdio")
-        .env("SSH_CLIENT", "203.0.113.7 51234 22")
-        .env("SSH_CONNECTION", "203.0.113.7 51234 198.51.100.2 22")
-        .env("SSH_TTY", "/dev/pts/9")
+    let mut run = state.command("run");
+    ssh_env(
+        &mut run,
+        &[
+            ("SSH_CONNECTION", "203.0.113.7 51234 198.51.100.2 22"),
+            ("SSH_AUTH_SOCK", "/tmp/ssh-forwarded/agent.1234"),
+        ],
+    );
+    let mut server = run
+        .env("SHELL", "/bin/sh")
+        .env("HOME", &state.0)
+        .env_remove("ENV")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let until = std::time::Instant::now() + DEADLINE;
+    while !state.output("status").starts_with("running") {
+        assert!(
+            std::time::Instant::now() < until,
+            "the server did not listen"
+        );
+        assert!(server.try_wait().unwrap().is_none(), "the server stopped");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let output = shell_env(&state, &[]);
+    let _ = server.kill();
+    let _ = server.wait();
+    assert!(
+        output.contains("ENV[|203.0.113.7 51234 198.51.100.2 22||]"),
+        "the server's shell sees the forwarded agent: {output:?}"
+    );
+}
+
+/// `command`'s environment with `vars` as its only SSH variables.
+#[cfg(unix)]
+fn ssh_env(command: &mut Command, vars: &[(&str, &str)]) {
+    for var in [
+        "SSH_CLIENT",
+        "SSH_CONNECTION",
+        "SSH_TTY",
+        "SSH_ORIGINAL_COMMAND",
+        "SSH_AUTH_SOCK",
+    ] {
+        command.env_remove(var);
+    }
+    command.envs(vars.iter().copied());
+}
+
+/// What a terminal of a server that `stdio` started with `vars` (and no other
+/// SSH variable) prints for them: `ENV[client|connection|tty|agent]`.
+#[cfg(unix)]
+fn server_shell_env(name: &str, vars: &[(&str, &str)]) -> String {
+    let state = State::new(name);
+    std::fs::create_dir(&state.0).unwrap();
+    shell_env(&state, vars)
+}
+
+/// What a terminal of the server `stdio` joins (or starts with `vars`)
+/// prints: `ENV[client|connection|tty|agent]`.
+#[cfg(unix)]
+fn shell_env(state: &State, vars: &[(&str, &str)]) -> String {
+    let mut command = state.command("stdio");
+    ssh_env(&mut command, vars);
+    let bridge = command
         .env("SHELL", "/bin/sh")
         .env("HOME", &state.0)
         .env_remove("ENV")
@@ -1081,15 +1173,11 @@ fn a_server_started_by_stdio_over_ssh_keeps_no_ssh_environment() {
         .as_str()
         .expect("terminal id")
         .to_string();
-    let output = until_exit(
+    until_exit(
         &client,
         &terminal,
-        "printf 'ENV[%s|%s|%s]\\n' \"$SSH_CLIENT\" \"$SSH_CONNECTION\" \"$SSH_TTY\"; exit\n",
-    );
-    assert!(
-        output.contains("ENV[||]"),
-        "the server's shell sees SSH_*: {output:?}"
-    );
+        "printf 'ENV[%s|%s|%s|%s]\\n' \"$SSH_CLIENT\" \"$SSH_CONNECTION\" \"$SSH_TTY\" \"$SSH_AUTH_SOCK\"; exit\n",
+    )
 }
 
 /// Windows (#1206): a stale `server.port` pointing at an unrelated loopback

@@ -45,6 +45,35 @@ const SSH_SESSION_ENV: [&str; 4] = [
     "SSH_ORIGINAL_COMMAND",
 ];
 
+/// The agent an SSH session forwards (`ForwardAgent`): another machine's
+/// keys, and a socket that is gone once that session ends. A server started
+/// from inside an SSH session never keeps it, so its sessions don't sign with
+/// the client's keys and then fail on a dead socket (issue #1081); one started
+/// locally keeps the user's own agent. `start` leaves it out of the server it
+/// starts; `run` drops it itself ([`drop_forwarded_agent`]).
+const FORWARDED_AGENT: &str = "SSH_AUTH_SOCK";
+
+/// Drop the forwarded agent from this process's environment when it runs
+/// inside an SSH session, so nothing it starts inherits it: what `run` does
+/// before serving, as `start` does for the server it starts.
+///
+/// Call it while this process has a single thread: changing the environment
+/// is only sound when no other thread reads it.
+pub fn drop_forwarded_agent() {
+    if inside_ssh(|name| std::env::var_os(name)) {
+        // SAFETY: only `run` calls it, from `main`, before `host::serve`
+        // (or anything else) starts a thread.
+        unsafe { std::env::remove_var(FORWARDED_AGENT) };
+    }
+}
+
+/// Whether the process starting the server runs inside an SSH session.
+fn inside_ssh(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    ["SSH_CONNECTION", "SSH_CLIENT"]
+        .into_iter()
+        .any(|name| var(name).is_some_and(|value| !value.is_empty()))
+}
+
 /// Start a server with `options` in the background unless one answers at
 /// the endpoint (whatever its options). `true` when this started one; it
 /// listens once this returns.
@@ -66,6 +95,9 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
+    if inside_ssh(|name| std::env::var_os(name)) {
+        command.env_remove(FORWARDED_AGENT);
+    }
     for name in SSH_SESSION_ENV {
         command.env_remove(name);
     }
@@ -695,6 +727,29 @@ fn run(program: &str, args: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #1081: SSH_CONNECTION or SSH_CLIENT, non-empty, marks the
+    /// starting process as inside an SSH session; an empty one, SSH_TTY alone
+    /// or none at all doesn't.
+    #[test]
+    fn an_ssh_session_is_told_by_ssh_connection_or_ssh_client() {
+        let with = |vars: &'static [(&'static str, &'static str)]| {
+            inside_ssh(move |name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| std::ffi::OsString::from(value))
+            })
+        };
+        assert!(with(&[(
+            "SSH_CONNECTION",
+            "203.0.113.7 51234 198.51.100.2 22"
+        )]));
+        assert!(with(&[("SSH_CLIENT", "203.0.113.7 51234 22")]));
+        assert!(!with(&[("SSH_CONNECTION", ""), ("SSH_CLIENT", "")]));
+        assert!(!with(&[("SSH_TTY", "/dev/pts/9")]));
+        assert!(!with(&[("SSH_AUTH_SOCK", "/tmp/own-agent.sock")]));
+        assert!(!with(&[]));
+    }
 
     fn options() -> Options {
         Options {
