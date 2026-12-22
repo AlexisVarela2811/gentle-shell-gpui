@@ -43,39 +43,6 @@ fn index(package: &Path) -> PathBuf {
         .join("index.html")
 }
 
-/// The package folder a launch runs, by what it executes: a self-contained
-/// install names it; otherwise the launcher is (a link to) the package's
-/// `bin/gentle-shell.mjs`, or an npm shim beside `node_modules/gentle-pi`.
-fn package_root(spec: &pi_rpc::LaunchSpec) -> Option<PathBuf> {
-    let is_gentle_pi = |dir: &Path| {
-        fs::read_to_string(dir.join("package.json"))
-            .ok()
-            .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
-            .is_some_and(|json| json["name"] == "gentle-pi")
-    };
-    if let Some(bundled) = &spec.bundled {
-        return Some(bundled.package.clone());
-    }
-    let launcher = dunce::canonicalize(&spec.launcher).unwrap_or(spec.launcher.clone());
-    let candidates = [
-        launcher
-            .parent()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf),
-        launcher
-            .parent()
-            .map(|dir| dir.join("node_modules").join("gentle-pi")),
-        launcher
-            .parent()
-            .and_then(Path::parent)
-            .map(|dir| dir.join("lib").join("node_modules").join("gentle-pi")),
-    ];
-    candidates
-        .into_iter()
-        .flatten()
-        .find(|dir| is_gentle_pi(dir))
-}
-
 fn version_of(package: &Path) -> Option<String> {
     let json: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(package.join("package.json")).ok()?).ok()?;
@@ -95,7 +62,7 @@ pub fn status() -> TowerStatus {
     let home = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
     let package = pi_rpc::resolve_backend(&home)
         .ok()
-        .and_then(|spec| package_root(&spec));
+        .and_then(|spec| pi_rpc::gentle_pi_root(&spec));
     TowerStatus {
         version: package.as_deref().and_then(version_of),
         built: package.as_deref().is_some_and(|p| index(p).is_file()),
@@ -257,7 +224,7 @@ pub fn install(log: &Log, words: &Words) -> Result<(), String> {
     }
     let home = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
     let spec = pi_rpc::resolve_backend(&home).map_err(|e| format!("{e:#}"))?;
-    let package = package_root(&spec).ok_or_else(|| words.tower_no_package.clone())?;
+    let package = pi_rpc::gentle_pi_root(&spec).ok_or_else(|| words.tower_no_package.clone())?;
     if index(&package).is_file() {
         log(words.tower_already_there.clone());
         return Ok(());
@@ -343,6 +310,59 @@ mod tests {
         fs::write(&script, "").unwrap();
         assert_eq!(npx_script(&win.join("node.exe")), Some(script));
         assert_eq!(npx_script(&root.join("none").join("node")), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A pnpm global shim runs a package in pnpm's store, not one beside the
+    /// shim. Tower must find the package the launcher actually runs.
+    #[test]
+    fn a_launcher_shim_finds_the_gentle_pi_package_it_runs() {
+        const NAME: &str =
+            "features::setup::tower::tests::a_launcher_shim_finds_the_gentle_pi_package_it_runs";
+        if crate::features::workspace::isolate_test_homes(NAME) {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("tower-package-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let package = root
+            .join("store")
+            .join("links")
+            .join("@")
+            .join("gentle-pi")
+            .join("5.4.0")
+            .join("hash")
+            .join("node_modules")
+            .join("gentle-pi");
+        fs::create_dir_all(package.join("bin")).unwrap();
+        fs::create_dir_all(package.join("web").join("tower").join("dist")).unwrap();
+        fs::write(
+            package.join("package.json"),
+            r#"{"name":"gentle-pi","version":"5.4.0"}"#,
+        )
+        .unwrap();
+        let script = package.join("bin").join("gentle-shell.mjs");
+        fs::write(&script, "").unwrap();
+        fs::write(
+            package
+                .join("web")
+                .join("tower")
+                .join("dist")
+                .join("index.html"),
+            "",
+        )
+        .unwrap();
+        let launcher = std::env::var_os("GENTLE_SHELL_BIN")
+            .map(PathBuf::from)
+            .expect("the isolated test sets a launcher");
+        fs::write(
+            &launcher,
+            format!("#!/bin/sh\n# cmd-shim-target={}\n", script.display()),
+        )
+        .unwrap();
+        let found = status();
+        assert_eq!(found.package, Some(dunce::canonicalize(&package).unwrap()));
+        assert_eq!(found.version.as_deref(), Some("5.4.0"));
+        assert!(found.built);
         let _ = fs::remove_dir_all(&root);
     }
 
