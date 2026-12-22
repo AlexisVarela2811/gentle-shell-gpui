@@ -1464,6 +1464,8 @@ export function conversation(machineId, sessionId) {
     linked: true,
     sending: false,
     reloading: false, // `/reload` is restarting its agent
+    switching: false, // `/resume` asked for another conversation
+    replaced: false, // and the one on screen may not be the session's any more
     refusals: 0, // the host refused the stream this many times in a row
     gone: false, // and lists no such session
     asked: null, // the questions as last drawn
@@ -1851,7 +1853,7 @@ export function conversation(machineId, sessionId) {
       act.dataset.mode = mode;
       act.replaceChildren(...(mode === 'stop' ? [icon('stop', 'fill')] : [icon('up')]));
     }
-    act.disabled = mode === 'send' && (blocked || c.sending);
+    act.disabled = mode === 'send' && (blocked || c.sending || c.switching || c.replaced);
     act.classList.toggle('idle', mode === 'send' && empty);
     act.setAttribute('aria-label', mode === 'stop' ? 'Stop the agent' : working ? 'Send to the running agent' : 'Send');
   }
@@ -1928,7 +1930,7 @@ export function conversation(machineId, sessionId) {
 
   async function send() {
     const text = input.value.trim();
-    if ((!text && !images.length) || c.sending || input.disabled) return;
+    if ((!text && !images.length) || c.sending || c.switching || c.replaced || input.disabled) return;
     // Alone, as on the desktop; with anything more it is a message.
     if (!images.length && text === '/resume') return showResume();
     if (!images.length && text === '/reload') return reload();
@@ -2008,35 +2010,47 @@ export function conversation(machineId, sessionId) {
       problem.scrollIntoView?.({ block: 'nearest' });
     };
     let cursor = null;
-    let switching = false;
+    const entries = [];
+    // Only a fresh snapshot shows the conversation the session has now, and
+    // nothing is sent to it before.
+    const replaced = () => {
+      c.replaced = true;
+      live.reopen();
+    };
 
     async function choose(entry) {
-      if (switching) return;
+      if (c.switching) return;
       problem.textContent = '';
       if (!entry.current) {
         if (isWorking()) {
           fail(ui('busy'));
           return;
         }
-        switching = true;
+        c.switching = true;
+        drawChrome();
         try {
           const result = await ask('switch_session', { scope: 'project', id: entry.id });
           if (result?.cancelled) {
             fail(ui('resume_cancelled'));
             return;
           }
-          // Its session was replaced: only a fresh snapshot shows the new one.
           if (result?.changed) {
             expanded.clear();
-            live.reopen();
+            replaced();
           }
         } catch (error) {
           fail(ui('resume_failed', { error: error.message }));
-          // Not refused but unanswered: it may have switched all the same.
-          if (error.status !== 200) live.reopen();
+          // Not refused but unanswered: it may have switched all the same, so
+          // none of them is known to be the current one.
+          if (error.status !== 200) {
+            replaced();
+            for (const known of entries) known.current = false;
+            list.replaceChildren(...entries.map(row));
+          }
           return;
         } finally {
-          switching = false;
+          c.switching = false;
+          drawChrome();
         }
       }
       ran('/resume');
@@ -2060,7 +2074,9 @@ export function conversation(machineId, sessionId) {
       try {
         const page = await ask('list_sessions', cursor ? { scope: 'project', cursor } : { scope: 'project' });
         cursor = page?.nextCursor || null;
-        list.append(...(page?.sessions || []).map(row));
+        const found = page?.sessions || [];
+        entries.push(...found);
+        list.append(...found.map(row));
         note.hidden = list.childNodes.length > 0;
         note.replaceChildren(ui('resume_empty'));
       } catch (error) {
@@ -2512,6 +2528,7 @@ export function conversation(machineId, sessionId) {
     `api/session?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}`,
     {
       snapshot(snap) {
+        c.replaced = false;
         loadSnapshot(snap);
         schedule();
         refreshAll();
@@ -2532,6 +2549,7 @@ export function conversation(machineId, sessionId) {
         if (c.reloading) return;
         c.ended = data?.reason || true;
         c.working = false;
+        c.replaced = false;
         live.close();
         c.linked = true;
         showBanner();
@@ -2548,6 +2566,11 @@ export function conversation(machineId, sessionId) {
     (up, refusals) => {
       c.linked = up;
       c.refusals = refusals;
+      // Refused, no snapshot is on its way; a dropped one the browser retries.
+      if (refusals && c.replaced) {
+        c.replaced = false;
+        drawChrome();
+      }
       showBanner();
       checkGone();
     },

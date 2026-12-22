@@ -728,7 +728,7 @@ impl Hub {
     pub fn view(&self, machine: &str, session: &str) -> Result<Watching, Failure> {
         let link = self.link(machine)?;
         let name = link.name.lock().unwrap().clone();
-        let (connection, _) = self
+        let (connection, hello) = self
             .reach(&link.target)
             .map_err(|error| Failure::Unreachable(format!("{error:#}")))?;
         let pending = Pending::default();
@@ -759,6 +759,7 @@ impl Hub {
             machine: machine.to_string(),
             session: session.to_string(),
             connection,
+            restarts_if_idle: wire::supports_restart_if_idle(&hello),
             pending,
             counter: AtomicU64::new(0),
         });
@@ -923,17 +924,22 @@ impl Hub {
 
     /// Start idle `session`'s agent on `machine` again, in its folder and with
     /// the conversation it has now; its server keeps how it was launched,
-    /// which the phone never says. Its viewers are told `detached` once the
-    /// new agent runs.
+    /// which the phone never says. That server decides: it refuses when the
+    /// session works or waits by then, or no longer has that folder and
+    /// conversation. One too old to know the condition is never asked. Its
+    /// viewers are told `detached` once the new agent runs or failed to start.
     pub fn restart(&self, machine: &str, session: &str) -> Result<(), Failure> {
         let listed = self.idle(machine, session)?;
         // An attachment of its own: its snapshot names the conversation, and
         // `detached` or `error` says how the restart went.
         let watching = self.view(machine, session)?;
-        let state = &watching.snapshot["state"];
-        if state["isStreaming"] == true || state["isCompacting"] == true {
-            return Err(busy());
+        if !watching.viewer.restarts_if_idle {
+            return Err(Failure::Unsupported(
+                "that machine's server is too old to restart a session only while it is idle; update it"
+                    .into(),
+            ));
         }
+        let state = &watching.snapshot["state"];
         // Without them it would start another conversation, or elsewhere.
         let (Some(cwd), Some(file)) = (listed.cwd.as_deref(), state["sessionFile"].as_str()) else {
             return Err(Failure::Refused(
@@ -945,7 +951,7 @@ impl Hub {
         watching
             .viewer
             .connection
-            .send(&wire::restart(session, cwd, None, Some(file)))
+            .send(&wire::restart_if_idle(session, cwd, file))
             .map_err(|_| unanswered())?;
         let until = Instant::now() + ANSWER_DEADLINE;
         loop {
@@ -955,7 +961,12 @@ impl Hub {
                 .recv_timeout(left)
                 .map_err(|_| unanswered())?;
             match message["type"].as_str() {
-                Some("detached") => return Ok(()),
+                Some("detached") => {
+                    return match message["error"].as_str() {
+                        Some(why) => Err(Failure::Refused(why.to_string())),
+                        None => Ok(()),
+                    };
+                }
                 Some("error") => return Err(refusal(&message)),
                 _ => {}
             }
@@ -1245,6 +1256,8 @@ pub struct Viewer {
     machine: String,
     session: String,
     connection: Connection,
+    /// Its server honors `restart` with `ifIdle`.
+    restarts_if_idle: bool,
     pending: Pending,
     counter: AtomicU64,
 }

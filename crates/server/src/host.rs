@@ -205,6 +205,9 @@ fn load_idle_timeout(dir: &Path) -> u64 {
 /// sweeps by (minutes), so it never delays a session that is really idle.
 const QUIET: Duration = Duration::from_secs(2);
 
+/// Why a client elsewhere may not say how an agent starts.
+const CHOOSES_START: &str = "only a client on this machine may choose how an agent starts";
+
 #[cfg(test)]
 struct NotifyWriteProbe {
     dir: PathBuf,
@@ -1152,7 +1155,15 @@ impl State {
 
     /// Whether session `id` is quiet and has no busy work, and during an
     /// automatic sweep whether its idle time exceeds the effective timeout.
-    fn may_hibernate(&mut self, id: &str, sweep: bool) -> Result<(), String> {
+    fn may_hibernate(
+        &mut self,
+        launching: &HashMap<String, String>,
+        id: &str,
+        sweep: bool,
+    ) -> Result<(), String> {
+        if launching.values().any(|session| session == id) {
+            return Err("that session is starting a bot assignment".into());
+        }
         let (timeout, stopping) = (self.sweep_timeout(), self.stopping);
         let session = self.session(id).ok_or(NO_SESSION)?;
         session.sync_work();
@@ -1455,16 +1466,6 @@ impl Server {
         }
     }
 
-    /// Whether `file` is the conversation session `id` has now, asked of its
-    /// agent while it is awake.
-    fn is_conversation_of(&self, id: &str, file: &str) -> bool {
-        self.remember_file(id);
-        let mut state = self.state.lock().unwrap();
-        state
-            .session(id)
-            .is_some_and(|session| session.session_file.as_deref() == Some(file))
-    }
-
     /// Ask about the agent's conversation and busy flags without changing
     /// or saving anything. Absent when there is no agent or no answer.
     fn read_agent_state(&self, id: &str) -> Option<AgentState> {
@@ -1669,6 +1670,8 @@ impl Server {
         hello["host"] = role["host"].clone();
         hello["hostMoved"] = role["hostMoved"].clone();
         hello["instance"] = json!(self.instance);
+        // `restart` with `ifIdle` (wire::supports_restart_if_idle).
+        hello["restartIfIdle"] = json!(true);
         if cfg!(windows) && via == Via::Local {
             hello["firstHostRecovery"] = json!(true);
         }
@@ -2175,7 +2178,7 @@ impl Server {
         };
         let choose = |launch: &Option<Launch>, resume: &Option<String>| {
             if (launch.is_some() || resume.is_some()) && !local() {
-                Err("only a client on this machine may choose how an agent starts".to_string())
+                Err(CHOOSES_START.to_string())
             } else {
                 Ok(())
             }
@@ -2474,18 +2477,20 @@ impl Server {
                 cwd,
                 launch,
                 resume,
+                if_idle,
             } => {
-                // A client elsewhere (the phone's host) may start it again
-                // only as it is, with the conversation it already has.
-                let as_it_is = launch.is_none()
-                    && !local()
-                    && resume
-                        .as_deref()
-                        .is_some_and(|file| self.is_conversation_of(&session, file));
-                if !as_it_is {
-                    choose(&launch, &resume)?;
-                }
-                self.restart(&session, &cwd, launch, resume)
+                // A client elsewhere may name a conversation only to start
+                // the session again as it is; `ifIdle` asks for that from
+                // anywhere.
+                choose(&launch, &None)?;
+                let as_it_is = if if_idle {
+                    Some("the session's folder or conversation changed; it was not restarted")
+                } else if resume.is_some() && !local() {
+                    Some(CHOOSES_START)
+                } else {
+                    None
+                };
+                self.restart(&session, &cwd, launch, resume, as_it_is)
                     .map(|()| None)
                     .map_err(Refusal::from)
             }
@@ -3343,16 +3348,10 @@ impl Server {
         } else {
             gate.lock().unwrap()
         };
-        let check = |launching: &HashMap<String, String>, state: &mut State| {
-            if launching.values().any(|session| session == id) {
-                return Err("that session is starting a bot assignment".into());
-            }
-            state.may_hibernate(id, sweep)
-        };
         {
             let launching = self.assignment_writes.lock().unwrap();
             let mut state = self.state.lock().unwrap();
-            check(&launching, &mut state)?;
+            state.may_hibernate(&launching, id, sweep)?;
             let asleep = state
                 .sessions
                 .iter()
@@ -3392,7 +3391,7 @@ impl Server {
             // Checked again under the lock it shares with `request` and
             // `answer`, which also hold its wake lock: nothing written in
             // between is lost.
-            check(&launching, &mut state)?;
+            state.may_hibernate(&launching, id, sweep)?;
             drop(launching);
             if state.session(id).is_none() {
                 // Gone meanwhile: a client closed it.
@@ -3850,13 +3849,19 @@ impl Server {
     /// (else as it was started), resuming `resume`, under the same id.
     /// Every client attached is told `detached` once the new agent runs, so
     /// it attaches again to it; one that failed to start leaves the session
-    /// listed as `error`, with why.
+    /// listed as `error`, with why, which their `detached` says too.
+    ///
+    /// With `as_it_is`, only when nothing would be lost, on the rule that lets
+    /// it hibernate ([`State::may_hibernate`]), and only with the folder and
+    /// the conversation it has now, `as_it_is` being why not otherwise. A
+    /// refusal changes nothing.
     fn restart(
         self: &Arc<Self>,
         id: &str,
         cwd: &str,
         launch: Option<Launch>,
         resume: Option<String>,
+        as_it_is: Option<&str>,
     ) -> Result<(), String> {
         let cwd = folder(cwd)?;
         // Its wake lock, as hibernate, wake and the clients' writes hold it:
@@ -3866,10 +3871,37 @@ impl Server {
         // owns.
         let gate = self.wake_gate(id)?;
         let _restarting = gate.lock().unwrap();
+        // Asked of an awake agent under the lock its clients' writes hold: a
+        // remembered file may be of a conversation it left. Asleep, its saved
+        // file is the one it has.
+        let awake = || {
+            let mut state = self.state.lock().unwrap();
+            state.session(id).is_some_and(|session| session.awake())
+        };
+        let now = if as_it_is.is_some() && awake() {
+            Some(
+                self.read_agent_state(id)
+                    .ok_or("could not read the session's conversation; it was not restarted")?,
+            )
+        } else {
+            None
+        };
         // Out of the way first: the attachments end quietly, and the old
         // agent's exit is no failure.
         let (old, launch, bot, resume, attached) = {
+            let launching = as_it_is.map(|_| self.assignment_writes.lock().unwrap());
             let mut state = self.state.lock().unwrap();
+            if let (Some(changed), Some(launching)) = (as_it_is, launching) {
+                state.may_hibernate(&launching, id, false)?;
+                if now.as_ref().is_some_and(|now| now.busy) {
+                    return Err("that session is running a turn".into());
+                }
+                let session = state.session(id).ok_or(NO_SESSION)?;
+                let file = now.map_or_else(|| session.session_file.clone(), |now| now.file);
+                if cwd != session.cwd || resume.is_none() || resume != file {
+                    return Err(changed.into());
+                }
+            }
             let session = state.session(id).ok_or(NO_SESSION)?;
             let (bot, resume) = if let Some(bot_id) = session.bot_id.clone() {
                 if launch.is_some() {
@@ -3969,11 +4001,15 @@ impl Server {
                 None
             }
         };
+        let mut told = wire::detached(id, "the session's agent restarted");
+        if let Some(why) = &session.ended {
+            told["error"] = json!(why);
+        }
         state.refresh(id);
         state.persist(&self.saved_path());
         state.announce();
         for connection in attached {
-            let _ = connection.send(&wire::detached(id, "the session's agent restarted"));
+            let _ = connection.send(&told);
         }
         drop(state);
         eprintln!("session {id}: restarted");

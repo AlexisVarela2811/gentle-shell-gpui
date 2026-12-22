@@ -2628,6 +2628,79 @@ test('a switch whose answer is lost shows what the session has now', async (t) =
   assert.equal(env.streams().length, 2, 'a fresh stream');
 });
 
+test('after a switch whose answer is lost, the conversation marked before can be picked again', async (t) => {
+  let lost = true;
+  const env = await slashOf(t, { desktop: (method, params) => {
+    if (method === 'list_sessions') return listing(past('a', { current: true }), past('b'));
+    if (lost) throw new TypeError('network');
+    return { ok: true, data: { id: params.id, changed: true } };
+  } });
+  await env.submit('/resume');
+  const rows = () => byTag(sheetBodyOf(env), 'BUTTON').filter((b) => hasClass(b, 'opt'));
+  await rows()[1].click();
+  await settle();
+  assert.deepEqual(rows().map((b) => b.getAttribute('aria-current')), [null, null], 'nobody knows which one is open');
+  await env.says('talk b');
+  lost = false;
+  await rows()[0].click();
+  await settle();
+  assert.deepEqual(env.sent.filter(([, b]) => b.method === 'switch_session').map(([, b]) => b.params.id), ['b', 'a']);
+  assert.equal(sheetBodyOf(env), undefined, 'the sheet closed');
+  assert.equal(env.streams().length, 3, 'a fresh stream');
+});
+
+test('from a switch until its conversation shows nothing typed is sent; a refusal, or a stream refused or over, ends the wait', async (t) => {
+  let finish;
+  const env = await slashOf(t, { desktop: (method) => (method === 'list_sessions'
+    ? listing(past('b'))
+    : new Promise((resolve, reject) => { finish = { resolve, reject }; })) });
+  const pick = async () => {
+    await env.submit('/resume');
+    byTag(sheetBodyOf(env), 'BUTTON').find((b) => hasClass(b, 'opt')).click();
+    await settle();
+  };
+  const sends = async (text) => {
+    env.sent.length = 0;
+    await env.submit(text);
+    return env.sent.some(([, body]) => body.command?.message === text);
+  };
+  const changed = { ok: true, data: { id: 'b', changed: true } };
+
+  await pick();
+  assert.equal(await sends('while it switches'), false);
+  assert.equal(env.field.value, 'while it switches', 'the typed text stays');
+  finish.resolve(changed);
+  await settle();
+  assert.equal(await sends('before it shows'), false);
+  await env.says('talk b');
+  assert.equal(await sends('once it shows'), true);
+
+  await pick();
+  finish.resolve({ ok: false, error: { code: 'not_found', message: 'No such session' } });
+  await settle();
+  assert.equal(await sends('refused'), true);
+
+  await pick();
+  finish.reject(new TypeError('network'));
+  await settle();
+  assert.equal(await sends('its answer was lost'), false);
+  // The browser is reconnecting: the conversation is still on its way.
+  env.streams().at(-1).readyState = 0;
+  env.streams().at(-1).fire('error', {});
+  assert.equal(await sends('reconnecting'), false);
+  env.streams().at(-1).readyState = 2;
+  env.streams().at(-1).fire('error', {});
+  await settle();
+  assert.equal(await sends('its stream was refused'), true);
+
+  await pick();
+  finish.resolve(changed);
+  await settle();
+  env.streams().at(-1).fire('ended', { reason: 'the machine stopped' });
+  await settle();
+  assert.equal(classed(env.root, 'ended')[0].hidden, false, 'over, not waiting');
+});
+
 test('/resume says in the sheet why there is nothing to resume or why a switch did not happen', async (t) => {
   let list = () => listing();
   let change = () => ({ ok: true, data: { id: 'b', changed: false, cancelled: true } });

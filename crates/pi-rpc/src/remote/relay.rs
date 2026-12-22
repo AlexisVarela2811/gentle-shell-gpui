@@ -81,8 +81,13 @@
 //!   `resume` as in `open`), to a server: stop the session's agent and start
 //!   it again, in `cwd`, under the same id. Attached clients get `detached`
 //!   and attach again for the new agent's snapshot. A client that is not on
-//!   the server's machine may send `resume` here only without `launch` and
-//!   with the conversation the session already has.
+//!   the server's machine may send `resume` here only without `launch`, and
+//!   it is then refused as with `ifIdle`. To a server whose `hello` says
+//!   `"restartIfIdle": true` ([`supports_restart_if_idle`]), with
+//!   `"ifIdle":true` it is answered `error`, nothing stopped or detached,
+//!   while the session works or waits for an answer (as `hibernate` is), or
+//!   when `cwd` and `resume` aren't the folder and conversation it has now. A
+//!   server that doesn't say so ignores `ifIdle` and restarts it at once.
 //! - `{"type":"close","session":"…"}`: stop the session's agent; every
 //!   device attached to it gets `detached`. To a server whose `hello` says
 //!   `"closeUndo": true` ([`super::plain::closes_with_undo`]), with
@@ -227,7 +232,8 @@
 //! - `{"type":"detached","session":"…","reason":"…"}`: on `detach`, when the
 //!   session closes or its backend stops, when a hibernated session wakes for
 //!   a client whose forwarder could not be started (it is let go of instead of
-//!   staying attached to nothing), and when the host stops. When the backend
+//!   staying attached to nothing), and when the host stops. After a `restart`
+//!   whose new agent could not start, `error` says why. When the backend
 //!   stopped, it may also carry `exitCode` (number, left out when unknown) and
 //!   `stderr` (the last lines it wrote to stderr, left out when empty and sent
 //!   only to clients that may run programs here).
@@ -551,6 +557,9 @@ pub enum DeviceMessage {
         cwd: String,
         launch: Option<Launch>,
         resume: Option<String>,
+        /// Only while it neither works nor waits, and with the folder and
+        /// conversation it has.
+        if_idle: bool,
     },
     /// `path` may be empty: the home.
     Browse {
@@ -2103,6 +2112,7 @@ impl DeviceMessage {
                 cwd: cwd(message)?,
                 launch: launch(message)?,
                 resume: resume(message)?,
+                if_idle: message["ifIdle"] == true,
             },
             "browse" => Self::Browse {
                 id: id(message, "id")?,
@@ -2749,6 +2759,20 @@ pub fn open_with(id: &str, cwd: &str, launch: &Launch, resume: Option<&str>) -> 
 pub fn restart(session: &str, cwd: &str, launch: Option<&Launch>, resume: Option<&str>) -> Value {
     json!({"type": "restart", "session": session, "cwd": cwd,
         "launch": launch.map(Launch::to_json), "resume": resume})
+}
+
+/// `restart` of a session as it is, in its folder `cwd` with its conversation
+/// `resume`, refused unless it is idle: only to a server that
+/// [`supports_restart_if_idle`].
+pub fn restart_if_idle(session: &str, cwd: &str, resume: &str) -> Value {
+    let mut message = restart(session, cwd, None, Some(resume));
+    message["ifIdle"] = Value::Bool(true);
+    message
+}
+
+/// Whether this server honors `ifIdle` in `restart`.
+pub fn supports_restart_if_idle(hello: &Value) -> bool {
+    hello["restartIfIdle"] == true
 }
 
 /// `close`, from a device: stop the session's agent.
