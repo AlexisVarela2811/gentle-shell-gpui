@@ -539,6 +539,9 @@ impl Workspace {
         };
         h_flex()
             .id(SharedString::from(format!("sidebar-remote-folder-{key}")))
+            .role(Role::Button)
+            .aria_label(folder.name.clone())
+            .aria_expanded(open)
             .flex_none()
             .w_full()
             .h(rems(ROW / 16.))
