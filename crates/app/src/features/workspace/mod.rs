@@ -83,7 +83,7 @@ pub(crate) use view::tests::isolated as isolate_test_homes;
 #[cfg(all(test, unix))]
 pub(crate) use view::tests::{isolated_with_shell, settings_capture_window};
 
-use menu::{OpenMenu, WorkspaceRename};
+use menu::{AddMenu, AddMenuAction, OpenMenu, SpaceMenuItem, WorkspaceRename, deferred_item};
 
 use leader::LeaderSelection;
 
@@ -718,6 +718,8 @@ pub struct Workspace {
     group_logos: badge::GroupLogos,
     /// The inline rename field of a project group being renamed.
     group_rename: Option<menu::GroupRename>,
+    /// Workspaces added by hand on other machines; saved with the others.
+    machine_spaces: sidebars::MachineSpaces,
     /// gentle-stream, behind the title bar's ♪ button.
     music: Entity<Music>,
     /// Simulators and emulators, docked at the right or floating.
@@ -822,6 +824,8 @@ impl Workspace {
             cx.observe_global::<crate::features::hydration::Hydration>(|_, cx| cx.notify()),
             // The tab order chosen in Configuration redraws the tab lists.
             cx.observe_global::<tab_order::Choice>(|_, cx| cx.notify()),
+            // A machine removed from the list takes its workspaces along.
+            Self::follow_machine_removals(cx),
             // A language chosen later is read again where the tab bar kept what
             // it last read (a title, a brief, the tab search's prompt): the
             // title poll would get to the titles a second later, and the
@@ -942,6 +946,10 @@ impl Workspace {
             group_logos: badge::GroupLogos::restored(&saved.project_groups),
             project_group_styles: saved.project_groups,
             group_rename: None,
+            machine_spaces: sidebars::MachineSpaces::restored(
+                saved.machine_workspaces,
+                saved.machine_pins,
+            ),
             music,
             devices,
             focus: cx.focus_handle(),
@@ -983,6 +991,9 @@ impl Workspace {
         if let Some(url) = url {
             this.open_agent_page(url, None, false, window, cx);
         }
+        // A machine removed in a run that stopped before saving without its
+        // workspaces: they go now ([`remote::Remote::forgot_machine`]).
+        this.forget_removed_machine_spaces(cx);
         this.schedule_save(cx);
         // First run: the welcome screen, from the very first frame (it looks
         // at the machine itself while its banner writes in), so the chat
