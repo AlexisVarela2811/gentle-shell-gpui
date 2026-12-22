@@ -301,10 +301,11 @@ async function desktop(machine, session, method, params = {}) {
 
 // A bottom sheet over the screen (full screen with `full`), closed by its
 // button, the backdrop or Escape. The page behind is inert and Tab stays in
-// the sheet. It answers its close function.
+// the sheet. It answers its close function; `onClose` runs once it is gone,
+// however it was closed.
 let sheetOpen = null;
 const FOCUSABLE = 'button, [href], input, textarea, select, [tabindex]:not([tabindex="-1"])';
-export function openSheet(title, content, { full = false, footer = null } = {}) {
+export function openSheet(title, content, { full = false, footer = null, onClose = null } = {}) {
   sheetOpen?.();
   const back = h('div', { class: `sheet-back${full ? ' full' : ''}` });
   const body = h('div', { class: 'sheet-body' });
@@ -317,6 +318,7 @@ export function openSheet(title, content, { full = false, footer = null } = {}) 
     for (const el of behind) el.inert = false;
     if (sheetOpen === close) sheetOpen = null;
     opener?.focus?.();
+    onClose?.();
   };
   const onKey = (event) => {
     if (event.key === 'Escape') {
@@ -508,6 +510,19 @@ function refill(region, children) {
   region.replaceChildren();
   append(region, children);
   if (keep) [...region.querySelectorAll('[data-key]')].find((el) => el.dataset.key === keep)?.focus();
+}
+
+// The arrows in a radiogroup of `.opt` buttons: move to the next one and choose it.
+function radioKeys(event) {
+  const radios = [...event.currentTarget.querySelectorAll('[role=radio]:not(:disabled)')];
+  const at = radios.indexOf(document.activeElement);
+  if (at < 0) return;
+  const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[event.key];
+  if (!step) return;
+  event.preventDefault();
+  const next = radios[(at + step + radios.length) % radios.length];
+  next.focus();
+  next.click();
 }
 
 function every(ms, fn) {
@@ -2588,18 +2603,6 @@ function machinesScreen() {
     drawFoot();
   }
 
-  function radioKeys(event) {
-    const radios = [...machineList.querySelectorAll('[role=radio]:not(:disabled)')];
-    const at = radios.indexOf(document.activeElement);
-    if (at < 0) return;
-    const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[event.key];
-    if (!step) return;
-    event.preventDefault();
-    const next = radios[(at + step + radios.length) % radios.length];
-    next.focus();
-    next.click();
-  }
-
   function drawMachines() {
     if (!state.machines) {
       refill(machineList, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading machines…'));
@@ -3793,14 +3796,65 @@ function statsScreen() {
 }
 
 // ---------------------------------------------------------------------------
-// Settings: the host and its machines; notifications come later
+// Settings: the host and its machines, this phone's theme and notifications
 
-function settingsScreen() {
+// The sheet that makes or edits this phone's one custom theme, shown live on
+// the page. Whatever closes it, the page goes back to the theme applied.
+function themeEditor(onClose) {
+  const look = globalThis.gentleTheme;
+  const existing = look.custom();
+  const shown = getComputedStyle(document.documentElement);
+  const vars = existing ? { ...existing.vars }
+    : Object.fromEntries(look.roles.map((role) => [role, shown.getPropertyValue(`--${role}`).trim().toLowerCase()]));
+  const name = h('input', { type: 'text', autocomplete: 'off' });
+  name.value = existing?.name ?? '';
+  // Light as gentle-core tells it (`luminance`, crates/core/src/theme.rs).
+  const light = () => {
+    const [r, g, b] = [1, 3, 5].map((at) => parseInt(vars.bg.slice(at, at + 2), 16) / 255);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.5;
+  };
+  const theme = () => ({ name: name.value.trim() || ui('theme_unnamed'), light: light(), vars: { ...vars } });
+  const color = (role) => {
+    const input = h('input', { type: 'color', oninput: () => {
+      vars[role] = input.value;
+      look.preview(theme());
+    } });
+    input.value = vars[role];
+    return h('label', { class: 'field' }, h('span', { class: 'flabel' }, ui(`theme_color_${role}`)), input);
+  };
+  function save() {
+    const made = theme();
+    look.setCustom(made);
+    look.choose('custom', made);
+    sheet.close();
+  }
+  function remove() {
+    look.setCustom(null);
+    if (look.choice()?.kind === 'custom') look.choose(null);
+    sheet.close();
+  }
+  const sheet = openSheet(ui(existing ? 'theme_edit' : 'theme_make'), h('div', { class: 'gform' },
+    h('label', { class: 'field' }, h('span', { class: 'flabel' }, ui('theme_name')), name),
+    h('div', { class: 'theme-colors' }, look.roles.map(color)),
+    existing ? h('button', { class: 'btn warn', type: 'button', onclick: remove }, ui('theme_delete')) : null), {
+    footer: h('div', { class: 'foot' }, h('div', { class: 'acts' },
+      h('button', { class: 'btn sec', type: 'button', onclick: () => sheet.close() }, ui('theme_cancel')),
+      h('button', { class: 'btn primary', type: 'button', onclick: save }, ui('theme_save')))),
+    onClose() {
+      look.preview(null);
+      onClose();
+    },
+  });
+  look.preview(theme());
+  return sheet;
+}
+
+export function settingsScreen() {
   const body = h('div', { class: 'scroll split' });
   screen.replaceChildren(navbar('Settings'), h('main', {}, body));
   const draw = () => {
     if (!state.machines) {
-      refill(body, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading…'));
+      refill(body, [h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading…'), lookSection()]);
       return;
     }
     const row = (machine) => {
@@ -3818,9 +3872,64 @@ function settingsScreen() {
           ? state.machines.map(row)
           : h('p', { class: 'hint' }, 'No machines yet. Add them in Gentle Shell on a computer: Settings › Remote access.')),
         hostMachine() ? h('p', { class: 'hint' }, ui('host_note', { host: hostMachine().name })) : null),
+      lookSection(),
       h('div', {}, h('h2', { class: 'label eyebrow' }, 'Notifications'), notes),
     ]);
   };
+  // This phone's theme: the host's, one of the presets it answers, or the
+  // reader's own. An older shell still cached has no `gentleTheme`.
+  const look = globalThis.gentleTheme;
+  const looks = h('div', { class: 'looks' });
+  const lookSection = () => (look ? h('div', {}, h('h2', { class: 'label eyebrow', id: 'theme-of' }, ui('theme')), looks) : null);
+  const presets = { list: null, error: '' };
+  let editor = null;
+  async function readPresets() {
+    try {
+      presets.list = (await request('api/themes')).themes.map(look.clean).filter(Boolean);
+    } catch (error) {
+      presets.error = error.message;
+    }
+    drawLooks();
+  }
+  function drawLooks() {
+    const choice = look.choice();
+    const host = look.host();
+    const custom = look.custom();
+    const list = [...(presets.list || [])];
+    // The one applied stays listed when the host can't be read.
+    if (choice?.kind === 'preset' && !list.some((theme) => theme.name === choice.name)) list.push(choice);
+    const row = (kind, theme, name, note) => {
+      const checked = kind === (choice?.kind ?? null) && (kind !== 'preset' || theme.name === choice.name);
+      return h('li', {}, h('button', {
+        class: 'opt', type: 'button', role: 'radio', 'aria-checked': String(checked), tabindex: checked ? '0' : '-1', 'data-key': `theme-${kind}-${kind === 'preset' ? name : ''}`,
+        onclick: () => {
+          look.choose(kind, theme);
+          drawLooks();
+        },
+      },
+      theme
+        ? h('span', { class: 'oi swatch', 'aria-hidden': 'true', style: `background:${theme.vars.bg}` },
+          h('span', { style: `background:${theme.vars.petal}` }), h('span', { style: `background:${theme.vars.fg}` }))
+        : h('span', { class: 'oi' }, icon('desk')),
+      h('span', { class: 'ol' }, h('b', {}, name), note ? h('span', {}, note) : null),
+      h('span', { class: 'radio' })));
+    };
+    refill(looks, [
+      h('ul', { class: 'opts', role: 'radiogroup', 'aria-labelledby': 'theme-of', onkeydown: radioKeys },
+        row(null, host, ui('theme_host'), host ? ui('theme_host_named', { theme: host.name }) : ui('theme_host_hint')),
+        list.map((theme) => row('preset', theme, theme.name)),
+        custom ? row('custom', custom, custom.name, ui('theme_custom_hint')) : null),
+      presets.error ? h('p', { class: 'err', role: 'alert' }, ui('theme_failed', { error: presets.error }))
+        : presets.list ? null : h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('theme_loading')),
+      h('button', { class: 'btn sec small', type: 'button', 'data-key': 'theme-edit', onclick: () => {
+        editor = themeEditor(() => {
+          editor = null;
+          drawLooks();
+        });
+      } }, ui(custom ? 'theme_edit' : 'theme_make')),
+      h('p', { class: 'hint' }, ui('theme_note')),
+    ]);
+  }
   // Notifications on this phone: the host pushes a session's title and
   // state when it needs you, stops with an error or finishes.
   const notes = h('div', { class: 'sgroup' });
@@ -3872,7 +3981,11 @@ function settingsScreen() {
   }
   draw();
   readPush();
-  return { machines: draw };
+  if (look) {
+    drawLooks();
+    readPresets();
+  }
+  return { machines: draw, leave() { editor?.close(); } };
 }
 
 // The base64url `key` as the bytes `subscribe` takes.

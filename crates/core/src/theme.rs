@@ -641,8 +641,8 @@ mod tests {
         assert_eq!(examples.len(), 26);
         assert!(examples.iter().all(|t| t.background.is_none()));
         assert!(examples.iter().all(|t| !t.name.trim().is_empty()));
-        assert_eq!(examples[0].name, "Aurora");
-        assert_eq!(examples[0].bg, 0x070a14);
+        let aurora = examples.iter().find(|t| t.name == "Aurora").unwrap();
+        assert_eq!(aurora.bg, 0x070a14);
     }
 
     #[test]

@@ -7035,6 +7035,68 @@ fn phone_access_has_no_way_to_open_a_terminal() {
 }
 
 #[test]
+fn phone_theme_presets_are_the_embedded_five_for_the_owner_only() {
+    let scratch = Scratch::new("theme");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    // A theme of the host's own under a preset's name must not replace it.
+    let app = scratch.0.join("app-data");
+    std::fs::create_dir_all(app.join("themes")).unwrap();
+    std::fs::write(
+        app.join("themes/dracula.json"),
+        r##"{"name":"Dracula","vars":{"bg":"#102030"},"colors":{"text":"#eef"}}"##,
+    )
+    .unwrap();
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .env("GENTLE_SHELL_GPUI_DATA_DIR", &app)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!(web.error, None);
+    let phone = (port, web.prefix.as_str());
+    let owner = Some("me@example.com");
+    let (status, answer) = http(phone, "GET", "/api/themes", owner, None);
+    assert_eq!(status, 200);
+    let themes = answer["themes"].as_array().unwrap();
+    let colors: Vec<_> = themes
+        .iter()
+        .map(|theme| {
+            (
+                theme["name"].as_str().unwrap(),
+                theme["vars"]["bg"].as_str().unwrap(),
+                theme["vars"]["petal"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        colors,
+        [
+            ("Gentleman-Cute", "#060407", "#f095c8"),
+            ("Dracula", "#282a36", "#bd93f9"),
+            ("Tokyo Night", "#1a1b26", "#7aa2f7"),
+            ("Nord", "#2e3440", "#88c0d0"),
+            ("Catppuccin Mocha", "#1e1e2e", "#cba6f7"),
+        ]
+    );
+    for theme in themes {
+        assert_eq!(theme["light"], false);
+        assert_eq!(theme["vars"].as_object().unwrap().len(), 9);
+    }
+    assert_eq!(http(phone, "GET", "/api/themes", None, None).0, 403);
+    let other = Some("other@example.com");
+    assert_eq!(http(phone, "GET", "/api/themes", other, None).0, 403);
+    let posted = http(phone, "POST", "/api/themes", owner, Some(&json!({})));
+    assert_eq!(posted.0, 405);
+}
+
+#[test]
 fn phone_private_bot_intake_is_owner_only_and_only_records_queued_work() {
     let scratch = Scratch::new("webbots");
     let tailscale = stand_in_tailscale(&scratch);

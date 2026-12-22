@@ -17,6 +17,7 @@
 //!   `{ok:true}`, or `{error}`.
 //! - `GET /api/browse?machine=<id>&path=<path>`: the server's `folder`.
 //! - `GET /api/theme`: the host's active terminal theme as CSS-var roles.
+//! - `GET /api/themes`: `{themes}`, the ones a phone can choose instead, alike.
 //! - `POST /api/open` `{machine,cwd}`: `{session}`.
 //! - `GET /api/bots?machine=<id>`: the machine's private bot names and ids.
 //! - `POST /api/bot-create` `{machine,name,cwd,instructions}`: create that bot
@@ -826,6 +827,7 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         ("POST", "/api/bot-daily") => set_bot_daily(hub, &request),
         ("POST", "/api/bot-delete") => delete_bot(hub, &request),
         ("GET", "/api/theme") => Ok(crate::theme::vars()),
+        ("GET", "/api/themes") => Ok(crate::theme::presets()),
         ("POST", "/api/open") => open(hub, &request),
         ("POST", "/api/desktop") => desktop(hub, &request),
         ("POST", "/api/approve") => approve(hub, &request),
@@ -843,7 +845,8 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
             | "/api/bot-daily"
             | "/api/bot-delete"
             | "/api/bot-create"
-            | "/api/theme",
+            | "/api/theme"
+            | "/api/themes",
         )
         | (_, "/api/command" | "/api/answer" | "/api/open" | "/api/desktop")
         | (_, "/api/approve" | "/api/push" | "/api/close") => {

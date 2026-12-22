@@ -2,8 +2,11 @@
 //! `/api/theme`): resolved the way the app resolves it — the app's
 //! `settings.json` choice, then Pi's, then Gentleman-Cute — over the theme
 //! folders this machine has, with the embedded Gentle themes as the base so
-//! the fallback always resolves. [`vars`] is the base CSS-var roles
+//! the fallback always resolves. A machine without the app's `settings.json`
+//! (a headless server) has no theme to follow: Gentleman-Cute, whatever Pi's
+//! terminal wears. [`vars`] is the base CSS-var roles
 //! `crates/server/web/app.css` consumes; derived mixes stay client-side.
+//! [`presets`] is the ones a phone can choose instead (`/api/themes`).
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -57,12 +60,16 @@ fn read_theme_dir(dir: &Path, source: Source) -> Vec<Theme> {
 static GENTLE_ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 /// The active theme, with every path injected so tests use temp dirs: the
-/// app's persisted choice, then Pi's, over the installed Gentle themes, the
+/// app's persisted choice, then Pi's (only where the app has settings, as
+/// it is the app's own fallback), over the installed Gentle themes, the
 /// user's themes and the popular schemes. The embedded Gentle themes are
 /// the catalog's base, so Gentleman-Cute always exists to fall back to.
 fn resolve(app_dir: Option<&Path>, agent: &Path, gentle_root: Option<&Path>) -> Theme {
-    let persisted = app_dir.and_then(|dir| setting_theme(&dir.join("settings.json")));
-    let pi = setting_theme(&agent.join("settings.json"));
+    let app_settings = app_dir
+        .map(|dir| dir.join("settings.json"))
+        .filter(|path| path.exists());
+    let persisted = app_settings.as_deref().and_then(setting_theme);
+    let pi = app_settings.and_then(|_| setting_theme(&agent.join("settings.json")));
     let gentle = gentle_root
         .map(|root| read_theme_dir(&root.join("themes"), Source::Gentle))
         .unwrap_or_default();
@@ -101,6 +108,30 @@ pub fn active() -> Theme {
 /// lowercase `#rrggbb`.
 pub fn vars() -> serde_json::Value {
     vars_of(&active())
+}
+
+/// The themes a phone can choose, in the order it lists them.
+const PRESETS: [&str; 5] = [
+    "Gentleman-Cute",
+    "Dracula",
+    "Tokyo Night",
+    "Nord",
+    "Catppuccin Mocha",
+];
+
+/// [`PRESETS`] as [`vars`] answers one, in their embedded colors: never the
+/// host's theme files, which can hold another theme under the same name.
+pub fn presets() -> serde_json::Value {
+    let embedded: Vec<Theme> = embedded_gentle()
+        .into_iter()
+        .chain(builtin_themes())
+        .collect();
+    let themes: Vec<_> = PRESETS
+        .iter()
+        .filter_map(|name| embedded.iter().find(|theme| theme.name == *name))
+        .map(vars_of)
+        .collect();
+    serde_json::json!({ "themes": themes })
 }
 
 fn vars_of(theme: &Theme) -> serde_json::Value {
@@ -279,6 +310,20 @@ mod tests {
             (theme.name.as_str(), theme.bg),
             ("Gentleman-Cute", 0x060407)
         );
+        let _ = std::fs::remove_dir_all(app);
+        let _ = std::fs::remove_dir_all(agent);
+    }
+
+    #[test]
+    fn a_host_without_the_app_ignores_pi_s_terminal_theme() {
+        let (app, agent) = (scratch("headless"), scratch("headless-pi"));
+        choose(&agent, "Dracula");
+        assert_eq!(resolve(Some(&app), &agent, None).name, "Gentleman-Cute");
+        assert_eq!(resolve(None, &agent, None).name, "Gentleman-Cute");
+        // With the app's settings there, even with no theme chosen, the app
+        // itself wears Pi's.
+        std::fs::write(app.join("settings.json"), "{}").unwrap();
+        assert_eq!(resolve(Some(&app), &agent, None).name, "Dracula");
         let _ = std::fs::remove_dir_all(app);
         let _ = std::fs::remove_dir_all(agent);
     }

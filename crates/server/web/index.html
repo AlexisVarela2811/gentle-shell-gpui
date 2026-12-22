@@ -15,27 +15,92 @@
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon-192.png">
 <script>
-// Applies the host's terminal theme as CSS variables before first paint.
-// app.css holds the built-in fallback palette (Gentleman-Cute): when the
-// theme is missing, the server is old or offline, or storage can't be read
+// The page's theme, as CSS variables set before first paint: the one chosen
+// on this phone (Settings, app.js) or, with none, the host's, whose last
+// answer is kept. app.css holds the built-in palette (Gentleman-Cute): when
+// there is no theme, the server is old or offline, or storage can't be read
 // (private mode), nothing is applied and that palette stays. No noise, no UI.
-function applyTheme(theme) {
-  if (!theme || !theme.vars) return;
-  for (var key in theme.vars) {
-    if (typeof theme.vars[key] === 'string') document.documentElement.style.setProperty('--' + key, theme.vars[key]);
+var gentleTheme = (function () {
+  var HOST = 'gentle-shell-theme';
+  var CHOICE = 'gentle-shell-theme.choice';
+  var CUSTOM = 'gentle-shell-theme.custom';
+  var ROLES = ['bg', 'fg', 'muted', 'petal', 'raised', 'warning', 'success', 'info', 'error'];
+  var style = document.documentElement.style;
+  var themeColor = document.querySelector('meta[name="theme-color"]');
+  var colorScheme = document.querySelector('meta[name="color-scheme"]');
+  var builtin = { color: themeColor.getAttribute('content'), scheme: colorScheme.getAttribute('content') };
+
+  // A theme with exactly what the page uses, or null when any of it is wrong.
+  function clean(theme) {
+    if (!theme || typeof theme.name !== 'string' || typeof theme.light !== 'boolean' || !theme.vars) return null;
+    var vars = {};
+    for (var i = 0; i < ROLES.length; i++) {
+      var color = theme.vars[ROLES[i]];
+      if (typeof color !== 'string' || !/^#[0-9a-f]{6}$/i.test(color)) return null;
+      vars[ROLES[i]] = color;
+    }
+    return { name: theme.name, light: theme.light, vars: vars };
   }
-  document.documentElement.style.colorScheme = theme.light ? 'light' : 'dark';
-  var meta = document.querySelector('meta[name="theme-color"]');
-  if (meta && typeof theme.vars.bg === 'string') meta.setAttribute('content', theme.vars.bg);
-  meta = document.querySelector('meta[name="color-scheme"]');
-  if (meta) meta.setAttribute('content', theme.light ? 'light' : 'dark');
-}
-try { applyTheme(JSON.parse(localStorage.getItem('gentle-shell-theme'))); } catch (e) {}
-fetch('api/theme').then(function (response) { return response.ok ? response.json() : null; }).then(function (theme) {
-  if (!theme) return;
-  applyTheme(theme);
-  try { localStorage.setItem('gentle-shell-theme', JSON.stringify(theme)); } catch (e) {}
-}).catch(function () {});
+  function read(key) {
+    try { return JSON.parse(localStorage.getItem(key)); } catch (e) { return null; }
+  }
+  // Storage refused: the choice lasts until the page closes.
+  function keep(key, value) {
+    try {
+      if (value) localStorage.setItem(key, JSON.stringify(value));
+      else localStorage.removeItem(key);
+    } catch (e) {}
+  }
+  function chosen(stored) {
+    var theme = clean(stored);
+    if (!theme || (stored.kind !== 'preset' && stored.kind !== 'custom')) return null;
+    return { kind: stored.kind, name: theme.name, light: theme.light, vars: theme.vars };
+  }
+
+  var host = clean(read(HOST));
+  var choice = chosen(read(CHOICE));
+  var custom = clean(read(CUSTOM)) || (choice && choice.kind === 'custom' ? clean(choice) : null);
+  var draft = null; // the theme being edited, over any other
+
+  function apply() {
+    var theme = draft || choice || host;
+    ROLES.forEach(function (role) {
+      if (theme) style.setProperty('--' + role, theme.vars[role]);
+      else style.removeProperty('--' + role);
+    });
+    var scheme = theme && (theme.light ? 'light' : 'dark');
+    style.colorScheme = scheme || '';
+    themeColor.setAttribute('content', theme ? theme.vars.bg : builtin.color);
+    colorScheme.setAttribute('content', scheme || builtin.scheme);
+  }
+  apply();
+  fetch('api/theme').then(function (response) { return response.ok ? response.json() : null; }).then(function (answer) {
+    var theme = clean(answer);
+    if (!theme) return;
+    host = theme;
+    keep(HOST, host);
+    apply();
+  }).catch(function () {});
+
+  function choose(theme) {
+    choice = theme;
+    keep(CHOICE, choice);
+    apply();
+  }
+  return {
+    roles: ROLES,
+    clean: clean,
+    host: function () { return host; },
+    choice: function () { return choice; },
+    custom: function () { return custom; },
+    // `kind` and its theme; nothing: follow the host.
+    choose: function (kind, theme) { choose(kind ? chosen({ kind: kind, name: theme.name, light: theme.light, vars: theme.vars }) : null); },
+    // Shows `theme` without keeping it; null puts back the applied one.
+    preview: function (theme) { draft = theme; apply(); },
+    // Keeps `theme` as this phone's one custom theme; null deletes it.
+    setCustom: function (theme) { custom = theme; keep(CUSTOM, custom); },
+  };
+})();
 </script>
 <link rel="stylesheet" href="app.css">
 <script id="bot-text" type="application/json"><!--BOT_TEXT--></script>
