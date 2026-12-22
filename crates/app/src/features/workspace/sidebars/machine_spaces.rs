@@ -16,6 +16,7 @@
 use super::super::badge::BadgeTarget;
 use super::super::badge::{Mark, workspace_avatar};
 use super::super::{AddMenu, AddMenuAction, SpaceMenuItem, deferred_item};
+use super::machines::ListedSession;
 use super::parts::{INDENT, ROW};
 use super::*;
 use crate::features::explorer::{ExplorerEvent, ExplorerView};
@@ -27,17 +28,14 @@ use crate::features::workspaces::{
     Badge, MachineItem, SavedMachinePin, SavedMachineWorkspace, unique_name,
 };
 use gentle_core::paths;
-use gentle_core::remote_machines::{self as machines, Pin, Placement, SessionStatus};
+use gentle_core::remote_machines::{self as machines, Pin, Placement};
 use gentle_core::workspaces::reorder_workspaces;
-
-/// A machine's session as Machines lists it: its id, title and status.
-pub(super) type Listed = (String, String, Option<SessionStatus>);
 
 /// What Machines lists of a machine: its sessions, its shells open in a
 /// pane (and their titles), and those open in none.
 #[derive(Default)]
 pub(super) struct MachineList {
-    pub sessions: Vec<Listed>,
+    pub sessions: Vec<ListedSession>,
     pub open: Vec<(PaneId, SharedString)>,
     pub detached: Vec<TerminalInfo>,
 }
@@ -699,7 +697,7 @@ impl Workspace {
             return (Vec::new(), listing);
         }
         let machine = saved.fingerprint.as_str();
-        let placed = self.place_in_machine_spaces(machine, &spaces, &listing.sessions, cx);
+        let placed = self.place_in_machine_spaces(machine, &spaces, &listing.sessions);
         let (open_placed, detached_placed) =
             self.place_shells_in_machine_spaces(machine, &spaces, &listing, cx);
         let mut nested: Vec<MachineList> = std::iter::repeat_with(MachineList::default)
@@ -755,26 +753,11 @@ impl Workspace {
         &self,
         machine: &str,
         spaces: &[SavedMachineWorkspace],
-        sessions: &[Listed],
-        cx: &App,
+        sessions: &[ListedSession],
     ) -> Vec<Placement> {
-        let listed = remote::get(cx).and_then(|state| {
-            state
-                .machines()
-                .iter()
-                .find(|entry| entry.saved.fingerprint == machine)
-        });
-        let cwd = |id: &str| {
-            listed?
-                .sessions
-                .iter()
-                .find(|info| info.id == id)?
-                .cwd
-                .as_deref()
-        };
         let sessions: Vec<(&str, Option<&str>)> = sessions
             .iter()
-            .map(|(id, _, _)| (id.as_str(), cwd(id)))
+            .map(|session| (session.id.as_str(), session.cwd.as_deref()))
             .collect();
         let roots: Vec<&str> = spaces.iter().map(|space| space.root.as_str()).collect();
         // None counts as held by a tab: another machine's sessions list
@@ -1038,13 +1021,7 @@ impl Workspace {
                 })
             })
             .test_support();
-        let mut guide = v_flex()
-            .flex_none()
-            .ml(rems(10. / 16.))
-            .pl(rems(4. / 16.))
-            .border_l_1()
-            .border_color(ui::border().opacity(0.6))
-            .gap_px();
+        let mut guide = Self::indent_guide();
         if open {
             if bare {
                 guide = guide.child(
@@ -1060,17 +1037,12 @@ impl Workspace {
                 open: open_shells,
                 detached,
             } = inside;
-            for (n, (id, title, status)) in sessions.into_iter().enumerate() {
-                let at = SessionRef {
-                    machine: saved.fingerprint.clone(),
-                    machine_name: saved.name.clone(),
-                    session: id,
-                    title,
-                };
+            for (n, session) in sessions.into_iter().enumerate() {
+                let at = session.at(saved);
                 guide = guide.child(self.remote_session_row(
                     format!("{ix}-w{w}-{n}"),
                     at,
-                    status,
+                    session.status,
                     None,
                     cx,
                 ));
@@ -1162,12 +1134,17 @@ impl Workspace {
             .cloned()
             .collect();
         let here = Placement::Workspace(spaces.iter().position(|space| space.root == root)?);
-        let sessions: Vec<Listed> = entry
+        let sessions: Vec<ListedSession> = entry
             .sessions
             .iter()
-            .map(|info| (info.id.clone(), info.title.clone(), None))
+            .map(|info| ListedSession {
+                id: info.id.clone(),
+                title: info.title.clone(),
+                status: None,
+                cwd: info.cwd.clone(),
+            })
             .collect();
-        let placed = self.place_in_machine_spaces(machine, &spaces, &sessions, cx);
+        let placed = self.place_in_machine_spaces(machine, &spaces, &sessions);
         let (_, info) = entry
             .sessions
             .iter()
@@ -2237,7 +2214,7 @@ mod tests {
         assert_eq!(roots, ["/srv/web"]);
         assert!(saved_pins(&workspace, &mut cx).is_empty());
         assert!(workspace.read_with(&cx, |ws, _| ws.save_task.is_some()));
-        assert!(cx.debug_bounds("sidebar-remote-session-0-0").is_some());
+        assert!(cx.debug_bounds("sidebar-remote-session-0-0-0").is_some());
         sent_nothing(&saved.fingerprint, &received, &mut cx);
     }
 
@@ -2316,16 +2293,19 @@ mod tests {
             "machine-workspace-0-2",
             "sidebar-remote-session-0-w0-0",
             "sidebar-remote-session-0-w1-0",
-            // The machine's own list: the sibling folder and the unsaid one.
-            "sidebar-remote-session-0-0",
-            "sidebar-remote-session-0-1",
+            // The machine's own list: the sibling folder's group, then the
+            // unsaid one, loose.
+            "sidebar-remote-session-0-0-0",
+            "sidebar-remote-session-0-loose-0",
         ] {
             assert!(cx.debug_bounds(row).is_some(), "{row} isn't drawn");
         }
         for row in [
             "machine-workspace-0-3",
             "sidebar-remote-session-0-w0-1",
-            "sidebar-remote-session-0-2",
+            "sidebar-remote-session-0-0-1",
+            "sidebar-remote-session-0-1-0",
+            "sidebar-remote-session-0-loose-1",
             "machine-no-sessions",
         ] {
             assert!(cx.debug_bounds(row).is_none(), "{row} is drawn");
@@ -2383,7 +2363,14 @@ mod tests {
             })
         });
         draw(&mut cx);
-        assert!(cx.debug_bounds("sidebar-remote-session-0-3").is_some());
+        for row in [
+            "sidebar-remote-session-0-0-0",
+            "sidebar-remote-session-0-1-0",
+            "sidebar-remote-session-0-2-0",
+            "sidebar-remote-session-0-loose-0",
+        ] {
+            assert!(cx.debug_bounds(row).is_some(), "{row} isn't drawn");
+        }
         assert!(cx.debug_bounds("machine-workspace-0-0").is_some());
         assert!(cx.debug_bounds("machine-workspace-0-1").is_none());
     }
@@ -2654,10 +2641,10 @@ mod tests {
         assert_eq!(name(&mut cx), "docs");
     }
 
-    /// A machine with no workspace of its own lists its sessions flat, in
-    /// its server's order, as before.
+    /// A machine with no workspace of its own lists its sessions by the
+    /// folder each runs in, in its server's order, then the unsaid one.
     #[gpui_kit::test]
-    fn a_machine_without_workspaces_lists_its_sessions_flat(cx: &mut TestAppContext) {
+    fn a_machine_without_workspaces_lists_its_sessions_by_folder(cx: &mut TestAppContext) {
         let sessions = vec![
             listed("one", Some("/srv/app")),
             listed("two", Some("/srv/other")),
@@ -2666,15 +2653,18 @@ mod tests {
         let (_workspace, mut cx, _saved, _scratch, _received) = served(cx, "flat", sessions);
         draw(&mut cx);
         let rows: Vec<_> = [
-            "sidebar-remote-session-0-0",
-            "sidebar-remote-session-0-1",
-            "sidebar-remote-session-0-2",
+            "sidebar-remote-session-0-0-0",
+            "sidebar-remote-session-0-1-0",
+            "sidebar-remote-session-0-loose-0",
         ]
         .into_iter()
         .map(|row| cx.debug_bounds(row).expect(row).origin.y)
         .collect();
         assert!(rows.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(cx.debug_bounds("sidebar-remote-session-0-3").is_none());
+        assert!(
+            cx.debug_bounds("sidebar-remote-session-0-loose-1")
+                .is_none()
+        );
         assert!(cx.debug_bounds("machine-workspace-0-0").is_none());
     }
 
@@ -3009,33 +2999,34 @@ mod tests {
         assert!(cx.debug_bounds("sidebar-remote-session-0-w0-1").is_none());
         drag(
             &mut cx,
-            "sidebar-remote-session-0-0",
+            "sidebar-remote-session-0-0-0",
             "machine-workspace-0-0",
         );
         // Both under it now: the dragged one, in its server's order.
         assert!(cx.debug_bounds("sidebar-remote-session-0-w0-1").is_some());
-        assert!(cx.debug_bounds("sidebar-remote-session-0-0").is_none());
+        assert!(cx.debug_bounds("sidebar-remote-session-0-0-0").is_none());
         let root = Some("/srv/app".to_string());
         assert_eq!(
             saved_pins(&workspace, &mut cx),
             [(Session("away".into()), root)]
         );
 
-        // The one inside by its folder, dragged onto the machine: flat.
+        // The one inside by its folder, dragged onto the machine: in its own
+        // list, by folder.
         drag(
             &mut cx,
             "sidebar-remote-session-0-w0-1",
             "sidebar-machine-0",
         );
-        assert!(cx.debug_bounds("sidebar-remote-session-0-0").is_some());
+        assert!(cx.debug_bounds("sidebar-remote-session-0-0-0").is_some());
         assert!(cx.debug_bounds("sidebar-remote-session-0-w0-1").is_none());
-        // The other, back onto the machine too: both flat.
+        // The other, back onto the machine too: a group each.
         drag(
             &mut cx,
             "sidebar-remote-session-0-w0-0",
             "sidebar-machine-0",
         );
-        assert!(cx.debug_bounds("sidebar-remote-session-0-1").is_some());
+        assert!(cx.debug_bounds("sidebar-remote-session-0-1-0").is_some());
         assert!(cx.debug_bounds("sidebar-remote-session-0-w0-0").is_none());
         assert_eq!(
             saved_pins(&workspace, &mut cx),
@@ -3065,7 +3056,7 @@ mod tests {
         let _shell = show_shell(&workspace, &saved, "shell", &mut cx);
         draw(&mut cx);
         let rows: Vec<_> = [
-            "sidebar-remote-session-0-0",
+            "sidebar-remote-session-0-0-0",
             "open-relay-terminal",
             "detached-relay-terminal",
         ]
