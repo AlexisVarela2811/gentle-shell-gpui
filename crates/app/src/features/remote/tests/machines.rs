@@ -1029,6 +1029,56 @@ mod host_role {
         });
     }
 
+    /// A removal ended while its record couldn't be saved is saved with the
+    /// next list: the machine dropping out of the host's list then isn't
+    /// taken at the next start for one removed here.
+    #[gpui_kit::test]
+    fn an_ended_removal_that_couldnt_be_saved_is_saved_with_the_next_list(cx: &mut TestAppContext) {
+        use pi_rpc::remote::relay::{self as wire, MachineList};
+
+        let scratch = Scratch::new("machines-removal-retry");
+        let far = Saved {
+            name: "far".into(),
+            host: "127.0.0.1".into(),
+            port: free_port(),
+            fingerprint: "SHA256:far".into(),
+        };
+        let remote = scratch.0.join("remote");
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::write(
+            remote.join("machines-removed.json"),
+            json!([far.fingerprint]).to_string(),
+        )
+        .unwrap();
+        start(&scratch, cx);
+        let (home, from_home) = server("home", "linux", cx);
+        save_machines(&scratch, std::slice::from_ref(&home));
+        cx.update(|cx| make_host(&home.fingerprint, cx)).unwrap();
+        sent(&from_home, "make_host").expect("make_host");
+        let hear = |machines: &[&Saved], cx: &mut TestAppContext| {
+            let listed = wire::machine_list(&MachineList {
+                host: true,
+                moved: None,
+                machines: machines
+                    .iter()
+                    .map(|saved| serde_json::to_value(saved).unwrap())
+                    .collect(),
+            });
+            cx.update(|cx| super::super::super::machines::route(&home.fingerprint, &listed, cx));
+        };
+        // A folder where the record is written first: it can't be saved.
+        let blocked = remote.join(format!(".machines-removed.json.{}.tmp", std::process::id()));
+        std::fs::create_dir(&blocked).unwrap();
+        hear(&[&home, &far], cx);
+        assert_eq!(removals(&scratch), std::slice::from_ref(&far.fingerprint));
+        cx.update(|cx| assert!(get(cx).unwrap().machines_error().is_some()));
+
+        std::fs::remove_dir(&blocked).unwrap();
+        hear(&[&home], cx);
+        assert_eq!(saved(&scratch), std::slice::from_ref(&home));
+        assert!(removals(&scratch).is_empty());
+    }
+
     #[gpui_kit::test]
     fn windows_first_host_action_sends_only_without_other_servers(cx: &mut TestAppContext) {
         let scratch = Scratch::new("windows-first-host-action");

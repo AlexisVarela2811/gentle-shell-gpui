@@ -313,15 +313,15 @@ impl Machines {
     }
 
     /// Keep only the removals `keep` says still stand, saving them when
-    /// that changes any; a save that fails is kept in the list's error.
+    /// the saved ones differ (one dropped now, or before in a save that
+    /// failed); a save that fails is kept in the list's error.
     /// They change here even then: each one dropped is a machine listed
     /// again, whose workspaces must not go, and a record left behind for a
     /// listed machine is dropped at the next start ([`Self::load`]).
     fn keep_removals(&mut self, keep: impl Fn(&str) -> bool) {
-        let before = self.forgotten.len();
         self.forgotten.retain(|gone| keep(gone));
-        if self.forgotten.len() != before
-            && let Some(dir) = self.dir.as_deref()
+        if let Some(dir) = self.dir.as_deref()
+            && read_removed(dir) != self.forgotten
             && let Err(error) = write_removed(dir, &self.forgotten)
         {
             self.error = Some(error);
