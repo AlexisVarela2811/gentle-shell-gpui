@@ -867,8 +867,8 @@ impl Workspace {
 
     /// A machine workspace as a 26 px row, like a local one's: chevron,
     /// badge, name and count (its sessions and shells, as a local one
-    /// counts its agent and terminal tabs), and while its machine is
-    /// connected a `+` that opens its menu
+    /// counts its agent and terminal tabs), while folded its sessions' most
+    /// urgent state, and while its machine is connected a `+` that opens its menu
     /// ([`Self::open_machine_space_add_menu`]). A click folds it; a right
     /// click opens its menu ([`space_menu`]). Its sessions, then its shells,
     /// follow, unless folded (`open`); with none (`bare`), a line says so.
@@ -891,6 +891,14 @@ impl Workspace {
         let tip: SharedString = format!("{} · {}", space.name, space.root).into();
         let fold_label =
             language::text(cx, "workspace.machines.toggle_sessions").replace("{}", &space.name);
+        let tone = machines::folder_tone(
+            inside
+                .sessions
+                .iter()
+                .filter_map(|session| session.status.as_ref().map(|status| status.tone)),
+        );
+        // Folded, its sessions' most urgent state stays visible on the row.
+        let indicator = super::tone_status(tone.filter(|_| !open), cx.reduce_motion());
         let (machine, root) = (space.machine.clone(), space.root.clone());
         let row = h_flex()
             .id(SharedString::from(format!("machine-workspace-{ix}-{w}")))
@@ -958,6 +966,9 @@ impl Workspace {
                     )
                 }
             })
+            .children(indicator.map(|indicator| {
+                indicator.debug_selector(move || format!("machine-workspace-status-{ix}-{w}"))
+            }))
             .child(
                 div()
                     .flex_none()
@@ -2574,6 +2585,51 @@ mod tests {
             "detached-relay-terminal",
             "machine-workspace-terminal-0-0-0"
         ));
+    }
+
+    /// Folded, a machine workspace shows its sessions' state on its own row
+    /// (`machines::folder_tone`, as a folder's row does); open, only they do.
+    #[gpui_kit::test]
+    fn a_folded_machine_workspace_shows_its_sessions_state(cx: &mut TestAppContext) {
+        use pi_rpc::remote::relay::Activity;
+
+        let sessions = vec![
+            SessionInfo {
+                activity: Some(Activity::Waiting),
+                ..listed("one", Some("/srv/app"))
+            },
+            SessionInfo {
+                activity: Some(Activity::Idle),
+                ..listed("two", Some("/srv/quiet"))
+            },
+        ];
+        let (workspace, mut cx, saved, _scratch, _received) = served(cx, "tone", sessions);
+        let fold = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                workspace.update(cx, |ws, cx| {
+                    for root in ["/srv/app", "/srv/quiet"] {
+                        ws.toggle_machine_space(&saved.fingerprint, root, cx);
+                    }
+                })
+            });
+            draw(cx);
+        };
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                for root in ["/srv/app", "/srv/quiet"] {
+                    ws.add_machine_space(&saved.fingerprint, root, cx);
+                }
+            })
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds("machine-workspace-status-0-0").is_none());
+        fold(&mut cx);
+        assert!(drawn_inside(
+            &mut cx,
+            "machine-workspace-status-0-0",
+            "machine-workspace-0-0"
+        ));
+        assert!(cx.debug_bounds("machine-workspace-status-0-1").is_none());
     }
 
     /// A machine workspace's `+` shows only while its machine is

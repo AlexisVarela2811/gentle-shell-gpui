@@ -547,13 +547,7 @@ impl Workspace {
         let tip: SharedString = folder.path.clone().into();
         let toggle = key.clone();
         // Folded, its sessions' most urgent state stays visible on the row.
-        let indicator = match tone.filter(|_| !open) {
-            Some(Tone::Working) => super::expanded_agent_status(true, false, cx.reduce_motion()),
-            Some(Tone::Waiting) => super::expanded_agent_status(false, true, cx.reduce_motion()),
-            Some(Tone::Error) => Some(super::failed_agent_status()),
-            Some(Tone::Asleep) => Some(super::asleep_agent_status()),
-            Some(Tone::Quiet) | None => None,
-        };
+        let indicator = super::tone_status(tone.filter(|_| !open), cx.reduce_motion());
         h_flex()
             .id(SharedString::from(format!("sidebar-remote-folder-{key}")))
             .role(Role::Button)
@@ -1031,13 +1025,8 @@ impl Workspace {
         .into();
         // The same slot as a tab's: a spinner while it works, an amber dot
         // while it waits for you, a red one once it stopped failing.
-        let indicator = match status.as_ref().map(|status| status.tone) {
-            Some(Tone::Working) => super::expanded_agent_status(true, false, cx.reduce_motion()),
-            Some(Tone::Waiting) => super::expanded_agent_status(false, true, cx.reduce_motion()),
-            Some(Tone::Error) => Some(super::failed_agent_status()),
-            Some(Tone::Asleep) => Some(super::asleep_agent_status()),
-            Some(Tone::Quiet) | None => None,
-        };
+        let tone = status.as_ref().map(|status| status.tone);
+        let indicator = super::tone_status(tone, cx.reduce_motion());
         let title = at.title.clone();
         let close_tip: SharedString = match folder {
             Some(_) => {
