@@ -717,8 +717,11 @@ impl SessionView {
         } else {
             match &self.activity.agents {
                 Some(activity) => (
-                    (activity.summary.running + activity.summary.waiting + activity.summary.queued)
-                        as usize,
+                    activity
+                        .tasks
+                        .iter()
+                        .filter(|task| task.summary.is_active())
+                        .count(),
                     activity
                         .tasks
                         .iter()
@@ -1545,7 +1548,92 @@ fn limit_label(window: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{limit_label, parse_rate_limit};
+    use super::{SessionView, limit_label, parse_rate_limit};
+    use gpui_kit::TestAppContext;
+    use serde_json::json;
+
+    /// A helper the widget dropped while running still counts as active in
+    /// the chip: the count comes from the tasks, as the rows and the Agents
+    /// panel already count (#1446).
+    #[gpui::test]
+    fn the_helpers_chip_counts_a_helper_retained_while_running(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let cwd = std::env::temp_dir();
+        let (view, cx) =
+            cx.add_window_view(|window, cx| SessionView::new(cwd, None, window, cx, false));
+        view.update(cx, |view, _| {
+            let doc = |tasks: serde_json::Value| {
+                gentle_core::activity::parse(&[json!({
+                    "schema": gentle_core::activity::SCHEMA,
+                    "summary": {},
+                    "tasks": tasks,
+                })
+                .to_string()])
+            };
+            let running = doc(json!([
+                {"summary": {"id": "t1", "agent": "worker", "status": "running"}}
+            ]));
+            // The next document no longer lists it and counts no active helper.
+            view.activity.agents = Some(gentle_core::activity::retain_finished(
+                running,
+                doc(json!([])),
+            ));
+        });
+        let (active, rows) = view.read_with(cx, |view, _| view.helper_rows());
+        assert_eq!(active, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].2, "running");
+    }
+
+    /// A helper retained while running stops counting as active once a later
+    /// document reports it completed with the same id: the chip returns to
+    /// `0/1`, keeping the row and its final status.
+    #[gpui::test]
+    fn the_helpers_chip_returns_to_zero_when_a_retained_helper_completes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let cwd = std::env::temp_dir();
+        let (view, cx) =
+            cx.add_window_view(|window, cx| SessionView::new(cwd, None, window, cx, false));
+        view.update(cx, |view, _| {
+            let doc = |summary: serde_json::Value, tasks: serde_json::Value| {
+                gentle_core::activity::parse(&[json!({
+                    "schema": gentle_core::activity::SCHEMA,
+                    "summary": summary,
+                    "tasks": tasks,
+                })
+                .to_string()])
+            };
+            let running = doc(
+                json!({"running": 1}),
+                json!([{"summary": {"id": "t1", "agent": "worker", "status": "running"}}]),
+            );
+            let missed = gentle_core::activity::retain_finished(running, doc(json!({}), json!([])));
+            let missed = gentle_core::activity::retain_finished(
+                Some(missed),
+                gentle_core::activity::parse(&["not json".to_string()]),
+            );
+            let completed = doc(
+                json!({"finished": 1}),
+                json!([{"summary": {
+                    "id": "t1",
+                    "agent": "worker",
+                    "status": "completed",
+                    "endedAt": 1732000004200u64
+                }}]),
+            );
+            view.activity.agents = Some(gentle_core::activity::retain_finished(
+                Some(missed),
+                completed,
+            ));
+        });
+        let (active, total, rows) = view.read_with(cx, |view, _| {
+            let (active, rows) = view.helper_rows();
+            (active, view.helper_total(), rows)
+        });
+        assert_eq!((active, total), (0, 1));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].2, "completed");
+    }
 
     #[test]
     fn rate_limit_warnings_parse() {

@@ -24,6 +24,7 @@
 //! snapshot.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -49,6 +50,9 @@ const LAST_RETRY: Duration = Duration::from_secs(60);
 
 /// How long a machine has to answer what the phone asks.
 const ANSWER_DEADLINE: Duration = Duration::from_secs(30);
+
+/// How long a machine has to say its theme: the phone's list waits for all.
+const THEME_DEADLINE: Duration = Duration::from_secs(5);
 
 /// How long this machine's own server has to say `hello`.
 const HELLO_DEADLINE: Duration = Duration::from_secs(10);
@@ -122,6 +126,8 @@ struct Seen {
     /// when its connection was found gone.
     last_seen: Option<u64>,
     os: Option<String>,
+    /// Whether the current connection has listed sessions, even an empty list.
+    sessions_known: bool,
     /// Its sessions as it last listed them, those closed with undo left out.
     sessions: Vec<SessionInfo>,
 }
@@ -132,6 +138,7 @@ impl Seen {
             status: Status::Connecting,
             last_seen: None,
             os: None,
+            sessions_known: false,
             sessions: Vec::new(),
         }
     }
@@ -145,6 +152,7 @@ impl Seen {
     }
 
     fn listed(&mut self, sessions: Vec<SessionInfo>) {
+        self.sessions_known = true;
         self.sessions = sessions.into_iter().filter(|s| !s.closed).collect();
     }
 
@@ -155,6 +163,7 @@ impl Seen {
             self.last_seen = Some(now);
         }
         self.status = Status::Unreachable;
+        self.sessions_known = false;
     }
 
     /// The phone's entry for it (`/api/events`).
@@ -191,6 +200,7 @@ impl Seen {
             "host": host,
             "status": self.status.as_str(),
             "lastSeen": self.last_seen,
+            "sessionsKnown": self.sessions_known,
             "sessions": sessions,
         })
     }
@@ -214,7 +224,7 @@ pub enum Failure {
     Unreachable(String),
     /// The machine's server refused, and said why.
     Refused(String),
-    /// The connection does not advertise the required private bot API.
+    /// The connection does not advertise the API it needs (private bots, themes).
     Unsupported(String),
 }
 
@@ -226,6 +236,7 @@ struct Peer {
     bot_assignment_runs: bool,
     bot_activations: bool,
     bot_delete: bool,
+    theme: bool,
 }
 
 /// One machine the hub keeps connected.
@@ -254,6 +265,24 @@ impl Link {
     /// Send `message`, which carries `id`, and wait for the message
     /// answering it.
     fn ask(&self, id: &str, message: &Value) -> Result<Value, Failure> {
+        self.ask_within(id, message, ANSWER_DEADLINE)
+    }
+
+    /// The theme its machine's app wears; `None` without the app.
+    fn theme(&self, id: &str) -> Result<Option<Value>, Failure> {
+        let reply = self.ask_within(id, &wire::theme(id), THEME_DEADLINE)?;
+        let mut theme = wire::parse_theme(&reply).ok_or_else(|| refusal(&reply))?;
+        // A scene this server doesn't ship never runs: the colors stay.
+        if let Some(Value::Object(theme)) = &mut theme
+            && let Some(name) = theme.get("scene").and_then(|scene| scene["name"].as_str())
+            && crate::scene::shipped(name).is_none()
+        {
+            theme.remove("scene");
+        }
+        Ok(theme)
+    }
+
+    fn ask_within(&self, id: &str, message: &Value, deadline: Duration) -> Result<Value, Failure> {
         let name = self.name.lock().unwrap().clone();
         let (answer, answered) = mpsc::channel();
         self.pending.lock().unwrap().insert(id.to_string(), answer);
@@ -296,6 +325,12 @@ impl Link {
                         "private bot deletion is not available on this connection".into(),
                     ));
                 }
+                if message["type"] == "theme" && !peer.theme {
+                    self.pending.lock().unwrap().remove(id);
+                    return Err(Failure::Unsupported(
+                        "the machine's server is too old to say its theme".into(),
+                    ));
+                }
                 let allowed = match message["type"].as_str() {
                     Some("bot_list" | "bot_create") => peer.bot_definitions,
                     Some("bot_assignment_list" | "bot_assignment_submit") => peer.bot_assignments,
@@ -312,7 +347,7 @@ impl Link {
             None => false,
         };
         let reply = if sent {
-            answered.recv_timeout(ANSWER_DEADLINE).ok()
+            answered.recv_timeout(deadline).ok()
         } else {
             None
         };
@@ -351,6 +386,11 @@ impl Hub {
         hub.spawn(THIS.into(), String::new(), Target::This);
         hub.set_machines(machines);
         hub
+    }
+
+    /// The server's state folder.
+    pub fn state(&self) -> &Path {
+        &self.paths.dir
     }
 
     /// Follow `machines`, the host's list now: a machine no longer in it is
@@ -723,12 +763,50 @@ impl Hub {
         }
     }
 
+    /// The theme `machine`'s app wears now; `None` without the app.
+    pub fn theme(&self, machine: &str) -> Result<Option<Value>, Failure> {
+        self.link(machine)?.theme(&self.next("theme"))
+    }
+
+    /// The theme of each connected machine but this one that has the app,
+    /// as `{id,name,theme}`: all asked at once, and one that fails, is too
+    /// old to say or has no app is left out.
+    pub fn themes(&self) -> Vec<Value> {
+        let links: Vec<Arc<Link>> = self
+            .links
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|link| link.target != Target::This && !link.itself.load(Ordering::SeqCst))
+            .cloned()
+            .collect();
+        std::thread::scope(|scope| {
+            let asked: Vec<_> = links
+                .iter()
+                .filter_map(|link| {
+                    std::thread::Builder::new()
+                        .name("hub-theme".into())
+                        .spawn_scoped(scope, move || {
+                            let theme = link.theme(&self.next("theme")).ok()??;
+                            let name = link.name.lock().unwrap().clone();
+                            Some(json!({"id": link.id, "name": name, "theme": theme}))
+                        })
+                        .ok()
+                })
+                .collect();
+            asked
+                .into_iter()
+                .filter_map(|asked| asked.join().ok()?)
+                .collect()
+        })
+    }
+
     /// Attach to `session` on `machine` as one more client: its snapshot,
     /// then its records, until the returned viewer is dropped.
     pub fn view(&self, machine: &str, session: &str) -> Result<Watching, Failure> {
         let link = self.link(machine)?;
         let name = link.name.lock().unwrap().clone();
-        let (connection, _) = self
+        let (connection, hello) = self
             .reach(&link.target)
             .map_err(|error| Failure::Unreachable(format!("{error:#}")))?;
         let pending = Pending::default();
@@ -759,6 +837,7 @@ impl Hub {
             machine: machine.to_string(),
             session: session.to_string(),
             connection,
+            restarts_if_idle: wire::supports_restart_if_idle(&hello),
             pending,
             counter: AtomicU64::new(0),
         });
@@ -808,7 +887,8 @@ impl Hub {
     /// Ask Gentle Shell's extension in `session` on `machine` one Desktop
     /// request, `method` with `params`: its answer (`ok`, `data`, `error`).
     /// The relay sends it as the session's `/gentle:desktop` prompt and the
-    /// widget record that answers it reaches only this attachment.
+    /// widget record that answers it reaches only this attachment. A switch of
+    /// conversation is refused while the session is busy ([`Self::idle`]).
     pub fn desktop(
         &self,
         machine: &str,
@@ -816,6 +896,9 @@ impl Hub {
         method: &str,
         params: Value,
     ) -> Result<Value, Failure> {
+        if method == "switch_session" {
+            self.idle(machine, session)?;
+        }
         let viewer = self.viewer(machine, session)?;
         let n = viewer.counter.fetch_add(1, Ordering::Relaxed) + 1;
         let (id, request) = (format!("web-{n}"), format!("web-desktop-{n}"));
@@ -898,6 +981,84 @@ impl Hub {
         }
         let name = link.name.lock().unwrap().clone();
         Err(Failure::Unreachable(format!("{name} is not reachable")))
+    }
+
+    /// `session` as `machine` last listed it, when it neither works nor waits
+    /// for an answer: what would take its agent's conversation away is refused
+    /// otherwise.
+    fn idle(&self, machine: &str, session: &str) -> Result<SessionInfo, Failure> {
+        let link = self.link(machine)?;
+        let seen = link.seen.lock().unwrap();
+        let listed = seen
+            .sessions
+            .iter()
+            .find(|listed| listed.id == session)
+            .ok_or_else(|| Failure::Refused("there is no such session".into()))?;
+        match listed.activity {
+            Some(Activity::Working | Activity::Waiting) => Err(busy()),
+            _ => Ok(listed.clone()),
+        }
+    }
+
+    /// Start idle `session`'s agent on `machine` again, in its folder and with
+    /// the conversation it has now; its server keeps how it was launched,
+    /// which the phone never says. That server decides: it refuses when the
+    /// session works or waits by then, or no longer has that folder and
+    /// conversation. One too old to know the condition is never asked. Its
+    /// viewers are told `detached` once the new agent runs or failed to start.
+    pub fn restart(&self, machine: &str, session: &str) -> Result<(), Failure> {
+        let listed = self.idle(machine, session)?;
+        // An attachment of its own: its snapshot names the conversation, and
+        // its `detached` says when the new agent could not start.
+        let watching = self.view(machine, session)?;
+        if !watching.viewer.restarts_if_idle {
+            return Err(Failure::Unsupported(
+                "that machine's server is too old to restart a session only while it is idle; update it"
+                    .into(),
+            ));
+        }
+        let state = &watching.snapshot["state"];
+        // Without them it would start another conversation, or elsewhere.
+        let (Some(cwd), Some(file)) = (listed.cwd.as_deref(), state["sessionFile"].as_str()) else {
+            return Err(Failure::Refused(
+                "its machine did not say its folder and conversation, so it was not restarted"
+                    .into(),
+            ));
+        };
+        // A refusal carries the restart's id; a success has no answer of its
+        // own, and a `detached` can be another client's close or restart. The
+        // server takes a client's messages in order, so once it answers the
+        // `browse` sent next, a restart it did not refuse is done.
+        let viewer = &watching.viewer;
+        let id = self.next("restart");
+        let mut message = wire::restart_if_idle(session, cwd, file);
+        message["id"] = json!(id);
+        let (answer, refused) = mpsc::channel();
+        viewer.pending.lock().unwrap().insert(id, answer);
+        viewer
+            .connection
+            .send(&message)
+            .map_err(|_| Failure::Unreachable("the machine did not answer".into()))?;
+        let after = self.next("browse");
+        let answered = viewer.ask(&after, &wire::browse(&after, ""));
+        if let Ok(error) = refused.try_recv() {
+            return Err(refusal(&error));
+        }
+        let failed = watching
+            .records
+            .try_iter()
+            .find_map(|message| message["error"].as_str().map(str::to_string));
+        if let Some(why) = failed {
+            return Err(Failure::Refused(why));
+        }
+        // It may have restarted all the same, or failed to in a record missed.
+        if answered.is_err() || watching.fell_behind() {
+            return Err(Failure::Unreachable(
+                "the machine did not confirm the restart; check the session before trying again"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Answer `session`'s question `id` on `machine` with `answer`'s
@@ -1048,6 +1209,12 @@ fn without_stop_stderr(mut message: Value) -> Value {
     message
 }
 
+fn busy() -> Failure {
+    Failure::Refused(
+        "that session is working or waiting for an answer; try again once it finishes".into(),
+    )
+}
+
 /// The refusal in `reply`, an `error`.
 fn refusal(reply: &Value) -> Failure {
     Failure::Refused(
@@ -1096,6 +1263,7 @@ fn keep(hub: &Weak<Hub>, link: &Arc<Link>, woken: &mpsc::Receiver<()>) {
                     bot_assignment_runs: wire::supports_bot_assignment_runs(&hello),
                     bot_activations: hello["botActivations"] == true,
                     bot_delete: wire::supports_bot_delete(&hello),
+                    theme: wire::supports_theme(&hello),
                 });
                 if link.stopped.load(Ordering::SeqCst) {
                     link.connection.lock().unwrap().take();
@@ -1177,6 +1345,8 @@ pub struct Viewer {
     machine: String,
     session: String,
     connection: Connection,
+    /// Its server honors `restart` with `ifIdle`.
+    restarts_if_idle: bool,
     pending: Pending,
     counter: AtomicU64,
 }
@@ -1336,6 +1506,33 @@ mod tests {
         assert_eq!(named(Some("bee"), unasked), "bee");
         assert_eq!(named(None, || Some("gentleman".into())), "gentleman");
         assert_eq!(named(None, || None), "This machine");
+    }
+
+    #[test]
+    fn a_phone_distinguishes_an_empty_session_listing_from_no_listing() {
+        let mut seen = Seen::new();
+        let entry = |seen: &Seen| seen.to_json("this", "box", true);
+        assert_eq!(entry(&seen)["sessionsKnown"], false);
+        seen.connected(1_000, None);
+        assert_eq!(entry(&seen)["sessionsKnown"], false);
+        assert_eq!(entry(&seen)["sessions"], json!([]));
+
+        seen.listed(vec![]);
+        assert_eq!(entry(&seen)["sessionsKnown"], true);
+        assert_eq!(entry(&seen)["sessions"], json!([]));
+        seen.connected(1_500, Some("linux".into()));
+        assert_eq!(entry(&seen)["sessionsKnown"], true);
+
+        seen.lost(2_000);
+        assert_eq!(entry(&seen)["status"], "unreachable");
+        assert_eq!(entry(&seen)["sessionsKnown"], false);
+        seen.connected(3_000, None);
+        assert_eq!(entry(&seen)["status"], "connected");
+        assert_eq!(entry(&seen)["sessionsKnown"], false);
+        assert_eq!(entry(&seen)["sessions"], json!([]));
+        seen.listed(vec![]);
+        assert_eq!(entry(&seen)["sessionsKnown"], true);
+        assert_eq!(entry(&seen)["sessions"], json!([]));
     }
 
     #[test]

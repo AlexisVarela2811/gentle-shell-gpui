@@ -182,15 +182,7 @@ pub fn month_labels(
 
 /// 1748 → "1,748".
 pub fn thousands(n: u32) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
+    crate::digits::group_digits(&n.to_string(), ",")
 }
 
 /// "Thu, Nov 20, 2026", for a cell's tooltip.

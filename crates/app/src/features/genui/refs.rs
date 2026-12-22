@@ -80,7 +80,7 @@ pub fn chip<V: EventEmitter<DiagramEvent>>(
         .role(Role::Link)
         .aria_label(code_ref.text())
         .flex()
-        .flex_shrink_0()
+        .min_w_0()
         .items_center()
         .gap_1()
         .max_w(rems(200. / 16.))
@@ -107,7 +107,7 @@ pub fn chip<V: EventEmitter<DiagramEvent>>(
     // The menu wraps the link: the disabled wrapper takes no children.
     div()
         .id(menu_id)
-        .flex_shrink_0()
+        .min_w(rems(64. / 16.))
         .child(link)
         .context_menu(move |menu, _, cx| {
             let code_ref = menu_ref.clone();

@@ -19,4 +19,5 @@ pub mod redirection_guard;
 pub mod shell_idle;
 pub mod shims;
 pub mod trash;
+pub mod underlay;
 pub mod video;

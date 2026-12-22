@@ -80,7 +80,14 @@
 //! - `{"type":"restart","session":"…","cwd":"…"}` (with `launch` and
 //!   `resume` as in `open`), to a server: stop the session's agent and start
 //!   it again, in `cwd`, under the same id. Attached clients get `detached`
-//!   and attach again for the new agent's snapshot.
+//!   and attach again for the new agent's snapshot. A client that is not on
+//!   the server's machine may send `resume` here only without `launch`, and
+//!   it is then refused as with `ifIdle`. To a server whose `hello` says
+//!   `"restartIfIdle": true` ([`supports_restart_if_idle`]), with
+//!   `"ifIdle":true` it is answered `error`, nothing stopped or detached,
+//!   while the session works or waits for an answer (as `hibernate` is), or
+//!   when `cwd` and `resume` aren't the folder and conversation it has now. A
+//!   server that doesn't say so ignores `ifIdle` and restarts it at once.
 //! - `{"type":"close","session":"…"}`: stop the session's agent; every
 //!   device attached to it gets `detached`. To a server whose `hello` says
 //!   `"closeUndo": true` ([`super::plain::closes_with_undo`]), with
@@ -90,6 +97,9 @@
 //! - `{"type":"browse","id":"…","path":"…"}`: list the host's folder `path`
 //!   (`~` or empty is the account's home); the host answers `folder` with
 //!   the device's `id`, so a device can pick where to `open`.
+//! - To a server whose `hello` says `"theme": true` ([`supports_theme`]):
+//!   `{"type":"theme","id":"…"}` asks for the theme its machine's desktop
+//!   app wears, answered by the host's `theme`.
 //! - To a server whose `hello` says `"exec": true`
 //!   ([`super::plain::runs_exec`]), from the machine's owner only (its own
 //!   programs, SSH, a paired device, its owner over the tailnet):
@@ -204,6 +214,12 @@
 //!   what `browse` `id` found: the folder's absolute path (with `/`
 //!   between its parts, on any system) and its entries, at most
 //!   [`FOLDER_LIMIT`].
+//! - `{"type":"theme","id":"…","theme":{"name":"Nord","light":false,"vars":{"bg":"#2e3440",…}}}`:
+//!   the theme `theme` `id` asked for, a name and its colors as
+//!   `#rrggbb` ([`THEME_ROLES`]), and `"scene":{"name":"rosefall",
+//!   "sky":["#281622",…],"speed":1,"veil":0.34}` when it has one of the
+//!   scenes the app ships (its name, never code); `"theme":null` when that
+//!   machine has no desktop app.
 //! - `{"type":"snapshot","session":"…","messages":[…],"state":{…},"questions":[…]}`:
 //!   the backend's `get_messages` and `get_state` data and the open
 //!   questions (`extension_ui_request` records). With `historyPaging:true` on
@@ -225,7 +241,8 @@
 //! - `{"type":"detached","session":"…","reason":"…"}`: on `detach`, when the
 //!   session closes or its backend stops, when a hibernated session wakes for
 //!   a client whose forwarder could not be started (it is let go of instead of
-//!   staying attached to nothing), and when the host stops. When the backend
+//!   staying attached to nothing), and when the host stops. After a `restart`
+//!   whose new agent could not start, `error` says why. When the backend
 //!   stopped, it may also carry `exitCode` (number, left out when unknown) and
 //!   `stderr` (the last lines it wrote to stderr, left out when empty and sent
 //!   only to clients that may run programs here).
@@ -549,11 +566,18 @@ pub enum DeviceMessage {
         cwd: String,
         launch: Option<Launch>,
         resume: Option<String>,
+        /// Only while it neither works nor waits, and with the folder and
+        /// conversation it has.
+        if_idle: bool,
     },
     /// `path` may be empty: the home.
     Browse {
         id: String,
         path: String,
+    },
+    /// The theme the machine's desktop app wears.
+    Theme {
+        id: String,
     },
     /// `undo`: seconds the agent keeps running, hidden, before it stops.
     Close {
@@ -2101,6 +2125,7 @@ impl DeviceMessage {
                 cwd: cwd(message)?,
                 launch: launch(message)?,
                 resume: resume(message)?,
+                if_idle: message["ifIdle"] == true,
             },
             "browse" => Self::Browse {
                 id: id(message, "id")?,
@@ -2111,6 +2136,9 @@ impl DeviceMessage {
                         return Err(format!("path must be text of up to {PATH_LIMIT} bytes"));
                     }
                 },
+            },
+            "theme" => Self::Theme {
+                id: id(message, "id")?,
             },
             "close" => Self::Close {
                 session: id(message, "session")?,
@@ -2749,6 +2777,20 @@ pub fn restart(session: &str, cwd: &str, launch: Option<&Launch>, resume: Option
         "launch": launch.map(Launch::to_json), "resume": resume})
 }
 
+/// `restart` of a session as it is, in its folder `cwd` with its conversation
+/// `resume`, refused unless it is idle: only to a server that
+/// [`supports_restart_if_idle`].
+pub fn restart_if_idle(session: &str, cwd: &str, resume: &str) -> Value {
+    let mut message = restart(session, cwd, None, Some(resume));
+    message["ifIdle"] = Value::Bool(true);
+    message
+}
+
+/// Whether this server honors `ifIdle` in `restart`.
+pub fn supports_restart_if_idle(hello: &Value) -> bool {
+    hello["restartIfIdle"] == true
+}
+
 /// `close`, from a device: stop the session's agent.
 pub fn close(session: &str) -> Value {
     json!({"type": "close", "session": session})
@@ -3096,6 +3138,95 @@ pub fn folder(id: &str, path: &str, entries: &[FolderEntry]) -> Value {
         .map(|e| json!({"name": e.name, "dir": e.dir, "repo": e.repo}))
         .collect();
     json!({"type": "folder", "id": id, "path": path, "entries": entries})
+}
+
+/// The colors of a `theme` answer, as `crates/server/web/app.css` names them.
+pub const THEME_ROLES: [&str; 9] = [
+    "bg", "fg", "muted", "petal", "raised", "warning", "success", "info", "error",
+];
+
+/// The longest theme name taken from another machine, in bytes.
+pub const THEME_NAME_LIMIT: usize = 256;
+
+/// The most colors the sky behind a theme's scene has.
+pub const THEME_SKY_LIMIT: usize = 16;
+
+/// Whether the server whose `hello` this is says what its machine's desktop
+/// app wears (`"theme": true`): one that doesn't say so answers `theme`
+/// "unknown message type".
+pub fn supports_theme(hello: &Value) -> bool {
+    hello["theme"] == true
+}
+
+/// `theme`, to a server: what its machine's desktop app wears, answered
+/// under `id`.
+pub fn theme(id: &str) -> Value {
+    json!({"type": "theme", "id": id})
+}
+
+/// `theme`, from a server: `theme` `id`'s answer, `None` without the app.
+pub fn theme_answer(id: &str, theme: Option<Value>) -> Value {
+    json!({"type": "theme", "id": id, "theme": theme})
+}
+
+/// The theme a server's `theme` answer carries, down to its name and
+/// [`THEME_ROLES`], and its scene when that is whole ([`parse_theme_scene`]):
+/// `Some(None)` when that machine has no app, `None` when `message` isn't a
+/// whole answer.
+pub fn parse_theme(message: &Value) -> Option<Option<Value>> {
+    if message["type"] != "theme" {
+        return None;
+    }
+    let theme = message.get("theme")?;
+    if theme.is_null() {
+        return Some(None);
+    }
+    let name = theme["name"]
+        .as_str()
+        .filter(|name| !name.is_empty() && name.len() <= THEME_NAME_LIMIT)?;
+    let light = theme["light"].as_bool()?;
+    let mut vars = serde_json::Map::new();
+    for role in THEME_ROLES {
+        vars.insert(role.into(), json!(theme_color(&theme["vars"][role])?));
+    }
+    let mut parsed = json!({"name": name, "light": light, "vars": vars});
+    if let Some(scene) = parse_theme_scene(&theme["scene"]) {
+        parsed["scene"] = scene;
+    }
+    Some(Some(parsed))
+}
+
+/// `value` when it is a `#rrggbb` color.
+fn theme_color(value: &Value) -> Option<&str> {
+    let digits = value.as_str()?.strip_prefix('#')?;
+    (digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| value.as_str())
+        .flatten()
+}
+
+/// What a theme says of the scene behind it, never its code: the name of one
+/// the app ships, its sky's colors, its speed and its veil. Whether this
+/// server has that scene is its own to check.
+fn parse_theme_scene(scene: &Value) -> Option<Value> {
+    let name = scene["name"].as_str().filter(|name| {
+        (1..=64).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })?;
+    let sky = scene["sky"]
+        .as_array()
+        .filter(|sky| sky.len() <= THEME_SKY_LIMIT)?
+        .iter()
+        .map(theme_color)
+        .collect::<Option<Vec<_>>>()?;
+    let number = |key: &str, most: f64| {
+        scene[key]
+            .as_f64()
+            .filter(|number| (0. ..=most).contains(number))
+    };
+    let (speed, veil) = (number("speed", 16.)?, number("veil", 1.)?);
+    Some(json!({"name": name, "sky": sky, "speed": speed, "veil": veil}))
 }
 
 /// `cwd` as given, with `~` as `home`, when it is a folder: its absolute
@@ -4830,6 +4961,93 @@ mod tests {
                 panic!("{read:?} refused");
             };
             assert_eq!(parsed.path(), path);
+        }
+    }
+
+    #[test]
+    fn a_theme_answer_is_a_name_and_nine_colors_or_nothing() {
+        assert!(!supports_theme(&json!({"type": "hello", "version": 1})));
+        assert!(!supports_theme(&json!({"theme": "yes"})));
+        assert!(supports_theme(&json!({"theme": true})));
+        assert!(matches!(
+            DeviceMessage::parse(&theme("t1")),
+            Ok(DeviceMessage::Theme { id }) if id == "t1"
+        ));
+        assert!(DeviceMessage::parse(&json!({"type": "theme"})).is_err());
+
+        let vars: serde_json::Map<String, Value> = THEME_ROLES
+            .iter()
+            .map(|role| (role.to_string(), json!("#0a0b0c")))
+            .collect();
+        let nord = json!({"name": "Nord", "light": false, "vars": vars});
+        let read = |theme: &Value| parse_theme(&theme_answer("t1", Some(theme.clone())));
+        assert_eq!(read(&nord), Some(Some(nord.clone())));
+        assert_eq!(parse_theme(&theme_answer("t1", None)), Some(None));
+        // Only what the phone wears is passed on.
+        let mut more = nord.clone();
+        more["path"] = json!("/home/me/.pi");
+        more["vars"]["scene"] = json!("#000000");
+        assert_eq!(read(&more), Some(Some(nord.clone())));
+        let mut longest = nord.clone();
+        longest["name"] = json!("n".repeat(THEME_NAME_LIMIT));
+        assert_eq!(read(&longest), Some(Some(longest.clone())));
+
+        let with = |pointer: &str, value: Value| {
+            let mut theme = nord.clone();
+            *theme.pointer_mut(pointer).unwrap() = value;
+            theme
+        };
+        for bad in [
+            json!("Nord"),
+            with("/name", json!("")),
+            with("/name", json!("n".repeat(THEME_NAME_LIMIT + 1))),
+            with("/light", json!("no")),
+            with("/vars", json!({"bg": "#0a0b0c"})),
+            with("/vars/fg", json!("red")),
+            with("/vars/fg", json!("#fff")),
+            with("/vars/fg", json!("#0a0b0c;x")),
+            with("/vars/fg", json!("#0a0bég")),
+        ] {
+            assert_eq!(read(&bad), None, "{bad}");
+        }
+
+        // A scene is plain data too; one that isn't whole leaves the colors.
+        let scene =
+            json!({"name": "koi-pond", "sky": ["#0a0b0c", "#0d0e0f"], "speed": 1.5, "veil": 0.5});
+        let wearing = |scene: &Value| {
+            let mut theme = nord.clone();
+            theme["scene"] = scene.clone();
+            theme
+        };
+        assert_eq!(read(&wearing(&scene)), Some(Some(wearing(&scene))));
+        let mut more = scene.clone();
+        more["code"] = json!("alert(1)");
+        assert_eq!(read(&wearing(&more)), Some(Some(wearing(&scene))));
+        let with = |key: &str, value: Value| {
+            let mut scene = scene.clone();
+            scene[key] = value;
+            scene
+        };
+        for bad in [
+            json!("koi-pond"),
+            json!({"name": "koi-pond"}),
+            with("name", json!("")),
+            with("name", json!("../koi")),
+            with("name", json!("n".repeat(65))),
+            with("sky", json!("#0a0b0c")),
+            with("sky", json!(["#0a0b0c", "url(x)"])),
+            with("sky", json!(vec!["#0a0b0c"; THEME_SKY_LIMIT + 1])),
+            with("speed", json!(17)),
+            with("speed", json!("1")),
+            with("veil", json!(-0.1)),
+        ] {
+            assert_eq!(read(&wearing(&bad)), Some(Some(nord.clone())), "{bad}");
+        }
+        for other in [
+            json!({"type": "theme", "id": "t1"}),
+            json!({"type": "error", "id": "t1", "message": "no", "theme": nord}),
+        ] {
+            assert_eq!(parse_theme(&other), None, "{other}");
         }
     }
 

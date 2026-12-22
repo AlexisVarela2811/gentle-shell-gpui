@@ -208,6 +208,9 @@ pub(super) struct History {
     stale_generations: HashSet<String>,
     pending_generations: HashSet<String>,
     manual_retry: bool,
+    // The epoch of the renewal a retry click started: only its reply takes
+    // the host's projection with fewer rows than the tab counted.
+    retry_asked: Option<u64>,
     // None for local sessions and known legacy/truncated snapshots.
     checkpoint_total: Option<u64>,
     pages: VecDeque<Page>,
@@ -448,6 +451,7 @@ impl SessionView {
         data: &Value,
         messages: &[Value],
         page: Option<&Page>,
+        asked: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         if data["omittedMessages"].as_u64().unwrap_or_default() > 0
@@ -486,14 +490,21 @@ impl SessionView {
             .saturating_add(live as u64);
         match page {
             Some(page) => {
+                // Compaction and retried attempts drop rows from the host's
+                // projection, so the bound would reject every renewal.
                 page.bounds.after.is_none()
-                    && page.bounds.total >= minimum
+                    && (asked || page.bounds.total >= minimum)
                     && self
                         .history
                         .pages
                         .back()
                         .is_none_or(|old| old.bounds.generation != page.bounds.generation)
             }
+            // A host that shrank to one page sends it unversioned; a retry
+            // takes it whether or not the tab is paged, and installing it
+            // clears any paged window. Longer unversioned replies come from
+            // legacy hosts and keep the replay check below.
+            None if asked && data["historyPage"].is_null() && messages.len() <= PAGE_SIZE => true,
             None if self.history.pages.is_empty() && data["historyPage"].is_null() => {
                 // Hidden records can mask missing rows. Consume matches in order,
                 // including the initial snapshot, so duplicates count only once.
@@ -515,6 +526,7 @@ impl SessionView {
         data: Option<&Value>,
         cx: &mut Context<Self>,
     ) {
+        let asked = self.history.retry_asked.take() == Some(self.history.epoch);
         let Some((data, messages)) = data.and_then(|d| Some((d, d["messages"].as_array()?))) else {
             self.renewal_status(cx);
             return;
@@ -524,7 +536,7 @@ impl SessionView {
                 .pending_generations
                 .insert(page.bounds.generation.clone());
         }
-        if !self.accept_checkpoint(data, messages, page.as_ref(), cx) {
+        if !self.accept_checkpoint(data, messages, page.as_ref(), asked, cx) {
             if self.history.renewing_tail() {
                 self.renewal_status(cx);
             }
@@ -602,7 +614,12 @@ impl SessionView {
             self.fetch_history(side, fetch, cx);
         } else if self.history.renewing_tail() && self.history.status.is_some() {
             self.history.manual_retry = false;
+            let epoch = self.history.epoch;
             self.bound_live_history(cx);
+            // A running turn or a renewal in flight starts nothing to grant.
+            if self.history.epoch != epoch {
+                self.history.retry_asked = Some(self.history.epoch);
+            }
         }
     }
 

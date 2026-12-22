@@ -440,6 +440,17 @@ pub fn git_within(cwd: &Path, env: &[(&str, &str)], deadline: Duration) -> Comma
 }
 
 fn git_command(cwd: &Path, env: &[(&str, &str)], deadline: Option<Duration>) -> Command {
+    // The tests build their repositories inside the temp directory; a machine
+    // whose temp directory lives inside a repository (a versioned home) must
+    // not let discovery walk out of it and adopt that outer repository.
+    #[cfg(test)]
+    let ceiling = std::env::temp_dir().to_string_lossy().into_owned();
+    #[cfg(test)]
+    let mut env = env.to_vec();
+    #[cfg(test)]
+    env.push(("GIT_CEILING_DIRECTORIES", ceiling.as_str()));
+    #[cfg(test)]
+    let env = env.as_slice();
     let choice = for_tab(cwd);
     let launch = reach(&choice, cwd)
         .ok()
