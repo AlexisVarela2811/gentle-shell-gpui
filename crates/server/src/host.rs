@@ -45,6 +45,7 @@ use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
+use pi_rpc::desktop_rpc::{DesktopRecord, decode_widget};
 use pi_rpc::remote::relay::{self as wire, Activity, DeviceMessage, Launch, SessionInfo};
 use pi_rpc::remote::{Connection, Stream, plain};
 use pi_rpc::{Incoming, LaunchSpec, PiProcess, StderrTail, UiAnswer, UiRequest};
@@ -672,6 +673,8 @@ struct Session {
     /// Subagents and background jobs it started that still run (`agent:` or
     /// `job:` and their id): it works on while they do, its turn over.
     background: std::collections::BTreeSet<String>,
+    /// The subagent each `subagent_cancel` call under way stops, by call.
+    cancels: HashMap<String, String>,
     /// Why the agent stopped on its own, failing. The session stays listed
     /// with it until a client closes it.
     ended: Option<String>,
@@ -917,12 +920,15 @@ fn note_background(background: &mut std::collections::BTreeSet<String>, details:
         let Some(id) = agent["taskId"].as_str() else {
             return false;
         };
-        let status = agent["status"].as_str().unwrap_or_default();
+        // Its messages and questions name it without a status: no change.
+        let Some(status) = agent["status"].as_str() else {
+            return false;
+        };
         (
             format!("agent:{id}"),
             matches!(
                 status,
-                "running" | "queued" | "starting" | "started" | "pending"
+                "running" | "queued" | "starting" | "started" | "pending" | "waiting"
             ),
         )
     } else if let Some(job) = details.get("gentleJobs") {
@@ -938,6 +944,58 @@ fn note_background(background: &mut std::collections::BTreeSet<String>, details:
     } else {
         background.remove(&key)
     }
+}
+
+/// Drop from `background` the subagent a `subagent_cancel` call stopped: its
+/// result names none, and a cancelled one sends no notice. Only the call's
+/// start names it, and a call may start and never run, so `cancels` keeps the
+/// task by call until the call ends. Whether it changed.
+fn note_cancel(
+    background: &mut std::collections::BTreeSet<String>,
+    cancels: &mut HashMap<String, String>,
+    event: &Value,
+) -> bool {
+    let Some(call) = event["toolCallId"].as_str() else {
+        return false;
+    };
+    if event["type"] == "tool_execution_start" {
+        if event["toolName"] == "subagent_cancel"
+            && let Some(task) = event["args"]["task_id"].as_str()
+        {
+            cancels.insert(call.into(), format!("agent:{task}"));
+        }
+        return false;
+    }
+    cancels
+        .remove(call)
+        .is_some_and(|task| event["isError"] != true && background.remove(&task))
+}
+
+/// Drop from `background` the subagents a desktop `agents_update` lists as
+/// ended: the only word of one its owner stopped. Whether it changed.
+fn note_agents_ended(
+    background: &mut std::collections::BTreeSet<String>,
+    request: &UiRequest,
+) -> bool {
+    if background.is_empty() {
+        return false;
+    }
+    // Only a record of the protocol counts, as in the app.
+    let Ok(Some(DesktopRecord::Event(record))) = decode_widget(request) else {
+        return false;
+    };
+    if record.event != "agents_update" {
+        return false;
+    }
+    let before = background.len();
+    for agent in record.data["agents"].as_array().into_iter().flatten() {
+        if let (Some(id), Some("completed" | "failed" | "cancelled" | "timed_out")) =
+            (agent["id"].as_str(), agent["status"].as_str())
+        {
+            background.remove(&format!("agent:{id}"));
+        }
+    }
+    background.len() != before
 }
 
 /// An assignment's run as its owner sees it: the stored outcome, whether its
@@ -1409,6 +1467,7 @@ impl Server {
             questions: Vec::new(),
             running: false,
             background: Default::default(),
+            cancels: Default::default(),
             ended: None,
             stderr_tail: StderrTail::new(),
             exit_code: None,
@@ -3804,6 +3863,7 @@ impl Server {
                 questions: Vec::new(),
                 running: false,
                 background: Default::default(),
+                cancels: Default::default(),
                 ended: None,
                 stderr_tail: StderrTail::new(),
                 exit_code: None,
@@ -3979,6 +4039,8 @@ impl Server {
         session.closing = false;
         session.questions.clear();
         session.running = false;
+        session.background.clear();
+        session.cancels.clear();
         session.restored = false;
         session.stderr_tail = StderrTail::new();
         session.exit_code = None;
@@ -4036,6 +4098,9 @@ impl Server {
                     if let Some(session) = state.live(id, generation) {
                         session.sync_work();
                         if !request.method.is_dialog() {
+                            if note_agents_ended(&mut session.background, &request) {
+                                state.touched(id);
+                            }
                             continue;
                         }
                         if let Some(timeout) = request.timeout {
@@ -4058,6 +4123,12 @@ impl Server {
                                 // working.
                                 session.restored = false;
                             }
+                            Some("tool_execution_start" | "tool_execution_end")
+                                if note_cancel(
+                                    &mut session.background,
+                                    &mut session.cancels,
+                                    &event,
+                                ) => {}
                             // A subagent or job it started, or one ending:
                             // its tool's result, then its notice.
                             Some("tool_execution_end")
@@ -4156,6 +4227,7 @@ impl Server {
                 session.work = Work::default();
                 session.running = false;
                 session.background.clear();
+                session.cancels.clear();
                 session.questions.clear();
                 state.refresh(id);
             }
@@ -4979,6 +5051,17 @@ mod tests {
         // A subagent run to its end in the turn is never counted.
         assert!(!note_background(&mut background, &agent("failed")));
         assert!(!note_background(&mut background, &json!({"other": 1})));
+
+        // A message or question from a running subagent carries no status: it
+        // still runs.
+        assert!(note_background(&mut background, &agent("running")));
+        for kind in ["notification", "query"] {
+            let message = json!({"gentleAgents": {"taskId": "t1", "kind": kind}});
+            assert!(!note_background(&mut background, &message), "{kind}");
+        }
+        // So does one waiting for an answer.
+        assert!(!note_background(&mut background, &agent("waiting")));
+        assert!(!background.is_empty());
     }
 
     #[test]

@@ -165,6 +165,11 @@ while IFS= read -r line; do
       printf '{"type":"response","id":"%s","command":"x","success":false,"error":"no"}\n' "$id"; continue ;;
     *'"type":"job"'*) printf '{"type":"tool_execution_end","result":{"details":{"gentleJobs":{"jobId":"j1","status":"running"}}}}\n' ;;
     *'"type":"subagent"'*) printf '{"type":"tool_execution_end","result":{"details":{"gentleAgents":{"taskId":"a1","status":"running"}}}}\n' ;;
+    *'"type":"agentsays"'*) printf '{"type":"message_end","message":{"role":"custom","details":{"gentleAgents":{"taskId":"a1","kind":"query"}}}}\n' ;;
+    *'"type":"agentcancel"'*) printf '%s\n' '{"type":"tool_execution_start","toolCallId":"c1","toolName":"subagent_cancel","args":{"task_id":"a1"}}' '{"type":"tool_execution_end","toolCallId":"c1","toolName":"subagent_cancel","result":{"details":{}},"isError":false}' ;;
+    *'"type":"agentkept"'*) printf '%s\n' '{"type":"tool_execution_start","toolCallId":"c2","toolName":"subagent_cancel","args":{"task_id":"a1"}}' '{"type":"tool_execution_end","toolCallId":"c2","toolName":"subagent_cancel","result":{"details":{}},"isError":true}' ;;
+    *'"type":"agentstopped"'*) printf '{"type":"extension_ui_request","id":"e","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"schema\\":\\"gentle-shell.desktop-rpc/v1\\",\\"kind\\":\\"event\\",\\"seq\\":1,\\"event\\":\\"agents_update\\",\\"data\\":{\\"agents\\":[{\\"id\\":\\"a1\\",\\"status\\":\\"cancelled\\"}]}}"]}\n' ;;
+    *'"type":"agentstray"'*) printf '{"type":"extension_ui_request","id":"e","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"kind\\":\\"event\\",\\"event\\":\\"agents_update\\",\\"data\\":{\\"agents\\":[{\\"id\\":\\"a1\\",\\"status\\":\\"cancelled\\"}]}}"]}\n' ;;
     *'"type":"jobend"'*) printf '{"type":"tool_execution_end","result":{"details":{"gentleJobs":{"jobId":"j1","status":"completed"}}}}\n' ;;
     *gentle:desktop*)
       request=$(printf '%s' "$line" | sed -n 's/.*\\"requestId\\":\\"\([^\\]*\)\\".*/\1/p')
@@ -5673,6 +5678,17 @@ fn listed_as(connection: &Connection, state: &str) -> Value {
     }
 }
 
+/// The first state the list gives that is not `state`.
+fn listed_after(connection: &Connection, state: &str) -> String {
+    loop {
+        let listed = next(connection, "sessions");
+        match listed["sessions"][0]["state"].as_str() {
+            Some(now) if now != state => return now.to_string(),
+            _ => {}
+        }
+    }
+}
+
 #[test]
 fn the_list_says_what_each_agent_does_and_keeps_one_that_failed() {
     let scratch = Scratch::new("state");
@@ -10266,6 +10282,88 @@ fn hibernation_is_refused_with_background_work() {
     sent(&client, &session, "2", json!({"type": "jobend"}), "idle");
     quiet();
     hibernated(&client, &session);
+}
+
+/// A subagent that writes to its session, whose cancel call never ran, or
+/// that a record outside the Desktop protocol says ended, still runs; one that is cancelled, by the agent's tool or by its owner,
+/// ends without a notice.
+#[test]
+fn a_session_works_until_its_subagent_ends_or_is_cancelled() {
+    let scratch = Scratch::new("agc");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+
+    for end in ["agentcancel", "agentstopped"] {
+        sent(
+            &client,
+            &session,
+            "1",
+            json!({"type": "subagent"}),
+            "working",
+        );
+        for (id, still) in [("2", "agentsays"), ("3", "agentkept"), ("5", "agentstray")] {
+            let request = relay::request(&session, id, json!({"type": still}));
+            assert_eq!(run_request(&client, &request)["record"]["success"], true);
+            // The server reads the agent's records in order: once it lists a
+            // question asked after this one, it has taken this one.
+            let ask = json!({"type": "ask", "tag": "q1"});
+            sent(&client, &session, "ask", ask, "waiting");
+            let answer = relay::answer_to(&session, "q1", &pi_rpc::UiAnswer::Confirmed(true));
+            client.send(&answer).unwrap();
+            let state = listed_after(&client, "waiting");
+            assert_eq!(state, "working", "{still}");
+            let error = refused(&client, &relay::hibernate(&session));
+            assert_eq!(
+                error["message"], "that session has background work running",
+                "{still}"
+            );
+        }
+        sent(&client, &session, "4", json!({"type": end}), "idle");
+    }
+}
+
+/// What the stopped agent left running is not the new one's.
+#[test]
+fn a_restarted_agent_does_not_keep_the_previous_ones_subagent() {
+    let scratch = Scratch::new("agr");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    sent(
+        &client,
+        &session,
+        "1",
+        json!({"type": "subagent"}),
+        "working",
+    );
+    client
+        .send(&relay::restart(
+            &session,
+            project.to_str().unwrap(),
+            None,
+            None,
+        ))
+        .unwrap();
+    next(&client, "detached");
+    client.send(&json!({"type": "list"})).unwrap();
+    assert_eq!(next(&client, "sessions")["sessions"][0]["state"], "idle");
 }
 
 #[test]
