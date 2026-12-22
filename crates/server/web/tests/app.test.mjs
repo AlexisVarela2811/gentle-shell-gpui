@@ -2518,6 +2518,169 @@ test('the profile sheet searches the names and the summary each profile already 
 });
 
 // The stylesheet.
+// `/resume` and `/reload` from the composer: `desktop` answers the session's
+// Desktop requests, `restart` the restart; every POST is kept in `sent`.
+const past = (id, extra = {}) => ({ id, firstMessage: `Talk ${id}`, modified: Date.now(), messageCount: 3, project: 'x', current: false, ...extra });
+async function slashOf(t, { desktop = () => ({ ok: true, data: {} }), restart = () => answer({ ok: true }), entry = {} } = {}) {
+  const sent = [];
+  const env = page(t, [studio([{ id: 's1', state: 'idle', title: 'Work', cwd: '/work/x', ...entry }])], async (path, req) => {
+    const body = JSON.parse(req.body);
+    if (path === 'api/desktop' && !['list_sessions', 'switch_session'].includes(body.method)) return answer({ ok: true, data: {} });
+    if (path === 'api/command' && /^get_/.test(body.command.type)) return answer({ success: true, data: {} });
+    sent.push([path, body]);
+    if (path === 'api/restart') return restart();
+    if (path === 'api/desktop') return answer(await desktop(body.method, body.params));
+    return answer({ success: true, data: {} });
+  });
+  const view = app.conversation('m', 's1');
+  env.leaves.push(() => view.leave());
+  const streams = () => env.sources.filter((s) => s.url.startsWith('api/session'));
+  const says = async (text, working = false) => {
+    streams().at(-1).fire('snapshot', { messages: [{ role: 'user', content: text }], state: { isStreaming: working }, questions: [] });
+    await settle();
+  };
+  await says('the first talk', entry.state === 'working');
+  const field = byTag(env.root, 'TEXTAREA').find((n) => n.getAttribute('id') === 'composer');
+  const submit = async (text) => {
+    field.value = text;
+    await classed(env.root, 'composer')[0].fire('submit');
+    await settle();
+  };
+  const error = () => textOf(classed(classed(env.root, 'composer')[0], 'err')[0]);
+  return { ...env, sent, streams, says, field, submit, error, transcript: () => textOf(classed(env.root, 'tx')[0]) };
+}
+const listing = (...sessions) => ({ ok: true, data: { sessions } });
+const paths = (sent) => sent.map(([path]) => path);
+
+test('only /resume and /reload alone are commands: anything more is a prompt', async (t) => {
+  const env = await slashOf(t, { desktop: () => listing(past('a')) });
+  await env.submit('/resume extra');
+  await env.submit('/reload now');
+  assert.deepEqual(env.sent.map(([, body]) => body.command), [{ type: 'prompt', message: '/resume extra' }, { type: 'prompt', message: '/reload now' }]);
+  env.sent.length = 0;
+  await env.submit('  /resume ');
+  await env.submit(' /reload\n');
+  assert.deepEqual(paths(env.sent), ['api/desktop', 'api/restart']);
+});
+
+test('a command with an image attached stays a message', async (t) => {
+  globalThis.FileReader = class { readAsDataURL(file) { this.result = `data:${file.type};base64,${PNG}`; queueMicrotask(() => this.onload()); } };
+  t.after(() => { delete globalThis.FileReader; });
+  const env = await slashOf(t);
+  const picker = byTag(env.root, 'INPUT').find((n) => n.getAttribute('type') === 'file');
+  for (const fn of picker.listeners.change) fn({ target: { files: [{ name: 'shot.png', type: 'image/png', size: 8 }], value: '' } });
+  await settle();
+  await env.submit('/reload');
+  assert.deepEqual(env.sent.map(([, body]) => body.command), [{ type: 'prompt', message: '/reload', images: [pic()] }]);
+});
+
+test('/resume lists the folder’s conversations page by page, marks the current one, and shows the one chosen', async (t) => {
+  const env = await slashOf(t, { desktop: (method, params) => {
+    if (method === 'switch_session') return { ok: true, data: { id: params.id, changed: true } };
+    return params.cursor
+      ? listing(past('c'))
+      : { ok: true, data: { sessions: [past('a', { current: true }), past('b', { name: 'Release prep' })], nextCursor: 'p2' } };
+  } });
+  await env.submit('/resume');
+  const body = sheetBodyOf(env);
+  assert.deepEqual(shownRows(body), ['Talk a', 'Release prep']);
+  const buttons = () => byTag(body, 'BUTTON').filter((b) => hasClass(b, 'opt'));
+  assert.deepEqual(buttons().map((b) => b.getAttribute('aria-current')), ['true', null]);
+  await buttonNamed(body, 'Load older conversations').click();
+  await settle();
+  assert.deepEqual(shownRows(body), ['Talk a', 'Release prep', 'Talk c']);
+  assert.equal(buttonNamed(body, 'Load older conversations').hidden, true, 'no more pages');
+  await buttons()[2].click();
+  await settle();
+  assert.deepEqual(env.sent.map(([, { machine, session, method, params }]) => [machine, session, method, params]), [
+    ['m', 's1', 'list_sessions', { scope: 'project' }],
+    ['m', 's1', 'list_sessions', { scope: 'project', cursor: 'p2' }],
+    ['m', 's1', 'switch_session', { scope: 'project', id: 'c' }],
+  ]);
+  assert.equal(sheetBodyOf(env), undefined, 'the sheet closed');
+  assert.equal(env.field.value, '');
+  assert.equal(env.streams().length, 2, 'a fresh stream');
+  assert.equal(env.streams()[0].readyState, 2, 'the old one is closed');
+  await env.says('the older talk');
+  assert.match(env.transcript(), /the older talk/);
+  assert.doesNotMatch(env.transcript(), /the first talk/);
+});
+
+test('/resume on the current conversation only closes the sheet', async (t) => {
+  const env = await slashOf(t, { desktop: () => listing(past('a', { current: true })) });
+  await env.submit('/resume');
+  await byTag(sheetBodyOf(env), 'BUTTON').find((b) => hasClass(b, 'opt')).click();
+  await settle();
+  assert.equal(sheetBodyOf(env), undefined);
+  assert.equal(env.sent.length, 1, 'no switch');
+  assert.equal(env.streams().length, 1);
+});
+
+test('/resume says in the sheet why there is nothing to resume or why a switch did not happen', async (t) => {
+  let list = () => listing();
+  let change = () => ({ ok: true, data: { id: 'b', changed: false, cancelled: true } });
+  const env = await slashOf(t, { desktop: (method) => (method === 'list_sessions' ? list() : change()) });
+  await env.submit('/resume');
+  assert.match(textOf(sheetBodyOf(env)), /No past conversations in this folder/);
+  list = () => ({ ok: false, error: { code: 'unsupported_method', message: 'Unsupported method' } });
+  await env.submit('/resume');
+  assert.match(textOf(sheetBodyOf(env)), /Couldn’t list the conversations: Unsupported method/);
+  assert.equal(env.field.value, '/resume', 'the typed text stays');
+  list = () => listing(past('b'));
+  await env.submit('/resume');
+  const pick = async () => {
+    await byTag(sheetBodyOf(env), 'BUTTON').find((b) => hasClass(b, 'opt')).click();
+    await settle();
+  };
+  await pick();
+  assert.match(textOf(sheetBodyOf(env)), /The switch was cancelled/);
+  change = () => ({ ok: false, error: { code: 'not_found', message: 'No such session' } });
+  await pick();
+  assert.match(textOf(sheetBodyOf(env)), /Couldn’t resume it: No such session/);
+  assert.equal(env.streams().length, 1, 'the conversation on screen stays');
+  assert.match(env.transcript(), /the first talk/);
+});
+
+test('while the session works, /resume switches nothing and /reload restarts nothing, and both say so', async (t) => {
+  const env = await slashOf(t, { entry: { state: 'working' }, desktop: () => listing(past('b')) });
+  await env.submit('/reload');
+  assert.match(env.error(), /still working/);
+  assert.equal(env.field.value, '/reload');
+  await env.submit('/resume');
+  await byTag(sheetBodyOf(env), 'BUTTON').find((b) => hasClass(b, 'opt')).click();
+  await settle();
+  assert.match(textOf(sheetBodyOf(env)), /still working/);
+  assert.deepEqual(env.sent.map(([path, body]) => [path, body.method]), [['api/desktop', 'list_sessions']]);
+});
+
+test('/reload restarts the agent and follows it on the same page, though its old stream ends first', async (t) => {
+  let done;
+  const env = await slashOf(t, { restart: () => new Promise((resolve) => { done = () => resolve(answer({ ok: true })); }) });
+  await env.submit('/reload');
+  assert.deepEqual(env.sent, [['api/restart', { machine: 'm', session: 's1' }]]);
+  env.streams()[0].fire('ended', { reason: "the session's agent restarted" });
+  await settle();
+  assert.equal(classed(env.root, 'ended')[0].hidden, true, 'not over: it is starting again');
+  done();
+  await settle();
+  assert.equal(env.streams().length, 2);
+  assert.equal(env.field.value, '');
+  await env.says('the first talk, resumed');
+  assert.match(env.transcript(), /the first talk, resumed/);
+  // Over for good later: said as always.
+  env.streams()[1].fire('ended', { reason: 'the machine stopped' });
+  await settle();
+  assert.equal(classed(env.root, 'ended')[0].hidden, false);
+});
+
+test('a /reload the host refuses says why and keeps the typed text and the conversation', async (t) => {
+  const env = await slashOf(t, { restart: () => answer({ error: 'studio said no' }) });
+  await env.submit('/reload');
+  assert.match(env.error(), /Couldn’t reload it: studio said no/);
+  assert.equal(env.field.value, '/reload');
+  assert.equal(env.streams().length, 1);
+});
+
 const sheetCss = readFileSync(new URL('../app.css', import.meta.url), 'utf8');
 test('icons are boxes, not text: a wrapper can never lift one off its centre', () => {
   // The pill and the strip wrap their icon in a span; an inline SVG there sits

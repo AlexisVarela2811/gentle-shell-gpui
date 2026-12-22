@@ -1455,6 +1455,16 @@ impl Server {
         }
     }
 
+    /// Whether `file` is the conversation session `id` has now, asked of its
+    /// agent while it is awake.
+    fn is_conversation_of(&self, id: &str, file: &str) -> bool {
+        self.remember_file(id);
+        let mut state = self.state.lock().unwrap();
+        state
+            .session(id)
+            .is_some_and(|session| session.session_file.as_deref() == Some(file))
+    }
+
     /// Ask about the agent's conversation and busy flags without changing
     /// or saving anything. Absent when there is no agent or no answer.
     fn read_agent_state(&self, id: &str) -> Option<AgentState> {
@@ -2465,7 +2475,16 @@ impl Server {
                 launch,
                 resume,
             } => {
-                choose(&launch, &resume)?;
+                // A client elsewhere (the phone's host) may start it again
+                // only as it is, with the conversation it already has.
+                let as_it_is = launch.is_none()
+                    && !local()
+                    && resume
+                        .as_deref()
+                        .is_some_and(|file| self.is_conversation_of(&session, file));
+                if !as_it_is {
+                    choose(&launch, &resume)?;
+                }
                 self.restart(&session, &cwd, launch, resume)
                     .map(|()| None)
                     .map_err(Refusal::from)

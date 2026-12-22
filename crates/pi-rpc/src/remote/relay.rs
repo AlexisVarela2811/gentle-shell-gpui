@@ -80,7 +80,9 @@
 //! - `{"type":"restart","session":"…","cwd":"…"}` (with `launch` and
 //!   `resume` as in `open`), to a server: stop the session's agent and start
 //!   it again, in `cwd`, under the same id. Attached clients get `detached`
-//!   and attach again for the new agent's snapshot.
+//!   and attach again for the new agent's snapshot. A client that is not on
+//!   the server's machine may send `resume` here only without `launch` and
+//!   with the conversation the session already has.
 //! - `{"type":"close","session":"…"}`: stop the session's agent; every
 //!   device attached to it gets `detached`. To a server whose `hello` says
 //!   `"closeUndo": true` ([`super::plain::closes_with_undo`]), with

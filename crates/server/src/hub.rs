@@ -808,7 +808,8 @@ impl Hub {
     /// Ask Gentle Shell's extension in `session` on `machine` one Desktop
     /// request, `method` with `params`: its answer (`ok`, `data`, `error`).
     /// The relay sends it as the session's `/gentle:desktop` prompt and the
-    /// widget record that answers it reaches only this attachment.
+    /// widget record that answers it reaches only this attachment. A switch of
+    /// conversation is refused while the session is busy ([`Self::idle`]).
     pub fn desktop(
         &self,
         machine: &str,
@@ -816,6 +817,9 @@ impl Hub {
         method: &str,
         params: Value,
     ) -> Result<Value, Failure> {
+        if method == "switch_session" {
+            self.idle(machine, session)?;
+        }
         let viewer = self.viewer(machine, session)?;
         let n = viewer.counter.fetch_add(1, Ordering::Relaxed) + 1;
         let (id, request) = (format!("web-{n}"), format!("web-desktop-{n}"));
@@ -898,6 +902,64 @@ impl Hub {
         }
         let name = link.name.lock().unwrap().clone();
         Err(Failure::Unreachable(format!("{name} is not reachable")))
+    }
+
+    /// `session` as `machine` last listed it, when it neither works nor waits
+    /// for an answer: what would take its agent's conversation away is refused
+    /// otherwise.
+    fn idle(&self, machine: &str, session: &str) -> Result<SessionInfo, Failure> {
+        let link = self.link(machine)?;
+        let seen = link.seen.lock().unwrap();
+        let listed = seen
+            .sessions
+            .iter()
+            .find(|listed| listed.id == session)
+            .ok_or_else(|| Failure::Refused("there is no such session".into()))?;
+        match listed.activity {
+            Some(Activity::Working | Activity::Waiting) => Err(busy()),
+            _ => Ok(listed.clone()),
+        }
+    }
+
+    /// Start idle `session`'s agent on `machine` again, in its folder and with
+    /// the conversation it has now; its server keeps how it was launched,
+    /// which the phone never says. Its viewers are told `detached` once the
+    /// new agent runs.
+    pub fn restart(&self, machine: &str, session: &str) -> Result<(), Failure> {
+        let listed = self.idle(machine, session)?;
+        // An attachment of its own: its snapshot names the conversation, and
+        // `detached` or `error` says how the restart went.
+        let watching = self.view(machine, session)?;
+        let state = &watching.snapshot["state"];
+        if state["isStreaming"] == true || state["isCompacting"] == true {
+            return Err(busy());
+        }
+        // Without them it would start another conversation, or elsewhere.
+        let (Some(cwd), Some(file)) = (listed.cwd.as_deref(), state["sessionFile"].as_str()) else {
+            return Err(Failure::Refused(
+                "its machine did not say its folder and conversation, so it was not restarted"
+                    .into(),
+            ));
+        };
+        let unanswered = || Failure::Unreachable("the machine did not answer".into());
+        watching
+            .viewer
+            .connection
+            .send(&wire::restart(session, cwd, None, Some(file)))
+            .map_err(|_| unanswered())?;
+        let until = Instant::now() + ANSWER_DEADLINE;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            let message = watching
+                .records
+                .recv_timeout(left)
+                .map_err(|_| unanswered())?;
+            match message["type"].as_str() {
+                Some("detached") => return Ok(()),
+                Some("error") => return Err(refusal(&message)),
+                _ => {}
+            }
+        }
     }
 
     /// Answer `session`'s question `id` on `machine` with `answer`'s
@@ -1046,6 +1108,12 @@ fn without_stop_stderr(mut message: Value) -> Value {
         fields.remove("stderr");
     }
     message
+}
+
+fn busy() -> Failure {
+    Failure::Refused(
+        "that session is working or waiting for an answer; try again once it finishes".into(),
+    )
 }
 
 /// The refusal in `reply`, an `error`.
