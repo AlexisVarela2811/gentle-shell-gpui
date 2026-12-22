@@ -2531,7 +2531,7 @@ dependencies = [
 
 [[package]]
 name = "gentle-core"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "markdown",
  "regex",
@@ -2542,7 +2542,7 @@ dependencies = [
 
 [[package]]
 name = "gentle-shell-gpui"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -2566,6 +2566,7 @@ dependencies = [
  "ignore",
  "image",
  "imagesize",
+ "libc",
  "lzma-rs",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -2592,6 +2593,7 @@ dependencies = [
  "ureq",
  "webkit2gtk",
  "webview2-com",
+ "wgpu",
  "windows 0.62.2",
  "wry",
  "x11rb",
@@ -2600,7 +2602,7 @@ dependencies = [
 
 [[package]]
 name = "gentle-shell-server"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -6507,7 +6509,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rpc"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "anyhow",
  "async-channel",

@@ -225,7 +225,10 @@
 //! - `{"type":"detached","session":"…","reason":"…"}`: on `detach`, when the
 //!   session closes or its backend stops, when a hibernated session wakes for
 //!   a client whose forwarder could not be started (it is let go of instead of
-//!   staying attached to nothing), and when the host stops.
+//!   staying attached to nothing), and when the host stops. When the backend
+//!   stopped, it may also carry `exitCode` (number, left out when unknown) and
+//!   `stderr` (the last lines it wrote to stderr, left out when empty and sent
+//!   only to clients that may run programs here).
 //! - `{"type":"exec_result","id":"…","code":0,"stdout":"…","stderr":"…","truncated":false}`:
 //!   how exec `id` ended ([`ExecOutput`]): its exit code (`null` when a
 //!   signal ended it) and what it printed, read as UTF-8 with invalid bytes
@@ -255,7 +258,9 @@
 //!   `{"type":"login_closed","id":"…"}` once it ended (closed, idle, or
 //!   it exited). Read with [`parse_login_reply`].
 //! - `{"type":"error","message":"…"}`, with the `session` and `id` of the
-//!   message it refuses when it has them; nothing changed.
+//!   message it refuses when it has them; nothing changed. An `attach`
+//!   refused because its backend stopped may also carry the same optional
+//!   `exitCode` and `stderr` as `detached`, with the same gating.
 //! - `{"type":"machines","host":true,"hostMoved":null,"machines":[…]}`:
 //!   a server's machine list while it is the host; not the host, an empty
 //!   list and, once it stepped down, where the host moved (`hostMoved`).
@@ -3189,6 +3194,9 @@ pub fn compact_len(value: &(impl serde::Serialize + ?Sized), limit: usize) -> Op
     Some(limit - budget.0)
 }
 
+/// The `error` reason a session record over [`super::LINE_LIMIT`] is sent as.
+pub const RECORD_TOO_LARGE: &str = "session record exceeds the relay line limit";
+
 /// Bound a server attachment's output before it reaches the shared socket.
 /// Only snapshots and successful history requests may lose older messages.
 pub fn bounded_session_message(mut message: Value, history: bool) -> Value {
@@ -3198,7 +3206,7 @@ pub fn bounded_session_message(mut message: Value, history: bool) -> Value {
     if history && retain_recent_messages(&mut message) {
         return message;
     }
-    error(&message, "session record exceeds the relay line limit")
+    error(&message, RECORD_TOO_LARGE)
 }
 
 fn retain_recent_messages(message: &mut Value) -> bool {
@@ -3265,6 +3273,29 @@ pub fn detached(session: &str, reason: &str) -> Value {
     json!({"type": "detached", "session": session, "reason": reason})
 }
 
+/// `detached` with what a stopped backend left: `exitCode` when known and
+/// `stderr` lines the client may see, each left out when absent. Older
+/// clients ignore both.
+pub fn detached_with_details(
+    session: &str,
+    reason: &str,
+    exit_code: Option<i32>,
+    stderr: &[String],
+) -> Value {
+    let mut message = detached(session, reason);
+    add_stop_details(&mut message, exit_code, stderr);
+    message
+}
+
+fn add_stop_details(message: &mut Value, exit_code: Option<i32>, stderr: &[String]) {
+    if let Some(code) = exit_code {
+        message["exitCode"] = json!(code);
+    }
+    if !stderr.is_empty() {
+        message["stderr"] = json!(stderr);
+    }
+}
+
 pub fn refused(reason: &str) -> Value {
     json!({"type": "refused", "reason": reason})
 }
@@ -3320,6 +3351,17 @@ pub fn answer_to(session: &str, id: &str, answer: &UiAnswer) -> Value {
 /// message's `session` and `id` when they are text. Bot requests carry only
 /// a request id, echoed only if valid.
 pub fn error(message: &Value, reason: &str) -> Value {
+    error_with_details(message, reason, None, &[])
+}
+
+/// [`error`] with the optional `exitCode` and `stderr` of a stopped backend,
+/// each left out when absent.
+pub fn error_with_details(
+    message: &Value,
+    reason: &str,
+    exit_code: Option<i32>,
+    stderr: &[String],
+) -> Value {
     let mut error = json!({"type": "error", "message": reason});
     if matches!(
         message["type"].as_str(),
@@ -3348,12 +3390,23 @@ pub fn error(message: &Value, reason: &str) -> Value {
             error[field] = text.clone();
         }
     }
+    add_stop_details(&mut error, exit_code, stderr);
     error
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_snapshot_whose_newest_message_is_over_the_line_limit_still_goes_out() {
+        let giant = json!({"role":"toolResult","content":"x".repeat(crate::remote::LINE_LIMIT)});
+        let messages = json!([{"role":"user","content":"hello"}, giant]);
+        let bounded = bounded_session_message(snapshot("s", messages, json!({}), vec![]), true);
+        assert_eq!(bounded["type"], "snapshot");
+        assert_eq!(bounded["messages"], json!([]));
+        assert_eq!(bounded["omittedMessages"], 2);
+    }
 
     #[test]
     fn hosting_carries_the_device_asking_and_the_tailnet_address() {

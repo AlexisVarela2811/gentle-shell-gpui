@@ -46,7 +46,22 @@
 * { box-sizing: border-box }
 /* The page never scrolls, bounces or pulls to refresh: only the lists inside do,
    so the bars and the composer stay put. The keyboard resizes the layout. */
-html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none }
+/* The page is as tall as the screen (100dvh, with 100% where dvh is unknown):
+   on the iOS home screen with a translucent status bar, 100% stops a status
+   bar's height short of the bottom (#1338). */
+html, body { margin: 0; height: 100%; height: 100dvh; overflow: hidden; overscroll-behavior: none }
+/* Installed WebKit can shrink dvh itself after a rotation. */
+html.ios-home, html.ios-home body { height: 100vh }
+/* iOS ignores resizes-content and dvh doesn't shrink for the keyboard, so it
+   scrolls the whole page up to show the composer and the header goes off the
+   top. While the keyboard is open the page is as tall as what's left above it
+   (--vvh, set by fitKeyboard), and the home indicator's gap goes, since the
+   keyboard covers it. */
+html.keyboard, html.keyboard body { height: var(--vvh) }
+html.keyboard .app { padding-bottom: 0 }
+/* Fixed backdrops do not inherit the resized body's height. */
+html.keyboard .sheet-back { bottom: auto; height: var(--vvh) }
+html.keyboard .sheet { max-height: 100%; padding-bottom: 0 }
 body {
   background: var(--panel);
   color: var(--fg);
@@ -72,9 +87,11 @@ code, pre, .mono { font-family: var(--mono) }
 .muted { color: var(--muted) }
 .eyebrow { font-size: var(--meta-size); font-weight: 700; letter-spacing: .09em; text-transform: uppercase; color: var(--muted) }
 
-/* Shell: one screen at a time, full height, inside the safe area. */
+/* Shell: one screen at a time, full height, inside the safe area.
+   Its height is the page's (100%), the same box html and body clip to, so
+   the page never cuts the composer off along its bottom edge (#1338). */
 .app {
-  height: 100dvh;
+  height: 100%;
   display: flex;
   flex-direction: column;
   padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
@@ -632,7 +649,7 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 @keyframes fade { from { opacity: 0 } }
 @keyframes rise { from { opacity: 0; transform: translateY(28px) } }
 .sheet-back.full { align-items: stretch }
-.sheet-back.full .sheet { max-height: none; height: 100dvh; border-radius: 0; border: 0 }
+.sheet-back.full .sheet { max-height: none; height: 100%; border-radius: 0; border: 0 }
 .sheet .grab { flex: none; display: block; width: 36px; height: 4px; margin: var(--gap) auto 0; border-radius: 2px; background: var(--line) }
 .sheet header { flex: none; display: flex; align-items: center; gap: var(--gap); padding: var(--gutter) var(--gap) 0 var(--section) }
 .sheet header h2 { flex: 1; font-size: var(--title-size); font-weight: 650; outline: 0 }

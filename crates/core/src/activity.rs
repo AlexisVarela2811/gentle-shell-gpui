@@ -142,7 +142,11 @@ impl ThreadItem {
 
 /// Gentle Agents forgets finished helpers once they are persisted, so the
 /// host keeps the last state it saw of any task the new document drops
-/// (the official desktop app does the same). Newest documents win per id.
+/// (the official desktop app does the same). A dropped task keeps the status
+/// it last had: the publisher never drops an active task's summary, so a
+/// running helper missing from a document is not evidence that it finished.
+/// The retention bound trims finished history only, never active tasks.
+/// Newest documents win per id.
 pub fn retain_finished(previous: Option<Activity>, next: Option<Activity>) -> Activity {
     const KEEP: usize = 50;
     let mut next = next.unwrap_or_default();
@@ -151,16 +155,19 @@ pub fn retain_finished(previous: Option<Activity>, next: Option<Activity>) -> Ac
             if next.tasks.iter().any(|t| t.summary.id == task.summary.id) {
                 continue;
             }
-            let mut task = task;
-            // A task that vanished while active finished without a final frame.
-            if task.summary.is_active() {
-                task.summary.status = "completed".into();
-                task.summary.ended_at = task.summary.ended_at.or(task.summary.last_activity_at);
-            }
             next.tasks.push(task);
         }
     }
-    next.tasks.truncate(KEEP);
+    // A dropped active task survives even past KEEP finished tasks, and
+    // more than KEEP active tasks are all kept.
+    let mut finished = 0;
+    next.tasks.retain(|task| {
+        if task.summary.is_active() {
+            return true;
+        }
+        finished += 1;
+        finished <= KEEP
+    });
     next
 }
 
@@ -391,17 +398,142 @@ mod tests {
     }
 
     #[test]
-    fn dropped_tasks_are_kept_as_finished() {
-        let first = parse(&[PAYLOAD.to_string()]);
+    fn dropped_tasks_keep_the_last_status_seen() {
+        let running = parse(&[PAYLOAD.to_string()]);
         let empty = parse(&[
             r#"{"schema":"gentle-agents.activity/v1","summary":{},"tasks":[]}"#.to_string(),
         ]);
-        let merged = retain_finished(first, empty);
+        // The publisher never drops an active summary, so a task that vanishes
+        // while running is still running: no final frame says otherwise.
+        let merged = retain_finished(running, empty.clone());
+        assert_eq!(merged.tasks.len(), 1);
+        assert_eq!(merged.tasks[0].summary.status, "running");
+        assert_eq!(merged.tasks[0].summary.ended_at, None);
+        // A cleared widget keeps history too, with the status it last had.
+        let cleared = retain_finished(Some(merged), None);
+        assert_eq!(cleared.tasks.len(), 1);
+        assert_eq!(cleared.tasks[0].summary.status, "running");
+        assert_eq!(cleared.tasks[0].summary.ended_at, None);
+
+        // A finished helper the publisher forgot once persisted stays finished.
+        let finished = parse(&[
+            r#"{"schema":"gentle-agents.activity/v1","summary":{"finished":1},"tasks":[{"summary":{"id":"t_done","agent":"explore","status":"completed","createdAt":1732000000000,"startedAt":1732000000100,"endedAt":1732000000400,"turns":1,"toolCalls":1}}]}"#.to_string(),
+        ]);
+        let merged = retain_finished(finished, empty);
         assert_eq!(merged.tasks.len(), 1);
         assert_eq!(merged.tasks[0].summary.status, "completed");
-        assert_eq!(merged.tasks[0].summary.ended_at, Some(1732000005000));
-        // A cleared widget keeps history too.
-        assert_eq!(retain_finished(Some(merged), None).tasks.len(), 1);
+        assert_eq!(merged.tasks[0].summary.ended_at, Some(1732000000400));
+    }
+
+    /// A helper first seen running, missed through an empty and an unparseable
+    /// document, and later reported completed with the same id: the newest
+    /// document wins, keeping its own `ended_at` instead of an invented one.
+    #[test]
+    fn a_completed_document_after_missed_ones_wins_with_its_ended_at() {
+        let running = parse(&[PAYLOAD.to_string()]);
+        let empty = parse(&[
+            r#"{"schema":"gentle-agents.activity/v1","summary":{},"tasks":[]}"#.to_string(),
+        ]);
+        let merged = retain_finished(running, empty);
+        let merged = retain_finished(Some(merged), parse(&["not json".to_string()]));
+        assert_eq!(merged.tasks.len(), 1);
+        assert_eq!(merged.tasks[0].summary.status, "running");
+
+        // The final document lists the same id as completed with its real
+        // endedAt (older than the last activity seen while running).
+        let completed = parse(&[
+            r#"{"schema":"gentle-agents.activity/v1","summary":{"finished":1},"tasks":[{"summary":{"id":"t_abc123","agent":"explore","status":"completed","createdAt":1732000000000,"startedAt":1732000000100,"endedAt":1732000004200,"lastActivityAt":1732000005000,"turns":2,"toolCalls":3}}]}"#.to_string(),
+        ]);
+        let merged = retain_finished(Some(merged), completed);
+        assert_eq!(merged.tasks.len(), 1);
+        assert_eq!(merged.tasks[0].summary.status, "completed");
+        assert_eq!(merged.tasks[0].summary.ended_at, Some(1732000004200));
+    }
+
+    /// The retention bound trims finished history only: a running helper the
+    /// newest document omits survives even when that document already lists
+    /// KEEP finished tasks, and active tasks are never evicted past KEEP.
+    #[test]
+    fn the_keep_bound_trims_only_finished_history() {
+        let running = parse(&[PAYLOAD.to_string()]);
+        let finished: Vec<serde_json::Value> = (0..50)
+            .map(|i| {
+                serde_json::json!({"summary": {
+                    "id": format!("t_done_{i}"),
+                    "agent": "explore",
+                    "status": "completed",
+                    "endedAt": 1732000000400u64
+                }})
+            })
+            .collect();
+        let next = parse(&[serde_json::json!({
+            "schema": SCHEMA,
+            "summary": {"finished": 50},
+            "tasks": finished,
+        })
+        .to_string()]);
+        let merged = retain_finished(running, next);
+        assert_eq!(merged.tasks.len(), 51);
+        let kept = merged
+            .tasks
+            .iter()
+            .find(|t| t.summary.id == "t_abc123")
+            .expect("a retained running task survives the bound");
+        assert_eq!(kept.summary.status, "running");
+        assert_eq!(
+            merged
+                .tasks
+                .iter()
+                .filter(|t| !t.summary.is_active())
+                .count(),
+            50
+        );
+
+        // More than KEEP active tasks are all kept too.
+        let running = parse(&[PAYLOAD.to_string()]);
+        let active: Vec<serde_json::Value> = (0..60)
+            .map(|i| {
+                serde_json::json!({"summary": {
+                    "id": format!("t_run_{i}"),
+                    "agent": "worker",
+                    "status": "running"
+                }})
+            })
+            .collect();
+        let next = parse(&[serde_json::json!({
+            "schema": SCHEMA,
+            "summary": {"running": 60},
+            "tasks": active,
+        })
+        .to_string()]);
+        let merged = retain_finished(running, next);
+        assert_eq!(merged.tasks.len(), 61);
+        assert!(merged.tasks.iter().all(|t| t.summary.status == "running"));
+    }
+
+    /// A widget frame that never arrived (dropped, cleared or unparseable)
+    /// loses nothing, and the next document that lists the helper again is
+    /// the newest word on it; a helper first seen there keeps its own status.
+    #[test]
+    fn a_missed_document_keeps_and_admits_running_tasks() {
+        let running = parse(&[PAYLOAD.to_string()]);
+        let missed = retain_finished(running, parse(&["not json".to_string()]));
+        assert_eq!(missed.tasks.len(), 1);
+        assert_eq!(missed.tasks[0].summary.status, "running");
+
+        let next = parse(&[
+            r#"{"schema":"gentle-agents.activity/v1","summary":{"running":2},"tasks":[{"summary":{"id":"t_abc123","agent":"explore","status":"running","createdAt":1732000000000,"startedAt":1732000000100,"turns":3,"toolCalls":4}},{"summary":{"id":"t_new","agent":"worker","status":"running"}}]}"#.to_string(),
+        ]);
+        let merged = retain_finished(Some(missed), next);
+        let status = |id: &str| {
+            merged
+                .tasks
+                .iter()
+                .find(|t| t.summary.id == id)
+                .map(|t| t.summary.status.clone())
+        };
+        assert_eq!(status("t_abc123"), Some("running".into()));
+        assert_eq!(status("t_new"), Some("running".into()));
     }
 
     #[test]

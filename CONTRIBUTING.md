@@ -55,7 +55,18 @@ People on the solvers list ([`.github/solvers.txt`](.github/solvers.txt)) merge 
 
 Otherwise the bot answers with what's missing; fix it and write `/solve` again. If you're not on the list, your review still counts: someone on it takes it from there.
 
-Only the repository owner edits the list, from **Actions → Solvers → Run workflow** (add or remove, and the login). It can't change in a pull request: a PR that touches `.github/solvers.txt` is closed automatically.
+Only the repository owner edits the list, from **Actions → Solvers → Run workflow** (add or remove, and the login): the workflow opens a PR with the change and merges it once CI is green. It can't change in any other pull request: a PR that touches `.github/solvers.txt` is closed automatically.
+
+### Running CI from a comment
+
+People on the solvers list also drive a PR's CI with a comment, without write access. Each command acts on the PR's current commit, and the bot answers with what it did:
+
+|Comment|What it does|
+|---|---|
+|`/ci`|Runs the whole CI again. A first-time contributor's run waiting for approval starts too, unless you wrote the PR or it touches sensitive paths: then a maintainer approves it after reading it.|
+|`/retest`|Runs again only the jobs that failed or were cancelled.|
+|`/ci-status`|Lists every check: failing, still running, passing, waiting for approval.|
+|`/ci-cancel`|Cancels the runs still queued or in progress.|
 
 ### For maintainers: where to look
 

@@ -6,6 +6,7 @@
 //! (`language::text`) and the panel finds the value by it, so a row is never
 //! matched by the words it is drawn with.
 
+use crate::digits::group_digits;
 use serde_json::Value;
 
 pub fn rows(data: &Value) -> Vec<(&'static str, String)> {
@@ -43,10 +44,106 @@ pub fn rows(data: &Value) -> Vec<(&'static str, String)> {
     rows
 }
 
+/// The rows whose value is a count of messages, calls or tokens.
+const COUNTS: [&str; 10] = [
+    "session.details.user_messages",
+    "session.details.assistant_messages",
+    "session.details.tool_calls",
+    "session.details.tool_results",
+    "session.details.total_messages",
+    "session.details.input_tokens",
+    "session.details.output_tokens",
+    "session.details.cache_read",
+    "session.details.cache_write",
+    "session.details.total_tokens",
+];
+
+const COST: &str = "session.details.reported_cost";
+
+/// A statistic's value as the panel draws it. A count, and the whole part of
+/// the cost, have their digits grouped in threes with `separator`, the mark
+/// the interface language groups digits with
+/// (`session.details.digit_group_separator`), so a long total reads at a
+/// glance; the cost keeps its decimals and the identifiers are drawn exactly
+/// as reported. Only the drawing changes: the row keeps the value Pi reported.
+pub fn display_value(key: &str, value: &str, separator: &str) -> String {
+    if COUNTS.contains(&key) {
+        return group_digits(value, separator);
+    }
+    if key == COST
+        && let Some(amount) = value.strip_prefix('$')
+    {
+        let (whole, decimals) = amount.split_at(amount.find('.').unwrap_or(amount.len()));
+        return format!("${}{decimals}", group_digits(whole, separator));
+    }
+    value.to_owned()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::rows;
+    use super::{display_value, rows};
     use serde_json::json;
+
+    /// A long count is read at a glance only with its digits grouped, in the
+    /// mark the interface language groups them with.
+    #[test]
+    fn groups_the_digits_of_a_count_with_the_language_mark() {
+        assert_eq!(
+            display_value("session.details.total_tokens", "49501383", ","),
+            "49,501,383"
+        );
+        assert_eq!(
+            display_value("session.details.total_tokens", "49501383", "\u{A0}"),
+            "49\u{A0}501\u{A0}383"
+        );
+        assert_eq!(
+            display_value("session.details.input_tokens", "1000", ","),
+            "1,000"
+        );
+        assert_eq!(
+            display_value("session.details.total_messages", "463", ","),
+            "463"
+        );
+        assert_eq!(display_value("session.details.tool_calls", "0", ","), "0");
+    }
+
+    /// The cost groups only its whole part and keeps its four decimals, so a
+    /// large amount reads at a glance and a small one is drawn as reported.
+    #[test]
+    fn groups_the_whole_part_of_the_cost() {
+        let key = "session.details.reported_cost";
+        assert_eq!(display_value(key, "$1234567.8901", ","), "$1,234,567.8901");
+        assert_eq!(
+            display_value(key, "$1234.5678", "\u{A0}"),
+            "$1\u{A0}234.5678"
+        );
+        assert_eq!(display_value(key, "$1000.0000", ","), "$1,000.0000");
+        assert_eq!(display_value(key, "$999.9999", ","), "$999.9999");
+        assert_eq!(display_value(key, "$23.1272", ","), "$23.1272");
+        assert_eq!(display_value(key, "$0.0000", ","), "$0.0000");
+    }
+
+    /// An identifier is drawn exactly as Pi reported it, digits and all.
+    #[test]
+    fn draws_identifiers_as_reported() {
+        assert_eq!(
+            display_value("session.details.session_id", "1234567", ","),
+            "1234567"
+        );
+    }
+
+    /// Every count row the panel draws is grouped, so no count in the card is
+    /// left raw beside a grouped one.
+    #[test]
+    fn groups_every_count_row() {
+        for (key, value) in rows(&json!({
+            "userMessages": 1000, "assistantMessages": 1000, "toolCalls": 1000,
+            "toolResults": 1000, "totalMessages": 1000, "tokens": {"input": 1000,
+                "output": 1000, "cacheRead": 1000, "cacheWrite": 1000, "total": 1000}
+        })) {
+            assert_eq!(display_value(key, &value, ","), "1,000", "{key}");
+        }
+    }
 
     #[test]
     fn distinguishes_missing_statistics_from_zero() {

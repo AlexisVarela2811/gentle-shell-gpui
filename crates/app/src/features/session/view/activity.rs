@@ -533,6 +533,7 @@ impl SessionView {
         };
         let weak = cx.entity().downgrade();
         let ids: Vec<String> = rows.iter().map(|row| row.0.clone()).collect();
+        let row_labels: Vec<SharedString> = rows.iter().map(|row| row.1.clone().into()).collect();
         let label: SharedString = tally.label().into();
         let shown = *open.read(cx);
         let set_open = {
@@ -583,11 +584,14 @@ impl SessionView {
                 // than tall over the conversation.
                 .wide(width, rems(200. / 16.))
                 .spanning()
-                .row_click(std::rc::Rc::new(move |ix, _, cx| {
-                    if let Some(id) = ids.get(ix) {
-                        let _ = weak.update(cx, |this, cx| this.show_job(id, cx));
-                    }
-                })),
+                .row_click(
+                    row_labels,
+                    std::rc::Rc::new(move |ix, _, cx| {
+                        if let Some(id) = ids.get(ix) {
+                            let _ = weak.update(cx, |this, cx| this.show_job(id, cx));
+                        }
+                    }),
+                ),
             move || {
                 rows.iter()
                     .map(|(id, label, status, color, elapsed)| {
@@ -713,8 +717,11 @@ impl SessionView {
         } else {
             match &self.activity.agents {
                 Some(activity) => (
-                    (activity.summary.running + activity.summary.waiting + activity.summary.queued)
-                        as usize,
+                    activity
+                        .tasks
+                        .iter()
+                        .filter(|task| task.summary.is_active())
+                        .count(),
                     activity
                         .tasks
                         .iter()
@@ -766,6 +773,7 @@ impl SessionView {
         let weak = cx.entity().downgrade();
         let open_agents = weak.clone();
         let ids: Vec<String> = rows.iter().map(|row| row.0.clone()).collect();
+        let row_labels: Vec<SharedString> = rows.iter().map(|row| row.1.clone().into()).collect();
         let active_unit = language::text(
             cx,
             if active == 1 {
@@ -792,13 +800,16 @@ impl SessionView {
                 },
             )
             .pill(format!("{total} {total_unit}"), ui::muted())
-            .row_click(std::rc::Rc::new(move |ix, _, cx| {
-                if let Some(id) = ids.get(ix).cloned() {
-                    let _ = weak.update(cx, |_, cx| {
-                        cx.emit(super::super::SessionEvent::OpenAgentActivity(id));
-                    });
-                }
-            }))
+            .row_click(
+                row_labels,
+                std::rc::Rc::new(move |ix, _, cx| {
+                    if let Some(id) = ids.get(ix).cloned() {
+                        let _ = weak.update(cx, |_, cx| {
+                            cx.emit(super::super::SessionEvent::OpenAgentActivity(id));
+                        });
+                    }
+                }),
+            )
             .footer_action(Box::new(move |_window, cx| {
                 h_flex()
                     .child(
@@ -908,6 +919,8 @@ impl SessionView {
             h_flex()
                 .id("review-changes")
                 .debug_selector(|| "review-changes".into())
+                .role(Role::Button)
+                .aria_label(tip.clone())
                 .flex_none()
                 // The box of an xsmall ghost button, as its neighbours.
                 .h_5()
@@ -930,7 +943,8 @@ impl SessionView {
                     cx.emit(crate::features::session::SessionEvent::OpenScreen(
                         gentle_core::commands::Screen::Changes,
                     ))
-                })),
+                }))
+                .test_support(),
         )
     }
 
@@ -1038,6 +1052,8 @@ fn render_memory_button(
     let tip = format!("{}\n{opens}", memory_status_text(&status, cx));
     h_flex()
         .id("engram-memory")
+        .role(Role::Button)
+        .aria_label(opens)
         .flex_none()
         // The box of an xsmall ghost button, as its neighbours.
         .h_5()
@@ -1062,6 +1078,7 @@ fn render_memory_button(
                 target.clone(),
             ))
         }))
+        .test_support()
 }
 
 /// An extra control at a chip card header's right side (where the count
@@ -1092,7 +1109,9 @@ pub(super) struct ChipPopoverOptions {
     pills: Vec<(SharedString, Hsla)>,
     action: Option<ChipHeaderAction>,
     footer_action: Option<ChipFooterAction>,
-    row_click: Option<ChipRowClick>,
+    /// Each clickable row's accessible name (its job label or helper name)
+    /// and what a click on it does.
+    row_click: Option<(Vec<SharedString>, ChipRowClick)>,
     mono: bool,
     /// The card's width and its list's height when not the default
     /// 360×380 (see [`ChipPopoverOptions::wide`]).
@@ -1187,9 +1206,10 @@ impl ChipPopoverOptions {
         self
     }
 
-    /// Rows that act on click (see [`ChipRowClick`]).
-    pub(super) fn row_click(mut self, click: ChipRowClick) -> Self {
-        self.row_click = Some(click);
+    /// Rows that act on click (see [`ChipRowClick`]), named by `labels`, one
+    /// per row in order.
+    pub(super) fn row_click(mut self, labels: Vec<SharedString>, click: ChipRowClick) -> Self {
+        self.row_click = Some((labels, click));
         self
     }
 
@@ -1368,14 +1388,14 @@ pub(super) fn chip_popover(
             let rows = body();
             // Rows that act on click take the keyboard too: ↑/↓ move a
             // highlight, Enter does what a click on it does.
-            let keys = row_click.as_ref().map(|click| {
+            let keys = row_click.as_ref().map(|(labels, click)| {
                 let keys =
                     ui::PopoverKeys::new(SharedString::from(format!("{id}-keys")), 0, window, cx);
-                (keys, click.clone())
+                (keys, labels, click.clone())
             });
-            let cursor = keys.as_ref().map(|(keys, _)| keys.cursor(cx));
+            let cursor = keys.as_ref().map(|(keys, _, _)| keys.cursor(cx));
             let scroll = match &keys {
-                Some((keys, _)) => keys.scroll(cx),
+                Some((keys, _, _)) => keys.scroll(cx),
                 None => window
                     .use_keyed_state(
                         SharedString::from(format!("{id}-popover-scroll")),
@@ -1394,12 +1414,15 @@ pub(super) fn chip_popover(
                 .track_scroll(&scroll)
                 .gap_1p5()
                 .children(rows.into_iter().enumerate().map(|(ix, row)| {
-                    let Some((keys, click)) = keys.as_ref() else {
+                    let Some((keys, labels, click)) = keys.as_ref() else {
                         return row;
                     };
                     let click = click.clone();
                     div()
                         .id((SharedString::from(format!("{id}-row")), ix))
+                        .role(Role::ListBoxOption)
+                        .aria_label(labels[ix].clone())
+                        .aria_selected(cursor == Some(ix))
                         .px_1()
                         .py_0p5()
                         .rounded(px(ui::ISLAND_ROW))
@@ -1411,10 +1434,11 @@ pub(super) fn chip_popover(
                             click(ix, window, cx);
                         }))
                         .child(row)
+                        .test_support()
                         .into_any_element()
                 }));
             let list = match keys {
-                Some((keys, click)) => keys.list(list, len, move |ix, state, window, cx| {
+                Some((keys, _, click)) => keys.list(list, len, move |ix, state, window, cx| {
                     state.dismiss(window, cx);
                     click(ix, window, cx);
                 }),
@@ -1524,7 +1548,92 @@ fn limit_label(window: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{limit_label, parse_rate_limit};
+    use super::{SessionView, limit_label, parse_rate_limit};
+    use gpui_kit::TestAppContext;
+    use serde_json::json;
+
+    /// A helper the widget dropped while running still counts as active in
+    /// the chip: the count comes from the tasks, as the rows and the Agents
+    /// panel already count (#1446).
+    #[gpui::test]
+    fn the_helpers_chip_counts_a_helper_retained_while_running(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let cwd = std::env::temp_dir();
+        let (view, cx) =
+            cx.add_window_view(|window, cx| SessionView::new(cwd, None, window, cx, false));
+        view.update(cx, |view, _| {
+            let doc = |tasks: serde_json::Value| {
+                gentle_core::activity::parse(&[json!({
+                    "schema": gentle_core::activity::SCHEMA,
+                    "summary": {},
+                    "tasks": tasks,
+                })
+                .to_string()])
+            };
+            let running = doc(json!([
+                {"summary": {"id": "t1", "agent": "worker", "status": "running"}}
+            ]));
+            // The next document no longer lists it and counts no active helper.
+            view.activity.agents = Some(gentle_core::activity::retain_finished(
+                running,
+                doc(json!([])),
+            ));
+        });
+        let (active, rows) = view.read_with(cx, |view, _| view.helper_rows());
+        assert_eq!(active, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].2, "running");
+    }
+
+    /// A helper retained while running stops counting as active once a later
+    /// document reports it completed with the same id: the chip returns to
+    /// `0/1`, keeping the row and its final status.
+    #[gpui::test]
+    fn the_helpers_chip_returns_to_zero_when_a_retained_helper_completes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let cwd = std::env::temp_dir();
+        let (view, cx) =
+            cx.add_window_view(|window, cx| SessionView::new(cwd, None, window, cx, false));
+        view.update(cx, |view, _| {
+            let doc = |summary: serde_json::Value, tasks: serde_json::Value| {
+                gentle_core::activity::parse(&[json!({
+                    "schema": gentle_core::activity::SCHEMA,
+                    "summary": summary,
+                    "tasks": tasks,
+                })
+                .to_string()])
+            };
+            let running = doc(
+                json!({"running": 1}),
+                json!([{"summary": {"id": "t1", "agent": "worker", "status": "running"}}]),
+            );
+            let missed = gentle_core::activity::retain_finished(running, doc(json!({}), json!([])));
+            let missed = gentle_core::activity::retain_finished(
+                Some(missed),
+                gentle_core::activity::parse(&["not json".to_string()]),
+            );
+            let completed = doc(
+                json!({"finished": 1}),
+                json!([{"summary": {
+                    "id": "t1",
+                    "agent": "worker",
+                    "status": "completed",
+                    "endedAt": 1732000004200u64
+                }}]),
+            );
+            view.activity.agents = Some(gentle_core::activity::retain_finished(
+                Some(missed),
+                completed,
+            ));
+        });
+        let (active, total, rows) = view.read_with(cx, |view, _| {
+            let (active, rows) = view.helper_rows();
+            (active, view.helper_total(), rows)
+        });
+        assert_eq!((active, total), (0, 1));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].2, "completed");
+    }
 
     #[test]
     fn rate_limit_warnings_parse() {

@@ -80,12 +80,15 @@ impl Workspace {
     /// which opens Configuration on Remote access.
     fn render_host_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let address = crate::features::remote::listening(cx)?;
+        let label = language::text(cx, "workspace.remote.host_chip");
         let tip: SharedString = language::text(cx, "workspace.remote.host_tip")
             .replace("{}", &address.to_string())
             .into();
         Some(
             div()
                 .id("remote-host-chip")
+                .role(Role::Button)
+                .aria_label(label.clone())
                 .debug_selector(|| "remote-host-chip".into())
                 .flex_none()
                 .cursor_pointer()
@@ -93,10 +96,8 @@ impl Workspace {
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, window, cx| this.open_remote_access(window, cx)))
-                .child(ui::chip(
-                    language::text(cx, "workspace.remote.host_chip"),
-                    ui::info(),
-                ))
+                .child(ui::chip(label, ui::info()))
+                .test_support()
                 .into_any_element(),
         )
     }
@@ -254,6 +255,16 @@ impl Render for Workspace {
         // Tabs opened since the last frame get their opening stamp.
         self.sync_tab_stamps();
         self.expire_tab_anchor();
+        // A workspace restored with no tabs has no pane to take the keyboard and
+        // never passes through `activate`, so the window is left with nothing
+        // focused: the leader's guide opens (it is a window-level interceptor)
+        // but every choice is dispatched along an empty focus path and dropped.
+        // Take the root handle here, once, until a pane or an overlay does — the
+        // same handle a switch into an empty workspace and a closed last tab
+        // already focus.
+        if self.tab().is_none() && window.focused(cx).is_none() {
+            self.focus.focus(window, cx);
+        }
         // Follow keyboard focus into panes (a terminal focused by its own click).
         let inside = self.tab().and_then(|tab| {
             // The native page can own the keyboard while GPUI remembers the previous handle.
@@ -736,6 +747,8 @@ impl Render for Workspace {
                                             d.child(
                                                 div()
                                                     .id("app-update-pill")
+                                                    .role(Role::Button)
+                                                    .aria_label(label.clone())
                                                     .cursor_pointer()
                                                     .hover(|s| s.opacity(0.8))
                                                     .tooltip(move |window, cx| {
@@ -747,7 +760,8 @@ impl Render for Workspace {
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.open_app_updates(window, cx)
                                                     }))
-                                                    .child(ui::chip(label, ui::accent())),
+                                                    .child(ui::chip(label, ui::accent()))
+                                                    .test_support(),
                                             )
                                         },
                                     )

@@ -459,6 +459,7 @@ impl SessionView {
         self.history.clear();
         self.awaiting_workspace_snapshot = false;
         self.reconnecting = false;
+        self.backend.stderr.clear();
         #[cfg(test)]
         if let Some(inert) = cx.try_global::<super::InertTestBackend>() {
             inert.0.set(inert.0.get() + 1);
