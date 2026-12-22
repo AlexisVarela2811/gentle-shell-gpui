@@ -6667,6 +6667,7 @@ fn a_long_paste_keeps_its_chip(cx: &mut TestAppContext) {
 /// A stand-in for `gentle-shell --mode rpc`: it appends every command it
 /// reads to the file named by its first argument and answers each with
 /// success; `get_messages` returns a conversation of one user message,
+/// `get_state` the contents of `state.json` beside that file (if any),
 /// `clear_queue` the contents of `queue.json` beside that file (if any), and
 /// `abort` fails while an `abort-fails` file is there.
 #[cfg(unix)]
@@ -6675,6 +6676,7 @@ const FAKE_BACKEND: &str = r#"while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   case "$line" in
     *'"type":"get_messages"'*) data='{"messages":[{"role":"user","content":"hello"}]}' ;;
+    *'"type":"get_state"'*) data=$(cat "${1%/*}/state.json" 2>/dev/null) || data='{}' ;;
     *'"type":"clear_queue"'*) data=$(cat "${1%/*}/queue.json" 2>/dev/null) || data='{}' ;;
     *'"type":"abort"'*) if [ -e "${1%/*}/abort-fails" ]; then
         printf '{"type":"response","id":"%s","success":false,"error":"abort failed"}\n' "$id"
@@ -6940,6 +6942,109 @@ fn user_texts(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Vec<Str
             })
             .collect()
     })
+}
+
+/// A model the app did not pick (an orchestrator fallback calling `setModel`)
+/// shows up only in the next assistant message: the tab re-reads `get_state`
+/// so the model chip follows the model that answered. A message from the
+/// current model asks for nothing.
+#[cfg(unix)]
+#[gpui::test]
+fn an_assistant_message_from_another_model_refreshes_the_model(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    let state_file = backend.dir.join("state.json");
+    let write_state = |provider: &str, id: &str, name: &str, level: &str| {
+        std::fs::write(
+            &state_file,
+            json!({
+                "model": {
+                    "provider": provider,
+                    "id": id,
+                    "name": name,
+                    "contextWindow": 400000,
+                    "reasoning": true,
+                    "input": ["text", "image"],
+                },
+                "thinkingLevel": level,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let get_states =
+        |n: usize| move |read: &[String]| read.iter().filter(|c| *c == "get_state").count() >= n;
+
+    write_state("openai-codex", "gpt-6.3-astra", "GPT-6.3 Astra", "low");
+    view.update(cx, |view, cx| view.refresh_state(cx));
+    backend.settle(&view, cx, get_states(1));
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.models.current.as_ref().map(|model| model.id.as_str()),
+            Some("gpt-6.3-astra")
+        );
+    });
+
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [pi_rpc::Incoming::Event(json!({
+                "type": "message_start",
+                "message": {
+                    "role": "assistant",
+                    "provider": "openai-codex",
+                    "model": "gpt-6.3-astra",
+                },
+            }))],
+            window,
+            cx,
+        );
+    });
+    view.update(cx, |view, cx| {
+        view.send_command(json!({"type": "set_thinking_level", "level": "low"}), cx);
+    });
+    backend.settle(&view, cx, get_states(2));
+    let read = backend.read();
+    assert_eq!(
+        read.iter().filter(|c| *c == "get_state").count(),
+        2,
+        "a message from the current model asked for nothing: {read:?}"
+    );
+
+    write_state("nan", "deepseek-v4-flash", "DeepSeek V4-Flash", "high");
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [pi_rpc::Incoming::Event(json!({
+                "type": "message_start",
+                "message": {
+                    "role": "assistant",
+                    "provider": "nan",
+                    "model": "deepseek-v4-flash",
+                },
+            }))],
+            window,
+            cx,
+        );
+    });
+    backend.settle(&view, cx, get_states(3));
+    let read = backend.read();
+    assert_eq!(
+        read.iter().filter(|c| *c == "get_state").count(),
+        3,
+        "the other model re-read the state once: {read:?}"
+    );
+    assert_eq!(
+        read.iter().filter(|c| *c == "get_messages").count(),
+        1,
+        "refreshing the model does not reload the conversation: {read:?}"
+    );
+    view.read_with(cx, |view, _| {
+        let model = view.models.current.as_ref().expect("the model was read");
+        assert_eq!(model.provider, "nan");
+        assert_eq!(model.id, "deepseek-v4-flash");
+        assert_eq!(model.name, "DeepSeek V4-Flash");
+        assert_eq!(view.models.thinking, "high");
+    });
+    backend.stop(&view, cx);
 }
 
 /// Changing the model or the thinking level (the Profiles screen) re-reads
