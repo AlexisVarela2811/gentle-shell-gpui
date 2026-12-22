@@ -663,6 +663,42 @@ fn a_remote_folder_keeps_its_own_path_format(cx: &mut TestAppContext) {
     assert_eq!(super::remote_path(&dir(&view, cx)), "C:/Users");
 }
 
+/// Picking, a folder chosen from its parent's listing is the one its own
+/// listing names, as Pick on the folder shown is: another machine lists a
+/// link as the folder it leads to, where its sessions say they run.
+#[gpui_kit::test]
+fn picking_a_link_on_another_machine_chooses_the_folder_it_lists(cx: &mut TestAppContext) {
+    init(cx);
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        ExplorerView::remote("box".into(), "box".into(), None, window, cx).picking()
+    });
+    cx.run_until_parked();
+    let picked = Rc::new(RefCell::new(Vec::new()));
+    let seen = picked.clone();
+    let _subscription = cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, event: &ExplorerEvent, _| {
+            if let ExplorerEvent::Pick(folder) = event {
+                seen.borrow_mut().push(folder.clone());
+            }
+        })
+    });
+    view.update_in(cx, |this, window, cx| {
+        let link = gentle_core::explorer::Entry {
+            name: "current".into(),
+            is_dir: true,
+        };
+        let listed = |dir: &str, entries| (PathBuf::from(dir), Ok((entries, HashSet::new())));
+        let (dir, read) = listed("/srv", vec![link]);
+        this.show(dir, read, None, window, cx);
+        this.open_agent(window, cx);
+        // The machine's answer to listing `/srv/current`.
+        let (dir, read) = listed("/srv/releases/7", Vec::new());
+        this.show(dir, read, None, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(*picked.borrow(), [PathBuf::from("/srv/releases/7")]);
+}
+
 /// Picking, a folder waiting on its own listing to be chosen isn't once the
 /// picker closes (Esc), nor once another folder is chosen first (Pick).
 #[gpui_kit::test]

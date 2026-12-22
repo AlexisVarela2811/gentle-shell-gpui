@@ -83,9 +83,9 @@ pub struct ExplorerView {
     remote: Option<RemoteMachine>,
     /// Opened to pick a folder: its main action chooses one.
     pick: bool,
-    /// A folder chosen while picking that the folder shown listed: it is
-    /// listed itself first, and chosen once that works.
-    pick_listed: Option<PathBuf>,
+    /// The listing on its way is of a folder chosen while picking, from its
+    /// parent's listing: the folder it lists is chosen once it works.
+    pick_listed: bool,
     /// The folder the filter names as an absolute path, which ↵ goes to.
     typed: Option<PathBuf>,
     /// The folder last asked for, as asked (`~` stays `~`): a typed path
@@ -210,7 +210,7 @@ impl ExplorerView {
             backend,
             remote,
             pick: false,
-            pick_listed: None,
+            pick_listed: false,
             typed: None,
             asked: None,
             keep_filter: false,
@@ -252,7 +252,7 @@ impl ExplorerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pick_listed = None;
+        self.pick_listed = false;
         self.listing = cx.spawn_in(window, async move |this, cx| {
             let (dir, select, read) = cx
                 .background_executor()
@@ -278,7 +278,7 @@ impl ExplorerView {
         cx: &mut Context<Self>,
     ) {
         self.asked = Some(PathBuf::from(&path));
-        self.pick_listed = None;
+        self.pick_listed = false;
         let Some(machine) = &self.remote else {
             return;
         };
@@ -364,9 +364,10 @@ impl ExplorerView {
             Ok((entries, repos)) => (entries, repos, None),
             Err(error) => (Vec::new(), HashSet::new(), Some(error.to_string())),
         };
-        // Chosen as asked for, now that it listed (empty too); one that
-        // didn't shows with its reason instead.
-        let picked = self.pick_listed.take().filter(|_| error.is_none());
+        // Chosen now that it listed (empty too), as its listing names it: a
+        // link on another machine is the folder it leads to. One that didn't
+        // list shows with its reason instead.
+        let picked = std::mem::take(&mut self.pick_listed) && error.is_none();
         if self.start.as_os_str().is_empty() {
             self.start = dir.clone();
         }
@@ -379,8 +380,8 @@ impl ExplorerView {
                 .update(cx, |state, cx| state.set_value("", window, cx));
         }
         self.refilter(select, window, cx);
-        if let Some(picked) = picked {
-            cx.emit(ExplorerEvent::Pick(picked));
+        if picked {
+            cx.emit(ExplorerEvent::Pick(self.dir.clone()));
         }
     }
 
@@ -546,7 +547,7 @@ impl ExplorerView {
     fn go_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Another machine's folder: the crumb before its own, `/` its only
         // separator (a backslash too in a Windows server's `C:\Users`) and its
-        // drive root (`C:/`) whole ([`remote_crumbs`]).
+        // drive (`C:/`) or share (`//server/share/`) whole ([`remote_crumbs`]).
         if self.remote.is_some() {
             let mut crumbs = remote_crumbs(&self.dir.to_string_lossy());
             let from = crumbs.pop().map(|crumb| crumb.label);
@@ -616,8 +617,8 @@ impl ExplorerView {
         } else {
             // Seen in another folder's listing, it isn't known to list
             // itself: it is listed first, and chosen once it does.
-            self.load(target.clone(), None, window, cx);
-            self.pick_listed = Some(target);
+            self.load(target, None, window, cx);
+            self.pick_listed = true;
         }
     }
 
@@ -630,14 +631,14 @@ impl ExplorerView {
     /// Choose `folder`: one still waiting on its own listing
     /// ([`Self::pick_listed`]) no longer is, so only this one is picked.
     fn choose(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
-        self.pick_listed = None;
+        self.pick_listed = false;
         cx.emit(ExplorerEvent::Pick(folder));
     }
 
     /// Close the explorer: a folder still waiting on its own listing to be
     /// chosen ([`Self::pick_listed`]) never is.
     fn close(&mut self, cx: &mut Context<Self>) {
-        self.pick_listed = None;
+        self.pick_listed = false;
         cx.emit(ExplorerEvent::Close);
     }
 
