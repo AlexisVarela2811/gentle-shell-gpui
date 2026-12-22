@@ -3896,6 +3896,7 @@ export function settingsScreen() {
   async function readWorn() {
     try {
       worn.list = (await request('api/machine-themes')).machines.map(({ id, name, theme }) => ({ id, name, theme: look.clean(theme) })).filter((m) => m.theme);
+      worn.error = '';
       // The one followed, as it is now.
       const followed = worn.list.find((m) => m.id === look.choice()?.id);
       if (followed) look.choose('machine', followed.theme, followed);
@@ -3904,6 +3905,8 @@ export function settingsScreen() {
     }
     drawLooks();
   }
+  const connected = () => new Set((state.machines || []).filter((m) => m.status === 'connected').map((m) => m.id));
+  let answering = connected();
   function machineRows(choice, row) {
     const away = (id) => (state.machines && state.machines.find((m) => m.id === id)?.status !== 'connected')
       || Boolean(worn.list && !worn.list.some((m) => m.id === id));
@@ -4022,7 +4025,12 @@ export function settingsScreen() {
   return {
     machines() {
       draw();
-      if (look) drawLooks();
+      if (!look) return;
+      drawLooks();
+      // One that connects now has its theme to say.
+      const before = answering;
+      answering = connected();
+      if ([...answering].some((id) => !before.has(id))) readWorn();
     },
     leave() {
       if (look) look.refreshed = null;

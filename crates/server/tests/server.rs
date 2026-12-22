@@ -7100,6 +7100,23 @@ fn phone_theme_presets_are_the_embedded_five_for_the_owner_only() {
         )
     );
     assert!(themes.iter().all(|theme| theme.get("scene").is_none()));
+    // What draws them, filled in.
+    let script = raw(
+        port,
+        &format!(
+            "GET /{}/scenes.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             Tailscale-User-Login: me@example.com\r\n\r\n",
+            web.prefix
+        ),
+    );
+    let (head, script) = script.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    assert!(
+        head.contains("Content-Type: text/javascript; charset=utf-8"),
+        "{head}"
+    );
+    assert!(script.contains("if (__name === \"rosefall\") {"));
+    assert!(!script.contains("/*{"), "a mark isn't filled in");
     assert_eq!(http(phone, "GET", "/api/themes", None, None).0, 403);
     let other = Some("other@example.com");
     assert_eq!(http(phone, "GET", "/api/themes", other, None).0, 403);
@@ -7249,7 +7266,19 @@ exec sh -c "$last"
     choose(&app, "Dracula");
     assert_eq!(of("app").1["name"], "Dracula", "the one it wears now");
     choose(&app, "Rosefall Pink");
-    assert_eq!(of("app").1["scene"]["name"], "rosefall");
+    let rosefall = &of("app").1["scene"];
+    assert_eq!(
+        (&rosefall["name"], &rosefall["speed"]),
+        (&json!("rosefall"), &json!(1.0))
+    );
+    // One too heavy for a phone comes held still, from there and in the list.
+    choose(&app, "Tube Amp");
+    let held = of("app").1;
+    assert_eq!(
+        (&held["scene"]["name"], &held["scene"]["speed"]),
+        (&json!("tube-amp"), &json!(0.0))
+    );
+    assert_eq!(get("/api/machine-themes").1["machines"][0]["theme"], held);
     assert_eq!(of("sly"), (200, plain));
     for none in ["bare", "old", "liar", "gone"] {
         let (status, answer) = of(none);

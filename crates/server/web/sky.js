@@ -141,13 +141,18 @@ function opacity(canvas, sky, { bg, muted }, most) {
   return share;
 }
 
+// Safari keeps a module's failed answer for its URL as long as the page is
+// open: each new try asks for another, which the server and sw.js read alike.
+const download = (failed) => import(failed ? `./scenes.js?${failed}` : './scenes.js');
+
 // Keeps #sky drawing what the theme `look` (index.html's `gentleTheme`) wears.
-export function drawSky(look, load = () => import('./scenes.js')) {
+export function drawSky(look, load = download) {
   const canvas = document.getElementById('sky');
   const ctx = canvas.getContext('2d');
   const themeColor = document.querySelector('meta[name="theme-color"]');
   const calm = matchMedia('(prefers-reduced-motion: reduce)');
-  let worn = ''; // the theme shown, as text
+  let worn = ''; // the theme shown, as text; empty while its scene couldn't be downloaded
+  let failed = 0; // downloads of the scenes that failed
   let run = null; // its scene, once loaded: `{api, theme, time, bar}`
   let due = 0; // the next frame asked of the browser
   let last = 0;
@@ -213,9 +218,16 @@ export function drawSky(look, load = () => import('./scenes.js')) {
     worn = next;
     stop();
     if (!theme?.scene) return;
+    let scene;
     try {
-      const { default: scene } = await load();
-      if (worn !== next) return; // another theme meanwhile
+      ({ default: scene } = await load(failed));
+    } catch {
+      failed += 1;
+      if (worn === next) worn = ''; // not downloaded: tried again when next shown
+      return;
+    }
+    if (worn !== next) return; // another theme meanwhile
+    try {
       const api = scene(theme.scene.name);
       if (!api) return;
       const { bg, fg, muted, petal, info, success, warning, error } = theme.vars;
@@ -231,7 +243,10 @@ export function drawSky(look, load = () => import('./scenes.js')) {
     wake();
   }
 
-  document.addEventListener('visibilitychange', wake);
+  document.addEventListener('visibilitychange', () => {
+    wake();
+    if (!worn && document.visibilityState === 'visible') show(look.worn());
+  });
   calm.addEventListener('change', wake);
   addEventListener('resize', wake);
   look.changed = show;

@@ -20,7 +20,7 @@ const themed = (name, more = {}) => ({ name, light: false, vars: VARS, scene: { 
 const COLORS = { name: 'Nord', light: false, vars: VARS };
 
 // A page whose canvas counts what is painted and whose frames run by hand.
-function page(t, theme, { reduced = false, visibilityState = 'visible', load = async () => scenes } = {}) {
+function page(t, theme, { reduced = false, visibilityState = 'visible', load = async () => scenes, ctx: drawn } = {}) {
   const env = { painted: 0, lit: 0, frames: new Map(), loads: 0 };
   let id = 0;
   let now = 0;
@@ -28,7 +28,7 @@ function page(t, theme, { reduced = false, visibilityState = 'visible', load = a
   const listen = (name, fn) => { (on[name] ||= []).push(fn); };
   // Once drawn over the sky, every pixel of the probe is `env.lit`.
   const probe = { getContext: () => new Proxy({}, { set: () => true, get: (_, key) => () => (key === 'getImageData' ? { data: new Uint8ClampedArray(32 * 64 * 4).fill(env.lit) } : { addColorStop() {} }) }) };
-  const ctx = new Proxy({}, {
+  const ctx = drawn ?? new Proxy({}, {
     get: (_, key) => (...args) => {
       if (key === 'clearRect') env.painted += 1;
       return String(key).startsWith('create') ? { addColorStop() {} } : args;
@@ -54,7 +54,7 @@ function page(t, theme, { reduced = false, visibilityState = 'visible', load = a
   });
   t.after(() => { for (const name of ['document', 'devicePixelRatio', 'matchMedia', 'addEventListener', 'requestAnimationFrame', 'cancelAnimationFrame']) delete globalThis[name]; });
   const look = { worn: () => theme, changed: null };
-  drawSky(look, () => { env.loads += 1; return load(); });
+  drawSky(look, (failed) => { env.loads += 1; return load(failed); });
   return Object.assign(env, {
     canvas, classes, look, still, meta,
     fire(name) { for (const fn of on[name] || []) fn(); },
@@ -213,9 +213,83 @@ test('a scene that throws, at once or later, is stopped and the page keeps its c
     env.run(500);
     assert.deepEqual([env.painted, env.frames.size, env.canvas.hidden, env.classes.size, env.meta.content], [good, 0, true, 0, VARS.bg]);
   }
-  const offline = page(t, themed('rosefall'), { load: async () => { throw new Error('offline'); } });
+});
+
+test('scenes that couldn’t be downloaded are asked for again with the same theme, or back in front', async (t) => {
+  for (const again of [(env) => env.look.changed(themed('rosefall')), (env) => { env.show('hidden'); env.show('visible'); }]) {
+    let online = false;
+    const tries = [];
+    const env = page(t, themed('rosefall'), { load: async (failed) => { tries.push(failed); if (!online) throw new Error('offline'); return scenes; } });
+    await settle();
+    env.run(200);
+    assert.deepEqual([env.loads, env.painted, env.frames.size, env.canvas.hidden, env.meta.content], [1, 0, 0, true, VARS.bg]);
+    again(env);
+    await settle();
+    assert.deepEqual([env.loads, env.canvas.hidden], [2, true], 'still offline');
+    online = true;
+    again(env);
+    await settle();
+    env.run(200);
+    assert.deepEqual([env.loads, env.frames.size, env.canvas.hidden], [3, 1, false]);
+    assert.ok(env.painted > 2);
+    again(env);
+    await settle();
+    assert.deepEqual(tries, [0, 1, 2], 'each from another URL, and once there, not again');
+  }
+  // One that throws isn't: it would again.
+  const broken = page(t, themed('rosefall'), { load: async () => ({ default: () => ({ setTheme() {}, frame() { throw new Error('boom'); } }) }) });
   await settle();
-  assert.deepEqual([offline.canvas.hidden, offline.frames.size], [true, 0]);
+  broken.run(100);
+  broken.look.changed(themed('rosefall'));
+  broken.show('hidden');
+  broken.show('visible');
+  await settle();
+  assert.deepEqual([broken.loads, broken.frames.size, broken.canvas.hidden], [1, 0, true]);
+});
+
+test('each kind of drawing command is painted as the app reads it (backdrop/mod.rs, `paint_run`)', async (t) => {
+  const round = (v) => (typeof v === 'number' ? Math.round(v * 1000) / 1000 + 0 : v);
+  let log = [];
+  const gradient = (...line) => {
+    const stops = [];
+    return { line: line.map(round), stops, addColorStop: (at, color) => stops.push(`${at} ${color}`) };
+  };
+  // Each call with its arguments, and what it paints with.
+  const style = { fill: ['fillStyle'], fillRect: ['fillStyle'], fillText: ['fillStyle', 'font'], stroke: ['strokeStyle', 'lineWidth'] };
+  const ctx = new Proxy({ createLinearGradient: gradient, createRadialGradient: gradient }, {
+    get: (own, key) => own[key] ?? ((...args) => {
+      if (key === 'clearRect') log = [];
+      else log.push([key, ...args.map(round), ...(style[key] ?? []).map((name) => own[name]?.line ? [own[name].line, ...own[name].stops] : own[name])]);
+    }),
+  });
+  const points = Float64Array.of(99, 99, 10, 10, 30, 10, 30, 50, NaN, 1, 0, 0, 40, 0, 40, 20, NaN, 0);
+  const paints = async (...command) => {
+    const out = Float64Array.from({ length: 10 }, (_, i) => command[i] ?? 0);
+    page(t, themed('petals'), { reduced: true, ctx, load: async () => ({ default: () => ({ setTheme() {}, frame: () => 1, out: () => out, points: () => points }) }) });
+    await settle();
+    return log;
+  };
+  const [from, to] = ['rgba(17,34,51,1)', 'rgba(68,85,102,0.25)'];
+  // rect: x, y, w, h, radius, color, alpha
+  assert.deepEqual(await paints(1, 10, 20, 30, 40, 5, 0x112233, 0.5), [['beginPath'], ['roundRect', 10, 20, 30, 40, 5], ['fill', 'rgba(17,34,51,0.5)']]);
+  // ellipse: x, y, rx, ry, color, alpha
+  assert.deepEqual(await paints(2, 10, 20, 3, 4, 0x112233, 0.5), [['beginPath'], ['ellipse', 10, 20, 3, 4, 0, 0, 6.283], ['fill', 'rgba(17,34,51,0.5)']]);
+  // glyph: x (center), y (middle), size, code point, color, alpha, bold
+  assert.deepEqual(await paints(3, 50, 60, 13, 0x2740, 0x112233, 0.5, 1), [['fillText', '❀', 50, 60, 'rgba(17,34,51,0.5)', 'bold 13px ui-monospace, monospace']]);
+  // glow: x, y, r, color, alpha
+  const [[...glow]] = await paints(4, 100, 110, 20, 0x112233, 0.5);
+  const [line, center, ...falloff] = glow.pop();
+  assert.deepEqual([glow, line, falloff.at(-1)], [['fillRect', 80, 90, 40, 40], [100, 110, 0, 100, 110, 20], '1 rgba(17,34,51,0)']);
+  // 28 discs over its center, each of the alpha × 0.085.
+  assert.equal(round(+/^0 rgba\(17,34,51,(.*)\)$/.exec(center)[1]), round(1 - (1 - 0.5 * 0.085) ** 28));
+  // gradient: x, y, w, h, angle, from, to, from alpha, to alpha
+  assert.deepEqual(await paints(5, 10, 20, 100, 50, 90, 0x112233, 0x445566, 1, 0.25), [['fillRect', 10, 20, 100, 50, [[10, 45, 110, 45], `0 ${from}`, `1 ${to}`]]]);
+  // line: x1, y1, x2, y2, width (at least 0.5), color, alpha
+  assert.deepEqual(await paints(6, 1, 2, 3, 4, 0.2, 0x112233, 0.5), [['beginPath'], ['moveTo', 1, 2], ['lineTo', 3, 4], ['stroke', 'rgba(17,34,51,0.5)', 0.5]]);
+  // path: start, count, stroke width, color, alpha
+  assert.deepEqual(await paints(7, 1, 4, 2, 0x112233, 0.5), [['beginPath'], ['moveTo', 10, 10], ['lineTo', 30, 10], ['lineTo', 30, 50], ['closePath'], ['stroke', 'rgba(17,34,51,0.5)', 2]]);
+  // path gradient: start, count, angle, from, to, from alpha, to alpha
+  assert.deepEqual(await paints(8, 5, 4, 180, 0x112233, 0x445566, 1, 0.25), [['beginPath'], ['moveTo', 0, 0], ['lineTo', 40, 0], ['lineTo', 40, 20], ['fill', [[20, 0, 20, 20], `0 ${from}`, `1 ${to}`]]]);
 });
 
 test('the scene is behind the page, out of the way of touch and of assistive technology', () => {

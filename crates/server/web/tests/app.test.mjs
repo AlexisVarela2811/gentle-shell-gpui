@@ -2940,6 +2940,22 @@ test('a machine that goes while Settings is open says so at once', async (t) => 
   assert.equal(noteOf(env.radios()[1]), 'Not available now. Last theme: Rosefall');
 });
 
+test('a machine that comes back while Settings is open is offered again, with its theme now', async (t) => {
+  const last = palette('Rosefall', '#2a1523');
+  let machines = [];
+  const env = await openSettings(t, { choice: beeChoice(last) }, { host: null, worn: () => answer({ machines }), machines: [studio([]), bee({ status: 'unreachable' })] });
+  const asked = () => env.calls.filter(([path]) => path === 'api/machine-themes').length;
+  machines = [{ id: BEE, name: 'bee', theme: palette('Aurora', '#070a14') }];
+  app.state.machines = [studio([]), bee()];
+  env.view.machines(app.state.machines);
+  await settle();
+  assert.equal(noteOf(env.radios()[1]), 'There now: Aurora');
+  assert.equal(env.look.bg(), '#070a14');
+  env.view.machines(app.state.machines);
+  await settle();
+  assert.equal(asked(), 2, 'asked again only when one comes back');
+});
+
 test('Settings names the theme the page wears now when a followed machine changes it', async (t) => {
   let theme = palette('Rosefall', '#2a1523');
   const env = await openSettings(t, { choice: beeChoice(theme) }, { host: () => answer(theme), worn: () => answer({ machines: [{ id: BEE, name: 'bee', theme }] }), machines: [studio([]), bee()] });

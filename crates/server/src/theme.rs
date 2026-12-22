@@ -146,7 +146,7 @@ const FIRST: &str = "Rosefall Pink";
 /// Scenes not offered: they paint the page 5 to 12 times over each frame, and
 /// take over twice a frame's 33 ms where a canvas is drawn without a GPU
 /// on a processor four times slower than a laptop's. A machine wearing one is
-/// followed all the same.
+/// followed all the same, its scene held still ([`vars_of`]).
 const TOO_HEAVY: [&str; 3] = ["heavy-rain-forest", "tube-amp", "egdev-pulso"];
 
 /// [`PRESETS`] as [`vars`] answers one, in their embedded colors: never the
@@ -194,6 +194,9 @@ fn vars_of(theme: &Theme) -> serde_json::Value {
     });
     if let Some(scene) = &theme.background {
         vars["scene"] = scene.data();
+        if TOO_HEAVY.contains(&scene.name()) {
+            vars["scene"]["speed"] = 0.0.into(); // one still picture
+        }
     }
     vars
 }
@@ -394,6 +397,11 @@ mod tests {
             json!({"scene": "koi-pond", "layers": [{"type": "shader", "shader": "stars"}]}),
         ] {
             assert_eq!(worn(colors_only.clone()), None, "{colors_only}");
+        }
+        // One too heavy for a phone is held still, whatever the theme says.
+        for name in TOO_HEAVY {
+            let held = worn(json!({"scene": name, "speed": 2})).unwrap();
+            assert_eq!((&held["name"], &held["speed"]), (&json!(name), &json!(0.0)));
         }
         // The person's own scene file replaces the shipped one in the app.
         std::fs::write(themes.join("koi-pond.js"), "SCENES.koi = {}").unwrap();
