@@ -155,6 +155,7 @@ impl Op {
     }
 
     /// How long the app may take to answer, in seconds.
+    /// Keep under [`PARKED_PAGE_IDLE`].
     pub fn timeout(&self) -> f64 {
         match self {
             Op::Pick { .. } => 300.,
@@ -173,6 +174,12 @@ pub fn ok(value: Value) -> Value {
 pub fn error(kind: &str, message: impl Into<String>) -> Value {
     json!({ "error": { "kind": kind, "message": message.into() } })
 }
+
+/// How long a page an agent drives stays running out of sight after its
+/// last operation. Past this its web process ends (it can grow to gigabytes)
+/// and the next operation starts the page again at its address. Longer than
+/// any operation's [`answer_within`], so no running operation loses its page.
+pub const PARKED_PAGE_IDLE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// How long to wait for the app's answer to `op` (JSON as sent): the op's
 /// own time plus a margin, or 35 s for one that doesn't parse.
@@ -625,6 +632,22 @@ mod tests {
 
     fn args(line: &str) -> Vec<String> {
         line.split(' ').map(str::to_string).collect()
+    }
+
+    /// A parked page is only ended between operations: the slowest answer
+    /// an agent can wait for (a `pick`, the longest `wait`) still finds it.
+    #[test]
+    fn a_parked_page_outlives_every_operation() {
+        for op in [
+            json!({"op": "pick", "tab": "1"}),
+            json!({"op": "wait", "tab": "1", "target": "#x", "timeout": 1e9}),
+            json!({"op": "open", "url": "http://localhost:3000/"}),
+            json!({"op": "goto", "tab": "1", "url": "http://localhost:3000/"}),
+            json!({"op": "snapshot", "tab": "1"}),
+        ] {
+            assert!(serde_json::from_value::<Op>(op.clone()).is_ok(), "{op}");
+            assert!(answer_within(&op) < PARKED_PAGE_IDLE, "{op}");
+        }
     }
 
     #[test]

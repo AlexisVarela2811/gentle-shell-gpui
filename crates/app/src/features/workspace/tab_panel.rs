@@ -197,6 +197,8 @@ impl Workspace {
     ) -> impl IntoElement {
         h_flex()
             .id(id)
+            .role(Role::Button)
+            .aria_label(label.clone())
             .flex_1()
             .min_w_0()
             .h(rems(34. / 16.))
@@ -214,6 +216,7 @@ impl Workspace {
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(Icon::new(icon).small())
             .child(div().min_w_0().truncate().child(label))
+            .test_support()
     }
 
     /// Pin, rename, move and close one tab of the shown workspace. Sidebar
@@ -1403,18 +1406,17 @@ pub(super) mod tests {
                 unsaved: None,
             }
         };
-        let (handle, _) = cx
-            .update(|cx| {
-                cx.set_global(PaneFactories {
-                    terminal: Some(Rc::new(terminal)),
-                    ..Default::default()
-                });
-                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                    let view = cx.new(|_| Invisible);
-                    cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
-                })
+        let opening = cx.update(|cx| {
+            cx.set_global(PaneFactories {
+                terminal: Some(Rc::new(terminal)),
+                ..Default::default()
+            });
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let view = cx.new(|_| Invisible);
+                cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
             })
-            .unwrap();
+        });
+        let (handle, _) = cx.foreground_executor().block_test(opening).unwrap();
         cx.update(|cx| {
             handle
                 .update(cx, |_, window, cx| {
@@ -1482,6 +1484,10 @@ pub(super) mod tests {
                         tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                         closed: Vec::new(),
                         recent_folders: Vec::new(),
+                        collapsed_project_groups: Vec::new(),
+                        project_group_styles: Vec::new(),
+                        group_logos: Default::default(),
+                        group_rename: None,
                         music: cx.new(|cx| Music::new(window, cx)),
                         devices: cx.new(DevicePanel::new),
                         focus: cx.focus_handle(),
@@ -1881,11 +1887,26 @@ pub(super) mod tests {
             assert_eq!(sel.space, 1);
             assert_eq!(sorted(ws.selected_tab_ids(1)), [5, 6]);
 
-            ws.move_workspace(0, 1, window, cx);
+            ws.drop_workspace_on_row(0, 1, window, cx);
             assert_eq!(ws.spaces[0].name, "C");
             assert_eq!(ws.current, 0);
             assert_eq!(ws.tab_selection.as_ref().unwrap().space, 0);
             assert_eq!(sorted(ws.selected_tab_ids(0)), [5, 6]);
+        });
+    }
+
+    #[gpui::test]
+    fn dropping_out_of_a_project_without_moving_keeps_the_selection(cx: &mut TestAppContext) {
+        let spaces = vec![space_with("A", &[1, 2]), space_with("B", &[3])];
+        with_workspace(cx, spaces, 0, |ws, window, cx| {
+            ws.spaces[0].project_group = Some("P".into());
+            ws.tab_selection = Some(selection(0, 1, &[1, 2]));
+            ws.drop_workspace_on_row(0, 1, window, cx);
+            let saved = ws.snapshot(cx);
+            assert_eq!(saved.workspaces[0].name, "A");
+            assert_eq!(saved.workspaces[0].project_group, None);
+            assert_eq!(saved.current, 0);
+            assert_eq!(sorted(ws.selected_tab_ids(0)), [1, 2]);
         });
     }
 

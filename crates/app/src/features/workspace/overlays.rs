@@ -87,11 +87,12 @@ impl Workspace {
         self.show_overlay(Overlay::Palette(view), subscription, window, cx);
     }
 
-    /// Every workspace as the switcher lists it, with what its agents do.
+    /// Every workspace as the switcher lists it, in the order the sidebar
+    /// draws them, with what its agents do.
     pub(super) fn workspace_rows(&self) -> Vec<WorkspaceRow> {
-        self.spaces
-            .iter()
-            .enumerate()
+        self.workspace_sidebar_order()
+            .into_iter()
+            .map(|index| (index, &self.spaces[index]))
             .map(|(index, space)| WorkspaceRow {
                 index,
                 name: space.name.clone(),
@@ -262,6 +263,7 @@ impl Workspace {
             PaletteAction::UnsplitTab => self.unsplit_tab(window, cx),
             PaletteAction::ClosePane => self.on_close_pane(&ClosePane, window, cx),
             PaletteAction::ReopenClosed => self.reopen_closed(window, cx),
+            PaletteAction::ContinueLastSession => self.continue_last_session(window, cx),
             PaletteAction::ToggleSidebar => self.request_sidebar(window, cx),
             PaletteAction::BrowseTabs => self.on_browse_tabs(&BrowseTabs, window, cx),
             PaletteAction::ToggleCompactSidebar => self.toggle_sidebar_compact(cx),
@@ -1008,15 +1010,23 @@ impl Workspace {
     /// Every conversation a tab of this window shows, in every workspace:
     /// built panes with their agent (a canvas keeps its floating agent's
     /// file), and the saved panes of tabs not built yet.
-    fn open_conversations(&self, cx: &App) -> Vec<OpenTab> {
+    pub(super) fn open_conversations(&self, cx: &App) -> Vec<OpenTab> {
         let mut open: Vec<OpenTab> = self
             .panes
             .values()
             .filter_map(|pane| match &pane.session {
-                Some(session) => session.read(cx).session_file().map(|file| OpenTab {
-                    file,
-                    session: Some(session.clone()),
-                }),
+                Some(session) => {
+                    let file = {
+                        let agent = session.read(cx);
+                        agent
+                            .session_file()
+                            .or_else(|| agent.launching_session().cloned())
+                    };
+                    file.map(|file| OpenTab {
+                        file,
+                        session: Some(session.clone()),
+                    })
+                }
                 None => pane.session_file.clone().map(|file| OpenTab {
                     file,
                     session: None,
@@ -1245,20 +1255,20 @@ impl Workspace {
                 }
                 SettingsEvent::ShellCommand(text) => {
                     let view = view.downgrade();
-                    let report = move |result: Result<(), String>, cx: &mut App| {
-                        let _ = view.update(cx, |view, cx| view.shell_done(result, cx));
-                    };
                     match this.active_session() {
                         Some(session) => session.update(cx, |session, cx| {
-                            session.run_extension_command(text.clone(), cx, report)
+                            let view = view.clone();
+                            session.run_extension_command(text.clone(), cx, move |result, _, cx| {
+                                let _ = view.update(cx, |view, cx| view.shell_done(result, cx));
+                            })
                         }),
-                        None => report(
-                            Err(language::text(
+                        None => {
+                            let result = Err(language::text(
                                 cx,
                                 "workspace.overlay.need_agent_tab_setting",
-                            )),
-                            cx,
-                        ),
+                            ));
+                            let _ = view.update(cx, |view, cx| view.shell_done(result, cx));
+                        }
                     }
                 }
             },
@@ -1614,6 +1624,36 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A tab still launching a resume (its pending session already taken,
+    /// its backend not up yet) counts its conversation as open, so Continue
+    /// last session and the Sessions screen's guards skip it.
+    #[gpui::test]
+    fn a_tab_launching_a_resume_counts_its_conversation_as_open(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("gs-launching-open-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let space = Space::new("A".into(), root.clone());
+        let folder = root.clone();
+        with_workspace(cx, vec![space], 0, move |ws, window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            let conversation = folder.join("conversation.jsonl");
+            let pane = ws.new_agent_pane(folder, None, None, false, window, cx);
+            let session = ws.panes[&pane].session.clone().unwrap();
+            let open = |ws: &Workspace, cx: &mut gpui_kit::Context<Workspace>| {
+                ws.open_conversations(cx)
+                    .into_iter()
+                    .map(|tab| tab.file)
+                    .collect::<Vec<_>>()
+            };
+            assert!(open(ws, cx).is_empty(), "a fresh tab shows no conversation");
+            session.update(cx, |s, _| s.launching_for_test(conversation.clone()));
+            assert_eq!(session.read(cx).session_file(), None);
+            assert_eq!(open(ws, cx), [conversation]);
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// A screen over the workspace takes the keyboard from the pane beneath
     /// it, so Esc reaches the workspace's CloseOverlay and never an agent's
     /// Abort (or a terminal); closing it gives the keyboard back to the pane.
@@ -1708,19 +1748,18 @@ mod tests {
             )]);
         });
         let shown = Rc::new(Cell::new(true));
-        let (window, screen) = cx
-            .update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                    let workspace = workspace.clone();
-                    let shown = shown.clone();
-                    cx.new(move |cx| FieldProbe {
-                        workspace,
-                        field: cx.focus_handle(),
-                        shown,
-                    })
+        let opening = cx.update(|cx| {
+            let workspace = workspace.clone();
+            let shown = shown.clone();
+            gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {
+                cx.new(move |cx| FieldProbe {
+                    workspace,
+                    field: cx.focus_handle(),
+                    shown,
                 })
             })
-            .unwrap();
+        });
+        let (window, screen) = cx.foreground_executor().block_test(opening).unwrap();
         let mut cx = VisualTestContext::from_window(window, cx);
         let field = cx.update(|_, cx| screen.read(cx).field.clone());
         // The workspace's own listener, as the app registers it in

@@ -85,7 +85,7 @@ impl ProfilesView {
                 )
             }
             Confirm::MakeDefault(plan) => {
-                let target = plan.name.clone();
+                let confirmed_plan = plan.clone();
                 (
                     plan.title.clone(),
                     plan.lines.clone(),
@@ -105,7 +105,7 @@ impl ProfilesView {
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.confirm = None;
-                                this.make_default(target.clone(), cx);
+                                this.make_default(confirmed_plan.clone(), cx);
                             }))
                             .into_any_element(),
                     ],

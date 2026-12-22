@@ -575,15 +575,29 @@ pub fn contextual_override_warning(entry: &Binding, globals: &[String]) -> Optio
 /// the same action, or keys nothing else binds there.
 pub fn replaced_warning(entry: &Binding, bound: &[DefaultKey]) -> Option<Issue> {
     let action = entry.action.as_deref()?;
-    let replaced = describe_bound(bound.iter().filter(|b| {
-        b.action != action
-            && same_keys(&b.keys, &entry.keys)
-            && (entry.context.is_none() || b.context == entry.context)
-    }));
+    let replaced = describe_bound(
+        bound
+            .iter()
+            .filter(|b| b.action != action && takes(entry, b)),
+    );
     (!replaced.is_empty()).then(|| Issue {
         index: Some(entry.index),
         message: format!("\"{}\" now runs {action} instead of {replaced}", entry.keys),
     })
+}
+
+/// Applies one user binding to `bound`: drops every entry whose keys it takes
+/// over (including an unbind, `"action": null`), and records the new binding
+/// when it runs an action.
+pub fn apply_binding(bound: &mut Vec<DefaultKey>, entry: &Binding) {
+    bound.retain(|b| !takes(entry, b));
+    if let Some(action) = &entry.action {
+        bound.push(DefaultKey {
+            keys: entry.keys.clone(),
+            action: action.clone(),
+            context: entry.context.clone(),
+        });
+    }
 }
 
 /// The notice for a leader that is also a key of its own somewhere (text
@@ -1775,6 +1789,64 @@ mod tests {
         assert_eq!(
             warn(b(6, "ctrl-space q", Some("gentle::NewTab"), None)),
             None
+        );
+    }
+
+    /// Unbinding a default with `"action": null` clears it from the active set
+    /// so a later binding on those keys is not reported as a replacement,
+    /// while a second user binding on the same keys still warns.
+    #[test]
+    fn apply_binding_clears_unbound_defaults_and_tracks_user_collisions() {
+        let mut active = vec![
+            key("ctrl-shift-d", "gentle::TilePane", None),
+            key("ctrl-n", "gentle::NewTab", Some("GentleSession")),
+            key("ctrl-n", "terminal::Next", Some("Terminal")),
+            key("ctrl-t", "gentle::NewTab", None),
+        ];
+
+        // Global unbind frees ctrl-shift-d; reassigning it produces no warning.
+        let unbind_d = b(0, "ctrl-shift-d", None, None);
+        assert_eq!(replaced_warning(&unbind_d, &active), None);
+        apply_binding(&mut active, &unbind_d);
+
+        let rebind_d = b(1, "ctrl-shift-d", Some("gentle::NewTab"), None);
+        assert_eq!(replaced_warning(&rebind_d, &active), None);
+        apply_binding(&mut active, &rebind_d);
+
+        // Contextual unbind frees only GentleSession; Terminal still warns if taken globally.
+        let unbind_n_session = b(2, "ctrl-n", None, Some("GentleSession"));
+        apply_binding(&mut active, &unbind_n_session);
+        let rebind_n_global = b(3, "ctrl-n", Some("gentle::NewAgentPane"), None);
+        assert_eq!(
+            replaced_warning(&rebind_n_global, &active).map(|i| i.describe()),
+            Some(
+                "keymap.json bindings[3]: \"ctrl-n\" now runs gentle::NewAgentPane instead of terminal::Next (in Terminal)"
+                    .to_string()
+            )
+        );
+        // Unbinding Terminal too leaves ctrl-n completely free.
+        apply_binding(&mut active, &b(4, "ctrl-n", None, Some("Terminal")));
+        assert_eq!(replaced_warning(&rebind_n_global, &active), None);
+
+        // A contextual unbind does not clear a global default.
+        apply_binding(&mut active, &b(5, "ctrl-t", None, Some("GentleSession")));
+        let rebind_t = b(6, "ctrl-t", Some("gentle::NewTerminalPane"), None);
+        assert_eq!(
+            replaced_warning(&rebind_t, &active).map(|i| i.describe()),
+            Some(
+                "keymap.json bindings[6]: \"ctrl-t\" now runs gentle::NewTerminalPane instead of gentle::NewTab"
+                    .to_string()
+            )
+        );
+
+        // A second user binding on ctrl-shift-d warns about replacing the first user binding.
+        let collide_d = b(7, "ctrl-shift-d", Some("gentle::ClosePane"), None);
+        assert_eq!(
+            replaced_warning(&collide_d, &active).map(|i| i.describe()),
+            Some(
+                "keymap.json bindings[7]: \"ctrl-shift-d\" now runs gentle::ClosePane instead of gentle::NewTab"
+                    .to_string()
+            )
         );
     }
 

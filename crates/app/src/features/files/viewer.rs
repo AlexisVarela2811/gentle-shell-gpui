@@ -1431,6 +1431,7 @@ impl FileView {
                 let view = cx.entity().downgrade();
                 d.child(ui::adaptive_segmented(
                     "file-view-mode",
+                    language::text(cx, "files.viewer.view_mode"),
                     &MdMode::LABELS,
                     Some(mode.index()),
                     !full_mode,
@@ -1445,6 +1446,7 @@ impl FileView {
                 let view = cx.entity().downgrade();
                 d.child(ui::adaptive_segmented(
                     "file-view-diff-mode",
+                    language::text(cx, "files.viewer.diff_layout"),
                     &DIFF_LABELS,
                     DIFF_MODES.iter().position(|m| *m == current),
                     !full_mode,
@@ -1480,7 +1482,7 @@ impl FileView {
                         .ghost()
                         .xsmall()
                         .icon(Icon::new(IconName::Save))
-                        .tooltip(ui::with_action_keys(&save_label, &Save, Some(CONTEXT), cx))
+                        .action_tooltip(save_label.clone(), &Save, Some(CONTEXT), cx)
                         .loading(saving)
                         .disabled(!dirty || saving)
                         .on_click(cx.listener(|this, _, window, cx| this.save(&Save, window, cx))),
@@ -2425,13 +2427,14 @@ fn pathspec(root: &Folder, abs: &Path, rel: &str) -> String {
     }
 }
 
-/// git's output for `args` in `root`, `None` when git failed; on another
-/// machine, the notice for why it couldn't be read there.
+/// git's output for `args` in `root`, `None` when git failed; the notice
+/// for why it couldn't be read when it was stopped or, on another machine,
+/// couldn't be read there.
 fn read(root: &Folder, args: &[&str]) -> Result<Option<String>, Notice> {
     git::read(root, args).map_err(unread)
 }
 
-/// Why a read on another machine shows nothing, as the pane says it.
+/// Why a read shows nothing, as the pane says it.
 fn unread(why: git::Unread) -> Notice {
     match why {
         git::Unread::Cut => Notice::new(
@@ -2439,10 +2442,25 @@ fn unread(why: git::Unread) -> Notice {
             "files.viewer.notice.too_large_diff",
             Detail::Key("files.viewer.notice.cut_on_machine"),
         ),
+        git::Unread::TooSlow => Notice::new(
+            IconName::CircleAlert,
+            "files.viewer.notice.diff_unreadable",
+            Detail::Key("files.viewer.notice.too_slow"),
+        ),
         git::Unread::Machine(why) => Notice::new(
             IconName::CircleAlert,
             "files.viewer.notice.diff_unreadable",
             Detail::Text(why),
+        ),
+        // Over the read cap, which is the patch's hard limit: refused as
+        // a patch over it is.
+        git::Unread::TooLarge(size) => Notice::too_large(
+            "files.viewer.notice.too_large_diff",
+            "files.viewer.notice.over_diff_before",
+            "files.viewer.notice.over_diff_after",
+            size,
+            preview::PATCH,
+            Fit::Refuse,
         ),
     }
 }

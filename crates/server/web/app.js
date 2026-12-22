@@ -761,11 +761,13 @@ function textOf(content) {
 }
 
 // A message's or tool result's images, as the desktop shows them: a PNG,
-// JPEG, WebP or GIF with its base64 data; any other kind is left out.
+// JPEG, WebP or GIF with its base64 data, or with the reference the server
+// sent a large one by instead (fetched when shown); any other kind is left out.
 function imagesOf(content) {
+  const present = (v) => typeof v === 'string' && v;
   return (Array.isArray(content) ? content : [])
-    .filter((b) => b?.type === 'image' && IMAGE_TYPES.has(b.mimeType) && typeof b.data === 'string' && b.data)
-    .map((b) => ({ mimeType: b.mimeType, data: b.data }));
+    .filter((b) => b?.type === 'image' && IMAGE_TYPES.has(b.mimeType) && (present(b.data) || present(b.ref)))
+    .map((b) => (present(b.data) ? { mimeType: b.mimeType, data: b.data } : { mimeType: b.mimeType, ref: b.ref }));
 }
 
 function blocksOf(content) {
@@ -931,7 +933,7 @@ function toolDetail(item) {
 
 // Collapsed to one line; a tap shows the arguments and output until tapped
 // again. `expanded` holds the open calls' ids, so re-renders keep them open.
-function toolRow(item, expanded, reveal) {
+function toolRow(item, expanded, reveal, fetchImage) {
   const { name, subject, result } = toolLine(item);
   const key = item.id;
   const detail = h('div', { class: 'tool-detail', id: `tool-${key}` });
@@ -956,21 +958,39 @@ function toolRow(item, expanded, reveal) {
     detail.hidden = !open;
     detail.replaceChildren(...(open ? toolDetail(item) : []));
   }
-  const row = h('div', { class: `tool ${item.status}` }, button, imageStrip(item.images), detail);
+  const row = h('div', { class: `tool ${item.status}` }, button, imageStrip(item.images, fetchImage), detail);
   show(expanded.has(key));
   return row;
 }
 
 // Thumbnails of a message's or a tool's images; a tap shows one full size.
-function imageStrip(images) {
+// One sent by reference is fetched with `fetchImage` once (every draw waits
+// on the same fetch) and kept on the image.
+function imageStrip(images, fetchImage) {
   if (!images?.length) return null;
   return h('ul', { class: 'shots', 'aria-label': 'Images' }, images.map((img, i) => {
-    const src = `data:${img.mimeType};base64,${img.data}`;
     const name = `Image ${i + 1}`;
+    const thumb = h('img', { alt: name });
+    const show = () => thumb.setAttribute('src', `data:${img.mimeType};base64,${img.data}`);
+    if (img.data) show();
+    else if (img.ref && fetchImage) {
+      img.fetching ??= fetchImage(img.ref).then((got) => {
+        if (typeof got?.data === 'string') img.data = got.data;
+      }, () => {});
+      img.fetching.then(() => { if (img.data) show(); });
+    }
+    // Opened while it is still fetched, the full-size image fills in once
+    // it arrives.
+    const open = () => {
+      const full = h('img', { class: 'shot-full', src: thumb.getAttribute('src') || '', alt: name });
+      if (!img.data && img.fetching) {
+        img.fetching.then(() => { if (img.data) full.setAttribute('src', `data:${img.mimeType};base64,${img.data}`); });
+      }
+      openSheet(name, full, { full: true });
+    };
     return h('li', {}, h('button', {
-      class: 'shot', type: 'button', 'aria-label': `Open image ${i + 1}`,
-      onclick: () => openSheet(name, h('img', { class: 'shot-full', src, alt: name }), { full: true }),
-    }, h('img', { src, alt: name })));
+      class: 'shot', type: 'button', 'aria-label': `Open image ${i + 1}`, onclick: open,
+    }, thumb));
   }));
 }
 
@@ -1072,7 +1092,7 @@ export function todoProgress(tasks) {
 export function renderItem(item, expanded = new Set(), ctx = {}) {
   switch (item.kind) {
     case 'user':
-      return h('div', { class: 'prompt' }, h('div', { class: 'prompt-body' }, h('span', {}, item.text), imageStrip(item.images)));
+      return h('div', { class: 'prompt' }, h('div', { class: 'prompt-body' }, h('span', {}, item.text), imageStrip(item.images, ctx.fetchImage)));
     case 'assistant': {
       const text = item.blocks.filter((b) => b.type === 'text').map((b) => b.text).join('\n\n').trim();
       if (!text && !item.error) return h('span', { hidden: true });
@@ -1085,9 +1105,9 @@ export function renderItem(item, expanded = new Set(), ctx = {}) {
         const { snap } = ctx.surfaces.get(item.surface);
         return h('div', { class: 'genui' }, surface(snap, ctx.surfaceCtx?.(snap) || {}));
       }
-      return toolRow(item, expanded, ctx.reveal);
+      return toolRow(item, expanded, ctx.reveal, ctx.fetchImage);
     case 'shell':
-      return toolRow(item, expanded, ctx.reveal);
+      return toolRow(item, expanded, ctx.reveal, ctx.fetchImage);
     case 'custom':
       return customRow(item, expanded, ctx.reveal);
     case 'notice':
@@ -1455,6 +1475,7 @@ export function conversation(machineId, sessionId) {
   const rctx = {
     get surfaces() { return c.surfaces; },
     reveal,
+    fetchImage: async (ref) => (await command({ type: 'get_image', ref }))?.data,
     surfaceCtx: (snap) => ({
       ui,
       send: (changes, summary, spec) => command({ type: 'prompt', message: eventMessage(snap, changes, summary, spec) }),
@@ -1516,8 +1537,51 @@ export function conversation(machineId, sessionId) {
     h('main', {}, tx, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
   );
   tx.append(h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading the conversation…'));
+  // Where the reader left the transcript: at its end (c.stick) or `gap` px
+  // above it, measured while it was `height` px tall.
+  let gap = 0;
+  let height = 0;
+  let seen = 0; // its content's height when gap was last measured
+  let pending = false; // gap was kept while the box was too tall to show it
+  let resizedAt = -Infinity; // when the transcript's box last changed size
+  let touchedAt = -Infinity; // when the reader last put a finger, wheel or key on it, or lifted it
+  let dragging = false; // a finger or pointer is on it right now
+  const fromEnd = () => tx.scrollHeight - tx.scrollTop - tx.clientHeight;
+  // scrollHeight is never below the box, so it is the content's height only
+  // while the content is taller. While it all fits, there is no position to
+  // measure: keep the last one.
+  const scrolls = () => tx.scrollHeight > tx.clientHeight;
+  const measure = () => {
+    pending = !scrolls();
+    if (pending) return;
+    gap = fromEnd();
+    seen = tx.scrollHeight;
+  };
+  // What was appended since the content was last measured went below the
+  // reader: lines that arrived while it all fitted were not seen.
+  const grown = () => {
+    gap += Math.max(0, tx.scrollHeight - seen);
+    seen = tx.scrollHeight;
+    // Still kept while the box is too tall to scroll back to it.
+    pending = gap > tx.scrollHeight - tx.clientHeight;
+  };
+  // New lines below the reader. If the box changed size in the same frame, or
+  // the place was kept while it all fitted, fromEnd() is not where the reader
+  // is: add what was appended instead.
   const follow = () => {
     if (c.stick) tx.scrollTop = tx.scrollHeight;
+    else if (scrolls() && (pending || tx.clientHeight !== height)) grown();
+    else if (tx.clientHeight === height) measure();
+    else pending = true;
+  };
+  // Back where the reader was after the box changed size: at the end, or as
+  // far above it as before.
+  const hold = () => {
+    height = tx.clientHeight;
+    if (!scrolls()) pending = true;
+    else if (c.stick) seen = tx.scrollHeight;
+    else grown();
+    tx.scrollTop = c.stick ? tx.scrollHeight : tx.scrollHeight - tx.clientHeight - gap;
   };
   function reveal(first, last = first) {
     const viewport = tx.getBoundingClientRect();
@@ -1527,14 +1591,64 @@ export function conversation(machineId, sessionId) {
       ? top - viewport.top : Math.max(0, bottom - viewport.bottom);
     if (!delta) return;
     tx.scrollTop += delta;
-    c.stick = tx.scrollHeight - tx.scrollTop - tx.clientHeight < 80;
+    measure();
+    c.stick = gap < 80;
   }
-  tx.addEventListener('scroll', () => {
-    c.stick = tx.scrollHeight - tx.scrollTop - tx.clientHeight < 80;
+  // A scroll the reader made moves the stick; one the resize made does not:
+  // while the keyboard slides, iOS clamps and resets the transcript's scroll
+  // (to its very start, #1338), and reading that as the reader scrolling up
+  // would stop it following its end. Such a scroll puts the transcript back.
+  // A drag that began before the resize is still the reader's, and so is the
+  // momentum after the finger lifts (touchedAt moves to the lift). A finger's
+  // drag lasts from touchstart to touchend: the browser cancels its pointer
+  // (pointercancel) as soon as the native pan takes over, with the finger still
+  // down, so pointer events only track a mouse or a pen.
+  // A mouse can leave the transcript before release. Listen in capture phase
+  // rather than capturing the pointer, which would retarget clicks on links.
+  let dragPointer = null;
+  const release = (e) => {
+    if (dragPointer === null || e.pointerId !== dragPointer) return;
+    dragPointer = null;
+    dragging = false;
+    touchedAt = Date.now();
+  };
+  document.addEventListener('pointerup', release, true);
+  document.addEventListener('pointercancel', release, true);
+  for (const name of ['touchstart', 'wheel', 'pointerdown', 'keydown', 'touchend', 'touchcancel']) {
+    const down = name === 'touchstart' || name === 'pointerdown';
+    const up = name.endsWith('end') || name.endsWith('up') || name.endsWith('cancel');
+    const pointer = name.startsWith('pointer');
+    tx.addEventListener(name, (e) => {
+      touchedAt = Date.now();
+      if (pointer && e?.pointerType === 'touch') return;
+      if (down) {
+        dragging = true;
+        dragPointer = pointer ? e.pointerId : null;
+      } else if (up) dragging = false;
+    }, { passive: true });
+  }
+  // Wait for a completed tap, not touchstart: a pan or long press is not
+  // a request to dismiss the keyboard. Leave controls and selections alone.
+  tx.addEventListener('click', (e) => {
+    if (document.activeElement !== input || e.defaultPrevented) return;
+    if (e.target.closest('a, button, input, textarea, select, label, summary, [role="button"], [contenteditable], [tabindex]')) return;
+    if (document.getSelection()?.isCollapsed === false) return;
+    input.blur();
   });
-  // A question card, the keyboard or a new line resizing the transcript.
+  tx.addEventListener('scroll', () => {
+    const noInput = !dragging && touchedAt < resizedAt;
+    const settling = Date.now() - resizedAt < 500 && noInput;
+    if (tx.clientHeight !== height || settling) return hold();
+    // A late event at the clamped top is not a new reader position.
+    if (pending && tx.scrollTop === 0 && noInput) return;
+    height = tx.clientHeight;
+    measure();
+    c.stick = gap < 80;
+  });
+  // A question card, the keyboard or the composer growing resizes the transcript.
   const resized = new ResizeObserver(() => {
-    follow();
+    resizedAt = Date.now();
+    hold();
     edge();
   });
   resized.observe(tx);
@@ -1915,6 +2029,8 @@ export function conversation(machineId, sessionId) {
         drawThumbs();
       } }, icon('x')))));
     thumbs.hidden = !images.length;
+    // A photo is something to send: Send, not Stop, while the agent works.
+    drawAct();
   }
 
   // -- plan
@@ -2361,6 +2477,8 @@ export function conversation(machineId, sessionId) {
       stopPoll();
       sheetOpen?.();
       resized.disconnect();
+      document.removeEventListener('pointerup', release, true);
+      document.removeEventListener('pointercancel', release, true);
       cancelAnimationFrame(frame);
       document.title = 'Gentle Shell';
     },
@@ -3812,9 +3930,135 @@ async function pushTest() {
   return 'The push service took it: it should arrive in a few seconds.';
 }
 
+// iOS ignores interactive-widget=resizes-content. Fit the page, including its
+// sheets, to the visible area without mistaking pinch zoom for a keyboard.
+//
+// Elsewhere the keyboard is a visual viewport much shorter than the tallest
+// one seen at this width. A Home Screen app on iOS shrinks the whole layout
+// with the keyboard (innerHeight too), so iOS compares with the page's height
+// while nothing editable has focus, kept per width (one per orientation).
+// After a rotation WebKit can report the keyboard as just its accessory bar
+// (852 -> 784 on an iPhone 15 Pro while the keyboard covers ~396 px) until
+// the app is relaunched. An iPhone Home Screen app then reuses the visible
+// height it really measured at this width, remembered across launches. A
+// hardware keyboard's bar after a rotation looks the same and is fitted too.
+const KEYBOARD_KEY = 'gentle-shell.keyboard';
+export function fitKeyboard(win = globalThis.window) {
+  const vv = win?.visualViewport;
+  if (!vv) return;
+  const doc = win.document;
+  const root = doc.documentElement;
+  // WebKit exposes standalone as a boolean in both Safari and Home Screen apps.
+  const ios = typeof win.navigator?.standalone === 'boolean';
+  const home = ios && win.navigator.standalone;
+  const phone = home && /iPhone/.test(win.navigator.userAgent ?? '');
+  if (home) root.classList.toggle('ios-home', true);
+  let width = win.innerWidth;
+  let tallest = 0;
+  let rotated = false;
+  let fitted = false; // the last fit was above a keyboard
+  // Tapping a button takes the focus from the field before iOS delivers the
+  // click: dropping the layout then moves the button from under the finger,
+  // and the tap only closes the keyboard. Keep the fit until the click lands.
+  let holding = 0;
+  const HOLD_MS = 250;
+  const full = new Map(); // width -> the page's height with nothing editable focused
+  let saved = {}; // width -> { full, height } of a keyboard really measured
+  if (phone) {
+    try {
+      saved = JSON.parse(win.localStorage?.getItem(KEYBOARD_KEY) ?? '{}') ?? {};
+    } catch {
+      saved = {};
+    }
+  }
+  const remember = (entry) => {
+    if (saved[width]?.full === entry.full && saved[width]?.height === entry.height) return;
+    saved = { ...saved, [width]: entry };
+    try {
+      win.localStorage?.setItem(KEYBOARD_KEY, JSON.stringify(saved));
+    } catch {
+      // Storage refused (private mode): remembered for this launch only.
+    }
+  };
+  const fit = (event) => {
+    if (vv.scale && Math.abs(vv.scale - 1) > 0.01) return;
+    if (win.innerWidth !== width) {
+      width = win.innerWidth;
+      tallest = 0;
+    }
+    const field = doc.activeElement;
+    const editing = field?.isContentEditable || (!field?.readOnly &&
+      (field?.tagName === 'TEXTAREA' || (field?.tagName === 'INPUT' &&
+        !/^(button|checkbox|radio|range|file|submit|reset|color|date|time)$/.test(field.type))));
+    if (editing && holding) {
+      win.clearTimeout(holding);
+      holding = 0;
+    }
+    if (!editing && fitted && event?.type === 'focusout' && !holding && win.setTimeout) {
+      holding = win.setTimeout(() => {
+        holding = 0;
+        fit();
+      }, HOLD_MS);
+    }
+    let height = 0;
+    if (!ios) {
+      tallest = Math.max(tallest, vv.height);
+      // During zoom-out a stale, oversized viewport can arrive at scale 1.
+      if (win.innerHeight) tallest = Math.min(tallest, win.innerHeight);
+      if (tallest - vv.height > 150) height = vv.height;
+    } else if (!editing) {
+      // innerHeight, which pinch zoom never changes. Not while the keyboard is
+      // still up (focus passing between fields goes through the body), when a
+      // Home Screen app's innerHeight reads the shrunken page.
+      // Only ever taller: at a given width that page never shrinks, but a
+      // turn can report a half-updated one (393 wide and 393 tall).
+      if (win.innerHeight && !fitted) full.set(width, Math.max(full.get(width) ?? 0, win.innerHeight));
+    } else {
+      // Rotated with the keyboard open, or hidden by an iPad's keyboard key
+      // with the field still focused, the page may never have been seen
+      // unfocused at this width: its own height is the floor (an iPad's page
+      // keeps it with the keyboard up).
+      const page = Math.max(full.get(width) ?? 0, win.innerHeight || 0);
+      const drop = page - vv.height;
+      const entry = saved[width];
+      if (drop > 150) {
+        height = vv.height;
+        // Once rotated, WebKit's numbers can be off by a bar until relaunch:
+        // only learn from before, and never fit taller than that.
+        if (phone && !rotated) remember({ full: page, height });
+        else if (phone && entry?.full === page) height = Math.min(height, entry.height);
+      } else if (phone && rotated && drop >= 44 && entry?.full === page &&
+                 entry.height < vv.height && Math.abs(vv.height - win.innerHeight) < 1) {
+        height = entry.height;
+      }
+    }
+    if (!(holding && !editing)) {
+      fitted = height > 0;
+      root.classList.toggle('keyboard', fitted);
+      if (height) root.style.setProperty('--vvh', `${height}px`);
+      else root.style.removeProperty('--vvh');
+    }
+    // The page itself never scrolls: only the lists inside it do. iOS still
+    // scrolls it to show a focused field, sometimes after the keyboard settled.
+    if (win.scrollY || vv.offsetTop) win.scrollTo(0, 0);
+  };
+  vv.addEventListener('resize', fit);
+  vv.addEventListener('scroll', fit);
+  if (ios) {
+    for (const name of ['focusin', 'focusout', 'visibilitychange']) doc.addEventListener(name, fit);
+    for (const name of ['pageshow', 'resize', 'scroll']) win.addEventListener(name, fit);
+    win.addEventListener('orientationchange', () => {
+      rotated = true;
+      fit();
+    });
+  }
+  fit();
+}
+
 // ---------------------------------------------------------------------------
 
 function boot() {
+  fitKeyboard();
   events = openEvents();
   for (const name of ['online', 'focus']) window.addEventListener(name, reviveAll);
   document.addEventListener('visibilitychange', () => {

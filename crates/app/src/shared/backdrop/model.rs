@@ -36,8 +36,9 @@ use serde_json::{Map, Value, json};
 pub use gentle_core::backdrop_layout::Fit;
 use gentle_core::backdrop_layout::MAX_PARALLAX;
 
-/// The extension of a shared theme: one JSON file with its scene and image inside.
-pub const SHARE_EXTENSION: &str = "gentletheme";
+/// The extension of a shared theme: one JSON file with its scene and image
+/// inside. The constant lives in `gentle_core::theme`.
+pub use gentle_core::theme::SHARE_EXTENSION;
 
 /// Larger scene files are refused.
 const MAX_SCENE: u64 = 1 << 20;

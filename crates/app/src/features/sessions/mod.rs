@@ -29,6 +29,7 @@
 //! files for it. When that Shell can't list (too old, its session gone) the
 //! screen says so, naming the machine.
 
+use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
@@ -55,20 +56,99 @@ pub fn file_title(path: &Path) -> Option<String> {
     (summary.name.is_some() || summary.first_message.is_some()).then(|| summary.title())
 }
 
+/// The saved sessions of `cwd`'s project, newest first, with their files
+/// resolved so a tab's spelling of one still matches, and the backend `cwd`'s
+/// agents run on (whose own spelling of an open tab's file
+/// [`newest_unopened`] maps back). Blocking: call off the UI thread.
+pub(crate) fn project_sessions(
+    agent_home: &Path,
+    cwd: &Path,
+) -> (Vec<SessionSummary>, gentle_core::backend::Backend) {
+    // Resolved once: the listing and the open-path mapping use the same one.
+    let backend = crate::features::backend::for_tab(cwd);
+    let project = gentle_core::sessions::ProjectCwds::new(cwd, &backend);
+    let resolved = |path: &Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let sessions = discovery::list_project_sessions(agent_home, &project, Scope::Project)
+        .into_iter()
+        .map(|mut session| {
+            session.path = resolved(&session.path);
+            session
+        })
+        .collect();
+    (sessions, backend)
+}
+
+/// An open tab's session file as this computer spells it: a tab on
+/// `backend` may name it as its agent sees it (a WSL distro's Linux path,
+/// which `get_state` reports); this computer's own paths stay as they are.
+fn on_host(path: &Path, backend: &gentle_core::backend::Backend) -> PathBuf {
+    PathBuf::from(backend.host_path(&path.to_string_lossy()))
+}
+
+/// Resolves the raw session file paths of the open conversations off the UI
+/// thread: each raw path maps to its canonical file (spelled on this
+/// computer, see [`on_host`]) when it can be resolved, and to that host
+/// spelling otherwise. Blocking: call off the UI thread.
+pub(crate) fn resolved_open_paths(
+    open: &[PathBuf],
+    backend: &gentle_core::backend::Backend,
+) -> HashMap<PathBuf, PathBuf> {
+    open.iter()
+        .map(|path| {
+            let host = on_host(path, backend);
+            let resolved = dunce::canonicalize(&host).unwrap_or(host);
+            (path.clone(), resolved)
+        })
+        .collect()
+}
+
+/// The newest session in `sessions` (already newest first) whose file is not
+/// among `open`, the conversations the window's tabs show now. Uses the
+/// background-resolved path for tabs in `resolved`, and for tabs added since
+/// their host spelling's pure lexical identity: never touches the disk, so it
+/// can run on the UI thread right before opening.
+pub(crate) fn newest_unopened(
+    sessions: &[SessionSummary],
+    open: &[PathBuf],
+    resolved: &HashMap<PathBuf, PathBuf>,
+    backend: &gentle_core::backend::Backend,
+) -> Option<SessionSummary> {
+    let open: Vec<PathBuf> = open
+        .iter()
+        .map(|path| {
+            resolved
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| on_host(path, backend))
+        })
+        .collect();
+    gentle_core::sessions::newest_not_open(sessions, &open).cloned()
+}
+
 /// The conversation the session file at `path` resumes to, read from the
 /// file alone ([`gentle_core::sessions::branch`]), for a restored tab to
 /// show while its backend starts. `None` for a missing or unreadable file,
 /// one that isn't a current session, and one past [`MAX_SCAN_BYTES`] (the
 /// backend's own answer shows that one).
 pub fn resumed_messages(path: &Path) -> Option<Vec<serde_json::Value>> {
+    resumed_messages_with_limit(path, MAX_SCAN_BYTES)
+}
+
+/// Local tabs can wait for the server's paged history instead of parsing
+/// an entire large conversation just to preview it during startup.
+pub fn server_preload(path: &Path) -> Option<Vec<serde_json::Value>> {
+    resumed_messages_with_limit(path, 1024 * 1024)
+}
+
+fn resumed_messages_with_limit(path: &Path, limit: u64) -> Option<Vec<serde_json::Value>> {
     let file = std::fs::File::open(path).ok()?;
-    if file.metadata().ok()?.len() > MAX_SCAN_BYTES {
+    if file.metadata().ok()?.len() > limit {
         return None;
     }
     let mut bytes = Vec::new();
     // Still bounded if the file grows while it is read.
-    file.take(MAX_SCAN_BYTES + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > MAX_SCAN_BYTES {
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > limit {
         return None;
     }
     gentle_core::sessions::branch::messages(&String::from_utf8_lossy(&bytes))
