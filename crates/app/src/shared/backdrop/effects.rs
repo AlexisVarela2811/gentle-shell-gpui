@@ -265,8 +265,8 @@ fn light(picture: &Picture, grid: &Grid, effect: &Effect) -> Vec<[u8; 3]> {
     for py in 0..grid.height {
         for px in 0..grid.width {
             let c = picture.sample(
-                grid.left + (px as f32 + 0.5) * grid.step,
-                grid.top + (py as f32 + 0.5) * grid.step,
+                grid.left + (px as f32 + 0.5) * grid.step - 0.5,
+                grid.top + (py as f32 + 0.5) * grid.step - 0.5,
             );
             luma.push((0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255.);
             base.push([c[0], c[1], c[2], 0.]);
@@ -395,8 +395,8 @@ fn render(picture: &Picture, p: &Prepared, t: f64) -> Patch {
                 continue;
             }
             let (x, y) = (
-                p.left + (px as f32 + 0.5) * p.step,
-                p.top + (py as f32 + 0.5) * p.step,
+                p.left + (px as f32 + 0.5) * p.step - 0.5,
+                p.top + (py as f32 + 0.5) * p.step - 0.5,
             );
             let color = match p.effect.kind {
                 // Flow map: two copies sliding along the direction half a
