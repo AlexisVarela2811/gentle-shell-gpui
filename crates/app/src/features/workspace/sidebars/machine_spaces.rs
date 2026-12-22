@@ -90,10 +90,6 @@ pub(in super::super) enum Added {
 /// The key of a machine workspace's `+` menu.
 const ADD_MENU: &str = "machine-workspace-add-menu";
 
-/// Folders on another machine compare with their case, whatever its system
-/// (as its own list of sessions shows them).
-const MACHINE_FOLDERS_IGNORE_CASE: bool = false;
-
 /// Dragged by a machine workspace's row: dropped on another of the same
 /// machine, it moves there.
 #[derive(Clone)]
@@ -397,6 +393,14 @@ pub(super) fn space_menu(terminals: bool) -> Vec<Option<SpaceMenuItem>> {
     items
 }
 
+/// The machine whose key is `fingerprint`, while it is in the list.
+fn listed_machine<'a>(fingerprint: &str, cx: &'a App) -> Option<&'a remote::Machine> {
+    remote::get(cx)?
+        .machines()
+        .iter()
+        .find(|entry| entry.saved.fingerprint == fingerprint)
+}
+
 impl Workspace {
     /// The "Add workspace…" item of a connected machine's `+` menu: pick a
     /// folder there.
@@ -697,7 +701,7 @@ impl Workspace {
             return (Vec::new(), listing);
         }
         let machine = saved.fingerprint.as_str();
-        let placed = self.place_in_machine_spaces(machine, &spaces, &listing.sessions);
+        let placed = self.place_in_machine_spaces(machine, &spaces, &listing.sessions, cx);
         let (open_placed, detached_placed) =
             self.place_shells_in_machine_spaces(machine, &spaces, &listing, cx);
         let mut nested: Vec<MachineList> = std::iter::repeat_with(MachineList::default)
@@ -748,12 +752,14 @@ impl Workspace {
 
     /// Where each of `machine`'s `sessions` lists among its workspaces
     /// `spaces`: under the innermost one whose folder holds the session's.
-    /// A remote machine's folders compare with their case.
+    /// Folders compare as that machine's file system does
+    /// (`Machine::ignore_case`), never as this computer's.
     fn place_in_machine_spaces(
         &self,
         machine: &str,
         spaces: &[SavedMachineWorkspace],
         sessions: &[ListedSession],
+        cx: &App,
     ) -> Vec<Placement> {
         let sessions: Vec<(&str, Option<&str>)> = sessions
             .iter()
@@ -763,8 +769,8 @@ impl Workspace {
         // None counts as held by a tab: another machine's sessions list
         // under it whether a tab shows them or not (their row says which).
         let held_by_tabs: &[&str] = &[];
-        let placed =
-            machines::place_sessions(&sessions, held_by_tabs, &roots, MACHINE_FOLDERS_IGNORE_CASE);
+        let ignore_case = listed_machine(machine, cx).is_some_and(|entry| entry.ignore_case());
+        let placed = machines::place_sessions(&sessions, held_by_tabs, &roots, ignore_case);
         // One dragged somewhere lists there instead.
         let pins: Vec<Option<Pin>> = sessions
             .iter()
@@ -788,12 +794,8 @@ impl Workspace {
         listing: &MachineList,
         cx: &App,
     ) -> (Vec<Placement>, Vec<Placement>) {
-        let listed = remote::get(cx).and_then(|state| {
-            state
-                .machines()
-                .iter()
-                .find(|entry| entry.saved.fingerprint == machine)
-        });
+        let listed = listed_machine(machine, cx);
+        let ignore_case = listed.is_some_and(|entry| entry.ignore_case());
         let listed_cwd = |id: &str| {
             listed?
                 .terminals
@@ -831,7 +833,7 @@ impl Workspace {
             .collect();
         let roots: Vec<&str> = spaces.iter().map(|space| space.root.as_str()).collect();
         let place = |shells: &[(&str, Option<&str>)], ids: &[Option<&str>]| {
-            let placed = machines::place_sessions(shells, &[], &roots, MACHINE_FOLDERS_IGNORE_CASE);
+            let placed = machines::place_sessions(shells, &[], &roots, ignore_case);
             let pins: Vec<Option<Pin>> = ids
                 .iter()
                 .map(|id| {
@@ -1144,7 +1146,7 @@ impl Workspace {
                 cwd: info.cwd.clone(),
             })
             .collect();
-        let placed = self.place_in_machine_spaces(machine, &spaces, &sessions);
+        let placed = self.place_in_machine_spaces(machine, &spaces, &sessions, cx);
         let (_, info) = entry
             .sessions
             .iter()
@@ -1736,6 +1738,20 @@ mod tests {
         sessions: Vec<SessionInfo>,
         offers: &[&str],
     ) -> Served {
+        let mut hello = pi_rpc::remote::plain::hello();
+        for offer in offers {
+            hello[*offer] = true.into();
+        }
+        served_greeting(cx, name, sessions, hello)
+    }
+
+    /// [`served`], `box`'s server greeting with `hello`.
+    fn served_greeting(
+        cx: &mut TestAppContext,
+        name: &str,
+        sessions: Vec<SessionInfo>,
+        hello: serde_json::Value,
+    ) -> Served {
         use std::io::BufRead as _;
 
         let scratch = Scratch(std::env::temp_dir().join(format!(
@@ -1760,10 +1776,6 @@ mod tests {
             }
         });
         let saved = SavedMachine::over_ssh(&SshAddress::parse("ssh://me@box").unwrap());
-        let mut hello = pi_rpc::remote::plain::hello();
-        for offer in offers {
-            hello[*offer] = true.into();
-        }
         let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
         cx.update(|_, cx| {
             remote::load(Some(store), Some(dir), false, cx);
@@ -2479,6 +2491,34 @@ mod tests {
         assert!(cx.debug_bounds("machine-workspace-0-1").is_none());
         search("nothing-matches", &mut cx);
         assert!(cx.debug_bounds("sidebar-machine-0").is_none());
+    }
+
+    /// A machine's folders compare as its own file system does, whatever
+    /// this computer's: a session and a shell in `/srv/App` run inside the
+    /// workspace on `/srv/app` on a Mac, and outside it on Linux.
+    #[gpui_kit::test]
+    fn a_machine_workspace_compares_folders_as_its_machine_does(cx: &mut TestAppContext) {
+        for (os, inside) in [("macos", true), ("linux", false)] {
+            let mut hello = pi_rpc::remote::plain::hello();
+            hello["os"] = os.into();
+            hello["terminalSessions"] = true.into();
+            let sessions = vec![listed("one", Some("/srv/App/src"))];
+            let (workspace, mut cx, saved, _scratch, _received) =
+                served_greeting(cx, &format!("case-{os}"), sessions, hello);
+            cx.update(|_, cx| {
+                remote::set_terminal_list(&saved.fingerprint, shells(&[("shell", "/srv/App")]), cx);
+                workspace.update(cx, |ws, cx| {
+                    ws.add_machine_space(&saved.fingerprint, "/srv/app", cx)
+                })
+            });
+            draw(&mut cx);
+            for row in [
+                "sidebar-remote-session-0-w0-0",
+                "machine-workspace-terminal-0-0-0",
+            ] {
+                assert_eq!(cx.debug_bounds(row).is_some(), inside, "{row} on {os}");
+            }
+        }
     }
 
     /// A machine workspace's `+` shows only while its machine is
