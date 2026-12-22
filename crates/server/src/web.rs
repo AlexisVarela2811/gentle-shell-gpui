@@ -23,6 +23,14 @@
 //! - `POST /api/answer` `{machine,session,id,value|confirmed|cancelled}`:
 //!   `{ok:true}`, or `{error}`.
 //! - `GET /api/browse?machine=<id>&path=<path>`: the server's `folder`.
+//! - `GET /api/theme`: the host's active terminal theme as CSS-var roles, and
+//!   `app`, whether the host has the desktop app whose theme it is.
+//! - `GET /api/theme?machine=<id>`: the theme that machine's desktop app
+//!   wears now; 404 when it has none or doesn't answer.
+//! - `GET /api/machine-themes`: `{machines:[{id,name,theme}]}`, the other
+//!   connected machines that have the desktop app.
+//! - `GET /api/themes`: `{themes,animated}`, the ones a phone can choose
+//!   instead, alike; the animated ones have a scene behind the page.
 //! - `POST /api/open` `{machine,cwd}`: `{session}`.
 //! - `POST /api/restart` `{machine,session}`: start that idle session's agent
 //!   again, with its conversation, folder and launch settings; `{ok:true}`,
@@ -150,7 +158,7 @@ const MACHINE_FOR: Duration = Duration::from_secs(5 * 60);
 
 /// The client, by path: its type and its bytes, from `crates/server/web/`,
 /// which is committed with the server and built into it (no build step).
-const FILES: [(&str, &str, &[u8]); 12] = [
+const FILES: [(&str, &str, &[u8]); 14] = [
     (
         "/",
         "text/html; charset=utf-8",
@@ -175,6 +183,16 @@ const FILES: [(&str, &str, &[u8]); 12] = [
         "/surfaces.js",
         "text/javascript; charset=utf-8",
         include_bytes!("../web/surfaces.js"),
+    ),
+    (
+        "/sky.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../web/sky.js"),
+    ),
+    (
+        "/scenes.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../web/scenes.js"),
     ),
     (
         "/app.css",
@@ -842,6 +860,9 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         ("GET", "/api/bot-daily") => bot_daily(hub, &request),
         ("POST", "/api/bot-daily") => set_bot_daily(hub, &request),
         ("POST", "/api/bot-delete") => delete_bot(hub, &request),
+        ("GET", "/api/theme") => theme(hub, &request),
+        ("GET", "/api/machine-themes") => Ok(json!({"machines": hub.themes()})),
+        ("GET", "/api/themes") => Ok(crate::theme::presets()),
         ("POST", "/api/open") => open(hub, &request),
         ("POST", "/api/desktop") => desktop(hub, &request),
         ("POST", "/api/approve") => approve(hub, &request),
@@ -859,7 +880,10 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
             | "/api/bot-assignment-run"
             | "/api/bot-daily"
             | "/api/bot-delete"
-            | "/api/bot-create",
+            | "/api/bot-create"
+            | "/api/theme"
+            | "/api/machine-themes"
+            | "/api/themes",
         )
         | (_, "/api/command" | "/api/answer" | "/api/open" | "/api/desktop")
         | (_, "/api/approve" | "/api/push" | "/api/close" | "/api/restart")
@@ -871,6 +895,9 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
             let _ = match FILES.iter().find(|(served, _, _)| *served == path) {
                 Some(("/", kind, bytes)) => {
                     send(&mut stream, 200, kind, localized_index(bytes), false)
+                }
+                Some(("/scenes.js", kind, bytes)) => {
+                    send(&mut stream, 200, kind, crate::scene::script(bytes), false)
                 }
                 Some((_, kind, bytes)) => send(&mut stream, 200, kind, bytes, false),
                 None => send(
@@ -1243,6 +1270,22 @@ fn browse(hub: &Hub, request: &Request) -> Answer {
         .ok_or((400, "machine is missing".to_string()))?;
     hub.browse(machine, request.query("path").unwrap_or_default())
         .or_else(failed)
+}
+
+fn theme(hub: &Hub, request: &Request) -> Answer {
+    let Some(machine) = request.query("machine") else {
+        return Ok(crate::theme::vars());
+    };
+    match hub.theme(machine) {
+        Ok(Some(theme)) => Ok(theme),
+        Ok(None) => Err((404, "that machine has no desktop app".into())),
+        Err(
+            Failure::Unknown(why)
+            | Failure::Unreachable(why)
+            | Failure::Refused(why)
+            | Failure::Unsupported(why),
+        ) => Err((404, why)),
+    }
 }
 
 fn open(hub: &Hub, request: &Request) -> Answer {

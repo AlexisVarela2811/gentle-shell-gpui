@@ -1,6 +1,9 @@
-/* Gentle Shell on the phone. Tokens: design/system.md (Gentleman-Cute).
+/* Gentle Shell on the phone. The :root values are the built-in fallback
+   palette (Gentleman-Cute): the host's active theme (api/theme), or the one
+   chosen on this phone, is applied as CSS variables by the bootstrap script
+   in index.html.
    Two tokens are not in system.md:
-   --error is the theme's own `error` color (crates/app/themes/Gentleman-Cute.json);
+   --error is the theme's own `error` color (crates/core/themes/Gentleman-Cute.json);
    it marks a session that stopped with an error and every destructive action.
    --line is the border of a field, a radio, a checkbox and a switch: the text
    color mixed into the raised surface so it keeps 3:1 against every surface
@@ -21,7 +24,7 @@
   --surface: color-mix(in srgb, var(--bg) 91%, var(--tint));
   --hover: color-mix(in srgb, var(--bg) 85%, var(--tint));
   --well: color-mix(in srgb, var(--bg) 98%, var(--tint));
-  --edge: rgb(255 255 255 / 14%);
+  --edge: color-mix(in srgb, var(--fg) 14%, transparent);
   --line: color-mix(in srgb, var(--fg) 40%, var(--surface));
   --ui: system-ui, sans-serif;
   --mono: ui-monospace, monospace;
@@ -68,6 +71,12 @@ body {
   font: var(--body-size)/1.5 var(--ui);
   -webkit-text-size-adjust: 100%;
 }
+/* The theme's scene (sky.js), over the page's background and behind all of it.
+   Panels let a little of it through; their text keeps a calm ground. */
+#sky { position: fixed; inset: 0; z-index: -1; width: 100%; height: 100%; pointer-events: none }
+html.sky { --surface: color-mix(in srgb, color-mix(in srgb, var(--bg) 91%, var(--tint)) 86%, transparent) }
+/* A drawing's shapes cover its lines with this color, so there it stays opaque. */
+html.sky .surface { --surface: color-mix(in srgb, var(--bg) 91%, var(--tint)) }
 button, input, textarea { font: inherit; color: inherit }
 button { border: 0; background: none; cursor: pointer; padding: 0; text-align: left }
 button:disabled { cursor: not-allowed }
@@ -371,6 +380,11 @@ button.shead:hover .eyebrow { color: var(--fg) }
 .opt .ol b { font-weight: 600; display: flex; gap: var(--gap); align-items: center; min-width: 0; overflow-wrap: anywhere }
 .opt .ol .d, .opt .ol > span:not(.path) { font-size: var(--tab-size); color: var(--muted); overflow-wrap: anywhere }
 .opt .ol .path { font: var(--tab-size) var(--mono); color: var(--muted) }
+/* A theme in the picker: its accent and text on its background. */
+.opt .swatch { display: flex; align-items: center; justify-content: center; gap: 4px; border-color: var(--line) }
+.swatch span { width: 10px; height: 10px; border-radius: 50% }
+.looks { display: grid; gap: var(--gap) }
+.looks > .btn { justify-self: start }
 .opt.compact { min-height: 52px }
 .opt .go { color: var(--muted) }
 .tag { font-size: var(--meta-size); font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--info); border: 1px solid color-mix(in srgb, var(--info) 45%, transparent); border-radius: var(--small-radius); padding: 0 5px; line-height: 1.6; flex: none }
@@ -704,6 +718,8 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .gform .opt { display: flex; align-items: center; gap: var(--gap); min-height: 44px; padding: 0; background: none; border: 0; width: auto; grid-template-columns: none }
 .gform .opt input { width: 22px; min-height: 22px; padding: 0; accent-color: var(--petal) }
 .gform input[type=range] { padding: 0 }
+.gform input[type=color] { padding: 4px; cursor: pointer }
+.theme-colors { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--inset); align-items: end }
 .review { display: grid; gap: var(--gap) }
 .rv-file summary { display: flex; gap: var(--gap); align-items: center; cursor: pointer; font-size: var(--tab-size); min-height: 44px }
 .rv-path { font-family: var(--mono); overflow-wrap: anywhere }

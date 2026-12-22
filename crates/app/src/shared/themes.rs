@@ -63,47 +63,15 @@ pub fn read_theme_dir(dir: &Path, source: Source) -> Vec<Theme> {
 
 // ── Catalog and selection ──────────────────────────────────────────────────
 
-/// Themes with backdrops the app ships as examples (its `theme-examples`):
-/// the user's or the agent's own app themes of the same name replace them.
-const EXAMPLES: &[&str] = &[
-    include_str!("../../themes/examples/boreal.json"),
-    include_str!("../../themes/examples/deep-field.json"),
-    include_str!("../../themes/examples/rainy-window.json"),
-    include_str!("../../themes/examples/hanami.json"),
-    include_str!("../../themes/examples/aurora.json"),
-    include_str!("../../themes/examples/petals.json"),
-    include_str!("../../themes/examples/moonlit.json"),
-    include_str!("../../themes/examples/koi-pond.json"),
-    include_str!("../../themes/examples/sakura-dusk.json"),
-    include_str!("../../themes/examples/neon-rain.json"),
-    include_str!("../../themes/examples/jellyfish.json"),
-    include_str!("../../themes/examples/lantern-night.json"),
-    include_str!("../../themes/examples/fireflies.json"),
-    include_str!("../../themes/examples/snow-cabin.json"),
-    include_str!("../../themes/examples/star-voyage.json"),
-    include_str!("../../themes/examples/honu-lagoon.json"),
-    include_str!("../../themes/examples/cloud-drift.json"),
-    include_str!("../../themes/examples/rosefall.json"),
-    include_str!("../../themes/examples/rosefall-pink.json"),
-    include_str!("../../themes/examples/heavy-rain-forest.json"),
-    include_str!("../../themes/examples/tube-amp.json"),
-    include_str!("../../themes/examples/context-rain.json"),
-    include_str!("../../themes/examples/egdev-pulso.json"),
-    include_str!("../../themes/examples/panda.json"),
-    include_str!("../../themes/examples/gentle-panda.json"),
-    include_str!("../../themes/examples/gentle-panda-yozakura.json"),
-];
-
 pub fn example_themes() -> Vec<Theme> {
-    EXAMPLES
-        .iter()
-        .map(|text| parse_pi_theme(text, Source::App, None).expect("example theme parses"))
-        .collect()
+    gentle_core::theme::example_themes(|value, dir, resolve| {
+        backdrop::model::parse(value, dir, resolve)
+    })
 }
 
 /// The example themes' files as shipped, for agents to read as references.
 pub fn example_theme_texts() -> &'static [&'static str] {
-    EXAMPLES
+    gentle_core::theme::EXAMPLES
 }
 
 /// Gentle Shell's themes (installed files over the embedded copies), then the
@@ -808,7 +776,7 @@ pub fn share_text(theme: &Theme) -> Option<Result<(String, String), String>> {
             text.and_then(|text| backdrop::model::bundle(&text, dir))
         }
         // An example: its scene is built in, so the file is already whole.
-        None => EXAMPLES
+        None => example_theme_texts()
             .iter()
             .find(|text| {
                 parse_pi_theme(text, Source::App, None).is_some_and(|t| t.name == theme.name)

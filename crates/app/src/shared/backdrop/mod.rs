@@ -127,10 +127,10 @@ pub fn builtin_scene_names() -> impl Iterator<Item = &'static str> {
 
 /// Pictures the shipped example themes name in `image`: the embedded copies
 /// have no folder to find them in. Credits in
-/// `themes/examples/IMAGES.md`.
+/// `crates/core/themes/examples/IMAGES.md`.
 const IMAGES: &[(&str, &[u8])] = &[(
     "gentle-panda-yozakura.jpg",
-    include_bytes!("../../../themes/examples/gentle-panda-yozakura.jpg"),
+    include_bytes!("../../../../core/themes/examples/gentle-panda-yozakura.jpg"),
 )];
 
 /// A built-in picture's bytes by file name.

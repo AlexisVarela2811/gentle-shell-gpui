@@ -322,10 +322,11 @@ async function desktop(machine, session, method, params = {}) {
 
 // A bottom sheet over the screen (full screen with `full`), closed by its
 // button, the backdrop or Escape. The page behind is inert and Tab stays in
-// the sheet. It answers its close function.
+// the sheet. It answers its close function; `onClose` runs once it is gone,
+// however it was closed.
 let sheetOpen = null;
 const FOCUSABLE = 'button, [href], input, textarea, select, [tabindex]:not([tabindex="-1"])';
-export function openSheet(title, content, { full = false, footer = null, closeLabel = 'Close' } = {}) {
+export function openSheet(title, content, { full = false, footer = null, closeLabel = 'Close', onClose = null } = {}) {
   sheetOpen?.();
   const back = h('div', { class: `sheet-back${full ? ' full' : ''}` });
   const body = h('div', { class: 'sheet-body' });
@@ -339,6 +340,7 @@ export function openSheet(title, content, { full = false, footer = null, closeLa
     for (const el of behind) el.inert = false;
     if (sheetOpen === close) sheetOpen = null;
     opener?.focus?.();
+    onClose?.();
   };
   const onKey = (event) => {
     if (event.key === 'Escape') {
@@ -578,6 +580,19 @@ function refill(region, children) {
   region.replaceChildren();
   append(region, children);
   if (keep) [...region.querySelectorAll('[data-key]')].find((el) => el.dataset.key === keep)?.focus();
+}
+
+// The arrows in a radiogroup of `.opt` buttons: move to the next one and choose it.
+function radioKeys(event) {
+  const radios = [...event.currentTarget.querySelectorAll('[role=radio]:not(:disabled)')];
+  const at = radios.indexOf(document.activeElement);
+  if (at < 0) return;
+  const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[event.key];
+  if (!step) return;
+  event.preventDefault();
+  const next = radios[(at + step + radios.length) % radios.length];
+  next.focus();
+  next.click();
 }
 
 function every(ms, fn) {
@@ -3629,18 +3644,6 @@ function machinesScreen() {
     drawFoot();
   }
 
-  function radioKeys(event) {
-    const radios = [...machineList.querySelectorAll('[role=radio]:not(:disabled)')];
-    const at = radios.indexOf(document.activeElement);
-    if (at < 0) return;
-    const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[event.key];
-    if (!step) return;
-    event.preventDefault();
-    const next = radios[(at + step + radios.length) % radios.length];
-    next.focus();
-    next.click();
-  }
-
   function drawMachines() {
     if (!state.machines) {
       refill(machineList, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading machines…'));
@@ -4834,14 +4837,65 @@ function statsScreen() {
 }
 
 // ---------------------------------------------------------------------------
-// Settings: the host and its machines; notifications come later
+// Settings: the host and its machines, this phone's theme and notifications
 
-function settingsScreen() {
+// The sheet that makes or edits this phone's one custom theme, shown live on
+// the page. Whatever closes it, the page goes back to the theme applied.
+function themeEditor(onClose) {
+  const look = globalThis.gentleTheme;
+  const existing = look.custom();
+  const shown = getComputedStyle(document.documentElement);
+  const vars = existing ? { ...existing.vars }
+    : Object.fromEntries(look.roles.map((role) => [role, shown.getPropertyValue(`--${role}`).trim().toLowerCase()]));
+  const name = h('input', { type: 'text', autocomplete: 'off' });
+  name.value = existing?.name ?? '';
+  // Light as gentle-core tells it (`luminance`, crates/core/src/theme.rs).
+  const light = () => {
+    const [r, g, b] = [1, 3, 5].map((at) => parseInt(vars.bg.slice(at, at + 2), 16) / 255);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.5;
+  };
+  const theme = () => ({ name: name.value.trim() || ui('theme_unnamed'), light: light(), vars: { ...vars } });
+  const color = (role) => {
+    const input = h('input', { type: 'color', oninput: () => {
+      vars[role] = input.value;
+      look.preview(theme());
+    } });
+    input.value = vars[role];
+    return h('label', { class: 'field' }, h('span', { class: 'flabel' }, ui(`theme_color_${role}`)), input);
+  };
+  function save() {
+    const made = theme();
+    look.setCustom(made);
+    look.choose('custom', made);
+    sheet.close();
+  }
+  function remove() {
+    look.setCustom(null);
+    if (look.choice()?.kind === 'custom') look.choose(null);
+    sheet.close();
+  }
+  const sheet = openSheet(ui(existing ? 'theme_edit' : 'theme_make'), h('div', { class: 'gform' },
+    h('label', { class: 'field' }, h('span', { class: 'flabel' }, ui('theme_name')), name),
+    h('div', { class: 'theme-colors' }, look.roles.map(color)),
+    existing ? h('button', { class: 'btn warn', type: 'button', onclick: remove }, ui('theme_delete')) : null), {
+    footer: h('div', { class: 'foot' }, h('div', { class: 'acts' },
+      h('button', { class: 'btn sec', type: 'button', onclick: () => sheet.close() }, ui('theme_cancel')),
+      h('button', { class: 'btn primary', type: 'button', onclick: save }, ui('theme_save')))),
+    onClose() {
+      look.preview(null);
+      onClose();
+    },
+  });
+  look.preview(theme());
+  return sheet;
+}
+
+export function settingsScreen() {
   const body = h('div', { class: 'scroll split' });
   screen.replaceChildren(navbar('Settings'), h('main', {}, body));
   const draw = () => {
     if (!state.machines) {
-      refill(body, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading…'));
+      refill(body, [h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading…'), lookSection()]);
       return;
     }
     const row = (machine) => {
@@ -4859,9 +4913,104 @@ function settingsScreen() {
           ? state.machines.map(row)
           : h('p', { class: 'hint' }, 'No machines yet. Add them in Gentle Shell on a computer: Settings › Remote access.')),
         hostMachine() ? h('p', { class: 'hint' }, ui('host_note', { host: hostMachine().name })) : null),
+      lookSection(),
       h('div', {}, h('h2', { class: 'label eyebrow' }, 'Notifications'), notes),
     ]);
   };
+  // This phone's theme: the host's, another machine's, one of the presets the
+  // host answers, or the reader's own. An older shell still cached has no `gentleTheme`.
+  const look = globalThis.gentleTheme;
+  const looks = h('div', { class: 'looks' });
+  const lookSection = () => (look ? h('div', {}, h('h2', { class: 'label eyebrow', id: 'theme-of' }, ui('theme')), looks) : null);
+  const presets = { list: null, animated: [], error: '' };
+  const worn = { list: null, error: '' }; // each machine's `{id, name, theme}`
+  let editor = null;
+  async function readPresets() {
+    try {
+      const { themes, animated = [] } = await request('api/themes');
+      [presets.list, presets.animated] = [themes, animated].map((list) => list.map(look.clean).filter(Boolean));
+    } catch (error) {
+      presets.error = error.message;
+    }
+    drawLooks();
+  }
+  let asking = 0; // the last request; an answer to any other comes too late
+  async function readWorn() {
+    const asked = ++asking;
+    try {
+      const { machines } = await request('api/machine-themes');
+      if (asked !== asking) return;
+      worn.list = machines.map(({ id, name, theme }) => ({ id, name, theme: look.clean(theme) })).filter((m) => m.theme);
+      worn.error = '';
+      // The one followed, as it is now.
+      const followed = worn.list.find((m) => m.id === look.choice()?.id);
+      if (followed) look.choose('machine', followed.theme, followed);
+    } catch (error) {
+      if (asked !== asking) return;
+      worn.error = error.message;
+    }
+    drawLooks();
+  }
+  const connected = () => new Set((state.machines || []).filter((m) => m.status === 'connected').map((m) => m.id));
+  let answering = connected();
+  function machineRows(choice, row) {
+    const away = (id) => (state.machines && state.machines.find((m) => m.id === id)?.status !== 'connected')
+      || Boolean(worn.list && !worn.list.some((m) => m.id === id));
+    const followed = choice?.kind === 'machine' ? { id: choice.id, name: choice.machine, theme: choice } : null;
+    const list = (worn.list || []).filter((m) => m.id === followed?.id || !away(m.id)).map((m) => (m.id === followed?.id ? followed : m));
+    // The one followed stays listed while it can't be asked.
+    if (followed && !list.includes(followed)) list.push(followed);
+    return list.map((m) => row('machine', m.theme, ui('theme_machine', { machine: m.name }),
+      ui(away(m.id) ? 'theme_machine_away' : 'theme_host_named', { theme: m.theme.name }), m));
+  }
+  function drawLooks() {
+    // The editor gives the focus back to its button here, and draws on closing.
+    if (editor) return;
+    const choice = look.choice();
+    const host = look.host();
+    const custom = look.custom();
+    const list = [...(presets.list || [])];
+    const animated = [...presets.animated];
+    // The one applied stays listed when the host can't be read.
+    if (choice?.kind === 'preset' && ![...list, ...animated].some((theme) => theme.name === choice.name)) (choice.scene ? animated : list).push(choice);
+    const row = (kind, theme, name, note, machine) => {
+      const checked = kind === (choice?.kind ?? null) && (kind !== 'preset' || theme.name === choice.name) && machine?.id === choice?.id;
+      return h('li', {}, h('button', {
+        class: 'opt', type: 'button', role: 'radio', 'aria-checked': String(checked), tabindex: checked ? '0' : '-1', 'data-key': `theme-${kind}-${machine?.id ?? (kind === 'preset' ? name : '')}`,
+        onclick: () => {
+          look.choose(kind, theme, machine);
+          drawLooks();
+        },
+      },
+      theme
+        ? h('span', { class: 'oi swatch', 'aria-hidden': 'true', style: `background:${theme.vars.bg}` },
+          h('span', { style: `background:${theme.vars.petal}` }), h('span', { style: `background:${theme.vars.fg}` }))
+        : h('span', { class: 'oi' }, icon('desk')),
+      h('span', { class: 'ol' }, h('b', {}, name), note ? h('span', {}, note) : null),
+      h('span', { class: 'radio' })));
+    };
+    const hostNote = !host ? ui('theme_host_hint') : ui(host.app === false ? 'theme_host_no_app' : 'theme_host_named', { theme: host.name });
+    const failed = presets.error || worn.error;
+    refill(looks, [
+      h('ul', { class: 'opts', role: 'radiogroup', 'aria-labelledby': 'theme-of', onkeydown: radioKeys },
+        row(null, host, ui('theme_host'), hostNote),
+        machineRows(choice, row),
+        list.map((theme) => row('preset', theme, theme.name)),
+        custom ? row('custom', custom, custom.name, ui('theme_custom_hint')) : null,
+        animated.length ? h('li', { role: 'group', 'aria-labelledby': 'theme-animated' },
+          h('h3', { class: 'label eyebrow', id: 'theme-animated' }, ui('theme_animated')),
+          h('ul', { class: 'opts' }, animated.map((theme) => row('preset', theme, theme.name)))) : null),
+      failed ? h('p', { class: 'err', role: 'alert' }, ui('theme_failed', { error: failed }))
+        : presets.list && worn.list ? null : h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('theme_loading')),
+      h('button', { class: 'btn sec small', type: 'button', 'data-key': 'theme-edit', onclick: () => {
+        editor = themeEditor(() => {
+          editor = null;
+          drawLooks();
+        });
+      } }, ui(custom ? 'theme_edit' : 'theme_make')),
+      h('p', { class: 'hint' }, ui('theme_note')),
+    ]);
+  }
   // Notifications on this phone: the host pushes a session's title and
   // state when it needs you, stops with an error or finishes.
   const notes = h('div', { class: 'sgroup' });
@@ -4913,7 +5062,28 @@ function settingsScreen() {
   }
   draw();
   readPush();
-  return { machines: draw };
+  if (look) {
+    drawLooks();
+    readPresets();
+    readWorn();
+    look.refreshed = drawLooks;
+  }
+  return {
+    machines() {
+      draw();
+      if (!look) return;
+      drawLooks();
+      // One that connects now has its theme to say.
+      const before = answering;
+      answering = connected();
+      if ([...answering].some((id) => !before.has(id))) readWorn();
+    },
+    leave() {
+      asking++;
+      if (look) look.refreshed = null;
+      editor?.close();
+    },
+  };
 }
 
 // The base64url `key` as the bytes `subscribe` takes.
