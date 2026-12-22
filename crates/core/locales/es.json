@@ -3792,6 +3792,7 @@
   "session.state.permission.failed_prefix": "El cambio de modo de permisos falló",
   "session.state.permission.resync": "Se perdieron eventos de Gentle Desktop; resincronizando el canal.",
   "session.state.subscription.unsupported": "Este Gentle Shell no permite leer el uso de la suscripción desde Desktop.",
+  "session.state.subscription.refresh_unsupported": "Este Gentle Shell no permite actualizar el uso de la suscripción desde Desktop.",
   "session.state.subscription.timeout": "Se agotó el tiempo de espera de la solicitud de uso de la suscripción.",
   "session.state.subscription.failed_prefix": "La solicitud de uso de la suscripción falló",
   "session.state.subscription.resync": "Se perdieron eventos de Gentle Desktop; resincronizando el uso de la suscripción.",

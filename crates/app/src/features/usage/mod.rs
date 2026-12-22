@@ -298,6 +298,10 @@ pub struct UsageView {
     session: Option<Entity<SessionView>>,
     /// How the Subscription tab currently reads its data.
     mode: UsageMode,
+    /// The RPC slice has a request in flight or a refresh waiting for one,
+    /// and its last failure: shown even when cards are on screen.
+    rpc_pending: bool,
+    rpc_error: Option<String>,
     /// Local stats from Gentle Shell, when that is their source.
     shell_stats: ShellStats,
     _session_sub: Option<Subscription>,
@@ -329,6 +333,8 @@ impl UsageView {
             metric: Metric::Tokens,
             session: session.clone(),
             mode: UsageMode::Legacy,
+            rpc_pending: false,
+            rpc_error: None,
             shell_stats: ShellStats {
                 mode: StatsMode::Files,
                 pending: None,
@@ -435,6 +441,8 @@ impl UsageView {
             snapshot.error.clone(),
             now_ms(),
         );
+        self.rpc_pending = snapshot.pending;
+        self.rpc_error = snapshot.error;
         cx.notify();
     }
 
