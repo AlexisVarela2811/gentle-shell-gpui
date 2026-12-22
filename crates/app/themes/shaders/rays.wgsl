@@ -11,10 +11,12 @@
 fn paint(uv: vec2f) -> vec4f {
   let p = (uv - params.source) * vec2f(scene.aspect, 1.0);
   let far = length(p);
-  let angle = atan2(p.y, p.x);
+  // The way itself and not its angle, which jumps from one end to the other
+  // on the left of the source.
+  let way = p / max(far, 0.0001) * params.fine;
   let t = scene.time * params.speed;
-  let broad = noise(vec2f(angle * 5.0 * params.fine, t * 0.22)) * 0.5 + 0.5;
-  let thin = noise(vec2f(angle * 17.0 * params.fine + 4.0, t * 0.35 + far * 0.25)) * 0.5 + 0.5;
+  let broad = noise3(vec3f(way * 5.0, t * 0.22)) * 0.5 + 0.5;
+  let thin = noise3(vec3f(way * 17.0 + 4.0, t * 0.35 + far * 0.25)) * 0.5 + 0.5;
   let shafts = smoothstep(0.32, 0.95, broad * 0.65 + thin * 0.45);
   let dust = 0.75 + 0.35 * fbm3(vec3f(p * 3.0 - vec2f(t * 0.2, 0.0), t * 0.3), 4);
   let fade = pow(clamp(1.0 - far / params.reach, 0.0, 1.0), 1.5);

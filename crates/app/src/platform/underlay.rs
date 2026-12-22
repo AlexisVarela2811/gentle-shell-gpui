@@ -34,8 +34,9 @@ mod macos {
     unsafe impl Send for Layer {}
 
     impl Underlay {
-        /// Put one under `window`'s contents, filling it at any size.
-        pub fn new(window: &Window) -> Option<Self> {
+        /// Put one under `window`'s contents, and under the one there is
+        /// already (`over`), filling it at any size.
+        pub fn new(window: &Window, over: Option<&Self>) -> Option<Self> {
             let main = MainThreadMarker::new()?;
             // GPUI's own `Window::window_handle` shadows the trait's.
             let Ok(RawWindowHandle::AppKit(handle)) =
@@ -62,7 +63,7 @@ mod macos {
             content.addSubview_positioned_relativeTo(
                 &view,
                 NSWindowOrderingMode::Below,
-                Some(gpui),
+                Some(over.map_or(gpui, |over| &over.view)),
             );
             Some(Self {
                 view,
@@ -107,7 +108,7 @@ mod other {
     pub enum Layer {}
 
     impl Underlay {
-        pub fn new(_: &Window) -> Option<Self> {
+        pub fn new(_: &Window, _: Option<&Self>) -> Option<Self> {
             None
         }
 

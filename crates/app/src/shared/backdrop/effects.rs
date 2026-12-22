@@ -165,10 +165,8 @@ impl Effects {
                 if !contains(&effect.region, (x0 + x1) / 2., (y0 + y1) / 2.) {
                     continue;
                 }
-                let corners =
-                    |[x0, y0, x1, y1]: [f32; 4]| vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
                 expanded.push(Effect {
-                    region: corners(lamp.region),
+                    region: within(&effect.region, lamp.region),
                     key: None,
                     // As wide as the room around it: its halo ends in
                     // nothing, not at a box.
@@ -184,12 +182,15 @@ impl Effects {
                             scale: 1.6,
                             ratio: 1.4,
                         },
-                        region: corners([
-                            (x0 - w * 0.6).max(0.),
-                            (y0 - h * 0.35).max(0.),
-                            (x1 + w * 0.6).min(1.),
-                            y1 - h * 0.12,
-                        ]),
+                        region: within(
+                            &effect.region,
+                            [
+                                (x0 - w * 0.6).max(0.),
+                                (y0 - h * 0.35).max(0.),
+                                (x1 + w * 0.6).min(1.),
+                                y1 - h * 0.12,
+                            ],
+                        ),
                         key: None,
                         feather: (w * 0.5).min(0.012),
                         speed: 0.9,
@@ -198,6 +199,8 @@ impl Effects {
                 }
             }
         }
+        // Cut to its region, a flame can be left with nothing.
+        expanded.retain(|effect| effect.region.len() >= 3);
         expanded.truncate(MAX_EFFECTS);
         Self {
             picture,
@@ -318,14 +321,13 @@ impl Effects {
 
 /// What could move in `picture`, read at a size that says enough.
 fn find(picture: &Picture) -> Option<Found> {
-    let width = (picture.width as u32).min(picture_motion::MAX_WIDTH);
-    let height = (picture.height as f32 * width as f32 / picture.width as f32).round() as u32;
+    let (width, height) = picture_motion::reading_size(picture.width as u32, picture.height as u32);
     let whole = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
         picture.width as u32,
         picture.height as u32,
         &picture.rgba,
     )?;
-    let small = image::imageops::thumbnail(&whole, width, height.max(1));
+    let small = image::imageops::thumbnail(&whole, width, height);
     picture_motion::find(small.as_raw(), width as usize, height as usize)
 }
 
@@ -691,6 +693,36 @@ fn contains(points: &[(f32, f32)], x: f32, y: f32) -> bool {
     inside
 }
 
+/// The part of a polygon inside `[x0, y0, x1, y1]`: cut along each side in
+/// turn. Empty when they don't meet.
+fn within(points: &[(f32, f32)], [x0, y0, x1, y1]: [f32; 4]) -> Vec<(f32, f32)> {
+    type Point = (f32, f32);
+    // How far inside each side a point is.
+    let sides: [&dyn Fn(Point) -> f32; 4] = [
+        &|(x, _)| x - x0,
+        &|(x, _)| x1 - x,
+        &|(_, y)| y - y0,
+        &|(_, y)| y1 - y,
+    ];
+    let mut left = points.to_vec();
+    for inside in sides {
+        let mut cut = Vec::with_capacity(left.len() + 4);
+        for (i, &a) in left.iter().enumerate() {
+            let b = left[(i + 1) % left.len()];
+            let (at_a, at_b) = (inside(a), inside(b));
+            if at_a >= 0. {
+                cut.push(a);
+            }
+            if (at_a >= 0.) != (at_b >= 0.) {
+                let k = at_a / (at_a - at_b);
+                cut.push((a.0 + (b.0 - a.0) * k, a.1 + (b.1 - a.1) * k));
+            }
+        }
+        left = cut;
+    }
+    left
+}
+
 /// The distance from (x, y) to the polygon's nearest edge.
 fn edge_distance(points: &[(f32, f32)], x: f32, y: f32) -> f32 {
     let mut best = f32::MAX;
@@ -752,6 +784,22 @@ mod tests {
             speed: 1.,
             strength,
         }
+    }
+
+    #[test]
+    fn a_found_lamp_keeps_to_the_region_it_was_asked_in() {
+        // A triangle that only takes in one corner of the box.
+        let asked = [(0., 0.), (0.5, 0.), (0., 0.5)];
+        let cut = within(&asked, [0.1, 0.1, 0.6, 0.6]);
+        assert!(cut.len() >= 3);
+        for (x, y) in cut {
+            assert!(x >= 0.099 && y >= 0.099 && x + y <= 0.501, "({x}, {y})");
+        }
+        // One that holds the whole box leaves it as it is.
+        let whole = [(0., 0.), (1., 0.), (1., 1.), (0., 1.)];
+        let mut kept = within(&whole, [0.2, 0.3, 0.4, 0.6]);
+        kept.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(kept, [(0.2, 0.3), (0.2, 0.6), (0.4, 0.3), (0.4, 0.6)]);
     }
 
     #[test]

@@ -141,8 +141,15 @@ pub fn builtin_image(name: &str) -> Option<&'static [u8]> {
         .map(|(_, bytes)| *bytes)
 }
 
-/// The last scene that failed: `(theme, why)`.
-static SCENE_ERROR: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+/// What of a theme failed or drew: its JavaScript, or what the GPU shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Scene,
+    Stage,
+}
+
+/// The last scene that failed: `(theme, which part, why)`.
+static SCENE_ERROR: std::sync::Mutex<Option<(String, Part, String)>> = std::sync::Mutex::new(None);
 
 /// Where a failing scene's error is written, so the agent that wrote the
 /// scene can read why it doesn't show.
@@ -150,8 +157,9 @@ pub fn error_file() -> Option<std::path::PathBuf> {
     crate::shared::themes::app_themes_dir().map(|dir| dir.join("scene-error.txt"))
 }
 
-/// A scene of `theme` failed (`Some`) or drew (`None`).
-fn report(theme: &str, error: Option<String>) {
+/// A `part` of `theme` failed (`Some`) or drew (`None`), which says nothing
+/// of the other one.
+fn report(theme: &str, part: Part, error: Option<String>) {
     let mut last = SCENE_ERROR.lock().unwrap();
     match error {
         Some(error) => {
@@ -161,9 +169,12 @@ fn report(theme: &str, error: Option<String>) {
                     format!("Theme \"{theme}\": the scene stopped.\n{error}\n"),
                 );
             }
-            *last = Some((theme.to_string(), error));
+            *last = Some((theme.to_string(), part, error));
         }
-        None if last.as_ref().is_some_and(|(t, _)| t == theme) => {
+        None if last
+            .as_ref()
+            .is_some_and(|(t, p, _)| t == theme && *p == part) =>
+        {
             *last = None;
             if let Some(path) = error_file() {
                 let _ = std::fs::remove_file(path);
@@ -193,8 +204,8 @@ pub fn scene_error(theme: &str) -> Option<String> {
         .lock()
         .unwrap()
         .as_ref()
-        .filter(|(t, _)| t == theme)
-        .map(|(_, e)| e.clone())
+        .filter(|(t, _, _)| t == theme)
+        .map(|(_, _, e)| e.clone())
 }
 
 /// The scene running for this window, and what it was started from; the
@@ -304,8 +315,14 @@ struct Running {
 /// What the GPU draws for this window, what it was started from, and the
 /// task that redraws the window when it has something for it.
 struct Staged {
+    theme: String,
+    /// It hides whatever is behind it.
+    covers: bool,
     layers: Option<Arc<LayerSource>>,
     key: String,
+    /// The one it takes over from, on view until this one has something to
+    /// show: a change of the Blur slider would blink otherwise.
+    before: Option<Box<Staged>>,
     runner: Runner,
     /// Where its frames go without the window being drawn.
     underlay: Option<Underlay>,
@@ -1065,13 +1082,17 @@ fn layer(
     // puts it, so what the scene draws on it stays on it.
     let camera = backdrop.camera.filter(|_| backdrop.picture_moves());
     let natural = backdrop.image_size.filter(|_| {
-        // Whoever paints it: a scene draws on it either way.
-        picture.is_some() && code.is_some() && placed
+        picture.is_some()
+            && !video_on
+            && code.is_some()
+            && (camera.is_some() || centered || picture_moves)
     });
     let clock = stage.as_ref().filter(|_| on_gpu).map(|s| s.clock.clone());
     let scene = code.as_ref().map(|code| {
+        // Another stage has another clock: a scene left with the old one
+        // would stop.
         let key = format!(
-            "{}|{}|{}|{:?}|{:?}|{:?}|{effects_blur}|{on_gpu}",
+            "{}|{}|{}|{:?}|{:?}|{:?}|{effects_blur}|{:?}",
             model::scene_colors(&theme),
             backdrop.cell,
             backdrop.speed,
@@ -1081,7 +1102,8 @@ fn layer(
                 .effects
                 .iter()
                 .filter(|_| picture_moves)
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>(),
+            clock.as_ref().map(Arc::as_ptr)
         );
         slot.update(cx, |slot, cx| {
             // Same scene code keeps the running one: by pointer (built-in
@@ -1363,9 +1385,17 @@ fn staged(
             }
     });
     if !same {
-        // The old one leaves the window before the new one enters it.
-        slot.update(cx, |slot, _| slot.stage = None);
-        let underlay = setup.covers.then(|| Underlay::new(window)).flatten();
+        let covers = setup.covers;
+        // Of several in a row, the last that showed.
+        let before = slot
+            .update(cx, |slot, _| slot.stage.take())
+            .and_then(|mut old| match old.runner.status() {
+                Status::Showing => Some(Box::new(old)),
+                _ => old.before.take(),
+            })
+            .filter(|old| covers && old.covers);
+        let over = before.as_ref().and_then(|old| old.underlay.as_ref());
+        let underlay = covers.then(|| Underlay::new(window, over)).flatten();
         let runner = Runner::start(
             RunnerSetup {
                 theme: theme.to_string(),
@@ -1375,6 +1405,10 @@ fn staged(
                     .map(|size| (size, backdrop.camera)),
                 speed: backdrop.speed,
                 pointer: pointer.clone(),
+                clock: before
+                    .as_ref()
+                    .filter(|old| old.theme == theme)
+                    .map(|old| old.runner.clock()),
                 stage: setup,
             },
             wish,
@@ -1403,8 +1437,11 @@ fn staged(
                 }
             });
             slot.stage = Some(Staged {
+                theme: theme.to_string(),
+                covers,
                 layers: backdrop.layers.clone(),
                 key,
+                before,
                 runner,
                 underlay,
                 _redraw: redraw,
@@ -1415,11 +1452,22 @@ fn staged(
         let stage = slot.stage.as_mut()?;
         stage.layers = backdrop.layers.clone();
         let status = stage.runner.status();
+        stage.runner.wish(wish);
+        if status != Status::Starting {
+            stage.before = None;
+        }
         if status == Status::Failed {
             stage.underlay = None;
             return None;
         }
-        stage.runner.wish(wish);
+        if let Some(before) = &stage.before {
+            before.runner.wish(wish);
+            return Some(StageView {
+                status: before.runner.status(),
+                clock: stage.runner.clock(),
+                image: before.runner.image(),
+            });
+        }
         Some(StageView {
             status,
             clock: stage.runner.clock(),

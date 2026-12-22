@@ -97,6 +97,8 @@ pub struct RunnerSetup {
     /// Seconds of scene time per second.
     pub speed: f32,
     pub pointer: Pointer,
+    /// The clock of the stage it takes over from, to go on from its time.
+    pub clock: Option<Arc<Clock>>,
 }
 
 struct Shared {
@@ -122,7 +124,7 @@ impl Runner {
             wish: Mutex::new(wish),
             status: AtomicU8::new(Status::Starting as u8),
             stop: AtomicBool::new(false),
-            clock: Arc::default(),
+            clock: setup.clock.clone().unwrap_or_default(),
             image: Mutex::default(),
         });
         let (tell, ready) = async_channel::bounded(1);
@@ -133,14 +135,14 @@ impl Runner {
             .spawn(move || {
                 crate::platform::power::background_thread();
                 if let Err(err) = run(&worker, &setup, &tell) {
-                    super::report(&setup.theme, Some(err));
+                    super::report(&setup.theme, super::Part::Stage, Some(err));
                     worker.say(Status::Failed, &tell);
                 }
             });
         let thread = match spawned {
             Ok(handle) => Some(handle.thread().clone()),
             Err(err) => {
-                super::report(&theme, Some(err.to_string()));
+                super::report(&theme, super::Part::Stage, Some(err.to_string()));
                 shared.status.store(Status::Failed as u8, Ordering::Relaxed);
                 None
             }
@@ -227,7 +229,7 @@ fn run(
     super::note_layers(&setup.theme, &notes);
     let mut failures = 0;
     let mut drawn: Option<Wish> = None;
-    let mut time = 0f64;
+    let mut time = setup.clock.as_ref().map_or(0., |clock| clock.now());
     let mut pointer = (0f32, 0f32);
     let mut last = Instant::now();
     // A running average of this thread's own work on a frame.
@@ -254,7 +256,7 @@ fn run(
             let step = 1. - (-POINTER_EASE * elapsed.as_secs_f32()).exp();
             pointer.0 += (to.0 - pointer.0) * step;
             pointer.1 += (to.1 - pointer.1) * step;
-        } else if drawn.is_none() {
+        } else if drawn.is_none() && setup.clock.is_none() {
             // A moment into it, not its empty start.
             time = STILL_AT;
         }
@@ -281,7 +283,7 @@ fn run(
             Ok((shown, waited)) => {
                 failures = 0;
                 if drawn.is_none() {
-                    super::report(&setup.theme, None);
+                    super::report(&setup.theme, super::Part::Stage, None);
                 }
                 drawn = Some(wish);
                 if let Shown::Pixels(image) = shown {
@@ -358,6 +360,10 @@ mod tests {
     /// A runner whose window paints its images itself, or `None` on a
     /// machine without a GPU, where it says so.
     fn painted(moving: bool) -> Option<Runner> {
+        painted_from(moving, None)
+    }
+
+    fn painted_from(moving: bool, clock: Option<Arc<Clock>>) -> Option<Runner> {
         let theme = crate::shared::themes::example_theme_texts()
             .iter()
             .filter_map(|text| {
@@ -375,6 +381,7 @@ mod tests {
                 picture: None,
                 speed: 1.,
                 pointer: Pointer::default(),
+                clock,
             },
             wish(moving, 160.),
         );
@@ -418,6 +425,20 @@ mod tests {
         let next = runner.image().unwrap();
         assert_ne!(next.id, first.id);
         assert_ne!(next.as_bytes(0), first.as_bytes(0), "it moves");
+    }
+
+    #[test]
+    fn a_stage_that_takes_over_goes_on_from_the_time_it_was() {
+        let clock = Arc::new(Clock::default());
+        clock.set(300., 0.);
+        // Moving or held still, and on the one clock whoever draws over it has.
+        for moving in [true, false] {
+            let Some(runner) = painted_from(moving, Some(clock.clone())) else {
+                return;
+            };
+            assert!(Arc::ptr_eq(&runner.clock(), &clock));
+            assert!((300. ..330.).contains(&clock.now()), "{}", clock.now());
+        }
     }
 
     #[test]

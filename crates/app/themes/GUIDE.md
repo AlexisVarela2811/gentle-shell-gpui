@@ -210,6 +210,9 @@ sets its values. `detail` (0.25–1) draws it at that share of the window's
 size: soft things look the same at 0.5 and cost a quarter. A shader that
 says `// @still` never changes: it is drawn once and kept, so it can be as
 detailed as you like (it can't read `scene.time`, `pointer` or `below`).
+Neither helps a shader that calls `below` (`water`, `rain-glass`) or is
+blended `multiply`: those are drawn in full on every frame. A `pinned` one
+isn't kept either, as it moves with the picture.
 
 Built-in shaders and their params:
 

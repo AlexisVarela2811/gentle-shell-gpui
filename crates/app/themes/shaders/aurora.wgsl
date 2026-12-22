@@ -53,7 +53,8 @@ fn paint(uv: vec2f) -> vec4f {
       let hem = smoothstep(-0.03, 0.03, h);
       let body = hem * (0.95 * exp(-max(h, 0.0) * 5.0) + 0.55 * exp(-max(h, 0.0) * 1.5) * ray);
       let color = blend(params.low, params.high, smoothstep(0.1, 0.62, h));
-      let hot = exp(-pow((h - 0.03) * 13.0, 2.0)) * 0.35;
+      let rim = (h - 0.03) * 13.0;
+      let hot = exp(-rim * rim) * 0.35;
       light += (color * body + vec3f(0.85, 1.0, 0.8) * hot) * sheet * alive * (1.0 - 0.18 * own);
     }
   }

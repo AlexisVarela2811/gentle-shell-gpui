@@ -325,13 +325,13 @@ impl Scene {
             .spawn(move || {
                 let theme = setup.theme.clone();
                 if let Err(err) = run(&worker, setup, &tell) {
-                    super::report(&theme, Some(err));
+                    super::report(&theme, super::Part::Scene, Some(err));
                 }
             });
         let thread = match spawned {
             Ok(handle) => Some(handle.thread().clone()),
             Err(err) => {
-                super::report(&theme, Some(err.to_string()));
+                super::report(&theme, super::Part::Scene, Some(err.to_string()));
                 None
             }
         };
@@ -672,7 +672,7 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
             Ok((commands, points)) => {
                 failures = 0;
                 if drawn.is_none() {
-                    super::report(&setup.theme, None);
+                    super::report(&setup.theme, super::Part::Scene, None);
                 }
                 drawn = Some(size);
                 // Effects render no finer than the window shows the picture.

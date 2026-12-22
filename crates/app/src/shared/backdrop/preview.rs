@@ -214,14 +214,15 @@ pub fn render(theme: &Theme) -> Option<Look> {
     let worst = costs.iter().max().copied().unwrap_or_default();
     // The GPU's part, over a second's worth of frames.
     let picture = natural.map(|n| image_rect(WINDOW, n, backdrop.camera.as_ref(), 20.));
-    let gpu = stage.as_mut().map(|stage| {
+    let gpu = stage.as_mut().and_then(|stage| {
         let took: Vec<Duration> = (0..TIMED)
             .filter_map(|i| {
                 let t = 20. + i as f64 / 24.;
                 Some(stage.render(&moment(t, picture)).ok()?.gpu)
             })
             .collect();
-        took.iter().sum::<Duration>() / took.len().max(1) as u32
+        // No frame drawn is no time, not none at all.
+        (!took.is_empty()).then(|| took.iter().sum::<Duration>() / took.len() as u32)
     });
     let rate = |cost: Duration, motion: super::Motion| {
         let limit = motion.pace();

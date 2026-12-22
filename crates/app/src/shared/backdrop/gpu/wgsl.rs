@@ -54,6 +54,31 @@ pub struct Compiled {
     pub notes: Vec<String>,
 }
 
+/// `code` without its comments (WGSL's block ones nest), to look for names
+/// in.
+fn uncommented(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    let (mut rest, mut depth) = (code, 0u32);
+    while let Some(c) = rest.chars().next() {
+        if depth == 0 && rest.starts_with("//") {
+            rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
+        } else if rest.starts_with("/*") {
+            depth += 1;
+            out.push(' ');
+            rest = &rest[2..];
+        } else if depth > 0 && rest.starts_with("*/") {
+            depth -= 1;
+            rest = &rest[2..];
+        } else {
+            if depth == 0 {
+                out.push(c);
+            }
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
+}
+
 /// Whether `code` defines a function called `name`.
 fn defines(code: &str, name: &str) -> bool {
     code.match_indices("fn").any(|(at, _)| {
@@ -70,7 +95,7 @@ fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// Whether `code` calls `name(` anywhere (comments too: harmless).
+/// Whether `code` calls `name(` anywhere.
 fn calls(code: &str, name: &str) -> bool {
     code.match_indices(name).any(|(at, _)| {
         !code[..at].ends_with(is_word) && code[at + name.len()..].trim_start().starts_with('(')
@@ -144,15 +169,16 @@ pub fn compile(name: &str, code: &str, params: &[(String, Param)]) -> Result<Com
     let mut notes = Vec::new();
     let declared = declared(code).map_err(|e| format!("{name}, {e}"))?;
     let params = settle(declared, params, &mut notes);
-    if !defines(code, "paint") {
+    let bare = uncommented(code);
+    if !defines(&bare, "paint") {
         return Err(format!("{name} must define `fn paint(uv: vec2f) -> vec4f`"));
     }
-    let below = calls(code, "below");
+    let below = calls(&bare, "below");
 
     // The shader goes first: errors then name its own lines.
     let mut source = format!("{code}\n{KIT}\n");
     for (helper, args, result) in HELPERS {
-        if !defines(code, helper) {
+        if !defines(&bare, helper) {
             let names: Vec<&str> = args
                 .split(", ")
                 .filter_map(|arg| arg.split(':').next())
@@ -164,7 +190,7 @@ pub fn compile(name: &str, code: &str, params: &[(String, Param)]) -> Result<Com
             );
         }
     }
-    if below && !defines(code, "below") {
+    if below && !defines(&bare, "below") {
         source.push_str(
             "fn below(uv: vec2f) -> vec3f {\n\
              let area = kit_area();\n\
@@ -256,15 +282,20 @@ fn work(module: &naga::Module) -> u64 {
     // A function comes after the ones it calls.
     let mut costs: Vec<u64> = Vec::with_capacity(module.functions.len());
     for (_, function) in module.functions.iter() {
-        let cost = function.expressions.len() as u64 + steps(&function.body, &costs);
-        costs.push(cost);
+        costs.push(cost(function, &costs));
     }
     module
         .entry_points
         .iter()
-        .map(|entry| entry.function.expressions.len() as u64 + steps(&entry.function.body, &costs))
+        .map(|entry| cost(&entry.function, &costs))
         .max()
         .unwrap_or(0)
+}
+
+/// It stops at the most a number holds: one that came round to a small
+/// number would pass for a light shader.
+fn cost(function: &naga::Function, costs: &[u64]) -> u64 {
+    (function.expressions.len() as u64).saturating_add(steps(&function.body, costs))
 }
 
 fn steps(block: &naga::Block, costs: &[u64]) -> u64 {
@@ -469,16 +500,33 @@ mod tests {
 
     #[test]
     fn calls_that_double_at_every_step_are_refused() {
-        let mut code = String::from("fn f0(x: f32) -> f32 { return sin(x); }\n");
-        for i in 1..30 {
-            let _ = writeln!(
+        // The longest come to more steps than a number holds.
+        for depth in [30, 62, 64, 70, 90] {
+            let mut code = String::from("fn step0(x: f32) -> f32 { return sin(x); }\n");
+            for i in 1..depth {
+                let _ = writeln!(
+                    code,
+                    "fn step{i}(x: f32) -> f32 {{ return step{p}(x) + step{p}(x + 1.0); }}",
+                    p = i - 1
+                );
+            }
+            let _ = write!(
                 code,
-                "fn f{i}(x: f32) -> f32 {{ return f{p}(x) + f{p}(x + 1.0); }}",
-                p = i - 1
+                "fn paint(uv: vec2f) -> vec4f {{ return vec4f(step{}(uv.x)); }}",
+                depth - 1
             );
+            assert!(error(&code).contains("too much per pixel"), "{depth}");
         }
-        code.push_str("fn paint(uv: vec2f) -> vec4f { return vec4f(f29(uv.x)); }");
-        assert!(error(&code).contains("too much per pixel"));
+    }
+
+    #[test]
+    fn a_comment_defines_and_calls_nothing() {
+        let code = "// fn noise(p: vec2f) -> f32 { return 0.0; }\n\
+                    /* fn luma(c: vec3f) /* below(uv) */ fn hash(p: vec2f) */\n\
+                    fn paint(uv: vec2f) -> vec4f { return vec4f(noise(uv) + luma(vec3f(hash(uv)))); }";
+        let shader = compile("mine.wgsl", code, &[]).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!shader.below);
+        assert!(error("// fn paint(uv: vec2f) -> vec4f").contains("must define `fn paint"));
     }
 
     #[test]

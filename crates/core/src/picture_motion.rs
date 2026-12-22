@@ -11,7 +11,10 @@
 //! doesn't.
 
 /// Pictures are read at most this wide: finer detail says nothing more.
-pub const MAX_WIDTH: u32 = 1200;
+const MAX_WIDTH: u32 = 1200;
+/// And with at most this many pixels, however tall: reading one takes some
+/// 80 bytes for each.
+const MAX_READ: f32 = 2_000_000.;
 /// The most lamps found, the brightest first.
 pub const MAX_LAMPS: usize = 8;
 /// The room around a lamp for its halo, as a share of the picture's width.
@@ -188,6 +191,16 @@ fn span(group: &[usize], width: usize) -> [usize; 4] {
         let (x, y) = (at % width, at / width);
         [s[0].min(x), s[1].min(y), s[2].max(x), s[3].max(y)]
     })
+}
+
+/// The size to read a `width` × `height` picture at.
+pub fn reading_size(width: u32, height: u32) -> (u32, u32) {
+    let (w, h) = (width.max(1) as f32, height.max(1) as f32);
+    let scale = (MAX_WIDTH as f32 / w)
+        .min((MAX_READ / (w * h)).sqrt())
+        .min(1.);
+    let side = |n: f32| ((n * scale).round() as u32).max(1);
+    (side(w), side(h))
 }
 
 /// Read a picture's `rgba` pixels (`width` × `height`); `None` for one too
@@ -569,6 +582,16 @@ mod tests {
         let h = (x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263);
         let h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
         ((h ^ (h >> 16)) & 0xffff) as f32 / 65535.
+    }
+
+    #[test]
+    fn a_very_tall_picture_is_read_small_and_the_usual_ones_as_wide_as_said() {
+        assert_eq!(reading_size(3065, 2048), (1200, 802));
+        assert_eq!(reading_size(800, 600), (800, 600));
+        let (width, height) = reading_size(1000, 20_000);
+        assert!(width * height <= 2_010_000, "{width} x {height}");
+        assert!((height as f32 / width as f32 - 20.).abs() < 0.1);
+        assert_eq!(reading_size(100_000, 1), (1200, 1));
     }
 
     /// Dark rock under a smooth sky, with whatever `over` paints on it.

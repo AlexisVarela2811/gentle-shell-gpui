@@ -606,6 +606,20 @@ impl Gpu {
         Ok(took)
     }
 
+    /// What `make` makes, or what the GPU says against it. Only of what this
+    /// thread does meanwhile: a preview and the window share the device.
+    fn attempt<T>(&self, make: impl FnOnce() -> T) -> Result<T, String> {
+        let broken = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let refused = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let made = make();
+        let refused = smol::block_on(refused.pop());
+        let broken = smol::block_on(broken.pop());
+        match refused.or(broken) {
+            Some(error) => Err(error.to_string()),
+            None => Ok(made),
+        }
+    }
+
     /// What went wrong since it was last asked.
     fn trouble(&self) -> Option<String> {
         if self.lost.load(Ordering::Relaxed) {
@@ -993,18 +1007,12 @@ impl Stage {
                         }
                     };
                     notes.extend(shader.notes.iter().map(|note| format!("{at}.{note}")));
-                    let module = gpu
-                        .device
-                        .create_shader_module(wgpu::ShaderModuleDescriptor {
-                            label: Some(name),
-                            source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(
-                                shader.module,
-                            )),
-                        });
                     // One that reads what is under it, or multiplies it, is
                     // drawn in place.
                     let share = asked.unwrap_or_else(|| detail(code));
-                    let still = still(code);
+                    // Pinned, it goes where the camera takes the picture: a
+                    // kept drawing would stay behind.
+                    let still = still(code) && !layer.pinned;
                     let apart = !shader.below && layer.blend != Blend::Multiply;
                     let soft = (apart && (share < 1. || still)).then(|| Soft {
                         share,
@@ -1031,11 +1039,24 @@ impl Stage {
                     } else {
                         layer.blend
                     };
-                    let pipeline = gpu.layer(&module, "kit_quad", "shader_fs", blend, LIGHT);
-                    if let Some(error) = gpu.trouble() {
-                        notes.push(format!("{at}.shader: the GPU refused it.\n{error}"));
-                        continue;
-                    }
+                    let made = gpu.attempt(|| {
+                        let source =
+                            wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(shader.module));
+                        let module =
+                            gpu.device
+                                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                                    label: Some(name),
+                                    source,
+                                });
+                        gpu.layer(&module, "kit_quad", "shader_fs", blend, LIGHT)
+                    });
+                    let pipeline = match made {
+                        Ok(pipeline) => pipeline,
+                        Err(error) => {
+                            notes.push(format!("{at}.shader: the GPU refused it.\n{error}"));
+                            continue;
+                        }
+                    };
                     let mut quad = Quad::new(&gpu, pipeline, place, &shader.values, None);
                     quad.below = shader.below;
                     quad.soft = soft;
@@ -1096,10 +1117,10 @@ impl Stage {
         }
         // The first frame also waits for the driver to finish the pipelines.
         self.draw(TRIAL, &moment, None)?;
-        if self.draw(TRIAL, &moment, None)?.gpu > TRIAL_LIMIT {
+        if self.trial(&moment, None)? > TRIAL_LIMIT {
             let mut kept = Vec::new();
             for (i, name) in names.iter().enumerate() {
-                let took = self.draw(TRIAL, &moment, Some(i))?.gpu;
+                let took = self.trial(&moment, Some(i))?;
                 kept.push(took <= TRIAL_LIMIT);
                 if took > TRIAL_LIMIT {
                     notes.push(format!(
@@ -1115,6 +1136,15 @@ impl Stage {
         }
         self.targets = None;
         Ok(())
+    }
+
+    /// How long a tiny frame takes with every shader in it drawn, also those
+    /// that are kept from then on.
+    fn trial(&mut self, moment: &Moment, only: Option<usize>) -> Result<Duration, String> {
+        if let Some(targets) = &mut self.targets {
+            targets.kept = false;
+        }
+        Ok(self.draw(TRIAL, moment, only)?.gpu)
     }
 
     /// The pixels a frame of a `size` window is drawn at now.
@@ -1854,6 +1884,31 @@ mod tests {
             "{:?}",
             at(&frame, 80, 50)
         );
+    }
+
+    #[test]
+    fn a_pinned_shader_that_never_changes_still_follows_the_picture() {
+        let Some(setup) = setup(
+            json!({"sky": ["#204060"], "layers": [
+                {"type": "shader", "pinned": true, "area": [0, 0, 0.25, 1],
+                 "shaderCode": "// @still\nfn paint(uv: vec2f) -> vec4f { return vec4f(1.0, 0.5, 0.0, 1.0); }"}
+            ]}),
+            true,
+        ) else {
+            return;
+        };
+        let (mut stage, notes) = Stage::new(&setup, None).unwrap();
+        assert_eq!(notes, Vec::<String>::new());
+        let mut seen = |picture| {
+            let moment = Moment {
+                picture: Some(picture),
+                ..moment(1.)
+            };
+            let frame = stage.render(&moment).unwrap();
+            close(at(&frame, 60, 50), [255, 128, 0, 255])
+        };
+        assert!(!seen([0., 0., 160., 100.]), "it ends at 40");
+        assert!(seen([0., 0., 320., 200.]), "zoomed in, at 80");
     }
 
     #[test]

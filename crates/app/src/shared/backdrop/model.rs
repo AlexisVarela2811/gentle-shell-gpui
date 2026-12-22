@@ -907,7 +907,8 @@ fn bundle_layer(layer: &mut Map<String, Value>, dir: &Path) -> Result<(), String
             .filter(|name| !name.starts_with("data:"))
             .map(str::to_string)
     };
-    if let Some(name) = named(layer, "shader") {
+    // Its own code wins over a name, as when it is read.
+    if let Some(name) = named(layer, "shader").filter(|_| named(layer, "shaderCode").is_none()) {
         // A file beside the theme goes inside; a built-in name stays a name.
         let stem = name.trim_end_matches(".wgsl");
         if beside(Some(dir), &format!("{stem}.wgsl")).is_some() {
@@ -1052,6 +1053,22 @@ mod tests {
         // A path out of the folder is not followed.
         let theme = json!({"background": {"scene": "../mine.js", "sky": ["#000000"]}});
         assert_eq!(parse(&theme, Some(&dir), resolve).unwrap().scene, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_shared_layer_keeps_its_own_code_whatever_file_it_also_names() {
+        let dir = temp();
+        std::fs::write(dir.join("mine.wgsl"), "// the file's").unwrap();
+        for name in ["missing", "mine"] {
+            let theme = json!({"background": {"layers": [
+                {"type": "shader", "shader": name, "shaderCode": "// its own"}
+            ]}});
+            let shared = bundle(&theme.to_string(), &dir).unwrap();
+            let shared: Value = serde_json::from_str(&shared).unwrap();
+            let layer = &shared["background"]["layers"][0];
+            assert_eq!(layer["shaderCode"], "// its own", "{name}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
