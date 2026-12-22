@@ -226,6 +226,7 @@ struct RemoteShell {
 pub struct TerminalView {
     term: Arc<FairMutex<Crosswords<Listener>>>,
     pty: Option<MachineSender<Msg>>,
+    host_pty: bool,
     relay: Option<RemoteShell>,
     error: Option<SharedString>,
     focus_handle: FocusHandle,
@@ -608,6 +609,7 @@ impl TerminalView {
             lines: 24,
             engine_size: None,
         };
+        let launches_on_host = matches!(&launch, Launch::Pty(_, None, _));
         let shell_kind = match &launch {
             // A backend's (`wsl.exe`, `ssh`) and another machine's are Linux or macOS shells.
             Launch::Pty(_, Some(_), _) | Launch::Relay(_) => ShellKind::Posix,
@@ -688,6 +690,7 @@ impl TerminalView {
         let focus_handle = cx.focus_handle();
         Self {
             term,
+            host_pty: launches_on_host && pty.is_some(),
             pty,
             relay,
             error,
@@ -906,6 +909,13 @@ impl TerminalView {
 
     pub(crate) fn has_pty(&self) -> bool {
         self.pty.is_some()
+    }
+
+    /// Whether this pane opened a host shell, even if its cwd is no longer
+    /// known. Local PTYs can also carry VM shells; the spawn choice is the
+    /// authority, not the current backend setting or the presence of a PTY.
+    pub(crate) fn is_host_pty(&self) -> bool {
+        self.host_pty
     }
 
     /// The folder this computer's login shell worked in when last read
