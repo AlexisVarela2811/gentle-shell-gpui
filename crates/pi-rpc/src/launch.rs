@@ -1271,8 +1271,8 @@ fn is_node_script(path: &str) -> bool {
 ///   folder: `"%~dp0\<path>"` (pnpm, which doubles `%` since 11, and yarn),
 ///   `"%dp0%\<path>"` (npm), `"$basedir/<path>"`, `"$basedir_win/<path>"`,
 ///   or absolute when it is on another drive.
-/// - a shell wrapper may quote a literal script path with single or double
-///   quotes: `exec node '/abs/x.mjs' "$@"`.
+/// - a shell wrapper may quote or leave literal a script path, in single or
+///   double quotes: `exec node '/abs/x.mjs' "$@"`.
 /// - a shell wrapper may name it through a variable: `CHECKOUT="/abs"` then
 ///   `REAL="$CHECKOUT/bin/x.mjs"`; only an absolute folder counts.
 fn shim_script(text: &str, dir: &Path) -> Option<PathBuf> {
@@ -1283,85 +1283,118 @@ fn shim_script(text: &str, dir: &Path) -> Option<PathBuf> {
         return Some(PathBuf::from(target.trim()));
     }
     let variables = shell_variables(text);
+    let resolve = |quoted: &str| -> Option<PathBuf> {
+        let expanded = variables.iter().rev().find_map(|(name, value)| {
+            quoted
+                .strip_prefix(&format!("${name}/"))
+                .map(|rest| format!("{value}/{rest}"))
+                .or_else(|| (quoted == format!("${name}")).then(|| value.clone()))
+        });
+        let quoted = expanded.as_deref().unwrap_or(quoted);
+        if !is_node_script(quoted) {
+            return None;
+        }
+        if let Some(path) = quoted.strip_prefix("%~dp0") {
+            return Some(join_relative(dir, &path.replace("%%", "%")));
+        }
+        let relative = ["%dp0%", "$basedir_win", "$basedir"]
+            .iter()
+            .find_map(|base| quoted.strip_prefix(base));
+        match relative {
+            Some(path) => Some(join_relative(dir, path)),
+            None => Path::new(quoted)
+                .is_absolute()
+                .then(|| PathBuf::from(quoted)),
+        }
+    };
+    if let Some(path) = text
+        .lines()
+        .filter_map(node_command_script)
+        .find_map(|script| resolve(&script))
+    {
+        return Some(path);
+    }
     text.lines()
-        .flat_map(quoted_words)
-        .filter_map(move |quoted| {
-            let expanded = variables.iter().rev().find_map(|(name, value)| {
-                quoted
-                    .strip_prefix(&format!("${name}/"))
-                    .map(|rest| format!("{value}/{rest}"))
-            });
-            expanded
-                .as_deref()
-                .or(Some(quoted))
-                .filter(|q| is_node_script(q))
-                .map(str::to_string)
-        })
-        .find_map(|quoted| {
-            if let Some(path) = quoted.strip_prefix("%~dp0") {
-                return Some(join_relative(dir, &path.replace("%%", "%")));
-            }
-            let relative = ["%dp0%", "$basedir_win", "$basedir"]
-                .iter()
-                .find_map(|base| quoted.strip_prefix(base));
-            match relative {
-                Some(path) => Some(join_relative(dir, path)),
-                None => Path::new(&quoted)
-                    .is_absolute()
-                    .then(|| PathBuf::from(quoted)),
-            }
-        })
+        .flat_map(|line| line.split('"').skip(1).step_by(2))
+        .find_map(&resolve)
 }
 
-/// The quoted words of one line: double-quoted words first, then
-/// single-quoted words that are not a Node option's value. A quote of the
-/// other kind inside is literal, as a shell reads it; comments are skipped.
-fn quoted_words(line: &str) -> Vec<&str> {
-    if line.trim_start().starts_with('#') {
-        return Vec::new();
+/// The script argument of a Node command on `line`, quoted or not, skipping
+/// Node options and their values. `None` when the line runs no Node script.
+fn node_command_script(line: &str) -> Option<String> {
+    let words = shell_words(line);
+    let node = words.iter().position(|word| is_node_program(word))?;
+    let mut rest = words[node + 1..].iter();
+    while let Some(word) = rest.next() {
+        if word.starts_with('-') {
+            let name = word.split('=').next().unwrap_or(word);
+            if !word.contains('=') && node_option_takes_value(name) {
+                rest.next();
+            }
+            continue;
+        }
+        return is_node_script(word).then(|| word.clone());
     }
-    let (mut double, mut single) = (Vec::new(), Vec::new());
-    let mut rest = line;
-    while let Some(start) = rest.find(['"', '\'']) {
-        let quote = rest.as_bytes()[start];
-        let Some(len) = rest[start + 1..].find(quote as char) else {
-            break;
-        };
-        let word = &rest[start + 1..start + 1 + len];
-        if quote == b'"' {
-            double.push(word);
-        } else {
-            let before = rest[..start].trim_end();
-            let option = before
-                .rsplit([' ', '\t'])
-                .next()
-                .unwrap_or("")
-                .trim_end_matches('=');
-            let takes_value = [
-                "-r",
-                "--require",
-                "--import",
-                "--loader",
-                "--experimental-loader",
-                "--env-file",
-                "--env-file-if-exists",
-                "-e",
-                "--eval",
-                "-p",
-                "--print",
-                "--input-type",
-                "--conditions",
-                "-C",
-                "--title",
-            ];
-            if !takes_value.contains(&option) {
-                single.push(word);
+    None
+}
+
+fn is_node_program(word: &str) -> bool {
+    matches!(
+        word.rsplit(['/', '\\']).next().unwrap_or(word),
+        "node" | "node.exe"
+    )
+}
+
+fn node_option_takes_value(option: &str) -> bool {
+    matches!(
+        option,
+        "-r" | "--require"
+            | "--import"
+            | "--loader"
+            | "--experimental-loader"
+            | "--env-file"
+            | "--env-file-if-exists"
+            | "-e"
+            | "--eval"
+            | "-p"
+            | "--print"
+            | "--input-type"
+            | "--conditions"
+            | "-C"
+            | "--title"
+    )
+}
+
+/// The words of one shell line, quotes removed and an unquoted `#` ending it.
+fn shell_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let (mut quote, mut started) = (None, false);
+    for c in line.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => word.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                started = true;
+            }
+            None if c == '#' && !started => break,
+            None if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            None => {
+                word.push(c);
+                started = true;
             }
         }
-        rest = &rest[start + 1 + len + 1..];
     }
-    double.extend(single);
-    double
+    if started {
+        words.push(word);
+    }
+    words
 }
 
 /// The `NAME="/abs"` (or `export NAME=/abs`) assignments of a shell wrapper,
@@ -3591,24 +3624,27 @@ mod managed_tests {
 
     #[test]
     fn a_single_quoted_literal_script_path_resolves() {
+        let dir = Path::new("/unused");
         let script = std::env::temp_dir().join("gentle-shell.mjs");
+        let unquoted = format!("#!/bin/sh\nexec node {} \"$@\"\n", script.display());
+        assert_eq!(shim_script(&unquoted, dir), Some(script.clone()));
         let wrapper = format!("#!/bin/sh\nexec node '{}' \"$@\"\n", script.display());
-        assert_eq!(
-            shim_script(&wrapper, Path::new("/unused")),
-            Some(script.clone())
-        );
-        // A preload passed through a Node option, a comment, and a trailing
-        // positional argument are not the script.
+        assert_eq!(shim_script(&wrapper, dir), Some(script.clone()));
+        // A preload passed through a quoted or unquoted Node option, an inline
+        // comment, and a trailing argument are not the script.
         let preload = std::env::temp_dir().join("preload.mjs");
         let argument = std::env::temp_dir().join("argument.mjs");
-        let noisy = format!(
-            "#!/bin/sh\n# exec node '{}'\nexec node -r '{}' '{}' \"$@\" '{}'\n",
-            argument.display(),
-            preload.display(),
-            script.display(),
-            argument.display()
-        );
-        assert_eq!(shim_script(&noisy, Path::new("/unused")), Some(script));
+        for option in ["-r", "'-r'", "\"-r\""] {
+            let noisy = format!(
+                "#!/bin/sh\n: # '{}'\nexec node {} '{}' '{}' \"$@\" \"{}\"\n",
+                argument.display(),
+                option,
+                preload.display(),
+                script.display(),
+                argument.display()
+            );
+            assert_eq!(shim_script(&noisy, dir), Some(script.clone()), "{option}");
+        }
     }
 
     #[test]
