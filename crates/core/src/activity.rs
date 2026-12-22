@@ -145,6 +145,7 @@ impl ThreadItem {
 /// (the official desktop app does the same). A dropped task keeps the status
 /// it last had: the publisher never drops an active task's summary, so a
 /// running helper missing from a document is not evidence that it finished.
+/// The retention bound trims finished history only, never active tasks.
 /// Newest documents win per id.
 pub fn retain_finished(previous: Option<Activity>, next: Option<Activity>) -> Activity {
     const KEEP: usize = 50;
@@ -157,7 +158,16 @@ pub fn retain_finished(previous: Option<Activity>, next: Option<Activity>) -> Ac
             next.tasks.push(task);
         }
     }
-    next.tasks.truncate(KEEP);
+    // A dropped active task survives even past KEEP finished tasks, and
+    // more than KEEP active tasks are all kept.
+    let mut finished = 0;
+    next.tasks.retain(|task| {
+        if task.summary.is_active() {
+            return true;
+        }
+        finished += 1;
+        finished <= KEEP
+    });
     next
 }
 
@@ -438,6 +448,67 @@ mod tests {
         assert_eq!(merged.tasks.len(), 1);
         assert_eq!(merged.tasks[0].summary.status, "completed");
         assert_eq!(merged.tasks[0].summary.ended_at, Some(1732000004200));
+    }
+
+    /// The retention bound trims finished history only: a running helper the
+    /// newest document omits survives even when that document already lists
+    /// KEEP finished tasks, and active tasks are never evicted past KEEP.
+    #[test]
+    fn the_keep_bound_trims_only_finished_history() {
+        let running = parse(&[PAYLOAD.to_string()]);
+        let finished: Vec<serde_json::Value> = (0..50)
+            .map(|i| {
+                serde_json::json!({"summary": {
+                    "id": format!("t_done_{i}"),
+                    "agent": "explore",
+                    "status": "completed",
+                    "endedAt": 1732000000400u64
+                }})
+            })
+            .collect();
+        let next = parse(&[serde_json::json!({
+            "schema": SCHEMA,
+            "summary": {"finished": 50},
+            "tasks": finished,
+        })
+        .to_string()]);
+        let merged = retain_finished(running, next);
+        assert_eq!(merged.tasks.len(), 51);
+        let kept = merged
+            .tasks
+            .iter()
+            .find(|t| t.summary.id == "t_abc123")
+            .expect("a retained running task survives the bound");
+        assert_eq!(kept.summary.status, "running");
+        assert_eq!(
+            merged
+                .tasks
+                .iter()
+                .filter(|t| !t.summary.is_active())
+                .count(),
+            50
+        );
+
+        // More than KEEP active tasks are all kept too.
+        let running = parse(&[PAYLOAD.to_string()]);
+        let active: Vec<serde_json::Value> = (0..60)
+            .map(|i| {
+                serde_json::json!({"summary": {
+                    "id": format!("t_run_{i}"),
+                    "agent": "worker",
+                    "status": "running"
+                }})
+            })
+            .collect();
+        let next = parse(&[serde_json::json!({
+            "schema": SCHEMA,
+            "summary": {"running": 60},
+            "tasks": active,
+        })
+        .to_string()]);
+        let merged = retain_finished(running, next);
+        assert_eq!(merged.tasks.len(), 61);
+        assert!(merged.tasks.iter().all(|t| t.summary.status == "running"));
     }
 
     /// A widget frame that never arrived (dropped, cleared or unparseable)
