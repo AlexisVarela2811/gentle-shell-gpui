@@ -44,9 +44,14 @@ fn desktop_dir() -> Option<PathBuf> {
 
 /// The desktop's data folder when the app keeps workspaces on this host,
 /// whether or not it is running and can be read; `None` on a host without
-/// the app, whose workspaces this server keeps itself.
+/// the app, whose workspaces this server keeps itself. An app opened before
+/// it saved any has left its instance file.
 fn desktop() -> Option<PathBuf> {
-    desktop_dir().filter(|dir| exists(&dir.join(FILE)))
+    desktop_dir().filter(|dir| {
+        [FILE, workspace_ipc::INSTANCE_FILE]
+            .iter()
+            .any(|file| exists(&dir.join(file)))
+    })
 }
 
 /// Only a file known to be missing is: one that can't be looked at is there.

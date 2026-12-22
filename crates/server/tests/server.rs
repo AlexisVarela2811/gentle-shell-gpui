@@ -8322,6 +8322,25 @@ fn phone_workspaces_on_a_host_without_the_app_are_kept_by_the_server() {
 }
 
 #[test]
+fn an_app_that_has_saved_no_workspaces_yet_still_keeps_them() {
+    let scratch = Scratch::new("wnew");
+    let project = scratch.project().canonicalize().unwrap();
+    let desktop = project.join("new-app");
+    std::fs::create_dir_all(&desktop).unwrap();
+    // What the app leaves when it opens; nothing listens there.
+    let instance = json!({"port": 1, "token": "t", "pid": 1}).to_string();
+    std::fs::write(desktop.join("instance.json"), instance).unwrap();
+    let (port, prefix) = headless_host(&scratch, &desktop);
+    let body = json!({"root": project});
+    let create = "/api/workspaces/create";
+    assert_eq!(
+        http((port, &prefix), "POST", create, None, Some(&body)).0,
+        503
+    );
+    assert!(!scratch.0.join("state/workspaces.json").exists());
+}
+
+#[test]
 fn a_corrupt_server_workspace_catalog_is_refused_and_never_replaced() {
     let scratch = Scratch::new("wbad");
     let project = scratch.project().canonicalize().unwrap();
