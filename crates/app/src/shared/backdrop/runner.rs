@@ -7,7 +7,7 @@
 //! and at its own pace; both read one [`Clock`], so what a scene draws on
 //! the picture stays on it.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,23 +35,45 @@ pub(super) const STILL_AT: f64 = 20.;
 const MAX_FAILURES: u32 = 3;
 
 /// Scene time, as the last frame left it.
-pub struct Clock(Mutex<(f64, Instant, f64)>);
+pub struct Clock(Mutex<Reading>);
+
+struct Reading {
+    time: f64,
+    at: Instant,
+    rate: f64,
+    /// The runner that said so ([`Shared::number`]).
+    by: u64,
+}
 
 impl Default for Clock {
     fn default() -> Self {
-        Self(Mutex::new((STILL_AT, Instant::now(), 0.)))
+        Self(Mutex::new(Reading {
+            time: STILL_AT,
+            at: Instant::now(),
+            rate: 0.,
+            by: 0,
+        }))
     }
 }
 
 impl Clock {
-    /// Scene time is `time` now and runs at `rate` (0 holds it).
-    fn set(&self, time: f64, rate: f64) {
-        *self.0.lock().unwrap() = (time, Instant::now(), rate);
+    /// Scene time is `time` now and runs at `rate` (0 holds it), says runner
+    /// `by`. Once a later one spoke, one that is about to end isn't heard.
+    fn set(&self, by: u64, time: f64, rate: f64) {
+        let mut reading = self.0.lock().unwrap();
+        if by >= reading.by {
+            *reading = Reading {
+                time,
+                at: Instant::now(),
+                rate,
+                by,
+            };
+        }
     }
 
     pub fn now(&self) -> f64 {
-        let (time, at, rate) = *self.0.lock().unwrap();
-        time + at.elapsed().min(STEP).as_secs_f64() * rate
+        let reading = self.0.lock().unwrap();
+        reading.time + reading.at.elapsed().min(STEP).as_secs_f64() * reading.rate
     }
 }
 
@@ -102,6 +124,8 @@ pub struct RunnerSetup {
 }
 
 struct Shared {
+    /// Later runners have higher ones.
+    number: u64,
     wish: Mutex<Wish>,
     status: AtomicU8,
     stop: AtomicBool,
@@ -120,7 +144,9 @@ pub struct Runner {
 
 impl Runner {
     pub fn start(setup: RunnerSetup, wish: Wish) -> Self {
+        static STARTED: AtomicU64 = AtomicU64::new(1);
         let shared = Arc::new(Shared {
+            number: STARTED.fetch_add(1, Ordering::Relaxed),
             wish: Mutex::new(wish),
             status: AtomicU8::new(Status::Starting as u8),
             stop: AtomicBool::new(false),
@@ -241,7 +267,7 @@ fn run(
         // Held still: one frame, until what it shows changes.
         let done = !wish.moving && drawn.is_some_and(|drawn| drawn.same_picture(&wish));
         if width < 1. || height < 1. || done {
-            shared.clock.set(time, 0.);
+            shared.clock.set(shared.number, time, 0.);
             stage.rest();
             std::thread::park();
             // Scene time doesn't run while it rests.
@@ -261,7 +287,7 @@ fn run(
             time = STILL_AT;
         }
         let rate = if wish.moving { setup.speed } else { 0. };
-        shared.clock.set(time, f64::from(rate));
+        shared.clock.set(shared.number, time, f64::from(rate));
         let moment = Moment {
             size: wish.size,
             time,
@@ -346,14 +372,17 @@ mod tests {
     fn the_clock_runs_between_frames_but_never_far_past_the_last() {
         let clock = Clock::default();
         assert_eq!(clock.now(), STILL_AT);
-        clock.set(5., 2.);
+        clock.set(1, 5., 2.);
         std::thread::sleep(Duration::from_millis(20));
         let soon = clock.now();
         assert!((5.04..5.5).contains(&soon), "{soon}");
         // A frame that never came: time waits a quarter second on, not more.
-        clock.0.lock().unwrap().1 -= Duration::from_secs(9);
+        clock.0.lock().unwrap().at -= Duration::from_secs(9);
         assert_eq!(clock.now(), 5.5);
-        clock.set(7., 0.);
+        clock.set(2, 7., 0.);
+        assert_eq!(clock.now(), 7.);
+        // The one that was replaced has no say any more.
+        clock.set(1, 90., 1.);
         assert_eq!(clock.now(), 7.);
     }
 
@@ -430,7 +459,7 @@ mod tests {
     #[test]
     fn a_stage_that_takes_over_goes_on_from_the_time_it_was() {
         let clock = Arc::new(Clock::default());
-        clock.set(300., 0.);
+        clock.set(0, 300., 0.);
         // Moving or held still, and on the one clock whoever draws over it has.
         for moving in [true, false] {
             let Some(runner) = painted_from(moving, Some(clock.clone())) else {

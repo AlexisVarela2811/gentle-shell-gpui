@@ -107,7 +107,7 @@ pub fn shader_reference() -> String {
 
 /// The most pixels a frame draws: a 1440 × 1000 window's. The picture lies
 /// behind glass; a larger window shows it scaled up.
-const MAX_PIXELS: f32 = 1_440_000.;
+pub const MAX_PIXELS: f32 = 1_440_000.;
 /// How much of that each side keeps as the GPU falls behind.
 const SCALES: [f32; 6] = [1., 0.85, 0.7, 0.55, 0.45, 0.35];
 /// The most of the GPU's time frames may take before they are drawn smaller.
@@ -459,7 +459,7 @@ impl Gpu {
     fn per_frame(&self, count: usize) -> wgpu::Buffer {
         use wgpu::BufferUsages as U;
         let write = if self.mappable {
-            U::MAP_WRITE
+            U::MAP_WRITE | U::COPY_DST
         } else {
             U::COPY_DST
         };
@@ -480,10 +480,16 @@ impl Gpu {
         }
         buffer.map_async(wgpu::MapMode::Write, .., |_| {});
         let _ = self.device.poll(wgpu::PollType::Poll);
-        if let Ok(mut mapped) = buffer.get_mapped_range_mut(..) {
-            mapped.copy_from_slice(&bytes);
-        }
+        let mapped = buffer
+            .get_mapped_range_mut(..)
+            .map(|mut mapped| mapped.copy_from_slice(&bytes))
+            .is_ok();
         buffer.unmap();
+        // A frame that took too long may still be reading it: the queue
+        // writes it after that one.
+        if !mapped {
+            self.queue.write_buffer(buffer, 0, &bytes);
+        }
     }
 
     /// A layer's group: its values, its picture and an effect's mask.

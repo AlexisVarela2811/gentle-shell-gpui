@@ -114,9 +114,6 @@ pub fn render(theme: &Theme) -> Option<Look> {
     if let Some(setup) = backdrop.stage(theme, covers, 0.) {
         match Stage::new(&setup, None) {
             Ok((ready, notes)) => {
-                if covers {
-                    effects = None;
-                }
                 if backdrop.layers.is_some() {
                     let _ = writeln!(
                         report,
@@ -169,10 +166,6 @@ pub fn render(theme: &Theme) -> Option<Look> {
             (Some(rect), Some((iw, _))) => rect[2] / iw,
             _ => 1.,
         };
-        let patches = effects
-            .as_mut()
-            .map(|e| e.render(t, shown))
-            .unwrap_or_default();
         let layers = match stage.as_mut().map(|s| s.render(&moment(t, image))) {
             Some(Ok(frame)) => {
                 let (width, height) = frame.pixels.dimensions();
@@ -189,6 +182,12 @@ pub fn render(theme: &Theme) -> Option<Look> {
             }
             None => None,
         };
+        // What covers the picture draws its effects too.
+        let patches = effects
+            .as_mut()
+            .filter(|_| !covers || layers.is_none())
+            .map(|e| e.render(t, shown))
+            .unwrap_or_default();
         let svg = frame_svg(
             theme,
             &commands,
@@ -209,6 +208,9 @@ pub fn render(theme: &Theme) -> Option<Look> {
         Some((iw, ih)) => image_rect(WINDOW, (iw, ih), backdrop.camera.as_ref(), 20.)[2] / iw,
         None => 1.,
     };
+    if covers && stage.is_some() {
+        effects = None;
+    }
     let costs = timed(&engine, effects.as_mut(), shown, WINDOW);
     let average = costs.iter().sum::<Duration>() / costs.len().max(1) as u32;
     let worst = costs.iter().max().copied().unwrap_or_default();
@@ -224,22 +226,25 @@ pub fn render(theme: &Theme) -> Option<Look> {
         // No frame drawn is no time, not none at all.
         (!took.is_empty()).then(|| took.iter().sum::<Duration>() / took.len() as u32)
     });
-    let rate = |cost: Duration, motion: super::Motion| {
+    // `larger`: how many times the pixels of `WINDOW` the GPU draws.
+    let rate = |cost: Duration, larger: f32, motion: super::Motion| {
         let limit = motion.pace();
         let drawn = Pace {
             share: GPU_SHARE,
             ..limit
         };
-        let interval = pace(cost, limit).max(pace(gpu.unwrap_or_default(), drawn));
+        let gpu = gpu.unwrap_or_default().mul_f32(larger);
+        let interval = pace(cost, limit).max(pace(gpu, drawn));
         1. / interval.as_secs_f64()
     };
     let (fps, fluid) = (
-        rate(average, super::Motion::Smooth),
-        rate(average, super::Motion::Fluid),
+        rate(average, 1., super::Motion::Smooth),
+        rate(average, 1., super::Motion::Fluid),
     );
     let large = timed(&engine, effects.as_mut(), shown, LARGE);
     let large = large.iter().sum::<Duration>() / large.len().max(1) as u32;
-    let large_fps = rate(large, super::Motion::Smooth);
+    let most = super::gpu::MAX_PIXELS / (WINDOW.0 * WINDOW.1);
+    let large_fps = rate(large, most, super::Motion::Smooth);
     let _ = writeln!(
         report,
         "Moments: t = 2, 8, 20 and 45 s, left to right and top to bottom, each a 1280 x 800 window shown at half size.\n\
@@ -449,7 +454,9 @@ fn coordinate_grid(theme: &Theme) -> Option<Vec<u8>> {
     // What the effects that look for their pixels found.
     let picture = Picture::decode(&image.bytes, 0.)?;
     for map in Effects::new(picture, &backdrop.effects).maps() {
-        if map.effect.key.is_none() {
+        // Not those that move all of their region. A light on a lamp that
+        // was found has no key either, but the theme doesn't have it.
+        if map.effect.key.is_none() && backdrop.effects.contains(&map.effect) {
             continue;
         }
         let color = u32::from_str_radix(&tint(&map.effect)[1..], 16).ok()?;

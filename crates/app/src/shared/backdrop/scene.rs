@@ -663,7 +663,16 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
             time = 20.;
         }
         if let Some(clock) = &setup.clock {
-            time = clock.now();
+            // The window shows the picture as it is, and this a frame and a
+            // half behind when it moves between frames ([`Scene::tweened`]):
+            // it is drawn for when it will be seen.
+            let tween = shared.tween.lock().unwrap().is_some();
+            let behind = if moving && shared.latest.lock().unwrap().ticking(tween) {
+                previous * 3 / 2
+            } else {
+                Duration::ZERO
+            };
+            time = clock.now() + behind.as_secs_f64() * f64::from(setup.speed);
         }
         let image = setup.image.map(|(natural, camera)| {
             super::model::image_rect(size, natural, camera.as_ref(), time)
