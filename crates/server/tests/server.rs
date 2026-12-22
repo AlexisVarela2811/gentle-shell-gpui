@@ -8177,9 +8177,13 @@ fn phone_workspace_catalog_and_writes_do_not_reach_the_default_desktop_with_an_i
 /// Phone access on a host whose desktop data folder, `desktop`, has no
 /// saved workspaces, for `--web-local` requests.
 fn headless_host(scratch: &Scratch, desktop: &Path) -> (u16, String) {
+    headless_host_from(scratch.command("start"), scratch, desktop)
+}
+
+/// [`headless_host`], started by `start`.
+fn headless_host_from(mut start: Command, scratch: &Scratch, desktop: &Path) -> (u16, String) {
     let port = free_port();
-    let started = scratch
-        .command("start")
+    let started = start
         .arg(format!("--web={port}"))
         .arg("--web-local")
         .env("GENTLE_SHELL_GPUI_DATA_DIR", desktop)
@@ -8200,8 +8204,7 @@ fn phone_workspaces_on_a_host_without_the_app_are_kept_by_the_server() {
     let scratch = Scratch::new("whead");
     let project = scratch.project().canonicalize().unwrap();
     let desktop = project.join("no-app");
-    let state = scratch.0.join("state");
-    let catalog = state.join("workspaces.json");
+    let catalog = scratch.0.join("state/workspaces.json");
     let (port, prefix) = headless_host(&scratch, &desktop);
     let list = || http((port, &prefix), "GET", "/api/workspaces", None, None);
     let post = |action: &str, body: Value| {
@@ -8292,17 +8295,7 @@ fn phone_workspaces_on_a_host_without_the_app_are_kept_by_the_server() {
     assert_eq!(rename("SHOP", &shop, "Store"), (200, json!({"ok": true})));
     assert_eq!(rows(), [json!(["Store", shop]), json!(["shop 2", other])]);
 
-    // A save that fails is said, and leaves what was saved.
     let kept = std::fs::read(&catalog).unwrap();
-    let unavailable = (503, json!({"error": "workspace catalog is unavailable"}));
-    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o500)).unwrap();
-    let refused = [
-        post("create", json!({"root": project})),
-        rename("Store", &shop, "Lost"),
-    ];
-    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert_eq!(refused, [unavailable.clone(), unavailable]);
-    assert_eq!(std::fs::read(&catalog).unwrap(), kept);
 
     // The app, once it keeps workspaces here, is their only owner.
     std::fs::create_dir(&desktop).unwrap();
@@ -8319,6 +8312,63 @@ fn phone_workspaces_on_a_host_without_the_app_are_kept_by_the_server() {
         assert_eq!(std::fs::read_to_string(&app).unwrap(), text);
         assert_eq!(std::fs::read(&catalog).unwrap(), kept);
     }
+}
+
+/// What the phone tells a host's own failure from the desktop app's by.
+const OWN_CATALOG_FAILED: &str =
+    "the server keeps the workspaces here and could not read or save them";
+
+#[test]
+fn a_failed_save_of_the_servers_workspaces_is_said_and_keeps_what_was_saved() {
+    use std::os::unix::process::CommandExt as _;
+
+    const LIMIT: usize = 1 << 20;
+    let scratch = Scratch::new("wfull");
+    let project = scratch.project().canonicalize().unwrap();
+    let new = project.join("new");
+    std::fs::create_dir(&new).unwrap();
+    let mut start = scratch.command("start");
+    // No file of the server may grow past LIMIT: a write that fails for any
+    // user, root included, where a folder's permissions would not stop root.
+    unsafe {
+        start.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: LIMIT as libc::rlim_t,
+                rlim_max: LIMIT as libc::rlim_t,
+            };
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let (port, prefix) = headless_host_from(start, &scratch, &project.join("no-app"));
+    let catalog = scratch.0.join("state/workspaces.json");
+    let kept = json!({"workspaces": [
+        {"name": "Shop", "root": project},
+        {"name": "x".repeat(LIMIT), "root": "/synthetic/long"}
+    ]})
+    .to_string();
+    std::fs::write(&catalog, &kept).unwrap();
+    for (action, body) in [
+        ("create", json!({"root": new})),
+        (
+            "rename",
+            json!({"name": "Shop", "root": project, "newName": "Lost"}),
+        ),
+    ] {
+        let target = format!("/api/workspaces/{action}");
+        assert_eq!(
+            http((port, &prefix), "POST", &target, None, Some(&body)),
+            (503, json!({"error": OWN_CATALOG_FAILED})),
+            "{action}"
+        );
+        assert!(std::fs::read_to_string(&catalog).unwrap() == kept);
+    }
+    let log = std::fs::read_to_string(scratch.0.join("state/server.log")).unwrap();
+    let said = log.matches("could not save the workspaces: ").count();
+    assert_eq!(said, 2, "{log}");
 }
 
 #[test]
@@ -8346,7 +8396,15 @@ fn a_corrupt_server_workspace_catalog_is_refused_and_never_replaced() {
     let project = scratch.project().canonicalize().unwrap();
     let (port, prefix) = headless_host(&scratch, &project.join("no-app"));
     let catalog = scratch.0.join("state/workspaces.json");
-    for text in ["{", "{}", r#"{"workspaces":[{"name":"Shop"}]}"#] {
+    let log = scratch.0.join("state/server.log");
+    for (text, reason) in [
+        ("{", "is not valid JSON: EOF while parsing"),
+        ("{}", "is not a list of workspaces"),
+        (
+            r#"{"workspaces":[{"name":"Shop"}]}"#,
+            "has a workspace without a name and a root",
+        ),
+    ] {
         std::fs::write(&catalog, text).unwrap();
         for (method, target, body) in [
             ("GET", "/api/workspaces", None),
@@ -8363,10 +8421,17 @@ fn a_corrupt_server_workspace_catalog_is_refused_and_never_replaced() {
         ] {
             assert_eq!(
                 http((port, &prefix), method, target, None, body.as_ref()),
-                (503, json!({"error": "workspace catalog is unavailable"})),
+                (503, json!({"error": OWN_CATALOG_FAILED})),
                 "{method} {target} with {text}"
             );
         }
+        let log = std::fs::read_to_string(&log).unwrap();
+        // The state folder is named as the server was given it.
+        let said = format!(
+            "could not read the workspaces: {} {reason}",
+            catalog.display()
+        );
+        assert_eq!(log.matches(&said).count(), 3, "{said} in {log}");
         assert_eq!(std::fs::read_to_string(&catalog).unwrap(), text);
     }
 }

@@ -227,7 +227,11 @@ function openEvents() {
         if (!Array.isArray(list)) return;
         forgetStaleLatest(state.machines, list);
         for (const machine of list) {
-          for (const session of machine?.sessions || []) pendingWorkspaceAgents.delete(workspaceAgentKey(machine.id, session.id));
+          for (const session of machine?.sessions || []) {
+            const agent = workspaceAgentKey(machine.id, session.id);
+            listedAgents.add(agent);
+            pendingWorkspaceAgents.delete(agent);
+          }
         }
         state.machines = list;
         workspaceCreationHost = list.find((m) => m?.host === true && m.status === 'connected') || null;
@@ -911,7 +915,7 @@ function workspaceCreationSheet(catalog, changed) {
     } catch (error) {
       const message = [400, 422].includes(error.status) ? folderOnly() ? 'workspace_folder_invalid' : 'workspace_create_invalid'
         : error.status === 409 ? 'workspace_create_conflict'
-          : error.status === 503 && folderOnly() ? 'workspace_save_failed'
+          : ownCatalogFailed(error) ? 'workspace_save_failed'
             : [401, 403, 404, 405, 501, 503].includes(error.status) ? 'workspace_create_unavailable' : 'workspace_create_unknown';
       workspaceCreation = message === 'workspace_create_unknown' ? message : null;
       showFailure(message);
@@ -929,9 +933,13 @@ function workspaceCreationSheet(catalog, changed) {
 const SPACE_COLORS = new Set(['accent', 'info', 'teal', 'success', 'champagne', 'warning', 'danger', 'purple']);
 // The folder sessions of a saved workspace report: its root may be a symlink.
 const workspaceCwd = (row) => typeof row?.cwd === 'string' ? row.cwd : row?.root;
+// Keep in sync with `OWN_UNAVAILABLE` in `src/web/workspaces.rs`.
+const OWN_CATALOG_FAILED = 'the server keeps the workspaces here and could not read or save them';
+// The host's own workspaces failed: it has no Desktop to check.
+const ownCatalogFailed = (error) => error.status === 503 && error.message === OWN_CATALOG_FAILED;
 async function readWorkspaces() {
-  const data = await request('api/workspaces').catch(() => null);
-  if (!Array.isArray(data?.workspaces)) return { workspaces: [], notice: 'spaces_unavailable' };
+  const data = await request('api/workspaces').catch((error) => (ownCatalogFailed(error) ? { owner: 'server' } : null));
+  if (!Array.isArray(data?.workspaces)) return { workspaces: [], notice: 'spaces_unavailable', owner: data?.owner };
   const workspaces = data.workspaces.filter((row) => typeof row?.root === 'string' && row.root.trim() &&
     typeof row.name === 'string' && row.name.trim() && SPACE_COLORS.has(row.color));
   const notice = workspaces.length === data.workspaces.length ? null : workspaces.length ? 'spaces_partial' : 'spaces_unavailable';
@@ -998,6 +1006,8 @@ function spaceFolder(machine, { root, name, color, items, shared }, stale, dupli
 // Open acknowledgements can arrive before the machine feed. Keep them across
 // a trip to the conversation, but let the feed take over as soon as it knows one.
 const pendingWorkspaceAgents = new Map();
+// Every session the feed has listed, even if it is gone by now: an id is never reused.
+const listedAgents = new Set();
 const workspaceAgentKey = (machine, session) => JSON.stringify([machine, session]);
 
 // Keep the last row opened in a conversation for restorative Back. A complete
@@ -1325,8 +1335,9 @@ function workspaceDetail(kind, id, root, requested, acknowledgedWorkspace) {
     try {
       const data = await request('api/open', { machine: machine.id, cwd: root });
       if (typeof data?.session !== 'string' || !data.session) throw new Error();
-      // The feed can beat this response too; don't shadow its authoritative row.
-      if (!findSession(machine.id, data.session).session) pendingWorkspaceAgents.set(workspaceAgentKey(machine.id, data.session),
+      // The feed can beat this response too; don't shadow its row, nor bring back one it removed.
+      const agent = workspaceAgentKey(machine.id, data.session);
+      if (!listedAgents.has(agent)) pendingWorkspaceAgents.set(agent,
         { machine: machine.id, root, session: { id: data.session, title: ui('workspace_new_agent'), cwd: root } });
       if (left || findMachine()?.id !== machine.id) return;
       history.pushState(null, '', href(data.session));
@@ -1448,7 +1459,7 @@ function workspaceDetail(kind, id, root, requested, acknowledgedWorkspace) {
         const status = err.status;
         const message = [400, 422].includes(status) ? 'workspace_rename_invalid'
           : status === 409 ? 'workspace_rename_conflict'
-            : status === 503 && catalog?.owner === 'server' ? 'workspace_save_failed'
+            : ownCatalogFailed(err) ? 'workspace_save_failed'
               : [404, 405, 501, 503].includes(status) ? 'workspace_rename_unavailable' : 'workspace_rename_unknown';
         renameUnknown = message === 'workspace_rename_unknown';
         failure.textContent = ui(message);

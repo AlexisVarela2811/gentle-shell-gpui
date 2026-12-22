@@ -2703,7 +2703,7 @@ test('Espacios browses only host folders and opens the actual existing alias wit
 
 test('without the desktop app New workspace goes straight to the host folders and says what the server refused', async (t) => {
   const writes = [];
-  const outcomes = [answer({ error: 'private detail' }, 400), answer({ error: 'private detail' }, 503),
+  const outcomes = [answer({ error: 'private detail' }, 400), answer({ error: OWN_CATALOG_FAILED }, 503),
     answer({ name: 'project', root: '/host/project' })];
   let finishCatalog;
   const pendingCatalog = new Promise((resolve) => { finishCatalog = resolve; });
@@ -2733,6 +2733,37 @@ test('without the desktop app New workspace goes straight to the host folders an
   assert.deepEqual(writes, Array.from({ length: 3 }, () => ['api/workspaces/create', { root: '/host/project' }]));
   assert.deepEqual(routeParts(location.hash), ['spaces', 'saved', 'project', '@/host/project']);
   finishCatalog(answer({ owner: 'server', workspaces: [] }));
+  await nextTurn();
+});
+
+// What the server answers when its own workspaces can't be read or saved.
+const OWN_CATALOG_FAILED = 'the server keeps the workspaces here and could not read or save them';
+
+test('a host without the desktop app whose workspaces cannot be read is not told to check Desktop', async (t) => {
+  const failed = () => answer({ error: OWN_CATALOG_FAILED }, 503);
+  let finish;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  let reads = 0;
+  const { root, appEl, sources, go } = await phoneViews(t, 'en-x-own-unreadable', (path) => {
+    if (path === 'api/workspaces') return reads++ ? pending : failed();
+    if (path.startsWith('api/browse?')) return answer({ path: '/host/project', entries: [] });
+    return failed();
+  });
+  sources[0].fire('machines', [studio([], { sessionsKnown: true })]);
+  for (const catalogRead of [true, false]) {
+    go('#/spaces');
+    await nextTurn();
+    await buttonNamed(root, 'New workspace').click();
+    await nextTurn();
+    const dialog = workspaceCreationDialog(appEl);
+    assert.equal(byTag(dialog, 'INPUT').length, catalogRead ? 0 : 1, 'a failed read still says who keeps the workspaces');
+    if (!catalogRead) await buttonNamed(dialog, 'Browse host folders').click();
+    await nextTurn();
+    await buttonNamed(dialog, 'Use this folder').click();
+    assert.equal(workspaceCreationError(dialog), 'The host couldn’t save its workspaces.');
+    go('#/');
+  }
+  finish(failed());
   await nextTurn();
 });
 
@@ -2937,6 +2968,32 @@ test('two agents opened before the next machine list both remain openable until 
   assert.deepEqual(hrefs(), [secondHref], 'a session no longer remains provisional after it has been listed');
   assert.equal(currentAgent(root), undefined);
   assert.equal(writes.length, 2);
+});
+
+test('an open answered after the machine listed and dropped its session leaves no provisional row', async (t) => {
+  const saved = { name: 'JefCom', root: '/fixture/jefcom', color: 'teal' };
+  let finish;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  const { root, sources, go, follow } = await phoneViews(t, 'en-IE-x-late-open', (path) =>
+    path === 'api/workspaces' ? answer({ workspaces: [saved] }) : pending);
+  const feed = (sessions) => sources[0].fire('machines', [studio(sessions, { sessionsKnown: true })]);
+  feed([]);
+  go('#/spaces');
+  await nextTurn();
+  await follow(workspaceLink(root, saved.name));
+  await nextTurn();
+  const workspace = location.hash;
+  const opening = chooseWorkspaceAgent(root);
+  await nextTurn();
+  feed([{ id: 'brief', cwd: saved.root, title: 'Brief agent', state: 'idle' }]);
+  assert.deepEqual(agentNames(root), ['Brief agent']);
+  feed([]);
+  finish(answer({ session: 'brief' }));
+  await opening;
+  await nextTurn();
+  assert.deepEqual(agentLinks(root), []);
+  assert.match(root.textContent, /No agents yet/);
+  assert.equal(location.hash, workspace);
 });
 
 test('adding from a remote folder sends its own machine and root and never offers shared workspace rename', async (t) => {
@@ -3301,7 +3358,7 @@ test('a confirmed rename keeps its workspace and selection when the catalog refr
 test('without the desktop app a rename that was not saved does not blame Desktop', async (t) => {
   const env = await phoneViews(t, 'en-x-rename-headless', (path) => path === 'api/workspaces'
     ? answer({ owner: 'server', workspaces: [{ name: 'Shop', root: '/host/shop', color: 'teal' }] })
-    : answer({ error: 'private detail' }, 503));
+    : answer({ error: OWN_CATALOG_FAILED }, 503));
   env.sources[0].fire('machines', [studio([], { sessionsKnown: true })]);
   env.go('#/spaces');
   await nextTurn();

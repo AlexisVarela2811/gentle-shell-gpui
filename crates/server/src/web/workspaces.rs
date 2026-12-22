@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::{env, fs};
 
+use anyhow::{Context as _, Result, ensure};
 use pi_rpc::workspace_ipc::{
     self, Create, CreateOutcome, Rename, RenameOutcome, SelectedWorkspace,
 };
@@ -18,6 +19,11 @@ use super::{Answer, Request};
 /// The desktop's catalog in its data folder, and this server's in its state.
 const FILE: &str = "workspaces.json";
 const UNAVAILABLE: &str = "workspace catalog is unavailable";
+/// This server's own workspaces failed, not the desktop app's. The phone
+/// tells them apart by this text: keep in sync with `OWN_CATALOG_FAILED` in
+/// `web/app.js`.
+const OWN_UNAVAILABLE: &str =
+    "the server keeps the workspaces here and could not read or save them";
 
 fn desktop_dir() -> Option<PathBuf> {
     let var = |name| env::var_os(name).filter(|value| !value.is_empty());
@@ -59,24 +65,18 @@ fn exists(path: &Path) -> bool {
     !fs::symlink_metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound)
 }
 
-fn unavailable() -> (u16, String) {
-    (503, UNAVAILABLE.into())
-}
-
 /// The workspaces saved in the file at `path`, each with its color.
-fn read(path: &Path) -> Result<Vec<(SelectedWorkspace, &'static str)>, (u16, String)> {
-    let bytes = fs::metadata(path)
-        .and_then(|metadata| {
-            if !metadata.is_file() {
-                return Err(ErrorKind::InvalidData.into());
-            }
-            fs::read(path)
-        })
-        .map_err(|_| unavailable())?;
-    let saved: Value = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+fn read(path: &Path) -> Result<Vec<(SelectedWorkspace, &'static str)>> {
+    let shown = path.display();
+    let unreadable = || format!("could not read {shown}");
+    let metadata = fs::metadata(path).with_context(unreadable)?;
+    ensure!(metadata.is_file(), "{shown} is not a file");
+    let bytes = fs::read(path).with_context(unreadable)?;
+    let saved: Value =
+        serde_json::from_slice(&bytes).with_context(|| format!("{shown} is not valid JSON"))?;
     saved["workspaces"]
         .as_array()
-        .ok_or_else(unavailable)?
+        .with_context(|| format!("{shown} is not a list of workspaces"))?
         .iter()
         .map(|workspace| {
             let root = workspace["root"].as_str()?.to_owned();
@@ -85,7 +85,14 @@ fn read(path: &Path) -> Result<Vec<(SelectedWorkspace, &'static str)>, (u16, Str
             Some((SelectedWorkspace { name, root }, color))
         })
         .collect::<Option<Vec<_>>>()
-        .ok_or_else(unavailable)
+        .with_context(|| format!("{shown} has a workspace without a name and a root"))
+}
+
+/// This server's own workspaces could not be `done` ("read", "save"): the
+/// log says why, the phone only whose they are.
+fn own_failed(done: &str, error: &anyhow::Error) -> (u16, String) {
+    eprintln!("could not {done} the workspaces: {error:#}");
+    (503, OWN_UNAVAILABLE.into())
 }
 
 /// This server's own workspaces, in its state folder `state`; none before
@@ -93,7 +100,7 @@ fn read(path: &Path) -> Result<Vec<(SelectedWorkspace, &'static str)>, (u16, Str
 fn read_own(state: &Path) -> Result<Vec<(SelectedWorkspace, &'static str)>, (u16, String)> {
     let path = state.join(FILE);
     if exists(&path) {
-        read(&path)
+        read(&path).map_err(|error| own_failed("read", &error))
     } else {
         Ok(Vec::new())
     }
@@ -101,27 +108,32 @@ fn read_own(state: &Path) -> Result<Vec<(SelectedWorkspace, &'static str)>, (u16
 
 /// Change this server's own workspaces with `change`, which says whether
 /// there is something to save. One at a time, so none loses another's.
+/// `None`, with nothing changed, if the app came to keep them meanwhile.
 fn change_own<T>(
     state: &Path,
     change: impl FnOnce(&mut Vec<SelectedWorkspace>) -> Result<(T, bool), (u16, String)>,
-) -> Result<T, (u16, String)> {
+) -> Result<Option<T>, (u16, String)> {
     static CHANGING: Mutex<()> = Mutex::new(());
     let _changing = CHANGING.lock().unwrap();
+    if desktop().is_some() {
+        return Ok(None);
+    }
     let mut saved = read_own(state)?.into_iter().map(|(row, _)| row).collect();
     let (changed, save) = change(&mut saved)?;
     if save {
         let text = json!({ "workspaces": saved }).to_string();
-        crate::saved::write_private(&state.join(FILE), &text).map_err(|error| {
-            eprintln!("could not save the workspaces: {error:#}");
-            unavailable()
-        })?;
+        crate::saved::write_private(&state.join(FILE), &text)
+            .map_err(|error| own_failed("save", &error))?;
     }
-    Ok(changed)
+    Ok(Some(changed))
 }
 
 pub(super) fn catalog(state: &Path) -> Answer {
     let (owner, saved) = match desktop() {
-        Some(dir) => ("desktop", read(&dir.join(FILE))?),
+        Some(dir) => {
+            let saved = read(&dir.join(FILE)).map_err(|_| (503, UNAVAILABLE.into()))?;
+            ("desktop", saved)
+        }
         None => ("server", read_own(state)?),
     };
     let workspaces: Vec<_> = saved
@@ -164,7 +176,9 @@ pub(super) fn rename(state: &Path, request: &Request) -> Answer {
             };
             saved[index].name = rename.new_name;
             Ok((json!({"ok": true}), true))
-        });
+        })
+        .transpose()
+        .unwrap_or_else(|| self::rename(state, request));
     };
     match workspace_ipc::rename(&desktop, rename) {
         RenameOutcome::Renamed => Ok(json!({"ok": true})),
@@ -208,7 +222,9 @@ pub(super) fn create(state: &Path, request: &Request) -> Answer {
             let created = json!(row);
             saved.push(row);
             Ok((created, true))
-        });
+        })
+        .transpose()
+        .unwrap_or_else(|| self::create(state, request));
     };
     match workspace_ipc::create(&desktop, create) {
         CreateOutcome::Selected(selected) => Ok(json!(selected)),
