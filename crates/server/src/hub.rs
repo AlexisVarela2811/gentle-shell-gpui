@@ -24,6 +24,7 @@
 //! snapshot.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -122,6 +123,8 @@ struct Seen {
     /// when its connection was found gone.
     last_seen: Option<u64>,
     os: Option<String>,
+    /// Whether the current connection has listed sessions, even an empty list.
+    sessions_known: bool,
     /// Its sessions as it last listed them, those closed with undo left out.
     sessions: Vec<SessionInfo>,
 }
@@ -132,6 +135,7 @@ impl Seen {
             status: Status::Connecting,
             last_seen: None,
             os: None,
+            sessions_known: false,
             sessions: Vec::new(),
         }
     }
@@ -145,6 +149,7 @@ impl Seen {
     }
 
     fn listed(&mut self, sessions: Vec<SessionInfo>) {
+        self.sessions_known = true;
         self.sessions = sessions.into_iter().filter(|s| !s.closed).collect();
     }
 
@@ -155,6 +160,7 @@ impl Seen {
             self.last_seen = Some(now);
         }
         self.status = Status::Unreachable;
+        self.sessions_known = false;
     }
 
     /// The phone's entry for it (`/api/events`).
@@ -191,6 +197,7 @@ impl Seen {
             "host": host,
             "status": self.status.as_str(),
             "lastSeen": self.last_seen,
+            "sessionsKnown": self.sessions_known,
             "sessions": sessions,
         })
     }
@@ -351,6 +358,11 @@ impl Hub {
         hub.spawn(THIS.into(), String::new(), Target::This);
         hub.set_machines(machines);
         hub
+    }
+
+    /// The server's state folder.
+    pub fn state(&self) -> &Path {
+        &self.paths.dir
     }
 
     /// Follow `machines`, the host's list now: a machine no longer in it is
@@ -1417,6 +1429,33 @@ mod tests {
         assert_eq!(named(Some("bee"), unasked), "bee");
         assert_eq!(named(None, || Some("gentleman".into())), "gentleman");
         assert_eq!(named(None, || None), "This machine");
+    }
+
+    #[test]
+    fn a_phone_distinguishes_an_empty_session_listing_from_no_listing() {
+        let mut seen = Seen::new();
+        let entry = |seen: &Seen| seen.to_json("this", "box", true);
+        assert_eq!(entry(&seen)["sessionsKnown"], false);
+        seen.connected(1_000, None);
+        assert_eq!(entry(&seen)["sessionsKnown"], false);
+        assert_eq!(entry(&seen)["sessions"], json!([]));
+
+        seen.listed(vec![]);
+        assert_eq!(entry(&seen)["sessionsKnown"], true);
+        assert_eq!(entry(&seen)["sessions"], json!([]));
+        seen.connected(1_500, Some("linux".into()));
+        assert_eq!(entry(&seen)["sessionsKnown"], true);
+
+        seen.lost(2_000);
+        assert_eq!(entry(&seen)["status"], "unreachable");
+        assert_eq!(entry(&seen)["sessionsKnown"], false);
+        seen.connected(3_000, None);
+        assert_eq!(entry(&seen)["status"], "connected");
+        assert_eq!(entry(&seen)["sessionsKnown"], false);
+        assert_eq!(entry(&seen)["sessions"], json!([]));
+        seen.listed(vec![]);
+        assert_eq!(entry(&seen)["sessionsKnown"], true);
+        assert_eq!(entry(&seen)["sessions"], json!([]));
     }
 
     #[test]

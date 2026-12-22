@@ -8092,6 +8092,863 @@ fn phone_private_bot_replies_are_owner_only_ordered_and_safe_to_retry() {
     );
 }
 
+#[test]
+fn phone_workspace_catalog_is_ordered_read_only_and_owner_only() {
+    let scratch = Scratch::new("wcat");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    let desktop = scratch.project().join("isolated-app");
+    std::fs::create_dir(&desktop).unwrap();
+    let catalog = desktop.join("workspaces.json");
+    let saved = json!({
+        "version": 1, "current": 2, "settings": "private", "token": "private",
+        "workspaces": [
+            {"root": "/synthetic/z", "name": "Zulu alias", "badge": {"color": "teal", "icon": "cat"}, "tabs": []},
+            {"root": "/synthetic/a", "name": "Alpha", "tabs": [{"session": "private"}]},
+            {"root": "/synthetic/c", "name": "Café", "badge": {"color": "future"}, "active_tab": 0},
+            {"root": "/synthetic/b", "name": "Beta", "badge": {"color": null}}
+        ]
+    })
+    .to_string();
+    std::fs::write(&catalog, &saved).unwrap();
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .env("HOME", scratch.project())
+        .env("XDG_DATA_HOME", scratch.project().join("xdg-data"))
+        .env("GENTLE_SHELL_GPUI_DATA_DIR", &desktop)
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.on, web.error), (true, None));
+    let phone = (port, web.prefix.as_str());
+    let route = "/api/workspaces";
+    let owner = Some("me@example.com");
+    let get = |target| http(phone, "GET", target, owner, None);
+
+    assert_eq!(
+        http((port, "wrong"), "GET", route, owner, None),
+        (404, json!({"error": "not found"}))
+    );
+    assert_eq!(
+        http(phone, "GET", route, None, None),
+        (
+            403,
+            json!({"error": "phone access answers through tailscale serve, to this machine's owner"})
+        )
+    );
+    assert_eq!(
+        http(phone, "GET", route, Some("other@example.com"), None),
+        (
+            403,
+            json!({"error": "other@example.com is not this machine's owner in Tailscale"})
+        )
+    );
+    assert_eq!(
+        http(phone, "POST", route, owner, Some(&json!({}))),
+        (405, json!({"error": "that method is not served there"}))
+    );
+    assert_eq!(std::fs::read_to_string(&catalog).unwrap(), saved);
+
+    let expected = (
+        200,
+        json!({"owner": "desktop", "workspaces": [
+            {"root": "/synthetic/z", "name": "Zulu alias", "color": "teal"},
+            {"root": "/synthetic/a", "name": "Alpha", "color": "info"},
+            {"root": "/synthetic/c", "name": "Café", "color": "success"},
+            {"root": "/synthetic/b", "name": "Beta", "color": "purple"}
+        ]}),
+    );
+    assert_eq!(get(route), expected);
+    assert_eq!(
+        get("/api/workspaces?machine=other&path=missing.json"),
+        expected
+    );
+    assert_eq!(std::fs::read_to_string(&catalog).unwrap(), saved);
+
+    std::fs::write(&catalog, r#"{"workspaces":[]}"#).unwrap();
+    assert_eq!(
+        get(route),
+        (200, json!({"owner": "desktop", "workspaces": []}))
+    );
+
+    // Sessions report their canonical folder; the saved root stays as it is.
+    let folder = scratch.project().join("linked folder");
+    std::fs::create_dir(&folder).unwrap();
+    let link = scratch.project().join("link");
+    std::os::unix::fs::symlink(&folder, &link).unwrap();
+    std::fs::write(
+        &catalog,
+        json!({"workspaces":[{"root": link, "name": "Linked", "badge": {"color": "teal"}}]})
+            .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        get(route),
+        (
+            200,
+            json!({"owner": "desktop", "workspaces": [{
+                "root": link, "name": "Linked", "color": "teal",
+                "cwd": folder.canonicalize().unwrap()
+            }]})
+        )
+    );
+
+    for malformed in [
+        r#"{"workspaces": "private""#,
+        r#"{"workspaces":[{"root":"/synthetic/secret","name":false}]}"#,
+        "{}",
+    ] {
+        std::fs::write(&catalog, malformed).unwrap();
+        assert_eq!(
+            get(route),
+            (503, json!({"error": "workspace catalog is unavailable"}))
+        );
+        assert_eq!(std::fs::read_to_string(&catalog).unwrap(), malformed);
+    }
+    // A missing file is a host without the app; an unreadable one is not.
+    std::fs::rename(&catalog, desktop.join("saved-fixture.json")).unwrap();
+    assert_eq!(
+        get(route),
+        (200, json!({"owner": "server", "workspaces": []}))
+    );
+    assert!(!catalog.exists());
+    std::fs::create_dir(&catalog).unwrap();
+    assert_eq!(
+        get(route),
+        (503, json!({"error": "workspace catalog is unavailable"}))
+    );
+    assert!(catalog.is_dir());
+}
+
+#[test]
+fn phone_workspace_rename_requires_the_owner_and_sends_one_guarded_request() {
+    use std::io::{BufRead as _, BufReader, ErrorKind, Write as _};
+    use std::net::TcpListener;
+
+    let scratch = Scratch::new("wren");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    let desktop = scratch.project().join("isolated-app");
+    std::fs::create_dir(&desktop).unwrap();
+    let catalog = desktop.join("workspaces.json");
+    let saved = r#"{"workspaces":[{"name":"Before","root":"/synthetic/private"}]}"#;
+    std::fs::write(&catalog, saved).unwrap();
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .env("HOME", scratch.project())
+        .env("XDG_DATA_HOME", scratch.project().join("xdg-data"))
+        .env("GENTLE_SHELL_GPUI_DATA_DIR", &desktop)
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.on, web.error), (true, None));
+    let phone = (port, web.prefix.as_str());
+    let route = "/api/workspaces/rename";
+    let owner = Some("me@example.com");
+    let body = json!({"name":"Before", "root":"/synthetic/private", "newName":"After"});
+    let rename = || http(phone, "POST", route, owner, Some(&body));
+    let unavailable = (
+        503,
+        json!({"error":"Desktop is unavailable for workspace rename"}),
+    );
+    assert_eq!(
+        rename(),
+        unavailable,
+        "no Desktop record, so nothing was sent"
+    );
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let record = desktop.join("instance.json");
+    let address = listener.local_addr().unwrap();
+    std::fs::write(
+        &record,
+        json!({"port":address.port(), "token":"fixture-secret", "pid":std::process::id()})
+            .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        http((port, "wrong"), "POST", route, owner, Some(&body)),
+        (404, json!({"error":"not found"}))
+    );
+    assert_eq!(
+        http(phone, "POST", route, None, Some(&body)),
+        (
+            403,
+            json!({"error":"phone access answers through tailscale serve, to this machine's owner"})
+        )
+    );
+    assert_eq!(
+        http(phone, "POST", route, Some("other@example.com"), Some(&body)),
+        (
+            403,
+            json!({"error":"other@example.com is not this machine's owner in Tailscale"})
+        )
+    );
+    for (host, extra, reason) in [
+        (
+            "off-host.invalid",
+            "",
+            "phone access answers only as this machine or its own tailnet name",
+        ),
+        (
+            "127.0.0.1",
+            "Origin: https://off-host.invalid\r\n",
+            "phone access answers only its own pages",
+        ),
+    ] {
+        let answer = raw(
+            port,
+            &format!(
+                "POST /{}{route} HTTP/1.1\r\nHost: {host}\r\nTailscale-User-Login: me@example.com\r\n{extra}\r\n",
+                web.prefix
+            ),
+        );
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 403 "), "{head}");
+        assert_eq!(
+            serde_json::from_str::<Value>(body).unwrap(),
+            json!({"error":reason})
+        );
+    }
+    for invalid in [
+        json!({"name":"Before", "root":"/synthetic/private"}),
+        json!({"name":"Before", "root":5, "newName":"After"}),
+        json!({"name":"Before", "root":"/synthetic/private", "newName":"After", "machine":"off-host"}),
+    ] {
+        assert_eq!(
+            http(phone, "POST", route, owner, Some(&invalid)),
+            (400, json!({"error":"invalid workspace rename"}))
+        );
+    }
+    assert_eq!(
+        http(
+            phone,
+            "POST",
+            &format!("{route}?machine=off-host"),
+            owner,
+            Some(&body)
+        ),
+        (400, json!({"error":"invalid workspace rename"}))
+    );
+    assert_eq!(
+        http(phone, "GET", route, owner, None),
+        (405, json!({"error":"that method is not served there"}))
+    );
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    listener.set_nonblocking(false).unwrap();
+    assert_eq!(std::fs::read_to_string(&catalog).unwrap(), saved);
+
+    let replies = [Some("renamed"), Some("invalid"), Some("conflict"), None];
+    let fixture = std::thread::spawn(move || {
+        for reply in replies {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(&socket).read_line(&mut line).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap(),
+                json!({
+                    "token":"fixture-secret",
+                    "workspace":{
+                        "command":"rename_guarded", "name":"Before",
+                        "root":"/synthetic/private", "newName":"After"
+                    }
+                })
+            );
+            if let Some(reply) = reply {
+                writeln!(socket, "\"{reply}\"").unwrap();
+            }
+        }
+        listener
+    });
+    for expected in [
+        (200, json!({"ok":true})),
+        (400, json!({"error":"invalid workspace rename"})),
+        (
+            409,
+            json!({"error":"workspace rename conflicts with Desktop state"}),
+        ),
+        (504, json!({"error":"workspace rename outcome is unknown"})),
+    ] {
+        assert_eq!(rename(), expected);
+        assert_eq!(std::fs::read_to_string(&catalog).unwrap(), saved);
+    }
+    let listener = fixture.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    drop(listener);
+    assert_eq!(
+        rename(),
+        unavailable,
+        "record exists, but connect failed before sending"
+    );
+    assert_eq!(std::fs::read_to_string(&catalog).unwrap(), saved);
+    assert!(!scratch.0.join("state/workspaces.json").exists());
+}
+
+#[test]
+fn phone_workspace_create_uses_one_typed_host_request_and_returns_the_selected_workspace() {
+    use std::io::{BufRead as _, BufReader, ErrorKind, Write as _};
+    use std::net::TcpListener;
+
+    let scratch = Scratch::new("wcreate");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    let desktop = scratch.project().join("isolated-app");
+    std::fs::create_dir(&desktop).unwrap();
+    let catalog = desktop.join("workspaces.json");
+    let saved = r#"{"workspaces":[{"name":"Before","root":"/synthetic/private"}]}"#;
+    std::fs::write(&catalog, saved).unwrap();
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .env("HOME", scratch.project())
+        .env("XDG_DATA_HOME", scratch.project().join("xdg-data"))
+        .env("GENTLE_SHELL_GPUI_DATA_DIR", &desktop)
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.on, web.error), (true, None));
+    let phone = (port, web.prefix.as_str());
+    let route = "/api/workspaces/create";
+    let owner = Some("me@example.com");
+    let name = json!({"name":"Personal"});
+    let root = json!({"root":"/synthetic/alias"});
+    let create = |body: &Value| http(phone, "POST", route, owner, Some(body));
+    let unavailable = (
+        503,
+        json!({"error":"Desktop is unavailable for workspace creation"}),
+    );
+    assert_eq!(create(&name), unavailable);
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    std::fs::write(
+        desktop.join("instance.json"),
+        json!({"port":address.port(), "token":"fixture-secret", "pid":std::process::id()})
+            .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        http((port, "wrong"), "POST", route, owner, Some(&name)),
+        (404, json!({"error":"not found"}))
+    );
+    assert_eq!(
+        http(phone, "POST", route, None, Some(&name)),
+        (
+            403,
+            json!({"error":"phone access answers through tailscale serve, to this machine's owner"})
+        )
+    );
+    assert_eq!(
+        http(phone, "POST", route, Some("other@example.com"), Some(&name)),
+        (
+            403,
+            json!({"error":"other@example.com is not this machine's owner in Tailscale"})
+        )
+    );
+    for (host, extra, reason) in [
+        (
+            "off-host.invalid",
+            "",
+            "phone access answers only as this machine or its own tailnet name",
+        ),
+        (
+            "127.0.0.1",
+            "Origin: https://off-host.invalid\r\n",
+            "phone access answers only its own pages",
+        ),
+    ] {
+        let answer = raw(
+            port,
+            &format!(
+                "POST /{}{route} HTTP/1.1\r\nHost: {host}\r\nTailscale-User-Login: me@example.com\r\n{extra}\r\n",
+                web.prefix
+            ),
+        );
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 403 "), "{head}");
+        assert_eq!(
+            serde_json::from_str::<Value>(body).unwrap(),
+            json!({"error":reason})
+        );
+    }
+    let invalid = (400, json!({"error":"invalid workspace creation"}));
+    for body in [
+        json!({}),
+        json!({"name":"Personal", "root":"/synthetic/alias"}),
+        json!({"name":"Personal", "root":null}),
+        json!({"root":8}),
+        json!({"root":"/synthetic/alias", "machine":"other"}),
+    ] {
+        assert_eq!(create(&body), invalid);
+    }
+    assert_eq!(
+        http(
+            phone,
+            "POST",
+            &format!("{route}?machine=other"),
+            owner,
+            Some(&name)
+        ),
+        invalid
+    );
+    assert_eq!(
+        http(phone, "GET", route, owner, None),
+        (405, json!({"error":"that method is not served there"}))
+    );
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    listener.set_nonblocking(false).unwrap();
+    assert_eq!(std::fs::read_to_string(&catalog).unwrap(), saved);
+
+    let chosen = json!({"name":"First alias", "root":"/synthetic/canonical/long-enough-to-exceed-the-old-rename-reply-limit"});
+    let confirmed = json!({"name":"Personal", "root":"/synthetic/focused"});
+    let scripted = [
+        (name.clone(), Some(json!({"selected": confirmed}))),
+        (root.clone(), Some(json!({"selected": chosen}))),
+        (root.clone(), Some(json!("invalid"))),
+        (name.clone(), Some(json!("conflict"))),
+        (name.clone(), Some(json!("unavailable"))),
+        (name.clone(), Some(json!("renamed"))),
+        (name.clone(), None),
+    ];
+    let fixture = std::thread::spawn(move || {
+        for (mut body, reply) in scripted {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(&socket).read_line(&mut line).unwrap();
+            body["command"] = json!("create_guarded");
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap(),
+                json!({"token":"fixture-secret", "workspace":body})
+            );
+            if let Some(reply) = reply {
+                writeln!(socket, "{reply}").unwrap();
+            }
+        }
+        listener
+    });
+    let unknown = (
+        504,
+        json!({"error":"workspace creation outcome is unknown"}),
+    );
+    for (body, expected) in [
+        (&name, (200, confirmed)),
+        (&root, (200, chosen)),
+        (&root, invalid),
+        (
+            &name,
+            (
+                409,
+                json!({"error":"workspace creation conflicts with Desktop state"}),
+            ),
+        ),
+        (&name, unavailable.clone()),
+        (&name, unknown.clone()),
+        (&name, unknown),
+    ] {
+        assert_eq!(create(body), expected);
+        assert_eq!(std::fs::read_to_string(&catalog).unwrap(), saved);
+    }
+    let listener = fixture.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    drop(listener);
+    assert_eq!(create(&name), unavailable);
+    let folder = json!({"root": scratch.project()});
+    assert_eq!(create(&folder), unavailable, "a closed app stays the owner");
+    assert_eq!(std::fs::read_to_string(&catalog).unwrap(), saved);
+    assert!(!scratch.0.join("state/workspaces.json").exists());
+}
+
+#[test]
+fn phone_workspace_catalog_and_writes_do_not_reach_the_default_desktop_with_an_isolated_server() {
+    let scratch = Scratch::new("wiso");
+    let home = scratch.project();
+    let xdg = home.join("xdg-data");
+    let desktop = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else {
+        xdg.clone()
+    }
+    .join("gentle-shell-gpui");
+    std::fs::create_dir_all(&desktop).unwrap();
+    let fixture = r#"{"workspaces":[{"root":"/synthetic/private","name":"Private"}]}"#;
+    let catalog = desktop.join("workspaces.json");
+    std::fs::write(&catalog, fixture).unwrap();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::fs::write(
+        desktop.join("instance.json"),
+        json!({
+            "port":listener.local_addr().unwrap().port(),
+            "token":"isolated-fixture",
+            "pid":std::process::id()
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .env("HOME", home)
+        .env("XDG_DATA_HOME", &xdg)
+        .env_remove("GENTLE_SHELL_GPUI_DATA_DIR")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.on, web.error), (true, None));
+    assert_eq!(
+        http((port, &web.prefix), "GET", "/api/workspaces", None, None),
+        (200, json!({"owner": "server", "workspaces": []}))
+    );
+    assert_eq!(
+        http(
+            (port, &web.prefix),
+            "POST",
+            "/api/workspaces/rename",
+            None,
+            Some(&json!({"name":"Private", "root":"/synthetic/private", "newName":"Other"})),
+        ),
+        (
+            409,
+            json!({"error":"workspace rename conflicts with the saved workspaces"})
+        )
+    );
+    assert_eq!(
+        http(
+            (port, &web.prefix),
+            "POST",
+            "/api/workspaces/create",
+            None,
+            Some(&json!({"name":"Other"})),
+        ),
+        (
+            409,
+            json!({"error":"without the desktop app a workspace needs a folder"})
+        )
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(std::fs::read_to_string(catalog).unwrap(), fixture);
+}
+
+/// Phone access on a host whose desktop data folder, `desktop`, has no
+/// saved workspaces, for `--web-local` requests.
+fn headless_host(scratch: &Scratch, desktop: &Path) -> (u16, String) {
+    headless_host_from(scratch.command("start"), scratch, desktop)
+}
+
+/// [`headless_host`], started by `start`.
+fn headless_host_from(mut start: Command, scratch: &Scratch, desktop: &Path) -> (u16, String) {
+    let port = free_port();
+    let started = start
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .env("GENTLE_SHELL_GPUI_DATA_DIR", desktop)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.on, web.error), (true, None));
+    (port, web.prefix)
+}
+
+#[test]
+fn phone_workspaces_on_a_host_without_the_app_are_kept_by_the_server() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let scratch = Scratch::new("whead");
+    let project = scratch.project().canonicalize().unwrap();
+    let desktop = project.join("no-app");
+    let catalog = scratch.0.join("state/workspaces.json");
+    let (port, prefix) = headless_host(&scratch, &desktop);
+    let list = || http((port, &prefix), "GET", "/api/workspaces", None, None);
+    let post = |action: &str, body: Value| {
+        let target = format!("/api/workspaces/{action}");
+        http((port, &prefix), "POST", &target, None, Some(&body))
+    };
+    assert_eq!(list(), (200, json!({"owner": "server", "workspaces": []})));
+
+    // Only an existing absolute folder can be saved.
+    let shop = project.join("Shop");
+    let other = project.join("other/shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let file = project.join("file");
+    std::fs::write(&file, "").unwrap();
+    for root in [
+        json!("relative"),
+        json!(project.join("missing")),
+        json!(file),
+    ] {
+        assert_eq!(
+            post("create", json!({"root": root})),
+            (400, json!({"error": "invalid workspace creation"}))
+        );
+    }
+    assert_eq!(
+        post("create", json!({"name": "Shop"})),
+        (
+            409,
+            json!({"error": "without the desktop app a workspace needs a folder"})
+        )
+    );
+    assert!(!catalog.exists(), "nothing refused is saved");
+
+    let link = project.join("link");
+    std::os::unix::fs::symlink(&shop, &link).unwrap();
+    let saved = (200, json!({"name": "Shop", "root": shop}));
+    assert_eq!(post("create", json!({"root": link})), saved);
+    let mode = std::fs::metadata(&catalog).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let once = std::fs::read(&catalog).unwrap();
+    assert_eq!(post("create", json!({"root": shop})), saved);
+    assert_eq!(std::fs::read(&catalog).unwrap(), once);
+    assert_eq!(
+        post("create", json!({"root": other})),
+        (200, json!({"name": "shop 2", "root": other}))
+    );
+    let rows = || {
+        let (status, body) = list();
+        assert_eq!((status, &body["owner"]), (200, &json!("server")));
+        let rows = body["workspaces"].as_array().unwrap().clone();
+        assert!(rows.iter().all(|row| row["color"].is_string()), "{rows:?}");
+        rows.iter()
+            .map(|row| json!([row["name"], row["root"]]))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(), [json!(["Shop", shop]), json!(["shop 2", other])]);
+
+    let rename = |name: &str, root: &Path, new: &str| {
+        post(
+            "rename",
+            json!({"name": name, "root": root, "newName": new}),
+        )
+    };
+    let before = std::fs::read(&catalog).unwrap();
+    for invalid in ["", " Store", "Sto\nre"] {
+        assert_eq!(
+            rename("Shop", &shop, invalid),
+            (400, json!({"error": "invalid workspace rename"}))
+        );
+    }
+    for (name, root, new) in [
+        ("shop", &shop, "Store"),
+        ("Shop", &other, "Store"),
+        ("Shop", &link, "Store"),
+        ("Shop", &shop, "SHOP 2"),
+    ] {
+        assert_eq!(
+            rename(name, root, new),
+            (
+                409,
+                json!({"error": "workspace rename conflicts with the saved workspaces"})
+            )
+        );
+    }
+    assert_eq!(std::fs::read(&catalog).unwrap(), before);
+    assert_eq!(rename("Shop", &shop, "SHOP"), (200, json!({"ok": true})));
+    assert_eq!(rename("SHOP", &shop, "Store"), (200, json!({"ok": true})));
+    assert_eq!(rows(), [json!(["Store", shop]), json!(["shop 2", other])]);
+
+    let kept = std::fs::read(&catalog).unwrap();
+
+    // The app, once it keeps workspaces here, is their only owner.
+    std::fs::create_dir(&desktop).unwrap();
+    let app = desktop.join("workspaces.json");
+    for (text, status) in [(r#"{"workspaces":[]}"#, 200), (r#"{"workspaces":"#, 503)] {
+        std::fs::write(&app, text).unwrap();
+        let (listed, body) = list();
+        assert_eq!(listed, status);
+        if status == 200 {
+            assert_eq!(body, json!({"owner": "desktop", "workspaces": []}));
+        }
+        assert_eq!(post("create", json!({"root": project})).0, 503);
+        assert_eq!(rename("Store", &shop, "Lost").0, 503);
+        assert_eq!(std::fs::read_to_string(&app).unwrap(), text);
+        assert_eq!(std::fs::read(&catalog).unwrap(), kept);
+    }
+}
+
+/// What the phone tells a host's own failure from the desktop app's by.
+const OWN_CATALOG_FAILED: &str =
+    "the server keeps the workspaces here and could not read or save them";
+
+#[test]
+fn a_failed_save_of_the_servers_workspaces_is_said_and_keeps_what_was_saved() {
+    use std::os::unix::process::CommandExt as _;
+
+    const LIMIT: usize = 1 << 20;
+    let scratch = Scratch::new("wfull");
+    let project = scratch.project().canonicalize().unwrap();
+    let new = project.join("new");
+    std::fs::create_dir(&new).unwrap();
+    let mut start = scratch.command("start");
+    // No file of the server may grow past LIMIT: a write that fails for any
+    // user, root included, where a folder's permissions would not stop root.
+    unsafe {
+        start.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: LIMIT as libc::rlim_t,
+                rlim_max: LIMIT as libc::rlim_t,
+            };
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let (port, prefix) = headless_host_from(start, &scratch, &project.join("no-app"));
+    let catalog = scratch.0.join("state/workspaces.json");
+    let kept = json!({"workspaces": [
+        {"name": "Shop", "root": project},
+        {"name": "x".repeat(LIMIT), "root": "/synthetic/long"}
+    ]})
+    .to_string();
+    std::fs::write(&catalog, &kept).unwrap();
+    for (action, body) in [
+        ("create", json!({"root": new})),
+        (
+            "rename",
+            json!({"name": "Shop", "root": project, "newName": "Lost"}),
+        ),
+    ] {
+        let target = format!("/api/workspaces/{action}");
+        assert_eq!(
+            http((port, &prefix), "POST", &target, None, Some(&body)),
+            (503, json!({"error": OWN_CATALOG_FAILED})),
+            "{action}"
+        );
+        assert!(std::fs::read_to_string(&catalog).unwrap() == kept);
+    }
+    let log = std::fs::read_to_string(scratch.0.join("state/server.log")).unwrap();
+    let said = log.matches("could not save the workspaces: ").count();
+    assert_eq!(said, 2, "{log}");
+}
+
+#[test]
+fn an_app_that_has_saved_no_workspaces_yet_still_keeps_them() {
+    let scratch = Scratch::new("wnew");
+    let project = scratch.project().canonicalize().unwrap();
+    let desktop = project.join("new-app");
+    std::fs::create_dir_all(&desktop).unwrap();
+    // What the app leaves when it opens; nothing listens there.
+    let instance = json!({"port": 1, "token": "t", "pid": 1}).to_string();
+    std::fs::write(desktop.join("instance.json"), instance).unwrap();
+    let (port, prefix) = headless_host(&scratch, &desktop);
+    let body = json!({"root": project});
+    let create = "/api/workspaces/create";
+    assert_eq!(
+        http((port, &prefix), "POST", create, None, Some(&body)).0,
+        503
+    );
+    assert!(!scratch.0.join("state/workspaces.json").exists());
+}
+
+#[test]
+fn a_corrupt_server_workspace_catalog_is_refused_and_never_replaced() {
+    let scratch = Scratch::new("wbad");
+    let project = scratch.project().canonicalize().unwrap();
+    let (port, prefix) = headless_host(&scratch, &project.join("no-app"));
+    let catalog = scratch.0.join("state/workspaces.json");
+    let log = scratch.0.join("state/server.log");
+    for (text, reason) in [
+        ("{", "is not valid JSON: EOF while parsing"),
+        ("{}", "is not a list of workspaces"),
+        (
+            r#"{"workspaces":[{"name":"Shop"}]}"#,
+            "has a workspace without a name and a root",
+        ),
+    ] {
+        std::fs::write(&catalog, text).unwrap();
+        for (method, target, body) in [
+            ("GET", "/api/workspaces", None),
+            (
+                "POST",
+                "/api/workspaces/create",
+                Some(json!({"root": project})),
+            ),
+            (
+                "POST",
+                "/api/workspaces/rename",
+                Some(json!({"name": "Shop", "root": project, "newName": "Store"})),
+            ),
+        ] {
+            assert_eq!(
+                http((port, &prefix), method, target, None, body.as_ref()),
+                (503, json!({"error": OWN_CATALOG_FAILED})),
+                "{method} {target} with {text}"
+            );
+        }
+        let log = std::fs::read_to_string(&log).unwrap();
+        // The state folder is named as the server was given it.
+        let said = format!(
+            "could not read the workspaces: {} {reason}",
+            catalog.display()
+        );
+        assert_eq!(log.matches(&said).count(), 3, "{said} in {log}");
+        assert_eq!(std::fs::read_to_string(&catalog).unwrap(), text);
+    }
+}
+
+#[test]
+fn workspaces_created_at_once_on_a_host_without_the_app_are_all_kept() {
+    let scratch = Scratch::new("wmany");
+    let project = scratch.project().canonicalize().unwrap();
+    let (port, prefix) = headless_host(&scratch, &project.join("no-app"));
+    let phone = (port, prefix.as_str());
+    std::thread::scope(|scope| {
+        for n in 0..12 {
+            let root = project.join(format!("p{n}"));
+            std::fs::create_dir(&root).unwrap();
+            scope.spawn(move || {
+                let body = json!({"root": root});
+                let target = "/api/workspaces/create";
+                let (status, _) = http(phone, "POST", target, None, Some(&body));
+                assert_eq!(status, 200);
+            });
+        }
+    });
+    let (_, body) = http(phone, "GET", "/api/workspaces", None, None);
+    assert_eq!(body["workspaces"].as_array().unwrap().len(), 12);
+}
+
 /// Through `tailscale serve`, only this machine's owner in Tailscale gets
 /// in; without its header, nobody unless `--web-local`; never a page that
 /// names another host.

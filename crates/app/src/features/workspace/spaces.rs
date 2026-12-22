@@ -167,13 +167,67 @@ impl Workspace {
             // It is the selection now, not a machine.
             self.selected_machine = None;
         }
-        self.spaces[index].last_active = workspaces::now();
-        self.remember_folder(self.spaces[index].root.clone());
+        self.record_workspace_visit(index);
         if changed {
             cx.emit(WorkspaceEvent::RootChanged(self.spaces[index].root.clone()));
         }
         self.schedule_save(cx);
         cx.notify();
+    }
+
+    fn record_workspace_visit(&mut self, index: usize) {
+        self.spaces[index].last_active = workspaces::now();
+        self.remember_folder(self.spaces[index].root.clone());
+    }
+
+    /// Select for a guarded create. Persist the live snapshot on the UI thread
+    /// before changing focus, notifying observers, or touching tabs. The
+    /// atomic store leaves the old catalog on disk if the save fails.
+    pub(super) fn save_workspace_selection(
+        &mut self,
+        index: usize,
+        appended: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<()> {
+        let previous = self.current;
+        let last_active = self.spaces[index].last_active;
+        let recent_folders = self.recent_folders.clone();
+        self.current = index;
+        self.record_workspace_visit(index);
+        if let Err(error) = workspaces::save(&self.snapshot(cx)) {
+            self.current = previous;
+            self.recent_folders = recent_folders;
+            if appended {
+                self.spaces.pop();
+            } else {
+                self.spaces[index].last_active = last_active;
+            }
+            return Err(error);
+        }
+
+        self.close_popups(window, cx);
+        self.clear_tab_selection(cx);
+        self.selected_machine = None;
+        self.dismiss_floating_terminal(cx);
+        // A native tab activation can start a restored agent or terminal.
+        // Leave those tabs dormant until the Desktop user opens one.
+        if appended
+            && self.spaces.len() == 1
+            && matches!(self.overlay, Some((Overlay::Explorer(_), _)))
+        {
+            self.close_overlay(window, cx);
+        } else if self.overlay.is_none()
+            && !window.has_active_dialog(cx)
+            && !window.has_active_sheet(cx)
+        {
+            self.focus_active(window, cx);
+        }
+        if appended || index != previous {
+            cx.emit(WorkspaceEvent::RootChanged(self.spaces[index].root.clone()));
+        }
+        cx.notify();
+        Ok(())
     }
 
     /// Next / previous workspace in sidebar order, wrapping around; with
@@ -383,18 +437,22 @@ impl Workspace {
     }
 
     pub(super) fn rename_workspace(&mut self, index: usize, name: String, cx: &mut Context<Self>) {
+        self.replace_workspace_name(index, &name);
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    pub(super) fn replace_workspace_name(&mut self, index: usize, name: &str) -> Option<String> {
         let others = self
             .spaces
             .iter()
             .enumerate()
             .filter(|(i, _)| *i != index)
             .map(|(_, s)| s.name.as_str());
-        let name = workspaces::unique_name(others, &name);
-        if let Some(space) = self.spaces.get_mut(index) {
-            space.name = name;
-        }
-        self.schedule_save(cx);
-        cx.notify();
+        let name = workspaces::unique_name(others, name);
+        self.spaces
+            .get_mut(index)
+            .map(|space| std::mem::replace(&mut space.name, name))
     }
 
     pub(super) fn confirm_delete_workspace(
