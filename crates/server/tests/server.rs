@@ -5310,6 +5310,17 @@ fn listed_as(connection: &Connection, state: &str) -> Value {
     }
 }
 
+/// The first state the list gives that is not `state`.
+fn listed_after(connection: &Connection, state: &str) -> String {
+    loop {
+        let listed = next(connection, "sessions");
+        match listed["sessions"][0]["state"].as_str() {
+            Some(now) if now != state => return now.to_string(),
+            _ => {}
+        }
+    }
+}
+
 #[test]
 fn the_list_says_what_each_agent_does_and_keeps_one_that_failed() {
     let scratch = Scratch::new("state");
@@ -9794,6 +9805,14 @@ fn a_session_works_until_its_subagent_ends_or_is_cancelled() {
         for (id, still) in [("2", "agentsays"), ("3", "agentkept"), ("5", "agentstray")] {
             let request = relay::request(&session, id, json!({"type": still}));
             assert_eq!(run_request(&client, &request)["record"]["success"], true);
+            // The server reads the agent's records in order: once it lists a
+            // question asked after this one, it has taken this one.
+            let ask = json!({"type": "ask", "tag": "q1"});
+            sent(&client, &session, "ask", ask, "waiting");
+            let answer = relay::answer_to(&session, "q1", &pi_rpc::UiAnswer::Confirmed(true));
+            client.send(&answer).unwrap();
+            let state = listed_after(&client, "waiting");
+            assert_eq!(state, "working", "{still}");
             let error = refused(&client, &relay::hibernate(&session));
             assert_eq!(
                 error["message"], "that session has background work running",
