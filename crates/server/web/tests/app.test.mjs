@@ -2616,6 +2616,18 @@ test('/resume on the current conversation only closes the sheet', async (t) => {
   assert.equal(env.streams().length, 1);
 });
 
+test('a switch whose answer is lost shows what the session has now', async (t) => {
+  const env = await slashOf(t, { desktop: (method) => {
+    if (method === 'switch_session') throw new TypeError('network');
+    return listing(past('b'));
+  } });
+  await env.submit('/resume');
+  await byTag(sheetBodyOf(env), 'BUTTON').find((b) => hasClass(b, 'opt')).click();
+  await settle();
+  assert.match(textOf(sheetBodyOf(env)), /Couldn’t resume it/);
+  assert.equal(env.streams().length, 2, 'a fresh stream');
+});
+
 test('/resume says in the sheet why there is nothing to resume or why a switch did not happen', async (t) => {
   let list = () => listing();
   let change = () => ({ ok: true, data: { id: 'b', changed: false, cancelled: true } });

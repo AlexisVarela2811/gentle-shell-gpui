@@ -7061,6 +7061,7 @@ fn phone_access_restarts_an_idle_session_as_it_was() {
     command(json!({"type": "ask", "tag": "q1"}));
     listed_state("waiting");
     assert_eq!(restart(&target), busy);
+    assert_eq!(switch(), busy);
     assert_eq!(starts(), args);
 
     // The same doors as every other change.

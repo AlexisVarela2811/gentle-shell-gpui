@@ -2032,6 +2032,8 @@ export function conversation(machineId, sessionId) {
           }
         } catch (error) {
           fail(ui('resume_failed', { error: error.message }));
+          // Not refused but unanswered: it may have switched all the same.
+          if (error.status !== 200) live.reopen();
           return;
         } finally {
           switching = false;
