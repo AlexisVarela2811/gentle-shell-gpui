@@ -116,6 +116,8 @@ const GPU_SHARE: f64 = 0.25;
 const QUICK: Duration = Duration::from_millis(4);
 /// How long a frame may take before the layers are given up.
 const TIMEOUT: Duration = Duration::from_secs(2);
+/// How the error of one that takes longer starts.
+const LATE: &str = "a frame took more than";
 /// The size new layers are tried at before the window's, and how long one
 /// may take there: a shader a thousand times too heavy is caught while a
 /// frame of it is still harmless.
@@ -611,7 +613,7 @@ impl Gpu {
         if let Some(error) = self.trouble() {
             return Err(error);
         }
-        waited.map_err(|e| format!("a frame took more than {} s: {e}", TIMEOUT.as_secs()))?;
+        waited.map_err(|e| format!("{LATE} {} s: {e}", TIMEOUT.as_secs()))?;
         Ok(took)
     }
 
@@ -629,13 +631,9 @@ impl Gpu {
         }
     }
 
-    fn gone(&self) -> bool {
-        self.lost.load(Ordering::Relaxed)
-    }
-
     /// What went wrong since it was last asked.
     fn trouble(&self) -> Option<String> {
-        if self.gone() {
+        if self.lost.load(Ordering::Relaxed) {
             return Some("the GPU went away".into());
         }
         self.error.lock().unwrap().take()
@@ -1161,10 +1159,18 @@ impl Stage {
             if let Some(targets) = &mut self.targets {
                 targets.kept = false;
             }
-            let started = Instant::now();
             match self.draw(TRIAL, moment, only) {
                 Ok(drawn) => best = best.min(drawn.gpu),
-                Err(_) if started.elapsed() >= TIMEOUT && !self.gpu.gone() => break,
+                Err(error) if error.starts_with(LATE) => {
+                    // The GPU still writes into them. The next one isn't to
+                    // pay for this: let it end, for as long again.
+                    self.targets = None;
+                    let _ = self.gpu.device.poll(wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: Some(TIMEOUT),
+                    });
+                    break;
+                }
                 Err(error) => return Err(error),
             }
             if best <= TRIAL_LIMIT {
