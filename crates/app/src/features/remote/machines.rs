@@ -638,16 +638,22 @@ impl Machine {
         self.sessions_listed
     }
 
-    /// Its sessions are as it listed them on this connection: connected,
-    /// and its list arrived (not one kept from before it was lost).
     /// Its sessions closed with undo: hidden, listed nowhere, and still
     /// brought back by an attach.
     pub(crate) fn closed_sessions(&self) -> impl Iterator<Item = &str> {
         self.closed.iter().map(|(id, _)| id.as_str())
     }
 
+    /// Its sessions are as it listed them on this connection: connected,
+    /// and its list arrived (not one kept from before it was lost).
     pub(crate) fn sessions_known(&self) -> bool {
         self.state == State::Connected && self.listed
+    }
+
+    /// All it runs is known: its sessions and, when it offers terminals,
+    /// its shells, listed apart. Until then none listed doesn't mean none.
+    pub(crate) fn inventory_known(&self) -> bool {
+        self.sessions_known() && (!self.terminal_sessions || self.terminals.is_some())
     }
 
     pub(crate) fn assignment_runs_online(&self) -> bool {

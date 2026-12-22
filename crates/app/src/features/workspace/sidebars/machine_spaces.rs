@@ -741,6 +741,7 @@ impl Workspace {
             }
         }
         let connected = *connection == MachineState::Connected;
+        let known = listed_machine(machine, cx).is_some_and(|entry| entry.inventory_known());
         let rows = spaces
             .into_iter()
             .zip(nested)
@@ -755,8 +756,9 @@ impl Workspace {
                 // folded or not; its saved fold comes back after.
                 let open = space.sidebar_expanded || !query.is_empty();
                 // Empty for real: a search may only be hiding its rows, and
-                // a machine that's away can't tell.
-                let bare = connected && machine_found && inside.is_empty();
+                // a machine that's away, or hasn't listed all it runs yet,
+                // can't tell.
+                let bare = known && machine_found && inside.is_empty();
                 let state = (connected, open, bare);
                 Some(self.machine_space_row(ix, w, saved, space, inside, state, cx))
             })
@@ -2630,6 +2632,41 @@ mod tests {
             "machine-workspace-0-0"
         ));
         assert!(cx.debug_bounds("machine-workspace-status-0-1").is_none());
+    }
+
+    /// "No sessions yet" waits for the machine to say what it runs: neither
+    /// the machine nor a workspace of it says so before its shells are
+    /// listed, nor connected again before its sessions are.
+    #[gpui_kit::test]
+    fn no_sessions_shows_only_once_the_machine_listed_what_it_runs(cx: &mut TestAppContext) {
+        const MACHINE: &str = "machine-no-sessions";
+        const SPACE: &str = "machine-workspace-no-sessions-0-0";
+        cx.executor().allow_parking();
+        let (workspace, mut cx, saved, _scratch, _received) =
+            served_with(cx, "unlisted", Vec::new(), true);
+        let machine = saved.fingerprint.clone();
+        let says = |cx: &mut VisualTestContext| {
+            draw(cx);
+            let on_machine = cx.debug_bounds(MACHINE).is_some();
+            cx.update(|_, cx| {
+                workspace.update(cx, |ws, cx| ws.add_machine_space(&machine, "/srv/app", cx))
+            });
+            draw(cx);
+            let in_space = cx.debug_bounds(SPACE).is_some();
+            cx.update(|_, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.remove_machine_space(&machine, "/srv/app", cx)
+                })
+            });
+            (on_machine, in_space)
+        };
+        assert_eq!(says(&mut cx), (false, false), "its shells aren't listed");
+        cx.update(|_, cx| remote::set_terminal_list(&machine, Vec::new(), cx));
+        assert_eq!(says(&mut cx), (true, true), "it listed nothing");
+        let (desktop, _relay) = relay_pair();
+        let hello = pi_rpc::remote::plain::hello();
+        cx.update(|_, cx| remote::reconnect(&machine, Some(desktop), &hello, cx));
+        assert_eq!(says(&mut cx), (false, false), "its sessions aren't listed");
     }
 
     /// A machine workspace's `+` shows only while its machine is

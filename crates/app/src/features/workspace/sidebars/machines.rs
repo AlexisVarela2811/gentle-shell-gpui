@@ -65,6 +65,7 @@ type Listed = (
     MachineList,
     bool,
     bool,
+    bool,
     Option<String>,
     bool,
 );
@@ -169,6 +170,7 @@ impl Workspace {
                         listing,
                         machine.supports_terminals(),
                         has_terminals,
+                        machine.inventory_known(),
                         machine
                             .terminals_error
                             .clone()
@@ -202,6 +204,7 @@ impl Workspace {
                 listing,
                 can_terminal,
                 has_terminals,
+                inventory_known,
                 terminals_error,
                 ignore_case,
             ),
@@ -228,11 +231,7 @@ impl Workspace {
             ) = self.machine_space_rows(ix, &saved, &connection, listing, search, cx);
             let has_spaces = !spaces.is_empty();
             guide = guide.children(spaces);
-            if sessions.is_empty()
-                && !has_terminals
-                && !has_spaces
-                && connection == MachineState::Connected
-            {
+            if sessions.is_empty() && !has_terminals && !has_spaces && inventory_known {
                 guide = guide.child(
                     Self::quiet_row(
                         language::text(cx, "workspace.sidebar.no_sessions"),
@@ -1653,7 +1652,11 @@ pub(super) mod launcher_tests {
         let stale = queue(&mut cx);
         cx.update(|_, cx| remote::refresh_terminals(&fingerprint, cx));
         assert_eq!(next_record(&mut cx, &stale)["type"], "terminal_list");
-        let _second_follower = refresh(&mut cx, "second");
+        let second_follower = refresh(&mut cx, "second");
+        // Its sessions listed too: with its shells gone, it runs nothing.
+        second_follower
+            .send(&json!({"type":"sessions", "sessions":[]}))
+            .unwrap();
         stale
             .send(&json!({"type":"terminals", "id":"list", "terminals":[
                 {"terminal":"first", "cwd":"/home/me"}
