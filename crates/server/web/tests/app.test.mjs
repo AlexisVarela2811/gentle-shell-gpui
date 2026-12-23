@@ -1682,7 +1682,7 @@ function page(t, machines = [], route) {
     close() { this.readyState = 2; }
     fire(name, data) { for (const fn of this.l[name] || []) fn({ data: JSON.stringify(data) }); }
   };
-  globalThis.EventSource.CLOSED = 2;
+  Object.assign(globalThis.EventSource, { OPEN: 1, CLOSED: 2 });
   const bar = new Dom('p');
   app.useShell(root, bar);
   app.useTexts(botCatalog);
@@ -1848,6 +1848,8 @@ async function phoneViews(t, language, request = (path) => {
   return assert.fail(`unexpected request: ${path}`);
 }) {
   const env = page(t, [], request);
+  // Nothing closes a booted page's streams: open, they wait for nothing.
+  t.after(() => env.sources.forEach((s) => { if (s.readyState === 1) s.fire('open', {}); }));
   const listeners = {};
   const navigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { language } });
@@ -4457,6 +4459,66 @@ test('the wait for a switched conversation ends when it is drawn, not when it ar
   draw();
   assert.match(env.transcript(), /talk b/);
   assert.equal(await sends('once it is drawn'), true);
+});
+
+// The page's streams, with time in the test's hands.
+function streamsOf(t) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const env = page(t, [studio([{ id: 's1', state: 'idle', title: 'Work', cwd: '/work/x' }])]);
+  const view = app.conversation('m', 's1');
+  env.leaves.push(() => view.leave());
+  return { view, streams: () => env.sources.filter((s) => s.url.startsWith('api/session')) };
+}
+const drop = (source, readyState) => {
+  source.readyState = readyState;
+  source.fire('error', {});
+};
+
+test('back in the foreground, a stream still reconnecting starts over and an open one stays', (t) => {
+  const { view, streams } = streamsOf(t);
+  view.revive();
+  assert.equal(streams().length, 1);
+  drop(streams()[0], 0);
+  view.revive();
+  assert.equal(streams().length, 2);
+  assert.equal(streams()[0].readyState, 2, 'the hung one is closed');
+});
+
+test('a stream that hangs while connecting gives way to a new one, until one opens', (t) => {
+  const { streams } = streamsOf(t);
+  drop(streams()[0], 0);
+  t.mock.timers.tick(9999);
+  assert.equal(streams().length, 1, 'the browser gets its time to reconnect');
+  t.mock.timers.tick(1);
+  assert.equal(streams().length, 2);
+  // This one never answers either, not even with an error.
+  streams()[1].readyState = 0;
+  t.mock.timers.tick(10000);
+  assert.equal(streams().length, 3);
+  t.mock.timers.tick(60000);
+  assert.equal(streams().length, 3, 'an open one is left alone');
+});
+
+test('unlocking the phone reopens the host’s stream when it was left reconnecting', async (t) => {
+  const { sources } = await phoneViews(t, 'en-x-unlock');
+  const hosts = () => sources.filter((s) => s.url === 'api/events');
+  drop(hosts()[0], 0);
+  document.visibilityState = 'hidden';
+  document.fire('visibilitychange');
+  assert.equal(hosts().length, 1, 'locking opens nothing');
+  document.visibilityState = 'visible';
+  document.fire('visibilitychange');
+  assert.equal(hosts().length, 2);
+  assert.equal(hosts()[0].readyState, 2);
+});
+
+test('a session left while its stream reconnects opens no other', (t) => {
+  const { view, streams } = streamsOf(t);
+  drop(streams()[0], 0);
+  view.leave();
+  view.revive();
+  t.mock.timers.tick(60000);
+  assert.equal(streams().length, 1);
 });
 
 test('a switched session whose stream is refused until its machine no longer lists it is over, not waiting', async (t) => {
