@@ -149,9 +149,14 @@ function findSession(machineId, sessionId) {
   return { machine, session };
 }
 
+// How long a stream gets to open: the host answers one as soon as it is asked.
+const OPEN_WITHIN = 10000;
+
 // One EventSource with automatic reconnection. The browser retries on its
 // own after a dropped connection; when it gives up (an HTTP error), retry
-// with backoff, and right away when the phone comes back online or to the
+// with backoff. A retry can also hang for good, as those a phone was in when
+// it was locked do: one that doesn't open in time gives way to a new one, and
+// so does any that isn't open when the phone comes back online or to the
 // foreground.
 // `onLink(up, refusals)` counts the refusals since the stream last opened.
 function stream(url, handlers, onLink) {
@@ -165,7 +170,9 @@ function stream(url, handlers, onLink) {
     if (stopped) return;
     source?.close();
     source = new EventSource(url);
+    timer = setTimeout(revive, OPEN_WITHIN);
     source.addEventListener('open', () => {
+      clearTimeout(timer);
       retry = 0;
       refusals = 0;
       onLink(true, 0);
@@ -174,8 +181,9 @@ function stream(url, handlers, onLink) {
       const refused = source.readyState === EventSource.CLOSED;
       if (refused) refusals++;
       onLink(false, refusals);
-      if (refused && !stopped) {
-        timer = setTimeout(open, Math.min(15000, 1000 * 2 ** retry++));
+      clearTimeout(timer);
+      if (!stopped) {
+        timer = setTimeout(revive, refused ? Math.min(15000, 1000 * 2 ** retry++) : OPEN_WITHIN);
       }
     });
     for (const [name, handle] of Object.entries(handlers)) {
@@ -191,7 +199,7 @@ function stream(url, handlers, onLink) {
     }
   };
   const revive = () => {
-    if (!stopped && (!source || source.readyState === EventSource.CLOSED)) open();
+    if (!stopped && source?.readyState !== EventSource.OPEN) open();
   };
   open();
   return {
