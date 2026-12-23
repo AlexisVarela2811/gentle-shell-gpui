@@ -84,6 +84,10 @@ impl GraphMode {
     }
 }
 
+/// The scope and graph mode each repository's docked history last showed, by
+/// the repository's top level (on its machine).
+pub(crate) type Choices = Vec<(Folder, Scope, GraphMode)>;
+
 pub struct OpenFullHistory(pub PathBuf, pub Scope);
 
 /// Return from the integrated history to a section of the same Git dock.
@@ -102,6 +106,9 @@ pub struct HistoryView {
     toplevel: Folder,
     scope: Scope,
     mode: GraphMode,
+    /// What to start with, picked once the first read finds the repository's
+    /// top level; `None` from then on, or once the user chose.
+    remembered: Option<Choices>,
     docked: bool,
     integrated_git: bool,
     expanded_merges: HashSet<String>,
@@ -178,29 +185,27 @@ impl Focusable for HistoryView {
 impl HistoryView {
     /// `cwd` is any folder inside the repository.
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_mode(Folder::here(cwd), false, None, window, cx)
+        Self::with_mode(Folder::here(cwd), false, Choices::new(), window, cx)
     }
 
-    /// Docked in the sidebar; `cwd` may be on another machine.
-    pub fn new_docked(cwd: Folder, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_mode(cwd, true, None, window, cx)
-    }
-
-    /// Docked in the sidebar, starting with the scope and graph mode it last
-    /// showed for that repository.
-    pub(crate) fn new_docked_chosen(
+    /// Docked in the sidebar; `cwd` may be on another machine. It starts with
+    /// what `remembered` has for its repository.
+    pub(crate) fn new_docked(
         cwd: Folder,
-        scope: Scope,
-        mode: GraphMode,
+        remembered: Choices,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::with_mode(cwd, true, Some((scope, mode)), window, cx)
+        Self::with_mode(cwd, true, remembered, window, cx)
     }
 
-    /// The scope and graph mode this view shows.
-    pub(crate) fn choice(&self) -> (Scope, GraphMode) {
-        (self.scope.clone(), self.mode)
+    /// Keep this view's scope and graph mode in `choices`, unless it hasn't
+    /// picked its own from there yet.
+    pub(crate) fn remember(&self, choices: &mut Choices) {
+        if self.remembered.is_none() {
+            choices.retain(|(repository, ..)| *repository != self.toplevel);
+            choices.push((self.toplevel.clone(), self.scope.clone(), self.mode));
+        }
     }
 
     /// Show `reason` instead of the history, or it again with `None`.
@@ -221,7 +226,7 @@ impl HistoryView {
     fn with_mode(
         cwd: Folder,
         docked: bool,
-        choice: Option<(Scope, GraphMode)>,
+        remembered: Choices,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -245,11 +250,11 @@ impl HistoryView {
                 this.refresh_placeholder(window, cx)
             }),
         ];
-        let (scope, mode) = choice.unwrap_or((Scope::Head, GraphMode::Full));
         let mut this = Self {
             toplevel: cwd.clone(),
-            scope,
-            mode,
+            scope: Scope::Head,
+            mode: GraphMode::Full,
+            remembered: Some(remembered),
             docked,
             integrated_git: false,
             expanded_merges: HashSet::new(),
@@ -342,8 +347,9 @@ impl HistoryView {
     fn reload(&mut self, cx: &mut Context<Self>) {
         let cwd = self.toplevel.clone();
         let scope = self.scope.clone();
+        let mode = self.mode;
+        let remembered = self.remembered.clone();
         let limit = self.limit;
-        let first_parent = self.mode == GraphMode::FirstParent;
         self.loading = true;
         self.read_activity(cx);
         self._load = cx.spawn(async move |this, cx| {
@@ -351,7 +357,14 @@ impl HistoryView {
                 .background_executor()
                 .spawn(async move {
                     let toplevel = git::toplevel(&cwd)?;
-                    git::history_mode(&toplevel, &scope, limit, first_parent).map(|h| (toplevel, h))
+                    let (scope, mode) = remembered
+                        .into_iter()
+                        .flatten()
+                        .find(|(repository, ..)| *repository == toplevel)
+                        .map_or((scope, mode), |(_, scope, mode)| (scope, mode));
+                    let first_parent = mode == GraphMode::FirstParent;
+                    git::history_mode(&toplevel, &scope, limit, first_parent)
+                        .map(|h| (toplevel, mode, h))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -454,11 +467,11 @@ impl HistoryView {
         cx.notify();
     }
 
-    fn apply(&mut self, read: Option<(Folder, History)>, cx: &mut Context<Self>) {
+    fn apply(&mut self, read: Option<(Folder, GraphMode, History)>, cx: &mut Context<Self>) {
         self.now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
-        let Some((toplevel, mut history)) = read else {
+        let Some((toplevel, mode, mut history)) = read else {
             self.history = Some(None);
             self.commits = Rc::new(Vec::new());
             self.graph = Rc::new(Graph::default());
@@ -468,6 +481,8 @@ impl HistoryView {
         };
         self.toplevel = toplevel;
         self.scope = history.scope.clone();
+        self.mode = mode;
+        self.remembered = None;
         // The list reads the commits from `self.commits`; the rest of the
         // read stays in `self.history`.
         let commits = std::mem::take(&mut history.commits);
@@ -584,6 +599,7 @@ impl HistoryView {
         }
         self.expanded_merges.clear();
         self.scope = scope;
+        self.remembered = None;
         self.graph_pan = 0.;
         self.limit = PAGE;
         self.selected = None;
@@ -752,7 +768,9 @@ mod tests {
         let repository = there.clone();
         let opening = cx.update(|cx| {
             gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
-                gpui_kit::AppContext::new(cx, |cx| HistoryView::new_docked(there, window, cx))
+                gpui_kit::AppContext::new(cx, |cx| {
+                    HistoryView::new_docked(there, Default::default(), window, cx)
+                })
             })
         });
         let (window, view) = cx.foreground_executor().block_test(opening).unwrap();
