@@ -40,7 +40,6 @@ use stats::{MAX_SESSION_BYTES, StatsData, forget_sessions, load_sessions};
 /// The local UTC offset in seconds, for views outside this feature that
 /// render local times (the session's plan-limits chip).
 pub(crate) use stats::local_offset_secs;
-pub(crate) use view::subscription::updated_ago;
 
 pub enum UsageEvent {
     Close,
@@ -298,6 +297,10 @@ pub struct UsageView {
     session: Option<Entity<SessionView>>,
     /// How the Subscription tab currently reads its data.
     mode: UsageMode,
+    /// The RPC slice has a request in flight or a refresh waiting for one,
+    /// and its last failure: shown even when cards are on screen.
+    rpc_pending: bool,
+    rpc_error: Option<String>,
     /// Local stats from Gentle Shell, when that is their source.
     shell_stats: ShellStats,
     _session_sub: Option<Subscription>,
@@ -329,6 +332,8 @@ impl UsageView {
             metric: Metric::Tokens,
             session: session.clone(),
             mode: UsageMode::Legacy,
+            rpc_pending: false,
+            rpc_error: None,
             shell_stats: ShellStats {
                 mode: StatsMode::Files,
                 pending: None,
@@ -435,6 +440,8 @@ impl UsageView {
             snapshot.error.clone(),
             now_ms(),
         );
+        self.rpc_pending = snapshot.pending;
+        self.rpc_error = snapshot.error;
         cx.notify();
     }
 
@@ -898,7 +905,12 @@ mod tests {
         assert_eq!(core.limits[0].windows.len(), 2);
         assert_eq!(core.limits[0].windows[0].label, "");
         assert_eq!(
-            gentle_core::usage::subscription::window_display_label(&core.limits[0].windows[0]),
+            gentle_core::usage::subscription::window_display_label(
+                &core.limits[0].windows[0],
+                &|key| gentle_core::locale::Catalog::builtin()
+                    .text("en", key)
+                    .to_string()
+            ),
             "period"
         );
         assert_eq!(core.limits[0].windows[1].label, "4h");

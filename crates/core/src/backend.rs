@@ -168,12 +168,13 @@ impl Backend {
     /// How this computer sees `path`, a path the backend printed (`git
     /// rev-parse --show-toplevel`): the reverse of [`Self::path`]. In WSL,
     /// `/mnt/c/a` is `C:\a` and `/home/a` is `\\wsl.localhost\<distro>\home\a`;
-    /// elsewhere it is unchanged.
+    /// elsewhere it is unchanged. A path this computer already spells (a
+    /// drive, a share, `//wsl.localhost/…` with forward slashes too) is kept.
     pub fn host_path(&self, path: &str) -> String {
         let Self::Wsl { distro } = self else {
             return path.to_string();
         };
-        if !path.starts_with('/') {
+        if !path.starts_with('/') || path.starts_with("//") {
             return path.to_string();
         }
         if let Some(rest) = path.strip_prefix("/mnt/") {
@@ -242,9 +243,16 @@ const LOGIN_SHELL: &str = r#"s="${SHELL:-}"; [ -n "$s" ] || s="$(getent passwd "
 /// set up nvm, fnm or mise run. `wsl.exe --exec` and most commands start
 /// programs without a login shell, so `gentle-shell` and its Node would not
 /// be found otherwise.
+///
+/// The shell runs without a terminal: no controlling one (`setsid -w`, where
+/// the system has it; `wsl.exe --exec` leaves one) and stdin from `/dev/null`.
+/// An rc file that auto-attaches to the terminal (tmux, zellij or herdr),
+/// whether it finds it through `/dev/tty` or `[ -t 0 ]`, would never answer.
 pub fn path_probe() -> Vec<String> {
-    let script =
-        format!(r#"{LOGIN_SHELL}; exec "$s" -l -i -c 'printf "{PATH_START}%s{PATH_END}" "$PATH"'"#);
+    let shell = format!(r#""$s" -l -i -c 'printf "{PATH_START}%s{PATH_END}" "$PATH"' </dev/null"#);
+    let script = format!(
+        "{LOGIN_SHELL}; if setsid -w true </dev/null >/dev/null 2>&1; then exec setsid -w {shell}; fi; exec {shell}"
+    );
     vec!["sh".to_string(), "-c".to_string(), script]
 }
 
@@ -303,9 +311,150 @@ pub fn parse_distros(out: &str) -> Vec<Distro> {
         .collect()
 }
 
+/// The argv that runs a program (appended after it) inside a backend and
+/// kills it once `deadline` passes, rounded up to whole seconds, through the
+/// backend's `timeout -s KILL <s>` (coreutils' also signals the program's
+/// process group; busybox takes the same form). Ending the `wsl.exe` or
+/// command on this computer doesn't end what it started there. Only `sh` is required, as for every backend run: a
+/// backend without `timeout` runs the program as before, still stopped on
+/// this computer's side at the same deadline.
+pub fn killed_after(deadline: std::time::Duration) -> [String; 4] {
+    let secs = deadline.as_secs() + u64::from(deadline.subsec_nanos() > 0);
+    [
+        "sh",
+        "-c",
+        r#"if command -v timeout >/dev/null 2>&1; then exec timeout -s KILL "$0" "$@"; fi; exec "$@""#,
+        &secs.max(1).to_string(),
+    ]
+    .map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backend_deadline_never_ends_before_this_computers() {
+        use std::time::Duration;
+        let secs = |deadline| killed_after(deadline)[3].clone();
+        assert_eq!(secs(Duration::from_secs(300)), "300");
+        assert_eq!(secs(Duration::from_millis(4_001)), "5");
+        // `timeout 0` would never kill.
+        assert_eq!(secs(Duration::from_millis(200)), "1");
+        assert_eq!(secs(Duration::ZERO), "1");
+    }
+
+    /// The program runs with its arguments as they are, is killed at the
+    /// deadline where `timeout` exists, and still runs where it doesn't.
+    #[cfg(unix)]
+    #[test]
+    fn a_backend_run_is_killed_at_its_deadline_and_runs_without_timeout() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        let run = |path: &str, deadline, program: &[&str]| {
+            Command::new("/bin/sh")
+                .args(["-c", r#"exec "$@""#, "sh"])
+                .args(killed_after(deadline))
+                .args(program)
+                .env("PATH", path)
+                .output()
+                .unwrap()
+        };
+        let path = std::env::var("PATH").unwrap();
+        let out = run(
+            &path,
+            Duration::from_secs(5),
+            &["/usr/bin/printf", "%s|%s", "a b", "$HOME"],
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "a b|$HOME");
+        assert!(out.status.success());
+
+        if Command::new("sh")
+            .args(["-c", "command -v timeout"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+        {
+            // The program itself (git, in a backend) is killed at the
+            // deadline. Nothing holds the output, so only that is timed.
+            let started = Instant::now();
+            let status = Command::new("/bin/sh")
+                .args(["-c", r#"exec "$@""#, "sh"])
+                .args(killed_after(Duration::from_secs(1)))
+                .args(["sleep", "30"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(!status.success());
+            assert!(started.elapsed() < Duration::from_secs(10));
+        }
+
+        // A PATH with `sh` but no `timeout`.
+        let dir = std::env::temp_dir().join(format!("gsg-no-timeout-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_file(dir.join("sh"));
+        std::os::unix::fs::symlink("/bin/sh", dir.join("sh")).unwrap();
+        let out = run(
+            dir.to_str().unwrap(),
+            Duration::from_secs(5),
+            &["/usr/bin/printf", "ran"],
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ran");
+    }
+
+    /// A login shell whose rc attaches to the terminal (tmux, zellij or herdr
+    /// auto-attach), found through `/dev/tty` or `[ -t 0 ]`, never returns
+    /// while it has one; the probe still answers when it starts on a terminal
+    /// (`script` gives it one as controlling terminal and stdin).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_path_probe_answers_when_the_login_shell_would_attach_to_the_terminal() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("gsg-path-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shell = dir.join("attaching-shell");
+        std::fs::write(
+            &shell,
+            "#!/bin/sh\nif [ -t 0 ] || (: </dev/tty) 2>/dev/null; then sleep 60; fi\nprintf '__GENTLE_PATH_START__/opt/tools/bin:/usr/bin__GENTLE_PATH_END__'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let probe = dir.join("probe.sh");
+        std::fs::write(&probe, &path_probe()[2]).unwrap();
+
+        let mut child = std::process::Command::new("script")
+            .args([
+                "-qec",
+                &format!("SHELL={} sh {}", shell.display(), probe.display()),
+                "/dev/null",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("util-linux script");
+        let started = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if started.elapsed() > Duration::from_secs(10) {
+                let _ = child.kill();
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!("the probe hung on the login shell's terminal");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let out = child.wait_with_output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            parse_path_probe(&String::from_utf8_lossy(&out.stdout)).as_deref(),
+            Some("/opt/tools/bin:/usr/bin")
+        );
+    }
 
     fn wsl() -> Backend {
         Backend::Wsl {
@@ -469,6 +618,24 @@ mod tests {
             prefix: vec!["orb".into()],
         };
         assert_eq!(orb.host_path("/Users/ana/api"), "/Users/ana/api");
+    }
+
+    /// A path already spelled as this computer sees it comes back as it is:
+    /// a WSL share (either separator), a drive path, a verbatim one. Only a
+    /// path the distro printed (`/…`) is mapped.
+    #[test]
+    fn host_paths_stay_as_they_are() {
+        let ubuntu = wsl();
+        for host in [
+            r"\\wsl.localhost\Ubuntu\home\ana\s\a.jsonl",
+            "//wsl.localhost/Ubuntu/home/ana/s/a.jsonl",
+            r"\\wsl$\Ubuntu\home\ana\s\a.jsonl",
+            "//wsl$/Ubuntu/home/ana/s/a.jsonl",
+            r"C:\Users\ana\s\a.jsonl",
+            r"\\?\C:\Users\ana\s\a.jsonl",
+        ] {
+            assert_eq!(ubuntu.host_path(host), host, "{host}");
+        }
     }
 
     /// The argv really runs the program in the folder, spaces and all.

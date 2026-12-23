@@ -26,10 +26,13 @@ pub(super) struct Host {
 
 impl Render for Host {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .p_4()
-            .child(div().w(px(900.)).h(px(460.)).child(self.view.clone()))
+        div().size_full().p_4().child(
+            div()
+                .w(px(900.))
+                .max_w_full()
+                .h(px(460.))
+                .child(self.view.clone()),
+        )
     }
 }
 
@@ -700,6 +703,45 @@ fn kanban_drag_between_columns_and_keyboard_move(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn kanban_card_keeps_long_content_inside_the_card(cx: &mut TestAppContext) {
+    let (_host, cx) = open(
+        cx,
+        "kanban",
+        json!({
+            "columns": [{"id": "todo", "label": "To do"}],
+            "cards": [{
+                "id": "a",
+                "title": "A long card title that has to stay inside the card",
+                "column": "todo",
+                "description": "A description long enough to need truncation inside the card",
+                "tags": [
+                    "frontend-component-library",
+                    "backend-api-integration",
+                    "infrastructure-deployment"
+                ],
+                "assignee": "Alexandra Montgomery",
+                "ref": "crates/app/src/features/genui/kanban.rs:1108",
+                "agent": {"name": "really-long-subagent-name-that-does-not-fit-in-the-row"}
+            }]
+        }),
+    );
+    let card = bounds(cx, "genui-card-a");
+    for selector in [
+        "genui-card-ref-a",
+        "genui-card-tag-a-0",
+        "genui-card-tag-a-1",
+        "genui-card-tag-a-2",
+        "genui-card-agent-name-a",
+    ] {
+        let child = bounds(cx, selector);
+        assert!(
+            child.left() >= card.left() && child.right() <= card.right(),
+            "{selector} overflows the card: {child:?} (card {card:?})"
+        );
+    }
+}
+
+#[gpui::test]
 fn chart_hover_select_and_ask(cx: &mut TestAppContext) {
     let (host, cx) = open(
         cx,
@@ -1082,6 +1124,74 @@ fn review_decides_by_click_and_keys_then_sends_decisions(cx: &mut TestAppContext
     assert!(cx.debug_bounds("genui-hunk-bar-sig").is_some());
     assert!(cx.debug_bounds("genui-hunk-accept-sig").is_none());
     assert!(cx.debug_bounds("genui-hunk-accept-doc").is_some());
+}
+
+#[gpui::test]
+fn review_accept_advances_to_the_next_hunk(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "review", review_spec());
+    click(cx, "genui-review-file-src/auth.rs");
+    cx.simulate_keystrokes("a a");
+    cx.run_until_parked();
+    assert_eq!(pending(&host, cx), 2);
+    click(cx, "genui-panel-send");
+    assert_eq!(
+        last_event(&host, cx)["changes"],
+        json!([
+            {"op": "decide", "hunk": "sig", "decision": "accepted"},
+            {"op": "decide", "hunk": "doc", "decision": "accepted"}
+        ])
+    );
+}
+
+#[gpui::test]
+fn review_reject_advances_to_the_next_hunk(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "review", review_spec());
+    click(cx, "genui-review-file-src/auth.rs");
+    cx.simulate_keystrokes("r r");
+    cx.run_until_parked();
+    assert_eq!(pending(&host, cx), 2);
+    click(cx, "genui-panel-send");
+    assert_eq!(
+        last_event(&host, cx)["changes"],
+        json!([
+            {"op": "decide", "hunk": "sig", "decision": "rejected"},
+            {"op": "decide", "hunk": "doc", "decision": "rejected"}
+        ])
+    );
+}
+
+#[gpui::test]
+fn review_long_lines_keep_decisions_in_view(cx: &mut TestAppContext) {
+    let mut spec = review_spec();
+    spec["files"][0]["hunks"][1]["lines"][1] = json!(format!("+// {}", "word ".repeat(80)));
+    let (host, cx) = open(cx, "review", spec);
+    for (width, rem) in [(900., 12.8), (640., 16.), (940., 24.)] {
+        cx.simulate_resize(gpui_kit::size(px(width), px(700.)));
+        cx.update(|window, _| window.set_rem_size(px(rem)));
+        host.update(cx, |_, cx| cx.notify());
+        // Leave room for the filename between the status chip and counts.
+        let file = bounds(cx, "genui-review-file-src/auth.rs");
+        assert!(
+            file.size.width >= px(6. * rem),
+            "file row collapsed: {file:?}"
+        );
+        for selector in [
+            "genui-review-accept-all",
+            "genui-review-accept-file-src/auth.rs",
+            "genui-review-reject-file-src/auth.rs",
+            "genui-hunk-accept-sig",
+        ] {
+            let button = bounds(cx, selector);
+            assert!(
+                button.left() >= px(rem) && button.right() <= px(width - rem),
+                "{selector} clipped at {width}px with {rem}px rem: {button:?}"
+            );
+        }
+    }
+    click(cx, "genui-review-accept-file-src/auth.rs");
+    assert_eq!(pending(&host, cx), 2);
+    click(cx, "genui-review-accept-all");
+    assert_eq!(pending(&host, cx), 3);
 }
 
 #[gpui::test]

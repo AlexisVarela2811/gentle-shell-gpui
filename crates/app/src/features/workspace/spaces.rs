@@ -88,6 +88,16 @@ impl Workspace {
         );
     }
 
+    /// The user removed `folder` from the recent folders: it isn't offered
+    /// again until it is opened or closed as a workspace. `folder` is the
+    /// stored entry and is matched as is: canonicalizing it could pick a
+    /// different entry (a symlink to another remembered folder).
+    pub(super) fn forget_folder(&mut self, folder: &Path, cx: &mut Context<Self>) {
+        gentle_core::workspaces::forget_folder(&mut self.recent_folders, folder);
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
     /// The recent folders that still exist, most recent first. One gone from
     /// disk stays remembered (an unplugged drive may come back).
     pub(super) fn recent_folders(&self) -> Vec<PathBuf> {
@@ -167,13 +177,67 @@ impl Workspace {
             // It is the selection now, not a machine.
             self.selected_machine = None;
         }
-        self.spaces[index].last_active = workspaces::now();
-        self.remember_folder(self.spaces[index].root.clone());
+        self.record_workspace_visit(index);
         if changed {
             cx.emit(WorkspaceEvent::RootChanged(self.spaces[index].root.clone()));
         }
         self.schedule_save(cx);
         cx.notify();
+    }
+
+    fn record_workspace_visit(&mut self, index: usize) {
+        self.spaces[index].last_active = workspaces::now();
+        self.remember_folder(self.spaces[index].root.clone());
+    }
+
+    /// Select for a guarded create. Persist the live snapshot on the UI thread
+    /// before changing focus, notifying observers, or touching tabs. The
+    /// atomic store leaves the old catalog on disk if the save fails.
+    pub(super) fn save_workspace_selection(
+        &mut self,
+        index: usize,
+        appended: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<()> {
+        let previous = self.current;
+        let last_active = self.spaces[index].last_active;
+        let recent_folders = self.recent_folders.clone();
+        self.current = index;
+        self.record_workspace_visit(index);
+        if let Err(error) = workspaces::save(&self.snapshot(cx)) {
+            self.current = previous;
+            self.recent_folders = recent_folders;
+            if appended {
+                self.spaces.pop();
+            } else {
+                self.spaces[index].last_active = last_active;
+            }
+            return Err(error);
+        }
+
+        self.close_popups(window, cx);
+        self.clear_tab_selection(cx);
+        self.selected_machine = None;
+        self.dismiss_floating_terminal(cx);
+        // A native tab activation can start a restored agent or terminal.
+        // Leave those tabs dormant until the Desktop user opens one.
+        if appended
+            && self.spaces.len() == 1
+            && matches!(self.overlay, Some((Overlay::Explorer(_), _)))
+        {
+            self.close_overlay(window, cx);
+        } else if self.overlay.is_none()
+            && !window.has_active_dialog(cx)
+            && !window.has_active_sheet(cx)
+        {
+            self.focus_active(window, cx);
+        }
+        if appended || index != previous {
+            cx.emit(WorkspaceEvent::RootChanged(self.spaces[index].root.clone()));
+        }
+        cx.notify();
+        Ok(())
     }
 
     /// Next / previous workspace in sidebar order, wrapping around; with
@@ -184,10 +248,24 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let all = vec![true; self.spaces.len()];
-        if let Some(index) = gentle_core::workspaces::step(&all, self.current, forward) {
-            self.switch_workspace(index, window, cx);
+        let order = self.workspace_sidebar_order();
+        let Some(at) = order.iter().position(|&index| index == self.current) else {
+            return;
+        };
+        let all = vec![true; order.len()];
+        if let Some(step) = gentle_core::workspaces::step(&all, at, forward) {
+            self.switch_workspace(order[step], window, cx);
         }
+    }
+
+    /// Workspace indexes in the order the sidebar draws them: a project
+    /// group's members together, at its first member's place.
+    pub(super) fn workspace_sidebar_order(&self) -> Vec<usize> {
+        gentle_core::workspaces::sidebar_order(
+            self.spaces
+                .iter()
+                .map(|space| space.project_group.as_deref()),
+        )
     }
 
     /// Workspace `n` (1-based) in sidebar order; 9 is the last one. Nothing
@@ -198,12 +276,15 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let index = if n == 9 {
-            self.spaces.len().saturating_sub(1)
+        let order = self.workspace_sidebar_order();
+        let at = if n == 9 {
+            order.len().saturating_sub(1)
         } else {
             n.saturating_sub(1)
         };
-        self.switch_workspace(index, window, cx);
+        if let Some(&index) = order.get(at) {
+            self.switch_workspace(index, window, cx);
+        }
     }
 
     pub(super) fn create_workspace(
@@ -366,18 +447,22 @@ impl Workspace {
     }
 
     pub(super) fn rename_workspace(&mut self, index: usize, name: String, cx: &mut Context<Self>) {
+        self.replace_workspace_name(index, &name);
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    pub(super) fn replace_workspace_name(&mut self, index: usize, name: &str) -> Option<String> {
         let others = self
             .spaces
             .iter()
             .enumerate()
             .filter(|(i, _)| *i != index)
             .map(|(_, s)| s.name.as_str());
-        let name = workspaces::unique_name(others, &name);
-        if let Some(space) = self.spaces.get_mut(index) {
-            space.name = name;
-        }
-        self.schedule_save(cx);
-        cx.notify();
+        let name = workspaces::unique_name(others, name);
+        self.spaces
+            .get_mut(index)
+            .map(|space| std::mem::replace(&mut space.name, name))
     }
 
     pub(super) fn confirm_delete_workspace(
@@ -478,24 +563,20 @@ impl Workspace {
             .max_by_key(|i| self.spaces[*i].last_active)
     }
 
-    /// Drag a workspace row in the vertical sidebar to reorder workspaces.
+    /// Drag a workspace row in the vertical sidebar to reorder workspaces:
+    /// put them in `order` (`order[new_index]` is the old index).
     /// The shown workspace is tracked by identity and every
     /// workspace-indexed state is remapped (dropped when it has no new
     /// index). Open menus and the badge picker close, since they hold
     /// workspace indexes.
-    pub(super) fn move_workspace(
+    pub(super) fn apply_workspace_order(
         &mut self,
-        from: usize,
-        to: usize,
+        order: &[usize],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if from == to || from >= self.spaces.len() || to >= self.spaces.len() {
-            return;
-        }
         self.close_popups(window, cx);
-        let order = gentle_core::workspaces::reorder_workspaces(self.spaces.len(), from, to);
-        let remap = gentle_core::workspaces::workspace_index_remap(&order);
+        let remap = gentle_core::workspaces::workspace_index_remap(order);
 
         let mut old: Vec<Option<Space>> = self.spaces.drain(..).map(Some).collect();
         self.spaces = order
@@ -814,6 +895,55 @@ mod tests {
         });
     }
 
+    /// Issue #1075: a recent folder the user removes is gone from the list
+    /// and from what is saved, until it is opened as a workspace again.
+    #[gpui::test]
+    fn a_removed_recent_folder_is_forgotten(cx: &mut TestAppContext) {
+        let (fa, fb) = (Folder::new("forget-a"), Folder::new("forget-b"));
+        let (a, b) = (fa.0.clone(), fb.0.clone());
+        let spaces = vec![
+            Space::new("A".into(), a.clone()),
+            Space::new("B".into(), b.clone()),
+        ];
+        with_workspace(cx, spaces, 0, move |ws, window, cx| {
+            ws.switch_workspace(1, window, cx);
+            ws.delete_workspace(0, window, cx);
+            assert_eq!(
+                ws.recent_folders_without_workspace(),
+                std::slice::from_ref(&a)
+            );
+            ws.forget_folder(&a, cx);
+            assert!(ws.recent_folders_without_workspace().is_empty());
+            assert!(!ws.snapshot(cx).recent_folders.contains(&a));
+        });
+    }
+
+    /// Removing a recent folder removes exactly the stored entry: one saved
+    /// as a symlink to another remembered folder goes, and the folder it
+    /// points to stays.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_removed_recent_folder_is_matched_as_stored(cx: &mut TestAppContext) {
+        let ft = Folder::new("forget-target");
+        let target = ft.0.clone();
+        let link = std::env::temp_dir().join(format!(
+            "gentle-forget-link-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_ne!(workspaces::root_key(link.clone()), link);
+        let spaces = vec![Space::new("A".into(), target.clone())];
+        let (stored_link, kept) = (link.clone(), target.clone());
+        with_workspace(cx, spaces, 0, move |ws, _window, cx| {
+            ws.recent_folders = vec![stored_link.clone(), kept.clone()];
+            ws.forget_folder(&stored_link, cx);
+            assert_eq!(ws.snapshot(cx).recent_folders, std::slice::from_ref(&kept));
+        });
+        std::fs::remove_file(&link).unwrap();
+    }
+
     /// A launch remembers the folder it shows.
     #[gpui::test]
     fn a_launch_remembers_the_folder_it_shows(cx: &mut TestAppContext) {
@@ -848,6 +978,23 @@ mod tests {
             assert_eq!(ws.spaces.len(), 1);
             assert_eq!(ws.spaces[ws.current].root, root);
             assert!(ws.overlay.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn grouping_a_folder_targets_its_new_or_existing_workspace(cx: &mut TestAppContext) {
+        let folder = Folder::new("group-folder");
+        let root = folder.0.clone();
+        with_workspace(cx, spaces(&["A"]), 0, move |ws, window, cx| {
+            for group in ["P", "Q"] {
+                ws.show_folder(root.clone(), window, cx);
+                ws.assign_workspace_to_group(ws.current, group, cx);
+                assert_eq!(ws.spaces.len(), 2);
+                assert_eq!(ws.spaces[0].project_group, None);
+                assert_eq!(ws.spaces[ws.current].root, root);
+                assert_eq!(ws.spaces[ws.current].project_group.as_deref(), Some(group));
+                ws.switch_workspace(0, window, cx);
+            }
         });
     }
 

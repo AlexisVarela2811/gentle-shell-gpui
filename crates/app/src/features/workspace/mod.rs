@@ -54,6 +54,7 @@ mod badge;
 mod browser_pane;
 mod closed;
 mod commands;
+mod continue_last;
 mod floating_terminal;
 pub(crate) mod last_tab;
 mod layout;
@@ -82,7 +83,7 @@ pub(crate) use view::tests::isolated as isolate_test_homes;
 #[cfg(all(test, unix))]
 pub(crate) use view::tests::{isolated_with_shell, settings_capture_window};
 
-use menu::{OpenMenu, WorkspaceRename};
+use menu::{AddMenu, AddMenuAction, OpenMenu, SpaceMenuItem, WorkspaceRename, deferred_item};
 
 use leader::LeaderSelection;
 
@@ -109,6 +110,7 @@ actions!(
         NewTerminalPane,
         ClosePane,
         ReopenClosed,
+        ContinueLastSession,
         FocusNextPane,
         FocusPrevPane,
         ToggleSidebar,
@@ -433,8 +435,18 @@ impl Tab {
     }
 }
 
+/// A per-space identity that survives reordering and renaming while the app
+/// runs; tabs, panes and menus that look a workspace up later compare it.
+static NEXT_SPACE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_space_id() -> u64 {
+    NEXT_SPACE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// One named workspace.
 struct Space {
+    /// Stable while the app runs, across reorder and rename; not saved.
+    id: u64,
     name: String,
     root: PathBuf,
     last_active: u64,
@@ -447,11 +459,13 @@ struct Space {
     badge: Badge,
     /// Whether this workspace's sessions are visible in the sidebar.
     sidebar_expanded: bool,
+    project_group: Option<String>,
 }
 
 impl Space {
     fn new(name: String, root: PathBuf) -> Self {
         Self {
+            id: next_space_id(),
             name,
             root,
             last_active: workspaces::now(),
@@ -460,6 +474,7 @@ impl Space {
             previous: None,
             badge: Badge::default(),
             sidebar_expanded: true,
+            project_group: None,
         }
     }
 }
@@ -485,6 +500,14 @@ struct SidebarDrag {
     owner: gpui::EntityId,
     revision: std::rc::Rc<std::cell::Cell<u64>>,
     gesture: std::cell::RefCell<gentle_core::workspaces::SidebarGesture>,
+}
+
+struct SidebarGitCheck {
+    source: crate::features::git::Folder,
+    next: Option<(
+        crate::features::git::Observation,
+        Vec<crate::features::git::Folder>,
+    )>,
 }
 
 impl SidebarDrag {
@@ -610,7 +633,7 @@ pub struct Workspace {
     /// Width of the right Files sidebar (px at 100 % interface size).
     files_sidebar_width: f32,
     /// The workspace whose badge picker is open, and where it opened.
-    badge_picker: Option<(usize, Point<Pixels>)>,
+    badge_picker: Option<(badge::BadgeTarget, Point<Pixels>)>,
     /// The sidebar's bots: which show their assignments, what is being
     /// typed or started, and their sheets.
     bots: crate::features::bots::Bots,
@@ -675,6 +698,10 @@ pub struct Workspace {
     /// show it instead of its own folder there while its focus is on that
     /// machine, until it closes or another folder is picked.
     tab_remote_roots: HashMap<usize, crate::features::git::Folder>,
+    /// The folders of other machines the sidebar shows closed, their
+    /// machine's key then the folder's (`remote_machines::Folder::key`):
+    /// open by default, and kept for as long as the app runs.
+    remote_closed: std::collections::HashSet<String>,
     /// The which-key panel for a sequence GPUI holds pending (`gg`); the
     /// leader and pane mode draw their own.
     which_key: Option<which_key::WhichKey>,
@@ -685,6 +712,14 @@ pub struct Workspace {
     /// Folders last opened or closed as workspaces (canonical), most recent
     /// first; saved with the workspaces.
     recent_folders: Vec<PathBuf>,
+    collapsed_project_groups: Vec<String>,
+    /// Each project group's badge or logo, by group name.
+    project_group_styles: Vec<workspaces::ProjectGroupStyle>,
+    group_logos: badge::GroupLogos,
+    /// The inline rename field of a project group being renamed.
+    group_rename: Option<menu::GroupRename>,
+    /// Workspaces added by hand on other machines; saved with the others.
+    machine_spaces: sidebars::MachineSpaces,
     /// gentle-stream, behind the title bar's ♪ button.
     music: Entity<Music>,
     /// Simulators and emulators, docked at the right or floating.
@@ -744,6 +779,7 @@ impl Workspace {
             .map(|w| {
                 restored.push((w.tabs, w.active_tab));
                 Space {
+                    id: next_space_id(),
                     name: w.name,
                     root: w.root,
                     last_active: w.last_active,
@@ -752,6 +788,7 @@ impl Workspace {
                     previous: None,
                     badge: w.badge,
                     sidebar_expanded: w.sidebar_expanded,
+                    project_group: w.project_group,
                 }
             })
             .collect();
@@ -787,6 +824,8 @@ impl Workspace {
             cx.observe_global::<crate::features::hydration::Hydration>(|_, cx| cx.notify()),
             // The tab order chosen in Configuration redraws the tab lists.
             cx.observe_global::<tab_order::Choice>(|_, cx| cx.notify()),
+            // A machine removed from the list takes its workspaces along.
+            Self::follow_machine_removals(cx),
             // A language chosen later is read again where the tab bar kept what
             // it last read (a title, a brief, the tab search's prompt): the
             // title poll would get to the titles a second later, and the
@@ -898,10 +937,19 @@ impl Workspace {
             leader: None,
             selected_machine: None,
             tab_remote_roots: HashMap::new(),
+            remote_closed: Default::default(),
             which_key: None,
             tab_list: sidebars::TabList::new(cx),
             closed: Vec::new(),
             recent_folders: saved.recent_folders,
+            collapsed_project_groups: saved.collapsed_project_groups,
+            group_logos: badge::GroupLogos::restored(&saved.project_groups),
+            project_group_styles: saved.project_groups,
+            group_rename: None,
+            machine_spaces: sidebars::MachineSpaces::restored(
+                saved.machine_workspaces,
+                saved.machine_pins,
+            ),
             music,
             devices,
             focus: cx.focus_handle(),
@@ -943,6 +991,9 @@ impl Workspace {
         if let Some(url) = url {
             this.open_agent_page(url, None, false, window, cx);
         }
+        // A machine removed in a run that stopped before saving without its
+        // workspaces: they go now ([`remote::Remote::forgot_machine`]).
+        this.forget_removed_machine_spaces(cx);
         this.schedule_save(cx);
         // First run: the welcome screen, from the very first frame (it looks
         // at the machine itself while its banner writes in), so the chat
@@ -1069,6 +1120,45 @@ impl Workspace {
             tree.select_sidebar_tool(git, window, cx);
             tree.set_visible(visible, cx);
         });
+        // One running verification and at most one successor per source.
+        let checks = Rc::new(std::cell::RefCell::new(Vec::<SidebarGitCheck>::new()));
+        cx.subscribe(
+            &view,
+            move |this, tree, read: &crate::features::git::Observation, cx| {
+                if this.sidebar.as_ref() != Some(&tree) {
+                    return;
+                }
+                let mut folders = Vec::new();
+                for session in this.sessions() {
+                    session.update(cx, |tab, cx| {
+                        tab.observe_sidebar_git(read, cx);
+                        if let Some(cwd) = tab.sidebar_git_candidate(read, cx)
+                            && !folders.contains(&cwd)
+                        {
+                            folders.push(cwd);
+                        }
+                    });
+                }
+                let mut pending = checks.borrow_mut();
+                if let Some(active) = pending.iter_mut().find(|check| check.source == read.cwd) {
+                    active.next = Some((read.clone(), folders));
+                } else if !folders.is_empty() {
+                    pending.push(SidebarGitCheck {
+                        source: read.cwd.clone(),
+                        next: None,
+                    });
+                    drop(pending);
+                    this.verify_sidebar_git(
+                        tree.entity_id(),
+                        read.clone(),
+                        folders,
+                        checks.clone(),
+                        cx,
+                    );
+                }
+            },
+        )
+        .detach();
         self.sidebar = Some(view);
         self.sidebar_cwd = None;
         self.sidebar_memory = None;
@@ -1081,6 +1171,75 @@ impl Workspace {
             self.ensure_sidebar_agents(window, cx);
         }
         cx.notify();
+    }
+
+    /// Resolve each distinct candidate once, off the UI thread, without
+    /// requesting another inventory. A subfolder may now be its own repo.
+    fn verify_sidebar_git(
+        &self,
+        tree: EntityId,
+        read: crate::features::git::Observation,
+        mut folders: Vec<crate::features::git::Folder>,
+        checks: Rc<std::cell::RefCell<Vec<SidebarGitCheck>>>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let (read, folders) = cx
+                .background_executor()
+                .spawn(async move {
+                    folders.retain(|cwd| read.still_covers(cwd));
+                    (read, folders)
+                })
+                .await;
+            let next = {
+                let mut pending = checks.borrow_mut();
+                let Some(index) = pending.iter().position(|check| check.source == read.cwd) else {
+                    return;
+                };
+                let next = pending[index].next.take();
+                if next
+                    .as_ref()
+                    .is_none_or(|(_, candidates)| candidates.is_empty())
+                {
+                    pending.swap_remove(index);
+                }
+                next
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.sidebar.as_ref().is_none_or(|s| s.entity_id() != tree) {
+                    return;
+                }
+                // Never reuse a folder check for a newer observation. The
+                // folder can become a nested repo between the two polls.
+                if let Some((newer, candidates)) = &next {
+                    if candidates.is_empty() {
+                        return;
+                    }
+                    this.verify_sidebar_git(tree, newer.clone(), candidates.clone(), checks, cx);
+                    if !read.same_inventory(newer) {
+                        return;
+                    }
+                }
+                if folders.is_empty() || !read.matches_backend(&read.cwd) {
+                    return;
+                }
+                for session in this.sessions() {
+                    let Some(cwd) = session.read(cx).sidebar_git_candidate(&read, cx) else {
+                        continue;
+                    };
+                    if folders.contains(&cwd)
+                        && next
+                            .as_ref()
+                            .is_none_or(|(_, candidates)| candidates.contains(&cwd))
+                    {
+                        let mut verified = read.clone();
+                        verified.cwd = cwd;
+                        session.update(cx, |tab, cx| tab.observe_sidebar_git(&verified, cx));
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// Point the sidebar's Changes and Branches at the focused tab's folder

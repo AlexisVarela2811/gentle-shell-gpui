@@ -61,6 +61,11 @@ const HOST_FILE: &str = "machines-host";
 /// The host's machine list as this computer last heard it, beside the list.
 const SHARED_FILE: &str = "machines-shared.json";
 
+/// The keys of the machines removed here and not added again, beside the
+/// list: saved with each removal, so what the app kept for one goes even
+/// after a restart cut its cleanup short.
+const REMOVED_FILE: &str = "machines-removed.json";
+
 /// How long a machine waits before it is tried again.
 const RETRY: Duration = Duration::from_secs(5);
 
@@ -73,6 +78,9 @@ const BAD_CODE: &str = "The pairing code is wrong, expired or already used. Crea
                         code on the other machine and paste its link.";
 const NO_DIR: &str = "This system has no data folder for the machine list.";
 const GONE: &str = "This machine is no longer in the list of machines.";
+/// Why [`open_session`] can't start an agent on a machine without a
+/// connection now.
+pub const NOT_CONNECTED: &str = "That machine isn't connected right now.";
 const OPEN: &str = "This session is already open in a tab.";
 
 /// What a machine's folder holds, from `browse`: its absolute path (`/`
@@ -128,6 +136,7 @@ pub struct Machine {
     shell_folders: ShellFolders,
     /// The system its server runs on, as its `hello` said.
     os: Option<String>,
+    first_host_recovery: bool,
     /// Its server said in its `hello` that it runs `exec` for the machine's
     /// owner: its tabs' git runs there ([`session_folder`]).
     exec: bool,
@@ -173,7 +182,7 @@ pub(super) struct Machines {
     /// Why the list could not be read or saved.
     pub(super) error: Option<String>,
     pub(super) adding: bool,
-    pub(super) add_error: Option<String>,
+    pub(super) add_error: Option<AddMachineError>,
     /// What the last add that worked did, said in words.
     pub(super) added: Option<String>,
     /// Counts adds that worked, so the form can clear its field once.
@@ -188,13 +197,32 @@ pub(super) struct Machines {
     pub(super) host: Option<String>,
     /// The Make host sent and not answered yet.
     making: Option<Making>,
+    first_host: Option<FirstHostAttempt>,
     /// Numbers `open` requests.
     opens: u64,
+    /// The machines removed here and not added again since, in this run or
+    /// an earlier one ([`REMOVED_FILE`]): what the app kept for them goes
+    /// too. One gone from the host's list isn't: it may come back, and what
+    /// was kept for it shows again then.
+    pub(super) forgotten: Vec<String>,
     _adding: Task<()>,
 }
 
 /// A machine asked to be the host, and the previous host (its name and
 /// connection) to step down to it, at its address when it has one.
+struct FirstHostAttempt {
+    key: String,
+    id: String,
+    connection: Weak<Connection>,
+    phase: FirstHostPhase,
+}
+
+#[derive(Clone, Copy)]
+enum FirstHostPhase {
+    Apply,
+    Resolve,
+}
+
 struct Making {
     name: String,
     fingerprint: String,
@@ -219,9 +247,12 @@ impl Machines {
             identity: None,
             host: None,
             making: None,
+            first_host: None,
             opens: 0,
+            forgotten: Vec::new(),
             _adding: Task::ready(()),
         };
+        machines.forgotten = machines.dir.as_deref().map_or_else(Vec::new, read_removed);
         machines.host = machines
             .dir
             .as_deref()
@@ -230,8 +261,18 @@ impl Machines {
             .filter(|host| !host.is_empty());
         let saved = match machines.dir.as_deref().map(|dir| read(dir, FILE)) {
             None => Vec::new(),
-            Some(Ok(saved)) => saved,
+            Some(Ok(saved)) => {
+                // A removal recorded for a machine still saved didn't happen
+                // (the app stopped before the list changed): it no longer
+                // stands, so that machine leaving the host's list later
+                // forgets nothing. A machine removed isn't saved: its own
+                // stands until it is added again.
+                machines.keep_removals(|gone| !saved.iter().any(|s| s.fingerprint == gone));
+                saved
+            }
             Some(Err(error)) => {
+                // Which removals still stand can't be told without the list.
+                machines.forgotten.clear();
                 machines.error = Some(error);
                 Vec::new()
             }
@@ -271,6 +312,24 @@ impl Machines {
         let identity = Identity::load_or_create(dir).map_err(|err| format!("{err:#}"))?;
         self.identity = Some(identity.clone());
         Ok(identity)
+    }
+
+    /// Keep only the removals `keep` says still stand, saving them when
+    /// the saved ones differ (one dropped now, or before in a save that
+    /// failed); a save that fails is kept in the list's error, and the
+    /// record goes: a stale one would forget workspaces still wanted, and
+    /// none only keeps some of a machine removed.
+    /// They change here even then: each one dropped is a machine listed
+    /// again, whose workspaces must not go.
+    fn keep_removals(&mut self, keep: impl Fn(&str) -> bool) {
+        self.forgotten.retain(|gone| keep(gone));
+        if let Some(dir) = self.dir.as_deref()
+            && read_removed(dir) != self.forgotten
+            && let Err(error) = write_removed(dir, &self.forgotten)
+        {
+            let _ = std::fs::remove_file(dir.join(REMOVED_FILE));
+            self.error = Some(error);
+        }
     }
 
     /// Read the saved list, `edit` it and save it; the list saved.
@@ -313,6 +372,68 @@ impl Machines {
             }
         }
         self.host = host;
+    }
+
+    fn windows_first_host_check(&self) -> Result<(), &'static str> {
+        const EXISTING: &str = "settings.remote.machines.windows_host_exists";
+        const UNVERIFIED: &str = "settings.remote.machines.windows_host_unverified";
+        if self.host.is_some() {
+            return Err(EXISTING);
+        }
+        if self.making.is_some() || self.first_host.is_some() || self.adding {
+            return Err(UNVERIFIED);
+        }
+        let dir = self.dir.as_deref().ok_or(UNVERIFIED)?;
+        match std::fs::symlink_metadata(dir.join(HOST_FILE)) {
+            Ok(_) => return Err(EXISTING),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(UNVERIFIED),
+        }
+        if has_other_server(&read(dir, FILE).map_err(|_| UNVERIFIED)?) {
+            return Err(EXISTING);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn host_offer_for(&self, machine: &Machine) -> (HostOffer, Option<&'static str>) {
+        let local = machine.saved.is_this_machine();
+        if local && self.first_host.is_some() {
+            return (
+                HostOffer::Windows,
+                Some("settings.remote.machines.windows_host_confirmation_pending"),
+            );
+        }
+        let local_windows = local && machine.os.as_deref() == Some("windows");
+        let first_host = local_windows.then(|| self.windows_first_host_check());
+        if first_host == Some(Ok(()))
+            && machine.connection.is_some()
+            && !machine.first_host_recovery
+        {
+            return (
+                HostOffer::Windows,
+                Some("settings.remote.machines.windows_host_update_required"),
+            );
+        }
+        let offer = remote_machines::host_offer_with_first_host(
+            &machine.saved,
+            machine.os.as_deref(),
+            first_host == Some(Ok(())),
+        );
+        (offer, first_host.and_then(Result::err))
+    }
+
+    fn resolve_first_host(&mut self, connection: &Arc<Connection>) {
+        let Some(attempt) = self.first_host.as_mut() else {
+            return;
+        };
+        self.opens += 1;
+        attempt.id = format!("host-{}", self.opens);
+        attempt.connection = Arc::downgrade(connection);
+        attempt.phase = FirstHostPhase::Resolve;
+        let _ = send_first_host_resolve(
+            connection,
+            &wire::first_host_resolve(&attempt.id, &attempt.key),
+        );
     }
 
     /// The connection to the host, while it is up.
@@ -521,6 +642,24 @@ impl Machine {
         self.sessions_listed
     }
 
+    /// Its sessions closed with undo: hidden, listed nowhere, and still
+    /// brought back by an attach.
+    pub(crate) fn closed_sessions(&self) -> impl Iterator<Item = &str> {
+        self.closed.iter().map(|(id, _)| id.as_str())
+    }
+
+    /// Its sessions are as it listed them on this connection: connected,
+    /// and its list arrived (not one kept from before it was lost).
+    pub(crate) fn sessions_known(&self) -> bool {
+        self.state == State::Connected && self.listed
+    }
+
+    /// All it runs is known: its sessions and, when it offers terminals,
+    /// its shells, listed apart. Until then none listed doesn't mean none.
+    pub(crate) fn inventory_known(&self) -> bool {
+        self.sessions_known() && (!self.terminal_sessions || self.terminals.is_some())
+    }
+
     pub(crate) fn assignment_runs_online(&self) -> bool {
         self.assignments_online() && self.runs_supported
     }
@@ -600,6 +739,12 @@ impl Machine {
     /// Whether its row offers Make host.
     pub fn host_offer(&self) -> HostOffer {
         remote_machines::host_offer(&self.saved, self.os.as_deref())
+    }
+
+    /// Whether its folders compare without case: its own file system, as
+    /// its `hello` said which system its server runs on.
+    pub fn ignore_case(&self) -> bool {
+        remote_machines::ignore_case(self.os.as_deref())
     }
 
     /// How its session `info` reads now: what it does, or, while this
@@ -688,6 +833,7 @@ impl Machine {
             terminal_refresh: 0,
             shell_folders: ShellFolders::default(),
             os: None,
+            first_host_recovery: false,
             exec: false,
             engram: false,
             files: false,
@@ -1862,6 +2008,10 @@ async fn serve(
             refused = Some(refused_by_host(reason));
         } else {
             cx.update(|cx| {
+                if message["type"] == "first_host_result" {
+                    receive_first_host_result(fingerprint, source, &message, cx);
+                    return;
+                }
                 let kind = message["type"].as_str();
                 let assignment =
                     matches!(kind, Some("bot_assignments" | "bot_assignment_submitted"));
@@ -1932,6 +2082,12 @@ fn attached(
     }
     if cx.has_global::<Remote>() {
         let machines = &mut cx.global_mut::<Remote>().machines;
+        if fingerprint == remote_machines::THIS_MACHINE
+            && machines.first_host.is_some()
+            && plain::supports_first_host_recovery(hello)
+        {
+            machines.resolve_first_host(&connection);
+        }
         // Made host from another computer: this one shares its list too.
         if machines.host.is_none() && plain::is_host(hello) {
             machines.set_host(Some(fingerprint.to_string()));
@@ -1944,6 +2100,7 @@ fn attached(
         return execs;
     };
     let close_undo = plain::closes_with_undo(hello);
+    machine.first_host_recovery = plain::supports_first_host_recovery(hello);
     machine.os = plain::server_os(hello).map(str::to_string);
     machine.exec = plain::runs_exec(hello);
     machine.engram = plain::runs_engram(hello);
@@ -2138,6 +2295,65 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
     }
 }
 
+/// Only the active connection's strictly keyed terminal receipt releases the guard.
+fn receive_first_host_result(
+    fingerprint: &str,
+    source: &Weak<Connection>,
+    message: &Value,
+    cx: &mut App,
+) {
+    if fingerprint != remote_machines::THIS_MACHINE
+        || !is_current_connection(fingerprint, source, cx)
+    {
+        return;
+    }
+    let machines = &mut cx.global_mut::<Remote>().machines;
+    let Some(attempt) = machines.first_host.as_ref() else {
+        return;
+    };
+    if !std::ptr::eq(source.as_ptr(), attempt.connection.as_ptr()) {
+        return;
+    }
+    if wire::parse_first_host_result(message, &attempt.id, &attempt.key)
+        == Some(wire::FirstHostOutcome::Cancelled)
+    {
+        machines.first_host = None;
+        cx.refresh_windows();
+        return;
+    }
+    let Some(role) = wire::parse_first_host_applied_role(message, &attempt.id, &attempt.key) else {
+        return;
+    };
+    if role
+        .machines
+        .iter()
+        .any(|entry| serde_json::from_value::<Saved>(entry.clone()).is_err())
+    {
+        return;
+    }
+    // A snapshot supersedes this machine's earlier hello, but must not
+    // overwrite a different host discovered while the attempt was pending.
+    if role.host {
+        if machines
+            .host
+            .as_deref()
+            .is_some_and(|host| host != fingerprint)
+        {
+            return;
+        }
+        machines.set_host(Some(fingerprint.to_owned()));
+    } else if machines
+        .host
+        .as_deref()
+        .is_some_and(|host| host != fingerprint)
+    {
+        return;
+    }
+    heard_list(fingerprint, role, cx);
+    cx.global_mut::<Remote>().machines.first_host = None;
+    cx.refresh_windows();
+}
+
 /// `message` from `fingerprint` answering its Make host: the host now (the
 /// previous one steps down), or refused, why shown and the host unchanged.
 fn made_host(fingerprint: &str, message: &Value, cx: &mut App) {
@@ -2314,6 +2530,8 @@ fn adopt(heard: Vec<Saved>, cx: &mut App) {
         }
     }
     machines.list.retain(listed);
+    // Listed again (added back elsewhere): no longer one removed here.
+    machines.keep_removals(|gone| !list.iter().any(|saved| saved.fingerprint == gone));
     for machine in &mut machines.list {
         if let Some(saved) = list
             .iter()
@@ -2369,6 +2587,39 @@ fn share(list: &[Saved], cx: &App) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static FIRST_HOST_SEND_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FIRST_HOST_RESOLVE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn fail_first_host_apply_once() {
+    FIRST_HOST_SEND_FAILURE.with(|fail| fail.set(true));
+}
+
+#[cfg(test)]
+pub(super) fn fail_first_host_resolve_once() {
+    FIRST_HOST_RESOLVE_FAILURE.with(|fail| fail.set(true));
+}
+
+fn send_first_host_resolve(connection: &Connection, message: &Value) -> anyhow::Result<()> {
+    #[cfg(test)]
+    if FIRST_HOST_RESOLVE_FAILURE.with(|fail| fail.replace(false)) {
+        anyhow::bail!("simulated resolve send failure");
+    }
+    connection.send(message)
+}
+
+fn send_first_host_apply(connection: &Connection, message: &Value) -> anyhow::Result<()> {
+    connection.send(message)?;
+    #[cfg(test)]
+    if FIRST_HOST_SEND_FAILURE.with(|fail| fail.replace(false)) {
+        anyhow::bail!("simulated ambiguous send failure");
+    }
+    Ok(())
+}
+
 /// Make the machine whose key is `fingerprint` the host: its server is
 /// given this computer's machine list and keeps it, and the previous host,
 /// when there is one and it is connected, steps down, pointing to it. From
@@ -2380,17 +2631,39 @@ pub fn make_host(fingerprint: &str, cx: &mut App) -> Result<(), String> {
     }
     let this_machine = this_machine_at(cx);
     let machines = &cx.global::<Remote>().machines;
+    if machines.first_host.is_some() {
+        return Err(language::text(
+            cx,
+            "settings.remote.machines.host_promotion_pending",
+        ));
+    }
     let target = machines
         .list
         .iter()
         .find(|machine| machine.saved.fingerprint == fingerprint)
         .ok_or(GONE)?;
-    match target.host_offer() {
-        HostOffer::Offered => {}
-        HostOffer::Windows => {
-            return Err(language::text(cx, "settings.remote.machines.host_windows"));
+    let windows_first_host =
+        target.saved.is_this_machine() && target.os.as_deref() == Some("windows");
+    if windows_first_host {
+        machines
+            .windows_first_host_check()
+            .map_err(|key| language::text(cx, key))?;
+    } else {
+        match target.host_offer() {
+            HostOffer::Offered => {}
+            HostOffer::Windows => {
+                return Err(language::text(cx, "settings.remote.machines.host_windows"));
+            }
+            HostOffer::Never => {
+                return Err(language::text(cx, "settings.remote.machines.host_paired"));
+            }
         }
-        HostOffer::Never => return Err(language::text(cx, "settings.remote.machines.host_paired")),
+    }
+    if windows_first_host && !target.first_host_recovery {
+        return Err(language::text(
+            cx,
+            "settings.remote.machines.windows_host_unverified",
+        ));
     }
     let connection = target.connection.clone().ok_or_else(|| {
         language::text(cx, "settings.remote.machines.host_not_connected")
@@ -2400,6 +2673,12 @@ pub fn make_host(fingerprint: &str, cx: &mut App) -> Result<(), String> {
         Some(dir) => read(dir, FILE)?,
         None => Vec::new(),
     };
+    if windows_first_host && has_other_server(&list) {
+        return Err(language::text(
+            cx,
+            "settings.remote.machines.windows_host_exists",
+        ));
+    }
     let previous = machines
         .host
         .as_deref()
@@ -2413,6 +2692,26 @@ pub fn make_host(fingerprint: &str, cx: &mut App) -> Result<(), String> {
     let machines = &mut cx.global_mut::<Remote>().machines;
     machines.opens += 1;
     let id = format!("host-{}", machines.opens);
+    if windows_first_host {
+        let nonce = RandomState::new().hash_one(&id);
+        let key = format!("first-host-{nonce:016x}-{id}");
+        machines.first_host = Some(FirstHostAttempt {
+            key: key.clone(),
+            id: id.clone(),
+            connection: Arc::downgrade(&connection),
+            phase: FirstHostPhase::Apply,
+        });
+        // A send failure can still mean the server received the request.
+        let result = send_first_host_apply(
+            &connection,
+            &wire::first_host_apply(&id, &key, &entries(&list)),
+        );
+        if result.is_err() {
+            machines.resolve_first_host(&connection);
+            cx.refresh_windows();
+        }
+        return result.map_err(|err| format!("{err:#}"));
+    }
     let mut message = wire::make_host(&entries(&list));
     message["id"] = json!(id);
     connection
@@ -2429,12 +2728,34 @@ pub fn make_host(fingerprint: &str, cx: &mut App) -> Result<(), String> {
     Ok(())
 }
 
+/// Retry confirmation of the pending attempt, never its promotion.
+pub(crate) fn retry_first_host(cx: &mut App) {
+    let Some(remote) = cx.try_global::<Remote>() else {
+        return;
+    };
+    if remote.machines.first_host.is_none() {
+        return;
+    }
+    let connection = remote
+        .machines
+        .list
+        .iter()
+        .find(|m| m.saved.is_this_machine() && m.first_host_recovery)
+        .and_then(|m| m.connection.clone());
+    if let Some(connection) = connection {
+        cx.global_mut::<Remote>()
+            .machines
+            .resolve_first_host(&connection);
+        cx.refresh_windows();
+    }
+}
+
 /// Start a session in `folder` on the machine whose key is `fingerprint`
 /// (one running `gentle-shell-server`); it opens as a tab once started.
-/// Why not, when it can't be asked.
+/// Why not, when it can't be asked. `folder` is sent as given: spaces are
+/// part of a picked folder's name (a blank one is refused).
 pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(), String> {
-    let folder = folder.trim();
-    if folder.is_empty() {
+    if folder.trim().is_empty() {
         return Err("Enter a folder on that machine, like ~/code/app.".into());
     }
     if !cx.has_global::<Remote>() {
@@ -2448,10 +2769,7 @@ pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(),
         .iter_mut()
         .find(|machine| machine.saved.fingerprint == fingerprint)
         .ok_or(GONE)?;
-    let connection = machine
-        .connection
-        .as_ref()
-        .ok_or("That machine isn't connected right now.")?;
+    let connection = machine.connection.as_ref().ok_or(NOT_CONNECTED)?;
     connection
         .send(&pi_rpc::remote::relay::open(&id, folder))
         .map_err(|err| format!("{err:#}"))?;
@@ -2712,6 +3030,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         terminal_refresh: 0,
         shell_folders: ShellFolders::default(),
         os: None,
+        first_host_recovery: false,
         exec: false,
         engram: false,
         files: false,
@@ -2940,6 +3259,7 @@ pub(crate) fn serve_machine(
     machine.connection = Some(Arc::new(connection));
     machine.close_undo = plain::closes_with_undo(hello);
     machine.terminal_sessions = terminal_capability(&machine.saved, hello);
+    machine.first_host_recovery = plain::supports_first_host_recovery(hello);
     machine.os = plain::server_os(hello).map(str::to_string);
     machine.exec = plain::runs_exec(hello);
     machine.engram = plain::runs_engram(hello);
@@ -2947,6 +3267,15 @@ pub(crate) fn serve_machine(
     machine.login = plain::runs_login(hello);
     machine.list(sessions);
     cx.global_mut::<Remote>().machines.list.push(machine);
+}
+
+/// The machine whose key is `fingerprint` shows as `state`, whatever its
+/// connection does.
+#[cfg(all(test, unix))]
+pub(crate) fn set_machine_state(fingerprint: &str, state: State, cx: &mut App) {
+    if let Some(machine) = machine(fingerprint, cx) {
+        machine.state = state;
+    }
 }
 
 /// The machine whose key is `fingerprint` loses its connection, and with
@@ -3136,6 +3465,32 @@ pub(super) fn failure(error: &anyhow::Error, target: &Saved, pairing: bool) -> S
     ))
 }
 
+/// Retains validation origin separately from arbitrary external detail.
+#[derive(Debug, Clone)]
+pub(crate) enum AddMachineError {
+    Validation {
+        message: &'static str,
+        key: &'static str,
+    },
+    Other(String),
+}
+
+impl AddMachineError {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::Validation { message, .. } => message,
+            Self::Other(message) => message,
+        }
+    }
+
+    pub(crate) fn key(&self) -> Option<&'static str> {
+        match self {
+            Self::Validation { key, .. } => Some(key),
+            Self::Other(_) => None,
+        }
+    }
+}
+
 /// Add the machine `text` names, as Add a machine's field holds it: pair
 /// with it when it is a pairing link, this computer named `device` there;
 /// reach its server when it is an SSH or tailnet address. Why not, when it
@@ -3153,7 +3508,13 @@ pub fn add(text: &str, device: &str, cx: &mut App) {
                 return;
             }
             machines.added = None;
-            machines.add_error = Some(why.to_string());
+            let key = if text.trim().starts_with("tailscale://") || text.trim().starts_with("ts://")
+            {
+                "settings.remote.validation.machine_tailnet"
+            } else {
+                "settings.remote.validation.machine_address"
+            };
+            machines.add_error = Some(AddMachineError::Validation { message: why, key });
             cx.refresh_windows();
         }
     }
@@ -3168,11 +3529,21 @@ fn pair(link: &str, device: &str, cx: &mut App) {
     }
     machines.added = None;
     let checked = PairingLink::parse(link.trim())
-        .map_err(|_| BAD_LINK.to_string())
+        .map_err(|_| AddMachineError::Validation {
+            message: BAD_LINK,
+            key: "settings.remote.validation.machine_link",
+        })
         .and_then(|link| {
-            let device = remote_machines::parse_name(device)
-                .map_err(|_| "Enter a name for this computer.".to_string())?;
-            Ok((link, device, machines.identity()?))
+            let device =
+                remote_machines::parse_name(device).map_err(|_| AddMachineError::Validation {
+                    message: "Enter a name for this computer.",
+                    key: "settings.remote.validation.machine_device",
+                })?;
+            Ok((
+                link,
+                device,
+                machines.identity().map_err(AddMachineError::Other)?,
+            ))
         });
     let (link, device, identity) = match checked {
         Ok(checked) => checked,
@@ -3223,6 +3594,12 @@ fn pair(link: &str, device: &str, cx: &mut App) {
 /// Add the machine at `address` (SSH, or `tailscale://`), which runs
 /// `gentle-shell-server`, once this computer reaches it.
 fn add_server(address: &ServerAddress, cx: &mut App) {
+    if cx.global::<Remote>().machines.first_host.is_some() {
+        let error = language::text(cx, "settings.remote.machines.host_promotion_pending");
+        cx.global_mut::<Remote>().machines.add_error = Some(AddMachineError::Other(error));
+        cx.refresh_windows();
+        return;
+    }
     let machines = &mut cx.global_mut::<Remote>().machines;
     if machines.adding {
         return;
@@ -3234,7 +3611,7 @@ fn add_server(address: &ServerAddress, cx: &mut App) {
     let (new, identity) = match checked {
         Ok(checked) => checked,
         Err(error) => {
-            machines.add_error = Some(error);
+            machines.add_error = Some(AddMachineError::Other(error));
             cx.refresh_windows();
             return;
         }
@@ -3279,10 +3656,10 @@ fn added(
     let connection = match reached {
         Ok(connection) => connection,
         Err(error) => {
-            machines.add_error = Some(match failure(&error, &new, true) {
+            machines.add_error = Some(AddMachineError::Other(match failure(&error, &new, true) {
                 State::Unreachable(words) | State::Refused(words) => words,
                 State::Connecting | State::Connected => format!("{error:#}"),
-            });
+            }));
             cx.refresh_windows();
             return;
         }
@@ -3298,14 +3675,16 @@ fn added(
             (saved, list)
         }
         Err(error) => {
-            machines.add_error = Some(format!(
+            machines.add_error = Some(AddMachineError::Other(format!(
                 "Added, but the machine list couldn't be saved: {error}"
-            ));
+            )));
             cx.refresh_windows();
             return;
         }
     };
     machines.error = None;
+    // Added again: no longer one removed here, whatever comes of it later.
+    machines.keep_removals(|gone| gone != saved.fingerprint);
     machines.added = Some(format!("Added {}.", saved.name));
     machines.adds += 1;
     share(&shared, cx);
@@ -3331,6 +3710,20 @@ pub fn remove(fingerprint: &str, cx: &mut App) {
         return;
     }
     let machines = &mut cx.global_mut::<Remote>().machines;
+    // The removal is saved before the list changes, so a machine gone from
+    // the list is never one a restart forgets was removed here (and the
+    // workspaces and pins kept for it come back when it is added again).
+    let mut forgotten = machines.forgotten.clone();
+    if !forgotten.iter().any(|gone| gone == fingerprint) {
+        forgotten.push(fingerprint.to_owned());
+    }
+    if let Some(dir) = machines.dir.as_deref()
+        && let Err(error) = write_removed(dir, &forgotten)
+    {
+        machines.error = Some(error);
+        cx.refresh_windows();
+        return;
+    }
     match machines.change(|list| list.retain(|saved| saved.fingerprint != fingerprint)) {
         Ok(list) => {
             // The host removed: the list is this computer's alone again.
@@ -3351,8 +3744,21 @@ pub fn remove(fingerprint: &str, cx: &mut App) {
             machines
                 .list
                 .retain(|machine| machine.saved.fingerprint != fingerprint);
+            machines.forgotten = forgotten;
         }
-        Err(error) => machines.error = Some(error),
+        Err(error) => {
+            // Not removed: neither is it one removed here, as saved. When
+            // that can't be saved either, both reasons show; the record left
+            // is dropped at the next start, the machine still saved.
+            let rollback = match machines.dir.as_deref() {
+                Some(dir) => write_removed(dir, &machines.forgotten),
+                None => Ok(()),
+            };
+            machines.error = Some(match rollback {
+                Ok(()) => error,
+                Err(rollback) => format!("{error}\n{rollback}"),
+            });
+        }
     }
     cx.refresh_windows();
 }
@@ -3389,6 +3795,11 @@ pub fn rename(fingerprint: &str, name: &str, cx: &mut App) -> Result<(), &'stati
     Ok(())
 }
 
+fn has_other_server(list: &[Saved]) -> bool {
+    list.iter()
+        .any(|machine| machine.is_server() && !machine.is_this_machine())
+}
+
 /// The machines saved in `file`; none when it doesn't exist yet.
 fn read(dir: &Path, file: &str) -> Result<Vec<Saved>, String> {
     let path = dir.join(file);
@@ -3401,13 +3812,48 @@ fn read(dir: &Path, file: &str) -> Result<Vec<Saved>, String> {
 
 /// Save `list` in `file` atomically: a temp file renamed over it.
 fn write(dir: &Path, file: &str, list: &[Saved]) -> Result<(), String> {
+    write_text(dir, file, &remote_machines::to_text(list))
+}
+
+/// The keys of the machines removed here ([`REMOVED_FILE`]); none when it
+/// doesn't exist yet or can't be read (then nothing more is forgotten than
+/// before it was kept).
+fn read_removed(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join(REMOVED_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Save the keys of the machines removed here, atomically.
+fn write_removed(dir: &Path, removed: &[String]) -> Result<(), String> {
+    write_text(dir, REMOVED_FILE, &json!(removed).to_string())
+}
+
+/// Save `text` in `file` atomically: a temp file renamed over it.
+fn write_text(dir: &Path, file: &str, text: &str) -> Result<(), String> {
     let path = dir.join(file);
     let temp = dir.join(format!(".{file}.{}.tmp", std::process::id()));
     let written = std::fs::create_dir_all(dir)
-        .and_then(|()| std::fs::write(&temp, remote_machines::to_text(list)))
+        .and_then(|()| std::fs::write(&temp, text))
         .and_then(|()| std::fs::rename(&temp, &path));
     written.map_err(|e| {
         let _ = std::fs::remove_file(&temp);
         format!("Couldn't save {}: {e}", path.display())
     })
+}
+
+#[cfg(test)]
+mod host_eligibility_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn offline_configured_server_blocks_windows_first_host() {
+        assert!(!has_other_server(&[]));
+        assert!(!has_other_server(&[Saved::this_machine()]));
+        for address in ["me@other", "tailscale://other"] {
+            let saved = ServerAddress::parse(address).unwrap().machine();
+            assert!(has_other_server(&[Saved::this_machine(), saved]));
+        }
+    }
 }
