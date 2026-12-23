@@ -180,6 +180,11 @@ impl Workspace {
         if machines.is_empty() {
             return None;
         }
+        let searching = !query.is_empty();
+        let shown: Vec<String> = machines
+            .iter()
+            .map(|(saved, ..)| saved.fingerprint.clone())
+            .collect();
         let mut section = v_flex().gap_px().child(
             h_flex()
                 .px_2()
@@ -190,7 +195,15 @@ impl Workspace {
                     cx,
                     "workspace.machines.section",
                 )))
-                .child(self.add_machine_action(cx)),
+                .child(
+                    h_flex()
+                        .flex_none()
+                        // A search shows them all open.
+                        .when(!searching, |d| {
+                            d.child(self.fold_machines_action(shown, cx))
+                        })
+                        .child(self.add_machine_action(cx)),
+                ),
         );
         for (
             ix,
@@ -206,14 +219,30 @@ impl Workspace {
             ),
         ) in machines.into_iter().enumerate()
         {
+            let unfolded = searching || !self.machine_spaces.folded.contains(&saved.fingerprint);
+            // Folded, its most urgent state stays visible on the row.
+            let tone = if unfolded {
+                None
+            } else {
+                let sessions = listing
+                    .sessions
+                    .iter()
+                    .filter_map(|session| session.status.as_ref().map(|status| status.tone));
+                machines::folder_tone(sessions.chain(Self::bots_tone(&saved.fingerprint, cx)))
+            };
             section = section.child(self.machine_sidebar_row(
                 ix,
                 &saved,
                 &connection,
                 total,
                 can_terminal,
+                (unfolded, tone),
                 cx,
             ));
+            if !unfolded {
+                self.hide_bots(&saved.fingerprint);
+                continue;
+            }
             let mut guide = Self::indent_guide();
             // Its workspaces first, each with the sessions and shells inside it.
             let search = (query.as_str(), found(&saved.name));
@@ -248,7 +277,6 @@ impl Workspace {
                     .collect(),
                 ignore_case,
             );
-            let searching = !query.is_empty();
             for (n, group) in folders.into_iter().enumerate() {
                 let key = format!("{}\u{1}{}", saved.fingerprint, group.folder.key);
                 let folder_open = searching || !self.remote_closed.contains(&key);
@@ -632,10 +660,12 @@ impl Workspace {
         })
     }
 
-    /// A machine as a 26 px row: its icon, name, connection dot and session
-    /// count. A click selects it (⌘O then browses its folders) or, selected,
+    /// A machine as a 26 px row: a chevron that folds it, its icon, name,
+    /// connection dot and session count, and while folded (not `open`) the
+    /// most urgent state in it, `tone`. A click selects it (⌘O then browses its folders) or, selected,
     /// unselects it; a right click opens it in Remote access. A connected
     /// relay gets a launcher; a connected older machine still offers Agent.
+    #[allow(clippy::too_many_arguments)]
     fn machine_sidebar_row(
         &self,
         ix: usize,
@@ -643,8 +673,14 @@ impl Workspace {
         connection: &MachineState,
         sessions: usize,
         can_terminal: bool,
+        (open, tone): (bool, Option<Tone>),
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let indicator = super::tone_status(tone, cx.reduce_motion());
+        let state = tone.and_then(|tone| super::tone_text(tone, cx));
+        let fold_label =
+            language::text(cx, "workspace.machines.toggle_sessions").replace("{}", &saved.name);
+        let folding = saved.fingerprint.clone();
         let address = saved.address();
         let (status, why) = match connection {
             MachineState::Connecting => ("settings.remote.machines.connecting", None),
@@ -687,12 +723,13 @@ impl Workspace {
             .id(("sidebar-machine", ix))
             .role(Role::Button)
             .aria_label(saved.name.clone())
+            .when_some(state, |d, state| d.aria_description(state))
             .aria_toggled(selected.into())
             .debug_selector(|| format!("sidebar-machine-{ix}"))
             .flex_none()
             .w_full()
             .h(rems(ROW / 16.))
-            .pl(rems(8. / 16.))
+            .pl(rems(4. / 16.))
             .pr_2()
             .gap_1p5()
             .rounded_md()
@@ -714,6 +751,35 @@ impl Workspace {
                 cx.listener(|this, _, window, cx| this.open_remote_access(window, cx)),
             )
             .child(
+                h_flex()
+                    .id(("sidebar-machine-chevron", ix))
+                    .role(Role::Button)
+                    .aria_label(fold_label)
+                    .aria_expanded(open)
+                    .debug_selector(move || format!("sidebar-machine-chevron-{ix}"))
+                    .flex_none()
+                    .h(rems(ROW / 16.))
+                    .px_1()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        // A search shows it open whatever its fold, kept for after.
+                        if !this.searching(cx) {
+                            this.fold_machines(std::slice::from_ref(&folding), open, cx);
+                        }
+                    }))
+                    .child(
+                        Icon::new(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .xsmall()
+                        .text_color(ui::faint()),
+                    )
+                    .test_support(),
+            )
+            .child(
                 Icon::new(if saved.is_server() {
                     IconName::Server
                 } else {
@@ -732,6 +798,9 @@ impl Workspace {
                     .text_color(ui::muted())
                     .child(saved.name.clone()),
             )
+            .children(indicator.map(|indicator| {
+                indicator.debug_selector(move || format!("sidebar-machine-status-{ix}"))
+            }))
             .child(
                 h_flex()
                     .flex_none()
@@ -850,6 +919,45 @@ impl Workspace {
                         ),
                 )
             })
+            .test_support()
+    }
+
+    /// Folds every one of `machines`, or unfolds them when all are.
+    fn fold_machines_action(
+        &self,
+        machines: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let fold = machines
+            .iter()
+            .any(|machine| !self.machine_spaces.folded.contains(machine));
+        let (icon, key) = if fold {
+            (IconName::ChevronsDownUp, "workspace.machines.fold_all")
+        } else {
+            (IconName::ChevronsUpDown, "workspace.machines.unfold_all")
+        };
+        let tip = language::text(cx, key);
+        h_flex()
+            // An id for each, or the tooltip open at the click keeps its text.
+            .id(key)
+            .role(Role::Button)
+            .aria_label(tip.clone())
+            .debug_selector(|| "sidebar-fold-machines".into())
+            .flex_none()
+            .size(rems(22. / 16.))
+            .justify_center()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|d| d.bg(ui::surface_hover()))
+            .when(!self.popups_open(), |d| {
+                d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.fold_machines(&machines, fold, cx)
+            }))
+            .child(Icon::new(icon).xsmall().text_color(ui::muted()))
             .test_support()
     }
 

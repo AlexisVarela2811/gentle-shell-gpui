@@ -69,6 +69,8 @@ pub(in super::super) struct MachineSpaces {
     pub list: Vec<SavedMachineWorkspace>,
     /// Where the machines' sessions and shells were dragged.
     pub pins: Vec<SavedMachinePin>,
+    /// The machines folded: only their own row shows.
+    pub folded: std::collections::BTreeSet<String>,
     rename: Option<Rename>,
     /// Where each shell open here was last known to run, by its machine
     /// and id: the folder it was opened in until its machine lists it, then
@@ -120,10 +122,15 @@ struct MachineItemDrag {
 }
 
 impl MachineSpaces {
-    pub fn restored(list: Vec<SavedMachineWorkspace>, pins: Vec<SavedMachinePin>) -> Self {
+    pub fn restored(
+        list: Vec<SavedMachineWorkspace>,
+        pins: Vec<SavedMachinePin>,
+        folded: Vec<String>,
+    ) -> Self {
         Self {
             list,
             pins,
+            folded: folded.into_iter().collect(),
             ..Self::default()
         }
     }
@@ -186,13 +193,14 @@ impl MachineSpaces {
         changed
     }
 
-    /// Forget the workspaces and pins of every machine `gone` says was
+    /// Forget the workspaces, pins and fold of every machine `gone` says was
     /// forgotten.
     pub fn forget_machines(&mut self, gone: impl Fn(&str) -> bool) -> bool {
-        let before = (self.list.len(), self.pins.len());
+        let before = (self.list.len(), self.pins.len(), self.folded.len());
         self.list.retain(|space| !gone(&space.machine));
         self.pins.retain(|pin| !gone(&pin.machine));
-        (self.list.len(), self.pins.len()) != before
+        self.folded.retain(|machine| !gone(machine));
+        (self.list.len(), self.pins.len(), self.folded.len()) != before
     }
 
     /// Pin `machine`'s `item` where it was dropped: `onto`, a row's machine
@@ -470,6 +478,8 @@ impl Workspace {
     ) -> Added {
         let added = self.machine_spaces.add(machine, root);
         if added != Added::Refused {
+            // Its machine unfolds too, so it shows.
+            self.machine_spaces.folded.remove(machine);
             self.schedule_save(cx);
             cx.notify();
         }
@@ -676,6 +686,24 @@ impl Workspace {
             self.schedule_save(cx);
             cx.notify();
         }
+    }
+
+    /// Fold `machines`, or unfold them.
+    pub(super) fn fold_machines(
+        &mut self,
+        machines: &[String],
+        fold: bool,
+        cx: &mut Context<Self>,
+    ) {
+        for machine in machines {
+            if fold {
+                self.machine_spaces.folded.insert(machine.clone());
+            } else {
+                self.machine_spaces.folded.remove(machine);
+            }
+        }
+        self.schedule_save(cx);
+        cx.notify();
     }
 
     fn toggle_machine_space(&mut self, machine: &str, root: &str, cx: &mut Context<Self>) {
@@ -3223,8 +3251,11 @@ mod tests {
         cx.update(|_, cx| {
             workspace.update(cx, |ws, cx| {
                 let state = ws.snapshot(cx);
-                ws.machine_spaces =
-                    super::MachineSpaces::restored(state.machine_workspaces, state.machine_pins);
+                ws.machine_spaces = super::MachineSpaces::restored(
+                    state.machine_workspaces,
+                    state.machine_pins,
+                    state.folded_machines,
+                );
             })
         });
         draw(&mut cx);
@@ -3526,6 +3557,106 @@ mod tests {
         // The same clicks fold them once the search is over.
         click_both(&mut cx);
         assert_eq!(shown(&mut cx), [false, false]);
+    }
+
+    fn click(selector: &'static str, cx: &mut VisualTestContext) {
+        let at = cx.debug_bounds(selector).expect(selector).center();
+        cx.simulate_click(at, gpui_kit::Modifiers::none());
+        draw(cx);
+    }
+
+    /// A machine folds to its row, which keeps the most urgent state in it;
+    /// the fold is saved, a search shows it open and folding never selects.
+    #[gpui_kit::test]
+    fn a_machine_folds_to_its_row_and_stays_folded(cx: &mut TestAppContext) {
+        use pi_rpc::remote::relay::Activity;
+
+        let sessions = vec![SessionInfo {
+            activity: Some(Activity::Waiting),
+            ..listed("inside", Some("/srv/app"))
+        }];
+        let (workspace, mut cx, saved, _scratch, _received) = served(cx, "fold-machine", sessions);
+        let chevron = "sidebar-machine-chevron-0";
+        let row = "sidebar-remote-session-0-0-0";
+        let status = "sidebar-machine-status-0";
+        draw(&mut cx);
+        assert!(cx.debug_bounds(row).is_some());
+        assert!(cx.debug_bounds(status).is_none());
+
+        click(chevron, &mut cx);
+        assert!(cx.debug_bounds(row).is_none());
+        assert!(drawn_inside(&mut cx, status, "sidebar-machine-0"));
+        assert!(workspace.read_with(&cx, |ws, _| ws.selected_machine.is_none()));
+        let folded = workspace.read_with(&cx, |ws, cx| ws.snapshot(cx).folded_machines);
+        assert_eq!(folded, std::slice::from_ref(&saved.fingerprint));
+
+        let search = |query: &'static str, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.tab_search
+                        .update(cx, |state, cx| state.set_value(query, window, cx))
+                })
+            });
+            draw(cx);
+        };
+        search("insi", &mut cx);
+        assert!(cx.debug_bounds(row).is_some());
+        click(chevron, &mut cx);
+        search("", &mut cx);
+        assert!(cx.debug_bounds(row).is_none(), "a search changed the fold");
+
+        // A workspace added there shows.
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx)
+            })
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds("machine-workspace-0-0").is_some());
+
+        // A machine removed leaves no fold behind.
+        workspace.update(&mut cx, |ws, cx| {
+            ws.fold_machines(std::slice::from_ref(&saved.fingerprint), true, cx);
+            assert!(ws.machine_spaces.forget_machines(|_| true));
+            assert!(ws.machine_spaces.folded.is_empty());
+        });
+    }
+
+    /// The section's button folds every machine and, all folded, unfolds
+    /// them; with only some folded it folds the rest.
+    #[gpui_kit::test]
+    fn one_button_folds_and_unfolds_every_machine(cx: &mut TestAppContext) {
+        let sessions = || vec![listed("one", Some("/srv/app"))];
+        let (workspace, mut cx, saved, _scratch, _received) = served(cx, "fold-all", sessions());
+        let other = SavedMachine::over_ssh(&SshAddress::parse("ssh://me@other").unwrap());
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection =
+            pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Unix(ours), "other".into())
+                .unwrap();
+        let hello = pi_rpc::remote::plain::hello();
+        cx.update(|_, cx| {
+            remote::serve_machine(other.clone(), connection, &hello, sessions(), cx);
+        });
+        draw(&mut cx);
+        let shown = |cx: &mut VisualTestContext| {
+            [
+                "sidebar-remote-session-0-0-0",
+                "sidebar-remote-session-1-0-0",
+            ]
+            .map(|row| cx.debug_bounds(row).is_some())
+        };
+        assert_eq!(shown(&mut cx), [true, true]);
+        click("sidebar-machine-chevron-0", &mut cx);
+        assert_eq!(shown(&mut cx), [false, true]);
+        click("sidebar-fold-machines", &mut cx);
+        assert_eq!(shown(&mut cx), [false, false]);
+        let mut folded = vec![saved.fingerprint, other.fingerprint];
+        folded.sort();
+        workspace.read_with(&cx, |ws, cx| {
+            assert_eq!(ws.snapshot(cx).folded_machines, folded)
+        });
+        click("sidebar-fold-machines", &mut cx);
+        assert_eq!(shown(&mut cx), [true, true]);
     }
 
     /// A machine workspace's `+` tells a screen reader whether its menu is

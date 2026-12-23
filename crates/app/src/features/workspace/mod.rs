@@ -953,6 +953,7 @@ impl Workspace {
             machine_spaces: sidebars::MachineSpaces::restored(
                 saved.machine_workspaces,
                 saved.machine_pins,
+                saved.folded_machines,
             ),
             music,
             devices,

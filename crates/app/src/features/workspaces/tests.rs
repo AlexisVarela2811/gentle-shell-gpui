@@ -93,6 +93,7 @@ fn sample() -> SavedState {
         project_groups: Vec::new(),
         machine_workspaces: Vec::new(),
         machine_pins: Vec::new(),
+        folded_machines: Vec::new(),
     }
 }
 
@@ -178,6 +179,19 @@ fn machine_workspaces_are_optional() {
 /// lists under (none: the machine's own list). A file from before them
 /// loads with none, an empty list stays out of the file, and one of a kind
 /// this build doesn't know is skipped, keeping the rest of the file.
+#[test]
+fn folded_machines_are_saved_and_optional() {
+    let mut state = sample();
+    let open = serde_json::to_value(&state).unwrap();
+    assert!(open.get("folded_machines").is_none());
+    let read: SavedState = serde_json::from_value(open).unwrap();
+    assert!(read.folded_machines.is_empty());
+    state.folded_machines = vec!["box".into()];
+    let json = serde_json::to_value(&state).unwrap();
+    let read: SavedState = serde_json::from_value(json).unwrap();
+    assert_eq!(read.folded_machines, ["box"]);
+}
+
 #[test]
 fn machine_pins_are_optional() {
     let mut state = sample();

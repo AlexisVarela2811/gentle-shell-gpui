@@ -18,7 +18,7 @@ use crate::features::bots::{
 };
 use crate::features::explorer::{ExplorerEvent, ExplorerView};
 use crate::features::remote::{self, AssignmentHistory, AssignmentRun, MachineState};
-use gentle_core::remote_machines::THIS_MACHINE;
+use gentle_core::remote_machines::{THIS_MACHINE, Tone, folder_tone};
 use gpui_kit::component::input::{Enter, Textarea, TextareaState};
 
 /// What a focusable row of a machine's bots is.
@@ -166,6 +166,25 @@ impl Workspace {
         } else {
             group.child(rows)
         })
+    }
+
+    /// The most urgent thing machine `target`'s bots are at, for its row
+    /// while it is folded.
+    pub(super) fn bots_tone(target: &str, cx: &App) -> Option<Tone> {
+        let machine = bots::machine(target, cx)?;
+        folder_tone(machine.bots.listed.iter().flatten().filter_map(|bot| {
+            match bots::bot_doing(machine, &bot.id) {
+                (_, true) => Some(Tone::Waiting),
+                (0, false) => None,
+                _ => Some(Tone::Working),
+            }
+        }))
+    }
+
+    /// Machine `target` is folded: the keyboard has none of its bots to go
+    /// through.
+    pub(super) fn hide_bots(&self, target: &str) {
+        self.bots.order.borrow_mut().remove(target);
     }
 
     /// "Bots · <machine>" and, where a bot can be made, its ＋; the new-bot
@@ -1367,6 +1386,8 @@ impl Workspace {
         self.bots
             .focus_handle(&Row::Header(target.clone()).focus_key(), cx)
             .focus(window, cx);
+        // Its machine unfolds, or there is nothing to show.
+        self.fold_machines(std::slice::from_ref(&target), false, cx);
         self.bots.reveal = Some(target);
         cx.notify();
     }

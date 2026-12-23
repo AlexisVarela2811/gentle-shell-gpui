@@ -422,6 +422,9 @@ pub struct SavedState {
     /// Where other machines' sessions and shells were dragged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub machine_pins: Vec<SavedMachinePin>,
+    /// The other machines folded in the sidebar, by fingerprint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folded_machines: Vec<String>,
 }
 
 // Read both spellings independently so a mixed-version file is not rejected
@@ -458,6 +461,8 @@ struct SavedStateOnDisk {
     machine_workspaces: Vec<SavedMachineWorkspace>,
     #[serde(default, deserialize_with = "known_entries")]
     machine_pins: Vec<SavedMachinePin>,
+    #[serde(default)]
+    folded_machines: Vec<String>,
 }
 
 impl From<SavedStateOnDisk> for SavedState {
@@ -481,6 +486,7 @@ impl From<SavedStateOnDisk> for SavedState {
             project_groups: state.project_groups,
             machine_workspaces: state.machine_workspaces,
             machine_pins: state.machine_pins,
+            folded_machines: state.folded_machines,
         }
     }
 }
@@ -512,6 +518,7 @@ impl Default for SavedState {
             project_groups: Vec::new(),
             machine_workspaces: Vec::new(),
             machine_pins: Vec::new(),
+            folded_machines: Vec::new(),
         }
     }
 }

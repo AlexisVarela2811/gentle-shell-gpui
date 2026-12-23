@@ -75,6 +75,7 @@ gpui_kit::assets::icon_assets!(
         Scissors,
         ClipboardPaste,
         ChevronsDownUp,
+        ChevronsUpDown,
         Diff,
         // Changes and Branches tabs.
         List,
