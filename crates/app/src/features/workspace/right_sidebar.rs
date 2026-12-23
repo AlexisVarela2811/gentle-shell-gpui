@@ -131,6 +131,13 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Take the docked history down, remembering its scope and graph mode.
+    pub(super) fn drop_sidebar_history(&mut self, cx: &App) {
+        if let Some((_, history)) = self.sidebar_history.take() {
+            history.read(cx).remember(&mut self.history_choices);
+        }
+    }
+
     pub(super) fn ensure_sidebar_history(
         &mut self,
         cwd: crate::features::git::Folder,
@@ -144,9 +151,15 @@ impl Workspace {
             view.update(cx, |view, cx| view.set_integrated_git(integrated, cx));
             return;
         }
+        self.drop_sidebar_history(cx);
+        let remembered = self.history_choices.clone();
         let view = cx.new(|cx| {
-            let mut view =
-                crate::features::history::HistoryView::new_docked(cwd.clone(), window, cx);
+            let mut view = crate::features::history::HistoryView::new_docked(
+                cwd.clone(),
+                remembered,
+                window,
+                cx,
+            );
             view.set_integrated_git(integrated, cx);
             view
         });
@@ -905,8 +918,11 @@ mod history_refresh_tests {
 
     use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 
-    use super::super::{Space, Workspace, render::tests::drawn_workspace};
-    use crate::features::git::{self, Folder};
+    use super::super::{
+        Space, Workspace,
+        render::tests::{drawn_workspace, drawn_workspaces},
+    };
+    use crate::features::git::{self, Folder, Scope};
     use crate::features::history::GitSection;
     use crate::features::workspaces::LayoutTool;
 
@@ -1294,6 +1310,96 @@ mod history_refresh_tests {
         cx.run_until_parked();
         let head = git::run(&here, &["branch", "--show-current"]).unwrap();
         assert_eq!(head.trim(), "other");
+        assert_eq!(docked(&workspace, &mut cx), ["on other", "first"]);
+    }
+
+    /// Workspaces at `root` and at another repository, the first one's
+    /// docked history opened on `opened` showing every branch.
+    fn all_branches(
+        cx: &mut TestAppContext,
+        root: &Path,
+        opened: &Path,
+        other: &Path,
+    ) -> (Entity<Workspace>, VisualTestContext) {
+        let spaces = vec![
+            Space::new("a".into(), root.to_path_buf()),
+            Space::new("b".into(), other.to_path_buf()),
+        ];
+        let (workspace, mut cx) = drawn_workspaces(cx, spaces, 0, 1280., 1.);
+        cx.update(|window, cx| {
+            crate::features::files::init(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+            workspace.update(cx, |ws, cx| {
+                ws.show_git_history(Folder::here(opened), window, cx);
+                if let Some((_, view)) = &ws.sidebar_history {
+                    view.update(cx, |view, cx| view.show(Scope::All, cx));
+                }
+            });
+        });
+        assert_eq!(docked(&workspace, &mut cx), ["on other", "first"]);
+        (workspace, cx)
+    }
+
+    /// Repositories at `a`, which has a folder `sub`, and at `b`, both on
+    /// `main` with a commit more on `other`.
+    fn two_repositories(a: &Path, b: &Path) -> bool {
+        if !repository(a, "first") || !repository(b, "other first") {
+            return false;
+        }
+        for dir in [a, b] {
+            let here = Folder::here(dir);
+            git::run(&here, &["switch", "-q", "-c", "other"]).unwrap();
+            commit(dir, "b.txt", "on other");
+            git::run(&here, &["switch", "-q", "main"]).unwrap();
+        }
+        std::fs::create_dir(a.join("sub")).unwrap();
+        true
+    }
+
+    fn switch_to(workspace: &Entity<Workspace>, index: usize, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.switch_workspace(index, window, cx))
+        });
+    }
+
+    /// #1246: a workspace keeps the docked history's all-branches scope
+    /// after switching to another workspace and coming back, also one rooted
+    /// in a folder of the repository, whichever of the two it was opened on.
+    #[gpui_kit::test]
+    fn a_workspace_keeps_the_docked_historys_scope_across_a_switch(cx: &mut TestAppContext) {
+        for (root, opened) in [("", ""), ("sub", "sub"), ("sub", "")] {
+            let scratch = crate::TestDir::new();
+            let (a, b) = (scratch.0.join("a"), scratch.0.join("b"));
+            if !two_repositories(&a, &b) {
+                return;
+            }
+            let (workspace, mut cx) = all_branches(cx, &a.join(root), &a.join(opened), &b);
+
+            switch_to(&workspace, 1, &mut cx);
+            assert_eq!(docked(&workspace, &mut cx), ["other first"]);
+            switch_to(&workspace, 0, &mut cx);
+            assert_eq!(
+                docked(&workspace, &mut cx),
+                ["on other", "first"],
+                "rooted at {root:?}, opened on {opened:?}"
+            );
+        }
+    }
+
+    /// Leaving a workspace again before its docked history was read keeps
+    /// the scope it had, not the one it starts with.
+    #[gpui_kit::test]
+    fn a_docked_history_left_unread_keeps_its_scope(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let (a, b) = (scratch.0.join("a"), scratch.0.join("b"));
+        if !two_repositories(&a, &b) {
+            return;
+        }
+        let a = git::toplevel(&Folder::here(&a)).unwrap();
+        let (workspace, mut cx) = all_branches(cx, &a, &a, &b);
+        for index in [1, 0, 1, 0] {
+            switch_to(&workspace, index, &mut cx);
+        }
         assert_eq!(docked(&workspace, &mut cx), ["on other", "first"]);
     }
 
