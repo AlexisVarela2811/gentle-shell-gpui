@@ -199,10 +199,10 @@ impl HistoryView {
         Self::with_mode(cwd, true, remembered, window, cx)
     }
 
-    /// Keep this view's scope and graph mode in `choices`, unless it hasn't
-    /// picked its own from there yet.
+    /// Keep this view's scope and graph mode in `choices`. Before a read there
+    /// is no top level to keep them by, so what was there stays.
     pub(crate) fn remember(&self, choices: &mut Choices) {
-        if self.remembered.is_none() {
+        if self.read().is_some() {
             choices.retain(|(repository, ..)| *repository != self.toplevel);
             choices.push((self.toplevel.clone(), self.scope.clone(), self.mode));
         }
@@ -573,16 +573,30 @@ impl HistoryView {
     }
 
     fn set_mode(&mut self, mode: GraphMode, cx: &mut Context<Self>) {
+        let scope_in = |scope: &Scope| {
+            if mode != GraphMode::Full && *scope == Scope::All {
+                Scope::Head
+            } else {
+                scope.clone()
+            }
+        };
+        // Picked before the first read: it changes the mode of what is about
+        // to come back, whichever repository that is, and keeps its scope.
+        if let Some(remembered) = self.remembered.as_mut().filter(|r| !r.is_empty()) {
+            for (_, scope, remembered_mode) in remembered {
+                *scope = scope_in(scope);
+                *remembered_mode = mode;
+            }
+            self.mode = mode;
+            self.reload(cx);
+            cx.notify();
+            return;
+        }
         if self.mode == mode {
             return;
         }
         self.mode = mode;
-        let scope = if mode != GraphMode::Full && self.scope == Scope::All {
-            Scope::Head
-        } else {
-            self.scope.clone()
-        };
-        self.show(scope, cx);
+        self.show(scope_in(&self.scope), cx);
     }
 
     fn toggle_merge(&mut self, hash: String, cx: &mut Context<Self>) {
@@ -722,8 +736,8 @@ impl HistoryView {
 mod tests {
     use gpui_kit::component::WindowExt as _;
 
-    use super::HistoryView;
-    use crate::features::git::Folder;
+    use super::{Choices, GraphMode, HistoryView};
+    use crate::features::git::{self, Folder, Scope};
 
     /// Another machine's repository, whose connection is already gone, so
     /// its reads end at once.
@@ -735,6 +749,84 @@ mod tests {
             pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Tcp(ours), "studio".into());
         let machine = crate::features::remote::Runner::over("studio", connection.unwrap());
         Folder::on(machine, "/home/me/app")
+    }
+
+    /// #1246: what is picked before the first read ends changes the choice
+    /// about to come back instead of dropping it, and only what was read is
+    /// remembered.
+    #[gpui::test]
+    fn a_pick_before_the_first_read_joins_the_remembered_choice(cx: &mut gpui_kit::TestAppContext) {
+        if pi_rpc::command("git").arg("--version").output().is_err() {
+            return;
+        }
+        cx.update(gpui_kit::init);
+        let scratch = crate::TestDir::new();
+        let sub = scratch.0.join("app/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let app = Folder::here(scratch.0.join("app"));
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "T"],
+            &["config", "user.email", "t@example.com"],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "-q", "--allow-empty", "-m", "first"],
+            &["switch", "-q", "-c", "topic"],
+            &["commit", "-q", "--allow-empty", "-m", "on topic"],
+            &["switch", "-q", "main"],
+        ] {
+            git::run(&app, args).unwrap();
+        }
+        let top = git::toplevel(&app).unwrap();
+        let topic = || Scope::Branch("topic".into());
+        for (scope, mode, picked, shown, subjects) in [
+            (
+                topic(),
+                GraphMode::Full,
+                GraphMode::Smart,
+                topic(),
+                vec!["on topic", "first"],
+            ),
+            (
+                topic(),
+                GraphMode::FirstParent,
+                GraphMode::Full,
+                topic(),
+                vec!["on topic", "first"],
+            ),
+            // Only the full graph draws every branch.
+            (
+                Scope::All,
+                GraphMode::Full,
+                GraphMode::Smart,
+                Scope::Head,
+                vec!["first"],
+            ),
+        ] {
+            let saved: Choices = vec![(top.clone(), scope.clone(), mode)];
+            let opening = cx.update(|cx| {
+                let (sub, saved) = (Folder::here(&sub), saved.clone());
+                gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, move |window, cx| {
+                    gpui_kit::AppContext::new(cx, |cx| {
+                        let mut kept = saved.clone();
+                        let mut view = HistoryView::new_docked(sub, saved.clone(), window, cx);
+                        view.set_mode(picked, cx);
+                        // Left before it was read: what was there stays.
+                        view.remember(&mut kept);
+                        assert!(kept == saved);
+                        view
+                    })
+                })
+            });
+            let (window, view) = cx.foreground_executor().block_test(opening).unwrap();
+            let cx = &mut gpui_kit::VisualTestContext::from_window(window, cx);
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.subjects(), subjects);
+                let mut kept = saved.clone();
+                view.remember(&mut kept);
+                assert!(kept == [(top.clone(), shown.clone(), picked)]);
+            });
+        }
     }
 
     /// What would open here for another machine's repository (an agent, an
