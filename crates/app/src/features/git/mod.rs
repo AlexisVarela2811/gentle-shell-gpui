@@ -16,13 +16,19 @@
 
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 
 pub use crate::features::backend::Folder;
 use pi_rpc::remote::relay::{EXEC_MAX_TIMEOUT_MS, Exec, ExecOutput};
 
+use bounded::Stop;
+
+mod bounded;
 mod changes;
 mod log;
+mod observation;
 pub mod ops;
+mod passive;
 mod refs;
 mod snapshot;
 
@@ -40,7 +46,10 @@ pub use refs::{
     StashAction, add_worktree, checkout_remote, folder_contents, other_worktree_at, refs_snapshot,
     remove_worktree, stash, unlock_worktree,
 };
+#[cfg(test)]
+pub(crate) use snapshot::hold_inventory;
 pub use snapshot::snapshot;
+pub(crate) use snapshot::{Observation, observe};
 
 /// A read: git's output when it succeeded. On another machine, not when
 /// its output was cut: the parsers would take part of it for all of it.
@@ -49,16 +58,35 @@ fn git(cwd: &Folder, args: &[&str]) -> Option<String> {
         let out = on_machine(cwd, &[], args, None).ok()?;
         return (out.code == Some(0) && !out.truncated).then_some(out.stdout);
     }
-    let mut command = crate::features::backend::git(cwd, &[]);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    let out = command.output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    read_here(cwd, args)
+        .ok()
+        .and_then(|(code, out)| (code == 0).then_some(out))
 }
+
+/// `args` read on this computer: its exit code and output, or why the run
+/// was stopped. A stop past the budget is said, so a repository that shows
+/// nothing because it's too big or too slow can be told from a folder that
+/// isn't one.
+fn read_here(cwd: &Folder, args: &[&str]) -> Result<(i32, String), Stop> {
+    let mut command = crate::features::backend::git_within(cwd, &[], READ_DEADLINE);
+    command.args(args);
+    let read = bounded::capture(&mut command, READ_DEADLINE, READ_LIMIT);
+    match read {
+        Err(Stop::Deadline) => eprintln!("{command:?} ran over {READ_DEADLINE:?}; stopped"),
+        Err(Stop::OverLimit) => eprintln!("{command:?} printed over {READ_LIMIT} bytes; stopped"),
+        _ => {}
+    }
+    let (code, bytes) = read?;
+    Ok((code, String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// How long a read on this computer may run before it's stopped: a status
+/// on a huge work tree (a home folder, over WSL's `/mnt/c`) may never end.
+/// Generous, so a slow repository that does finish still shows.
+const READ_DEADLINE: Duration = Duration::from_secs(5 * 60);
+
+/// The most output a read on this computer may print before it's stopped.
+const READ_LIMIT: usize = 64 * 1024 * 1024;
 
 /// Why a read on another machine shows nothing ([`read`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,16 +96,27 @@ pub enum Unread {
     /// The machine couldn't run it (not connected, the connection lost)
     /// or it ended with no exit code; why, in words.
     Machine(String),
+    /// Its output on this computer was over the read cap, which it was
+    /// stopped at; the number is a size it's at least (the cap plus one).
+    TooLarge(u64),
+    /// Its run on this computer went past the read deadline and was
+    /// stopped: it may have ended with a different answer, so it is none.
+    TooSlow,
 }
 
-/// [`git`] for a pane that says why a read on another machine failed:
-/// git's output, `None` when git itself failed; on this computer exactly
-/// as [`git`] reads it.
+/// [`git`] for a pane that says why a read failed: git's output, `None`
+/// when git itself failed; on this computer as [`git`] reads it, but output
+/// over the read cap is [`Unread::TooLarge`] and a run past the deadline
+/// [`Unread::TooSlow`], not a failed git.
 pub fn read(cwd: &Folder, args: &[&str]) -> Result<Option<String>, Unread> {
     if cwd.is_remote() {
-        read_there(cwd, args, &[0])
-    } else {
-        Ok(git(cwd, args))
+        return read_there(cwd, args, &[0]);
+    }
+    match read_here(cwd, args) {
+        Ok((code, out)) => Ok((code == 0).then_some(out)),
+        Err(Stop::Failed) => Ok(None),
+        Err(Stop::Deadline) => Err(Unread::TooSlow),
+        Err(Stop::OverLimit) => Err(Unread::TooLarge(READ_LIMIT as u64 + 1)),
     }
 }
 
@@ -162,7 +201,11 @@ fn there(cwd: &Folder, path: &Path) -> String {
 
 /// The repository's top level for any path inside it.
 pub fn toplevel(cwd: &Folder) -> Option<Folder> {
-    let top = git(cwd, &["rev-parse", "--show-toplevel"])?;
+    toplevel_with(cwd, git)
+}
+
+fn toplevel_with(cwd: &Folder, read: fn(&Folder, &[&str]) -> Option<String>) -> Option<Folder> {
+    let top = read(cwd, &["rev-parse", "--show-toplevel"])?;
     let top = top.trim();
     (!top.is_empty()).then(|| printed_path(cwd, top))
 }
@@ -727,10 +770,14 @@ pub(crate) mod tests {
         sh(&["config", "user.email", "t@example.com"]);
         sh(&["config", "user.name", "T"]);
         sh(&["config", "commit.gpgsign", "false"]);
+        sh(&["config", "tag.gpgsign", "false"]);
         let top = toplevel(&dir).unwrap();
 
         // Before the first commit: no HEAD, nothing to unstage against.
         std::fs::write(dir.join("a file.txt"), "one\n").unwrap();
+        let unborn = snapshot(&top).unwrap();
+        assert_eq!(unborn.branch.as_deref(), Some("main"));
+        assert_eq!(unborn.files[0].path, "a file.txt");
         let tree = work_tree(&top).unwrap();
         assert_eq!(tree.branch.head.as_deref(), Some("main"));
         assert_eq!(tree.branch.oid, None);

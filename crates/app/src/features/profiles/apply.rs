@@ -17,7 +17,8 @@ use serde_json::{Map, Value, json};
 
 use super::env::{Env, discover_agents};
 use super::files::{
-    RoutingRead, global_effective, read_optional, read_saved_routing, unique_token, write_atomic,
+    RoutingRead, StoreRead, global_effective, read_optional, read_saved_routing, read_store,
+    restore_bytes, unique_token, write_atomic,
 };
 use super::pins::{read_pin_status, write_pin};
 
@@ -314,6 +315,8 @@ pub struct DefaultPlan {
     pub lines: Vec<String>,
     /// A winning pin makes the apply repo-scoped: only the clone pin moves.
     pub pinned: bool,
+    /// The target profile routing the user confirmed when this plan was built.
+    pub confirmed_config: Routing,
 }
 
 pub fn plan_make_default(
@@ -333,6 +336,7 @@ pub fn plan_make_default(
                 "Make default re-pins this clone instead: no global routing, settings.json or active marker is written.".into(),
             ],
             pinned: true,
+            confirmed_config: config.clone(),
         };
     }
     let orchestrator = config.orchestrator();
@@ -360,6 +364,7 @@ pub fn plan_make_default(
             title,
             lines: vec![line],
             pinned: false,
+            confirmed_config: config.clone(),
         };
     }
     let effects = if orchestrator.is_some() {
@@ -406,6 +411,7 @@ pub fn plan_make_default(
         title: format!("Apply profile \"{name}\"?"),
         lines,
         pinned: false,
+        confirmed_config: config.clone(),
     }
 }
 
@@ -417,16 +423,101 @@ pub struct DefaultOutcome {
     pub orchestrator: Option<RouteEntry>,
 }
 
-/// The guarded global apply: claim the profile in the store, write
+#[derive(Debug)]
+pub enum MakeDefaultOutcome {
+    Applied(DefaultOutcome),
+    /// `profiles.json` or the active pin changed since confirmation; no writes
+    /// were made. Adopt `file` and reopen confirmation with `plan`.
+    Reconfirm {
+        file: ProfilesFile,
+        plan: DefaultPlan,
+        notice: String,
+    },
+    /// The profile was deleted on disk since confirmation; no writes were
+    /// made. Adopt `file` so the screen stops showing it.
+    Missing {
+        file: ProfilesFile,
+        message: String,
+    },
+}
+
+/// Roll back the `active` marker this apply claimed, re-reading the file so
+/// unrelated profile changes saved in another session survive. Only while
+/// `claimed` is still the marker: a default another session picked since
+/// (or a file it removed or broke) is left as it is. `true` when restored.
+pub(super) fn restore_active_marker(
+    path: &Path,
+    claimed: &str,
+    previous_active: Option<&str>,
+) -> io::Result<bool> {
+    let StoreRead::Valid(mut current, _) = read_store(path) else {
+        return Ok(false);
+    };
+    if current.active.as_deref() != Some(claimed) {
+        return Ok(false);
+    }
+    current.active = previous_active
+        .filter(|name| current.has(name))
+        .map(str::to_string);
+    write_atomic(path, &serialize_profiles(&current)).map(|()| true)
+}
+
+/// The guarded global apply: re-read `profiles.json` before claiming the
+/// active profile (so unrelated edits from another session survive), write
 /// `models.json`, materialize agent routes, then Pi's settings; anything that
 /// fails after the claim restores the previous claim and routing.
-pub fn make_default(env: &Env, file: &ProfilesFile, name: &str) -> Result<DefaultOutcome, String> {
-    let config = file
-        .get(name)
-        .cloned()
-        .ok_or_else(|| format!("Profile does not exist: {name}."))?;
+pub fn make_default(
+    env: &Env,
+    file: &ProfilesFile,
+    plan: &DefaultPlan,
+) -> Result<MakeDefaultOutcome, String> {
+    let name = plan.name.as_str();
+    let profiles_path = env.profiles_path();
+    let disk_file = match read_store(&profiles_path) {
+        StoreRead::Valid(current, _) => current,
+        StoreRead::Missing => file.clone(),
+        StoreRead::Invalid => {
+            return Err(format!(
+                "Could not update {}: file is invalid JSON or not a profiles file",
+                profiles_path.display()
+            ));
+        }
+    };
+    let Some(config) = disk_file.get(name).cloned() else {
+        return Ok(MakeDefaultOutcome::Missing {
+            file: disk_file,
+            message: format!("Profile does not exist: {name}."),
+        });
+    };
     let pin = read_pin_status(&env.cwd);
-    if let Some((layer, profile, path)) = evaluate_pin(pin.as_ref(), file).winner {
+    let winner = evaluate_pin(pin.as_ref(), &disk_file).winner;
+    let pinned_now = winner.is_some();
+    let config_changed =
+        !pinned_now && normalized_json(&config) != normalized_json(&plan.confirmed_config);
+    // What the dialog showed (scope, route changes against the global
+    // routing) is re-planned from disk: any difference reopens it.
+    let fresh_plan = plan_make_default(env, &disk_file, name, &config);
+    if pinned_now != plan.pinned || config_changed || fresh_plan.lines != plan.lines {
+        let notice = if pinned_now != plan.pinned {
+            format!(
+                "Profile scope changed on disk since confirmation; review the updated action for \"{name}\"."
+            )
+        } else if config_changed {
+            format!(
+                "Profile \"{name}\" changed on disk since confirmation; review the updated routes before applying."
+            )
+        } else {
+            format!(
+                "The current routing changed on disk since confirmation; review the updated changes for \"{name}\" before applying."
+            )
+        };
+        return Ok(MakeDefaultOutcome::Reconfirm {
+            file: disk_file,
+            plan: fresh_plan,
+            notice,
+        });
+    }
+    if let Some((layer, profile, path)) = winner {
         let local = pin
             .as_ref()
             .map(|p| p.local_path.clone())
@@ -447,32 +538,45 @@ pub fn make_default(env: &Env, file: &ProfilesFile, name: &str) -> Result<Defaul
                 path.display()
             ));
         }
-        return Ok(DefaultOutcome {
-            file: file.clone(),
+        return Ok(MakeDefaultOutcome::Applied(DefaultOutcome {
+            file: disk_file,
             message,
             orchestrator: None,
-        });
+        }));
     }
-    let profiles_path = env.profiles_path();
-    let claimed = set_active(file, name)?;
-    write_atomic(&profiles_path, &serialize_profiles(&claimed))
-        .map_err(|e| format!("Could not update {}: {e}", profiles_path.display()))?;
     let agents = discover_agents(env);
-    let previous_active = file.active.as_deref().and_then(|a| file.get(a)).cloned();
     let models_path = env.models_path();
     let settings_path = env.settings_path();
+    // What a failed apply restores, each from its own file: models.json as
+    // it was (or its absence) and every agent's materialized route, which
+    // may differ from what models.json saves.
+    let previous_models = read_optional(&models_path)
+        .map_err(|e| format!("Could not read {}: {e}", models_path.display()))?;
+    let previous_materialized = global_effective(env, &agents, Routing::default());
+    let previous_active_name = disk_file.active.clone();
+    let claimed = set_active(&disk_file, name)?;
+    write_atomic(&profiles_path, &serialize_profiles(&claimed))
+        .map_err(|e| format!("Could not update {}: {e}", profiles_path.display()))?;
     // Pi's settings are the last write, so a failure before them never has
     // settings to restore.
     let revert = |routing_written: bool, error: String| -> String {
         let mut restored = Vec::new();
-        if routing_written && let Some(previous) = &previous_active {
-            let ok = write_atomic(&models_path, &pretty(&normalized_json(previous))).is_ok()
-                && apply_routing(env, &agents, &with_omitted_cleared(&agents, previous)).is_ok();
-            if ok {
+        if routing_written {
+            // Each restore runs even when the other fails.
+            let models_restored = restore_bytes(&models_path, previous_models.as_deref()).is_ok();
+            let materialized_restored = apply_routing(
+                env,
+                &agents,
+                &with_omitted_cleared(&agents, &previous_materialized),
+            )
+            .is_ok();
+            if models_restored && materialized_restored {
                 restored.push("routing");
             }
         }
-        if write_atomic(&profiles_path, &serialize_profiles(file)).is_ok() {
+        if restore_active_marker(&profiles_path, name, previous_active_name.as_deref())
+            .unwrap_or(false)
+        {
             restored.push("active marker");
         }
         let restored = if restored.is_empty() {
@@ -480,15 +584,7 @@ pub fn make_default(env: &Env, file: &ProfilesFile, name: &str) -> Result<Defaul
         } else {
             restored.join(" and ")
         };
-        let unresolved = if routing_written && previous_active.is_none() {
-            format!(
-                " {} still holds this profile's routing because no previously active profile was recorded to restore.",
-                models_path.display()
-            )
-        } else {
-            String::new()
-        };
-        format!("Could not apply profile \"{name}\": {error}. Restored: {restored}.{unresolved}")
+        format!("Could not apply profile \"{name}\": {error}. Restored: {restored}.")
     };
     if let Err(e) = write_atomic(&models_path, &pretty(&normalized_json(&config))) {
         return Err(revert(
@@ -531,13 +627,13 @@ pub fn make_default(env: &Env, file: &ProfilesFile, name: &str) -> Result<Defaul
             Ok(SettingsWrite::Unchanged) => {}
         }
     }
-    let eval = evaluate_pin(read_pin_status(&env.cwd).as_ref(), file);
+    let eval = evaluate_pin(read_pin_status(&env.cwd).as_ref(), &claimed);
     if !eval.stale.is_empty() || !eval.invalid.is_empty() {
         message.push_str(" This repository also has a pin layer that does not resolve; the global routing governs its subagents until the pin is fixed.");
     }
-    Ok(DefaultOutcome {
+    Ok(MakeDefaultOutcome::Applied(DefaultOutcome {
         file: claimed,
         message,
         orchestrator,
-    })
+    }))
 }

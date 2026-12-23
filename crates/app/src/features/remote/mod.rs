@@ -46,6 +46,7 @@ pub use gentle_core::remote_machines::Machine as SavedMachine;
 #[cfg(test)]
 pub(crate) use login::TestLoginConnections;
 pub(crate) use login::{RemoteLogin, open_login};
+pub(crate) use machines::AddMachineError;
 pub(crate) use machines::attach_deferred;
 #[cfg(test)]
 pub(crate) use machines::set_terminal_list;
@@ -53,21 +54,21 @@ pub(crate) use machines::{
     AssignmentDelivery, AssignmentHistory, AssignmentRun, BotCreateError, IdleTimeout,
     close_detached_terminal, create_bot, follow_shell_folders, login_target, refresh_assignments,
     refresh_bots, refresh_idle_timeouts, refresh_terminals, refuse_bot_delete,
-    request_assignment_run, request_bot_daily, request_bot_delete, set_idle_timeout, shell_focused,
-    shell_wrote, start_new_assignment, submit_assignment, take_bot_delete_refusal, terminal_ended,
-    terminal_machine, terminal_target,
+    request_assignment_run, request_bot_daily, request_bot_delete, retry_first_host,
+    set_idle_timeout, shell_focused, shell_wrote, start_new_assignment, submit_assignment,
+    take_bot_delete_refusal, terminal_ended, terminal_machine, terminal_target,
 };
 pub use machines::{
-    Machine, State as MachineState, add as add_machine, asleep, browse, close as close_session,
-    engram_folder, engram_machines, files_folder, follow, is_server, make_host, offers_close_undo,
-    offers_engram, offers_exec, offers_files, open_session, opening as opening_session,
-    remove as remove_machine, rename as rename_machine, serves, session_cwd, session_folder,
-    start_here, terminal_folder, this_machine,
+    Machine, NOT_CONNECTED, State as MachineState, add as add_machine, asleep, browse,
+    close as close_session, engram_folder, engram_machines, files_folder, follow, is_server,
+    make_host, offers_close_undo, offers_engram, offers_exec, offers_files, open_session,
+    opening as opening_session, remove as remove_machine, rename as rename_machine, serves,
+    session_cwd, session_folder, start_here, terminal_folder, this_machine,
 };
 #[cfg(test)]
 pub(crate) use machines::{reconnect, serve_machine};
 #[cfg(all(test, unix))]
-pub(crate) use machines::{run_over, serve_this_machine, set_this_machine};
+pub(crate) use machines::{run_over, serve_this_machine, set_machine_state, set_this_machine};
 pub use runner::Runner;
 #[cfg(test)]
 pub(crate) use terminals::TestTerminalConnections;
@@ -423,6 +424,16 @@ impl Remote {
         self.machines.host.as_deref()
     }
 
+    pub(crate) fn host_offer_for(
+        &self,
+        machine: &Machine,
+    ) -> (
+        gentle_core::remote_machines::HostOffer,
+        Option<&'static str>,
+    ) {
+        self.machines.host_offer_for(machine)
+    }
+
     /// How this machine's server says phone access stands; `None` while the
     /// server isn't connected.
     pub fn web(&self) -> Option<&wire::WebStatus> {
@@ -460,6 +471,21 @@ impl Remote {
         &self.machines.list
     }
 
+    /// The machine whose key is `fingerprint` was removed here while the
+    /// app runs and isn't back in the list. One merely disconnected, not
+    /// read yet, or gone from the host's list wasn't.
+    pub fn forgot_machine(&self, fingerprint: &str) -> bool {
+        self.machines
+            .forgotten
+            .iter()
+            .any(|gone| gone == fingerprint)
+            && !self
+                .machines
+                .list
+                .iter()
+                .any(|machine| machine.saved.fingerprint == fingerprint)
+    }
+
     /// Why the machine list could not be read or saved.
     pub fn machines_error(&self) -> Option<&str> {
         self.machines.error.as_deref()
@@ -471,8 +497,16 @@ impl Remote {
     }
 
     /// Why the last machine could not be added.
+    #[cfg(test)]
     pub fn add_machine_error(&self) -> Option<&str> {
-        self.machines.add_error.as_deref()
+        self.machines
+            .add_error
+            .as_ref()
+            .map(machines::AddMachineError::message)
+    }
+
+    pub(crate) fn add_machine_error_detail(&self) -> Option<&machines::AddMachineError> {
+        self.machines.add_error.as_ref()
     }
 
     /// What the last add that worked did.

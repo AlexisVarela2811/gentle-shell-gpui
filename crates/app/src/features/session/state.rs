@@ -12,7 +12,7 @@ use pi_rpc::{PiProcess, Response, UiAnswer, UiMethod};
 use serde_json::Value;
 
 use super::view;
-use crate::features::git::GitSnapshot;
+use crate::features::git::Observation;
 use gentle_core::tools::TodoTask;
 
 /// Thinking levels a reasoning model has before the backend lists its own
@@ -129,6 +129,9 @@ pub(super) struct Backend {
     pub(super) pending_prompt: Option<String>,
     /// Resumed once the backend is up (a session opened from another project).
     pub(super) pending_session: Option<PathBuf>,
+    /// The file the current start is resuming, kept after `pending_session` is
+    /// taken until the launch succeeds (`session_file` takes over) or fails.
+    pub(super) launching_session: Option<PathBuf>,
     /// A new Gentle Shell was installed mid-turn: restart on it once idle.
     pub(super) restart_pending: bool,
     /// How far its last start got, for the diagnostics.
@@ -163,6 +166,9 @@ pub(super) struct Preloaded {
     /// file seeded is not the backend's.
     pub(super) history: gentle_core::prompt_history::PromptHistory,
     pub(super) todo: Vec<TodoTask>,
+    /// The prompt history as the file left it: one that changed since (a
+    /// prompt sent meanwhile) is not put back.
+    pub(super) seeded: gentle_core::prompt_history::PromptHistory,
 }
 
 impl Backend {
@@ -175,6 +181,7 @@ impl Backend {
             stderr: VecDeque::new(),
             pending_prompt: prompt,
             pending_session: None,
+            launching_session: None,
             restart_pending: false,
             startup: Default::default(),
             preload: Preload::Off,
@@ -195,6 +202,8 @@ pub(super) struct ModelInfo {
     pub(super) reasoning: bool,
     /// `input` lists `"image"` (assumed when Pi does not say).
     pub(super) images: bool,
+    /// `$input/$output` per million tokens; `None` without a price.
+    pub(super) price: Option<String>,
 }
 
 impl ModelInfo {
@@ -212,6 +221,12 @@ impl ModelInfo {
             images: value["input"]
                 .as_array()
                 .is_none_or(|input| input.iter().any(|kind| kind == "image")),
+            price: value["cost"]["input"].as_f64().and_then(|input| {
+                gentle_core::profiles::format_model_price(
+                    input,
+                    value["cost"]["output"].as_f64().unwrap_or(0.),
+                )
+            }),
         })
     }
 }
@@ -372,7 +387,11 @@ pub(super) struct ExtensionUi {
 #[derive(Default)]
 pub(super) struct TurnActivity {
     pub(super) phase: Option<&'static str>,
-    pub(super) queued: usize,
+    /// Messages waiting behind the turn (`queue_update`), in delivery order.
+    pub(super) queue: Vec<gentle_core::message_queue::QueuedMessage>,
+    /// The backend an edit of a queued message waits on for `clear_queue`
+    /// (see `SessionView::edit_waiting`).
+    pub(super) editing: Option<WeakLink>,
     pub(super) jobs: Vec<gentle_core::gentle_state::Job>,
     /// `bash_background`/`monitor` commands by tool call, to label their jobs.
     pub(super) job_commands: HashMap<String, String>,
@@ -485,15 +504,19 @@ impl TodoIsland {
 /// The working tree's state and the pacing of its refreshes.
 #[derive(Default)]
 pub(super) struct GitStatus {
-    pub(super) snapshot: Option<GitSnapshot>,
-    /// Shortened path of the repository when the session folder sits inside a larger one.
-    pub(super) repository: Option<String>,
+    pub(super) observed: Option<Observation>,
+    /// Also advances on failure, even when the previous dirty result stays visible.
+    pub(super) latest_scan: Option<Instant>,
     /// When the working tree was last refreshed.
     pub(super) at: Option<Instant>,
-    /// Bumped per refresh; a deferred refresh runs only if none ran since.
+    /// Bumped per refresh request.
     pub(super) seq: u64,
-    /// A deferred refresh is waiting.
-    pub(super) scheduled: bool,
+    /// Even a later ordinary refresh must see the last requested edit.
+    pub(super) required_after: Option<Instant>,
+    /// Only a published result supersedes earlier reads, not a pending request.
+    pub(super) applied_seq: u64,
+    /// While a timer is pending, the refresh sequence at the latest edit.
+    pub(super) scheduled: Option<u64>,
 }
 
 /// Gentle Desktop's RPC channel (`gentle-shell.desktop-rpc/v1`) in one tab.
@@ -815,7 +838,7 @@ pub(in crate::features::session) mod desktop {
             }
             self.abandon();
             Applied {
-                sends: Vec::new(),
+                sends: self.subscription.resume(&mut self.session).sends,
                 report: Some(Report::NotHandled),
             }
         }
@@ -955,7 +978,9 @@ pub(in crate::features::session) mod desktop {
                 return Vec::new();
             }
             self.abandon();
-            Vec::new()
+            // The slot is free and nothing else wakes the Usage screen: a
+            // refresh that waited behind this request goes out now.
+            self.subscription.resume(&mut self.session).sends
         }
 
         /// What the extension offers; kept for the domain slices that follow.
@@ -3026,6 +3051,10 @@ pub(in crate::features::session) mod desktop {
             /// The server answered `unsupported_method` for a method its
             /// capabilities claimed.
             UnsupportedMethod,
+            /// The peer reads subscription usage but does not advertise
+            /// `refresh_subscription_usage`: shown as an error, never a
+            /// legacy-fallback signal, since `get` still works.
+            RefreshUnsupported,
             /// Capabilities are not known yet: the peer may still offer the
             /// method, so this is not a legacy-fallback signal.
             NotReady,
@@ -3043,6 +3072,7 @@ pub(in crate::features::session) mod desktop {
         /// read where there is an `&App`, so the report stays pure state.
         pub(in crate::features::session) struct Words {
             unsupported: String,
+            refresh_unsupported: String,
             not_ready: String,
             timeout: String,
             failed_prefix: String,
@@ -3053,6 +3083,10 @@ pub(in crate::features::session) mod desktop {
             pub(in crate::features::session) fn read(cx: &App) -> Self {
                 Self {
                     unsupported: language::text(cx, "session.state.subscription.unsupported"),
+                    refresh_unsupported: language::text(
+                        cx,
+                        "session.state.subscription.refresh_unsupported",
+                    ),
                     not_ready: language::text(cx, "session.state.still_loading"),
                     timeout: language::text(cx, "session.state.subscription.timeout"),
                     failed_prefix: language::text(cx, "session.state.subscription.failed_prefix"),
@@ -3071,6 +3105,7 @@ pub(in crate::features::session) mod desktop {
                 let text = |key: &'static str| catalog.text("en", key).to_string();
                 Self {
                     unsupported: text("session.state.subscription.unsupported"),
+                    refresh_unsupported: text("session.state.subscription.refresh_unsupported"),
                     not_ready: text("session.state.still_loading"),
                     timeout: text("session.state.subscription.timeout"),
                     failed_prefix: text("session.state.subscription.failed_prefix"),
@@ -3088,6 +3123,7 @@ pub(in crate::features::session) mod desktop {
                     Self::Timeout => words.timeout.clone(),
                     Self::Failure(error) => format!("{} ({error}).", words.failed_prefix),
                     Self::OutOfOrderSequence => words.resync.clone(),
+                    Self::RefreshUnsupported => words.refresh_unsupported.clone(),
                 }
             }
 
@@ -3117,6 +3153,9 @@ pub(in crate::features::session) mod desktop {
             seeded: bool,
             /// A get/refresh request issued by this slice is in flight.
             pending: bool,
+            /// A refresh was asked while another request held the session's
+            /// single slot; the next [`Self::seed`] poll sends it.
+            refresh_wanted: bool,
             /// The last failure, cleared by a successful answer.
             report: Option<Report>,
             /// Bumped per request, so an old timer cannot drop a newer one.
@@ -3136,6 +3175,7 @@ pub(in crate::features::session) mod desktop {
                     providers: Vec::new(),
                     seeded: false,
                     pending: false,
+                    refresh_wanted: false,
                     report: None,
                     generation: 0,
                 }
@@ -3162,7 +3202,7 @@ pub(in crate::features::session) mod desktop {
                     providers: self.providers.clone(),
                     legacy: self.legacy(),
                     not_ready: self.capabilities.is_none(),
-                    pending: self.pending,
+                    pending: self.pending || self.refresh_wanted,
                     error: self
                         .report
                         .as_ref()
@@ -3191,13 +3231,14 @@ pub(in crate::features::session) mod desktop {
 
             /// Ask the server for the whole-account snapshot once per backend.
             /// It waits for any in-flight request, so the probe and the other
-            /// slices never issue two requests at once.
+            /// slices never issue two requests at once. Once seeded, it sends a
+            /// refresh that had to wait for the slot.
             pub(in crate::features::session) fn seed(
                 &mut self,
                 session: &mut DesktopSession,
             ) -> Applied {
                 if self.seeded {
-                    return Applied::default();
+                    return self.resume(session);
                 }
                 let Some(capabilities) = &self.capabilities else {
                     return Applied {
@@ -3227,11 +3268,57 @@ pub(in crate::features::session) mod desktop {
             }
 
             /// Refresh the whole-account snapshot (`refresh_subscription_usage`).
+            /// While another request holds the session's single slot, the
+            /// refresh waits for it (sent by the next [`Self::seed`] poll)
+            /// instead of failing with `RequestInFlight`.
             pub(in crate::features::session) fn refresh(
                 &mut self,
                 session: &mut DesktopSession,
             ) -> Applied {
+                // `get` works but refresh does not: say so, without the
+                // legacy signal that would drop a working peer's RPC path.
+                if let Some(capabilities) = &self.capabilities
+                    && capabilities.supports(DesktopMethod::GetSubscriptionUsage)
+                    && !capabilities.supports(DesktopMethod::RefreshSubscriptionUsage)
+                {
+                    self.refresh_wanted = false;
+                    self.report = Some(Report::RefreshUnsupported);
+                    return Applied {
+                        report: self.report.clone(),
+                        ..Applied::default()
+                    };
+                }
+                let supported = self.capabilities.as_ref().is_some_and(|capabilities| {
+                    capabilities.supports(DesktopMethod::RefreshSubscriptionUsage)
+                });
+                if supported && session.pending().is_some() {
+                    self.refresh_wanted = true;
+                    return Applied::default();
+                }
+                self.refresh_wanted = false;
                 self.issue(session, DesktopMethod::RefreshSubscriptionUsage)
+            }
+
+            /// Send the refresh that waited for the shared slot, once it is
+            /// free. Called by the [`Self::seed`] poll and by the channel when
+            /// its own request is dropped (a timeout or an unhandled prompt),
+            /// which wakes nothing else. A failure to issue it is kept for the
+            /// snapshot, so the screen never stays pending.
+            pub(in crate::features::session) fn resume(
+                &mut self,
+                session: &mut DesktopSession,
+            ) -> Applied {
+                if !self.refresh_wanted || session.pending().is_some() {
+                    return Applied::default();
+                }
+                self.refresh_wanted = false;
+                // A refresh answers with the same snapshot a get would.
+                self.seeded = true;
+                let applied = self.issue(session, DesktopMethod::RefreshSubscriptionUsage);
+                if applied.report.is_some() {
+                    self.report = applied.report.clone();
+                }
+                applied
             }
 
             fn issue(&mut self, session: &mut DesktopSession, method: DesktopMethod) -> Applied {
@@ -3364,6 +3451,7 @@ pub(in crate::features::session) mod desktop {
                 self.providers.clear();
                 self.seeded = false;
                 self.pending = false;
+                self.refresh_wanted = false;
                 self.report = None;
                 self.generation += 1;
             }
@@ -6495,6 +6583,139 @@ mod tests {
     }
 
     #[test]
+    fn subscription_refresh_waits_for_another_request_instead_of_being_dropped() {
+        let (mut subscription, mut session) = subscription_ready(&[]);
+        let provider = |fetched_at: u64| {
+            json!([
+                {"provider": "claude", "status": "ok", "fetchedAt": fetched_at, "limits": []},
+                {"provider": "codex", "status": "ok", "fetchedAt": fetched_at, "limits": []},
+            ])
+        };
+        let seeded = subscription.seed(&mut session);
+        let id = seeded.sends[0].request.request_id().to_string();
+        subscription.apply(
+            &mut session,
+            &desktop_widget(usage_response_lines(&id, provider(1788600000000))),
+        );
+        assert_eq!(subscription.snapshot().providers.len(), 2);
+
+        // Another Desktop slice holds the shared request slot when the user
+        // presses Refresh: nothing can be sent yet, but nothing is lost either.
+        let other = session.issue(DesktopMethod::GetSnapshot).unwrap();
+        let refreshed = subscription.refresh(&mut session);
+        assert!(refreshed.sends.is_empty());
+        assert!(refreshed.report.is_none());
+        assert!(subscription.snapshot().pending);
+        assert!(subscription.snapshot().error.is_none());
+        // Still busy: polling again does not send it early.
+        assert!(subscription.seed(&mut session).sends.is_empty());
+
+        // The other request settles; the next poll (the same one that resumes
+        // a deferred seed) sends the refresh exactly once.
+        session
+            .accept(&desktop_widget(snapshot_lines(other.request_id(), 4)))
+            .unwrap();
+        let resumed = subscription.seed(&mut session);
+        assert_eq!(resumed.sends.len(), 1);
+        assert_eq!(
+            resumed.sends[0].request.method(),
+            DesktopMethod::RefreshSubscriptionUsage
+        );
+        assert!(subscription.seed(&mut session).sends.is_empty());
+
+        // Its answer reaches the snapshot the Usage screen renders.
+        let id = resumed.sends[0].request.request_id().to_string();
+        let applied = subscription.apply(
+            &mut session,
+            &desktop_widget(usage_response_lines(&id, provider(1788600060000))),
+        );
+        assert!(applied.report.is_none());
+        let snapshot = subscription.snapshot();
+        assert!(!snapshot.pending);
+        assert_eq!(snapshot.providers.len(), 2);
+        assert!(
+            snapshot
+                .providers
+                .iter()
+                .all(|provider| provider.fetched_at == Some(1788600060000.0))
+        );
+        assert!(subscription.seed(&mut session).sends.is_empty());
+    }
+
+    #[test]
+    fn subscription_refresh_unsupported_is_shown_without_switching_to_legacy() {
+        // The peer reads subscription usage but cannot refresh it.
+        let mut subscription = Subscription::new();
+        subscription.set_capabilities(supervision_capabilities(&["get_subscription_usage"], &[]));
+        let mut session = DesktopSession::new();
+        let seeded = subscription.seed(&mut session);
+        let id = seeded.sends[0].request.request_id().to_string();
+        subscription.apply(
+            &mut session,
+            &desktop_widget(usage_response_lines(
+                &id,
+                json!([{"provider": "claude", "status": "ok", "limits": []}]),
+            )),
+        );
+
+        // Refresh sends nothing, and says so instead of doing nothing.
+        let refreshed = subscription.refresh(&mut session);
+        assert!(refreshed.sends.is_empty());
+        let report = refreshed
+            .report
+            .expect("an unsupported refresh is reported");
+        assert!(!report.is_legacy(), "get still works: no legacy switch");
+        let snapshot = subscription.snapshot();
+        let expected = gentle_core::locale::Catalog::builtin()
+            .text("en", "session.state.subscription.refresh_unsupported")
+            .to_string();
+        assert_eq!(snapshot.error, Some(expected));
+        assert!(!snapshot.legacy);
+        assert!(!snapshot.pending);
+        assert_eq!(snapshot.providers.len(), 1, "the last good cards stay");
+    }
+
+    #[test]
+    fn subscription_refresh_deferred_behind_a_resync_is_sent_when_the_slot_frees() {
+        let usage = || json!([{"provider": "claude", "status": "ok", "limits": []}]);
+        // The resync snapshot times out, or Pi does not take its prompt:
+        // either way the slot frees with no answer to wake the Usage screen.
+        for timed_out in [true, false] {
+            let mut desktop = config_probed(
+                1,
+                &["get_subscription_usage", "refresh_subscription_usage"],
+                &[],
+            );
+            let seeded = desktop.subscription_seed();
+            let id = seeded.sends[0].request.request_id().to_string();
+            desktop.subscription_apply(&desktop_widget(usage_response_lines(&id, usage())));
+
+            let resync = desktop.resync();
+            assert_eq!(resync[0].request.method(), DesktopMethod::GetSnapshot);
+            let refreshed = desktop.subscription_refresh();
+            assert!(refreshed.sends.is_empty() && refreshed.report.is_none());
+
+            let sends = if timed_out {
+                desktop.expire(resync[0].generation)
+            } else {
+                desktop.outer(resync[0].generation, false).sends
+            };
+            assert_eq!(sends.len(), 1, "the waiting refresh goes out at once");
+            assert_eq!(
+                sends[0].request.method(),
+                DesktopMethod::RefreshSubscriptionUsage
+            );
+
+            // Its answer settles it, and nothing is sent twice.
+            let id = sends[0].request.request_id().to_string();
+            let applied =
+                desktop.subscription_apply(&desktop_widget(usage_response_lines(&id, usage())));
+            assert!(applied.report.is_none());
+            assert!(desktop.subscription_seed().sends.is_empty());
+        }
+    }
+
+    #[test]
     fn subscription_decodes_every_status_into_the_snapshot() {
         for status in UsageStatus::ALL {
             let (mut subscription, mut session) = subscription_ready(&[]);
@@ -6796,17 +7017,20 @@ mod tests {
     }
 
     #[test]
-    fn subscription_refuses_a_second_request_while_one_is_in_flight() {
+    fn subscription_never_issues_a_second_request_while_one_is_in_flight() {
         let (mut subscription, mut session) = subscription_ready(&[]);
         let seeded = subscription.seed(&mut session);
         assert_eq!(seeded.sends.len(), 1);
 
+        // A refresh waits for the slot instead of failing.
         let second = subscription.refresh(&mut session);
         assert!(second.sends.is_empty());
-        assert!(matches!(
-            second.report,
-            Some(SubscriptionReport::Failure(_))
-        ));
+        assert!(second.report.is_none());
+
+        // A direct get is still refused.
+        let third = subscription.get(&mut session);
+        assert!(third.sends.is_empty());
+        assert!(matches!(third.report, Some(SubscriptionReport::Failure(_))));
     }
 
     #[test]

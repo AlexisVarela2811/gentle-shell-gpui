@@ -1,7 +1,8 @@
 // Gentle Shell on the phone: the host's sessions across every machine, by
 // state; a session's conversation; and new sessions. It speaks the host
 // server's HTTP API: Server-Sent Events in (api/events, api/session) and JSON
-// POSTs out (api/command, api/answer, api/open, api/bot-create), plus api/browse.
+// POSTs out (api/command, api/answer, api/open, api/restart, api/workspaces/create,
+// api/workspaces/rename, api/bot-create), plus api/browse.
 // Agent text is untrusted: it only ever reaches the page as text nodes.
 
 import { h, append, icon, s } from './dom.js';
@@ -127,8 +128,8 @@ export const state = {
   machines: null, // null until the first `machines` event
   linked: false, // the events stream is open
   tried: false, // a connection attempt finished, either way
-  openShown: false, // the Open group, folded until asked
-  filter: null, // the machine the Inbox shows, or all
+  openShown: true, // the Inbox's Open group can be folded
+  filter: null, // the machine the session views show, or all
   latest: new Map(), // `${machine}\n${session}` -> {lead, code} seen in its records
 };
 
@@ -195,6 +196,7 @@ function stream(url, handlers, onLink) {
   open();
   return {
     revive,
+    reopen: open,
     close() {
       stopped = true;
       clearTimeout(timer);
@@ -217,6 +219,8 @@ function forgetStaleLatest(before, after) {
 }
 
 let events = null; // the host's machines stream, opened by boot()
+// A reopened stream is not a fresh host listing yet. Never write from its cached machine list.
+let workspaceCreationHost = null;
 function openEvents() {
   return stream(
     'api/events',
@@ -224,15 +228,31 @@ function openEvents() {
       machines(list) {
         if (!Array.isArray(list)) return;
         forgetStaleLatest(state.machines, list);
+        for (const machine of list) {
+          for (const session of machine?.sessions || []) {
+            const agent = workspaceAgentKey(machine.id, session.id);
+            listedAgents.add(agent);
+            pendingWorkspaceAgents.delete(agent);
+          }
+          // A machine lists a session before it answers its open: one that a
+          // later complete list leaves out was closed.
+          if (!sessionsKnown(machine, false)) continue;
+          for (const [agent, pending] of pendingWorkspaceAgents) {
+            if (pending.machine === machine.id) pendingWorkspaceAgents.delete(agent);
+          }
+        }
         state.machines = list;
+        workspaceCreationHost = list.find((m) => m?.host === true && m.status === 'connected') || null;
         state.linked = true;
         state.tried = true;
+        refreshWorkspaceReturnAgent();
         showBanner();
         view?.machines?.(list);
       },
     },
     (up) => {
       const changed = state.linked !== up;
+      if (!up) workspaceCreationHost = null;
       state.linked = up;
       state.tried = true;
       showBanner();
@@ -283,7 +303,8 @@ async function request(url, body) {
     // An empty or non-JSON body; the status says the rest.
   }
   if (!response.ok || data?.success === false || data?.error || data?.type === 'error') {
-    const error = new Error(data?.error || data?.message || `${hostName()} answered ${response.status} ${response.statusText}`.trim());
+    // An extension's refusal is an object, the host's a text.
+    const error = new Error(data?.error?.message || data?.error?.code || data?.error || data?.message || `${hostName()} answered ${response.status} ${response.statusText}`.trim());
     error.status = response.status;
     error.refused = response.ok && typeof data?.error === 'string';
     throw error;
@@ -301,10 +322,11 @@ async function desktop(machine, session, method, params = {}) {
 
 // A bottom sheet over the screen (full screen with `full`), closed by its
 // button, the backdrop or Escape. The page behind is inert and Tab stays in
-// the sheet. It answers its close function.
+// the sheet. It answers its close function; `onClose` runs once it is gone,
+// however it was closed.
 let sheetOpen = null;
 const FOCUSABLE = 'button, [href], input, textarea, select, [tabindex]:not([tabindex="-1"])';
-export function openSheet(title, content, { full = false, footer = null } = {}) {
+export function openSheet(title, content, { full = false, footer = null, closeLabel = 'Close', onClose = null } = {}) {
   sheetOpen?.();
   const back = h('div', { class: `sheet-back${full ? ' full' : ''}` });
   const body = h('div', { class: 'sheet-body' });
@@ -312,11 +334,13 @@ export function openSheet(title, content, { full = false, footer = null } = {}) 
   const app = document.querySelector('.app');
   const behind = [...(app.children || [])].filter((el) => !el.inert);
   const close = () => {
+    if (sheetOpen !== close) return;
     back.remove();
     document.removeEventListener('keydown', onKey);
     for (const el of behind) el.inert = false;
     if (sheetOpen === close) sheetOpen = null;
     opener?.focus?.();
+    onClose?.();
   };
   const onKey = (event) => {
     if (event.key === 'Escape') {
@@ -338,7 +362,7 @@ export function openSheet(title, content, { full = false, footer = null } = {}) 
   const heading = h('h2', { tabindex: '-1' }, title);
   const shell = h('section', { class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
     h('span', { class: 'grab', 'aria-hidden': 'true' }),
-    h('header', {}, heading, h('button', { class: 'iconbtn', type: 'button', 'aria-label': 'Close', onclick: close }, icon('x'))),
+    h('header', {}, heading, h('button', { class: 'iconbtn', type: 'button', 'aria-label': closeLabel, onclick: close }, icon('x'))),
     body);
   // A sheet with a footer keeps its one action out of the scroll, as the
   // screen's own footer does.
@@ -353,6 +377,27 @@ export function openSheet(title, content, { full = false, footer = null } = {}) 
   heading.focus();
   sheetOpen = close;
   return { close, body };
+}
+
+function confirmSessionClose(machine, name, confirm, closeLabel) {
+  const error = h('p', { class: 'err', role: 'alert' });
+  const go = h('button', { class: 'btn danger', type: 'button', onclick: async () => {
+    if (go.disabled || !sheet.body.isConnected) return;
+    go.disabled = true;
+    error.textContent = '';
+    try {
+      await confirm();
+    } catch (err) {
+      error.textContent = err.message;
+      go.disabled = false;
+    }
+  } }, ui('close_confirm'));
+  const sheet = openSheet(ui('close_title'), [
+    h('p', { class: 'msg' }, ui('close_body', { name, machine: machine?.name || ui('its_machine') })),
+    h('div', { class: 'acts' }, h('button', { class: 'btn sec', type: 'button', onclick: () => sheet.close() }, ui('cancel')), go),
+    error,
+  ], { closeLabel });
+  return sheet;
 }
 
 // The magnifier a search row shows: the page's sprite has no search icon.
@@ -471,12 +516,36 @@ export function routeParts(hash) {
   }
 }
 
-function route() {
+const workspaceRoute = (parts) => parts[0] === 'spaces' && ['saved', 'folder'].includes(parts[1]) &&
+  (parts.length === 4 || parts.length === 5) && parts[3].startsWith('@');
+
+function route(acknowledgedWorkspace) {
+  if (workspaceReturnAgent && location.hash !== workspaceReturnAgent.backHref &&
+    location.hash !== sessionHref(workspaceReturnAgent.machine, workspaceReturnAgent.session.id)) workspaceReturnAgent = null;
+  const parts = routeParts(location.hash);
+  const workspace = workspaceRoute(parts);
+  const workspacePath = workspace && workspaceHref(parts[1], parts[2], parts[3].slice(1));
+  if (workspace && view?.workspacePath?.() === workspacePath) {
+    view.restore(parts[4]);
+    showBanner();
+    return;
+  }
   view?.leave?.();
   view = null;
-  const parts = routeParts(location.hash);
-  if (parts[0] === 's' && parts.length === 3) view = conversation(parts[1], parts[2]);
-  else if (parts[0] === 'machines') view = machinesScreen();
+  let lang = parts[0] === 'bots' || parts[0] === 'all-bots' ? botLang : 'en';
+  if (workspace) {
+    view = workspaceDetail(parts[1], parts[2], parts[3].slice(1), parts[4], acknowledgedWorkspace);
+    lang = botLang;
+  } else if (parts[0] === 's' && parts.length === 3) {
+    const origin = history.state?.workspaceReturn;
+    const back = routeParts(origin?.backHref);
+    const fromWorkspace = origin?.conversationUrl === sessionHref(parts[1], parts[2]) &&
+      workspaceRoute(back) && back[4] === parts[2];
+    view = conversation(parts[1], parts[2], fromWorkspace
+      ? { backHref: workspaceHref(back[1], back[2], back[3].slice(1), back[4]), backLabel: ui('workspace_back'),
+        closeHref: workspaceHref(back[1], back[2], back[3].slice(1)) }
+      : history.state?.fromSpaces === true ? { backHref: '#/spaces', backLabel: ui('back_to_spaces') } : undefined);
+  } else if (parts[0] === 'machines') view = machinesScreen();
   else if (parts[0] === 'bots' && parts.length === 3 && botTexts) {
     view = botsScreen(screen, botTexts, { machine: parts[1], bot: parts[2] });
     view.machines(state.machines);
@@ -485,15 +554,18 @@ function route() {
     view.machines(state.machines);
   } else if (parts[0] === 'settings') view = settingsScreen();
   else if (parts[0] === 'stats') view = statsScreen();
-  else view = inbox();
-  screen.setAttribute('lang', parts[0] === 'bots' || parts[0] === 'all-bots' ? botLang : 'en');
+  else {
+    view = inbox(parts[0] === 'spaces' && parts.length === 1);
+    lang = botLang;
+  }
+  screen.setAttribute('lang', lang);
   showBanner();
-  if (!firstRoute) screen.querySelector('h1')?.focus();
+  if (!view.focusReturn?.() && !firstRoute) screen.querySelector('h1')?.focus();
   firstRoute = false;
 }
 
-function backLink() {
-  return h('a', { class: 'back', href: '#/', 'aria-label': 'Back to Inbox' }, icon('back'));
+function backLink(href = '#/', label = 'Back to Inbox') {
+  return h('a', { class: 'back', href, 'aria-label': label }, icon('back'));
 }
 
 function navbar(title) {
@@ -510,22 +582,35 @@ function refill(region, children) {
   if (keep) [...region.querySelectorAll('[data-key]')].find((el) => el.dataset.key === keep)?.focus();
 }
 
+// The arrows in a radiogroup of `.opt` buttons: move to the next one and choose it.
+function radioKeys(event) {
+  const radios = [...event.currentTarget.querySelectorAll('[role=radio]:not(:disabled)')];
+  const at = radios.indexOf(document.activeElement);
+  if (at < 0) return;
+  const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[event.key];
+  if (!step) return;
+  event.preventDefault();
+  const next = radios[(at + step + radios.length) % radios.length];
+  next.focus();
+  next.click();
+}
+
 function every(ms, fn) {
   const id = setInterval(fn, ms);
   return () => clearInterval(id);
 }
 
 // ---------------------------------------------------------------------------
-// 1 · Inbox by state
+// 1 · Inbox by state and Spaces by machine and folder
 
 const GROUPS = [
-  { id: 'need', states: ['waiting'], icon: 'error' },
-  { id: 'error', states: ['error'], icon: 'error' },
-  { id: 'working', states: ['working'], icon: 'mark' },
+  { id: 'need', states: ['waiting'] },
+  { id: 'error', states: ['error'] },
+  { id: 'working', states: ['working'] },
   // A machine that does not answer: its sessions, dimmed and still.
-  { id: 'offline', states: [], icon: 'off' },
+  { id: 'offline', states: [] },
   // Idle but still open: ready for a message, not over.
-  { id: 'open', states: ['idle'], icon: 'inbox', collapsible: true },
+  { id: 'open', states: ['idle'] },
 ];
 
 // The inbox group of a session state; an unknown state counts as open.
@@ -534,13 +619,9 @@ export function groupOf(sessionState) {
 }
 
 const sinceOf = (session) => (validTime(session.since) ? session.since : 0);
-
-const STATE_WORDS = {
-  waiting: 'Waiting for you',
-  working: 'Working…',
-  idle: 'Open · ready for a message',
-  error: 'Stopped with an error',
-};
+const sessionGroup = ({ machine, session }) => machine.status === 'unreachable' ? 'offline' : groupOf(session.state);
+const sessionTitle = (session) => session.title?.trim() || basename(session.cwd) || ui('untitled_session');
+const sessionCount = (n) => ui(n === 1 ? 'session_count_one' : 'session_count_many', { n });
 
 // A state as one pill, always a word as well as a mark. A group with no word
 // of its own (a bot's resting assignment) draws no pill.
@@ -550,132 +631,970 @@ export function stateTag(group) {
   return h('span', { class: `st ${group}` }, h('span', { 'aria-hidden': 'true', class: 'mk' }, stateMark(group)), ui(TAGS[group]));
 }
 
-export function inbox() {
-  const badge = h('span', { class: 'ct', hidden: true });
-  const inboxLink = h('a', { class: 'tab', href: '#/', 'aria-current': 'page' }, ui('nav_inbox'), badge);
-  const sub = h('span', { class: 'sub' });
-  const filters = h('div', { class: 'flt', role: 'group', 'aria-label': ui('filter_label'), hidden: true });
-  const list = h('div', { class: 'scroll' });
-  screen.replaceChildren(
-    h('header', { class: 'topbar' },
-      h('h1', { tabindex: '-1' }, ui('nav_inbox'), sub),
-      h('a', { class: 'pri', href: '#/machines', 'aria-label': ui('new_session') }, h('span', {}, icon('plus', 'm'), ui('new_session')))),
-    h('nav', { class: 'seg', 'aria-label': ui('sections') }, inboxLink, sectionLinks(botTexts)),
-    filters,
-    h('main', { 'aria-label': 'Sessions by state' }, list),
-  );
+// An uncertain write is not safe to repeat. Keep that outcome even across navigation.
+let workspaceCreation = null;
 
-  const draw = () => {
-    const stale = isStale();
-    if (!state.machines) {
-      badge.hidden = true;
+export function inbox(spaces = false) {
+  const sections = sessionMenu(spaces);
+  const sub = h('p', { class: 'session-summary', role: 'status' });
+  const catalogNote = spaces && h('p', { class: 'session-summary', role: 'status', hidden: true });
+  let catalog = null;
+  let left = false;
+  let creation;
+  const createNote = spaces && h('p', { class: 'session-summary', id: 'spaces-create-status', role: 'status' });
+  const createLabel = spaces && ui('workspace_create');
+  const create = spaces && h('button', { class: 'iconbtn spaces-create', type: 'button', 'aria-haspopup': 'dialog',
+    'aria-label': createLabel, title: createLabel, 'aria-describedby': 'spaces-create-status', onclick: () => {
+      if (!workspaceCreationHost || workspaceCreation || creation?.body.isConnected) return;
+      const from = location.hash;
+      creation = workspaceCreationSheet(() => catalog, (result) => {
+        if (result && !left && location.hash === from) {
+          history.pushState(null, '', workspaceHref('saved', result.name, result.root));
+          route(result);
+        } else if (!left) {
+          syncCreation();
+        } else {
+          view?.workspaceCreationChanged?.();
+        }
+      });
+    },
+  }, icon('plus'));
+  function syncCreation() {
+    create.disabled = !workspaceCreationHost || Boolean(workspaceCreation);
+    const message = workspaceCreation || (!workspaceCreationHost ? 'workspace_create_offline' : null);
+    const text = message ? ui(message) : '';
+    if (createNote.textContent !== text) createNote.textContent = text;
+    creation?.refresh();
+  }
+  const searchLabel = ui(spaces ? 'search_spaces' : 'search_inbox');
+  const search = h('input', { type: 'search', 'aria-label': searchLabel, placeholder: searchLabel, autocomplete: 'off' });
+  const filters = h('div', { class: 'flt', role: 'group', 'aria-label': ui('filter_label'), hidden: true });
+  const list = h('div', {});
+  const heading = h('h1', { tabindex: '-1' }, ui(spaces ? 'nav_spaces' : 'nav_inbox'));
+  screen.replaceChildren(h('main', { class: 'session-page' },
+    h('header', { class: 'topbar' },
+      h('span', { class: 'session-brand' }, icon('mark'), 'Gentle Shell'),
+      h('a', { class: 'pri', href: '#/machines', 'aria-label': ui('new_session') }, h('span', {}, icon('plus', 'm'), ui('new_session')))),
+    h('div', { class: 'scroll session-scroll' },
+      h('div', { class: 'session-hero' },
+        h('p', { class: 'eyebrow' }, ui(spaces ? 'spaces_kicker' : 'inbox_kicker')),
+        spaces ? h('div', { class: 'spaces-heading' }, heading, create) : heading,
+        sub, catalogNote, createNote),
+      h('label', { class: 'session-search' }, magnifier(), search), filters, list),
+    sections.nav));
+
+  const noMachines = () => h('div', { class: 'empty' }, h('span', { class: 'tile' }, icon('server')),
+    h('h2', {}, ui('no_machines_yet')), h('p', {}, ui('add_machines_hint')));
+
+  function draw() {
+    sections.updateBadge();
+    if (!state.machines && !spaces) {
       filters.hidden = true;
       sub.textContent = '';
-      refill(list, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading sessions…'));
+      refill(list, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('loading_sessions')));
       return;
     }
-    if (state.filter && !state.machines.some((m) => m.id === state.filter)) state.filter = null;
-    const everything = [];
-    for (const machine of state.machines) for (const session of machine.sessions || []) everything.push({ machine, session });
-    const need = everything.filter((x) => x.session.state === 'waiting').length;
-    const working = everything.filter((x) => x.session.state === 'working').length;
-    badge.hidden = need === 0;
-    badge.textContent = String(need);
-    inboxLink.setAttribute('aria-label', need ? `${ui('nav_inbox')}, ${ui(need === 1 ? 'need_one' : 'need_many', { n: need })}` : ui('nav_inbox'));
-    sub.textContent = [need ? ui(need === 1 ? 'need_one' : 'need_many', { n: need }) : '', working ? ui('working_n', { n: working }) : ''].filter(Boolean).join(' · ');
+    const listed = state.machines || [];
+    const selected = listed.find((m) => m.id === state.filter);
+    if (!selected) state.filter = null;
+    const machines = selected ? [selected] : listed;
+    const everything = listed.flatMap((machine) => (machine.sessions || []).map((session) => ({ machine, session })));
+    const all = selected ? everything.filter((x) => x.machine === selected) : everything;
 
-    // One machine, or all of them.
-    filters.hidden = state.machines.length < 2;
+    filters.hidden = listed.length < 2;
     refill(filters, [
-      filterButton(null, ui('filter_all'), null),
-      ...state.machines.map((m) => filterButton(m.id, m.status === 'unreachable' ? `${m.name} · ${ui('group_offline')}` : m.name, m.status === 'unreachable' ? 'off' : 'on')),
+      filterButton(null, ui('filter_all'), null, draw),
+      ...listed.map((m) => filterButton(m.id, m.status === 'unreachable' ? `${m.name} · ${ui('group_offline')}` : m.name, m.status === 'unreachable' ? 'off' : 'on', draw)),
     ]);
-    const all = state.filter ? everything.filter((x) => x.machine.id === state.filter) : everything;
+    const stale = isStale();
+    all.sort((a, b) => sinceOf(b.session) - sinceOf(a.session));
+    if (spaces) {
+      syncCreation();
+      const query = search.value?.trim().toLowerCase() || '';
+      const showCatalog = !selected || selected.host === true;
+      const saved = showCatalog ? catalog?.workspaces || [] : [];
+      const catalogStatus = showCatalog && (catalog ? catalog.notice : 'loading_spaces');
+      const projects = spaceGroups(machines, all, saved, query);
+      const n = projects.reduce((total, { folders }) => total + folders.length, 0);
+      // Saved labels can share a root. Count each session once per machine, including filtered results.
+      const sessions = projects.reduce((total, { folders }) =>
+        total + new Set(folders.flatMap((folder) => folder.items.map(({ session }) => session.id))).size, 0);
+      const unknown = !state.machines || machines.some((machine) => !sessionsKnown(machine, stale)) || (saved.length && !machines.some((machine) => machine.host === true));
+      const text = [n || !catalogStatus ? ui(n === 1 ? 'space_count_one' : 'space_count_many', { n }) : null,
+        sessions || !unknown ? sessionCount(sessions) : null].filter(Boolean).join(' · ');
+      if (sub.textContent !== text) sub.textContent = text;
+      const note = catalogStatus ? ui(catalogStatus) : '';
+      catalogNote.hidden = !note;
+      if (catalogNote.textContent !== note) catalogNote.textContent = note;
 
-    if (state.machines.length === 0) {
-      refill(list, h('div', { class: 'empty' },
-        h('span', { class: 'tile' }, icon('server')),
-        h('h2', {}, 'No machines yet'),
-        h('p', {}, 'Add machines in Gentle Shell on a computer, in Settings › Remote access, then make one of them the host.')));
+      refill(list, projects.length ? projects.map(({ machine, folders }) => {
+        const labels = new Map();
+        for (const { name } of folders) labels.set(name, (labels.get(name) || 0) + 1);
+        return h('section', { class: 'space-machine' },
+          h('h2', {}, icon(osIcon(machine?.os)), machine?.name || ui('host_spaces')),
+          folders.map((folder) => spaceFolder(machine, folder, stale, labels.get(folder.name) > 1)));
+      }) : !state.machines ? h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('loading_sessions'))
+        : catalogStatus ? null : !listed.length ? noMachines()
+        : h('p', { class: 'session-empty' }, ui(query ? 'no_matching_spaces' : 'no_spaces')));
       return;
     }
-    const groupFor = (x) => (x.machine.status === 'unreachable' ? 'offline' : groupOf(x.session.state));
-    const sections = [];
-    const active = all.filter((x) => ['need', 'error', 'working'].includes(groupFor(x))).length;
-    if (active === 0) {
-      sections.push(h('div', { class: 'empty' },
-        h('span', { class: 'tile' }, icon('inbox')),
-        h('h2', {}, 'Nothing needs you'),
-        h('p', {}, 'Sessions that ask for you, work or finish on any machine show up here.')));
+
+    const query = search.value?.trim().toLocaleLowerCase() || '';
+    const matches = all.filter(({ session }) => !query || [sessionTitle(session), session.cwd]
+      .some((text) => text?.toLocaleLowerCase().includes(query)));
+    const text = [sessionCount(matches.length), machines.length === 1 ? machines[0].name : machines.length ? ui('all_machines') : null]
+      .filter(Boolean).join(' · ');
+    if (sub.textContent !== text) sub.textContent = text;
+    if (!listed.length) {
+      refill(list, noMachines());
+    } else if (query && !matches.length) {
+      refill(list, h('p', { class: 'session-empty' }, ui('no_matching_sessions')));
+    } else {
+      const sections = [];
+      if (!query && !all.some((x) => ['need', 'error', 'working'].includes(sessionGroup(x)))) {
+        sections.push(h('p', { class: 'session-empty' }, ui('nothing_needs_you')));
+      }
+      for (const { id } of GROUPS) {
+        const items = matches.filter((x) => sessionGroup(x) === id);
+        if (!items.length) continue;
+        const label = h('span', { class: `eyebrow ${id}` }, ui(`group_${id}`));
+        const title = [h('i', { class: 'session-dot', 'aria-hidden': 'true' }), label, h('span', { class: 'count' }, String(items.length))];
+        const cards = h('ul', { class: 'cards session-rows', id: `group-${id}` }, items.map((x) => h('li', {}, sessionRow(x, stale))));
+        if (id === 'open' && !query) {
+          cards.hidden = !state.openShown;
+          sections.push(h('h2', {}, h('button', {
+            class: 'shead open', type: 'button', 'aria-expanded': String(state.openShown), 'aria-controls': 'group-open', 'data-key': 'group-open',
+            onclick: () => { state.openShown = !state.openShown; draw(); },
+          }, title, icon('chev', 'tw'))), cards);
+        } else {
+          sections.push(h('h2', { class: `shead ${id}` }, title), cards);
+        }
+      }
+      refill(list, sections);
     }
-    for (const group of GROUPS) {
-      const items = all
-        .filter((x) => groupFor(x) === group.id)
-        .sort((a, b) => sinceOf(b.session) - sinceOf(a.session));
-      if (!items.length) continue;
-      const id = `group-${group.id}`;
-      const label = h('span', { class: `eyebrow ${group.id}` }, ui(`group_${group.id}`));
-      const count = h('span', { class: 'count' }, String(items.length));
-      const cards = h('ul', { class: 'cards', id }, items.map((x) => h('li', {}, card(x, stale))));
-      if (group.collapsible) {
-        cards.hidden = !state.openShown;
-        sections.push(h('h2', {}, h('button', {
-          class: `shead ${group.id}`, 'aria-expanded': String(state.openShown), 'aria-controls': id, 'data-key': id,
-          onclick: () => {
-            state.openShown = !state.openShown;
-            draw();
-          },
-        }, icon(group.icon, 'm'), label, count, icon('chev', 'tw'))), cards);
-      } else {
-        sections.push(h('h2', { class: `shead ${group.id}` }, icon(group.icon, 'm'), label, count), cards);
+  }
+  search.addEventListener('input', draw);
+  draw();
+  if (spaces) readWorkspaces().then((result) => {
+    if (left) return;
+    catalog = result;
+    draw();
+  });
+  const stopTick = every(30000, draw);
+  return { machines: draw, workspaceCreationChanged: spaces ? syncCreation : undefined,
+    leave() { left = true; creation?.close(); stopTick(); } };
+}
+
+function workspaceCreationSheet(catalog, changed) {
+  // Without the desktop app there is no focused folder for a name alone.
+  const folderOnly = () => catalog()?.owner === 'server';
+  const inputLabel = ui('workspace_create_name');
+  const input = h('input', { type: 'text', autocomplete: 'off', 'aria-label': inputLabel,
+    'aria-describedby': 'workspace-create-context', oninput: () => { failure.textContent = ''; refresh(); } });
+  const submit = h('button', { class: 'btn primary', type: 'submit' }, ui('workspace_create_submit'));
+  const browseButton = h('button', { class: 'btn sec', type: 'button', onclick: () => browse('') }, icon('folder'), ui('workspace_create_browse'));
+  const form = h('form', { class: 'gform', onsubmit: (event) => {
+    event.preventDefault();
+    const problem = nameProblem();
+    if (problem) return showFailure(problem);
+    return create({ name: input.value.trim() });
+  } }, h('label', { class: 'field' }, h('span', { class: 'flabel' }, inputLabel), input),
+    h('p', { class: 'session-summary', id: 'workspace-create-context' }, ui('workspace_create_context')), submit, browseButton);
+
+  const heading = h('h3', { class: 'eyebrow', tabindex: '-1' });
+  const folderPath = h('bdi', { class: 'workspace-browser-path' });
+  const folderStatus = h('p', { class: 'session-summary', role: 'status' });
+  const folders = h('ul', { class: 'opts', 'aria-label': ui('workspace_create_browse') });
+  const up = h('button', { class: 'btn sec small', type: 'button', onclick: () => {
+    const parent = parentPath(listing?.path);
+    if (parent) return browse(parent);
+  } }, icon('up'), ui('workspace_folder_up'));
+  const retry = h('button', { class: 'btn sec small', type: 'button', onclick: () => browse(target) }, ui('workspace_folder_retry'));
+  const useFolder = h('button', { class: 'btn primary', type: 'button', onclick: () => {
+    if (listing && source === workspaceCreationHost?.id) return create({ root: listing.path });
+  } }, ui('workspace_folder_use'));
+  const nameBack = h('button', { class: 'btn sec small', type: 'button', onclick: () => {
+    ++browseId;
+    source = listing = null;
+    reading = false;
+    failure.textContent = '';
+    pane.replaceChildren(form);
+    refresh();
+    input.focus();
+  } }, icon('back'), ui('workspace_folder_back'));
+  const browser = h('div', { class: 'workspace-browser' }, nameBack, heading,
+    h('p', { class: 'session-summary' }, ui('workspace_folder_context')),
+    h('div', { class: 'workspace-browser-location' }, folderPath, up),
+    folderStatus, folders, retry);
+  const pane = h('div', {}, form);
+  const failure = h('p', { class: 'err', role: 'alert' });
+  const status = h('p', { class: 'session-summary', role: 'status', hidden: true });
+  const footer = h('div', { class: 'foot', hidden: true }, failure, status, useFolder);
+  const sheet = openSheet(ui('workspace_create'), pane, { footer, closeLabel: ui('workspace_dismiss') });
+  let source = null;
+  let target = '';
+  let listing = null;
+  let browseId = 0;
+  let reading = false;
+  let readFailed = false;
+  refresh();
+  if (!pane.contains(browser)) input.focus();
+
+  function nameProblem() {
+    const name = input.value.trim();
+    if (!name || /\p{Cc}/u.test(name)) return 'workspace_create_invalid_name';
+    // Match Desktop's eq_ignore_ascii_case, rather than folding Unicode names.
+    const fold = (value) => value.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+    return (catalog()?.workspaces || []).some((row) => fold(row.name) === fold(name)) ? 'workspace_create_duplicate' : null;
+  }
+
+  function showFailure(message) {
+    const text = ui(message);
+    if (failure.textContent !== text) failure.textContent = text;
+    footer.hidden = false;
+  }
+
+  function refresh() {
+    if (!sheet.body.isConnected) return;
+    const host = workspaceCreationHost;
+    const locked = Boolean(workspaceCreation);
+    nameBack.hidden = folderOnly();
+    if (folderOnly() && host && !locked && !pane.contains(browser)) {
+      browse('');
+      return;
+    }
+    if (source && source !== host?.id) {
+      // Don't offer a folder from before a disconnect or host change.
+      ++browseId;
+      source = listing = null;
+      reading = readFailed = false;
+      folders.replaceChildren();
+    }
+    const browsing = pane.contains(browser);
+    input.disabled = nameBack.disabled = locked;
+    const problem = nameProblem();
+    submit.disabled = !host || locked || Boolean(problem);
+    browseButton.disabled = !host || locked;
+    for (const row of folders.querySelectorAll('button')) row.disabled = !host || locked;
+    up.disabled = !host || locked || !parentPath(listing?.path);
+    retry.hidden = !readFailed && Boolean(source);
+    retry.disabled = !host || locked;
+    useFolder.hidden = !browsing;
+    useFolder.disabled = !host || locked || !listing;
+    folderPath.textContent = listing?.path || target;
+    const message = reading ? ui('workspace_folder_loading') : readFailed ? ui('workspace_folder_failed')
+      : listing && !folders.children.length ? ui('workspace_folder_empty') : '';
+    if (folderStatus.textContent !== message) folderStatus.textContent = message;
+    const note = workspaceCreation === 'workspace_creating' ? workspaceCreation : !host ? 'workspace_create_offline' : null;
+    const text = note ? ui(note) : '';
+    if (status.textContent !== text) status.textContent = text;
+    status.hidden = !text;
+    footer.hidden = !browsing && !text && !failure.textContent;
+    if (problem === 'workspace_create_duplicate' && !locked && !browsing) showFailure(problem);
+  }
+
+  async function browse(path) {
+    const host = workspaceCreationHost;
+    if (!host || workspaceCreation || !sheet.body.isConnected) return;
+    const id = ++browseId;
+    source = host.id;
+    target = path;
+    listing = null;
+    reading = true;
+    readFailed = false;
+    failure.textContent = '';
+    if (!pane.contains(browser)) pane.replaceChildren(browser);
+    heading.textContent = ui('workspace_folder_host', { machine: host.name });
+    heading.focus();
+    folders.replaceChildren();
+    refresh();
+    try {
+      const data = await request(`api/browse?machine=${encodeURIComponent(host.id)}&path=${encodeURIComponent(path)}`);
+      if (id !== browseId || !sheet.body.isConnected) return;
+      if (typeof data?.path !== 'string' || !data.path.trim() || !Array.isArray(data.entries)) throw new Error();
+      listing = data;
+      const dirs = data.entries.filter((entry) => entry?.dir === true && typeof entry.name === 'string' && entry.name)
+        .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+      append(folders, dirs.map(({ name }) => h('li', {}, h('button', { class: 'opt compact', type: 'button',
+        onclick: () => browse(joinPath(data.path, name)),
+      }, h('span', { class: 'oi' }, icon('folder')), h('span', { class: 'ol' }, h('b', {}, name)), icon('chev', 'go')))));
+    } catch {
+      if (id !== browseId || !sheet.body.isConnected) return;
+      readFailed = true;
+    }
+    reading = false;
+    refresh();
+  }
+
+  async function create(body) {
+    if (!sheet.body.isConnected || !workspaceCreationHost || workspaceCreation) return;
+    workspaceCreation = 'workspace_creating';
+    failure.textContent = '';
+    changed();
+    let result;
+    try {
+      const data = await request('api/workspaces/create', body);
+      if (typeof data?.name !== 'string' || !data.name.trim() || typeof data.root !== 'string' || !data.root.trim()) throw new Error();
+      result = { name: data.name, root: data.root };
+    } catch (error) {
+      const message = [400, 422].includes(error.status) ? folderOnly() ? 'workspace_folder_invalid' : 'workspace_create_invalid'
+        : error.status === 409 ? 'workspace_create_conflict'
+          : ownCatalogFailed(error) ? 'workspace_save_failed'
+            : [401, 403, 404, 405, 501, 503].includes(error.status) ? 'workspace_create_unavailable' : 'workspace_create_unknown';
+      workspaceCreation = message === 'workspace_create_unknown' ? message : null;
+      showFailure(message);
+      changed();
+      return;
+    }
+    workspaceCreation = null;
+    sheet.close();
+    changed(result);
+  }
+
+  return { ...sheet, refresh };
+}
+
+const SPACE_COLORS = new Set(['accent', 'info', 'teal', 'success', 'champagne', 'warning', 'danger', 'purple']);
+// The folder sessions of a saved workspace report: its root may be a symlink.
+const workspaceCwd = (row) => typeof row?.cwd === 'string' ? row.cwd : row?.root;
+// Keep in sync with `OWN_UNAVAILABLE` in `src/web/workspaces.rs`.
+const OWN_CATALOG_FAILED = 'the server keeps the workspaces here and could not read or save them';
+// The host's own workspaces failed: it has no Desktop to check.
+const ownCatalogFailed = (error) => error.status === 503 && error.message === OWN_CATALOG_FAILED;
+async function readWorkspaces() {
+  const data = await request('api/workspaces').catch((error) => (ownCatalogFailed(error) ? { owner: 'server' } : null));
+  if (!Array.isArray(data?.workspaces)) return { workspaces: [], notice: 'spaces_unavailable', owner: data?.owner };
+  const workspaces = data.workspaces.filter((row) => typeof row?.root === 'string' && row.root.trim() &&
+    typeof row.name === 'string' && row.name.trim() && SPACE_COLORS.has(row.color));
+  const notice = workspaces.length === data.workspaces.length ? null : workspaces.length ? 'spaces_partial' : 'spaces_unavailable';
+  return { workspaces, notice, owner: data.owner };
+}
+
+// A connected machine can have an empty placeholder before its first list.
+// Older servers don't mark readiness, but a nonempty live list is evidence.
+const sessionsKnown = (machine, stale) => !stale && machine?.status === 'connected' && Array.isArray(machine.sessions) &&
+  (machine.sessionsKnown === true || (machine.sessionsKnown === undefined && machine.sessions.length > 0));
+
+function spaceGroups(machines, sessions, saved, query) {
+  const host = machines.find((machine) => machine.host === true) || null;
+  const perMachine = new Map(machines.map((machine) => [machine, new Map()]));
+  if (saved.length && !host) perMachine.set(null, new Map());
+  const savedPerRoot = new Map();
+  for (const row of saved) savedPerRoot.set(workspaceCwd(row), (savedPerRoot.get(workspaceCwd(row)) || 0) + 1);
+  // Only exact working directories belong to a saved row. Descendants can
+  // already be workspaces of their own, and another machine can share a path.
+  for (const item of sessions) {
+    const folders = perMachine.get(item.machine);
+    const root = item.session.cwd || '';
+    if (!folders.has(root)) folders.set(root, { root, name: basename(root) || ui('no_session_folder'), items: [] });
+    folders.get(root).items.push(item);
+  }
+  const matches = (text) => text?.toLowerCase().includes(query);
+  return [...perMachine].flatMap(([machine, byRoot]) => {
+    const folders = machine === host ? saved.map((row) => ({
+      root: row.root, name: row.name, color: row.color, items: byRoot.get(workspaceCwd(row))?.items || [],
+      shared: savedPerRoot.get(workspaceCwd(row)) > 1,
+    })) : [];
+    for (const folder of byRoot.values()) {
+      if (machine !== host || !savedPerRoot.has(folder.root)) folders.push(folder);
+    }
+    const visible = folders.flatMap((folder) => {
+      if (!query || matches(folder.name) || matches(folder.root)) return [folder];
+      const items = folder.items.filter(({ session }) => matches(sessionTitle(session)));
+      return items.length ? [{ ...folder, items }] : [];
+    });
+    return visible.length ? [{ machine, folders: visible }] : [];
+  });
+}
+
+// The root marker keeps even a session without a reported cwd addressable.
+function workspaceHref(kind, id, root, session) {
+  return `#/spaces/${kind}/${encodeURIComponent(id)}/@${encodeURIComponent(root)}${session ? `/${encodeURIComponent(session)}` : ''}`;
+}
+
+function spaceFolder(machine, { root, name, color, items, shared }, stale, duplicate) {
+  const n = items.length;
+  const known = n > 0 || sessionsKnown(machine, stale);
+  const label = !known ? ui('space_sessions_unknown') : shared
+    ? ui(n === 1 ? 'folder_session_count_one' : 'folder_session_count_many', { n }) : sessionCount(n);
+  const href = color ? workspaceHref('saved', name, root) : workspaceHref('folder', machine.id, root);
+  return h('a', { class: 'space-row', href, 'data-key': href },
+    h('span', { class: 'project-icon', 'data-color': color, 'aria-hidden': 'true' },
+      name.match(/[\p{L}\p{N}]/u)?.[0].toUpperCase() || '·'),
+    h('span', { class: 'session-copy' }, h('strong', { title: root || null }, name),
+      (shared || duplicate) && root && h('small', { class: 'space-path' }, root)),
+    h('span', { class: 'space-count', role: 'img', 'aria-label': label, title: label }, known ? n : '—'),
+    icon('chev', 'm'));
+}
+
+// Open acknowledgements can arrive before the machine feed. Keep them across
+// a trip to the conversation, but let the feed take over as soon as it knows one.
+const pendingWorkspaceAgents = new Map();
+// Every session the feed has listed, even if it is gone by now: an id is never reused.
+const listedAgents = new Set();
+const workspaceAgentKey = (machine, session) => JSON.stringify([machine, session]);
+
+// Keep the last row opened in a conversation for restorative Back. A complete
+// feed can invalidate it even while the workspace is unmounted.
+let workspaceReturnAgent = null;
+const workspaceAgentSummary = ({ id, title, cwd, state, since }) => ({ id, title, cwd, state, since });
+
+function refreshWorkspaceReturnAgent() {
+  const agent = workspaceReturnAgent;
+  if (!agent) return;
+  const { machine, session } = findSession(agent.machine, agent.session.id);
+  if (session && (session.cwd || '') === (agent.session.cwd || '')) agent.session = workspaceAgentSummary(session);
+  else if (session || sessionsKnown(machine, false)) workspaceReturnAgent = null;
+}
+
+// Keep the existing local labels across the workspace UI change.
+const workspaceLabelKey = (machine, session) => `gentle-shell-tab:${workspaceAgentKey(machine, session)}`;
+
+function workspaceAgentLabel(machine, session) {
+  try {
+    return globalThis.localStorage?.getItem(workspaceLabelKey(machine, session)) || '';
+  } catch {
+    return '';
+  }
+}
+
+function workspaceDetail(kind, id, root, requested, acknowledgedWorkspace) {
+  const saved = kind === 'saved';
+  const href = (session) => workspaceHref(kind, id, root, session);
+  const folderName = basename(root) || ui('no_session_folder');
+  const findMachine = () => state.machines?.find((m) => saved ? m.host === true : m.id === id);
+  let catalog = null;
+  let left = false;
+  let seenFolder = false;
+  let opening = false;
+  let renaming = false;
+  let renameUnknown = false;
+  let renderedRows = new Map();
+  let statusSignature = '';
+  let focusRequested = requested;
+  let rememberedMachine;
+  const remembered = new Map();
+  let agents = new Map();
+  let menu = null;
+  let closing = null;
+  const stopRequested = new Set();
+  const sections = sessionMenu(true);
+  const title = h('h1', { tabindex: '-1' });
+  const note = h('p', { class: 'session-summary workspace-notice', role: 'status', hidden: true });
+  const error = h('p', { class: 'err workspace-notice', role: 'alert' });
+  const status = h('p', { class: 'session-summary workspace-status', role: 'status', hidden: true });
+  const list = h('ul', { class: 'workspace-agents', role: 'list', 'aria-label': ui('workspace_agents') });
+  const add = menuButton('workspace_add_agent', 'plus', showPicker, 'workspace-add', true);
+  const groupSurface = h('div', { class: 'workspace-agent-group' }, list, add);
+  const options = menuButton('workspace_options', 'more', (opener) => showMenu(opener, canRename, [
+    { text: ui('workspace_rename'), action: renameForm },
+  ]));
+  const detail = h('main', { class: 'workspace-detail' },
+    h('header', { class: 'navbar' }, backLink('#/spaces', ui('back_to_spaces')), title, options),
+    note, error, h('div', { class: 'scroll workspace-body' }, status, groupSurface), sections.nav);
+  screen.replaceChildren(detail);
+
+  const savedRow = () => saved && catalog?.workspaces.find((row) => row.root === root && row.name === id);
+  const cwd = () => workspaceCwd(savedRow()) ?? root;
+  // Only the just-created view can use the acknowledgement while it lacks a complete catalog.
+  const confirmedRow = () => saved && acknowledgedWorkspace?.name === id && acknowledgedWorkspace.root === root ? acknowledgedWorkspace : null;
+  const online = (m) => !isStale() && m?.status === 'connected';
+  const canRename = () => online(findMachine()) && savedRow() && !renaming && !renameUnknown;
+  const canAdd = (m) => root && online(m) && (saved ? savedRow() || confirmedRow()
+    : seenFolder || (m.host === true && catalog?.workspaces.filter((row) => row.root === root).length > 1));
+  const label = (machine, session) => workspaceAgentLabel(machine, session.id) || sessionTitle(session);
+
+  function sameTarget(target) {
+    if (left || findMachine()?.id !== target.machine || !agents.has(target.session.id)) return false;
+    const parts = routeParts(location.hash);
+    return workspaceRoute(parts) && href(requested) === workspaceHref(parts[1], parts[2], parts[3].slice(1), parts[4]);
+  }
+
+  function canStop(target) {
+    const { machine, session } = findSession(target.machine, target.session.id);
+    return sameTarget(target) && online(machine) && session && (session.cwd || '') === cwd();
+  }
+
+  function focusReturn() {
+    if (!focusRequested) return false;
+    const link = [...list.querySelectorAll('.workspace-agent')].find((row) => row.getAttribute('aria-current') === 'true');
+    if (!link) return false;
+    focusRequested = null;
+    link.focus();
+    return true;
+  }
+
+  function draw(restoreFocus = true) {
+    sections.updateBadge();
+    const stale = isStale();
+    const machine = findMachine();
+    const row = savedRow();
+    const confirmed = row || confirmedRow();
+    const available = Boolean(machine && (!saved || confirmed));
+    const known = sessionsKnown(machine, stale);
+    const reported = available ? machine.sessions || [] : [];
+
+    // An incomplete feed cannot establish removal, but a reported change of
+    // directory can. Only the same machine's observed rows can be remembered.
+    if (known || rememberedMachine !== machine?.id) remembered.clear();
+    rememberedMachine = machine?.id;
+    for (const session of reported) {
+      if ((session.cwd || '') === cwd()) remembered.set(session.id, session);
+      else remembered.delete(session.id);
+    }
+    if (!saved && remembered.size) seenFolder = true;
+    if (available && workspaceReturnAgent?.backHref === href(requested)) {
+      const agent = workspaceReturnAgent;
+      workspaceReturnAgent = null;
+      if (agent.machine === machine.id && !known && !reported.some((session) => session.id === requested)) {
+        remembered.set(agent.session.id, agent.session);
       }
     }
-    refill(list, sections);
+    agents = new Map(available ? remembered : []);
+    if (available) {
+      for (const agent of pendingWorkspaceAgents.values()) {
+        if (agent.machine === machine.id && agent.root === root) agents.set(agent.session.id, agent.session);
+      }
+      if (requested && !agents.has(requested) && (known || reported.some((session) => session.id === requested))) {
+        if (location.hash === href(requested)) history.replaceState(null, '', href());
+        requested = focusRequested = null;
+      }
+    }
+
+    const name = saved ? row?.name || id : folderName;
+    if (title.textContent !== name) title.textContent = name;
+    title.title = root ? `${name} · ${root}` : name;
+    document.title = `${name} · Gentle Shell`;
+    options.hidden = !row || machine?.host !== true;
+    options.disabled = !canRename();
+    add.hidden = !available || !root;
+    add.disabled = opening || !canAdd(machine);
+
+    const notice = saved || machine?.host === true ? catalog?.notice : null;
+    note.hidden = !notice || !available;
+    if (notice && note.textContent !== ui(notice)) note.textContent = ui(notice);
+    const loadingCatalog = saved && !confirmed && !catalog;
+    const loading = loadingCatalog || (!state.machines && !stale);
+    const message = loading ? (loadingCatalog ? 'loading_spaces' : 'loading_sessions')
+      : !available ? 'workspace_unavailable'
+        : !known ? (agents.size ? 'workspace_agents_partial' : 'workspace_agents_unavailable')
+          : !agents.size ? 'workspace_empty' : null;
+    status.hidden = !message;
+    const statusText = message ? ui(message) : '';
+    const statusDetail = !available && !loading && notice ? ui(notice) : '';
+    const statusKey = JSON.stringify([statusText, statusDetail, loading]);
+    if (statusSignature !== statusKey) {
+      statusSignature = statusKey;
+      status.className = loading ? 'loading workspace-status' : 'session-summary workspace-status';
+      status.replaceChildren();
+      append(status, [loading && icon('spin', 'spin'), statusText, statusDetail && h('small', {}, statusDetail)]);
+    }
+
+    const rows = new Map();
+    for (const session of [...agents.values()].sort((a, b) => sinceOf(b) - sinceOf(a))) {
+      const key = workspaceAgentKey(machine.id, session.id);
+      const group = stale ? 'offline' : sessionGroup({ machine, session });
+      const row = { name: label(machine.id, session), group, pending: pendingWorkspaceAgents.has(key), stopping: stopRequested.has(key) };
+      const signature = JSON.stringify([requested === session.id, row]);
+      const previous = renderedRows.get(key);
+      rows.set(key, previous?.signature === signature ? previous : { signature, node: agentRow(machine.id, { session, ...row }) });
+    }
+
+    // Menus and sheets hold the actual opener, so unrelated updates must not detach it.
+    const focused = document.activeElement;
+    const focusKey = list.contains(focused) && focused.getAttribute('data-key');
+    for (const [key, previous] of renderedRows) {
+      if (rows.get(key) !== previous) previous.node.remove();
+    }
+    let index = 0;
+    for (const { node } of rows.values()) {
+      const before = list.children[index++] || null;
+      if (node !== before) list.insertBefore(node, before);
+    }
+    list.hidden = !rows.size;
+    groupSurface.hidden = list.hidden && add.hidden;
+    renderedRows = rows;
+    if (focusKey && (document.activeElement !== focused || !focused.isConnected)) {
+      [...list.querySelectorAll('[data-key]')].find((el) => el.getAttribute('data-key') === focusKey)?.focus();
+    }
+    if (restoreFocus) focusReturn();
+    if (menu && (!menu.opener.isConnected || menu.opener.hidden || !menu.valid())) menu.close();
+    if (closing && (!closing.sheet.body.isConnected || !canStop(closing.target))) {
+      if (closing.sheet.body.isConnected) closing.sheet.close();
+      closing = null;
+    }
+  }
+
+  function agentRow(machine, { session, name, group, pending, stopping }) {
+    const target = { machine, session };
+    const conversationUrl = sessionHref(machine, session.id);
+    const descriptionId = `agent-status-${encodeURIComponent(session.id)}`;
+    return h('li', { class: 'workspace-agent-row' },
+      h('a', { class: 'workspace-agent', href: conversationUrl, 'data-key': `open:${session.id}`,
+        'aria-current': requested === session.id ? 'true' : null, 'aria-label': ui('workspace_open_agent', { name }),
+        'aria-describedby': descriptionId,
+        onclick: (event) => {
+          if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || !event.currentTarget.isConnected || !sameTarget(target)) return;
+          event.preventDefault();
+          const backHref = href(session.id);
+          workspaceReturnAgent = { backHref, machine, session: workspaceAgentSummary(agents.get(session.id)) };
+          history.replaceState(null, '', backHref);
+          history.pushState({ workspaceReturn: { conversationUrl, backHref } }, '', conversationUrl);
+          route();
+        },
+      }, h('span', { class: 'agent-tile', 'aria-hidden': 'true' }, icon('bot')),
+      h('span', { class: 'session-copy' }, h('strong', { class: 'agent-name' }, name),
+        h('span', { class: 'agent-status', id: descriptionId },
+          pending ? h('small', {}, ui('workspace_agent_pending')) : stateTag(group),
+          stopping && h('small', { role: 'status' }, ui('workspace_stop_requested')))),
+      icon('chev', 'm agent-open')),
+      menuButton('workspace_agent_actions', 'more', (opener) => showAgentMenu(opener, target), 'iconbtn', false, { name, key: session.id }));
+  }
+
+  function menuButton(name, glyph, show, className = 'iconbtn', text = false, vars) {
+    const label = ui(name, vars);
+    const control = h('button', { class: className, type: 'button', 'aria-label': label, title: label,
+      'data-key': vars ? `${name}:${vars.key}` : name, 'aria-haspopup': 'menu', 'aria-expanded': 'false',
+      onclick: () => show(control),
+      onkeydown: (event) => {
+        if (event.key !== 'ArrowDown') return;
+        event.preventDefault();
+        if (menu?.opener !== control) show(control);
+      },
+    }, icon(glyph), text && label);
+    return control;
+  }
+
+  function showMenu(opener, valid, choices) {
+    if (menu?.opener === opener) {
+      menu.close();
+      return;
+    }
+    menu?.close(false);
+    if (!opener.isConnected || opener.disabled || !valid()) return;
+    const popup = h('div', { id: 'workspace-menu', class: 'workspace-menu', role: 'menu', 'aria-label': opener.getAttribute('aria-label') });
+    const rows = choices.map(({ text, action, note, danger, glyph }) => h('button', {
+      type: 'button', role: 'menuitem', tabindex: '-1', 'aria-disabled': !action ? 'true' : null,
+      class: glyph ? 'workspace-picker-item' : danger ? 'workspace-danger' : null, onclick: () => {
+        if (!action || !popup.isConnected || !valid()) return;
+        close();
+        return action();
+      },
+    }, glyph && icon(glyph), h('span', {}, text, note && h('small', {}, note))));
+    const place = () => {
+      const anchor = opener.getBoundingClientRect();
+      const bounds = detail.getBoundingClientRect();
+      const gap = 6;
+      const left = bounds.left + gap;
+      const right = bounds.right - gap;
+      const top = bounds.top + gap;
+      const bottom = bounds.bottom - gap;
+      popup.style.maxWidth = `${Math.max(0, right - left)}px`;
+      popup.style.maxHeight = '';
+      const rect = popup.getBoundingClientRect();
+      const below = bottom - anchor.bottom - gap;
+      const above = anchor.top - top - gap;
+      const flip = rect.height > below && above > below;
+      popup.style.maxHeight = `${Math.max(0, flip ? above : below)}px`;
+      popup.style.left = `${Math.max(left, Math.min(anchor.left, right - rect.width))}px`;
+      popup.style.top = flip ? '' : `${anchor.bottom + gap}px`;
+      popup.style.bottom = flip ? `${window.innerHeight - anchor.top + gap}px` : '';
+    };
+    const outside = (event) => {
+      if (!popup.contains(event.target) && !opener.contains(event.target)) close(event.type !== 'focusin');
+    };
+    const scrolled = (event) => {
+      if (!popup.contains(event.target)) close(false);
+    };
+    function close(restore = true) {
+      popup.remove();
+      menu = null;
+      opener.setAttribute('aria-expanded', 'false');
+      opener.removeAttribute('aria-controls');
+      document.removeEventListener('pointerdown', outside);
+      document.removeEventListener('focusin', outside);
+      document.removeEventListener('scroll', scrolled, true);
+      window.removeEventListener('resize', place);
+      if (restore && opener.isConnected && !opener.disabled && !opener.hidden) opener.focus({ preventScroll: true });
+    }
+    popup.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' || event.key === 'Tab') {
+        if (event.key === 'Escape') event.preventDefault();
+        close();
+        return;
+      }
+      const at = rows.indexOf(document.activeElement);
+      const next = { ArrowDown: (at + 1) % rows.length, ArrowUp: (at + rows.length - 1) % rows.length,
+        Home: 0, End: rows.length - 1 }[event.key];
+      if (typeof next !== 'number') return;
+      event.preventDefault();
+      rows[next].focus();
+    });
+    menu = { opener, valid, close };
+    append(popup, rows);
+    detail.append(popup);
+    opener.setAttribute('aria-expanded', 'true');
+    opener.setAttribute('aria-controls', popup.getAttribute('id'));
+    document.addEventListener('pointerdown', outside);
+    document.addEventListener('focusin', outside);
+    document.addEventListener('scroll', scrolled, true);
+    window.addEventListener('resize', place);
+    place();
+    rows[0].focus();
+  }
+
+  function showPicker(opener) {
+    showMenu(opener, () => !opening && canAdd(findMachine()), [
+      { text: ui('workspace_picker_agent'), glyph: 'bot', action: addAgent },
+      { text: ui('workspace_picker_terminal'), glyph: 'square-terminal', note: ui('workspace_terminal_unavailable') },
+    ]);
+  }
+
+  async function addAgent() {
+    const machine = findMachine();
+    if (left || opening || !canAdd(machine)) return;
+    opening = true;
+    error.textContent = '';
+    draw();
+    try {
+      const data = await request('api/open', { machine: machine.id, cwd: root });
+      if (typeof data?.session !== 'string' || !data.session) throw new Error();
+      // The feed can beat this response too; don't shadow its row, nor bring back one it removed.
+      const agent = workspaceAgentKey(machine.id, data.session);
+      if (!listedAgents.has(agent)) pendingWorkspaceAgents.set(agent,
+        { machine: machine.id, root, session: { id: data.session, title: ui('workspace_new_agent'), cwd: root } });
+      if (left || findMachine()?.id !== machine.id) return;
+      history.pushState(null, '', href(data.session));
+      route();
+    } catch {
+      if (!left) error.textContent = ui('workspace_add_failed');
+    } finally {
+      opening = false;
+      if (!left) draw();
+    }
+  }
+
+  function showAgentMenu(opener, target) {
+    const identifiable = Boolean(canStop(target));
+    const canAsk = () => canStop(target) && !stopRequested.has(workspaceAgentKey(target.machine, target.session.id));
+    showMenu(opener, () => sameTarget(target) && identifiable === Boolean(canStop(target)), [
+      { text: ui('workspace_rename_agent'), action: () => renameAgent(target) },
+      { text: ui('workspace_stop_agent'), danger: true, action: canAsk() ? () => stopAgent(target, canAsk) : null },
+    ]);
+  }
+
+  function renameAgent(target) {
+    const inputLabel = ui('workspace_agent_label');
+    const input = h('input', { type: 'text', autocomplete: 'off', 'aria-label': inputLabel });
+    input.value = label(target.machine, target.session);
+    const save = h('button', { class: 'btn primary', type: 'submit' }, ui('workspace_save'));
+    const failure = h('p', { class: 'err', role: 'alert' });
+    const sheet = openSheet(ui('workspace_rename_agent'), h('form', { class: 'gform', onsubmit: submit },
+      h('p', { class: 'session-summary' }, ui('workspace_agent_label_scope')),
+      h('label', { class: 'field' }, h('span', { class: 'flabel' }, inputLabel), input), failure, save),
+      { closeLabel: ui('workspace_dismiss') });
+    input.focus();
+
+    function submit(event) {
+      event.preventDefault();
+      if (!sheet.body.isConnected || !sameTarget(target)) return;
+      const name = input.value.trim();
+      const storageKey = workspaceLabelKey(target.machine, target.session.id);
+      try {
+        if (name) globalThis.localStorage.setItem(storageKey, name);
+        else globalThis.localStorage.removeItem(storageKey);
+      } catch {
+        failure.textContent = ui('workspace_agent_label_failed');
+        return;
+      }
+      sheet.close();
+      draw();
+    }
+  }
+
+  function stopAgent(target, canAsk) {
+    if (!canAsk()) return;
+    const { machine, session } = findSession(target.machine, target.session.id);
+    const agentKey = workspaceAgentKey(target.machine, target.session.id);
+    const sheet = confirmSessionClose(machine, label(target.machine, session), async () => {
+      if (!canAsk()) return;
+      stopRequested.add(agentKey);
+      try {
+        const response = await request('api/close', { machine: target.machine, session: target.session.id });
+        if (response?.ok !== true) throw new Error();
+      } catch {
+        stopRequested.delete(agentKey);
+        throw new Error(ui('workspace_stop_failed'));
+      }
+      sheet.close();
+      if (!left) draw();
+    }, ui('workspace_dismiss'));
+    closing = { sheet, target };
+  }
+
+  function renameForm() {
+    if (!canRename()) return;
+    const inputLabel = ui('workspace_new_name');
+    const input = h('input', { type: 'text', autocomplete: 'off', 'aria-label': inputLabel });
+    input.value = id;
+    const save = h('button', { class: 'btn primary', type: 'submit' }, ui('workspace_save'));
+    const failure = h('p', { class: 'err', role: 'alert' });
+    const sheet = openSheet(ui('workspace_rename'), h('form', { class: 'gform', onsubmit: submit },
+      h('label', { class: 'field' }, h('span', { class: 'flabel' }, inputLabel), input), failure, save), { closeLabel: ui('workspace_dismiss') });
+    input.focus();
+
+    async function submit(event) {
+      event.preventDefault();
+      if (left || renaming || renameUnknown || !sheet.body.isConnected) return;
+      const row = savedRow();
+      const newName = input.value.trim();
+      if (!newName) {
+        failure.textContent = ui('workspace_rename_invalid');
+        return;
+      }
+      if (!row || !online(findMachine())) {
+        failure.textContent = ui('workspace_rename_unavailable');
+        return;
+      }
+      if (newName === row.name) {
+        sheet.close();
+        return;
+      }
+      renaming = save.disabled = input.disabled = true;
+      failure.textContent = '';
+      error.textContent = '';
+      options.disabled = true;
+      try {
+        const answer = await request('api/workspaces/rename', { name: row.name, root: row.root, newName });
+        if (answer?.ok !== true) throw new Error();
+        if (left) return;
+        const refreshed = await readWorkspaces();
+        if (left) return;
+        // The rename was confirmed; a failed read must not discard its row or deep link.
+        catalog = refreshed.notice === 'spaces_unavailable' ? {
+          ...refreshed, owner: catalog.owner,
+          workspaces: catalog.workspaces.map((known) => known === row ? { ...row, name: newName } : known),
+        } : refreshed;
+        id = newName;
+        history.replaceState(null, '', href(requested));
+        if (sheet.body.isConnected) sheet.close();
+      } catch (err) {
+        if (left) return;
+        const status = err.status;
+        const message = [400, 422].includes(status) ? 'workspace_rename_invalid'
+          : status === 409 ? 'workspace_rename_conflict'
+            : ownCatalogFailed(err) ? 'workspace_save_failed'
+              : [404, 405, 501, 503].includes(status) ? 'workspace_rename_unavailable' : 'workspace_rename_unknown';
+        renameUnknown = message === 'workspace_rename_unknown';
+        failure.textContent = ui(message);
+        if (!sheet.body.isConnected || renameUnknown) error.textContent = ui(message);
+      } finally {
+        renaming = false;
+        save.disabled = input.disabled = renameUnknown;
+        if (!left) draw();
+      }
+    }
+  }
+
+  draw(false);
+  // An inferred remote folder has no entries in the host's catalog.
+  const machine = findMachine();
+  if (saved || !machine || machine.host === true) readWorkspaces().then((result) => {
+    if (left) return;
+    catalog = result;
+    if (!result.notice || savedRow()) acknowledgedWorkspace = null;
+    draw();
+  });
+  return {
+    workspacePath: () => href(),
+    focusReturn,
+    restore(session) {
+      if (requested === session) return;
+      menu?.close(false);
+      if (closing?.sheet.body.isConnected) closing.sheet.close();
+      closing = null;
+      requested = focusRequested = session;
+      draw();
+    },
+    machines: () => draw(),
+    leave() {
+      left = true;
+      menu?.close(false);
+      sheetOpen?.();
+      document.title = 'Gentle Shell';
+    },
   };
-  draw();
-  const stopTick = every(30000, draw);
-  return { machines: draw, leave: stopTick };
 }
 
 // One machine of the filter, or all (`id` null).
-function filterButton(id, label, link) {
+function filterButton(id, label, link, draw) {
   return h('button', {
     class: 'fb', type: 'button', 'aria-pressed': String(state.filter === id), 'data-key': `filter-${id ?? 'all'}`,
     onclick: () => {
       state.filter = id;
-      view?.machines?.(state.machines);
+      draw();
     },
   }, h('span', { class: link === 'off' ? 'off' : '' }, link === 'on' ? h('i', { class: 'dot' }) : link === 'off' ? icon('off', 'm') : null, label));
 }
 
-// The sections after Inbox, as text tabs; Bots needs the catalog's text.
+function sectionLink(href, glyph, label, attrs, badge) {
+  return h('a', { class: 'tab', href, ...attrs }, h('span', { class: 'tab-icon' }, icon(glyph), badge),
+    h('span', { class: 'tab-label' }, label));
+}
+
+function sessionMenu(spaces) {
+  const badge = h('span', { class: 'ct', 'aria-hidden': 'true', hidden: true });
+  const inboxLabel = ui('nav_inbox');
+  const inboxLink = sectionLink('#/', 'inbox', inboxLabel, { 'aria-current': spaces ? null : 'page' }, badge);
+  const nav = h('nav', { class: 'seg session-menu', 'aria-label': ui('sections') }, inboxLink,
+    sectionLink('#/spaces', 'folder', ui('nav_spaces'), { 'aria-current': spaces ? 'page' : null }), sectionLinks(botTexts));
+  return { nav, updateBadge() {
+    const need = (state.machines || []).reduce((n, machine) =>
+      n + (machine.sessions || []).filter((session) => session.state === 'waiting').length, 0);
+    badge.hidden = need === 0;
+    badge.textContent = String(need);
+    inboxLink.setAttribute('aria-label', need ? `${inboxLabel}, ${ui(need === 1 ? 'need_one' : 'need_many', { n: need })}` : inboxLabel);
+  } };
+}
+
+// The sections after Spaces; Bots needs the catalog's text.
 export function sectionLinks(texts) {
   return [
-    texts && h('a', { class: 'tab', href: '#/all-bots' }, texts['bots.title']),
-    h('a', { class: 'tab', href: '#/machines', 'aria-label': ui('machines_label') }, ui('nav_machines')),
-    h('a', { class: 'tab', href: '#/stats', 'aria-label': ui('stats_label') }, ui('nav_stats')),
-    h('a', { class: 'tab', href: '#/settings' }, ui('nav_settings')),
+    texts && sectionLink('#/all-bots', 'agents', texts['bots.title']),
+    sectionLink('#/machines', 'server', ui('nav_machines'), { 'aria-label': ui('machines_label') }),
+    sectionLink('#/stats', 'chart', ui('nav_stats'), { 'aria-label': ui('stats_label') }),
+    sectionLink('#/settings', 'gear', ui('nav_settings')),
   ].filter(Boolean);
 }
 
-function card({ machine, session }, stale = false) {
+const INBOX_MARKS = { need: 'bell', error: 'error', working: 'spin', offline: 'off', open: 'check' };
+
+function sessionRow({ machine, session }, stale) {
   const off = machine.status === 'unreachable';
-  const group = off ? 'offline' : groupOf(session.state);
-  const title = session.title?.trim() || basename(session.cwd) || 'Untitled session';
+  const group = sessionGroup({ machine, session });
   const asleep = session.hibernated === true;
-  // Working and Asleep are no longer current when the host goes quiet.
+  // Keep the group, but neither working nor asleep is current when the host goes quiet.
   const shown = stale && (group === 'working' || asleep) ? 'offline' : group;
+  const showAsleep = asleep && shown !== 'offline';
+  const last = shown === 'offline' ? lastSeen(machine) : '';
   const line = actionLine(machine, session);
-  return h('a', { class: `card ${group}${off ? ' off' : ''}`, href: sessionHref(machine.id, session.id), 'data-key': key(machine.id, session.id) },
-    h('span', { class: 'ct' }, title),
-    !session.since || off ? null
-      : validTime(session.since) ? h('time', { class: 'tm time', datetime: new Date(session.since).toISOString() }, ago(session.since))
-        : h('span', { class: 'tm time' }, UNKNOWN_TIME),
-    h('span', { class: 'ca' }, off ? [lastSeen(machine), lastSeen(machine) ? ' · ' : '', line] : line),
-    h('span', { class: 'chips' },
-      session.cwd ? h('span', { class: 'chip', title: session.cwd }, icon('folder'), basename(session.cwd)) : null,
-      h('span', { class: 'chip mac' }, icon(osIcon(machine.os)), machine.name),
-      asleep && shown !== 'offline' ? h('span', { class: 'st' }, ui('tag_asleep')) : stateTag(shown)));
+  const age = validTime(session.since) ? ago(session.since) : null;
+  const href = sessionHref(machine.id, session.id);
+  return h('a', { class: `card session-row ${shown}${off ? ' off' : ''}`, href, 'data-key': key(machine.id, session.id) },
+    h('span', { class: `inbox-state ${shown}`, 'aria-hidden': 'true' }, icon(INBOX_MARKS[shown], shown === 'working' ? 'spin' : '')),
+    h('span', { class: 'session-copy' },
+      h('strong', { class: 'ct' }, sessionTitle(session)),
+      shown === group && h('span', { class: showAsleep ? 'st' : 'sr' }, ui(showAsleep ? 'tag_asleep' : TAGS[shown])),
+      session.cwd && h('small', { class: 'session-context', title: session.cwd }, icon('folder', 'm'), basename(session.cwd) || session.cwd),
+      h('small', { class: 'session-context' }, icon(osIcon(machine.os), 'm'), machine.name),
+      (line || last || shown !== group || (session.since && !off)) && h('span', { class: 'session-activity' },
+        shown !== group && h('small', {}, ui(TAGS[shown])),
+        last && h('small', {}, last),
+        line && h('span', { class: 'ca' }, line),
+        session.since && !off && (age
+          ? h('time', { class: 'time', datetime: new Date(session.since).toISOString() }, age === 'now' ? ui('time_now') : age)
+          : h('span', { class: 'time' }, ui('time_unknown'))))),
+    icon('chev', 'm'));
 }
 
 function stateMark(group, off) {
@@ -690,8 +1609,9 @@ function actionLine(machine, session) {
   if (session.state === 'error' && session.error) return firstLine(session.error, 160);
   const latest = state.latest.get(key(machine.id, session.id));
   if (latest) return [plainLine(latest.lead), latest.lead && latest.code ? ' ' : '', latest.code ? h('code', {}, latest.code) : ''];
-  if (session.state === 'idle' && session.restored) return 'Restored after a restart';
-  return STATE_WORDS[session.state] || session.state || '';
+  if (session.state === 'idle' && session.restored) return ui('session_restored');
+  if (session.state === 'error' && machine.status === 'unreachable') return ui('ended_error');
+  return '';
 }
 
 // ---------------------------------------------------------------------------
@@ -761,11 +1681,13 @@ function textOf(content) {
 }
 
 // A message's or tool result's images, as the desktop shows them: a PNG,
-// JPEG, WebP or GIF with its base64 data; any other kind is left out.
+// JPEG, WebP or GIF with its base64 data, or with the reference the server
+// sent a large one by instead (fetched when shown); any other kind is left out.
 function imagesOf(content) {
+  const present = (v) => typeof v === 'string' && v;
   return (Array.isArray(content) ? content : [])
-    .filter((b) => b?.type === 'image' && IMAGE_TYPES.has(b.mimeType) && typeof b.data === 'string' && b.data)
-    .map((b) => ({ mimeType: b.mimeType, data: b.data }));
+    .filter((b) => b?.type === 'image' && IMAGE_TYPES.has(b.mimeType) && (present(b.data) || present(b.ref)))
+    .map((b) => (present(b.data) ? { mimeType: b.mimeType, data: b.data } : { mimeType: b.mimeType, ref: b.ref }));
 }
 
 function blocksOf(content) {
@@ -931,7 +1853,7 @@ function toolDetail(item) {
 
 // Collapsed to one line; a tap shows the arguments and output until tapped
 // again. `expanded` holds the open calls' ids, so re-renders keep them open.
-function toolRow(item, expanded, reveal) {
+function toolRow(item, expanded, reveal, fetchImage) {
   const { name, subject, result } = toolLine(item);
   const key = item.id;
   const detail = h('div', { class: 'tool-detail', id: `tool-${key}` });
@@ -956,21 +1878,39 @@ function toolRow(item, expanded, reveal) {
     detail.hidden = !open;
     detail.replaceChildren(...(open ? toolDetail(item) : []));
   }
-  const row = h('div', { class: `tool ${item.status}` }, button, imageStrip(item.images), detail);
+  const row = h('div', { class: `tool ${item.status}` }, button, imageStrip(item.images, fetchImage), detail);
   show(expanded.has(key));
   return row;
 }
 
 // Thumbnails of a message's or a tool's images; a tap shows one full size.
-function imageStrip(images) {
+// One sent by reference is fetched with `fetchImage` once (every draw waits
+// on the same fetch) and kept on the image.
+function imageStrip(images, fetchImage) {
   if (!images?.length) return null;
   return h('ul', { class: 'shots', 'aria-label': 'Images' }, images.map((img, i) => {
-    const src = `data:${img.mimeType};base64,${img.data}`;
     const name = `Image ${i + 1}`;
+    const thumb = h('img', { alt: name });
+    const show = () => thumb.setAttribute('src', `data:${img.mimeType};base64,${img.data}`);
+    if (img.data) show();
+    else if (img.ref && fetchImage) {
+      img.fetching ??= fetchImage(img.ref).then((got) => {
+        if (typeof got?.data === 'string') img.data = got.data;
+      }, () => {});
+      img.fetching.then(() => { if (img.data) show(); });
+    }
+    // Opened while it is still fetched, the full-size image fills in once
+    // it arrives.
+    const open = () => {
+      const full = h('img', { class: 'shot-full', src: thumb.getAttribute('src') || '', alt: name });
+      if (!img.data && img.fetching) {
+        img.fetching.then(() => { if (img.data) full.setAttribute('src', `data:${img.mimeType};base64,${img.data}`); });
+      }
+      openSheet(name, full, { full: true });
+    };
     return h('li', {}, h('button', {
-      class: 'shot', type: 'button', 'aria-label': `Open image ${i + 1}`,
-      onclick: () => openSheet(name, h('img', { class: 'shot-full', src, alt: name }), { full: true }),
-    }, h('img', { src, alt: name })));
+      class: 'shot', type: 'button', 'aria-label': `Open image ${i + 1}`, onclick: open,
+    }, thumb));
   }));
 }
 
@@ -1072,7 +2012,7 @@ export function todoProgress(tasks) {
 export function renderItem(item, expanded = new Set(), ctx = {}) {
   switch (item.kind) {
     case 'user':
-      return h('div', { class: 'prompt' }, h('div', { class: 'prompt-body' }, h('span', {}, item.text), imageStrip(item.images)));
+      return h('div', { class: 'prompt' }, h('div', { class: 'prompt-body' }, h('span', {}, item.text), imageStrip(item.images, ctx.fetchImage)));
     case 'assistant': {
       const text = item.blocks.filter((b) => b.type === 'text').map((b) => b.text).join('\n\n').trim();
       if (!text && !item.error) return h('span', { hidden: true });
@@ -1085,9 +2025,9 @@ export function renderItem(item, expanded = new Set(), ctx = {}) {
         const { snap } = ctx.surfaces.get(item.surface);
         return h('div', { class: 'genui' }, surface(snap, ctx.surfaceCtx?.(snap) || {}));
       }
-      return toolRow(item, expanded, ctx.reveal);
+      return toolRow(item, expanded, ctx.reveal, ctx.fetchImage);
     case 'shell':
-      return toolRow(item, expanded, ctx.reveal);
+      return toolRow(item, expanded, ctx.reveal, ctx.fetchImage);
     case 'custom':
       return customRow(item, expanded, ctx.reveal);
     case 'notice':
@@ -1431,7 +2371,9 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
   return { c, loadSnapshot, applyRecord, answered };
 }
 
-export function conversation(machineId, sessionId) {
+export function conversation(machineId, sessionId, { backHref = '#/', backLabel = 'Back to Inbox', closeHref = backHref } = {}) {
+  const mount = screen;
+  let left = false;
   const meta = () => findSession(machineId, sessionId);
   const { c, loadSnapshot, applyRecord, answered } = transcriptModel({
     session: () => meta().session,
@@ -1440,6 +2382,9 @@ export function conversation(machineId, sessionId) {
   Object.assign(c, {
     linked: true,
     sending: false,
+    reloading: false, // `/reload` is restarting its agent
+    switching: false, // `/resume` asked for another conversation
+    replaced: null, // and the one on screen may not be the session's any more: 'waiting' for its snapshot, or 'loaded' and not drawn yet
     refusals: 0, // the host refused the stream this many times in a row
     gone: false, // and lists no such session
     asked: null, // the questions as last drawn
@@ -1455,9 +2400,14 @@ export function conversation(machineId, sessionId) {
   const rctx = {
     get surfaces() { return c.surfaces; },
     reveal,
+    fetchImage: async (ref) => (await command({ type: 'get_image', ref }))?.data,
     surfaceCtx: (snap) => ({
       ui,
-      send: (changes, summary, spec) => command({ type: 'prompt', message: eventMessage(snap, changes, summary, spec) }),
+      send: async (changes, summary, spec) => {
+        // The surface on screen may be another conversation's by now.
+        if (c.switching || c.replaced) throw new Error(ui('switching'));
+        return command({ type: 'prompt', message: eventMessage(snap, changes, summary, spec) });
+      },
       expand: (title, build) => openSheet(title, build(), { full: true }),
     }),
   };
@@ -1510,14 +2460,58 @@ export function conversation(machineId, sessionId) {
     h('div', { class: 'ft' }, attachButton, chips, more, act)), sendError, picker);
 
   const detailsButton = h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('details_label'), onclick: showDetails }, icon('more'));
-  screen.replaceChildren(
-    h('header', { class: 'convhead' }, backLink(), h('div', { class: 'tw' }, title, machineChip), detailsButton),
+  mount.replaceChildren(
+    h('header', { class: 'convhead' }, backLink(backHref, backLabel), h('div', { class: 'tw' }, title, machineChip), detailsButton),
     strip,
-    h('main', {}, tx, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
+    h('main', {},
+      tx, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
   );
   tx.append(h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading the conversation…'));
+  // Where the reader left the transcript: at its end (c.stick) or `gap` px
+  // above it, measured while it was `height` px tall.
+  let gap = 0;
+  let height = 0;
+  let seen = 0; // its content's height when gap was last measured
+  let pending = false; // gap was kept while the box was too tall to show it
+  let resizedAt = -Infinity; // when the transcript's box last changed size
+  let touchedAt = -Infinity; // when the reader last put a finger, wheel or key on it, or lifted it
+  let dragging = false; // a finger or pointer is on it right now
+  const fromEnd = () => tx.scrollHeight - tx.scrollTop - tx.clientHeight;
+  // scrollHeight is never below the box, so it is the content's height only
+  // while the content is taller. While it all fits, there is no position to
+  // measure: keep the last one.
+  const scrolls = () => tx.scrollHeight > tx.clientHeight;
+  const measure = () => {
+    pending = !scrolls();
+    if (pending) return;
+    gap = fromEnd();
+    seen = tx.scrollHeight;
+  };
+  // What was appended since the content was last measured went below the
+  // reader: lines that arrived while it all fitted were not seen.
+  const grown = () => {
+    gap += Math.max(0, tx.scrollHeight - seen);
+    seen = tx.scrollHeight;
+    // Still kept while the box is too tall to scroll back to it.
+    pending = gap > tx.scrollHeight - tx.clientHeight;
+  };
+  // New lines below the reader. If the box changed size in the same frame, or
+  // the place was kept while it all fitted, fromEnd() is not where the reader
+  // is: add what was appended instead.
   const follow = () => {
     if (c.stick) tx.scrollTop = tx.scrollHeight;
+    else if (scrolls() && (pending || tx.clientHeight !== height)) grown();
+    else if (tx.clientHeight === height) measure();
+    else pending = true;
+  };
+  // Back where the reader was after the box changed size: at the end, or as
+  // far above it as before.
+  const hold = () => {
+    height = tx.clientHeight;
+    if (!scrolls()) pending = true;
+    else if (c.stick) seen = tx.scrollHeight;
+    else grown();
+    tx.scrollTop = c.stick ? tx.scrollHeight : tx.scrollHeight - tx.clientHeight - gap;
   };
   function reveal(first, last = first) {
     const viewport = tx.getBoundingClientRect();
@@ -1527,14 +2521,64 @@ export function conversation(machineId, sessionId) {
       ? top - viewport.top : Math.max(0, bottom - viewport.bottom);
     if (!delta) return;
     tx.scrollTop += delta;
-    c.stick = tx.scrollHeight - tx.scrollTop - tx.clientHeight < 80;
+    measure();
+    c.stick = gap < 80;
   }
-  tx.addEventListener('scroll', () => {
-    c.stick = tx.scrollHeight - tx.scrollTop - tx.clientHeight < 80;
+  // A scroll the reader made moves the stick; one the resize made does not:
+  // while the keyboard slides, iOS clamps and resets the transcript's scroll
+  // (to its very start, #1338), and reading that as the reader scrolling up
+  // would stop it following its end. Such a scroll puts the transcript back.
+  // A drag that began before the resize is still the reader's, and so is the
+  // momentum after the finger lifts (touchedAt moves to the lift). A finger's
+  // drag lasts from touchstart to touchend: the browser cancels its pointer
+  // (pointercancel) as soon as the native pan takes over, with the finger still
+  // down, so pointer events only track a mouse or a pen.
+  // A mouse can leave the transcript before release. Listen in capture phase
+  // rather than capturing the pointer, which would retarget clicks on links.
+  let dragPointer = null;
+  const release = (e) => {
+    if (dragPointer === null || e.pointerId !== dragPointer) return;
+    dragPointer = null;
+    dragging = false;
+    touchedAt = Date.now();
+  };
+  document.addEventListener('pointerup', release, true);
+  document.addEventListener('pointercancel', release, true);
+  for (const name of ['touchstart', 'wheel', 'pointerdown', 'keydown', 'touchend', 'touchcancel']) {
+    const down = name === 'touchstart' || name === 'pointerdown';
+    const up = name.endsWith('end') || name.endsWith('up') || name.endsWith('cancel');
+    const pointer = name.startsWith('pointer');
+    tx.addEventListener(name, (e) => {
+      touchedAt = Date.now();
+      if (pointer && e?.pointerType === 'touch') return;
+      if (down) {
+        dragging = true;
+        dragPointer = pointer ? e.pointerId : null;
+      } else if (up) dragging = false;
+    }, { passive: true });
+  }
+  // Wait for a completed tap, not touchstart: a pan or long press is not
+  // a request to dismiss the keyboard. Leave controls and selections alone.
+  tx.addEventListener('click', (e) => {
+    if (document.activeElement !== input || e.defaultPrevented) return;
+    if (e.target.closest('a, button, input, textarea, select, label, summary, [role="button"], [contenteditable], [tabindex]')) return;
+    if (document.getSelection()?.isCollapsed === false) return;
+    input.blur();
   });
-  // A question card, the keyboard or a new line resizing the transcript.
+  tx.addEventListener('scroll', () => {
+    const noInput = !dragging && touchedAt < resizedAt;
+    const settling = Date.now() - resizedAt < 500 && noInput;
+    if (tx.clientHeight !== height || settling) return hold();
+    // A late event at the clamped top is not a new reader position.
+    if (pending && tx.scrollTop === 0 && noInput) return;
+    height = tx.clientHeight;
+    measure();
+    c.stick = gap < 80;
+  });
+  // A question card, the keyboard or the composer growing resizes the transcript.
   const resized = new ResizeObserver(() => {
-    follow();
+    resizedAt = Date.now();
+    hold();
     edge();
   });
   resized.observe(tx);
@@ -1560,7 +2604,7 @@ export function conversation(machineId, sessionId) {
 
   let frame = 0;
   function schedule() {
-    if (!frame) frame = requestAnimationFrame(flush);
+    if (!left && !frame) frame = requestAnimationFrame(flush);
   }
 
   // Consecutive tool calls are one tight group: their position says where its
@@ -1618,6 +2662,7 @@ export function conversation(machineId, sessionId) {
       }
     }
     c.dirty.clear();
+    if (c.replaced === 'loaded') c.replaced = null;
     groupTools();
     drawChrome();
   }
@@ -1677,15 +2722,20 @@ export function conversation(machineId, sessionId) {
   }
 
   function drawChrome() {
+    if (left) return;
     drawHeader();
     const { machine } = meta();
     const off = machine?.status === 'unreachable';
     const over = Boolean(c.ended) || c.gone;
     const working = isWorking() && !over;
     const waits = [...c.questions.values()].some((q) => !q.done);
-    // Working, or a question waiting: the screen says what it is about to do.
-    // Not once the session is over: the card above the composer says why.
-    strip.hidden = !working && !(waits && !over);
+    // Working, as the Inbox says it too (a subagent or a background process
+    // the agent waits on, with no turn running), or a question waiting: the
+    // screen says what it is about to do. Not once the session is over: the
+    // card above the composer says why. Nor once the host goes quiet or the
+    // machine is out of reach: the Inbox no longer says Working then.
+    const busy = working || (meta().session?.state === 'working' && !over && !off && !isStale());
+    strip.hidden = !busy && !(waits && !over);
     strip.classList.toggle('waits', waits);
     const mark = waits ? 'needs' : 'working';
     if (stripIcon.dataset.mark !== mark) {
@@ -1733,7 +2783,7 @@ export function conversation(machineId, sessionId) {
       act.dataset.mode = mode;
       act.replaceChildren(...(mode === 'stop' ? [icon('stop', 'fill')] : [icon('up')]));
     }
-    act.disabled = mode === 'send' && (blocked || c.sending);
+    act.disabled = mode === 'send' && (blocked || c.sending || c.switching || c.replaced);
     act.classList.toggle('idle', mode === 'send' && empty);
     act.setAttribute('aria-label', mode === 'stop' ? 'Stop the agent' : working ? 'Send to the running agent' : 'Send');
   }
@@ -1810,7 +2860,10 @@ export function conversation(machineId, sessionId) {
 
   async function send() {
     const text = input.value.trim();
-    if ((!text && !images.length) || c.sending || input.disabled) return;
+    if ((!text && !images.length) || c.sending || c.switching || c.replaced || input.disabled) return;
+    // Alone, as on the desktop; with anything more it is a message.
+    if (!images.length && text === '/resume') return showResume();
+    if (!images.length && text === '/reload') return reload();
     const steer = isWorking();
     c.sending = true;
     sendError.textContent = '';
@@ -1842,29 +2895,140 @@ export function conversation(machineId, sessionId) {
     drawAct();
   }
 
+  // Clear the composer of the command it ran, unless it was edited since.
+  function ran(name) {
+    if (input.value.trim() === name) input.value = '';
+    grow();
+  }
+
+  // `/reload`: the session's agent starts again as it was. Its old stream ends
+  // on the way, which is not the session's end.
+  async function reload() {
+    sendError.textContent = '';
+    if (isWorking()) {
+      sendError.textContent = ui('busy');
+      return;
+    }
+    c.sending = true;
+    c.reloading = true;
+    drawChrome();
+    try {
+      await request('api/restart', { machine: machineId, session: sessionId });
+      ran('/reload');
+      live.reopen();
+    } catch (error) {
+      sendError.textContent = ui('reload_failed', { error: error.message });
+    }
+    c.sending = false;
+    c.reloading = false;
+    drawChrome();
+  }
+
+  // `/resume`: the past conversations of the session's folder, newest first,
+  // as its Gentle Shell lists them; the one chosen replaces this one.
+  async function showResume() {
+    sendError.textContent = '';
+    const sheet = openSheet(ui('resume_title'), []);
+    const list = h('ul', { class: 'opts' });
+    const note = h('p', { class: 'loading', role: 'status' });
+    const problem = h('p', { class: 'err', role: 'alert' });
+    const older = h('button', { class: 'btn sec', type: 'button', hidden: true, onclick: () => load() }, ui('resume_older'));
+    append(sheet.body, [problem, list, note, older]);
+    // Above the list, and in view however far down the reader is.
+    const fail = (text) => {
+      problem.textContent = text;
+      problem.scrollIntoView?.({ block: 'nearest' });
+    };
+    let cursor = null;
+    const entries = [];
+    // Only a fresh snapshot shows the conversation the session has now, and
+    // nothing is sent to it before it is drawn.
+    const replaced = () => {
+      c.replaced = 'waiting';
+      live.reopen();
+    };
+
+    async function choose(entry) {
+      if (c.switching) return;
+      problem.textContent = '';
+      if (!entry.current) {
+        if (isWorking()) {
+          fail(ui('busy'));
+          return;
+        }
+        c.switching = true;
+        drawChrome();
+        try {
+          const result = await ask('switch_session', { scope: 'project', id: entry.id });
+          if (result?.cancelled) {
+            fail(ui('resume_cancelled'));
+            return;
+          }
+          if (result?.changed) {
+            expanded.clear();
+            replaced();
+          }
+        } catch (error) {
+          fail(ui('resume_failed', { error: error.message }));
+          // Not refused but unanswered: it may have switched all the same, so
+          // none of them is known to be the current one.
+          if (error.status !== 200) {
+            replaced();
+            for (const known of entries) known.current = false;
+            list.replaceChildren(...entries.map(row));
+          }
+          return;
+        } finally {
+          c.switching = false;
+          drawChrome();
+        }
+      }
+      ran('/resume');
+      drawChrome();
+      sheet.close();
+    }
+
+    const row = (entry) => h('li', {}, h('button', {
+      class: `opt compact${entry.current ? ' on' : ''}`, type: 'button', 'aria-current': entry.current ? 'true' : null,
+      onclick: () => choose(entry),
+    }, h('span', { class: 'ol' }, h('b', {}, entry.name || entry.firstMessage),
+      h('span', { class: 'd' }, [entry.current ? ui('resume_current') : '', ago(entry.modified),
+        entry.messageCount != null ? ui('resume_messages', { n: entry.messageCount }) : ''].filter(Boolean).join(' · '))),
+    entry.current ? icon('check', 'go') : null));
+
+    async function load() {
+      older.hidden = true;
+      problem.textContent = '';
+      note.hidden = false;
+      note.replaceChildren(icon('spin', 'spin'), ui('resume_loading'));
+      try {
+        const page = await ask('list_sessions', cursor ? { scope: 'project', cursor } : { scope: 'project' });
+        cursor = page?.nextCursor || null;
+        const found = page?.sessions || [];
+        entries.push(...found);
+        list.append(...found.map(row));
+        note.hidden = list.childNodes.length > 0;
+        note.replaceChildren(ui('resume_empty'));
+      } catch (error) {
+        note.hidden = true;
+        fail(ui('resume_list_failed', { error: error.message }));
+      }
+      older.hidden = !cursor;
+    }
+    await load();
+  }
+
   // -- closing
 
   function askClose() {
     const { machine, session } = meta();
     const name = session?.title?.trim() || basename(session?.cwd) || ui('this_session');
-    const error = h('p', { class: 'err', role: 'alert' });
-    const go = h('button', { class: 'btn danger', type: 'button', onclick: async () => {
-      go.disabled = true;
-      error.textContent = '';
-      try {
-        await request('api/close', { machine: machineId, session: sessionId });
-        sheet.close();
-        location.hash = '#/';
-      } catch (err) {
-        error.textContent = err.message;
-        go.disabled = false;
-      }
-    } }, ui('close_confirm'));
-    const sheet = openSheet(ui('close_title'), [
-      h('p', { class: 'msg' }, ui('close_body', { name, machine: machine?.name || ui('its_machine') })),
-      h('div', { class: 'acts' }, h('button', { class: 'btn sec', type: 'button', onclick: () => sheet.close() }, ui('cancel')), go),
-      error,
-    ]);
+    const sheet = confirmSessionClose(machine, name, async () => {
+      await request('api/close', { machine: machineId, session: sessionId });
+      if (left) return;
+      sheet.close();
+      location.hash = closeHref;
+    });
   }
 
   // The header's one quiet button: where this session is, and the way to close it.
@@ -1915,6 +3079,8 @@ export function conversation(machineId, sessionId) {
         drawThumbs();
       } }, icon('x')))));
     thumbs.hidden = !images.length;
+    // A photo is something to send: Send, not Stop, while the agent works.
+    drawAct();
   }
 
   // -- plan
@@ -2280,6 +3446,7 @@ export function conversation(machineId, sessionId) {
     `api/session?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}`,
     {
       snapshot(snap) {
+        if (c.replaced) c.replaced = 'loaded';
         loadSnapshot(snap);
         schedule();
         refreshAll();
@@ -2296,8 +3463,11 @@ export function conversation(machineId, sessionId) {
         drawChrome();
       },
       ended(data) {
+        // The browser reconnects by itself if the restart then fails.
+        if (c.reloading) return;
         c.ended = data?.reason || true;
         c.working = false;
+        c.replaced = null;
         live.close();
         c.linked = true;
         showBanner();
@@ -2327,6 +3497,7 @@ export function conversation(machineId, sessionId) {
     if (session || (machine && machine.status !== 'connected')) return;
     live.close();
     c.linked = true;
+    c.replaced = null;
     showBanner();
     if (c.loaded) {
       c.ended = true;
@@ -2336,7 +3507,7 @@ export function conversation(machineId, sessionId) {
         h('span', { class: 'tile' }, icon('inbox')),
         h('h2', {}, 'This session isn’t there'),
         h('p', {}, `It ended, or it was closed on ${machine?.name || 'its machine'}.`),
-        h('a', { class: 'btn', href: '#/' }, icon('back'), 'Back to Inbox')));
+        h('a', { class: 'btn', href: backHref }, icon('back'), backLabel)));
     }
     drawChrome();
   }
@@ -2356,11 +3527,14 @@ export function conversation(machineId, sessionId) {
     revive: () => live.revive(),
     streamDown: () => !c.linked,
     leave() {
+      left = true;
       live.close();
       stopTick();
       stopPoll();
       sheetOpen?.();
       resized.disconnect();
+      document.removeEventListener('pointerup', release, true);
+      document.removeEventListener('pointercancel', release, true);
       cancelAnimationFrame(frame);
       document.title = 'Gentle Shell';
     },
@@ -2468,18 +3642,6 @@ function machinesScreen() {
     }
     pick.opening = false;
     drawFoot();
-  }
-
-  function radioKeys(event) {
-    const radios = [...machineList.querySelectorAll('[role=radio]:not(:disabled)')];
-    const at = radios.indexOf(document.activeElement);
-    if (at < 0) return;
-    const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[event.key];
-    if (!step) return;
-    event.preventDefault();
-    const next = radios[(at + step + radios.length) % radios.length];
-    next.focus();
-    next.click();
   }
 
   function drawMachines() {
@@ -3675,14 +4837,65 @@ function statsScreen() {
 }
 
 // ---------------------------------------------------------------------------
-// Settings: the host and its machines; notifications come later
+// Settings: the host and its machines, this phone's theme and notifications
 
-function settingsScreen() {
+// The sheet that makes or edits this phone's one custom theme, shown live on
+// the page. Whatever closes it, the page goes back to the theme applied.
+function themeEditor(onClose) {
+  const look = globalThis.gentleTheme;
+  const existing = look.custom();
+  const shown = getComputedStyle(document.documentElement);
+  const vars = existing ? { ...existing.vars }
+    : Object.fromEntries(look.roles.map((role) => [role, shown.getPropertyValue(`--${role}`).trim().toLowerCase()]));
+  const name = h('input', { type: 'text', autocomplete: 'off' });
+  name.value = existing?.name ?? '';
+  // Light as gentle-core tells it (`luminance`, crates/core/src/theme.rs).
+  const light = () => {
+    const [r, g, b] = [1, 3, 5].map((at) => parseInt(vars.bg.slice(at, at + 2), 16) / 255);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.5;
+  };
+  const theme = () => ({ name: name.value.trim() || ui('theme_unnamed'), light: light(), vars: { ...vars } });
+  const color = (role) => {
+    const input = h('input', { type: 'color', oninput: () => {
+      vars[role] = input.value;
+      look.preview(theme());
+    } });
+    input.value = vars[role];
+    return h('label', { class: 'field' }, h('span', { class: 'flabel' }, ui(`theme_color_${role}`)), input);
+  };
+  function save() {
+    const made = theme();
+    look.setCustom(made);
+    look.choose('custom', made);
+    sheet.close();
+  }
+  function remove() {
+    look.setCustom(null);
+    if (look.choice()?.kind === 'custom') look.choose(null);
+    sheet.close();
+  }
+  const sheet = openSheet(ui(existing ? 'theme_edit' : 'theme_make'), h('div', { class: 'gform' },
+    h('label', { class: 'field' }, h('span', { class: 'flabel' }, ui('theme_name')), name),
+    h('div', { class: 'theme-colors' }, look.roles.map(color)),
+    existing ? h('button', { class: 'btn warn', type: 'button', onclick: remove }, ui('theme_delete')) : null), {
+    footer: h('div', { class: 'foot' }, h('div', { class: 'acts' },
+      h('button', { class: 'btn sec', type: 'button', onclick: () => sheet.close() }, ui('theme_cancel')),
+      h('button', { class: 'btn primary', type: 'button', onclick: save }, ui('theme_save')))),
+    onClose() {
+      look.preview(null);
+      onClose();
+    },
+  });
+  look.preview(theme());
+  return sheet;
+}
+
+export function settingsScreen() {
   const body = h('div', { class: 'scroll split' });
   screen.replaceChildren(navbar('Settings'), h('main', {}, body));
   const draw = () => {
     if (!state.machines) {
-      refill(body, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading…'));
+      refill(body, [h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading…'), lookSection()]);
       return;
     }
     const row = (machine) => {
@@ -3700,9 +4913,104 @@ function settingsScreen() {
           ? state.machines.map(row)
           : h('p', { class: 'hint' }, 'No machines yet. Add them in Gentle Shell on a computer: Settings › Remote access.')),
         hostMachine() ? h('p', { class: 'hint' }, ui('host_note', { host: hostMachine().name })) : null),
+      lookSection(),
       h('div', {}, h('h2', { class: 'label eyebrow' }, 'Notifications'), notes),
     ]);
   };
+  // This phone's theme: the host's, another machine's, one of the presets the
+  // host answers, or the reader's own. An older shell still cached has no `gentleTheme`.
+  const look = globalThis.gentleTheme;
+  const looks = h('div', { class: 'looks' });
+  const lookSection = () => (look ? h('div', {}, h('h2', { class: 'label eyebrow', id: 'theme-of' }, ui('theme')), looks) : null);
+  const presets = { list: null, animated: [], error: '' };
+  const worn = { list: null, error: '' }; // each machine's `{id, name, theme}`
+  let editor = null;
+  async function readPresets() {
+    try {
+      const { themes, animated = [] } = await request('api/themes');
+      [presets.list, presets.animated] = [themes, animated].map((list) => list.map(look.clean).filter(Boolean));
+    } catch (error) {
+      presets.error = error.message;
+    }
+    drawLooks();
+  }
+  let asking = 0; // the last request; an answer to any other comes too late
+  async function readWorn() {
+    const asked = ++asking;
+    try {
+      const { machines } = await request('api/machine-themes');
+      if (asked !== asking) return;
+      worn.list = machines.map(({ id, name, theme }) => ({ id, name, theme: look.clean(theme) })).filter((m) => m.theme);
+      worn.error = '';
+      // The one followed, as it is now.
+      const followed = worn.list.find((m) => m.id === look.choice()?.id);
+      if (followed) look.choose('machine', followed.theme, followed);
+    } catch (error) {
+      if (asked !== asking) return;
+      worn.error = error.message;
+    }
+    drawLooks();
+  }
+  const connected = () => new Set((state.machines || []).filter((m) => m.status === 'connected').map((m) => m.id));
+  let answering = connected();
+  function machineRows(choice, row) {
+    const away = (id) => (state.machines && state.machines.find((m) => m.id === id)?.status !== 'connected')
+      || Boolean(worn.list && !worn.list.some((m) => m.id === id));
+    const followed = choice?.kind === 'machine' ? { id: choice.id, name: choice.machine, theme: choice } : null;
+    const list = (worn.list || []).filter((m) => m.id === followed?.id || !away(m.id)).map((m) => (m.id === followed?.id ? followed : m));
+    // The one followed stays listed while it can't be asked.
+    if (followed && !list.includes(followed)) list.push(followed);
+    return list.map((m) => row('machine', m.theme, ui('theme_machine', { machine: m.name }),
+      ui(away(m.id) ? 'theme_machine_away' : 'theme_host_named', { theme: m.theme.name }), m));
+  }
+  function drawLooks() {
+    // The editor gives the focus back to its button here, and draws on closing.
+    if (editor) return;
+    const choice = look.choice();
+    const host = look.host();
+    const custom = look.custom();
+    const list = [...(presets.list || [])];
+    const animated = [...presets.animated];
+    // The one applied stays listed when the host can't be read.
+    if (choice?.kind === 'preset' && ![...list, ...animated].some((theme) => theme.name === choice.name)) (choice.scene ? animated : list).push(choice);
+    const row = (kind, theme, name, note, machine) => {
+      const checked = kind === (choice?.kind ?? null) && (kind !== 'preset' || theme.name === choice.name) && machine?.id === choice?.id;
+      return h('li', {}, h('button', {
+        class: 'opt', type: 'button', role: 'radio', 'aria-checked': String(checked), tabindex: checked ? '0' : '-1', 'data-key': `theme-${kind}-${machine?.id ?? (kind === 'preset' ? name : '')}`,
+        onclick: () => {
+          look.choose(kind, theme, machine);
+          drawLooks();
+        },
+      },
+      theme
+        ? h('span', { class: 'oi swatch', 'aria-hidden': 'true', style: `background:${theme.vars.bg}` },
+          h('span', { style: `background:${theme.vars.petal}` }), h('span', { style: `background:${theme.vars.fg}` }))
+        : h('span', { class: 'oi' }, icon('desk')),
+      h('span', { class: 'ol' }, h('b', {}, name), note ? h('span', {}, note) : null),
+      h('span', { class: 'radio' })));
+    };
+    const hostNote = !host ? ui('theme_host_hint') : ui(host.app === false ? 'theme_host_no_app' : 'theme_host_named', { theme: host.name });
+    const failed = presets.error || worn.error;
+    refill(looks, [
+      h('ul', { class: 'opts', role: 'radiogroup', 'aria-labelledby': 'theme-of', onkeydown: radioKeys },
+        row(null, host, ui('theme_host'), hostNote),
+        machineRows(choice, row),
+        list.map((theme) => row('preset', theme, theme.name)),
+        custom ? row('custom', custom, custom.name, ui('theme_custom_hint')) : null,
+        animated.length ? h('li', { role: 'group', 'aria-labelledby': 'theme-animated' },
+          h('h3', { class: 'label eyebrow', id: 'theme-animated' }, ui('theme_animated')),
+          h('ul', { class: 'opts' }, animated.map((theme) => row('preset', theme, theme.name)))) : null),
+      failed ? h('p', { class: 'err', role: 'alert' }, ui('theme_failed', { error: failed }))
+        : presets.list && worn.list ? null : h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('theme_loading')),
+      h('button', { class: 'btn sec small', type: 'button', 'data-key': 'theme-edit', onclick: () => {
+        editor = themeEditor(() => {
+          editor = null;
+          drawLooks();
+        });
+      } }, ui(custom ? 'theme_edit' : 'theme_make')),
+      h('p', { class: 'hint' }, ui('theme_note')),
+    ]);
+  }
   // Notifications on this phone: the host pushes a session's title and
   // state when it needs you, stops with an error or finishes.
   const notes = h('div', { class: 'sgroup' });
@@ -3754,7 +5062,28 @@ function settingsScreen() {
   }
   draw();
   readPush();
-  return { machines: draw };
+  if (look) {
+    drawLooks();
+    readPresets();
+    readWorn();
+    look.refreshed = drawLooks;
+  }
+  return {
+    machines() {
+      draw();
+      if (!look) return;
+      drawLooks();
+      // One that connects now has its theme to say.
+      const before = answering;
+      answering = connected();
+      if ([...answering].some((id) => !before.has(id))) readWorn();
+    },
+    leave() {
+      asking++;
+      if (look) look.refreshed = null;
+      editor?.close();
+    },
+  };
 }
 
 // The base64url `key` as the bytes `subscribe` takes.
@@ -3812,15 +5141,141 @@ async function pushTest() {
   return 'The push service took it: it should arrive in a few seconds.';
 }
 
+// iOS ignores interactive-widget=resizes-content. Fit the page, including its
+// sheets, to the visible area without mistaking pinch zoom for a keyboard.
+//
+// Elsewhere the keyboard is a visual viewport much shorter than the tallest
+// one seen at this width. A Home Screen app on iOS shrinks the whole layout
+// with the keyboard (innerHeight too), so iOS compares with the page's height
+// while nothing editable has focus, kept per width (one per orientation).
+// After a rotation WebKit can report the keyboard as just its accessory bar
+// (852 -> 784 on an iPhone 15 Pro while the keyboard covers ~396 px) until
+// the app is relaunched. An iPhone Home Screen app then reuses the visible
+// height it really measured at this width, remembered across launches. A
+// hardware keyboard's bar after a rotation looks the same and is fitted too.
+const KEYBOARD_KEY = 'gentle-shell.keyboard';
+export function fitKeyboard(win = globalThis.window) {
+  const vv = win?.visualViewport;
+  if (!vv) return;
+  const doc = win.document;
+  const root = doc.documentElement;
+  // WebKit exposes standalone as a boolean in both Safari and Home Screen apps.
+  const ios = typeof win.navigator?.standalone === 'boolean';
+  const home = ios && win.navigator.standalone;
+  const phone = home && /iPhone/.test(win.navigator.userAgent ?? '');
+  if (home) root.classList.toggle('ios-home', true);
+  let width = win.innerWidth;
+  let tallest = 0;
+  let rotated = false;
+  let fitted = false; // the last fit was above a keyboard
+  // Tapping a button takes the focus from the field before iOS delivers the
+  // click: dropping the layout then moves the button from under the finger,
+  // and the tap only closes the keyboard. Keep the fit until the click lands.
+  let holding = 0;
+  const HOLD_MS = 250;
+  const full = new Map(); // width -> the page's height with nothing editable focused
+  let saved = {}; // width -> { full, height } of a keyboard really measured
+  if (phone) {
+    try {
+      saved = JSON.parse(win.localStorage?.getItem(KEYBOARD_KEY) ?? '{}') ?? {};
+    } catch {
+      saved = {};
+    }
+  }
+  const remember = (entry) => {
+    if (saved[width]?.full === entry.full && saved[width]?.height === entry.height) return;
+    saved = { ...saved, [width]: entry };
+    try {
+      win.localStorage?.setItem(KEYBOARD_KEY, JSON.stringify(saved));
+    } catch {
+      // Storage refused (private mode): remembered for this launch only.
+    }
+  };
+  const fit = (event) => {
+    if (vv.scale && Math.abs(vv.scale - 1) > 0.01) return;
+    if (win.innerWidth !== width) {
+      width = win.innerWidth;
+      tallest = 0;
+    }
+    const field = doc.activeElement;
+    const editing = field?.isContentEditable || (!field?.readOnly &&
+      (field?.tagName === 'TEXTAREA' || (field?.tagName === 'INPUT' &&
+        !/^(button|checkbox|radio|range|file|submit|reset|color|date|time)$/.test(field.type))));
+    if (editing && holding) {
+      win.clearTimeout(holding);
+      holding = 0;
+    }
+    if (!editing && fitted && event?.type === 'focusout' && !holding && win.setTimeout) {
+      holding = win.setTimeout(() => {
+        holding = 0;
+        fit();
+      }, HOLD_MS);
+    }
+    let height = 0;
+    if (!ios) {
+      tallest = Math.max(tallest, vv.height);
+      // During zoom-out a stale, oversized viewport can arrive at scale 1.
+      if (win.innerHeight) tallest = Math.min(tallest, win.innerHeight);
+      if (tallest - vv.height > 150) height = vv.height;
+    } else if (!editing) {
+      // innerHeight, which pinch zoom never changes. Not while the keyboard is
+      // still up (focus passing between fields goes through the body), when a
+      // Home Screen app's innerHeight reads the shrunken page.
+      // Only ever taller: at a given width that page never shrinks, but a
+      // turn can report a half-updated one (393 wide and 393 tall).
+      if (win.innerHeight && !fitted) full.set(width, Math.max(full.get(width) ?? 0, win.innerHeight));
+    } else {
+      // Rotated with the keyboard open, or hidden by an iPad's keyboard key
+      // with the field still focused, the page may never have been seen
+      // unfocused at this width: its own height is the floor (an iPad's page
+      // keeps it with the keyboard up).
+      const page = Math.max(full.get(width) ?? 0, win.innerHeight || 0);
+      const drop = page - vv.height;
+      const entry = saved[width];
+      if (drop > 150) {
+        height = vv.height;
+        // Once rotated, WebKit's numbers can be off by a bar until relaunch:
+        // only learn from before, and never fit taller than that.
+        if (phone && !rotated) remember({ full: page, height });
+        else if (phone && entry?.full === page) height = Math.min(height, entry.height);
+      } else if (phone && rotated && drop >= 44 && entry?.full === page &&
+                 entry.height < vv.height && Math.abs(vv.height - win.innerHeight) < 1) {
+        height = entry.height;
+      }
+    }
+    if (!(holding && !editing)) {
+      fitted = height > 0;
+      root.classList.toggle('keyboard', fitted);
+      if (height) root.style.setProperty('--vvh', `${height}px`);
+      else root.style.removeProperty('--vvh');
+    }
+    // The page itself never scrolls: only the lists inside it do. iOS still
+    // scrolls it to show a focused field, sometimes after the keyboard settled.
+    if (win.scrollY || vv.offsetTop) win.scrollTo(0, 0);
+  };
+  vv.addEventListener('resize', fit);
+  vv.addEventListener('scroll', fit);
+  if (ios) {
+    for (const name of ['focusin', 'focusout', 'visibilitychange']) doc.addEventListener(name, fit);
+    for (const name of ['pageshow', 'resize', 'scroll']) win.addEventListener(name, fit);
+    win.addEventListener('orientationchange', () => {
+      rotated = true;
+      fit();
+    });
+  }
+  fit();
+}
+
 // ---------------------------------------------------------------------------
 
 function boot() {
+  fitKeyboard();
   events = openEvents();
   for (const name of ['online', 'focus']) window.addEventListener(name, reviveAll);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') reviveAll();
   });
-  window.addEventListener('hashchange', route);
+  window.addEventListener('hashchange', () => route());
   route();
   if ('serviceWorker' in navigator && window.isSecureContext) {
     navigator.serviceWorker.register('sw.js').catch(() => {});

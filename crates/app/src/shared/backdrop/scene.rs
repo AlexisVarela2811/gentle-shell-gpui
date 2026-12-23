@@ -18,7 +18,7 @@ const KIT: &str = include_str!("kit.js");
 /// Numbers per drawing command in a frame (`op` and up to 9 arguments).
 pub const STRIDE: usize = 10;
 /// How long one frame of the scene may compute.
-const FRAME_BUDGET: Duration = Duration::from_millis(250);
+const FRAME_BUDGET: Duration = Duration::from_millis(500);
 /// Memory for the whole JS runtime.
 const MEMORY_LIMIT: usize = 64 << 20;
 /// The most shapes a frame keeps; the rest aren't drawn. The window paints
@@ -31,7 +31,7 @@ const MAX_POINTS: usize = 1 << 17;
 /// The longest a frame shows. A scene that costs more than its share of the
 /// CPU draws less often instead, down to this: even a frame at the
 /// `FRAME_BUDGET` then takes at most an eighth of a core.
-const SLOWEST: Duration = Duration::from_secs(2);
+const SLOWEST: Duration = Duration::from_secs(4);
 /// How long before a frame is due its turn starts: the display shows a
 /// frame at its next refresh, so asking a little early lands on the refresh
 /// that is due instead of the one after it. At most a sixteenth of the
@@ -256,6 +256,15 @@ pub(super) fn pace(cost: Duration, limit: Pace) -> Duration {
         .clamp(limit.period, SLOWEST.max(limit.period))
 }
 
+/// Scene time one frame advances from a real step of `elapsed`, after a
+/// frame paced `interval` apart: capped at that interval (plus its slack) so
+/// a slow scene keeps time, and never below a 250 ms minimum cap so a stall
+/// on a fast scene can't jump the scene far.
+fn scene_step(interval: Duration, elapsed: Duration) -> Duration {
+    const MIN_CAP: Duration = Duration::from_millis(250);
+    elapsed.min(MIN_CAP.max(interval + slack(interval)))
+}
+
 /// A running scene. Dropping it ends its thread.
 pub struct Scene {
     shared: Arc<Shared>,
@@ -285,6 +294,10 @@ pub struct Setup {
     /// The Blur slider (0–1): the effects work on the picture blurred as
     /// the window shows it.
     pub blur: f32,
+    /// The time of the picture under the scene, when the GPU draws it
+    /// ([`super::runner`]): the scene goes by it, so what it draws on the
+    /// picture stays on it.
+    pub clock: Option<Arc<super::runner::Clock>>,
 }
 
 impl Scene {
@@ -312,13 +325,13 @@ impl Scene {
             .spawn(move || {
                 let theme = setup.theme.clone();
                 if let Err(err) = run(&worker, setup, &tell) {
-                    super::report(&theme, Some(err));
+                    super::report(&theme, super::Part::Scene, Some(err));
                 }
             });
         let thread = match spawned {
             Ok(handle) => Some(handle.thread().clone()),
             Err(err) => {
-                super::report(&theme, Some(err.to_string()));
+                super::report(&theme, super::Part::Scene, Some(err.to_string()));
                 None
             }
         };
@@ -619,6 +632,8 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
     let mut last = Instant::now();
     let mut failures = 0;
     let mut drawn: Option<(f32, f32)> = None;
+    // The last frame was drawn for a moment yet to come.
+    let mut ahead = false;
     // A running average of what a frame costs.
     let mut cost = Duration::ZERO;
     while !shared.stop.load(Ordering::Relaxed) {
@@ -627,7 +642,8 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
         let started = Instant::now();
         let size = shared.size();
         let moving = shared.moving.load(Ordering::Relaxed);
-        let elapsed = last.elapsed().min(Duration::from_millis(250));
+        let previous = Duration::from_micros(shared.interval.load(Ordering::Relaxed));
+        let elapsed = scene_step(previous, last.elapsed());
         last = Instant::now();
         let app_changed = shared.app_changed.swap(false, Ordering::Relaxed);
         if app_changed {
@@ -635,8 +651,10 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
         }
         // Held still: draw once per size, then rest until the window changes
         // the size, the motion or the conversation, or stops the scene (each
-        // wakes this thread; the check runs again after any wake).
-        if size.0 < 1. || size.1 < 1. || (!moving && !app_changed && drawn == Some(size)) {
+        // wakes this thread; the check runs again after any wake). A frame
+        // drawn ahead of the picture is drawn again where it stopped.
+        let done = !moving && !app_changed && !ahead && drawn == Some(size);
+        if size.0 < 1. || size.1 < 1. || done {
             std::thread::park();
             // Scene time doesn't run while it rests.
             last = Instant::now();
@@ -648,6 +666,20 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
             // A still scene shows a moment into it, not its empty start.
             time = 20.;
         }
+        let mut early = false;
+        if let Some(clock) = &setup.clock {
+            // The window shows the picture as it is, and this a frame and a
+            // half behind when it moves between frames ([`Scene::tweened`]):
+            // it is drawn for when it will be seen.
+            let tween = shared.tween.lock().unwrap().is_some();
+            early = moving && shared.latest.lock().unwrap().ticking(tween);
+            let behind = if early {
+                previous * 3 / 2
+            } else {
+                Duration::ZERO
+            };
+            time = clock.now() + behind.as_secs_f64() * f64::from(setup.speed);
+        }
         let image = setup.image.map(|(natural, camera)| {
             super::model::image_rect(size, natural, camera.as_ref(), time)
         });
@@ -655,9 +687,10 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
             Ok((commands, points)) => {
                 failures = 0;
                 if drawn.is_none() {
-                    super::report(&setup.theme, None);
+                    super::report(&setup.theme, super::Part::Scene, None);
                 }
                 drawn = Some(size);
+                ahead = early;
                 // Effects render no finer than the window shows the picture.
                 let shown = match (image, setup.image) {
                     (Some(rect), Some(((natural, _), _))) => rect[2] / natural,
@@ -1086,6 +1119,37 @@ mod tests {
     }
 
     #[test]
+    fn scene_time_advances_with_the_previous_interval_and_caps_a_stall() {
+        // A scene paced `SLOWEST` apart advances its scene time by the whole
+        // interval, not by a fixed 250 ms cap.
+        assert_eq!(scene_step(SLOWEST, SLOWEST), SLOWEST);
+        // A stall much longer than the interval still advances only about one
+        // interval, not the whole stall.
+        let stalled = scene_step(SLOWEST, Duration::from_secs(30));
+        assert!(
+            stalled >= SLOWEST && stalled <= SLOWEST + slack(SLOWEST),
+            "{stalled:?}"
+        );
+        // A fast scene keeps the 250 ms cap against a stall.
+        assert_eq!(
+            scene_step(Duration::from_millis(17), Duration::from_secs(1)),
+            Duration::from_millis(250)
+        );
+    }
+
+    #[test]
+    fn a_half_second_frame_keeps_the_one_eighth_cpu_limit() {
+        let limit = Pace {
+            period: Duration::from_secs_f64(1. / 12.),
+            share: 0.125,
+        };
+        assert_eq!(
+            pace(Duration::from_millis(500), limit),
+            Duration::from_secs(4)
+        );
+    }
+
+    #[test]
     fn a_frame_keeps_at_most_the_shape_and_point_limits() {
         let shapes = "SCENES.x = { draw(g) { for (let i = 0; i < 50000; i++) g.rect(i % 900, i % 700, 2, 2, '#fff'); } }";
         let engine = Engine::new(shapes, COLORS, 22.).unwrap();
@@ -1290,6 +1354,7 @@ mod tests {
                 image: None,
                 effects: None,
                 blur: 0.,
+                clock: None,
             },
             limit,
         )

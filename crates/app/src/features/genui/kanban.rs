@@ -685,6 +685,7 @@ impl PanelView {
         let column_h = geometry.height - PAD * 2.;
         let starts_tip = language::text(cx, "genui.kanban.starts_tip");
         let add_card_label = language::text(cx, "genui.kanban.add_card");
+        let add_card_to = language::text(cx, "genui.kanban.add_card_to");
         for (column, &(x, _)) in shown.columns.iter().zip(&geometry.columns) {
             let count = shown.ids(&column.id).len();
             let over = column.limit.is_some_and(|l| count > l as usize);
@@ -758,10 +759,13 @@ impl PanelView {
                             .text_color(ui::faint())
                             .hover(|d| d.text_color(ui::muted()))
                             .child(Icon::new(IconName::Plus).xsmall())
+                            .role(Role::Button)
+                            .aria_label(add_card_to.replace("{}", &column.label))
                             .child(add_card_label.clone())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.start_add_card(Some(column_id.clone()), window, cx)
-                            })),
+                            }))
+                            .test_support(),
                     ),
             );
         }
@@ -857,6 +861,7 @@ impl PanelView {
             .h(rems(height / 16.))
             .p(rems(CARD_PAD / 16.))
             .gap(rems(4. / 16.))
+            .overflow_hidden()
             .rounded_lg()
             .bg(ui::surface())
             .border_1()
@@ -895,14 +900,21 @@ impl PanelView {
                     d.child(
                         h_flex()
                             .mt(rems(2. / 16.))
+                            .w_full()
                             .gap_1()
                             .min_w_0()
-                            .children(card.tags.iter().take(3).map(|t| {
-                                ui::chip(t.clone(), ui::provider_color(t)).flex_shrink_0()
+                            .overflow_hidden()
+                            .children(card.tags.iter().take(3).enumerate().map(|(i, t)| {
+                                let selector = format!("genui-card-tag-{}-{i}", card.id);
+                                ui::chip(t.clone(), ui::provider_color(t))
+                                    .debug_selector(move || selector)
+                                    .min_w_0()
+                                    .truncate()
                             }))
                             .when(card.tags.len() > 3, |d| {
                                 d.child(
                                     div()
+                                        .flex_shrink_0()
                                         .text_size(rems(10.5 / 16.))
                                         .text_color(ui::faint())
                                         .child(format!("+{}", card.tags.len() - 3)),
@@ -973,6 +985,7 @@ impl PanelView {
             (None, None) => (language::text(cx, "genui.kanban.not_started"), ui::faint()),
         };
         let selector = format!("genui-card-agent-{}", card.id);
+        let name_selector = format!("genui-card-agent-name-{}", card.id);
         h_flex()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector)
@@ -981,7 +994,14 @@ impl PanelView {
             .text_size(rems(11. / 16.))
             .text_color(color)
             .child(Icon::new(IconName::Bot).xsmall())
-            .child(div().flex_shrink_0().text_color(ui::muted()).child(name))
+            .child(
+                div()
+                    .debug_selector(move || name_selector)
+                    .min_w_0()
+                    .truncate()
+                    .text_color(ui::muted())
+                    .child(name),
+            )
             .child(div().min_w_0().truncate().child(text))
     }
 

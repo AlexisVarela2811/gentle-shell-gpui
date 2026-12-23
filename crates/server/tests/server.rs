@@ -18,11 +18,14 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// success, `get_messages` with one message ("hello", or `$GENTLE_UI_MODE`
 /// when set, with ` prompt=<file>` when started with
 /// `--append-system-prompt <file>`, or "resumed <file>" when started with
-/// `--session <file>`), `get_state` naming its conversation file
+/// `--session <file>`, or a 300 KB image when its folder holds `big-image`),
+/// `get_state` naming its conversation file
 /// `conversation.jsonl` in its folder, `ask` with a confirm dialog whose id
 /// is the command's `tag`, `run` and `settle` with a run's start and end,
 /// `say` with the user's prompt "Fix the titles", `name` with the session
-/// named "Auth fixes", `crash` by exiting with 3, `job` with a background job
+/// named "Auth fixes", `crash` by exiting with 3, `crash-with-stderr` by
+/// writing two stderr lines and exiting with 3, `warn` by writing two stderr
+/// lines, `job` with a background job
 /// that runs and `jobend` with that job done, `latestart` with an
 /// `agent_start` a second after it was written, `held-turn` answering at
 /// once and starting only when told, `slow-turn` answering after three
@@ -60,8 +63,41 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   tag=$(printf '%s' "$line" | sed -n 's/.*"tag":"\([^"]*\)".*/\1/p')
   data='{}'
+  command=x
   case "$line" in
-    *'"type":"get_messages"'*) data="{\"messages\":[{\"role\":\"user\",\"content\":\"$message\"}]}" ;;
+    *'"type":"get_messages"'*)
+      command=get_messages
+      if [ -f pages ]; then
+        printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":' "$id"
+        cat pages
+        printf '}}\n'
+        continue
+      fi
+      if [ -f oversized ]; then
+        printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":[{"role":"user","content":"' "$id"
+        cat oversized
+        printf '"},{"role":"user","content":"recent"}]}}\n'
+        continue
+      fi
+      if [ -f big-image ]; then
+        big=$(head -c 300000 /dev/zero | tr '\0' A)
+        data="{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"$big\"}]}]}"
+      else
+        data="{\"messages\":[{\"role\":\"user\",\"content\":\"$message\"}]}"
+      fi ;;
+    *'"type":"large-event"'*)
+      printf '{"type":"message_update","content":"'
+      cat oversized
+      printf '"}\n' ;;
+    *'"type":"large-ask"'*)
+      printf '{"type":"extension_ui_request","id":"%s","method":"confirm","title":"Go?","message":"' "$tag"
+      cat oversized
+      printf '"}\n' ;;
+    *'"type":"large-reply"'*)
+      printf '{"type":"response","id":"%s","command":"large-reply","success":true,"data":"' "$id"
+      cat oversized
+      printf '"}\n'
+      continue ;;
     *'"type":"no-state"'*) [ -d "$GENTLE_SHELL_SERVER_DIR" ] && : > "$GENTLE_SHELL_SERVER_DIR/no-state" ;;
     *'"type":"slow-state"'*) [ -d "$GENTLE_SHELL_SERVER_DIR" ] && : > "$GENTLE_SHELL_SERVER_DIR/slow-state" ;;
     *'"type":"get_state"'*)
@@ -129,6 +165,11 @@ while IFS= read -r line; do
       printf '{"type":"response","id":"%s","command":"x","success":false,"error":"no"}\n' "$id"; continue ;;
     *'"type":"job"'*) printf '{"type":"tool_execution_end","result":{"details":{"gentleJobs":{"jobId":"j1","status":"running"}}}}\n' ;;
     *'"type":"subagent"'*) printf '{"type":"tool_execution_end","result":{"details":{"gentleAgents":{"taskId":"a1","status":"running"}}}}\n' ;;
+    *'"type":"agentsays"'*) printf '{"type":"message_end","message":{"role":"custom","details":{"gentleAgents":{"taskId":"a1","kind":"query"}}}}\n' ;;
+    *'"type":"agentcancel"'*) printf '%s\n' '{"type":"tool_execution_start","toolCallId":"c1","toolName":"subagent_cancel","args":{"task_id":"a1"}}' '{"type":"tool_execution_end","toolCallId":"c1","toolName":"subagent_cancel","result":{"details":{}},"isError":false}' ;;
+    *'"type":"agentkept"'*) printf '%s\n' '{"type":"tool_execution_start","toolCallId":"c2","toolName":"subagent_cancel","args":{"task_id":"a1"}}' '{"type":"tool_execution_end","toolCallId":"c2","toolName":"subagent_cancel","result":{"details":{}},"isError":true}' ;;
+    *'"type":"agentstopped"'*) printf '{"type":"extension_ui_request","id":"e","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"schema\\":\\"gentle-shell.desktop-rpc/v1\\",\\"kind\\":\\"event\\",\\"seq\\":1,\\"event\\":\\"agents_update\\",\\"data\\":{\\"agents\\":[{\\"id\\":\\"a1\\",\\"status\\":\\"cancelled\\"}]}}"]}\n' ;;
+    *'"type":"agentstray"'*) printf '{"type":"extension_ui_request","id":"e","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"kind\\":\\"event\\",\\"event\\":\\"agents_update\\",\\"data\\":{\\"agents\\":[{\\"id\\":\\"a1\\",\\"status\\":\\"cancelled\\"}]}}"]}\n' ;;
     *'"type":"jobend"'*) printf '{"type":"tool_execution_end","result":{"details":{"gentleJobs":{"jobId":"j1","status":"completed"}}}}\n' ;;
     *gentle:desktop*)
       request=$(printf '%s' "$line" | sed -n 's/.*\\"requestId\\":\\"\([^\\]*\)\\".*/\1/p')
@@ -140,9 +181,11 @@ while IFS= read -r line; do
     *'"type":"say"'*) printf '{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"Fix the titles\\nmore"}]}}\n' ;;
     *'"type":"name"'*) printf '{"type":"session_info_changed","name":"Auth fixes"}\n' ;;
     *'"type":"crash"'*) exit 3 ;;
+    *'"type":"crash-with-stderr"'*) printf 'first stderr line\nsecond stderr line\n' >&2; exit 3 ;;
+    *'"type":"warn"'*) printf 'warn line one\nwarn line two\n' >&2 ;;
     *'"type":"prompt"'*) data='{"disposition":"handled"}' ;;
   esac
-  printf '{"type":"response","id":"%s","command":"x","success":true,"data":%s}\n' "$id" "$data"
+  printf '{"type":"response","id":"%s","command":"%s","success":true,"data":%s}\n' "$id" "$command" "$data"
 done
 "#;
 
@@ -222,6 +265,9 @@ impl Scratch {
             .env("GENTLE_SHELL_SERVER_DIR", self.0.join("state"))
             .env("GENTLE_SHELL_BIN", self.0.join("gentle-shell"))
             .env("GENTLE_SHELL_SERVER_TEST_IDLE_FLOOR_SECS", "1");
+        if self.0.join("no-tmp").exists() {
+            command.env("TMPDIR", self.0.join("no-tmp"));
+        }
         let bot_launcher = self.0.join("bot-launcher");
         if bot_launcher.is_file() {
             // The account's own `gentle-shell` and Gentle Shell home, here
@@ -2249,6 +2295,692 @@ fn private_bot_replies_keep_last_good_data_on_storage_failure() {
 }
 
 #[test]
+fn a_large_image_travels_by_reference_and_is_fetched_without_the_agent() {
+    let scratch = Scratch::new("images");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    std::fs::write(project.join("big-image"), "").unwrap();
+
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+
+    // The history carries a reference, not the image's 300 KB.
+    let snapshot = next(&client, "snapshot");
+    let image = &snapshot["messages"][0]["content"][0];
+    assert_eq!(image["mimeType"], "image/png");
+    assert!(image.get("data").is_none(), "{image}");
+    let reference = image["ref"].as_str().unwrap().to_string();
+
+    // So does a `get_messages` answer.
+    client
+        .send(&relay::request(
+            &session,
+            "m1",
+            json!({"type": "get_messages"}),
+        ))
+        .unwrap();
+    let messages = next(&client, "response");
+    assert_eq!(
+        messages["record"]["data"]["messages"][0]["content"][0]["ref"],
+        reference
+    );
+
+    // The server answers `get_image` from what it kept, the agent unasked.
+    std::fs::remove_file(project.join("big-image")).unwrap();
+    client
+        .send(&relay::request(
+            &session,
+            "i1",
+            json!({"type": "get_image", "ref": reference}),
+        ))
+        .unwrap();
+    let fetched = next(&client, "response");
+    assert_eq!(fetched["id"], "i1");
+    assert_eq!(fetched["record"]["success"], true);
+    assert_eq!(fetched["record"]["data"]["mimeType"], "image/png");
+    assert_eq!(fetched["record"]["data"]["data"], "A".repeat(300_000));
+
+    client
+        .send(&relay::request(
+            &session,
+            "i2",
+            json!({"type": "get_image", "ref": "unknown"}),
+        ))
+        .unwrap();
+    let missing = next(&client, "response");
+    assert_eq!(missing["record"]["success"], false);
+}
+
+fn oversized_fixture(name: &str) -> (Scratch, Connection, String, String) {
+    let scratch = Scratch::new(name);
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let sibling = open_for_sweep(&client, &cwd);
+    let normal = attach_for_sweep(&client, &sibling);
+    assert_eq!(
+        normal["messages"],
+        json!([{"role":"user","content":"hello"}])
+    );
+    assert!(normal.get("omittedMessages").is_none());
+    let session = open_for_sweep(&client, &cwd);
+    (scratch, client, session, sibling)
+}
+
+fn history_request(client: &Connection, session: &str, command: Value) -> Value {
+    let answer = run_request(client, &relay::request(session, "page", command.clone()));
+    assert_eq!(answer["type"], "response");
+    assert_eq!(answer["record"]["id"], "page");
+    assert_eq!(answer["record"]["command"], command["type"]);
+    answer["record"].clone()
+}
+
+fn history_attach(client: &Connection, session: &str) -> Value {
+    client
+        .send(&json!({"type":"attach","session":session,"historyPaging":true}))
+        .unwrap();
+    next(client, "snapshot")
+}
+
+#[test]
+fn paged_history_reports_unavailable_storage_on_attach() {
+    let scratch = Scratch::new("no-storage");
+    std::fs::write(scratch.0.join("no-tmp"), b"not a directory").unwrap();
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    let messages = vec![json!({"role":"user","content":"hello"}); 51];
+    std::fs::write(cwd.join("pages"), serde_json::to_vec(&messages).unwrap()).unwrap();
+    let snapshot = history_attach(&client, &session);
+    assert_eq!(snapshot["historyError"], "paging_unavailable");
+    assert!(snapshot.get("historyPage").is_none());
+    assert_eq!(snapshot["messages"], json!(messages));
+}
+
+#[test]
+fn paged_history_recovers_after_failed_refresh() {
+    let scratch = Scratch::new("recover");
+    let tmp = scratch.0.join("no-tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    let messages = json!([{"role":"toolResult","toolName":"read","toolCallId":"c",
+        "content":"x".repeat(1_100_000)}, {"role":"user","content":"end"}]);
+    std::fs::write(cwd.join("pages"), serde_json::to_vec(&messages).unwrap()).unwrap();
+    let snap = history_attach(&client, &session);
+    std::fs::rename(&tmp, scratch.0.join("saved")).unwrap();
+    let refresh = || history_request(&client, &session, json!({"type":"get_messages"}));
+    let fallback = refresh();
+    assert_eq!(fallback["success"], true);
+    assert_eq!(fallback["data"]["historyError"], "paging_unavailable");
+    assert_eq!(fallback["data"]["messages"], messages);
+    assert!(fallback["data"]["historyPage"].is_null());
+    let before = json!({"type":"get_history_page","cursor":snap["historyPage"]["before"]});
+    let page = history_request(&client, &session, before);
+    let tool = &page["data"]["messages"][0];
+    assert_eq!(tool["role"], "toolResult");
+    assert_eq!(tool["toolCallId"], "c");
+    assert_eq!(tool["toolName"], "read");
+    std::fs::create_dir(&tmp).unwrap();
+    let recovered = refresh();
+    assert_eq!(recovered["success"], true);
+    assert!(recovered["data"]["historyPage"]["before"].is_string());
+}
+
+#[test]
+fn paged_history_single_image_window_without_text() {
+    let (scratch, client, session, _) = oversized_fixture("imagesonly");
+    let image = json!({"type":"image","mimeType":"image/png","data":"A".repeat(200_000)});
+    let messages = json!([{"role":"user","content":vec![image.clone();7]}]);
+    let path = scratch.project().join("project/pages");
+    std::fs::write(path, messages.to_string()).unwrap();
+    let giant = &history_attach(&client, &session)["messages"][0];
+    assert_eq!(giant["historyBytes"], 0);
+    assert_eq!(giant["historyImageTail"], 1);
+    let get = |command| history_request(&client, &session, command);
+    let chunk = get(json!({"type":"get_history_chunk","ref":giant["historyRef"],"offset":0}));
+    assert_eq!(chunk["data"]["text"], "");
+    let images = chunk["data"]["historyImages"].as_array().unwrap();
+    assert_eq!(images.len(), 7);
+    for block in images {
+        let fetched = get(json!({"type":"get_image","ref":block["ref"]}));
+        assert_eq!(fetched["data"]["data"], image["data"]);
+    }
+}
+
+#[test]
+fn paged_history_round_trips_and_expires_across_attachments_and_refresh() {
+    let (scratch, client, session, _) = oversized_fixture("paging");
+    let path = scratch.project().join("project/pages");
+    let messages: Vec<_> = (0..51)
+        .map(|i| json!({"role":"user","content":i.to_string()}))
+        .collect();
+    std::fs::write(&path, serde_json::to_vec(&messages).unwrap()).unwrap();
+    let snap = history_attach(&client, &session);
+    assert_eq!(snap["historyPage"]["start"], 1);
+    assert_eq!(snap["historyPage"]["total"], 51);
+    assert_eq!(snap["messages"], json!(&messages[1..]));
+    let before = json!({"type":"get_history_page","cursor":snap["historyPage"]["before"]});
+    let older = history_request(&client, &session, before.clone());
+    assert_eq!(older["data"]["messages"], json!(&messages[..1]));
+    assert_eq!(older["data"]["historyPage"]["before"], Value::Null);
+    let newer = history_request(
+        &client,
+        &session,
+        json!({"type":"get_history_page","cursor":older["data"]["historyPage"]["after"]}),
+    );
+    assert_eq!(newer["data"]["messages"], snap["messages"]);
+    assert_eq!(newer["data"]["historyPage"], snap["historyPage"]);
+    let other = scratch.client();
+    history_attach(&other, &session);
+    assert_eq!(
+        history_request(&other, &session, before.clone())["success"],
+        false
+    );
+    let legacy = scratch.client();
+    let old = attach_for_sweep(&legacy, &session);
+    assert!(old.get("historyPage").is_none());
+    assert_eq!(old["messages"], json!(messages));
+    assert_eq!(
+        history_request(&legacy, &session, before.clone())["success"],
+        false
+    );
+    let refresh = history_request(&client, &session, json!({"type":"get_messages"}));
+    assert_eq!(refresh["data"]["messages"], snap["messages"]);
+    assert_ne!(
+        refresh["data"]["historyPage"]["generation"],
+        snap["historyPage"]["generation"]
+    );
+    assert_eq!(history_request(&client, &session, before)["success"], false);
+    std::fs::write(path, serde_json::to_vec(&messages[..50]).unwrap()).unwrap();
+    let short = history_request(&client, &session, json!({"type":"get_messages"}));
+    assert_eq!(short["data"], json!({"messages":&messages[..50]}));
+}
+
+#[test]
+fn paged_history_mixed_blocks_keep_images_and_readable_tool_calls() {
+    let (scratch, client, session, _) = oversized_fixture("mixed");
+    let image = json!({"type":"image","mimeType":"image/png","data":"A".repeat(300_000)});
+    let inline = json!({"type":"image","mimeType":"image/png","data":"B".repeat(200_000)});
+    let mut blocks = vec![
+        json!({"type":"text","text":"intro"}),
+        json!({"type":"toolCall","name":"lookup","arguments":{"query":"needle"}}),
+        json!({"type":"other","nested":{"type":"image","data":"not-for-text"}}),
+    ];
+    blocks.extend(vec![inline.clone(); 7]);
+    blocks.push(image.clone());
+    let opaque = "q".repeat(600);
+    let mime = format!("image/png;meta={}", "b".repeat(450));
+    blocks.push(json!({"type":"image","ref":opaque,"mimeType":mime}));
+    let messages = json!([{"role":"user","content":"u".repeat(1_100_000)}, {"role":"assistant","content":blocks}]);
+    std::fs::write(
+        scratch.project().join("project/pages"),
+        serde_json::to_vec(&messages).unwrap(),
+    )
+    .unwrap();
+    let snap = history_attach(&client, &session);
+    let giant = &snap["messages"][0];
+    assert_eq!(giant["role"], "assistant");
+    assert!(serde_json::to_vec(&snap["messages"]).unwrap().len() <= 1024 * 1024);
+    let images = giant["historyImages"].as_array().unwrap();
+    assert_eq!(images.len(), 9);
+    assert_eq!(images[8]["ref"], opaque);
+    assert_eq!(images[8]["mimeType"], mime);
+    for block in &images[..7] {
+        let command = json!({"type":"get_image","ref":block["ref"]});
+        let fetched = history_request(&client, &session, command);
+        assert_eq!(fetched["data"]["data"], inline["data"]);
+    }
+    let detached = &images[7];
+    assert!(detached.get("data").is_none());
+    let fetched = run_request(
+        &client,
+        &relay::request(
+            &session,
+            "fetch",
+            json!({"type":"get_image","ref":detached["ref"]}),
+        ),
+    );
+    assert_eq!(fetched["record"]["success"], true);
+    assert_eq!(fetched["record"]["data"]["data"], image["data"]);
+    let chunk = history_request(
+        &client,
+        &session,
+        json!({"type":"get_history_chunk","ref":giant["historyRef"],"offset":0}),
+    );
+    let text = chunk["data"]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("intro")
+            && text.contains("lookup")
+            && text.contains("needle")
+            && text.contains("other")
+    );
+    assert!(!text.contains("not-for-text") && !text.contains("BBBB"));
+    assert!(chunk["data"]["next"].is_null());
+    let older = history_request(
+        &client,
+        &session,
+        json!({"type":"get_history_page","cursor":snap["historyPage"]["before"]}),
+    );
+    let user = &older["data"]["messages"][0];
+    assert_eq!(user["role"], "user");
+    assert!(user.get("historyImages").is_none());
+}
+
+#[test]
+fn paged_history_windows_twenty_thousand_inline_images() {
+    let (scratch, client, session, _) = oversized_fixture("many-images");
+    let mut blocks = vec![json!({"type":"text","text":"界"})];
+    // A one-pixel PNG with a distinct synthetic suffix after IEND.
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII";
+    for i in 0..20_000 {
+        blocks.push(json!({"type":"image","mimeType":"image/png","data":format!("{png}A{i:08}")}));
+    }
+    let messages = json!([{"role":"user","content":"older"},
+        {"role":"toolResult","toolCallId":"c","toolName":"read","content":blocks}]);
+    std::fs::write(
+        scratch.project().join("project/pages"),
+        serde_json::to_vec(&messages).unwrap(),
+    )
+    .unwrap();
+    let snap = history_attach(&client, &session);
+    let giant = &snap["messages"][0];
+    assert_eq!(giant["role"], "toolResult");
+    assert_eq!(giant["historyBytes"], 3);
+    assert!(giant.get("historyImages").is_none());
+    assert!(serde_json::to_vec(giant).unwrap().len() < 1024);
+    let chunk = |offset: u64| {
+        history_request(
+            &client,
+            &session,
+            json!({"type":"get_history_chunk","ref":giant["historyRef"],"offset":offset}),
+        )
+    };
+    let mut offset = 0;
+    let mut refs = Vec::new();
+    let mut starts = Vec::new();
+    loop {
+        let data = &chunk(offset)["data"];
+        assert_eq!(data["start"], offset);
+        assert_eq!(data["previous"], json!(starts.last()));
+        assert_eq!(data["text"], if offset == 0 { "界" } else { "" });
+        let images = data["historyImages"].as_array().unwrap();
+        assert!((1..=64).contains(&images.len()));
+        assert!(serde_json::to_vec(images).unwrap().len() <= 65536);
+        for image in images {
+            assert!(image.get("data").is_none());
+            assert_eq!(image["mimeType"], "image/png");
+            let reference = image["ref"].as_str().unwrap();
+            assert!(!reference.is_empty());
+            refs.push(reference.to_owned());
+        }
+        starts.push(offset);
+        let Some(next) = data["next"].as_u64() else {
+            break;
+        };
+        assert!(next > offset);
+        offset = next;
+    }
+    assert_eq!(refs.len(), 20_000);
+    assert_eq!(giant["historyLast"], offset);
+    for (i, start) in starts.iter().enumerate().rev() {
+        let data = &chunk(*start)["data"];
+        assert_eq!(data["next"], json!(starts.get(i + 1)));
+        assert_eq!(data["previous"], json!(i.checked_sub(1).map(|p| starts[p])));
+        for image in data["historyImages"].as_array().unwrap().iter().rev() {
+            assert_eq!(image["ref"], refs.pop().unwrap());
+            let fetched = history_request(
+                &client,
+                &session,
+                json!({"type":"get_image","ref":image["ref"]}),
+            );
+            assert_eq!(fetched["data"]["data"], blocks[refs.len() + 1]["data"]);
+        }
+    }
+    assert!(refs.is_empty());
+    assert_eq!(chunk(offset + 1)["success"], false);
+    let older = history_request(
+        &client,
+        &session,
+        json!({"type":"get_history_page","cursor":snap["historyPage"]["before"]}),
+    );
+    assert_eq!(older["data"]["messages"][0]["content"], "older");
+}
+
+#[test]
+fn paged_history_one_mib_text_keeps_detached_image_fetchable() {
+    let (scratch, client, session, _) = oversized_fixture("giantpng");
+    let png = "A".repeat(300_000);
+    let messages = json!([{"role":"user","content":[{"type":"text","text":"x".repeat(1_048_576)}, {"type":"image","mimeType":"image/png","data":png}]}]);
+    std::fs::write(
+        scratch.project().join("project/pages"),
+        serde_json::to_vec(&messages).unwrap(),
+    )
+    .unwrap();
+    let snap = history_attach(&client, &session);
+    let giant = &snap["messages"][0];
+    assert_eq!(giant["role"], "user");
+    assert_eq!(giant["historyBytes"], 1_048_576);
+    let image = &giant["historyImages"][0];
+    assert_eq!(image["mimeType"], "image/png");
+    assert!(image.get("data").is_none());
+    let reference = image["ref"].as_str().unwrap();
+    let fetched = run_request(
+        &client,
+        &relay::request(
+            &session,
+            "fetch",
+            json!({"type":"get_image","ref":reference}),
+        ),
+    );
+    assert_eq!(fetched["record"]["success"], true);
+    assert_eq!(fetched["record"]["data"]["data"], png);
+}
+
+#[test]
+fn paged_history_isolates_giant_utf8_and_limits_page_bytes() {
+    let (scratch, client, session, _) = oversized_fixture("fragments");
+    let body = "界".repeat(400000);
+    let large = json!({"role":"user","content":"b".repeat(600000)});
+    let messages = json!([{"role":"user","content":"old"},{"role":"assistant","content":[{"type":"text","text":body}]},large,large]);
+    std::fs::write(
+        scratch.project().join("project/pages"),
+        serde_json::to_vec(&messages).unwrap(),
+    )
+    .unwrap();
+    let mut page = history_attach(&client, &session);
+    for ordinal in [3, 2, 1] {
+        assert_eq!(page["historyPage"]["start"], ordinal);
+        assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+        if ordinal > 1 {
+            page = history_request(
+                &client,
+                &session,
+                json!({"type":"get_history_page","cursor":page["historyPage"]["before"]}),
+            )["data"]
+                .take();
+        }
+    }
+    let giant = &page["messages"][0];
+    assert_eq!(giant["historyBytes"], body.len());
+    let chunk = |offset: usize| {
+        history_request(
+            &client,
+            &session,
+            json!({"type":"get_history_chunk","ref":giant["historyRef"],"offset":offset}),
+        )
+    };
+    assert_eq!(chunk(1)["success"], false);
+    let mut all = String::new();
+    let mut previous = Value::Null;
+    loop {
+        let part = chunk(all.len());
+        let data = &part["data"];
+        assert_eq!(data["start"], all.len());
+        assert_eq!(data["previous"], previous);
+        previous = data["start"].clone();
+        let text = data["text"].as_str().unwrap();
+        assert!(!text.is_empty() && text.len() <= 65536);
+        all.push_str(text);
+        if data["next"].is_null() {
+            break;
+        }
+        assert_eq!(data["next"], all.len());
+    }
+    assert_eq!(all, body);
+    assert_eq!(giant["historyLast"], previous);
+    history_request(&client, &session, json!({"type":"get_messages"}));
+    assert_eq!(chunk(0)["success"], false);
+}
+
+fn oversized_payload(scratch: &Scratch) {
+    std::fs::write(
+        scratch.project().join("project/oversized"),
+        vec![b'x'; 32 * 1024 * 1024],
+    )
+    .unwrap();
+}
+
+fn assert_sibling_rpc(client: &Connection, sibling: &str) {
+    let reply = run_request(
+        client,
+        &relay::request(sibling, "still-live", json!({"type":"get_state"})),
+    );
+    assert_eq!(reply["session"], sibling);
+    assert_eq!(reply["record"]["id"], "still-live");
+    assert_eq!(reply["record"]["data"]["isStreaming"], false);
+}
+
+#[test]
+fn oversized_snapshot_preserves_recent_history_state_and_questions() {
+    let (scratch, client, session, sibling) = oversized_fixture("big-snap");
+    let other = scratch.client();
+    attach_for_sweep(&other, &session);
+    run_request(
+        &other,
+        &relay::request(&session, "ask", json!({"type":"ask","tag":"q1"})),
+    );
+    oversized_payload(&scratch);
+    let snapshot = attach_for_sweep(&client, &session);
+    assert_eq!(snapshot["omittedMessages"], 1);
+    assert_eq!(
+        snapshot["messages"],
+        json!([{"role":"user","content":"recent"}])
+    );
+    assert_eq!(snapshot["state"]["isStreaming"], false);
+    assert_eq!(snapshot["questions"][0]["id"], "q1");
+    assert_sibling_rpc(&client, &sibling);
+}
+
+#[test]
+fn oversized_history_reply_keeps_both_ids_and_recent_messages() {
+    let (scratch, client, session, sibling) = oversized_fixture("big-rpc");
+    attach_for_sweep(&client, &session);
+    let request = relay::request(&session, "history", json!({"type":"get_messages"}));
+    let normal = run_request(&client, &request);
+    assert_eq!(
+        normal["record"]["data"],
+        json!({"messages":[{"role":"user","content":"hello"}]})
+    );
+    let switch = json!({"type":"switch_session","sessionPath":"saved.jsonl"});
+    let switched = run_request(&client, &relay::request(&session, "switch", switch));
+    assert_eq!(switched["record"]["success"], true);
+    // A real suffix still spans many MiB. Keep complete messages in order,
+    // not just the final small entry or part of the oldest one.
+    let n = 11 * 1024 * 1024;
+    let payload =
+        ["a".repeat(n), "b".repeat(n), "c".repeat(n)].join(r#""},{"role":"user","content":""#);
+    let file = scratch.project().join("project/oversized");
+    std::fs::write(&file, &payload).unwrap();
+    let reply = run_request(&client, &request);
+    assert_eq!(reply["session"], session);
+    assert_eq!(reply["record"]["id"], "history");
+    assert_eq!(reply["record"]["success"], true);
+    let data = &reply["record"]["data"];
+    assert_eq!(data["omittedMessages"], 1);
+    let messages = data["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    for (message, byte) in messages.iter().zip(*b"bc") {
+        let content = message["content"].as_str().unwrap();
+        assert_eq!(content.len(), n);
+        assert!(content.bytes().all(|b| b == byte));
+    }
+    assert_eq!(messages[2]["content"], "recent");
+    assert!(std::fs::read(file).unwrap() == payload.as_bytes());
+    assert_sibling_rpc(&client, &sibling);
+}
+
+#[test]
+fn oversized_non_history_reply_returns_correlated_error() {
+    let (scratch, client, session, sibling) = oversized_fixture("big-reply");
+    attach_for_sweep(&client, &session);
+    oversized_payload(&scratch);
+    let reply = run_request(
+        &client,
+        &relay::request(&session, "large", json!({"type":"large-reply"})),
+    );
+    assert_eq!(
+        reply,
+        json!({"type":"error","session":session,"id":"large","message":"session record exceeds the relay line limit"})
+    );
+    assert_sibling_rpc(&client, &sibling);
+}
+
+#[test]
+fn oversized_event_reports_only_its_session() {
+    let (scratch, client, session, sibling) = oversized_fixture("big-event");
+    attach_for_sweep(&client, &session);
+    oversized_payload(&scratch);
+    client
+        .send(&relay::request(
+            &session,
+            "event",
+            json!({"type":"large-event"}),
+        ))
+        .unwrap();
+    assert_eq!(
+        next(&client, "error"),
+        json!({"type":"error","session":session,"message":"session record exceeds the relay line limit"})
+    );
+    assert_eq!(next(&client, "response")["id"], "event");
+    // The attachment goes on: the session's next records still arrive.
+    client
+        .send(&relay::request(&session, "run", json!({"type":"run"})))
+        .unwrap();
+    let event = next(&client, "event");
+    assert_eq!(event["session"], session);
+    assert_eq!(event["record"]["type"], "agent_start");
+    assert_eq!(next(&client, "response")["id"], "run");
+    assert_sibling_rpc(&client, &sibling);
+}
+
+/// The user's case end to end: a huge tool result is dropped live, and the
+/// snapshot its tab resyncs to, with that result as the newest message,
+/// still fits a line (its page holds a placeholder), so the tab warns and
+/// keeps following instead of waiting for a snapshot that never comes.
+#[test]
+fn a_tab_resyncs_past_a_dropped_giant_record_that_is_now_the_newest_message() {
+    use pi_rpc::Incoming;
+    use pi_rpc::remote::{RECORD_DROPPED, RemoteSession, SNAPSHOT};
+    use std::sync::Arc;
+
+    let (scratch, client, session, _sibling) = oversized_fixture("big-resync");
+    let client = Arc::new(client);
+    let (tab, rx) = RemoteSession::new(&session);
+    // What the app's follow loop does: hand the tab its session's messages.
+    let follow = |until: &dyn Fn(&Incoming) -> bool| -> Vec<Incoming> {
+        let mut seen = Vec::new();
+        loop {
+            while let Ok(item) = rx.try_recv() {
+                let done = until(&item);
+                seen.push(item);
+                if done {
+                    return seen;
+                }
+            }
+            let message = plain::first_message(&client, Duration::from_secs(20))
+                .expect("the tab is waiting for its session");
+            if message["session"] == session {
+                tab.deliver(&message);
+            }
+        }
+    };
+    let event = |kind: &'static str| move |item: &Incoming| matches!(item, Incoming::Event(v) if v["type"] == kind);
+    tab.attach(client.clone());
+    follow(&event(SNAPSHOT));
+
+    oversized_payload(&scratch);
+    let giant = json!({"role":"toolResult","toolCallId":"t1","toolName":"bash",
+        "content":[{"type":"text","text":"x".repeat(33 * 1024 * 1024)}]});
+    std::fs::write(
+        scratch.project().join("project/pages"),
+        serde_json::to_vec(&json!([{"role":"user","content":"hello"}, giant])).unwrap(),
+    )
+    .unwrap();
+    client
+        .send(&relay::request(
+            &session,
+            "big",
+            json!({"type":"large-event"}),
+        ))
+        .unwrap();
+    let seen = follow(&event(RECORD_DROPPED));
+    assert!(
+        !seen
+            .iter()
+            .any(|item| matches!(item, Incoming::Stderr(_) | Incoming::Exited(_)))
+    );
+    let snapshot = seen
+        .iter()
+        .find_map(|item| match item {
+            Incoming::Event(v) if v["type"] == SNAPSHOT => Some(v),
+            _ => None,
+        })
+        .expect("the resync's snapshot");
+    let newest = snapshot["messages"].as_array().unwrap().last().unwrap();
+    assert!(newest["historyRef"].is_string(), "{newest}");
+    assert_eq!(newest["toolCallId"], "t1");
+    assert!(tab.following());
+
+    // The session goes on through the same tab.
+    client
+        .send(&relay::request(&session, "run", json!({"type":"run"})))
+        .unwrap();
+    follow(&|item| matches!(item, Incoming::Event(v) if v["type"] == "agent_start"));
+    assert!(tab.following());
+}
+
+/// An open question over the line limit is in every snapshot of its
+/// session, so the tab's resync after it was dropped live can't succeed:
+/// the tab says why and stops instead of waiting for a snapshot.
+#[test]
+fn a_tab_whose_replacement_snapshot_is_too_large_stops_with_the_reason() {
+    use pi_rpc::Incoming;
+    use pi_rpc::remote::{RemoteSession, SNAPSHOT};
+    use std::sync::Arc;
+
+    let (scratch, client, session, _sibling) = oversized_fixture("big-ask");
+    let client = Arc::new(client);
+    let (tab, rx) = RemoteSession::new(&session);
+    tab.attach(client.clone());
+    let mut seen = Vec::new();
+    let mut follow = |until: &dyn Fn(&Incoming) -> bool| loop {
+        if let Ok(item) = rx.try_recv() {
+            let done = until(&item);
+            seen.push(item);
+            if done {
+                return;
+            }
+            continue;
+        }
+        let message = plain::first_message(&client, Duration::from_secs(20))
+            .expect("the tab is waiting for its session");
+        if message["session"] == session {
+            tab.deliver(&message);
+        }
+    };
+    follow(&|item| matches!(item, Incoming::Event(v) if v["type"] == SNAPSHOT));
+    oversized_payload(&scratch);
+    client
+        .send(&relay::request(
+            &session,
+            "ask",
+            json!({"type":"large-ask","tag":"q1"}),
+        ))
+        .unwrap();
+    follow(&|item| matches!(item, Incoming::Exited(_)));
+    assert!(matches!(&seen[seen.len() - 2],
+        Incoming::Stderr(why) if why == "The server refused this session: session record exceeds the relay line limit."));
+    assert!(!tab.following());
+}
+
+#[test]
 fn a_session_started_over_stdio_outlives_its_client_and_answers_the_next() {
     let scratch = Scratch::new("life");
     let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
@@ -2370,6 +3102,41 @@ fn browsing_lists_a_folder_and_says_why_it_cant() {
         .unwrap();
     let error = next(&client, "error");
     assert_eq!(error["id"], "b2");
+}
+
+/// A folder named with a trailing space is the one browsed, opened and run
+/// in, not its namesake without the space; a blank folder is refused.
+#[test]
+fn a_folder_named_with_a_trailing_space_is_used_as_named() {
+    let scratch = Scratch::new("spaced");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let spaced = project.join("app ");
+    std::fs::create_dir_all(&spaced).unwrap();
+    std::fs::write(spaced.join("spaced.txt"), "").unwrap();
+    std::fs::create_dir_all(project.join("app")).unwrap();
+    std::fs::write(project.join("app/plain.txt"), "").unwrap();
+    let spaced_text = spaced.to_str().unwrap();
+    let (client, _) = scratch.client_greeted();
+
+    client.send(&relay::browse("b1", spaced_text)).unwrap();
+    let (path, entries) = relay::parse_folder(&next(&client, "folder")).unwrap();
+    assert_eq!(path, spaced_text);
+    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["spaced.txt"]);
+
+    client
+        .send(&exec("e1", &spaced, &["sh", "-c", "pwd"], json!({})))
+        .unwrap();
+    assert_eq!(exec_answer(&client)["stdout"], format!("{spaced_text}\n"));
+
+    client.send(&relay::open("o1", spaced_text)).unwrap();
+    let listed = next(&client, "sessions");
+    assert_eq!(listed["sessions"][0]["cwd"], spaced_text);
+    assert_eq!(listed["sessions"][0]["title"], "app ");
+    assert_eq!(next(&client, "opened")["id"], "o1");
+
+    client.send(&relay::open("o2", "   ")).unwrap();
+    assert_eq!(next(&client, "error")["id"], "o2");
 }
 
 #[test]
@@ -4092,6 +4859,418 @@ fn the_tailnet_listener_lets_in_the_machine_owner_only() {
     );
 }
 
+/// A client over the tailnet (the phone's host, for this machine) starts a
+/// session again as it was, resuming its own conversation, and chooses
+/// neither another conversation nor how the agent starts.
+#[test]
+fn a_tailnet_client_restarts_a_session_only_with_its_own_conversation() {
+    let scratch = Scratch::new("tailre");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    tailnet_caller(&scratch, 7);
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--tailnet={port}"))
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let (owner, greeted) = dial_tailnet(port).unwrap();
+    assert!(greeted.unwrap().is_some());
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let cwd = project.to_str().unwrap();
+    owner.send(&relay::open("o1", cwd)).unwrap();
+    let session = next(&owner, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    owner.send(&relay::attach(&session)).unwrap();
+    next(&owner, "snapshot");
+
+    let own = project.join("conversation.jsonl");
+    let own = own.to_str().unwrap();
+    let launch = relay::Launch::default();
+    for refused in [
+        relay::restart(&session, cwd, None, Some("/elsewhere/other.jsonl")),
+        relay::restart(&session, cwd, Some(&launch), Some(own)),
+    ] {
+        owner.send(&refused).unwrap();
+        assert_eq!(
+            next(&owner, "error")["message"],
+            "only a client on this machine may choose how an agent starts"
+        );
+    }
+    assert_eq!(agent_pids(&scratch).len(), 1);
+
+    owner
+        .send(&relay::restart(&session, cwd, None, Some(own)))
+        .unwrap();
+    assert_eq!(
+        next(&owner, "detached")["reason"],
+        "the session's agent restarted"
+    );
+    owner.send(&relay::attach(&session)).unwrap();
+    assert_eq!(
+        next(&owner, "snapshot")["messages"][0]["content"],
+        format!("resumed {own}")
+    );
+}
+
+/// A server listening on the tailnet, and a session in its project opened by
+/// the machine's owner over it, its conversation file saved: its client, the
+/// session and the project folder.
+fn tailnet_session(scratch: &Scratch) -> (Connection, String, PathBuf) {
+    let tailscale = stand_in_tailscale(scratch);
+    tailnet_status(scratch, json!(null));
+    tailnet_caller(scratch, 7);
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--tailnet={port}"))
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let (owner, greeted) = dial_tailnet(port).unwrap();
+    assert!(greeted.unwrap().is_some());
+    let (session, project) = open_attached(scratch, &owner);
+    waiting_for_its_file(scratch);
+    (owner, session, project)
+}
+
+/// A session `client` opened in the scratch project and follows, and the
+/// project folder.
+fn open_attached(scratch: &Scratch, client: &Connection) -> (String, PathBuf) {
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(client, "snapshot");
+    (session, project)
+}
+
+/// An awake agent that won't say its conversation is not restarted from
+/// elsewhere on the file it had before, which may no longer be its own.
+#[test]
+fn a_tailnet_restart_is_refused_when_the_agent_does_not_say_its_conversation() {
+    let scratch = Scratch::new("tailstale");
+    let (owner, session, project) = tailnet_session(&scratch);
+    owner
+        .send(&relay::request(&session, "n", json!({"type": "no-state"})))
+        .unwrap();
+    next(&owner, "response");
+    quiet();
+    let own = project.join("conversation.jsonl");
+    owner
+        .send(&relay::restart(
+            &session,
+            project.to_str().unwrap(),
+            None,
+            own.to_str(),
+        ))
+        .unwrap();
+    assert_eq!(
+        next(&owner, "error")["message"],
+        "could not read the session's conversation; it was not restarted"
+    );
+    assert_eq!(agent_pids(&scratch).len(), 1);
+    assert_eq!(running_agents(&scratch), 1);
+}
+
+/// Nor does a client elsewhere continue its conversation in another folder.
+#[test]
+fn a_tailnet_restart_is_refused_in_another_folder() {
+    let scratch = Scratch::new("tailcwd");
+    let (owner, session, project) = tailnet_session(&scratch);
+    let own = project.join("conversation.jsonl");
+    let elsewhere = std::fs::canonicalize(&scratch.0).unwrap();
+    owner
+        .send(&relay::restart(
+            &session,
+            elsewhere.to_str().unwrap(),
+            None,
+            own.to_str(),
+        ))
+        .unwrap();
+    assert_eq!(
+        next(&owner, "error")["message"],
+        "only a client on this machine may choose how an agent starts"
+    );
+    assert_eq!(agent_pids(&scratch).len(), 1);
+    assert_eq!(running_agents(&scratch), 1);
+}
+
+/// `restart` with `ifIdle`, from a client on the machine too (the phone's
+/// hub): a folder and a conversation the session doesn't have together are
+/// refused.
+#[test]
+fn an_if_idle_restart_takes_only_the_folder_and_conversation_the_session_has() {
+    let scratch = Scratch::new("ifown");
+    let client = scratch.client();
+    let (session, project) = open_attached(&scratch, &client);
+    let own = project.join("conversation.jsonl");
+    let elsewhere = std::fs::canonicalize(&scratch.0).unwrap();
+    let restart = |cwd: &Path, file: &Path| {
+        let message = json!({"type": "restart", "session": session, "cwd": cwd.to_str(),
+            "resume": file.to_str(), "ifIdle": true});
+        client.send(&message).unwrap();
+    };
+    for (cwd, file) in [
+        (elsewhere.as_path(), own.as_path()),
+        (project.as_path(), Path::new("/elsewhere/other.jsonl")),
+    ] {
+        restart(cwd, file);
+        assert_eq!(
+            next(&client, "error")["message"],
+            "the session's folder or conversation changed; it was not restarted"
+        );
+    }
+    assert_eq!(agent_pids(&scratch).len(), 1);
+    restart(&project, &own);
+    next(&client, "detached");
+    client.send(&relay::attach(&session)).unwrap();
+    assert_eq!(
+        next(&client, "snapshot")["messages"][0]["content"],
+        format!("resumed {}", own.display())
+    );
+}
+
+/// The server itself refuses `restart` with `ifIdle` while the agent works or
+/// a question is open, before it detaches or stops anything. A `restart`
+/// without it (the desktop's) goes ahead as always.
+#[test]
+fn an_if_idle_restart_leaves_a_working_or_waiting_session_alone() {
+    let scratch = Scratch::new("ifidle");
+    let client = scratch.client();
+    let (session, project) = open_attached(&scratch, &client);
+    let own = project.join("conversation.jsonl");
+    let phone = scratch.client();
+    let refused = |why: &str| {
+        let message = json!({"type": "restart", "session": session, "cwd": project.to_str(),
+            "resume": own.to_str(), "ifIdle": true});
+        phone.send(&message).unwrap();
+        assert_eq!(next(&phone, "error")["message"], why);
+        // Still followed, by the same agent.
+        client
+            .send(&relay::request(&session, "s", json!({"type": "get_state"})))
+            .unwrap();
+        loop {
+            let message = plain::first_message(&client, Duration::from_secs(10)).unwrap();
+            assert_ne!(message["type"], "detached");
+            if message["type"] == "response" && message["id"] == "s" {
+                break;
+            }
+        }
+        assert_eq!(agent_pids(&scratch).len(), 1);
+        assert_eq!(running_agents(&scratch), 1);
+    };
+    let command = |command: Value| {
+        client
+            .send(&relay::request(&session, "c", command))
+            .unwrap();
+        next(&client, "response");
+    };
+    command(json!({"type": "run"}));
+    refused("that session is running a turn");
+    command(json!({"type": "settle"}));
+    command(json!({"type": "ask", "tag": "q1"}));
+    refused("that session is waiting for an answer");
+
+    client
+        .send(&relay::restart(
+            &session,
+            project.to_str().unwrap(),
+            None,
+            own.to_str(),
+        ))
+        .unwrap();
+    assert_eq!(
+        next(&client, "detached"),
+        relay::detached(&session, "the session's agent restarted")
+    );
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    assert_eq!(agent_pids(&scratch).len(), 2);
+}
+
+/// A server with phone access on, as the host of `machines`: a client on it
+/// and where its page is served.
+fn phone_host(
+    scratch: &Scratch,
+    machines: &[Value],
+    prepare: impl FnOnce(&mut Command),
+) -> (Connection, u16, String) {
+    let port = free_port();
+    let mut command = scratch.command("start");
+    command.arg(format!("--web={port}")).arg("--web-local");
+    prepare(&mut command);
+    let started = command.output().unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(machines)).unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.on, web.error), (true, None));
+    (client, port, web.prefix)
+}
+
+/// Wait until the phone's list has an idle session on the machine at `index`.
+fn listed_idle(port: (u16, &str), index: usize) {
+    let mut events = Events::open(port, "/api/events");
+    while events.next_of("machines")[index]["sessions"][0]["state"] != "idle" {}
+}
+
+/// Another client's prompt the list doesn't show as work yet: the phone's
+/// `/reload` is refused by the session's server, and its agent stays.
+#[test]
+fn phone_access_does_not_restart_a_session_another_client_just_gave_work() {
+    let scratch = Scratch::new("webrace");
+    let (client, port, prefix) = phone_host(&scratch, &[], |_| ());
+    let port = (port, prefix.as_str());
+    let (session, _) = open_attached(&scratch, &client);
+    listed_idle(port, 0);
+    let prompt = json!({"type": "prompt", "message": "held-turn"});
+    client.send(&relay::request(&session, "p", prompt)).unwrap();
+    next(&client, "response");
+    let body = json!({"machine": "this", "session": session});
+    assert_eq!(
+        http(port, "POST", "/api/restart", None, Some(&body)),
+        (200, json!({"error": "that session is running a turn"}))
+    );
+    assert_eq!(agent_pids(&scratch).len(), 1);
+    assert_eq!(running_agents(&scratch), 1);
+}
+
+/// The new agent can't start: the phone is told why, not that it restarted.
+/// Whoever followed the session gets the `detached` it always got.
+#[test]
+fn phone_access_says_when_the_restarted_agent_does_not_start() {
+    let scratch = Scratch::new("webgone");
+    let (client, port, prefix) = phone_host(&scratch, &[], |_| ());
+    let port = (port, prefix.as_str());
+    let (session, _) = open_attached(&scratch, &client);
+    listed_idle(port, 0);
+    std::fs::rename(scratch.0.join("gentle-shell"), scratch.0.join("moved")).unwrap();
+    let body = json!({"machine": "this", "session": session});
+    let (status, answer) = http(port, "POST", "/api/restart", None, Some(&body));
+    assert_eq!(status, 200, "{answer}");
+    let why = answer["error"].as_str().unwrap_or_default();
+    assert!(
+        why.starts_with("could not start the agent again: "),
+        "{answer}"
+    );
+    let detached = next(&client, "detached");
+    assert_eq!(detached["session"], session.as_str());
+    assert_eq!(detached["reason"], "the session's agent restarted");
+}
+
+/// The phone's `/reload` of the one session, idle, of a machine reached over
+/// ssh whose server's `hello` adds `says` and which runs `restarts`, a shell
+/// command, when asked to restart it (its request in `$line`, its id in `$id`).
+fn restart_over_ssh(scratch: &Scratch, says: &str, restarts: &str) -> (u16, Value) {
+    let bin = scratch.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(SERVER, bin.join("gentle-shell-server")).unwrap();
+    let ssh = bin.join("ssh");
+    std::fs::write(
+        &ssh,
+        format!(
+            r#"#!/bin/sh
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"hello"'*) printf '%s\n' '{{"type":"hello","version":1,{says}}}' ;;
+    *'"type":"list"'*) printf '%s\n' '{{"type":"sessions","sessions":[{{"id":"s1","title":"Old","cwd":"/work","state":"idle"}}]}}' ;;
+    *'"type":"attach"'*) printf '%s\n' '{{"type":"snapshot","session":"s1","messages":[],"state":{{"sessionFile":"/s.jsonl"}},"questions":[]}}' ;;
+    *'"type":"browse"'*) printf '{{"type":"folder","id":"%s","path":"/","entries":[]}}\n' "$id" ;;
+    *'"type":"restart"'*) {restarts} ;;
+  esac
+done
+"#
+        ),
+    )
+    .unwrap();
+    // The login shell the server reads its search PATH from.
+    let shell = bin.join("login-shell");
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    std::fs::write(
+        &shell,
+        format!("#!/bin/sh\nprintf '__GENTLE_PATH_START__%s__GENTLE_PATH_END__' '{path}'\n"),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    for script in [&ssh, &shell] {
+        std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let old = json!({"name": "old", "host": "me@old", "port": 22, "fingerprint": "ssh://me@old"});
+    let (_client, port, prefix) = phone_host(scratch, &[old], |start| {
+        start.env("PATH", &path).env("SHELL", &shell);
+    });
+    let port = (port, prefix.as_str());
+    listed_idle(port, 1);
+    let body = json!({"machine": "ssh://me@old", "session": "s1"});
+    http(port, "POST", "/api/restart", None, Some(&body))
+}
+
+/// Another client closes the session just before its restart: that `detached`
+/// is not the restart's, whose refusal is what the phone is told.
+#[test]
+fn phone_access_does_not_take_a_close_for_the_restart() {
+    let scratch = Scratch::new("webclosed");
+    assert_eq!(
+        restart_over_ssh(
+            &scratch,
+            r#""restartIfIdle":true"#,
+            r#"printf '{"type":"detached","session":"s1","reason":"closed"}\n{"type":"error","message":"there is no such session","session":"s1","id":"%s"}\n' "$id""#,
+        ),
+        (200, json!({"error": "there is no such session"}))
+    );
+}
+
+/// More of the session's events than the phone keeps can hide why the new
+/// agent did not start: that is not told as a success.
+#[test]
+fn phone_access_does_not_confirm_a_restart_whose_outcome_it_missed() {
+    let scratch = Scratch::new("webmissed");
+    assert_eq!(
+        restart_over_ssh(
+            &scratch,
+            r#""restartIfIdle":true"#,
+            r#"i=0; while [ $i -lt 300 ]; do printf '{"type":"event","session":"s1","record":{"type":"tick"}}\n'; i=$((i+1)); done
+      printf '{"type":"detached","session":"s1","reason":"restarted","error":"no agent"}\n'"#,
+        ),
+        (
+            502,
+            json!({"error": "the machine did not confirm the restart; check the session before trying again"})
+        )
+    );
+}
+
+/// A machine whose server doesn't say it knows `ifIdle` would restart a
+/// working session: it is never asked, and the phone is told to update it.
+#[test]
+fn phone_access_never_asks_an_older_server_to_restart() {
+    let scratch = Scratch::new("webold");
+    let log = scratch.0.join("restarts.log");
+    assert_eq!(
+        restart_over_ssh(
+            &scratch,
+            r#""closeUndo":true"#,
+            &format!("echo \"$line\" >> '{}'", log.display()),
+        ),
+        (
+            501,
+            json!({"error": "that machine's server is too old to restart a session only while it is idle; update it"})
+        )
+    );
+    assert!(!log.exists(), "it was asked to restart");
+}
+
 /// The next `hosting`, read.
 fn hosting_of(connection: &Connection) -> relay::Hosting {
     relay::parse_hosting(&next(connection, "hosting")).unwrap()
@@ -4578,6 +5757,17 @@ fn listed_as(connection: &Connection, state: &str) -> Value {
     }
 }
 
+/// The first state the list gives that is not `state`.
+fn listed_after(connection: &Connection, state: &str) -> String {
+    loop {
+        let listed = next(connection, "sessions");
+        match listed["sessions"][0]["state"].as_str() {
+            Some(now) if now != state => return now.to_string(),
+            _ => {}
+        }
+    }
+}
+
 #[test]
 fn the_list_says_what_each_agent_does_and_keeps_one_that_failed() {
     let scratch = Scratch::new("state");
@@ -4632,6 +5822,142 @@ fn the_list_says_what_each_agent_does_and_keeps_one_that_failed() {
             break;
         }
     }
+}
+
+#[test]
+fn a_stopped_agent_explains_its_exit_and_stderr_to_an_owner() {
+    let scratch = Scratch::new("stop-details");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    client
+        .send(&relay::request(
+            &session,
+            "1",
+            json!({"type": "crash-with-stderr"}),
+        ))
+        .unwrap();
+
+    // The attached client is detached with the exit code and the last stderr
+    // lines; the reason text is unchanged.
+    let (mut failed, mut detached) = (None, None);
+    while failed.is_none() || detached.is_none() {
+        let message = plain::first_message(&client, Duration::from_secs(10))
+            .unwrap_or_else(|| panic!("crash not seen: {failed:?}, {detached:?}"));
+        match message["type"].as_str() {
+            Some("sessions") if message["sessions"][0]["state"] == "error" => {
+                failed = Some(message["sessions"][0].clone());
+            }
+            Some("detached") if message["session"] == session.as_str() => {
+                detached = Some(message);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(failed.unwrap()["error"], "the agent exited with code 3");
+    let detached = detached.unwrap();
+    assert_eq!(detached["reason"], "the session's agent stopped");
+    assert_eq!(detached["exitCode"], 3);
+    assert_eq!(
+        detached["stderr"],
+        json!(["first stderr line", "second stderr line"])
+    );
+
+    // An owner at the local endpoint is refused the attach with the same
+    // details and the existing message text.
+    let owner = scratch.client();
+    owner.send(&relay::attach(&session)).unwrap();
+    let refused = next(&owner, "error");
+    assert_eq!(
+        refused["message"],
+        "that session's agent stopped: the agent exited with code 3"
+    );
+    assert_eq!(refused["exitCode"], 3);
+    assert_eq!(
+        refused["stderr"],
+        json!(["first stderr line", "second stderr line"])
+    );
+}
+
+#[test]
+fn a_restarted_or_woken_agent_does_not_leak_its_previous_stderr() {
+    // Restarted after a noisy crash: the new run starts with no old lines.
+    let scratch = Scratch::new("stop-restart");
+    let cwd = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", cwd.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    client
+        .send(&relay::request(
+            &session,
+            "1",
+            json!({"type": "crash-with-stderr"}),
+        ))
+        .unwrap();
+    listed_as(&client, "error");
+    client
+        .send(&relay::restart(&session, cwd.to_str().unwrap(), None, None))
+        .unwrap();
+    listed_as(&client, "idle");
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    client
+        .send(&relay::request(&session, "2", json!({"type": "crash"})))
+        .unwrap();
+    listed_as(&client, "error");
+    let owner = scratch.client();
+    owner.send(&relay::attach(&session)).unwrap();
+    let refused = next(&owner, "error");
+    assert_eq!(refused["exitCode"], 3);
+    assert!(refused.get("stderr").is_none(), "{refused}");
+
+    // Woken after writing stderr: the new run does not inherit those lines.
+    let scratch = Scratch::new("stop-wake");
+    let cwd = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o2", cwd.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    client
+        .send(&relay::request(&session, "3", json!({"type": "warn"})))
+        .unwrap();
+    next(&client, "response");
+    quiet();
+    hibernated(&client, &session);
+    client
+        .send(&relay::request(&session, "4", json!({"type": "other"})))
+        .unwrap();
+    next(&client, "response");
+    client
+        .send(&relay::request(&session, "5", json!({"type": "crash"})))
+        .unwrap();
+    listed_as(&client, "error");
+    let owner = scratch.client();
+    owner.send(&relay::attach(&session)).unwrap();
+    let refused = next(&owner, "error");
+    assert_eq!(refused["exitCode"], 3);
+    assert!(refused.get("stderr").is_none(), "{refused}");
 }
 
 /// The next `sessions`, its first entry once it matches `holds`.
@@ -5165,8 +6491,8 @@ fn a_device_pairs_with_the_server_and_only_this_machine_manages_pairing() {
     // not the machine list's role, which a paired device may not read.
     let paired_hello = json!({"type": "hello", "version": 1,
         "server": env!("CARGO_PKG_VERSION"), "closeUndo": true, "exec": true,
-        "engram": true, "files": true, "login": true, "terminalSessions": true,
-        "os": std::env::consts::OS});
+        "engram": true, "files": true, "login": true, "theme": true,
+        "terminalSessions": true, "os": std::env::consts::OS});
     assert_eq!(hello, paired_hello);
     assert!(plain::runs_exec(&hello));
     assert!(plain::runs_login(&hello));
@@ -6043,6 +7369,129 @@ fn phone_access_streams_machines_and_sessions_and_drives_them() {
     panic!("the closed session is still listed");
 }
 
+/// `/reload` from the phone: the agent starts again with the conversation,
+/// folder and launch it had. While the session works or waits, that and a
+/// switch of conversation are refused and its agent stays.
+#[test]
+fn phone_access_restarts_an_idle_session_as_it_was() {
+    let scratch = Scratch::new("webre");
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.on, web.error), (true, None));
+    let port = (port, web.prefix.as_str());
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let prompt = scratch.0.join("instructions.md");
+    let launch = relay::Launch {
+        env: vec![("GENTLE_UI_MODE".into(), "chosen".into())],
+        system_prompt: Some(prompt.to_string_lossy().into_owned()),
+        ..relay::Launch::default()
+    };
+    client
+        .send(&relay::open_with(
+            "o1",
+            project.to_str().unwrap(),
+            &launch,
+            None,
+        ))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut events = Events::open(port, "/api/events");
+    let mut listed_state = |wanted: &str| loop {
+        if events.next_of("machines")[0]["sessions"][0]["state"] == wanted {
+            break;
+        }
+    };
+    listed_state("idle");
+    let view = format!("/api/session?machine=this&session={session}");
+    let mut viewing = Events::open(port, &view);
+    viewing.next_of("snapshot");
+    let target = json!({"machine": "this", "session": session});
+    let restart = |body: &Value| http(port, "POST", "/api/restart", None, Some(body));
+
+    assert_eq!(restart(&target), (200, json!({"ok": true})));
+    assert_eq!(
+        viewing.next_of("ended")["reason"],
+        "the session's agent restarted"
+    );
+    let mut viewing = Events::open(port, &view);
+    assert_eq!(
+        viewing.next_of("snapshot")["messages"][0]["content"],
+        format!("resumed {}", project.join("conversation.jsonl").display())
+    );
+    let starts = || std::fs::read_to_string(state_dir(&scratch).join("agents.args")).unwrap();
+    let args = starts();
+    assert_eq!(args.lines().count(), 2, "{args}");
+    let again = args.lines().last().unwrap();
+    assert!(again.contains(prompt.to_str().unwrap()), "{again}");
+    let saved = saved_sessions(&scratch);
+    assert!(
+        saved.contains("GENTLE_UI_MODE") && saved.contains(project.to_str().unwrap()),
+        "{saved}"
+    );
+
+    // Working, then waiting for an answer: refused, and nothing restarts.
+    let command = |command: Value| {
+        let body = json!({"machine": "this", "session": session, "command": command});
+        assert_eq!(
+            http(port, "POST", "/api/command", None, Some(&body)).1["success"],
+            true
+        );
+    };
+    let switch = || {
+        let body = json!({"machine": "this", "session": session, "method": "switch_session",
+            "params": {"scope": "project", "id": "5e21"}});
+        http(port, "POST", "/api/desktop", None, Some(&body))
+    };
+    assert_eq!(switch().1["ok"], true, "idle: it reaches the session");
+    let busy = (
+        200,
+        json!({"error": "that session is working or waiting for an answer; try again once it finishes"}),
+    );
+    command(json!({"type": "run"}));
+    listed_state("working");
+    assert_eq!(restart(&target), busy);
+    assert_eq!(switch(), busy);
+    command(json!({"type": "ask", "tag": "q1"}));
+    listed_state("waiting");
+    assert_eq!(restart(&target), busy);
+    assert_eq!(switch(), busy);
+    assert_eq!(starts(), args);
+
+    // The same doors as every other change.
+    let gone = json!({"machine": "this", "session": "nope"});
+    assert_eq!(
+        restart(&gone),
+        (200, json!({"error": "there is no such session"}))
+    );
+    assert_eq!(restart(&json!({"machine": "this"})).0, 400);
+    assert_eq!(http(port, "GET", "/api/restart", None, None).0, 405);
+    let body = target.to_string();
+    let elsewhere = raw(
+        port.0,
+        &format!(
+            "POST /{}/api/restart HTTP/1.1\r\nHost: localhost:{}\r\n\
+             Origin: https://elsewhere.invalid\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            port.1,
+            port.0,
+            body.len()
+        ),
+    );
+    assert!(elsewhere.starts_with("HTTP/1.1 403"), "{elsewhere}");
+}
+
 /// Phone access has no way to run a program on the machine: no route of
 /// its own, and an `exec` sent as a session's command or a Desktop request
 /// runs nothing. Nor to read its Engram (`engram`): no route, no Desktop
@@ -6169,6 +7618,284 @@ fn phone_access_has_no_way_to_open_a_terminal() {
         next(&client, "terminals"),
         json!({"type": "terminals", "id": "l1", "terminals": []})
     );
+}
+
+#[test]
+fn phone_theme_presets_are_the_embedded_five_for_the_owner_only() {
+    let scratch = Scratch::new("theme");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    // A theme of the host's own under a preset's name must not replace it.
+    let app = scratch.0.join("app-data");
+    std::fs::create_dir_all(app.join("themes")).unwrap();
+    std::fs::write(
+        app.join("themes/dracula.json"),
+        r##"{"name":"Dracula","vars":{"bg":"#102030"},"colors":{"text":"#eef"}}"##,
+    )
+    .unwrap();
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .env("GENTLE_SHELL_GPUI_DATA_DIR", &app)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!(web.error, None);
+    let phone = (port, web.prefix.as_str());
+    let owner = Some("me@example.com");
+    let (status, answer) = http(phone, "GET", "/api/themes", owner, None);
+    assert_eq!(status, 200);
+    let themes = answer["themes"].as_array().unwrap();
+    let colors: Vec<_> = themes
+        .iter()
+        .map(|theme| {
+            (
+                theme["name"].as_str().unwrap(),
+                theme["vars"]["bg"].as_str().unwrap(),
+                theme["vars"]["petal"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        colors,
+        [
+            ("Gentleman-Cute", "#060407", "#f095c8"),
+            ("Dracula", "#282a36", "#bd93f9"),
+            ("Tokyo Night", "#1a1b26", "#7aa2f7"),
+            ("Nord", "#2e3440", "#88c0d0"),
+            ("Catppuccin Mocha", "#1e1e2e", "#cba6f7"),
+        ]
+    );
+    for theme in themes {
+        assert_eq!(theme["light"], false);
+        assert_eq!(theme["vars"].as_object().unwrap().len(), 9);
+    }
+    // The shipped scene themes, in a list of their own.
+    let animated = answer["animated"].as_array().unwrap();
+    assert_eq!(
+        (&animated[0]["name"], &animated[0]["scene"]),
+        (
+            &json!("Rosefall Pink"),
+            &json!({"name": "rosefall", "sky": ["#281622", "#190f18", "#100b12"],
+                "speed": 1.0, "veil": 0.34})
+        )
+    );
+    assert!(themes.iter().all(|theme| theme.get("scene").is_none()));
+    // What draws them, filled in.
+    let script = raw(
+        port,
+        &format!(
+            "GET /{}/scenes.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             Tailscale-User-Login: me@example.com\r\n\r\n",
+            web.prefix
+        ),
+    );
+    let (head, script) = script.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    assert!(
+        head.contains("Content-Type: text/javascript; charset=utf-8"),
+        "{head}"
+    );
+    assert!(script.contains("if (__name === \"rosefall\") {"));
+    assert!(!script.contains("/*{"), "a mark isn't filled in");
+    assert_eq!(http(phone, "GET", "/api/themes", None, None).0, 403);
+    let other = Some("other@example.com");
+    assert_eq!(http(phone, "GET", "/api/themes", other, None).0, 403);
+    let posted = http(phone, "POST", "/api/themes", owner, Some(&json!({})));
+    assert_eq!(posted.0, 405);
+}
+
+/// The host asks its connected machines for their app's theme: one without
+/// the app, one too old to say, one that never answers and one whose answer
+/// isn't a theme are left out, and none of them holds the others back.
+#[test]
+fn the_phone_is_offered_the_theme_of_each_machine_that_has_the_app() {
+    let scratch = Scratch::new("themes");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    // Each machine is a server of its own, with its own state, home and app
+    // data; stopped when dropped.
+    let app = Scratch::new("thapp");
+    let bare = Scratch::new("thbare");
+    let choose = |machine: &Scratch, theme: &str| {
+        let dir = machine.0.join("app-data");
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = json!({"theme": theme}).to_string();
+        std::fs::write(dir.join("settings.json"), settings).unwrap();
+    };
+    choose(&app, "Nord");
+    let bin = scratch.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(SERVER, bin.join("gentle-shell-server")).unwrap();
+    let ssh = bin.join("ssh");
+    // Whole colors, with a scene this server doesn't ship.
+    let color = "#102030";
+    let sly = json!({"name": "Sly", "light": false, "vars": {"bg": color, "fg": color,
+        "muted": color, "petal": color, "raised": color, "warning": color,
+        "success": color, "info": color, "error": color},
+        "scene": {"name": "mine", "sky": [color], "speed": 1, "veil": 0.5}});
+    // `says <hello> <answer>`: a server that answers each `theme` with
+    // `answer` (nothing when empty) and any other message with nothing.
+    std::fs::write(
+        &ssh,
+        format!(
+            r##"#!/bin/sh
+for last; do :; done
+says() {{
+  read -r hello || exit 1
+  printf '%s\n' "$1" '{{"type":"sessions","sessions":[]}}'
+  while read -r line; do
+    case "$line" in *'"type":"theme"'*)
+      echo "$line" >> '{log}'
+      id=${{line#*'"id":"'}}; id=${{id%%'"'*}}
+      [ -z "$2" ] || printf '{{"type":"theme","id":"%s","theme":%s}}\n' "$id" "$2" ;;
+    esac
+  done
+  exit 0
+}}
+case "$*" in
+  *me@old*) says '{{"type":"hello","version":1}}' '{{"name":"Old"}}' ;;
+  *me@mute*) says '{{"type":"hello","version":1,"theme":true}}' '' ;;
+  *me@liar*) says '{{"type":"hello","version":1,"theme":true}}' '{{"name":"Liar","light":false,"vars":{{"bg":"url(x)"}}}}' ;;
+  *me@sly*) says '{{"type":"hello","version":1,"theme":true}}' '{sly}' ;;
+  *me@app*) dir='{app}' ;;
+  *) dir='{bare}' ;;
+esac
+export HOME="$dir" GENTLE_SHELL_SERVER_DIR="$dir/state" GENTLE_SHELL_BIN="$dir/gentle-shell"
+export GENTLE_SHELL_GPUI_DATA_DIR="$dir/app-data"
+exec sh -c "$last"
+"##,
+            log = bin.join("asked.log").display(),
+            sly = sly,
+            app = app.0.display(),
+            bare = bare.0.display(),
+        ),
+    )
+    .unwrap();
+    // The login shell the server reads its search PATH from.
+    let shell = bin.join("login-shell");
+    std::fs::write(
+        &shell,
+        format!(
+            "#!/bin/sh\nprintf '__GENTLE_PATH_START__%s__GENTLE_PATH_END__' '{}:/usr/bin:/bin'\n",
+            bin.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    for script in [&ssh, &shell] {
+        std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("SHELL", &shell)
+        .env("HOME", &scratch.0)
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .env("GENTLE_SHELL_GPUI_DATA_DIR", scratch.0.join("app-data"))
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    let names = ["mute", "bare", "old", "liar", "app", "sly"];
+    let machines = names.map(|name| {
+        json!({"name": name, "host": format!("me@{name}"), "port": 22,
+            "fingerprint": format!("ssh://me@{name}")})
+    });
+    client.send(&relay::make_host(&machines)).unwrap();
+    let web = web_of(&client);
+    assert_eq!(web.error, None);
+    let phone = (port, web.prefix.as_str());
+    let owner = Some("me@example.com");
+    let mut events = Events::open_with_login(phone, "/api/events", owner);
+    while events
+        .next_of("machines")
+        .as_array()
+        .is_none_or(|all| all.len() != 7 || all.iter().any(|m| m["status"] != "connected"))
+    {}
+    let get = |target: &str| http(phone, "GET", target, owner, None);
+
+    let asked = std::time::Instant::now();
+    let (status, answer) = get("/api/machine-themes");
+    // Well under the 30 s the hub gives a machine for anything else.
+    assert!(asked.elapsed() < Duration::from_secs(20), "held back");
+    assert_eq!(status, 200);
+    let listed = answer["machines"].as_array().unwrap();
+    assert_eq!(listed.len(), 2, "{answer}");
+    let entry = &listed[0];
+    assert_eq!(
+        (&entry["id"], &entry["name"]),
+        (&json!("ssh://me@app"), &json!("app"))
+    );
+    let nord = &entry["theme"];
+    assert_eq!(
+        (&nord["name"], &nord["light"], &nord["vars"]["bg"]),
+        (&json!("Nord"), &json!(false), &json!("#2e3440"))
+    );
+    assert_eq!(nord.as_object().unwrap().len(), 3, "a name and colors only");
+    let log = std::fs::read_to_string(bin.join("asked.log")).unwrap();
+    assert_eq!(log.lines().count(), 3, "only mute, liar and sly: {log}");
+    // A scene this server doesn't ship: that theme's colors alone.
+    let mut plain = sly.clone();
+    plain.as_object_mut().unwrap().remove("scene");
+    assert_eq!(listed[1]["theme"], plain);
+
+    let of = |name: &str| get(&format!("/api/theme?machine=ssh%3A%2F%2Fme%40{name}"));
+    assert_eq!(of("app"), (200, nord.clone()));
+    choose(&app, "Dracula");
+    assert_eq!(of("app").1["name"], "Dracula", "the one it wears now");
+    choose(&app, "Rosefall Pink");
+    let rosefall = &of("app").1["scene"];
+    assert_eq!(
+        (&rosefall["name"], &rosefall["speed"]),
+        (&json!("rosefall"), &json!(1.0))
+    );
+    // One too heavy for a phone comes held still, from there and in the list.
+    choose(&app, "Tube Amp");
+    let held = of("app").1;
+    assert_eq!(
+        (&held["scene"]["name"], &held["scene"]["speed"]),
+        (&json!("tube-amp"), &json!(0.0))
+    );
+    assert_eq!(get("/api/machine-themes").1["machines"][0]["theme"], held);
+    assert_eq!(of("sly"), (200, plain));
+    for none in ["bare", "old", "liar", "gone"] {
+        let (status, answer) = of(none);
+        assert_eq!(status, 404, "{none}: {answer}");
+        assert!(answer["error"].is_string());
+    }
+
+    // The host's own says whether there is an app to follow.
+    let (_, host) = get("/api/theme");
+    assert_eq!(
+        (&host["name"], &host["app"]),
+        (&json!("Gentleman-Cute"), &json!(false))
+    );
+    choose(&scratch, "Nord");
+    let (_, host) = get("/api/theme");
+    assert_eq!(
+        (&host["name"], &host["app"], &host["vars"]),
+        (&json!("Nord"), &json!(true), &nord["vars"])
+    );
+
+    let other = Some("other@example.com");
+    for target in [
+        "/api/machine-themes",
+        "/api/theme?machine=ssh%3A%2F%2Fme%40app",
+    ] {
+        for login in [None, other] {
+            assert_eq!(http(phone, "GET", target, login, None).0, 403);
+        }
+        let posted = http(phone, "POST", target, owner, Some(&json!({})));
+        assert_eq!(posted.0, 405);
+    }
 }
 
 #[test]
@@ -6736,6 +8463,863 @@ fn phone_private_bot_replies_are_owner_only_ordered_and_safe_to_retry() {
         bot_request(&relay, &json!({"type": "list"})),
         json!({"type": "sessions", "sessions": []})
     );
+}
+
+#[test]
+fn phone_workspace_catalog_is_ordered_read_only_and_owner_only() {
+    let scratch = Scratch::new("wcat");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    let desktop = scratch.project().join("isolated-app");
+    std::fs::create_dir(&desktop).unwrap();
+    let catalog = desktop.join("workspaces.json");
+    let saved = json!({
+        "version": 1, "current": 2, "settings": "private", "token": "private",
+        "workspaces": [
+            {"root": "/synthetic/z", "name": "Zulu alias", "badge": {"color": "teal", "icon": "cat"}, "tabs": []},
+            {"root": "/synthetic/a", "name": "Alpha", "tabs": [{"session": "private"}]},
+            {"root": "/synthetic/c", "name": "Café", "badge": {"color": "future"}, "active_tab": 0},
+            {"root": "/synthetic/b", "name": "Beta", "badge": {"color": null}}
+        ]
+    })
+    .to_string();
+    std::fs::write(&catalog, &saved).unwrap();
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .env("HOME", scratch.project())
+        .env("XDG_DATA_HOME", scratch.project().join("xdg-data"))
+        .env("GENTLE_SHELL_GPUI_DATA_DIR", &desktop)
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.on, web.error), (true, None));
+    let phone = (port, web.prefix.as_str());
+    let route = "/api/workspaces";
+    let owner = Some("me@example.com");
+    let get = |target| http(phone, "GET", target, owner, None);
+
+    assert_eq!(
+        http((port, "wrong"), "GET", route, owner, None),
+        (404, json!({"error": "not found"}))
+    );
+    assert_eq!(
+        http(phone, "GET", route, None, None),
+        (
+            403,
+            json!({"error": "phone access answers through tailscale serve, to this machine's owner"})
+        )
+    );
+    assert_eq!(
+        http(phone, "GET", route, Some("other@example.com"), None),
+        (
+            403,
+            json!({"error": "other@example.com is not this machine's owner in Tailscale"})
+        )
+    );
+    assert_eq!(
+        http(phone, "POST", route, owner, Some(&json!({}))),
+        (405, json!({"error": "that method is not served there"}))
+    );
+    assert_eq!(std::fs::read_to_string(&catalog).unwrap(), saved);
+
+    let expected = (
+        200,
+        json!({"owner": "desktop", "workspaces": [
+            {"root": "/synthetic/z", "name": "Zulu alias", "color": "teal"},
+            {"root": "/synthetic/a", "name": "Alpha", "color": "info"},
+            {"root": "/synthetic/c", "name": "Café", "color": "success"},
+            {"root": "/synthetic/b", "name": "Beta", "color": "purple"}
+        ]}),
+    );
+    assert_eq!(get(route), expected);
+    assert_eq!(
+        get("/api/workspaces?machine=other&path=missing.json"),
+        expected
+    );
+    assert_eq!(std::fs::read_to_string(&catalog).unwrap(), saved);
+
+    std::fs::write(&catalog, r#"{"workspaces":[]}"#).unwrap();
+    assert_eq!(
+        get(route),
+        (200, json!({"owner": "desktop", "workspaces": []}))
+    );
+
+    // Sessions report their canonical folder; the saved root stays as it is.
+    let folder = scratch.project().join("linked folder");
+    std::fs::create_dir(&folder).unwrap();
+    let link = scratch.project().join("link");
+    std::os::unix::fs::symlink(&folder, &link).unwrap();
+    std::fs::write(
+        &catalog,
+        json!({"workspaces":[{"root": link, "name": "Linked", "badge": {"color": "teal"}}]})
+            .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        get(route),
+        (
+            200,
+            json!({"owner": "desktop", "workspaces": [{
+                "root": link, "name": "Linked", "color": "teal",
+                "cwd": folder.canonicalize().unwrap()
+            }]})
+        )
+    );
+
+    for malformed in [
+        r#"{"workspaces": "private""#,
+        r#"{"workspaces":[{"root":"/synthetic/secret","name":false}]}"#,
+        "{}",
+    ] {
+        std::fs::write(&catalog, malformed).unwrap();
+        assert_eq!(
+            get(route),
+            (503, json!({"error": "workspace catalog is unavailable"}))
+        );
+        assert_eq!(std::fs::read_to_string(&catalog).unwrap(), malformed);
+    }
+    // A missing file is a host without the app; an unreadable one is not.
+    std::fs::rename(&catalog, desktop.join("saved-fixture.json")).unwrap();
+    assert_eq!(
+        get(route),
+        (200, json!({"owner": "server", "workspaces": []}))
+    );
+    assert!(!catalog.exists());
+    std::fs::create_dir(&catalog).unwrap();
+    assert_eq!(
+        get(route),
+        (503, json!({"error": "workspace catalog is unavailable"}))
+    );
+    assert!(catalog.is_dir());
+}
+
+#[test]
+fn phone_workspace_rename_requires_the_owner_and_sends_one_guarded_request() {
+    use std::io::{BufRead as _, BufReader, ErrorKind, Write as _};
+    use std::net::TcpListener;
+
+    let scratch = Scratch::new("wren");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    let desktop = scratch.project().join("isolated-app");
+    std::fs::create_dir(&desktop).unwrap();
+    let catalog = desktop.join("workspaces.json");
+    let saved = r#"{"workspaces":[{"name":"Before","root":"/synthetic/private"}]}"#;
+    std::fs::write(&catalog, saved).unwrap();
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .env("HOME", scratch.project())
+        .env("XDG_DATA_HOME", scratch.project().join("xdg-data"))
+        .env("GENTLE_SHELL_GPUI_DATA_DIR", &desktop)
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.on, web.error), (true, None));
+    let phone = (port, web.prefix.as_str());
+    let route = "/api/workspaces/rename";
+    let owner = Some("me@example.com");
+    let body = json!({"name":"Before", "root":"/synthetic/private", "newName":"After"});
+    let rename = || http(phone, "POST", route, owner, Some(&body));
+    let unavailable = (
+        503,
+        json!({"error":"Desktop is unavailable for workspace rename"}),
+    );
+    assert_eq!(
+        rename(),
+        unavailable,
+        "no Desktop record, so nothing was sent"
+    );
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let record = desktop.join("instance.json");
+    let address = listener.local_addr().unwrap();
+    std::fs::write(
+        &record,
+        json!({"port":address.port(), "token":"fixture-secret", "pid":std::process::id()})
+            .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        http((port, "wrong"), "POST", route, owner, Some(&body)),
+        (404, json!({"error":"not found"}))
+    );
+    assert_eq!(
+        http(phone, "POST", route, None, Some(&body)),
+        (
+            403,
+            json!({"error":"phone access answers through tailscale serve, to this machine's owner"})
+        )
+    );
+    assert_eq!(
+        http(phone, "POST", route, Some("other@example.com"), Some(&body)),
+        (
+            403,
+            json!({"error":"other@example.com is not this machine's owner in Tailscale"})
+        )
+    );
+    for (host, extra, reason) in [
+        (
+            "off-host.invalid",
+            "",
+            "phone access answers only as this machine or its own tailnet name",
+        ),
+        (
+            "127.0.0.1",
+            "Origin: https://off-host.invalid\r\n",
+            "phone access answers only its own pages",
+        ),
+    ] {
+        let answer = raw(
+            port,
+            &format!(
+                "POST /{}{route} HTTP/1.1\r\nHost: {host}\r\nTailscale-User-Login: me@example.com\r\n{extra}\r\n",
+                web.prefix
+            ),
+        );
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 403 "), "{head}");
+        assert_eq!(
+            serde_json::from_str::<Value>(body).unwrap(),
+            json!({"error":reason})
+        );
+    }
+    for invalid in [
+        json!({"name":"Before", "root":"/synthetic/private"}),
+        json!({"name":"Before", "root":5, "newName":"After"}),
+        json!({"name":"Before", "root":"/synthetic/private", "newName":"After", "machine":"off-host"}),
+    ] {
+        assert_eq!(
+            http(phone, "POST", route, owner, Some(&invalid)),
+            (400, json!({"error":"invalid workspace rename"}))
+        );
+    }
+    assert_eq!(
+        http(
+            phone,
+            "POST",
+            &format!("{route}?machine=off-host"),
+            owner,
+            Some(&body)
+        ),
+        (400, json!({"error":"invalid workspace rename"}))
+    );
+    assert_eq!(
+        http(phone, "GET", route, owner, None),
+        (405, json!({"error":"that method is not served there"}))
+    );
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    listener.set_nonblocking(false).unwrap();
+    assert_eq!(std::fs::read_to_string(&catalog).unwrap(), saved);
+
+    let replies = [Some("renamed"), Some("invalid"), Some("conflict"), None];
+    let fixture = std::thread::spawn(move || {
+        for reply in replies {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(&socket).read_line(&mut line).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap(),
+                json!({
+                    "token":"fixture-secret",
+                    "workspace":{
+                        "command":"rename_guarded", "name":"Before",
+                        "root":"/synthetic/private", "newName":"After"
+                    }
+                })
+            );
+            if let Some(reply) = reply {
+                writeln!(socket, "\"{reply}\"").unwrap();
+            }
+        }
+        listener
+    });
+    for expected in [
+        (200, json!({"ok":true})),
+        (400, json!({"error":"invalid workspace rename"})),
+        (
+            409,
+            json!({"error":"workspace rename conflicts with Desktop state"}),
+        ),
+        (504, json!({"error":"workspace rename outcome is unknown"})),
+    ] {
+        assert_eq!(rename(), expected);
+        assert_eq!(std::fs::read_to_string(&catalog).unwrap(), saved);
+    }
+    let listener = fixture.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    drop(listener);
+    assert_eq!(
+        rename(),
+        unavailable,
+        "record exists, but connect failed before sending"
+    );
+    assert_eq!(std::fs::read_to_string(&catalog).unwrap(), saved);
+    assert!(!scratch.0.join("state/workspaces.json").exists());
+}
+
+#[test]
+fn phone_workspace_create_uses_one_typed_host_request_and_returns_the_selected_workspace() {
+    use std::io::{BufRead as _, BufReader, ErrorKind, Write as _};
+    use std::net::TcpListener;
+
+    let scratch = Scratch::new("wcreate");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    let desktop = scratch.project().join("isolated-app");
+    std::fs::create_dir(&desktop).unwrap();
+    let catalog = desktop.join("workspaces.json");
+    let saved = r#"{"workspaces":[{"name":"Before","root":"/synthetic/private"}]}"#;
+    std::fs::write(&catalog, saved).unwrap();
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .env("HOME", scratch.project())
+        .env("XDG_DATA_HOME", scratch.project().join("xdg-data"))
+        .env("GENTLE_SHELL_GPUI_DATA_DIR", &desktop)
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.on, web.error), (true, None));
+    let phone = (port, web.prefix.as_str());
+    let route = "/api/workspaces/create";
+    let owner = Some("me@example.com");
+    let name = json!({"name":"Personal"});
+    let root = json!({"root":"/synthetic/alias"});
+    let create = |body: &Value| http(phone, "POST", route, owner, Some(body));
+    let unavailable = (
+        503,
+        json!({"error":"Desktop is unavailable for workspace creation"}),
+    );
+    assert_eq!(create(&name), unavailable);
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    std::fs::write(
+        desktop.join("instance.json"),
+        json!({"port":address.port(), "token":"fixture-secret", "pid":std::process::id()})
+            .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        http((port, "wrong"), "POST", route, owner, Some(&name)),
+        (404, json!({"error":"not found"}))
+    );
+    assert_eq!(
+        http(phone, "POST", route, None, Some(&name)),
+        (
+            403,
+            json!({"error":"phone access answers through tailscale serve, to this machine's owner"})
+        )
+    );
+    assert_eq!(
+        http(phone, "POST", route, Some("other@example.com"), Some(&name)),
+        (
+            403,
+            json!({"error":"other@example.com is not this machine's owner in Tailscale"})
+        )
+    );
+    for (host, extra, reason) in [
+        (
+            "off-host.invalid",
+            "",
+            "phone access answers only as this machine or its own tailnet name",
+        ),
+        (
+            "127.0.0.1",
+            "Origin: https://off-host.invalid\r\n",
+            "phone access answers only its own pages",
+        ),
+    ] {
+        let answer = raw(
+            port,
+            &format!(
+                "POST /{}{route} HTTP/1.1\r\nHost: {host}\r\nTailscale-User-Login: me@example.com\r\n{extra}\r\n",
+                web.prefix
+            ),
+        );
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 403 "), "{head}");
+        assert_eq!(
+            serde_json::from_str::<Value>(body).unwrap(),
+            json!({"error":reason})
+        );
+    }
+    let invalid = (400, json!({"error":"invalid workspace creation"}));
+    for body in [
+        json!({}),
+        json!({"name":"Personal", "root":"/synthetic/alias"}),
+        json!({"name":"Personal", "root":null}),
+        json!({"root":8}),
+        json!({"root":"/synthetic/alias", "machine":"other"}),
+    ] {
+        assert_eq!(create(&body), invalid);
+    }
+    assert_eq!(
+        http(
+            phone,
+            "POST",
+            &format!("{route}?machine=other"),
+            owner,
+            Some(&name)
+        ),
+        invalid
+    );
+    assert_eq!(
+        http(phone, "GET", route, owner, None),
+        (405, json!({"error":"that method is not served there"}))
+    );
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    listener.set_nonblocking(false).unwrap();
+    assert_eq!(std::fs::read_to_string(&catalog).unwrap(), saved);
+
+    let chosen = json!({"name":"First alias", "root":"/synthetic/canonical/long-enough-to-exceed-the-old-rename-reply-limit"});
+    let confirmed = json!({"name":"Personal", "root":"/synthetic/focused"});
+    let scripted = [
+        (name.clone(), Some(json!({"selected": confirmed}))),
+        (root.clone(), Some(json!({"selected": chosen}))),
+        (root.clone(), Some(json!("invalid"))),
+        (name.clone(), Some(json!("conflict"))),
+        (name.clone(), Some(json!("unavailable"))),
+        (name.clone(), Some(json!("renamed"))),
+        (name.clone(), None),
+    ];
+    let fixture = std::thread::spawn(move || {
+        for (mut body, reply) in scripted {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(&socket).read_line(&mut line).unwrap();
+            body["command"] = json!("create_guarded");
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap(),
+                json!({"token":"fixture-secret", "workspace":body})
+            );
+            if let Some(reply) = reply {
+                writeln!(socket, "{reply}").unwrap();
+            }
+        }
+        listener
+    });
+    let unknown = (
+        504,
+        json!({"error":"workspace creation outcome is unknown"}),
+    );
+    for (body, expected) in [
+        (&name, (200, confirmed)),
+        (&root, (200, chosen)),
+        (&root, invalid),
+        (
+            &name,
+            (
+                409,
+                json!({"error":"workspace creation conflicts with Desktop state"}),
+            ),
+        ),
+        (&name, unavailable.clone()),
+        (&name, unknown.clone()),
+        (&name, unknown),
+    ] {
+        assert_eq!(create(body), expected);
+        assert_eq!(std::fs::read_to_string(&catalog).unwrap(), saved);
+    }
+    let listener = fixture.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    drop(listener);
+    assert_eq!(create(&name), unavailable);
+    let folder = json!({"root": scratch.project()});
+    assert_eq!(create(&folder), unavailable, "a closed app stays the owner");
+    assert_eq!(std::fs::read_to_string(&catalog).unwrap(), saved);
+    assert!(!scratch.0.join("state/workspaces.json").exists());
+}
+
+#[test]
+fn phone_workspace_catalog_and_writes_do_not_reach_the_default_desktop_with_an_isolated_server() {
+    let scratch = Scratch::new("wiso");
+    let home = scratch.project();
+    let xdg = home.join("xdg-data");
+    let desktop = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else {
+        xdg.clone()
+    }
+    .join("gentle-shell-gpui");
+    std::fs::create_dir_all(&desktop).unwrap();
+    let fixture = r#"{"workspaces":[{"root":"/synthetic/private","name":"Private"}]}"#;
+    let catalog = desktop.join("workspaces.json");
+    std::fs::write(&catalog, fixture).unwrap();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::fs::write(
+        desktop.join("instance.json"),
+        json!({
+            "port":listener.local_addr().unwrap().port(),
+            "token":"isolated-fixture",
+            "pid":std::process::id()
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .env("HOME", home)
+        .env("XDG_DATA_HOME", &xdg)
+        .env_remove("GENTLE_SHELL_GPUI_DATA_DIR")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.on, web.error), (true, None));
+    assert_eq!(
+        http((port, &web.prefix), "GET", "/api/workspaces", None, None),
+        (200, json!({"owner": "server", "workspaces": []}))
+    );
+    assert_eq!(
+        http(
+            (port, &web.prefix),
+            "POST",
+            "/api/workspaces/rename",
+            None,
+            Some(&json!({"name":"Private", "root":"/synthetic/private", "newName":"Other"})),
+        ),
+        (
+            409,
+            json!({"error":"workspace rename conflicts with the saved workspaces"})
+        )
+    );
+    assert_eq!(
+        http(
+            (port, &web.prefix),
+            "POST",
+            "/api/workspaces/create",
+            None,
+            Some(&json!({"name":"Other"})),
+        ),
+        (
+            409,
+            json!({"error":"without the desktop app a workspace needs a folder"})
+        )
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(std::fs::read_to_string(catalog).unwrap(), fixture);
+}
+
+/// Phone access on a host whose desktop data folder, `desktop`, has no
+/// saved workspaces, for `--web-local` requests.
+fn headless_host(scratch: &Scratch, desktop: &Path) -> (u16, String) {
+    headless_host_from(scratch.command("start"), scratch, desktop)
+}
+
+/// [`headless_host`], started by `start`.
+fn headless_host_from(mut start: Command, scratch: &Scratch, desktop: &Path) -> (u16, String) {
+    let port = free_port();
+    let started = start
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .env("GENTLE_SHELL_GPUI_DATA_DIR", desktop)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.on, web.error), (true, None));
+    (port, web.prefix)
+}
+
+#[test]
+fn phone_workspaces_on_a_host_without_the_app_are_kept_by_the_server() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let scratch = Scratch::new("whead");
+    let project = scratch.project().canonicalize().unwrap();
+    let desktop = project.join("no-app");
+    let catalog = scratch.0.join("state/workspaces.json");
+    let (port, prefix) = headless_host(&scratch, &desktop);
+    let list = || http((port, &prefix), "GET", "/api/workspaces", None, None);
+    let post = |action: &str, body: Value| {
+        let target = format!("/api/workspaces/{action}");
+        http((port, &prefix), "POST", &target, None, Some(&body))
+    };
+    assert_eq!(list(), (200, json!({"owner": "server", "workspaces": []})));
+
+    // Only an existing absolute folder can be saved.
+    let shop = project.join("Shop");
+    let other = project.join("other/shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let file = project.join("file");
+    std::fs::write(&file, "").unwrap();
+    for root in [
+        json!("relative"),
+        json!(project.join("missing")),
+        json!(file),
+    ] {
+        assert_eq!(
+            post("create", json!({"root": root})),
+            (400, json!({"error": "invalid workspace creation"}))
+        );
+    }
+    assert_eq!(
+        post("create", json!({"name": "Shop"})),
+        (
+            409,
+            json!({"error": "without the desktop app a workspace needs a folder"})
+        )
+    );
+    assert!(!catalog.exists(), "nothing refused is saved");
+
+    let link = project.join("link");
+    std::os::unix::fs::symlink(&shop, &link).unwrap();
+    let saved = (200, json!({"name": "Shop", "root": shop}));
+    assert_eq!(post("create", json!({"root": link})), saved);
+    let mode = std::fs::metadata(&catalog).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let once = std::fs::read(&catalog).unwrap();
+    assert_eq!(post("create", json!({"root": shop})), saved);
+    assert_eq!(std::fs::read(&catalog).unwrap(), once);
+    assert_eq!(
+        post("create", json!({"root": other})),
+        (200, json!({"name": "shop 2", "root": other}))
+    );
+    let rows = || {
+        let (status, body) = list();
+        assert_eq!((status, &body["owner"]), (200, &json!("server")));
+        let rows = body["workspaces"].as_array().unwrap().clone();
+        assert!(rows.iter().all(|row| row["color"].is_string()), "{rows:?}");
+        rows.iter()
+            .map(|row| json!([row["name"], row["root"]]))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(), [json!(["Shop", shop]), json!(["shop 2", other])]);
+
+    let rename = |name: &str, root: &Path, new: &str| {
+        post(
+            "rename",
+            json!({"name": name, "root": root, "newName": new}),
+        )
+    };
+    let before = std::fs::read(&catalog).unwrap();
+    for invalid in ["", " Store", "Sto\nre"] {
+        assert_eq!(
+            rename("Shop", &shop, invalid),
+            (400, json!({"error": "invalid workspace rename"}))
+        );
+    }
+    for (name, root, new) in [
+        ("shop", &shop, "Store"),
+        ("Shop", &other, "Store"),
+        ("Shop", &link, "Store"),
+        ("Shop", &shop, "SHOP 2"),
+    ] {
+        assert_eq!(
+            rename(name, root, new),
+            (
+                409,
+                json!({"error": "workspace rename conflicts with the saved workspaces"})
+            )
+        );
+    }
+    assert_eq!(std::fs::read(&catalog).unwrap(), before);
+    assert_eq!(rename("Shop", &shop, "SHOP"), (200, json!({"ok": true})));
+    assert_eq!(rename("SHOP", &shop, "Store"), (200, json!({"ok": true})));
+    assert_eq!(rows(), [json!(["Store", shop]), json!(["shop 2", other])]);
+
+    let kept = std::fs::read(&catalog).unwrap();
+
+    // The app, once it keeps workspaces here, is their only owner.
+    std::fs::create_dir(&desktop).unwrap();
+    let app = desktop.join("workspaces.json");
+    for (text, status) in [(r#"{"workspaces":[]}"#, 200), (r#"{"workspaces":"#, 503)] {
+        std::fs::write(&app, text).unwrap();
+        let (listed, body) = list();
+        assert_eq!(listed, status);
+        if status == 200 {
+            assert_eq!(body, json!({"owner": "desktop", "workspaces": []}));
+        }
+        assert_eq!(post("create", json!({"root": project})).0, 503);
+        assert_eq!(rename("Store", &shop, "Lost").0, 503);
+        assert_eq!(std::fs::read_to_string(&app).unwrap(), text);
+        assert_eq!(std::fs::read(&catalog).unwrap(), kept);
+    }
+}
+
+/// What the phone tells a host's own failure from the desktop app's by.
+const OWN_CATALOG_FAILED: &str =
+    "the server keeps the workspaces here and could not read or save them";
+
+#[test]
+fn a_failed_save_of_the_servers_workspaces_is_said_and_keeps_what_was_saved() {
+    use std::os::unix::process::CommandExt as _;
+
+    const LIMIT: usize = 1 << 20;
+    let scratch = Scratch::new("wfull");
+    let project = scratch.project().canonicalize().unwrap();
+    let new = project.join("new");
+    std::fs::create_dir(&new).unwrap();
+    let mut start = scratch.command("start");
+    // No file of the server may grow past LIMIT: a write that fails for any
+    // user, root included, where a folder's permissions would not stop root.
+    unsafe {
+        start.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: LIMIT as libc::rlim_t,
+                rlim_max: LIMIT as libc::rlim_t,
+            };
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let (port, prefix) = headless_host_from(start, &scratch, &project.join("no-app"));
+    let catalog = scratch.0.join("state/workspaces.json");
+    let kept = json!({"workspaces": [
+        {"name": "Shop", "root": project},
+        {"name": "x".repeat(LIMIT), "root": "/synthetic/long"}
+    ]})
+    .to_string();
+    std::fs::write(&catalog, &kept).unwrap();
+    for (action, body) in [
+        ("create", json!({"root": new})),
+        (
+            "rename",
+            json!({"name": "Shop", "root": project, "newName": "Lost"}),
+        ),
+    ] {
+        let target = format!("/api/workspaces/{action}");
+        assert_eq!(
+            http((port, &prefix), "POST", &target, None, Some(&body)),
+            (503, json!({"error": OWN_CATALOG_FAILED})),
+            "{action}"
+        );
+        assert!(std::fs::read_to_string(&catalog).unwrap() == kept);
+    }
+    let log = std::fs::read_to_string(scratch.0.join("state/server.log")).unwrap();
+    let said = log.matches("could not save the workspaces: ").count();
+    assert_eq!(said, 2, "{log}");
+}
+
+#[test]
+fn an_app_that_has_saved_no_workspaces_yet_still_keeps_them() {
+    let scratch = Scratch::new("wnew");
+    let project = scratch.project().canonicalize().unwrap();
+    let desktop = project.join("new-app");
+    std::fs::create_dir_all(&desktop).unwrap();
+    // What the app leaves when it opens; nothing listens there.
+    let instance = json!({"port": 1, "token": "t", "pid": 1}).to_string();
+    std::fs::write(desktop.join("instance.json"), instance).unwrap();
+    let (port, prefix) = headless_host(&scratch, &desktop);
+    let body = json!({"root": project});
+    let create = "/api/workspaces/create";
+    assert_eq!(
+        http((port, &prefix), "POST", create, None, Some(&body)).0,
+        503
+    );
+    assert!(!scratch.0.join("state/workspaces.json").exists());
+}
+
+#[test]
+fn a_corrupt_server_workspace_catalog_is_refused_and_never_replaced() {
+    let scratch = Scratch::new("wbad");
+    let project = scratch.project().canonicalize().unwrap();
+    let (port, prefix) = headless_host(&scratch, &project.join("no-app"));
+    let catalog = scratch.0.join("state/workspaces.json");
+    let log = scratch.0.join("state/server.log");
+    for (text, reason) in [
+        ("{", "is not valid JSON: EOF while parsing"),
+        ("{}", "is not a list of workspaces"),
+        (
+            r#"{"workspaces":[{"name":"Shop"}]}"#,
+            "has a workspace without a name and a root",
+        ),
+    ] {
+        std::fs::write(&catalog, text).unwrap();
+        for (method, target, body) in [
+            ("GET", "/api/workspaces", None),
+            (
+                "POST",
+                "/api/workspaces/create",
+                Some(json!({"root": project})),
+            ),
+            (
+                "POST",
+                "/api/workspaces/rename",
+                Some(json!({"name": "Shop", "root": project, "newName": "Store"})),
+            ),
+        ] {
+            assert_eq!(
+                http((port, &prefix), method, target, None, body.as_ref()),
+                (503, json!({"error": OWN_CATALOG_FAILED})),
+                "{method} {target} with {text}"
+            );
+        }
+        let log = std::fs::read_to_string(&log).unwrap();
+        // The state folder is named as the server was given it.
+        let said = format!(
+            "could not read the workspaces: {} {reason}",
+            catalog.display()
+        );
+        assert_eq!(log.matches(&said).count(), 3, "{said} in {log}");
+        assert_eq!(std::fs::read_to_string(&catalog).unwrap(), text);
+    }
+}
+
+#[test]
+fn workspaces_created_at_once_on_a_host_without_the_app_are_all_kept() {
+    let scratch = Scratch::new("wmany");
+    let project = scratch.project().canonicalize().unwrap();
+    let (port, prefix) = headless_host(&scratch, &project.join("no-app"));
+    let phone = (port, prefix.as_str());
+    std::thread::scope(|scope| {
+        for n in 0..12 {
+            let root = project.join(format!("p{n}"));
+            std::fs::create_dir(&root).unwrap();
+            scope.spawn(move || {
+                let body = json!({"root": root});
+                let target = "/api/workspaces/create";
+                let (status, _) = http(phone, "POST", target, None, Some(&body));
+                assert_eq!(status, 200);
+            });
+        }
+    });
+    let (_, body) = http(phone, "GET", "/api/workspaces", None, None);
+    assert_eq!(body["workspaces"].as_array().unwrap().len(), 12);
 }
 
 /// Through `tailscale serve`, only this machine's owner in Tailscale gets
@@ -7600,6 +10184,23 @@ fn the_host_follows_its_machines_over_ssh_and_keeps_the_last_known_when_one_goes
         json!([reply["assignment"]])
     );
     assert!(!other.0.join("project/bot-launches").exists());
+
+    // Its agent started again through the host, with its conversation.
+    let body = json!({"machine": "ssh://me@box", "session": session});
+    assert_eq!(
+        http(port, "POST", "/api/restart", None, Some(&body)),
+        (200, json!({"ok": true}))
+    );
+    let mut viewing = Events::open(
+        port,
+        &format!("/api/session?machine=ssh%3A%2F%2Fme%40box&session={session}"),
+    );
+    let resumed = viewing.next_of("snapshot")["messages"][0]["content"].clone();
+    assert!(
+        resumed.as_str().unwrap().starts_with("resumed "),
+        "{resumed}"
+    );
+    drop(viewing);
 
     // Driven through the host.
     let body = json!({"machine": "ssh://me@box", "session": session,
@@ -8895,6 +11496,88 @@ fn hibernation_is_refused_with_background_work() {
     sent(&client, &session, "2", json!({"type": "jobend"}), "idle");
     quiet();
     hibernated(&client, &session);
+}
+
+/// A subagent that writes to its session, whose cancel call never ran, or
+/// that a record outside the Desktop protocol says ended, still runs; one that is cancelled, by the agent's tool or by its owner,
+/// ends without a notice.
+#[test]
+fn a_session_works_until_its_subagent_ends_or_is_cancelled() {
+    let scratch = Scratch::new("agc");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+
+    for end in ["agentcancel", "agentstopped"] {
+        sent(
+            &client,
+            &session,
+            "1",
+            json!({"type": "subagent"}),
+            "working",
+        );
+        for (id, still) in [("2", "agentsays"), ("3", "agentkept"), ("5", "agentstray")] {
+            let request = relay::request(&session, id, json!({"type": still}));
+            assert_eq!(run_request(&client, &request)["record"]["success"], true);
+            // The server reads the agent's records in order: once it lists a
+            // question asked after this one, it has taken this one.
+            let ask = json!({"type": "ask", "tag": "q1"});
+            sent(&client, &session, "ask", ask, "waiting");
+            let answer = relay::answer_to(&session, "q1", &pi_rpc::UiAnswer::Confirmed(true));
+            client.send(&answer).unwrap();
+            let state = listed_after(&client, "waiting");
+            assert_eq!(state, "working", "{still}");
+            let error = refused(&client, &relay::hibernate(&session));
+            assert_eq!(
+                error["message"], "that session has background work running",
+                "{still}"
+            );
+        }
+        sent(&client, &session, "4", json!({"type": end}), "idle");
+    }
+}
+
+/// What the stopped agent left running is not the new one's.
+#[test]
+fn a_restarted_agent_does_not_keep_the_previous_ones_subagent() {
+    let scratch = Scratch::new("agr");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    sent(
+        &client,
+        &session,
+        "1",
+        json!({"type": "subagent"}),
+        "working",
+    );
+    client
+        .send(&relay::restart(
+            &session,
+            project.to_str().unwrap(),
+            None,
+            None,
+        ))
+        .unwrap();
+    next(&client, "detached");
+    client.send(&json!({"type": "list"})).unwrap();
+    assert_eq!(next(&client, "sessions")["sessions"][0]["state"], "idle");
 }
 
 #[test]

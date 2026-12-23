@@ -16,6 +16,16 @@ use crate::shared::language;
 use crate::shared::ui;
 use gentle_core::scroll;
 
+/// Ask only in the direction of travel. A short page (especially a folded
+/// message) may fit entirely; either edge must still be reachable by wheel.
+fn history_edges(offset: f32, max: f32, viewport: f32, dy: f32) -> (bool, bool) {
+    let margin = viewport / 4.;
+    (
+        dy > 0. && offset <= margin,
+        dy < 0. && max - offset <= margin,
+    )
+}
+
 /// Where a glide goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
@@ -97,10 +107,23 @@ impl SessionView {
         }));
     }
 
+    pub(super) fn page_on_scroll(&mut self, dy: Pixels, cx: &mut Context<Self>) {
+        let state = self.list.state();
+        let (top, bottom) = history_edges(
+            -f32::from(state.scroll_px_offset_for_scrollbar().y),
+            f32::from(state.max_offset_for_scrollbar().y),
+            f32::from(state.viewport_bounds().size.height),
+            f32::from(dy),
+        );
+        if top || bottom {
+            self.history_scroll(top, bottom, cx);
+        }
+    }
+
     /// One frame of the glide in progress; asks for the next frame until it
     /// lands. A target the list has measured eases in; one it hasn't is
     /// approached at cruise speed (rows get measured as they near the pane).
-    pub(super) fn step_glide(&mut self, window: &mut Window) {
+    pub(super) fn step_glide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(glide) = self.live.glide.as_ref() else {
             return;
         };
@@ -157,7 +180,11 @@ impl SessionView {
             }
         };
         if done {
+            let end = glide.target == Target::End;
             self.live.glide = None;
+            if end {
+                self.history_scroll(false, true, cx);
+            }
         }
         ui::request_animation_frame(window);
     }
@@ -194,7 +221,11 @@ impl SessionView {
     }
 
     fn end_rail_drag(&mut self, cx: &mut Context<Self>) {
-        if self.live.rail_drag.take().is_some() {
+        if let Some(drag) = self.live.rail_drag.take() {
+            // Wait for release so a new page cannot move the track mid-drag.
+            if let Some((_, top)) = self.live.rail_thumb {
+                self.page_on_scroll(px(drag.thumb_top - top), cx);
+            }
             // The thumb lingers like after a wheel scroll.
             self.on_user_scroll(cx);
             cx.notify();
@@ -246,8 +277,9 @@ impl SessionView {
     /// rail), the scroll thumb. Both come from the same estimate, so a mark
     /// sits where the thumb is when that message is at the top. Nothing
     /// while everything fits in the pane. The marks are painted in one
-    /// canvas with one hitbox; only the mark under the mouse is an element
-    /// (its tooltip and click).
+    /// canvas with one hitbox; only the mark under the mouse is a visible
+    /// element (its tooltip and click). Every other mark is an unseen node
+    /// with no hitbox, so screen readers and the driver still find it.
     pub(super) fn render_rail(
         &self,
         geometry: &RailGeometry,
@@ -397,6 +429,33 @@ impl SessionView {
         .bottom_0()
         .map(|d| if left { d.left_0() } else { d.right(px(2.)) })
         .w(px(16.));
+        // The marks the mouse is not on: nodes without a hitbox or a look,
+        // jumping to their message on an accessibility click only.
+        let glide = cx.entity().downgrade();
+        let unseen = rail_marks
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| Some(*at) != hovered)
+            .filter_map(|(at, mark)| {
+                let (ix, text) = marks.get(mark.last)?.clone();
+                let glide = glide.clone();
+                Some(
+                    side(div())
+                        .id(("rail-mark", ix))
+                        .role(Role::Button)
+                        .aria_label(text)
+                        .aria_toggled((Some(at) == active).into())
+                        .absolute()
+                        .top(px(mark.y))
+                        .w(px(16.))
+                        .h(px(9.))
+                        .mt(px(-4.))
+                        .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
+                            let _ = glide.update(cx, |this, cx| this.glide_to_item(ix, cx));
+                        })
+                        .test_support(),
+                )
+            });
         let pointed = hovered.and_then(|at| {
             let mark = rail_marks[at];
             let (ix, text) = marks.get(mark.last)?.clone();
@@ -404,6 +463,9 @@ impl SessionView {
             Some(
                 side(div())
                     .id(("rail-mark", ix))
+                    .role(Role::Button)
+                    .aria_label(text.clone())
+                    .aria_toggled(is_active.into())
                     .absolute()
                     .top(px(mark.y))
                     .w(px(16.))
@@ -427,7 +489,8 @@ impl SessionView {
                             .w(px(if is_active { 12. } else { 9. }))
                             .rounded_full()
                             .bg(if is_active { ui::accent() } else { ui::fg() }),
-                    ),
+                    )
+                    .test_support(),
             )
         });
         Some(
@@ -447,6 +510,7 @@ impl SessionView {
                 .child(thumb)
                 .children(follow)
                 .child(painted)
+                .children(unseen)
                 .children(pointed)
                 .into_any_element(),
         )
@@ -468,6 +532,8 @@ impl SessionView {
                 .child(
                     div()
                         .id("jump-down")
+                        .role(Role::Button)
+                        .aria_label(language::text(cx, "session.rail.latest_output"))
                         .size(rems(32. / 16.))
                         .flex()
                         .items_center()
@@ -484,9 +550,26 @@ impl SessionView {
                                 .build(window, cx)
                         })
                         .on_click(cx.listener(|this, _, _, cx| this.start_glide(Target::End, cx)))
-                        .child(Icon::new(IconName::ArrowDown).small()),
+                        .child(Icon::new(IconName::ArrowDown).small())
+                        .test_support(),
                 )
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::history_edges;
+
+    #[test]
+    fn history_viewport_pages_only_toward_the_approached_edge() {
+        assert_eq!(history_edges(100., 500., 400., 1.), (true, false));
+        assert_eq!(history_edges(400., 500., 400., -1.), (false, true));
+        assert_eq!(history_edges(250., 500., 400., -1.), (false, false));
+        assert_eq!(history_edges(0., 500., 400., -1.), (false, false));
+        assert_eq!(history_edges(0., 0., 400., 1.), (true, false));
+        assert_eq!(history_edges(0., 0., 400., -1.), (false, true));
+        assert_eq!(history_edges(0., 0., 400., 0.), (false, false));
     }
 }

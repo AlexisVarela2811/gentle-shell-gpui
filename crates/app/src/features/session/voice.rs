@@ -103,6 +103,16 @@ impl SessionView {
         self.voice_send_pending = false;
     }
 
+    /// Voice finished writing the composer. Its Change events arrive after
+    /// this (once the outermost update ends), so the length the composer
+    /// now has is recorded as already seen: the text voice wrote is not
+    /// typing and blows no kiss (a kiss per partial kept the frame loop
+    /// busy for the whole dictation).
+    pub(super) fn voice_done_writing(&mut self, cx: &App) {
+        self.voice_writing = false;
+        self.composer_len = self.composer.read(cx).value().len();
+    }
+
     /// A composer change: if the provisional region no longer holds exactly
     /// the text voice wrote (a user edit inside it, or before it shifting
     /// the offsets), detach the tracking and leave the text as-is. Voice's

@@ -7,9 +7,13 @@ name: Solvers
 #   approves the PR's current commit, merges it once CI is green, unless it
 #   touches a sensitive path (that needs a Code Owner).
 # - Run workflow adds or removes someone; only the owners of `/.github/` in
-#   CODEOWNERS can, and it commits the change to the default branch.
-# - Every 15 minutes, open PRs that change the list are closed: it's edited
-#   only through this workflow.
+#   CODEOWNERS can. `main` takes no direct commit, so it opens a PR with the
+#   change and merges it once the checks `main` requires pass.
+# - Every 15 minutes, open PRs that change the list are closed, except the
+#   ones this workflow opened: it's edited only through this workflow.
+# - `/ci`, `/retest`, `/ci-status` and `/ci-cancel` in a PR comment, from
+#   someone on the list, act on the CI runs of the PR's current commit. That
+#   job gets only the Actions token, with `actions: write`, never the owner's.
 #
 # Merges and list edits use the repository owner's token (the `SOLVE_TOKEN`
 # secret), as if the owner had clicked Merge: the Actions token can't get past
@@ -70,12 +74,49 @@ jobs:
           BODY: ${{ github.event.comment.body }}
         run: python3 .github/scripts/solvers.py solve
 
+  ci:
+    if: >-
+      github.event_name == 'issue_comment' &&
+      github.event.issue.pull_request &&
+      github.event.issue.state == 'open' &&
+      github.event.comment.user.type != 'Bot' &&
+      (startsWith(github.event.comment.body, '/ci') ||
+       startsWith(github.event.comment.body, '/retest'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # One command at a time per PR, every one kept: the default would drop a
+    # pending `/ci-cancel` when a `/ci-status` arrives behind it.
+    concurrency:
+      group: ci-command-${{ github.event.issue.number }}
+      queue: max
+    permissions:
+      actions: write
+      checks: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: .github
+      - name: Run a CI command
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.issue.number }}
+          SOLVER: ${{ github.event.comment.user.login }}
+          BODY: ${{ github.event.comment.body }}
+        run: python3 .github/scripts/solvers.py ci
+
   edit:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # Waits for the PR's CI (the tests on three systems).
+    timeout-minutes: 60
     concurrency:
       group: solvers-edit
+      queue: max
     permissions:
       contents: read
     steps:
