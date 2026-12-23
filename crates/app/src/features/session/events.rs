@@ -94,8 +94,12 @@ impl SessionView {
                 self.set_model_default(None, cx);
             }
             // The host closed a followed remote session on purpose: the tab
-            // closes as a deliberate local close does, with no stopped card.
-            Incoming::Closed => cx.emit(SessionEvent::CloseRequested),
+            // closes as a deliberate local close does, with no stopped card,
+            // and its teardown sends no close back for what the host ended.
+            Incoming::Closed => {
+                self.host_closed = true;
+                cx.emit(SessionEvent::CloseRequested)
+            }
         }
     }
 

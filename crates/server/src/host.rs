@@ -3542,7 +3542,9 @@ impl Server {
         state.sessions.retain(|session| session.id != id);
         state.persist(&self.saved_path());
         state.announce();
-        let mut told = Vec::new();
+        // Told while the state is still held, as the other clean ends are:
+        // a `detach` that finds the attachment gone must not answer ahead of
+        // the clean-close reason, which a tab would take as its failure.
         for client in &mut state.clients {
             let connection = client.connection.clone();
             let before = client.attached.len();
@@ -3550,12 +3552,8 @@ impl Server {
                 .attached
                 .retain(|attachment| attachment.session != id);
             if client.attached.len() < before {
-                told.push(connection);
+                let _ = connection.send(&wire::detached(id, wire::SESSION_CLOSED));
             }
-        }
-        drop(state);
-        for connection in told {
-            let _ = connection.send(&wire::detached(id, wire::SESSION_CLOSED));
         }
     }
 
@@ -4374,19 +4372,14 @@ impl Server {
         let paging = history_paging.then(crate::history::History::default);
         let gate = Gate::default();
         let records = Arc::new(records);
-        // Attached again: with the snapshot in hand, a close waiting to stop
-        // it is undone; one already under way (`closing`) is not undoable and
-        // ends this attachment cleanly. A failed setup above leaves the close
-        // pending.
-        let undone = !closing
+        // Attached again: a close waiting to stop it is undone once the
+        // forwarder that relays the snapshot is running; one already under
+        // way (`closing`) is not undoable and ends this attachment cleanly.
+        // A failed setup above leaves the close pending.
+        let had_close = !closing
             && state
                 .session(&session)
-                .is_some_and(|found| found.closed.take().is_some());
-        if undone {
-            eprintln!("session {session}: close undone");
-            state.persist(&self.saved_path());
-            state.announce();
-        }
+                .is_some_and(|found| found.closed.is_some());
         let client = state.client(number).ok_or(NOT_ATTACHED)?;
         let forwarder = Forwarder {
             session: session.clone(),
@@ -4409,14 +4402,38 @@ impl Server {
         });
         drop(state);
         let server = self.clone();
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("forward".into())
             .spawn(move || {
                 let end = forwarder.run(Some((&messages, &state_id)));
                 server.ended(number, serial, end);
-            })
-            .map(|_| ())
-            .map_err(|err| Refusal::from(err.to_string()))
+            });
+        if let Err(err) = spawned {
+            // No forwarder to hold this attachment: let it go so a later
+            // attach starts over, and leave a pending close pending.
+            let mut state = self.state.lock().unwrap();
+            if let Some(client) = state.client(number) {
+                client
+                    .attached
+                    .retain(|attachment| attachment.number != serial);
+            }
+            return Err(Refusal::from(err.to_string()));
+        }
+        if had_close {
+            // The snapshot reaches the client through a live forwarder now:
+            // undo the close unless it started meanwhile (the close timer can
+            // fire while the state lock is released).
+            let mut state = self.state.lock().unwrap();
+            let undone = state
+                .session(&session)
+                .is_some_and(|found| !found.closing && found.closed.take().is_some());
+            if undone {
+                eprintln!("session {session}: close undone");
+                state.persist(&self.saved_path());
+                state.announce();
+            }
+        }
+        Ok(())
     }
 
     /// Attachment `serial` of client `number` stopped forwarding: a client

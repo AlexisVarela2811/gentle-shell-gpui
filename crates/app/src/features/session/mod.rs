@@ -250,6 +250,10 @@ pub struct SessionView {
     /// The person answered "End it on <machine>": closing the tab ends the
     /// agent there, though its machine wouldn't end it on its own.
     end_remote: bool,
+    /// The host closed the followed session on purpose: the tab ends on its
+    /// own and its teardown sends no `close` back to the host, where a
+    /// replacement agent under that id would take it as its own close.
+    host_closed: bool,
     /// The last snapshot of that session: how many of its messages were
     /// settled (all but the last, which may have been mid-turn), and a hash
     /// of its session id and them (`rpc::conversation_key`).
@@ -599,6 +603,7 @@ impl SessionView {
             served_file: None,
             keep_running: false,
             end_remote: false,
+            host_closed: false,
             remote_shown: None,
             composer,
             composer_focused: false,
@@ -783,7 +788,7 @@ impl SessionView {
     ///
     /// [`UNDO_CLOSE_SECS`]: pi_rpc::remote::relay::UNDO_CLOSE_SECS
     pub fn close_agent(&self, cx: &mut App) {
-        if self.keep_running {
+        if self.keep_running || self.host_closed {
             return;
         }
         let undo = Some(pi_rpc::remote::relay::UNDO_CLOSE_SECS);
