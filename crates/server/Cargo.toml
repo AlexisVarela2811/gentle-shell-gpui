@@ -37,6 +37,10 @@ httparse = "1.10"
 base64 = "0.22"
 ureq = { version = "3", features = ["platform-verifier"] }
 
+# Windows version info (`build.rs`); already in Cargo.lock through the app.
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
 [target.'cfg(unix)'.dependencies]
 # PTY and controlling-terminal syscalls (Linux and macOS terminals); already
 # pinned in Cargo.lock.

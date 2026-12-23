@@ -895,6 +895,7 @@
   "settings.about.third_party.section": "Third-party licenses",
   "settings.about.third_party.description": "The animated scenes and the Rust crates built into the app keep their own licenses.",
   "settings.about.scenes_license": "Scenes license",
+  "settings.about.pictures_license": "Theme picture credits",
   "settings.about.dependencies": "Dependencies",
   "notices.title": "Notifications",
   "notices.unread_suffix": " new",

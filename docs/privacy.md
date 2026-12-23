@@ -10,6 +10,7 @@ Gentle AI sends a random install ID with an install event and a daily heartbeat,
 
 To turn it off, use any of these:
 
+- In the Windows installer: tick **Turn off Gentle AI's anonymous usage telemetry**. It sets `GENTLE_AI_TELEMETRY=0` for your user, which also covers other installs of Gentle AI and stays after uninstalling. Delete that variable to turn telemetry back on.
 - In the app, with an agent tab open: **Configuration → General → Diagnostics → Send usage telemetry**.
 - Set `GENTLE_AI_TELEMETRY=0` or `DO_NOT_TRACK=1` before starting the app.
 - Run `gentle-ai telemetry disable`.
