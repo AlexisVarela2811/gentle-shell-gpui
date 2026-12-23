@@ -35,10 +35,10 @@ Download the asset for your system from [Releases](https://github.com/Gentleman-
 If you set the server to start with your computer, undo it before removing the app:
 
 - **Windows** (PowerShell): `& "$env:LOCALAPPDATA\Programs\Gentle Shell\gentle-shell-server.exe" uninstall`
-- **macOS**: `"/Applications/Gentle Shell.app/Contents/MacOS/gentle-shell-server" uninstall`
+- **macOS**: `"/Applications/Gentle Shell.app/Contents/MacOS/gentle-shell-server" uninstall` (if you built it from source, the app is in `~/Applications`)
 - **Linux**: `./gentle-shell-server uninstall`, from the folder you extracted
 
-Data folders stay until you delete them. Gentle Shell itself is separate: your sessions and sign-ins live in `~/.gentle-shell` (`~/.pi/agent` if you linked it to Pi; `%LOCALAPPDATA%\gentle-shell` for the copy Gentle AI installs on Windows). Other installs of Gentle Shell or Pi may use those folders too, so delete them only if you no longer need them.
+Data folders stay until you delete them. Gentle Shell itself is separate: your sessions and sign-ins live in `~/.gentle-shell` (`~/.pi/agent` if you linked it to Pi; for the copy Gentle AI installs, `~/.local/share/gentle-shell` or, on Windows, `%LOCALAPPDATA%\gentle-shell`). Other installs of Gentle Shell or Pi may use those folders too, so delete them only if you no longer need them.
 
 ## From source (no release installed)
 

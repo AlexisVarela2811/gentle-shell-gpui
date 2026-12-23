@@ -44,4 +44,4 @@ Those services apply their own privacy policies, including [GitHub](https://docs
 
 ## Your data
 
-The app keeps its settings, logs, and themes on your computer. Gentle Shell keeps your sessions and sign-ins in its own folder, `~/.gentle-shell` by default, or in `~/.pi/agent` if you linked it to Pi. On Windows, the copy Gentle AI installs uses `%LOCALAPPDATA%\gentle-shell`. Uninstalling the app leaves these folders in place: see [Uninstall](install.md#uninstall) to delete them.
+The app keeps its settings, logs, and themes on your computer. Gentle Shell keeps your sessions and sign-ins in its own folder, `~/.gentle-shell` by default, or in `~/.pi/agent` if you linked it to Pi. The copy Gentle AI installs uses `~/.local/share/gentle-shell` or, on Windows, `%LOCALAPPDATA%\gentle-shell`. These are the defaults: environment variables can change them. Uninstalling the app leaves these folders in place: see [Uninstall](install.md#uninstall) to delete them.
