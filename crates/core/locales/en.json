@@ -2567,6 +2567,7 @@
   "workspace.machines.session_end": "End \"{title}\" on {machine}: its agent stops",
   "workspace.machines.add_workspace": "Add workspace…",
   "workspace.machines.add_workspace_detail": "Choose a folder on {}",
+  "workspace.machines.fold": "Expand or collapse \"{}\"",
   "workspace.machines.fold_all": "Collapse all machines",
   "workspace.machines.unfold_all": "Expand all machines",
   "workspace.machines.toggle_sessions": "Show or hide the sessions of \"{}\"",

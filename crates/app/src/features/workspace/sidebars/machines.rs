@@ -240,7 +240,7 @@ impl Workspace {
                 cx,
             ));
             if !unfolded {
-                self.hide_bots(&saved.fingerprint);
+                self.hide_bots(&saved.fingerprint, cx);
                 continue;
             }
             let mut guide = Self::indent_guide();
@@ -678,8 +678,7 @@ impl Workspace {
     ) -> impl IntoElement {
         let indicator = super::tone_status(tone, cx.reduce_motion());
         let state = tone.and_then(|tone| super::tone_text(tone, cx));
-        let fold_label =
-            language::text(cx, "workspace.machines.toggle_sessions").replace("{}", &saved.name);
+        let fold_label = language::text(cx, "workspace.machines.fold").replace("{}", &saved.name);
         let folding = saved.fingerprint.clone();
         let address = saved.address();
         let (status, why) = match connection {

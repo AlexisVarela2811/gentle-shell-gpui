@@ -2567,6 +2567,7 @@
   "workspace.machines.session_end": "Terminar \"{title}\" en {machine}: su agente se detiene",
   "workspace.machines.add_workspace": "Agregar workspace…",
   "workspace.machines.add_workspace_detail": "Elige una carpeta en {}",
+  "workspace.machines.fold": "Desplegar o contraer \"{}\"",
   "workspace.machines.fold_all": "Contraer todas las máquinas",
   "workspace.machines.unfold_all": "Desplegar todas las máquinas",
   "workspace.machines.toggle_sessions": "Mostrar u ocultar las sesiones de \"{}\"",
