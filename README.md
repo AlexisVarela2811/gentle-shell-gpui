@@ -328,7 +328,7 @@ Your existing Gentle Shell setup (home, models, profiles, sign-ins, permission m
 | **Windows** | `gentle-shell-gpui-<version>-windows-x86_64-setup.exe` | Run it; it installs for your user only, without admin rights. If SmartScreen warns: **More info** → **Run anyway**. |
 | **Linux** | `gentle-shell-gpui-<version>-linux-x86_64.tar.gz` | Extract it and run `gentle-shell-gpui-<version>/gentle-shell-gpui`. It needs WebKitGTK 4.1 (`libwebkit2gtk-4.1-0` on Debian or Ubuntu). |
 
-To check a download, compare its SHA-256 with `SHA256SUMS` in the same release. Later versions install from inside the app.
+To check a download, compare its SHA-256 with `SHA256SUMS` in the same release. Later versions install from inside the app. Windows files are not signed yet: see the [code signing policy](docs/code-signing-policy.md), [privacy](docs/privacy.md) and [how to uninstall](docs/install.md#uninstall).
 
 ---
 
@@ -372,6 +372,8 @@ cargo run --release -- .
 | [Architecture](docs/architecture.md) | Boundaries, dependency rules, testing, and where each thing goes. |
 | [Design system](docs/design-system.md) | Colors, typography, components, animations and screen patterns. |
 | [Integrations](docs/integrations.md) | How the app talks to Gentle Shell and other services. |
+| [Code signing policy](docs/code-signing-policy.md) | What gets signed, who approves it, and the current status. |
+| [Privacy](docs/privacy.md) | What leaves your computer and how to turn off telemetry. |
 | [Development](docs/development.md) | Building, isolated testing, CI and releases. |
 | [Decisions (ADRs)](docs/adr/) | Why things are the way they are. |
 | [AGENTS.md](AGENTS.md) | The short entry point for new developers and AI agents. |
@@ -438,4 +440,4 @@ Everyone who has committed to this repository is credited in [CREDITS.md](CREDIT
   <img src="https://img.shields.io/badge/License-MIT-F095C8?style=for-the-badge&labelColor=1A1218" alt="MIT License">
 </p>
 
-> **Trademark notice:** The gentle-shell™ and gentle-pi™ names and associated logos are trademarks of Alan Buscaglia. The MIT License applies to the code; it does not permit implying endorsement or official affiliation. See Gentle Shell's [TRADEMARKS.md](https://github.com/Gentleman-Programming/gentle-shell/blob/main/TRADEMARKS.md).
+> **Trademark notice:** The gentle-shell™ and gentle-pi™ names and associated logos are trademarks of Alan Buscaglia. The [MIT License](LICENSE) applies to the code; it does not permit implying endorsement or official affiliation. See Gentle Shell's [TRADEMARKS.md](https://github.com/Gentleman-Programming/gentle-shell/blob/main/TRADEMARKS.md).
