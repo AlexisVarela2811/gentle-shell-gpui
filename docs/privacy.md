@@ -35,12 +35,12 @@ There is no setting to turn off the update check or the avatars yet. App updates
 | Setup and optional tools | Download requests | Node.js, npm, GitHub, Homebrew, Adoptium, and other publishers |
 | Contribution calendar from GitHub | Your Git email or GitHub user | GitHub |
 | In-app browser, HTML panels, and theme links | Whatever the page you or an agent opens requests | That site |
-| Phone notifications | Session title, status, and machine name. Web Push is encrypted end to end; ntfy is not | Google or Apple, or your ntfy server |
-| Crash report | Nothing until you submit the GitHub draft, which you can edit first | GitHub |
+| Phone notifications | Session title, status, and machine name. Web Push is encrypted end to end; ntfy is not, and with Tailscale it also carries a link with the host name and the machine and session IDs | Google or Apple, or your ntfy server |
+| Crash report | Nothing until you click **Report**. You can edit the title and text first; GitHub receives them when its draft page opens | GitHub |
 | Engram with a remote `ENGRAM_URL` | Your memory requests and its token | The server you set |
 
 Those services apply their own privacy policies, including [GitHub](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement) and [Gravatar](https://automattic.com/privacy/).
 
 ## Your data
 
-The app keeps its settings, logs, and themes on your computer. Gentle Shell keeps your sessions and sign-ins in its own folder, `~/.gentle-shell` by default. Uninstalling the app leaves these folders in place: see [Uninstall](install.md#uninstall) to delete them.
+The app keeps its settings, logs, and themes on your computer. Gentle Shell keeps your sessions and sign-ins in its own folder, `~/.gentle-shell` by default, or in `~/.pi/agent` if you linked it to Pi. On Windows, the copy Gentle AI installs uses `%LOCALAPPDATA%\gentle-shell`. Uninstalling the app leaves these folders in place: see [Uninstall](install.md#uninstall) to delete them.

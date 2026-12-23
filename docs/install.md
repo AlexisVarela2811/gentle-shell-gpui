@@ -32,9 +32,13 @@ Download the asset for your system from [Releases](https://github.com/Gentleman-
 | **macOS** | Move **Gentle Shell** from Applications to the Trash | `~/Library/Application Support/gentle-shell-gpui` and `~/Library/Application Support/gentle-shell-server` |
 | **Linux** | Choose **Remove desktop entry** in the command palette, then delete the folder you extracted | `~/.local/share/gentle-shell-gpui` and `~/.local/state/gentle-shell-server` |
 
-If you set the server to start with your computer, run `gentle-shell-server uninstall` before removing the app. On Windows the program is in `%LOCALAPPDATA%\Programs\Gentle Shell`.
+If you set the server to start with your computer, undo it before removing the app:
 
-Data folders stay until you delete them. Gentle Shell itself is separate: your sessions and sign-ins live in `~/.gentle-shell`, which other installs of Gentle Shell also use.
+- **Windows** (PowerShell): `& "$env:LOCALAPPDATA\Programs\Gentle Shell\gentle-shell-server.exe" uninstall`
+- **macOS**: `"/Applications/Gentle Shell.app/Contents/MacOS/gentle-shell-server" uninstall`
+- **Linux**: `./gentle-shell-server uninstall`, from the folder you extracted
+
+Data folders stay until you delete them. Gentle Shell itself is separate: your sessions and sign-ins live in `~/.gentle-shell` (`~/.pi/agent` if you linked it to Pi; `%LOCALAPPDATA%\gentle-shell` for the copy Gentle AI installs on Windows). Other installs of Gentle Shell or Pi may use those folders too, so delete them only if you no longer need them.
 
 ## From source (no release installed)
 
