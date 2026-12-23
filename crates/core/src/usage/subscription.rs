@@ -5,7 +5,7 @@
 use serde_json::{Map, Value};
 
 use super::finite;
-use super::time::{DAY, HOUR, MINUTE, WEEK, clock, local_day, parse_iso_ms};
+use super::time::{DAY, HOUR, MINUTE, WEEK, clock_text, local_day, parse_iso_ms};
 
 pub const CODEX_PROVIDER: &str = "openai-codex";
 pub const OPENAI_PROVIDER: &str = "openai";
@@ -56,26 +56,61 @@ pub fn window_label(seconds: i64) -> String {
     }
 }
 
-pub fn format_reset(reset_at: Option<i64>, now: i64) -> String {
+/// The catalog's text for a key, in the language in use.
+pub type Text<'a> = &'a dyn Fn(&'static str) -> String;
+
+/// A catalog text with each `{name}` replaced by its value.
+fn fill(template: String, values: &[(&str, String)]) -> String {
+    values.iter().fold(template, |text, (name, value)| {
+        text.replace(&format!("{{{name}}}"), value)
+    })
+}
+
+/// How long until a window resets, in the words of `text`: "resets in 2h 5m".
+pub fn format_reset(reset_at: Option<i64>, now: i64, text: Text) -> String {
     let Some(reset_at) = reset_at else {
         return String::new();
     };
     let seconds = (reset_at - now).div_euclid(1000);
     if seconds <= 0 {
-        "resets now".into()
+        text("usage.reset.now")
     } else if seconds < HOUR {
-        format!(
-            "resets in {}m",
-            ((seconds as f64 / MINUTE as f64).round() as i64).max(1)
+        let minutes = ((seconds as f64 / MINUTE as f64).round() as i64).max(1);
+        fill(
+            text("usage.reset.in_minutes"),
+            &[("minutes", minutes.to_string())],
         )
     } else if seconds < DAY {
-        format!(
-            "resets in {}h {}m",
-            seconds / HOUR,
-            (seconds % HOUR) / MINUTE
+        fill(
+            text("usage.reset.in_hours"),
+            &[
+                ("hours", (seconds / HOUR).to_string()),
+                ("minutes", ((seconds % HOUR) / MINUTE).to_string()),
+            ],
         )
     } else {
-        format!("resets in {}d {}h", seconds / DAY, (seconds % DAY) / HOUR)
+        fill(
+            text("usage.reset.in_days"),
+            &[
+                ("days", (seconds / DAY).to_string()),
+                ("hours", ((seconds % DAY) / HOUR).to_string()),
+            ],
+        )
+    }
+}
+
+/// "updated just now" / "updated 2m ago": how old a fetch is, for the plan
+/// card and the Usage screen.
+pub fn updated_ago(fetched_at: i64, now: i64, text: Text) -> String {
+    let minutes = (now - fetched_at) / 60_000;
+    if minutes < 1 {
+        text("usage.card.updated_now")
+    } else {
+        format!(
+            "{} {minutes}{}",
+            text("usage.card.updated_prefix"),
+            text("usage.card.updated_suffix")
+        )
     }
 }
 
@@ -294,9 +329,9 @@ pub fn windows_by_length(limits: &[UsageLimit]) -> Vec<UsageWindow> {
 /// models" — the payload's own label otherwise, and "period" for NaN's
 /// billing-period allowance (whose `window_seconds` counts down to the
 /// reset instead of naming a window length).
-pub fn window_display_label(window: &UsageWindow) -> String {
+pub fn window_display_label(window: &UsageWindow, text: Text) -> String {
     if window.label.is_empty() {
-        return "period".into();
+        return text("usage.card.period");
     }
     // Exactly a week: a longer window (OpenCode Go's month) is not weekly.
     let week =
@@ -304,9 +339,9 @@ pub fn window_display_label(window: &UsageWindow) -> String {
     let five_hours = window.label == "5h"
         || (window.window_seconds > 0.0 && window.window_seconds == 5.0 * HOUR as f64);
     if week {
-        "Weekly · all models".into()
+        text("usage.window.weekly")
     } else if five_hours {
-        "5-hour limit".into()
+        text("usage.window.five_hour")
     } else {
         window.label.clone()
     }
@@ -314,21 +349,38 @@ pub fn window_display_label(window: &UsageWindow) -> String {
 
 /// When this window resets, in the reader's local clock (`offset_secs` from
 /// UTC): a reset later the same local day reads "resets at 5:30 p.m.", a
-/// later day reads "resets Sun 6:00 a.m.", and a past or unknown reset says
-/// nothing.
-pub fn reset_clock_label(reset_at: Option<i64>, now: i64, offset_secs: i64) -> String {
+/// later day reads "resets Sun 6:00 a.m." (a 24-hour clock where the language
+/// writes one), and a past or unknown reset says nothing.
+pub fn reset_clock_label(reset_at: Option<i64>, now: i64, offset_secs: i64, text: Text) -> String {
     let Some(reset_at) = reset_at.filter(|at| *at > now) else {
         return String::new();
     };
-    let clock = |ms: i64| clock(ms, offset_secs);
+    let time = clock_text(reset_at, offset_secs, text);
     if local_day(reset_at, offset_secs) == local_day(now, offset_secs) {
-        format!("resets at {}", clock(reset_at))
+        fill(text("usage.reset.at"), &[("time", time)])
     } else {
-        const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-        // 1970-01-01 (day 0) was a Thursday, four days into the table.
-        let weekday = (local_day(reset_at, offset_secs) + 4).rem_euclid(7) as usize;
-        format!("resets {} {}", WEEKDAYS[weekday], clock(reset_at))
+        // 1970-01-01 (day 0) was a Thursday.
+        let weekday = weekday(local_day(reset_at, offset_secs));
+        fill(
+            text("usage.reset.on"),
+            &[("day", text(WEEKDAYS[weekday])), ("time", time)],
+        )
     }
+}
+
+/// The seven day names in the catalog, Sunday first.
+const WEEKDAYS: [&str; 7] = [
+    "date.weekday.sun",
+    "date.weekday.mon",
+    "date.weekday.tue",
+    "date.weekday.wed",
+    "date.weekday.thu",
+    "date.weekday.fri",
+    "date.weekday.sat",
+];
+
+fn weekday(day: i64) -> usize {
+    (day + 4).rem_euclid(7) as usize
 }
 
 fn parse_codex_window(raw: Option<&Value>, now: i64) -> Option<UsageWindow> {
@@ -596,16 +648,22 @@ pub fn account_id_from_token(token: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        LimitTone, ProviderUsage, UsageLimit, UsageWindow, group_usage_limits,
+        LimitTone, ProviderUsage, UsageLimit, UsageWindow, format_reset, group_usage_limits,
         humanize_provider_id, limit_tone, parse_codex_usage, parse_nan_quota, provider_alias,
-        reset_clock_label, same_subscription, scope_usage, usage_scope, window_display_label,
-        windows_by_length, windows_most_used,
+        reset_clock_label, same_subscription, scope_usage, updated_ago, usage_scope,
+        window_display_label, windows_by_length, windows_most_used,
     };
     use crate::usage::time::{DAY, HOUR, MINUTE, WEEK, days_from_civil, parse_iso_ms};
     use serde_json::Value;
     use serde_json::json;
 
     const NOW: i64 = 1_762_400_000_000;
+
+    /// The words each key is drawn with in one language.
+    fn read(language: &'static str) -> impl Fn(&'static str) -> String {
+        let catalog = crate::locale::Catalog::builtin();
+        move |key| catalog.text(language, key).to_string()
+    }
 
     fn window(label: &str, percent: f64) -> UsageWindow {
         UsageWindow {
@@ -663,11 +721,12 @@ mod tests {
     #[test]
     fn reset_clock_speaks_the_local_day() {
         // 2025-11-06 is a Thursday; 2025-11-07 a Friday.
+        let en = read("en");
         let day = days_from_civil(2025, 11, 6);
         let now = day * DAY * 1000 + (10 * HOUR + 30 * MINUTE) * 1000;
         // Same local day: a plain clock time.
         assert_eq!(
-            reset_clock_label(Some(now + 7 * HOUR * 1000), now, 0),
+            reset_clock_label(Some(now + 7 * HOUR * 1000), now, 0, &en),
             "resets at 5:30 p.m."
         );
         // A later day: short weekday first.
@@ -675,7 +734,8 @@ mod tests {
             reset_clock_label(
                 Some(now + DAY * 1000 - (4 * HOUR + 30 * MINUTE) * 1000),
                 now,
-                0
+                0,
+                &en
             ),
             "resets Fri 6:00 a.m."
         );
@@ -684,30 +744,111 @@ mod tests {
             reset_clock_label(
                 Some(now + DAY * 1000 + 13 * HOUR * 1000 + 30 * MINUTE * 1000),
                 now,
-                0
+                0,
+                &en
             ),
             "resets Sat 12:00 a.m."
         );
         assert_eq!(
-            reset_clock_label(Some(now + 2 * HOUR * 1000), now, 0),
+            reset_clock_label(Some(now + 2 * HOUR * 1000), now, 0, &en),
             "resets at 12:30 p.m."
         );
         // A past or unknown reset says nothing.
-        assert_eq!(reset_clock_label(Some(now - 1), now, 0), "");
-        assert_eq!(reset_clock_label(Some(now), now, 0), "");
-        assert_eq!(reset_clock_label(None, now, 0), "");
+        assert_eq!(reset_clock_label(Some(now - 1), now, 0, &en), "");
+        assert_eq!(reset_clock_label(Some(now), now, 0, &en), "");
+        assert_eq!(reset_clock_label(None, now, 0, &en), "");
         // The offset moves the local day: 10:30 UTC with a -5h offset is
         // 5:30 a.m. local, and a 17:30 UTC reset lands on the same local day.
         let offset = -5 * HOUR;
         assert_eq!(
-            reset_clock_label(Some(now + 7 * HOUR * 1000), now, offset),
+            reset_clock_label(Some(now + 7 * HOUR * 1000), now, offset, &en),
             "resets at 12:30 p.m."
         );
         // Just before local midnight: the reset lands on the next day.
         let utc_now = day * DAY * 1000 + 3 * HOUR * 1000; // local 22:00 the day before
         assert_eq!(
-            reset_clock_label(Some(day * DAY * 1000 + 9 * HOUR * 1000), utc_now, offset),
+            reset_clock_label(
+                Some(day * DAY * 1000 + 9 * HOUR * 1000),
+                utc_now,
+                offset,
+                &en
+            ),
             "resets Thu 4:00 a.m."
+        );
+    }
+
+    #[test]
+    fn reset_clock_in_spanish_uses_a_24_hour_clock_and_spanish_weekdays() {
+        let es = read("es");
+        let day = days_from_civil(2025, 11, 6);
+        let now = day * DAY * 1000 + (10 * HOUR + 30 * MINUTE) * 1000;
+        let at = |seconds: i64| Some(now + seconds * 1000);
+        // Same local day.
+        assert_eq!(
+            reset_clock_label(at(7 * HOUR), now, 0, &es),
+            "se reinicia a las 17:30"
+        );
+        assert_eq!(
+            reset_clock_label(at(8 * HOUR + 40 * MINUTE), now, -5 * HOUR, &es),
+            "se reinicia a las 14:10"
+        );
+        // Another weekday: the Spanish short name, then the clock.
+        assert_eq!(
+            reset_clock_label(at(DAY - (4 * HOUR + 30 * MINUTE)), now, 0, &es),
+            "se reinicia vie 6:00"
+        );
+        assert_eq!(
+            reset_clock_label(at(2 * DAY), now, 0, &es),
+            "se reinicia sáb 10:30"
+        );
+        assert_eq!(
+            reset_clock_label(at(DAY + 13 * HOUR + 30 * MINUTE), now, 0, &es),
+            "se reinicia sáb 0:00"
+        );
+        // Past or unknown: nothing, in any language.
+        assert_eq!(reset_clock_label(at(-1), now, 0, &es), "");
+        assert_eq!(reset_clock_label(None, now, 0, &es), "");
+    }
+
+    #[test]
+    fn relative_resets_read_in_both_languages() {
+        let (en, es) = (read("en"), read("es"));
+        let at = |seconds: i64| Some(NOW + seconds * 1000);
+        let cases = [
+            (at(-1), "resets now", "se reinicia ahora"),
+            (at(0), "resets now", "se reinicia ahora"),
+            (at(30 * MINUTE), "resets in 30m", "se reinicia en 30 min"),
+            (
+                at(2 * HOUR + 5 * MINUTE),
+                "resets in 2h 5m",
+                "se reinicia en 2 h 5 min",
+            ),
+            (
+                at(3 * DAY + 4 * HOUR),
+                "resets in 3d 4h",
+                "se reinicia en 3 d 4 h",
+            ),
+        ];
+        for (reset, english, spanish) in cases {
+            assert_eq!(format_reset(reset, NOW, &en), english);
+            assert_eq!(format_reset(reset, NOW, &es), spanish);
+        }
+        assert_eq!(format_reset(None, NOW, &en), "");
+        assert_eq!(format_reset(None, NOW, &es), "");
+    }
+
+    #[test]
+    fn updated_notes_read_in_both_languages() {
+        let (en, es) = (read("en"), read("es"));
+        assert_eq!(updated_ago(NOW - 30_000, NOW, &en), "updated just now");
+        assert_eq!(
+            updated_ago(NOW - 30_000, NOW, &es),
+            "actualizado hace instantes"
+        );
+        assert_eq!(updated_ago(NOW - 2 * 60_000, NOW, &en), "updated 2m ago");
+        assert_eq!(
+            updated_ago(NOW - 2 * 60_000, NOW, &es),
+            "actualizado hace 2 min"
         );
     }
 
@@ -779,21 +920,25 @@ mod tests {
 
     #[test]
     fn window_labels_speak_like_the_plan_card() {
+        let en = read("en");
         // The two windows Claude reports read like the plan, everything else
         // keeps the payload's label ("period" for NaN's billing-period
         // allowance, whose `window_seconds` counts down instead).
-        assert_eq!(window_display_label(&window("5h", 0.0)), "5-hour limit");
         assert_eq!(
-            window_display_label(&window("week", 0.0)),
+            window_display_label(&window("5h", 0.0), &en),
+            "5-hour limit"
+        );
+        assert_eq!(
+            window_display_label(&window("week", 0.0), &en),
             "Weekly · all models"
         );
         assert_eq!(
-            window_display_label(&window("7d", 0.0)),
+            window_display_label(&window("7d", 0.0), &en),
             "Weekly · all models"
         );
-        assert_eq!(window_display_label(&window("1d", 0.0)), "1d");
-        assert_eq!(window_display_label(&window("4h", 0.0)), "4h");
-        assert_eq!(window_display_label(&window("", 0.0)), "period");
+        assert_eq!(window_display_label(&window("1d", 0.0), &en), "1d");
+        assert_eq!(window_display_label(&window("4h", 0.0), &en), "4h");
+        assert_eq!(window_display_label(&window("", 0.0), &en), "period");
         // NaN's billing-period allowance keeps "period" even when its
         // remaining time coincides with a window length: only a payload that
         // names the window gets the friendly name.
@@ -801,15 +946,35 @@ mod tests {
             window_seconds: 5.0 * HOUR as f64,
             ..window("", 0.0)
         };
-        assert_eq!(window_display_label(&five_hours_left), "period");
+        assert_eq!(window_display_label(&five_hours_left, &en), "period");
         // A month is not a week, however long its window.
         assert_eq!(
-            window_display_label(&window_len("month", 0.0, 30.0 * DAY as f64)),
+            window_display_label(&window_len("month", 0.0, 30.0 * DAY as f64), &en),
             "month"
         );
         assert_eq!(
-            window_display_label(&window_len("168h", 0.0, WEEK as f64)),
+            window_display_label(&window_len("168h", 0.0, WEEK as f64), &en),
             "Weekly · all models"
+        );
+    }
+
+    #[test]
+    fn window_labels_in_spanish() {
+        let es = read("es");
+        assert_eq!(
+            window_display_label(&window("5h", 0.0), &es),
+            "Límite de 5 horas"
+        );
+        assert_eq!(
+            window_display_label(&window("week", 0.0), &es),
+            "Semanal · todos los modelos"
+        );
+        assert_eq!(window_display_label(&window("", 0.0), &es), "período");
+        // The payload's own label is not ours to translate.
+        assert_eq!(window_display_label(&window("4h", 0.0), &es), "4h");
+        assert_eq!(
+            window_display_label(&window_len("month", 0.0, 30.0 * DAY as f64), &es),
+            "month"
         );
     }
 

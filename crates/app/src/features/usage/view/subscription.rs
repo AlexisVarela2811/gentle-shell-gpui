@@ -1,6 +1,6 @@
 //! Subscription tab: one card per signed-in provider, a meter per window.
 
-use gentle_core::usage::subscription::{UsageLimit, format_reset};
+use gentle_core::usage::subscription::{UsageLimit, format_reset, updated_ago};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -24,37 +24,6 @@ fn bar_color(percent: f64) -> Hsla {
         // The calm band splits at 50: a half-spent window takes the accent.
         LimitTone::Calm if percent >= 50.0 => ui::accent(),
         LimitTone::Calm => ui::success(),
-    }
-}
-
-/// The minutes a fetch is old, for the card's freshness line.
-fn updated_minutes(fetched_at: i64, now: i64) -> i64 {
-    (now - fetched_at) / 60_000
-}
-
-/// The Usage screen's "updated Nm ago" line, shared with the session's
-/// plan-limits chip. English, because that chip composes it with no `&App`
-/// (`session/view/plan_limits.rs`); the card draws [`updated_line`].
-pub(crate) fn updated_ago(fetched_at: i64, now: i64) -> String {
-    let minutes = updated_minutes(fetched_at, now);
-    if minutes < 1 {
-        "updated just now".into()
-    } else {
-        format!("updated {minutes}m ago")
-    }
-}
-
-/// The same line in the interface language.
-fn updated_line(fetched_at: i64, now: i64, cx: &App) -> String {
-    let minutes = updated_minutes(fetched_at, now);
-    if minutes < 1 {
-        language::text(cx, "usage.card.updated_now")
-    } else {
-        format!(
-            "{} {minutes}{}",
-            language::text(cx, "usage.card.updated_prefix"),
-            language::text(cx, "usage.card.updated_suffix")
-        )
     }
 }
 
@@ -249,7 +218,7 @@ impl UsageView {
                                 .truncate()
                                 .text_xs()
                                 .text_color(ui::faint())
-                                .child(updated_line(at, now, cx)),
+                                .child(updated_ago(at, now, &|key| language::text(cx, key))),
                         )
                     }),
             )
@@ -348,7 +317,9 @@ impl UsageView {
                             .truncate()
                             .text_xs()
                             .text_color(ui::faint())
-                            .child(format_reset(window.reset_at, now)),
+                            .child(format_reset(window.reset_at, now, &|key| {
+                                language::text(cx, key)
+                            })),
                     )
             }))
             .into_any_element()

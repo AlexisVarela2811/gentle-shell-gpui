@@ -1,0 +1,10 @@
+Privacy
+
+Gentle Shell sends no telemetry or crash reports of its own.
+
+The agents you run in it use Gentle AI, which sends anonymous usage telemetry by default: a random install ID with an install event and a daily heartbeat, and the provider, model, tokens, error category and duration of each reply. It sends no prompts, replies, code or file paths. You can turn it off on the next pages, or later in Configuration > General > Diagnostics.
+
+The app also contacts GitHub to look for updates, and GitHub and Gravatar to show the pictures of commit authors. Your prompts go to the AI provider you choose.
+
+Full policy:
+https://github.com/Gentleman-Programming/gentle-shell-gpui/blob/main/docs/privacy.md

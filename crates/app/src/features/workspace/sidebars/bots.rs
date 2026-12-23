@@ -18,7 +18,7 @@ use crate::features::bots::{
 };
 use crate::features::explorer::{ExplorerEvent, ExplorerView};
 use crate::features::remote::{self, AssignmentHistory, AssignmentRun, MachineState};
-use gentle_core::remote_machines::THIS_MACHINE;
+use gentle_core::remote_machines::{THIS_MACHINE, Tone, folder_tone};
 use gpui_kit::component::input::{Enter, Textarea, TextareaState};
 
 /// What a focusable row of a machine's bots is.
@@ -166,6 +166,34 @@ impl Workspace {
         } else {
             group.child(rows)
         })
+    }
+
+    /// The most urgent thing machine `target`'s bots are at, for its row
+    /// while it is folded.
+    pub(super) fn bots_tone(target: &str, cx: &App) -> Option<Tone> {
+        let machine = bots::machine(target, cx)?;
+        folder_tone(machine.bots.listed.iter().flatten().filter_map(|bot| {
+            match bots::bot_doing(machine, &bot.id) {
+                (_, true) => Some(Tone::Waiting),
+                (0, false) => None,
+                _ => Some(Tone::Working),
+            }
+        }))
+    }
+
+    /// Machine `target` is folded: the keyboard has none of its bots to go
+    /// through, and what they do is still read, for its row.
+    pub(super) fn hide_bots(&self, target: &str, cx: &mut Context<Self>) {
+        self.bots.order.borrow_mut().remove(target);
+        let keys: Vec<BotKey> = bots::machine(target, cx)
+            .and_then(|machine| machine.bots.listed.as_ref())
+            .into_iter()
+            .flatten()
+            .map(|bot| (target.to_owned(), bot.id.clone()))
+            .collect();
+        for key in &keys {
+            self.read_bot(key, self.bots.expanded.contains(key), cx);
+        }
     }
 
     /// "Bots · <machine>" and, where a bot can be made, its ＋; the new-bot
@@ -1367,6 +1395,8 @@ impl Workspace {
         self.bots
             .focus_handle(&Row::Header(target.clone()).focus_key(), cx)
             .focus(window, cx);
+        // Its machine unfolds, or there is nothing to show.
+        self.fold_machines(std::slice::from_ref(&target), false, cx);
         self.bots.reveal = Some(target);
         cx.notify();
     }
@@ -1624,6 +1654,27 @@ mod tests {
         }
     }
 
+    /// Searching a bot's name shows its machine, whose sessions don't match.
+    #[gpui_kit::test]
+    fn a_machine_found_by_its_bot_doesnt_say_it_has_no_sessions(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("bot-found");
+        let (workspace, mut cx) = window(cx, scratch.0.clone(), 1280., 1.);
+        let defs = json!({"botDefinitions": true});
+        let relay = attach(&mut cx, &studio(), &defs);
+        listed(&mut cx, &relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        let mut session = SessionInfo::named("0000000000000009", "App");
+        session.cwd = Some("/srv/app".into());
+        sessions(&mut cx, &relay, STUDIO, &[session]);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.tab_search
+                    .update(cx, |state, cx| state.set_value("notes", window, cx))
+            })
+        });
+        redraw_until(&mut cx, |cx| drawn(cx, &format!("bot-{STUDIO}-{BOT}")));
+        assert!(!drawn(&mut cx, "machine-no-sessions"));
+    }
+
     #[gpui_kit::test]
     fn a_bot_is_created_with_a_folder_picked_on_this_machine_or_another(cx: &mut TestAppContext) {
         let scratch = Scratch::new("pick");
@@ -1716,6 +1767,44 @@ mod tests {
                 .all(|request| request["type"] != "bot_create"),
             "create was sent again"
         );
+    }
+
+    /// Folded since before its bots were known, a machine's row still says
+    /// one of them needs you.
+    #[gpui_kit::test]
+    fn a_folded_machine_says_a_bot_needs_you(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = window(cx, std::env::temp_dir(), 1280., 1.);
+        let relay = attach(&mut cx, &studio(), &runs_hello());
+        workspace.update(&mut cx, |ws, cx| {
+            ws.fold_machines(&[STUDIO.to_owned()], true, cx)
+        });
+        let request = next_of(&mut cx, &relay, "bot_list");
+        let bots = [bot(BOT, "Notes", "/srv")];
+        relay.send(&wire::bots(id(&request), &bots)).unwrap();
+        redraw_until(&mut cx, |cx| {
+            cx.update(|_, cx| {
+                crate::features::bots::machine(STUDIO, cx).is_some_and(|m| m.bots.listed.is_some())
+            })
+        });
+        let read = next_of(&mut cx, &relay, "bot_assignment_list");
+        let assignment = "0000000000000061";
+        list(
+            &relay,
+            &read,
+            BOT,
+            &[record(BOT, assignment, "Review the notes")],
+            json!({assignment: live("0000000000000062")}),
+        );
+        let waiting = SessionInfo {
+            activity: Some(Activity::Waiting),
+            ..SessionInfo::named("0000000000000062", "Notes")
+        };
+        sessions(&mut cx, &relay, STUDIO, &[waiting]);
+        redraw_until(&mut cx, |cx| {
+            cx.update(|_, cx| Workspace::bots_tone(STUDIO, cx)) == Some(super::Tone::Waiting)
+        });
+        assert!(drawn(&mut cx, "sidebar-machine-status-0"));
+        assert!(!drawn(&mut cx, &format!("bots-new-{STUDIO}")));
     }
 
     #[gpui_kit::test]

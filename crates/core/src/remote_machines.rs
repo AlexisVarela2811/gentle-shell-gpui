@@ -158,6 +158,125 @@ pub fn place_sessions(
         .collect()
 }
 
+/// Where the person put one of another machine's rows (a session or a
+/// shell) by dragging it, whatever folder it runs in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pin {
+    /// Under that machine's workspace at this index.
+    Workspace(usize),
+    /// In the machine's own list, after its workspaces.
+    Machine,
+}
+
+/// `placed` ([`place_sessions`], by folder) with each row the person put
+/// somewhere by hand (`pins`, by index; none, or past its end: not put
+/// anywhere) listed there instead: a pin wins over the folder.
+pub fn pin_placements(placed: Vec<Placement>, pins: &[Option<Pin>]) -> Vec<Placement> {
+    placed
+        .into_iter()
+        .enumerate()
+        .map(
+            |(index, placement)| match pins.get(index).copied().flatten() {
+                Some(Pin::Workspace(at)) => Placement::Workspace(at),
+                Some(Pin::Machine) => Placement::Elsewhere,
+                None => placement,
+            },
+        )
+        .collect()
+}
+
+/// A folder of another machine, as the sidebar groups its sessions: the
+/// key sessions running in it share, the path its row's tooltip says, and
+/// the name the row itself shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Folder {
+    /// The path as its own machine spells it.
+    pub path: String,
+    /// What sessions of that folder compare by.
+    pub key: String,
+    /// Its last component: what its row says.
+    pub name: String,
+}
+
+/// Whether a machine's folders compare without case: its own file system,
+/// told by the system its server's `hello` names (`"windows"`, `"macos"`,
+/// `"linux"`, as [`std::env::consts::OS`] spells them). Nothing said: as
+/// this computer's file system does.
+pub fn ignore_case(os: Option<&str>) -> bool {
+    match os {
+        Some("windows") | Some("macos") => true,
+        Some(_) => false,
+        None => cfg!(any(windows, target_os = "macos")),
+    }
+}
+
+/// The folder `cwd` names on its own machine (`None` when it names none a
+/// row could show, as a bare root does). `ignore_case`: the file system
+/// doesn't tell `Repo` from `repo` apart ([`ignore_case`]).
+pub fn folder(cwd: &str, ignore_case: bool) -> Option<Folder> {
+    let path = crate::paths::normalize(cwd);
+    let name = path.rsplit('/').next().unwrap_or_default().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let key = if ignore_case {
+        path.to_lowercase()
+    } else {
+        path.clone()
+    };
+    Some(Folder { path, key, name })
+}
+
+/// A machine's sessions running in one folder, and that folder's row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderGroup<T> {
+    pub folder: Folder,
+    pub sessions: Vec<T>,
+}
+
+/// The tone a folded folder's row shows for its sessions: the most urgent
+/// one any of them is in — a failure, then someone waiting, then work
+/// going, then one asleep — so folding never hides that state.
+pub fn folder_tone(tones: impl IntoIterator<Item = Tone>) -> Option<Tone> {
+    tones.into_iter().min_by_key(|tone| match tone {
+        Tone::Error => 0,
+        Tone::Waiting => 1,
+        Tone::Working => 2,
+        Tone::Asleep => 3,
+        Tone::Quiet => 4,
+    })
+}
+
+/// `sessions` (each one's folder, as its server lists it, with what the
+/// caller lists) grouped by that folder, in the order the folders first
+/// appear. The ones whose server didn't say where they run — or whose
+/// folder has no name to show — come back separately, in their order, for
+/// the caller to list flat.
+pub fn group_by_folder<T>(
+    sessions: Vec<(Option<String>, T)>,
+    ignore_case: bool,
+) -> (Vec<FolderGroup<T>>, Vec<T>) {
+    let mut groups: Vec<FolderGroup<T>> = Vec::new();
+    let mut loose = Vec::new();
+    for (cwd, session) in sessions {
+        let Some(folder) = cwd.as_deref().and_then(|cwd| folder(cwd, ignore_case)) else {
+            loose.push(session);
+            continue;
+        };
+        match groups
+            .iter_mut()
+            .find(|group| group.folder.key == folder.key)
+        {
+            Some(group) => group.sessions.push(session),
+            None => groups.push(FolderGroup {
+                folder,
+                sessions: vec![session],
+            }),
+        }
+    }
+    (groups, loose)
+}
+
 /// Whether a machine's row offers Make host: making it the machine that
 /// keeps the machine list every computer shares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -754,6 +873,36 @@ mod tests {
         );
     }
 
+    /// Another machine's sessions list under the innermost of its own
+    /// workspaces holding their folder, its case and whole names counting;
+    /// one outside them all, or that doesn't say where it runs, stays in the
+    /// machine's own list.
+    #[test]
+    fn a_machine_session_lists_under_the_innermost_machine_workspace_holding_it() {
+        let roots = ["/a/b", "/a/b/c", "/srv"];
+        let sessions = [
+            ("inside", Some("/a/b/src")),
+            ("root", Some("/a/b")),
+            ("nested", Some("/a/b/c/d")),
+            ("sibling", Some("/a/bc")),
+            ("case", Some("/A/b/src")),
+            ("outside", Some("/tmp")),
+            ("unsaid", None),
+        ];
+        assert_eq!(
+            place_sessions(&sessions, &[], &roots, false),
+            [
+                Placement::Workspace(0),
+                Placement::Workspace(0),
+                Placement::Workspace(1),
+                Placement::Elsewhere,
+                Placement::Elsewhere,
+                Placement::Elsewhere,
+                Placement::Elsewhere,
+            ]
+        );
+    }
+
     #[test]
     fn closing_its_tab_leaves_the_session_detached_where_it_can_be_stopped() {
         let sessions = [("a", Some("/code/app")), ("b", None)];
@@ -767,6 +916,47 @@ mod tests {
             place_sessions(&sessions, &[], &roots, false),
             [Placement::Workspace(0), Placement::Elsewhere]
         );
+    }
+
+    /// A row put under a workspace by hand lists there, whatever folder it
+    /// runs in; one put back on its machine lists in the machine's own
+    /// list, even inside a workspace's folder.
+    #[test]
+    fn a_row_placed_by_hand_wins_over_its_folder() {
+        let sessions = [
+            ("a", Some("/srv/app")),
+            ("b", Some("/srv/other")),
+            ("c", None),
+        ];
+        let roots = ["/srv/app", "/srv/web"];
+        let placed = place_sessions(&sessions, &[], &roots, false);
+        let pins = [
+            Some(Pin::Machine),
+            Some(Pin::Workspace(1)),
+            Some(Pin::Workspace(0)),
+        ];
+        assert_eq!(
+            pin_placements(placed, &pins),
+            [
+                Placement::Elsewhere,
+                Placement::Workspace(1),
+                Placement::Workspace(0),
+            ]
+        );
+    }
+
+    /// Unpinned, a row lists by its folder again, as before.
+    #[test]
+    fn an_unpinned_row_lists_by_its_folder() {
+        let sessions = [("a", Some("/srv/app")), ("b", Some("/srv/other"))];
+        let roots = ["/srv/app"];
+        let placed = place_sessions(&sessions, &[], &roots, false);
+        assert_eq!(
+            pin_placements(placed.clone(), &[None, None]),
+            [Placement::Workspace(0), Placement::Elsewhere]
+        );
+        // Fewer pins than rows: the rest by folder.
+        assert_eq!(pin_placements(placed.clone(), &[]), placed);
     }
 
     #[test]
@@ -1259,5 +1449,119 @@ mod tests {
             "This machine's gentle-shell-server didn't answer within 15 s. It starts when none \
              runs; Try again asks it again."
         );
+    }
+
+    #[test]
+    fn another_machine_s_sessions_group_by_the_folder_they_run_in() {
+        let sessions = vec![
+            (Some("/code/app".to_string()), "first"),
+            (Some("/code/other".to_string()), "elsewhere"),
+            (Some("/code/app/".to_string()), "second"),
+        ];
+        let (groups, loose) = group_by_folder(sessions, false);
+        // Two folders, the first one it met first, each session listed once.
+        assert!(loose.is_empty());
+        assert_eq!(
+            groups,
+            [
+                FolderGroup {
+                    folder: Folder {
+                        path: "/code/app".into(),
+                        key: "/code/app".into(),
+                        name: "app".into(),
+                    },
+                    sessions: vec!["first", "second"],
+                },
+                FolderGroup {
+                    folder: Folder {
+                        path: "/code/other".into(),
+                        key: "/code/other".into(),
+                        name: "other".into(),
+                    },
+                    sessions: vec!["elsewhere"],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn two_folders_with_one_name_never_merge() {
+        // Another machine's folders are its own: the same name, or the same
+        // folder spelled in another case, is another group where the file
+        // system tells them apart.
+        let sessions = vec![
+            (Some("/code/app".to_string()), "a"),
+            (Some("/srv/app".to_string()), "b"),
+        ];
+        let (groups, _) = group_by_folder(sessions, false);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[1].folder.name, "app");
+
+        let sessions = vec![
+            (Some(r"C:\Work\Site".to_string()), "a"),
+            (Some("c:/work/site".to_string()), "b"),
+        ];
+        let (groups, loose) = group_by_folder(sessions.clone(), false);
+        assert_eq!(groups.len(), 2);
+        assert!(loose.is_empty());
+        let (groups, _) = group_by_folder(sessions, true);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].folder.name, "Site");
+    }
+
+    #[test]
+    fn a_machine_s_own_os_decides_whether_its_folders_compare_without_case() {
+        // A Windows server's `C:\Work` and `c:\work` are one folder, seen
+        // from a Linux client too; a Linux server keeps `/srv/App` and
+        // `/srv/app` apart, seen from a macOS client too.
+        let windows = vec![
+            (Some(r"C:\Work\Site".to_string()), "a"),
+            (Some("c:/work/site".to_string()), "b"),
+        ];
+        let (groups, _) = group_by_folder(windows, ignore_case(Some("windows")));
+        assert_eq!(groups.len(), 1);
+        assert!(ignore_case(Some("macos")));
+        assert!(!ignore_case(Some("linux")));
+        let linux = vec![
+            (Some("/srv/App".to_string()), "a"),
+            (Some("/srv/app".to_string()), "b"),
+        ];
+        let (groups, _) = group_by_folder(linux, ignore_case(Some("linux")));
+        assert_eq!(groups.len(), 2);
+        // Nothing said: as this computer's file system does.
+        assert_eq!(ignore_case(None), cfg!(any(windows, target_os = "macos")));
+    }
+
+    #[test]
+    fn a_folded_folder_shows_the_most_urgent_tone_of_its_sessions() {
+        assert_eq!(folder_tone([]), None);
+        assert_eq!(folder_tone([Tone::Quiet, Tone::Asleep]), Some(Tone::Asleep));
+        assert_eq!(
+            folder_tone([Tone::Asleep, Tone::Working, Tone::Quiet]),
+            Some(Tone::Working)
+        );
+        assert_eq!(
+            folder_tone([Tone::Working, Tone::Waiting, Tone::Asleep]),
+            Some(Tone::Waiting)
+        );
+        assert_eq!(
+            folder_tone([Tone::Waiting, Tone::Error, Tone::Working]),
+            Some(Tone::Error)
+        );
+    }
+
+    #[test]
+    fn a_session_with_no_folder_lists_flat_where_it_always_did() {
+        let sessions = vec![
+            (None, "unknown"),
+            (Some("/code/app".to_string()), "grouped"),
+            (Some("/".to_string()), "root"),
+        ];
+        let (groups, loose) = group_by_folder(sessions, false);
+        // No row can show a bare root's name: it stays flat with the one
+        // whose server didn't say.
+        assert_eq!(loose, ["unknown", "root"]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].sessions, ["grouped"]);
     }
 }

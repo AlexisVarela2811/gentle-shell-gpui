@@ -2,8 +2,9 @@ use std::path::PathBuf;
 
 use super::store::{load_from, save_to};
 use super::{
-    Badge, BadgeColor, BadgeIcon, ProjectGroupStyle, SavedPane, SavedState, SavedTab,
-    SavedWorkspace, TabLayout, TabStamps, VERSION,
+    Badge, BadgeColor, BadgeIcon, MachineItem, ProjectGroupStyle, SavedMachinePin,
+    SavedMachineWorkspace, SavedPane, SavedState, SavedTab, SavedWorkspace, TabLayout, TabStamps,
+    VERSION,
 };
 use crate::shared::pane::{PaneKind, PaneTree, SplitAxis};
 
@@ -90,6 +91,9 @@ fn sample() -> SavedState {
         recent_folders: vec![PathBuf::from("/tmp/deleted"), PathBuf::from("/tmp/project")],
         collapsed_project_groups: Vec::new(),
         project_groups: Vec::new(),
+        machine_workspaces: Vec::new(),
+        machine_pins: Vec::new(),
+        folded_machines: Vec::new(),
     }
 }
 
@@ -112,6 +116,128 @@ fn recent_folders_are_optional() {
     assert_eq!(old.workspaces, state.workspaces);
     let empty = serde_json::to_value(SavedState::default()).unwrap();
     assert!(empty.get("recent_folders").is_none());
+}
+
+/// Workspaces on another machine round-trip in order, each with its machine,
+/// name, folder as that machine spells it, fold and badge; a file from before them
+/// loads with none and keeps its workspaces, and an empty list stays out of
+/// the file.
+#[test]
+fn machine_workspaces_are_optional() {
+    let mut state = sample();
+    state.machine_workspaces = vec![
+        SavedMachineWorkspace {
+            machine: "SHA256:wsl".into(),
+            name: "app".into(),
+            root: "/home/me/code/app".into(),
+            sidebar_expanded: true,
+            badge: Badge {
+                icon: Some(BadgeIcon::Rocket),
+                color: Some(BadgeColor::Teal),
+            },
+        },
+        SavedMachineWorkspace {
+            machine: "SHA256:box".into(),
+            name: "site".into(),
+            root: "C:/Work/Site".into(),
+            sidebar_expanded: false,
+            badge: Badge::default(),
+        },
+    ];
+    let json = serde_json::to_value(&state).unwrap();
+    // A badge left as its name picks it stays out of the file.
+    assert_eq!(
+        json["machine_workspaces"],
+        serde_json::json!([
+            {"machine": "SHA256:wsl", "name": "app", "root": "/home/me/code/app", "sidebar_expanded": true,
+             "badge": {"icon": "rocket", "color": "teal"}},
+            {"machine": "SHA256:box", "name": "site", "root": "C:/Work/Site", "sidebar_expanded": false},
+        ])
+    );
+    let back: SavedState = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(back, state);
+    // A machine workspace saved without its fold shows expanded.
+    let unfolded: SavedMachineWorkspace = serde_json::from_value(
+        serde_json::json!({"machine": "SHA256:wsl", "name": "app", "root": "/a"}),
+    )
+    .unwrap();
+    assert!(unfolded.sidebar_expanded);
+    // One saved before badges reads with the badge its name picks.
+    assert!(unfolded.badge.is_default());
+    let mut legacy = json;
+    legacy.as_object_mut().unwrap().remove("machine_workspaces");
+    let old: SavedState = serde_json::from_value(legacy).unwrap();
+    assert!(old.machine_workspaces.is_empty());
+    assert_eq!(old.workspaces, state.workspaces);
+    let empty = serde_json::to_value(sample()).unwrap();
+    assert!(empty.get("machine_workspaces").is_none());
+    assert!(SavedState::default().machine_workspaces.is_empty());
+}
+
+/// Where a machine's sessions and shells were dragged round-trips in
+/// order: each with its machine, kind and id, and the workspace root it
+/// lists under (none: the machine's own list). A file from before them
+/// loads with none, an empty list stays out of the file, and one of a kind
+/// this build doesn't know is skipped, keeping the rest of the file.
+#[test]
+fn folded_machines_are_saved_and_optional() {
+    let mut state = sample();
+    let open = serde_json::to_value(&state).unwrap();
+    assert!(open.get("folded_machines").is_none());
+    let read: SavedState = serde_json::from_value(open).unwrap();
+    assert!(read.folded_machines.is_empty());
+    state.folded_machines = vec!["box".into()];
+    let json = serde_json::to_value(&state).unwrap();
+    let read: SavedState = serde_json::from_value(json).unwrap();
+    assert_eq!(read.folded_machines, ["box"]);
+}
+
+#[test]
+fn machine_pins_are_optional() {
+    let mut state = sample();
+    state.machine_pins = vec![
+        SavedMachinePin {
+            machine: "SHA256:wsl".into(),
+            item: MachineItem::Terminal("t1".into()),
+            root: Some("/srv/app".into()),
+        },
+        SavedMachinePin {
+            machine: "SHA256:wsl".into(),
+            item: MachineItem::Session("s1".into()),
+            root: None,
+        },
+    ];
+    let json = serde_json::to_value(&state).unwrap();
+    assert_eq!(
+        json["machine_pins"],
+        serde_json::json!([
+            {"machine": "SHA256:wsl", "terminal": "t1", "root": "/srv/app"},
+            {"machine": "SHA256:wsl", "session": "s1"},
+        ])
+    );
+    let back: SavedState = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(back, state);
+    let mut newer = json.clone();
+    newer["machine_pins"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"machine": "SHA256:wsl", "browser": "b1"}));
+    let read: SavedState = serde_json::from_value(newer).unwrap();
+    assert_eq!(read.machine_pins, state.machine_pins);
+    assert_eq!(read.workspaces, state.workspaces);
+    // A hand-edited null reads as none and keeps the rest of the file.
+    let mut nulled = json.clone();
+    nulled["machine_pins"] = serde_json::Value::Null;
+    let read: SavedState = serde_json::from_value(nulled).unwrap();
+    assert!(read.machine_pins.is_empty());
+    assert_eq!(read.workspaces, state.workspaces);
+    let mut legacy = json;
+    legacy.as_object_mut().unwrap().remove("machine_pins");
+    let old: SavedState = serde_json::from_value(legacy).unwrap();
+    assert!(old.machine_pins.is_empty());
+    assert_eq!(old.workspaces, state.workspaces);
+    let empty = serde_json::to_value(sample()).unwrap();
+    assert!(empty.get("machine_pins").is_none());
 }
 
 /// An icon or color saved by a newer build reads as unset, keeping the rest

@@ -13,11 +13,13 @@ mod accordion;
 mod bots;
 mod compact;
 mod keys;
+mod machine_spaces;
 mod machines;
 mod parts;
 
 pub use keys::bind_keys;
 pub(super) use keys::{TabList, TabListKind};
+pub(super) use machine_spaces::MachineSpaces;
 
 /// One tab as the sidebar draws it.
 #[derive(Clone)]
@@ -131,6 +133,49 @@ fn failed_agent_status() -> Div {
         .items_center()
         .justify_center()
         .child(div().size(rems(6. / 16.)).rounded_full().bg(ui::danger()))
+}
+
+/// What another machine's session row, or the folded row over several
+/// ([`gentle_core::remote_machines::folder_tone`]), shows in the same slot.
+fn tone_status(
+    tone: Option<gentle_core::remote_machines::Tone>,
+    reduce_motion: bool,
+) -> Option<Div> {
+    use gentle_core::remote_machines::Tone;
+    match tone? {
+        Tone::Working => expanded_agent_status(true, false, reduce_motion),
+        Tone::Waiting => expanded_agent_status(false, true, reduce_motion),
+        Tone::Error => Some(failed_agent_status()),
+        Tone::Asleep => Some(asleep_agent_status()),
+        Tone::Quiet => None,
+    }
+}
+
+/// The words for what [`tone_status`] draws, for a screen reader.
+fn tone_text(tone: gentle_core::remote_machines::Tone, cx: &App) -> Option<String> {
+    use gentle_core::remote_machines::Tone;
+    let key = match tone {
+        Tone::Working => "workspace.sidebar.entry.working",
+        Tone::Waiting => "workspace.sidebar.entry.needs_you",
+        Tone::Error => "workspace.sidebar.entry.failed",
+        Tone::Asleep => "workspace.sidebar.entry.asleep",
+        Tone::Quiet => return None,
+    };
+    Some(language::text(cx, key))
+}
+
+/// A row over several sessions of another machine, described for a screen
+/// reader: its folder's `path`, which tells two of one name apart, and
+/// while folded the state its indicator shows (`tone`).
+fn folder_description(
+    path: &str,
+    tone: Option<gentle_core::remote_machines::Tone>,
+    cx: &App,
+) -> SharedString {
+    match tone.and_then(|tone| tone_text(tone, cx)) {
+        Some(state) => format!("{path} · {state}").into(),
+        None => path.to_owned().into(),
+    }
 }
 
 /// One workspace as the sidebar draws it.

@@ -412,6 +412,83 @@ fn removing_a_machine_forgets_it_and_closes_its_connection(cx: &mut TestAppConte
     cx.update(|cx| assert!(get(cx).unwrap().machines().is_empty()));
 }
 
+/// A machine removed here and added again is no longer one removed here:
+/// gone later from the host's list only, what was kept for it stays.
+#[gpui_kit::test]
+fn re_adding_a_removed_machine_ends_its_removal(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("machines-readd");
+    start(&scratch, cx);
+    let other = Other::new(&scratch, "studio");
+    assert_eq!(add(&other.link(), cx), None);
+    connected(cx);
+    let fingerprint = other.host.identity().fingerprint();
+    cx.update(|cx| remove_machine(&fingerprint, cx));
+    cx.update(|cx| assert!(get(cx).unwrap().forgot_machine(&fingerprint)));
+
+    assert_eq!(add(&other.link(), cx), None);
+    connected(cx);
+    // Dropped from the list without a removal here, as the host's list
+    // leaving it out does.
+    cx.update(|cx| {
+        cx.global_mut::<Remote>()
+            .machines
+            .list
+            .retain(|machine| machine.saved.fingerprint != fingerprint);
+        assert!(!get(cx).unwrap().forgot_machine(&fingerprint));
+    });
+}
+
+/// A removal is saved with it: after a restart the machine is still one
+/// removed here, so what was kept for it goes even when the app stopped
+/// before forgetting it; added again, it no longer is, after a restart too.
+#[gpui_kit::test]
+fn a_removal_outlives_a_restart_until_the_machine_is_added_again(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("machines-removal-saved");
+    start(&scratch, cx);
+    let other = Other::new(&scratch, "studio");
+    assert_eq!(add(&other.link(), cx), None);
+    connected(cx);
+    let fingerprint = other.host.identity().fingerprint();
+    cx.update(|cx| remove_machine(&fingerprint, cx));
+
+    scratch.start(cx);
+    cx.update(|cx| assert!(get(cx).unwrap().forgot_machine(&fingerprint)));
+
+    assert_eq!(add(&other.link(), cx), None);
+    connected(cx);
+    scratch.start(cx);
+    cx.update(|cx| {
+        cx.global_mut::<Remote>()
+            .machines
+            .list
+            .retain(|machine| machine.saved.fingerprint != fingerprint);
+        assert!(!get(cx).unwrap().forgot_machine(&fingerprint));
+    });
+}
+
+/// A removal whose record can't be saved doesn't happen: the machine stays
+/// listed and saved, and the list says why.
+#[gpui_kit::test]
+fn a_removal_that_cant_be_recorded_keeps_the_machine(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("machines-removal-unsaved");
+    start(&scratch, cx);
+    let other = Other::new(&scratch, "studio");
+    assert_eq!(add(&other.link(), cx), None);
+    connected(cx);
+    let fingerprint = other.host.identity().fingerprint();
+    // A folder where the record goes: it can't be written over.
+    std::fs::create_dir_all(scratch.0.join("remote/machines-removed.json/x")).unwrap();
+
+    cx.update(|cx| remove_machine(&fingerprint, cx));
+    cx.update(|cx| {
+        let remote = get(cx).unwrap();
+        assert_eq!(remote.machines().len(), 1);
+        assert!(!remote.forgot_machine(&fingerprint));
+        assert!(remote.machines_error().is_some());
+    });
+    assert_eq!(saved(&scratch).len(), 1);
+}
+
 #[gpui_kit::test]
 fn renaming_a_machine_saves_its_new_name(cx: &mut TestAppContext) {
     let scratch = Scratch::new("machines-rename");
@@ -864,6 +941,143 @@ mod host_role {
         });
         assert_eq!(names(cx), ["home"]);
         assert_eq!(saved(&scratch), [home]);
+    }
+
+    /// The removals recorded here, as saved.
+    fn removals(scratch: &Scratch) -> Vec<String> {
+        std::fs::read_to_string(scratch.0.join("remote/machines-removed.json"))
+            .map(|text| serde_json::from_str(&text).unwrap())
+            .unwrap_or_default()
+    }
+
+    /// A removal recorded for a machine still in the saved list (the app
+    /// stopped between the two saves) doesn't stand: dropped at start, and
+    /// the record saved without it, so that machine dropping out of the
+    /// host's list later forgets nothing. A machine removed and no longer
+    /// listed stays one removed here.
+    #[gpui_kit::test]
+    fn a_removal_of_a_machine_still_listed_is_dropped_at_start(cx: &mut TestAppContext) {
+        let scratch = Scratch::new("machines-removal-stale");
+        let kept = Saved {
+            name: "kept".into(),
+            host: "127.0.0.1".into(),
+            port: free_port(),
+            fingerprint: "SHA256:kept".into(),
+        };
+        save_machines(&scratch, std::slice::from_ref(&kept));
+        std::fs::write(
+            scratch.0.join("remote/machines-removed.json"),
+            json!(["SHA256:kept", "SHA256:gone"]).to_string(),
+        )
+        .unwrap();
+
+        start(&scratch, cx);
+        assert_eq!(removals(&scratch), ["SHA256:gone"]);
+        cx.update(|cx| {
+            assert!(get(cx).unwrap().forgot_machine("SHA256:gone"));
+            cx.global_mut::<Remote>()
+                .machines
+                .list
+                .retain(|machine| machine.saved.fingerprint != kept.fingerprint);
+            assert!(!get(cx).unwrap().forgot_machine(&kept.fingerprint));
+        });
+    }
+
+    /// A machine removed here that the host's list brings back (added again
+    /// elsewhere) is no longer one removed here, nor saved as one.
+    #[gpui_kit::test]
+    fn the_hosts_list_bringing_a_machine_back_ends_its_removal(cx: &mut TestAppContext) {
+        use pi_rpc::remote::relay::{self as wire, MachineList};
+
+        let scratch = Scratch::new("machines-removal-adopted");
+        let far = Saved {
+            name: "far".into(),
+            host: "127.0.0.1".into(),
+            port: free_port(),
+            fingerprint: "SHA256:far".into(),
+        };
+        std::fs::create_dir_all(scratch.0.join("remote")).unwrap();
+        std::fs::write(
+            scratch.0.join("remote/machines-removed.json"),
+            json!([far.fingerprint]).to_string(),
+        )
+        .unwrap();
+        start(&scratch, cx);
+        cx.update(|cx| assert!(get(cx).unwrap().forgot_machine(&far.fingerprint)));
+        let (home, from_home) = server("home", "linux", cx);
+        save_machines(&scratch, std::slice::from_ref(&home));
+        cx.update(|cx| make_host(&home.fingerprint, cx)).unwrap();
+        sent(&from_home, "make_host").expect("make_host");
+
+        let listed = wire::machine_list(&MachineList {
+            host: true,
+            moved: None,
+            machines: [&home, &far]
+                .iter()
+                .map(|saved| serde_json::to_value(saved).unwrap())
+                .collect(),
+        });
+        cx.update(|cx| super::super::super::machines::route(&home.fingerprint, &listed, cx));
+        assert_eq!(saved(&scratch), [home, far.clone()]);
+        assert!(removals(&scratch).is_empty());
+        cx.update(|cx| {
+            cx.global_mut::<Remote>()
+                .machines
+                .list
+                .retain(|machine| machine.saved.fingerprint != far.fingerprint);
+            assert!(!get(cx).unwrap().forgot_machine(&far.fingerprint));
+        });
+    }
+
+    /// A removal that ended while its record couldn't be saved leaves no
+    /// record: the machine dropping out of the host's list, with saving
+    /// still failing, isn't taken at the next start for one removed here.
+    #[gpui_kit::test]
+    fn an_ended_removal_that_couldnt_be_saved_leaves_no_record(cx: &mut TestAppContext) {
+        use pi_rpc::remote::relay::{self as wire, MachineList};
+
+        let scratch = Scratch::new("machines-removal-retry");
+        let far = Saved {
+            name: "far".into(),
+            host: "127.0.0.1".into(),
+            port: free_port(),
+            fingerprint: "SHA256:far".into(),
+        };
+        let remote = scratch.0.join("remote");
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::write(
+            remote.join("machines-removed.json"),
+            json!([far.fingerprint]).to_string(),
+        )
+        .unwrap();
+        start(&scratch, cx);
+        let (home, from_home) = server("home", "linux", cx);
+        save_machines(&scratch, std::slice::from_ref(&home));
+        cx.update(|cx| make_host(&home.fingerprint, cx)).unwrap();
+        sent(&from_home, "make_host").expect("make_host");
+        let hear = |machines: &[&Saved], cx: &mut TestAppContext| {
+            let listed = wire::machine_list(&MachineList {
+                host: true,
+                moved: None,
+                machines: machines
+                    .iter()
+                    .map(|saved| serde_json::to_value(saved).unwrap())
+                    .collect(),
+            });
+            cx.update(|cx| super::super::super::machines::route(&home.fingerprint, &listed, cx));
+        };
+        // A folder where the record is written first: it can't be saved.
+        let blocked = remote.join(format!(".machines-removed.json.{}.tmp", std::process::id()));
+        std::fs::create_dir(&blocked).unwrap();
+        hear(&[&home, &far], cx);
+        assert!(removals(&scratch).is_empty());
+        cx.update(|cx| assert!(get(cx).unwrap().machines_error().is_some()));
+
+        hear(&[&home], cx);
+        assert_eq!(saved(&scratch), std::slice::from_ref(&home));
+        std::fs::remove_dir(&blocked).unwrap();
+        scratch.start(cx);
+        cx.update(|cx| assert!(!get(cx).unwrap().forgot_machine(&far.fingerprint)));
     }
 
     #[gpui_kit::test]

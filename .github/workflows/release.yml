@@ -138,8 +138,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exe = "target/${{ matrix.target }}/dist/gentle-shell-gpui.exe"
           $server = "target/${{ matrix.target }}/dist/gentle-shell-server.exe"
-          & ./packaging/windows/check-runtime.ps1 -Exe $exe
-          & ./packaging/windows/check-runtime.ps1 -Exe $server
+          & ./packaging/windows/check-runtime.ps1 -Exe $exe -Version $env:VERSION
+          & ./packaging/windows/check-runtime.ps1 -Exe $server -Version $env:VERSION
           New-Item -ItemType Directory -Force dist | Out-Null
           # The zip is what the in-app updater downloads: the app and the
           # server its agents run in, side by side.
@@ -158,6 +158,10 @@ jobs:
             "/DIconFile=$((Resolve-Path packaging/icons/icon.ico).Path)" `
             packaging/windows/installer.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setup = (Get-Item "dist/gentle-shell-gpui-$env:VERSION-windows-x86_64-setup.exe").VersionInfo
+          if ("$($setup.ProductName)".Trim() -ne 'Gentle Shell' -or "$($setup.ProductVersion)".Trim() -ne $env:VERSION) {
+            throw "Unexpected installer version info: '$($setup.ProductName)' '$($setup.ProductVersion)'"
+          }
           # The headless server, for install.ps1 (same static CRT).
           & ./packaging/server/package.ps1 -Version $env:VERSION -Target "${{ matrix.target }}"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -276,5 +280,6 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --title "Gentle Shell $VERSION" \
+            --notes "[Code signing policy](https://github.com/$GITHUB_REPOSITORY/blob/main/docs/code-signing-policy.md) · [Privacy](https://github.com/$GITHUB_REPOSITORY/blob/main/docs/privacy.md)" \
             --generate-notes \
             "${flags[@]}"

@@ -45,6 +45,7 @@ use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
+use pi_rpc::desktop_rpc::{DesktopRecord, decode_widget};
 use pi_rpc::remote::relay::{self as wire, Activity, DeviceMessage, Launch, SessionInfo};
 use pi_rpc::remote::{Connection, Stream, plain};
 use pi_rpc::{Incoming, LaunchSpec, PiProcess, StderrTail, UiAnswer, UiRequest};
@@ -205,6 +206,9 @@ fn load_idle_timeout(dir: &Path) -> u64 {
 /// sweeps by (minutes), so it never delays a session that is really idle.
 const QUIET: Duration = Duration::from_secs(2);
 
+/// Why a client elsewhere may not say how an agent starts.
+const CHOOSES_START: &str = "only a client on this machine may choose how an agent starts";
+
 #[cfg(test)]
 struct NotifyWriteProbe {
     dir: PathBuf,
@@ -233,19 +237,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
     paths.create()?;
     // Keep the lock file stable: the OS releases its lock when the last
     // holder closes it, including after an unexpected process exit.
-    let lock_path = paths.dir.join("server.lock");
-    let ownership = Arc::new(
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .with_context(|| format!("could not open {}", lock_path.display()))?,
-    );
-    ownership
-        .try_lock()
-        .with_context(|| format!("could not lock {}", lock_path.display()))?;
+    let ownership = Arc::new(local::acquire_state_lock(paths)?);
     // An older server may not participate in the lock but can still answer.
     // Check without publishing our endpoint before fallible initialization.
     local::ensure_available(paths)?;
@@ -282,7 +274,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
             eprintln!("could not save the phone access switch: {error:#}");
         }
     }
-    let listener = local::Listener::bind(paths)?;
+    let listener = local::Listener::bind_checked(paths)?;
     eprintln!(
         "gentle-shell-server {} listening at {}",
         crate::VERSION,
@@ -443,6 +435,8 @@ pub fn hello(terminals: bool) -> Value {
     hello["files"] = json!(true);
     // It signs in to providers here for the same clients (plain::runs_login).
     hello["login"] = json!(true);
+    // It says what its desktop app wears (wire::supports_theme).
+    hello["theme"] = json!(true);
     if terminals {
         hello["terminalSessions"] = json!(true);
     }
@@ -681,6 +675,8 @@ struct Session {
     /// Subagents and background jobs it started that still run (`agent:` or
     /// `job:` and their id): it works on while they do, its turn over.
     background: std::collections::BTreeSet<String>,
+    /// The subagent each `subagent_cancel` call under way stops, by call.
+    cancels: HashMap<String, String>,
     /// Why the agent stopped on its own, failing. The session stays listed
     /// with it until a client closes it.
     ended: Option<String>,
@@ -926,12 +922,15 @@ fn note_background(background: &mut std::collections::BTreeSet<String>, details:
         let Some(id) = agent["taskId"].as_str() else {
             return false;
         };
-        let status = agent["status"].as_str().unwrap_or_default();
+        // Its messages and questions name it without a status: no change.
+        let Some(status) = agent["status"].as_str() else {
+            return false;
+        };
         (
             format!("agent:{id}"),
             matches!(
                 status,
-                "running" | "queued" | "starting" | "started" | "pending"
+                "running" | "queued" | "starting" | "started" | "pending" | "waiting"
             ),
         )
     } else if let Some(job) = details.get("gentleJobs") {
@@ -947,6 +946,58 @@ fn note_background(background: &mut std::collections::BTreeSet<String>, details:
     } else {
         background.remove(&key)
     }
+}
+
+/// Drop from `background` the subagent a `subagent_cancel` call stopped: its
+/// result names none, and a cancelled one sends no notice. Only the call's
+/// start names it, and a call may start and never run, so `cancels` keeps the
+/// task by call until the call ends. Whether it changed.
+fn note_cancel(
+    background: &mut std::collections::BTreeSet<String>,
+    cancels: &mut HashMap<String, String>,
+    event: &Value,
+) -> bool {
+    let Some(call) = event["toolCallId"].as_str() else {
+        return false;
+    };
+    if event["type"] == "tool_execution_start" {
+        if event["toolName"] == "subagent_cancel"
+            && let Some(task) = event["args"]["task_id"].as_str()
+        {
+            cancels.insert(call.into(), format!("agent:{task}"));
+        }
+        return false;
+    }
+    cancels
+        .remove(call)
+        .is_some_and(|task| event["isError"] != true && background.remove(&task))
+}
+
+/// Drop from `background` the subagents a desktop `agents_update` lists as
+/// ended: the only word of one its owner stopped. Whether it changed.
+fn note_agents_ended(
+    background: &mut std::collections::BTreeSet<String>,
+    request: &UiRequest,
+) -> bool {
+    if background.is_empty() {
+        return false;
+    }
+    // Only a record of the protocol counts, as in the app.
+    let Ok(Some(DesktopRecord::Event(record))) = decode_widget(request) else {
+        return false;
+    };
+    if record.event != "agents_update" {
+        return false;
+    }
+    let before = background.len();
+    for agent in record.data["agents"].as_array().into_iter().flatten() {
+        if let (Some(id), Some("completed" | "failed" | "cancelled" | "timed_out")) =
+            (agent["id"].as_str(), agent["status"].as_str())
+        {
+            background.remove(&format!("agent:{id}"));
+        }
+    }
+    background.len() != before
 }
 
 /// An assignment's run as its owner sees it: the stored outcome, whether its
@@ -1168,7 +1219,15 @@ impl State {
 
     /// Whether session `id` is quiet and has no busy work, and during an
     /// automatic sweep whether its idle time exceeds the effective timeout.
-    fn may_hibernate(&mut self, id: &str, sweep: bool) -> Result<(), String> {
+    fn may_hibernate(
+        &mut self,
+        launching: &HashMap<String, String>,
+        id: &str,
+        sweep: bool,
+    ) -> Result<(), String> {
+        if launching.values().any(|session| session == id) {
+            return Err("that session is starting a bot assignment".into());
+        }
         let (timeout, stopping) = (self.sweep_timeout(), self.stopping);
         let session = self.session(id).ok_or(NO_SESSION)?;
         session.sync_work();
@@ -1427,6 +1486,7 @@ impl Server {
             questions: Vec::new(),
             running: false,
             background: Default::default(),
+            cancels: Default::default(),
             ended: None,
             stderr_tail: StderrTail::new(),
             exit_code: None,
@@ -1688,6 +1748,8 @@ impl Server {
         hello["host"] = role["host"].clone();
         hello["hostMoved"] = role["hostMoved"].clone();
         hello["instance"] = json!(self.instance);
+        // `restart` with `ifIdle` (wire::supports_restart_if_idle).
+        hello["restartIfIdle"] = json!(true);
         if cfg!(windows) && via == Via::Local {
             hello["firstHostRecovery"] = json!(true);
         }
@@ -2194,7 +2256,7 @@ impl Server {
         };
         let choose = |launch: &Option<Launch>, resume: &Option<String>| {
             if (launch.is_some() || resume.is_some()) && !local() {
-                Err("only a client on this machine may choose how an agent starts".to_string())
+                Err(CHOOSES_START.to_string())
             } else {
                 Ok(())
             }
@@ -2493,9 +2555,20 @@ impl Server {
                 cwd,
                 launch,
                 resume,
+                if_idle,
             } => {
-                choose(&launch, &resume)?;
-                self.restart(&session, &cwd, launch, resume)
+                // A client elsewhere may name a conversation only to start
+                // the session again as it is; `ifIdle` asks for that from
+                // anywhere.
+                choose(&launch, &None)?;
+                let as_it_is = if if_idle {
+                    Some("the session's folder or conversation changed; it was not restarted")
+                } else if resume.is_some() && !local() {
+                    Some(CHOOSES_START)
+                } else {
+                    None
+                };
+                self.restart(&session, &cwd, launch, resume, as_it_is)
                     .map(|()| None)
                     .map_err(Refusal::from)
             }
@@ -2503,6 +2576,14 @@ impl Server {
                 let (path, entries) = browse(&path)?;
                 Ok(Some(wire::folder(&id, &path, &entries)))
             }
+            // On a thread of its own: the first one may wait for a login
+            // shell to find the installed themes.
+            DeviceMessage::Theme { id } => self
+                .answer_apart(number, "theme", move |_| {
+                    wire::theme_answer(&id, crate::theme::of_app())
+                })
+                .map(|()| None)
+                .map_err(|error| Refusal::from(format!("could not read the theme: {error}"))),
             DeviceMessage::Close { session, undo } => {
                 let mut state = self.state.lock().unwrap();
                 // Another client still follows it: a close it could undo
@@ -3354,16 +3435,10 @@ impl Server {
         } else {
             gate.lock().unwrap()
         };
-        let check = |launching: &HashMap<String, String>, state: &mut State| {
-            if launching.values().any(|session| session == id) {
-                return Err("that session is starting a bot assignment".into());
-            }
-            state.may_hibernate(id, sweep)
-        };
         {
             let launching = self.assignment_writes.lock().unwrap();
             let mut state = self.state.lock().unwrap();
-            check(&launching, &mut state)?;
+            state.may_hibernate(&launching, id, sweep)?;
             let asleep = state
                 .sessions
                 .iter()
@@ -3403,7 +3478,7 @@ impl Server {
             // Checked again under the lock it shares with `request` and
             // `answer`, which also hold its wake lock: nothing written in
             // between is lost.
-            check(&launching, &mut state)?;
+            state.may_hibernate(&launching, id, sweep)?;
             drop(launching);
             if state.session(id).is_none() {
                 // Gone meanwhile: a client closed it.
@@ -3797,6 +3872,7 @@ impl Server {
                 questions: Vec::new(),
                 running: false,
                 background: Default::default(),
+                cancels: Default::default(),
                 ended: None,
                 stderr_tail: StderrTail::new(),
                 exit_code: None,
@@ -3842,13 +3918,19 @@ impl Server {
     /// (else as it was started), resuming `resume`, under the same id.
     /// Every client attached is told `detached` once the new agent runs, so
     /// it attaches again to it; one that failed to start leaves the session
-    /// listed as `error`, with why.
+    /// listed as `error`, with why, which their `detached` says too.
+    ///
+    /// With `as_it_is`, only when nothing would be lost, on the rule that lets
+    /// it hibernate ([`State::may_hibernate`]), and only with the folder and
+    /// the conversation it has now, `as_it_is` being why not otherwise. A
+    /// refusal changes nothing.
     fn restart(
         self: &Arc<Self>,
         id: &str,
         cwd: &str,
         launch: Option<Launch>,
         resume: Option<String>,
+        as_it_is: Option<&str>,
     ) -> Result<(), String> {
         let cwd = folder(cwd)?;
         // Its wake lock, as hibernate, wake and the clients' writes hold it:
@@ -3858,10 +3940,37 @@ impl Server {
         // owns.
         let gate = self.wake_gate(id)?;
         let _restarting = gate.lock().unwrap();
+        // Asked of an awake agent under the lock its clients' writes hold: a
+        // remembered file may be of a conversation it left. Asleep, its saved
+        // file is the one it has.
+        let awake = || {
+            let mut state = self.state.lock().unwrap();
+            state.session(id).is_some_and(|session| session.awake())
+        };
+        let now = if as_it_is.is_some() && awake() {
+            Some(
+                self.read_agent_state(id)
+                    .ok_or("could not read the session's conversation; it was not restarted")?,
+            )
+        } else {
+            None
+        };
         // Out of the way first: the attachments end quietly, and the old
         // agent's exit is no failure.
         let (old, launch, bot, resume, attached) = {
+            let launching = as_it_is.map(|_| self.assignment_writes.lock().unwrap());
             let mut state = self.state.lock().unwrap();
+            if let (Some(changed), Some(launching)) = (as_it_is, launching) {
+                state.may_hibernate(&launching, id, false)?;
+                if now.as_ref().is_some_and(|now| now.busy) {
+                    return Err("that session is running a turn".into());
+                }
+                let session = state.session(id).ok_or(NO_SESSION)?;
+                let file = now.map_or_else(|| session.session_file.clone(), |now| now.file);
+                if cwd != session.cwd || resume.is_none() || resume != file {
+                    return Err(changed.into());
+                }
+            }
             let session = state.session(id).ok_or(NO_SESSION)?;
             let (bot, resume) = if let Some(bot_id) = session.bot_id.clone() {
                 if launch.is_some() {
@@ -3939,6 +4048,8 @@ impl Server {
         session.closing = false;
         session.questions.clear();
         session.running = false;
+        session.background.clear();
+        session.cancels.clear();
         session.restored = false;
         session.stderr_tail = StderrTail::new();
         session.exit_code = None;
@@ -3961,11 +4072,15 @@ impl Server {
                 None
             }
         };
+        let mut told = wire::detached(id, "the session's agent restarted");
+        if let Some(why) = &session.ended {
+            told["error"] = json!(why);
+        }
         state.refresh(id);
         state.persist(&self.saved_path());
         state.announce();
         for connection in attached {
-            let _ = connection.send(&wire::detached(id, "the session's agent restarted"));
+            let _ = connection.send(&told);
         }
         drop(state);
         eprintln!("session {id}: restarted");
@@ -3992,6 +4107,9 @@ impl Server {
                     if let Some(session) = state.live(id, generation) {
                         session.sync_work();
                         if !request.method.is_dialog() {
+                            if note_agents_ended(&mut session.background, &request) {
+                                state.touched(id);
+                            }
                             continue;
                         }
                         if let Some(timeout) = request.timeout {
@@ -4014,6 +4132,12 @@ impl Server {
                                 // working.
                                 session.restored = false;
                             }
+                            Some("tool_execution_start" | "tool_execution_end")
+                                if note_cancel(
+                                    &mut session.background,
+                                    &mut session.cancels,
+                                    &event,
+                                ) => {}
                             // A subagent or job it started, or one ending:
                             // its tool's result, then its notice.
                             Some("tool_execution_end")
@@ -4115,6 +4239,7 @@ impl Server {
                 session.work = Work::default();
                 session.running = false;
                 session.background.clear();
+                session.cancels.clear();
                 session.questions.clear();
                 state.refresh(id);
             }
@@ -4959,6 +5084,17 @@ mod tests {
         // A subagent run to its end in the turn is never counted.
         assert!(!note_background(&mut background, &agent("failed")));
         assert!(!note_background(&mut background, &json!({"other": 1})));
+
+        // A message or question from a running subagent carries no status: it
+        // still runs.
+        assert!(note_background(&mut background, &agent("running")));
+        for kind in ["notification", "query"] {
+            let message = json!({"gentleAgents": {"taskId": "t1", "kind": kind}});
+            assert!(!note_background(&mut background, &message), "{kind}");
+        }
+        // So does one waiting for an answer.
+        assert!(!note_background(&mut background, &agent("waiting")));
+        assert!(!background.is_empty());
     }
 
     #[test]
@@ -4973,8 +5109,11 @@ mod tests {
         if let Some(home) = paths::home() {
             let home = dunce::canonicalize(home).unwrap();
             assert_eq!(folder("~"), Ok(home.clone()));
-            assert_eq!(folder(" ~/ "), Ok(home));
+            assert_eq!(folder("~/"), Ok(home));
+            // Spaces are part of the path: one before `~` makes it relative.
+            assert!(folder(" ~/ ").is_err());
         }
+        assert!(folder("   ").is_err());
         // `~user` is not expanded.
         assert!(folder("~root-nobody-here").is_err());
     }

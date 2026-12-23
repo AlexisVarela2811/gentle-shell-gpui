@@ -79,6 +79,48 @@ pub struct SavedWorkspace {
     pub project_group: Option<String>,
 }
 
+/// A workspace on another machine, added by hand under it in the sidebar's
+/// Machines: a folder there that lists that machine's sessions running in
+/// it and starts new ones there. It has no tabs of its own.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedMachineWorkspace {
+    /// The machine's key (its fingerprint) in the machine list.
+    pub machine: String,
+    pub name: String,
+    /// The folder as that machine spells it: absolute, forward slashes.
+    pub root: String,
+    #[serde(default = "shown")]
+    pub sidebar_expanded: bool,
+    /// Its badge as the person chose it, like a local workspace's.
+    #[serde(default, skip_serializing_if = "Badge::is_default")]
+    pub badge: Badge,
+}
+
+/// One of another machine's sessions or shells the person dragged onto one
+/// of its machine workspaces, or back onto the machine: where it lists,
+/// whatever folder it runs in. It never changes where it runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedMachinePin {
+    /// The machine's key (its fingerprint) in the machine list.
+    pub machine: String,
+    #[serde(flatten)]
+    pub item: MachineItem,
+    /// The root of the machine workspace it lists under; none: the
+    /// machine's own list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+}
+
+/// A row of another machine, by the id that machine gives it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineItem {
+    /// A session, by its id.
+    Session(String),
+    /// A relay shell, by its terminal id.
+    Terminal(String),
+}
+
 /// How a workspace's badge looks: an icon in place of its initials, and a
 /// theme color in place of the one its name picks. Either can be left unset.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,6 +348,21 @@ where
     Ok(Option::<serde_json::Value>::deserialize(d)?.and_then(|v| T::deserialize(v).ok()))
 }
 
+/// The entries of a list this build can read; one it can't (a kind a newer
+/// build saved) is skipped, keeping the rest of the file.
+fn known_entries<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    // A null (a hand edit) reads as none, like a missing list.
+    Ok(Option::<Vec<serde_json::Value>>::deserialize(d)?
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| T::deserialize(v).ok())
+        .collect())
+}
+
 /// Which presentation the workspace uses for its tabs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -359,6 +416,15 @@ pub struct SavedState {
     pub collapsed_project_groups: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_groups: Vec<ProjectGroupStyle>,
+    /// Workspaces added by hand on other machines, in their sidebar order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machine_workspaces: Vec<SavedMachineWorkspace>,
+    /// Where other machines' sessions and shells were dragged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machine_pins: Vec<SavedMachinePin>,
+    /// The other machines folded in the sidebar, by fingerprint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folded_machines: Vec<String>,
 }
 
 // Read both spellings independently so a mixed-version file is not rejected
@@ -391,6 +457,12 @@ struct SavedStateOnDisk {
     collapsed_project_groups: Vec<String>,
     #[serde(default)]
     project_groups: Vec<ProjectGroupStyle>,
+    #[serde(default)]
+    machine_workspaces: Vec<SavedMachineWorkspace>,
+    #[serde(default, deserialize_with = "known_entries")]
+    machine_pins: Vec<SavedMachinePin>,
+    #[serde(default)]
+    folded_machines: Vec<String>,
 }
 
 impl From<SavedStateOnDisk> for SavedState {
@@ -412,6 +484,9 @@ impl From<SavedStateOnDisk> for SavedState {
             recent_folders: state.recent_folders,
             collapsed_project_groups: state.collapsed_project_groups,
             project_groups: state.project_groups,
+            machine_workspaces: state.machine_workspaces,
+            machine_pins: state.machine_pins,
+            folded_machines: state.folded_machines,
         }
     }
 }
@@ -441,6 +516,9 @@ impl Default for SavedState {
             recent_folders: Vec::new(),
             collapsed_project_groups: Vec::new(),
             project_groups: Vec::new(),
+            machine_workspaces: Vec::new(),
+            machine_pins: Vec::new(),
+            folded_machines: Vec::new(),
         }
     }
 }

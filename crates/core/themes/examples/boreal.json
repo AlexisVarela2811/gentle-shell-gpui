@@ -1,0 +1,23 @@
+{
+  "name": "Boreal",
+  "bg": "#060b14",
+  "text": "#e9f2f5",
+  "accent": "#5fe3b4",
+  "background": {
+    "sky": ["#040814", "#081527", "#10293a", "#1c4048"],
+    "veil": 0.35,
+    "layers": [
+      { "type": "shader", "shader": "stars", "ground": true, "depth": 0.1,
+        "params": { "density": 0.5, "band": 0.35, "horizon": 0.72 } },
+      { "type": "shader", "shader": "aurora", "blend": "add", "depth": 0.2,
+        "params": { "low": "#5cffb0", "high": "#8a48ff", "horizon": 0.74, "strength": 1 } },
+      { "type": "shader", "shader": "ridges", "area": [0, 0.4, 1, 0.6],
+        "params": { "near": "#04080f", "far": "#1d3f4c", "light": "#3f8f86", "count": 4, "top": 0.34, "bottom": 0.55, "mist": 0.35, "seed": 3 } },
+      { "type": "shader", "shader": "water",
+        "params": { "horizon": 0.74, "color": "#050f19", "depth": 0.35, "ripple": 0.45, "speed": 0.4 } },
+      { "type": "particles", "shape": "flake", "count": 110, "size": [2, 9], "speed": [12, 42],
+        "direction": [0.25, 1], "spread": 14, "sway": 16, "alpha": [0.15, 0.7], "colors": ["#dff6ff"], "depth": 0.8 }
+    ],
+    "post": { "bloom": 0.55, "threshold": 0.55, "vignette": 0.35, "grain": 0.12 }
+  }
+}

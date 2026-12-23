@@ -53,6 +53,24 @@ impl Paths {
         }
     }
 
+    /// Exclusive lock file held by `host::serve` while it owns this state
+    /// directory.
+    pub fn state_lock(&self) -> PathBuf {
+        self.dir.join("server.lock")
+    }
+
+    /// Exclusive lock file held by the running listener for its lifetime after
+    /// its endpoint is published.
+    pub fn lock(&self) -> PathBuf {
+        self.dir.join("server.endpoint.lock")
+    }
+
+    /// Exclusive lock file held only while `Listener::bind` publishes the
+    /// endpoint and acquires `server.endpoint.lock`.
+    pub fn bind_lock(&self) -> PathBuf {
+        self.dir.join("server.bind.lock")
+    }
+
     /// The private bot definitions owned by this server.
     pub fn bots(&self) -> PathBuf {
         self.dir.join("bots.json")

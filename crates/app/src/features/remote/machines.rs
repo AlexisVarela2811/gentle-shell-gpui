@@ -61,6 +61,11 @@ const HOST_FILE: &str = "machines-host";
 /// The host's machine list as this computer last heard it, beside the list.
 const SHARED_FILE: &str = "machines-shared.json";
 
+/// The keys of the machines removed here and not added again, beside the
+/// list: saved with each removal, so what the app kept for one goes even
+/// after a restart cut its cleanup short.
+const REMOVED_FILE: &str = "machines-removed.json";
+
 /// How long a machine waits before it is tried again.
 const RETRY: Duration = Duration::from_secs(5);
 
@@ -73,6 +78,9 @@ const BAD_CODE: &str = "The pairing code is wrong, expired or already used. Crea
                         code on the other machine and paste its link.";
 const NO_DIR: &str = "This system has no data folder for the machine list.";
 const GONE: &str = "This machine is no longer in the list of machines.";
+/// Why [`open_session`] can't start an agent on a machine without a
+/// connection now.
+pub const NOT_CONNECTED: &str = "That machine isn't connected right now.";
 const OPEN: &str = "This session is already open in a tab.";
 
 /// What a machine's folder holds, from `browse`: its absolute path (`/`
@@ -192,6 +200,11 @@ pub(super) struct Machines {
     first_host: Option<FirstHostAttempt>,
     /// Numbers `open` requests.
     opens: u64,
+    /// The machines removed here and not added again since, in this run or
+    /// an earlier one ([`REMOVED_FILE`]): what the app kept for them goes
+    /// too. One gone from the host's list isn't: it may come back, and what
+    /// was kept for it shows again then.
+    pub(super) forgotten: Vec<String>,
     _adding: Task<()>,
 }
 
@@ -236,8 +249,10 @@ impl Machines {
             making: None,
             first_host: None,
             opens: 0,
+            forgotten: Vec::new(),
             _adding: Task::ready(()),
         };
+        machines.forgotten = machines.dir.as_deref().map_or_else(Vec::new, read_removed);
         machines.host = machines
             .dir
             .as_deref()
@@ -246,8 +261,18 @@ impl Machines {
             .filter(|host| !host.is_empty());
         let saved = match machines.dir.as_deref().map(|dir| read(dir, FILE)) {
             None => Vec::new(),
-            Some(Ok(saved)) => saved,
+            Some(Ok(saved)) => {
+                // A removal recorded for a machine still saved didn't happen
+                // (the app stopped before the list changed): it no longer
+                // stands, so that machine leaving the host's list later
+                // forgets nothing. A machine removed isn't saved: its own
+                // stands until it is added again.
+                machines.keep_removals(|gone| !saved.iter().any(|s| s.fingerprint == gone));
+                saved
+            }
             Some(Err(error)) => {
+                // Which removals still stand can't be told without the list.
+                machines.forgotten.clear();
                 machines.error = Some(error);
                 Vec::new()
             }
@@ -287,6 +312,24 @@ impl Machines {
         let identity = Identity::load_or_create(dir).map_err(|err| format!("{err:#}"))?;
         self.identity = Some(identity.clone());
         Ok(identity)
+    }
+
+    /// Keep only the removals `keep` says still stand, saving them when
+    /// the saved ones differ (one dropped now, or before in a save that
+    /// failed); a save that fails is kept in the list's error, and the
+    /// record goes: a stale one would forget workspaces still wanted, and
+    /// none only keeps some of a machine removed.
+    /// They change here even then: each one dropped is a machine listed
+    /// again, whose workspaces must not go.
+    fn keep_removals(&mut self, keep: impl Fn(&str) -> bool) {
+        self.forgotten.retain(|gone| keep(gone));
+        if let Some(dir) = self.dir.as_deref()
+            && read_removed(dir) != self.forgotten
+            && let Err(error) = write_removed(dir, &self.forgotten)
+        {
+            let _ = std::fs::remove_file(dir.join(REMOVED_FILE));
+            self.error = Some(error);
+        }
     }
 
     /// Read the saved list, `edit` it and save it; the list saved.
@@ -599,6 +642,24 @@ impl Machine {
         self.sessions_listed
     }
 
+    /// Its sessions closed with undo: hidden, listed nowhere, and still
+    /// brought back by an attach.
+    pub(crate) fn closed_sessions(&self) -> impl Iterator<Item = &str> {
+        self.closed.iter().map(|(id, _)| id.as_str())
+    }
+
+    /// Its sessions are as it listed them on this connection: connected,
+    /// and its list arrived (not one kept from before it was lost).
+    pub(crate) fn sessions_known(&self) -> bool {
+        self.state == State::Connected && self.listed
+    }
+
+    /// All it runs is known: its sessions and, when it offers terminals,
+    /// its shells, listed apart. Until then none listed doesn't mean none.
+    pub(crate) fn inventory_known(&self) -> bool {
+        self.sessions_known() && (!self.terminal_sessions || self.terminals.is_some())
+    }
+
     pub(crate) fn assignment_runs_online(&self) -> bool {
         self.assignments_online() && self.runs_supported
     }
@@ -678,6 +739,12 @@ impl Machine {
     /// Whether its row offers Make host.
     pub fn host_offer(&self) -> HostOffer {
         remote_machines::host_offer(&self.saved, self.os.as_deref())
+    }
+
+    /// Whether its folders compare without case: its own file system, as
+    /// its `hello` said which system its server runs on.
+    pub fn ignore_case(&self) -> bool {
+        remote_machines::ignore_case(self.os.as_deref())
     }
 
     /// How its session `info` reads now: what it does, or, while this
@@ -2463,6 +2530,8 @@ fn adopt(heard: Vec<Saved>, cx: &mut App) {
         }
     }
     machines.list.retain(listed);
+    // Listed again (added back elsewhere): no longer one removed here.
+    machines.keep_removals(|gone| !list.iter().any(|saved| saved.fingerprint == gone));
     for machine in &mut machines.list {
         if let Some(saved) = list
             .iter()
@@ -2683,10 +2752,10 @@ pub(crate) fn retry_first_host(cx: &mut App) {
 
 /// Start a session in `folder` on the machine whose key is `fingerprint`
 /// (one running `gentle-shell-server`); it opens as a tab once started.
-/// Why not, when it can't be asked.
+/// Why not, when it can't be asked. `folder` is sent as given: spaces are
+/// part of a picked folder's name (a blank one is refused).
 pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(), String> {
-    let folder = folder.trim();
-    if folder.is_empty() {
+    if folder.trim().is_empty() {
         return Err("Enter a folder on that machine, like ~/code/app.".into());
     }
     if !cx.has_global::<Remote>() {
@@ -2700,10 +2769,7 @@ pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(),
         .iter_mut()
         .find(|machine| machine.saved.fingerprint == fingerprint)
         .ok_or(GONE)?;
-    let connection = machine
-        .connection
-        .as_ref()
-        .ok_or("That machine isn't connected right now.")?;
+    let connection = machine.connection.as_ref().ok_or(NOT_CONNECTED)?;
     connection
         .send(&pi_rpc::remote::relay::open(&id, folder))
         .map_err(|err| format!("{err:#}"))?;
@@ -3203,6 +3269,15 @@ pub(crate) fn serve_machine(
     cx.global_mut::<Remote>().machines.list.push(machine);
 }
 
+/// The machine whose key is `fingerprint` shows as `state`, whatever its
+/// connection does.
+#[cfg(all(test, unix))]
+pub(crate) fn set_machine_state(fingerprint: &str, state: State, cx: &mut App) {
+    if let Some(machine) = machine(fingerprint, cx) {
+        machine.state = state;
+    }
+}
+
 /// The machine whose key is `fingerprint` loses its connection, and with
 /// `connection` has it back after its server's `hello`, read as the
 /// machine's own loop reads it until it ends.
@@ -3608,6 +3683,8 @@ fn added(
         }
     };
     machines.error = None;
+    // Added again: no longer one removed here, whatever comes of it later.
+    machines.keep_removals(|gone| gone != saved.fingerprint);
     machines.added = Some(format!("Added {}.", saved.name));
     machines.adds += 1;
     share(&shared, cx);
@@ -3633,6 +3710,20 @@ pub fn remove(fingerprint: &str, cx: &mut App) {
         return;
     }
     let machines = &mut cx.global_mut::<Remote>().machines;
+    // The removal is saved before the list changes, so a machine gone from
+    // the list is never one a restart forgets was removed here (and the
+    // workspaces and pins kept for it come back when it is added again).
+    let mut forgotten = machines.forgotten.clone();
+    if !forgotten.iter().any(|gone| gone == fingerprint) {
+        forgotten.push(fingerprint.to_owned());
+    }
+    if let Some(dir) = machines.dir.as_deref()
+        && let Err(error) = write_removed(dir, &forgotten)
+    {
+        machines.error = Some(error);
+        cx.refresh_windows();
+        return;
+    }
     match machines.change(|list| list.retain(|saved| saved.fingerprint != fingerprint)) {
         Ok(list) => {
             // The host removed: the list is this computer's alone again.
@@ -3653,8 +3744,21 @@ pub fn remove(fingerprint: &str, cx: &mut App) {
             machines
                 .list
                 .retain(|machine| machine.saved.fingerprint != fingerprint);
+            machines.forgotten = forgotten;
         }
-        Err(error) => machines.error = Some(error),
+        Err(error) => {
+            // Not removed: neither is it one removed here, as saved. When
+            // that can't be saved either, both reasons show; the record left
+            // is dropped at the next start, the machine still saved.
+            let rollback = match machines.dir.as_deref() {
+                Some(dir) => write_removed(dir, &machines.forgotten),
+                None => Ok(()),
+            };
+            machines.error = Some(match rollback {
+                Ok(()) => error,
+                Err(rollback) => format!("{error}\n{rollback}"),
+            });
+        }
     }
     cx.refresh_windows();
 }
@@ -3708,10 +3812,30 @@ fn read(dir: &Path, file: &str) -> Result<Vec<Saved>, String> {
 
 /// Save `list` in `file` atomically: a temp file renamed over it.
 fn write(dir: &Path, file: &str, list: &[Saved]) -> Result<(), String> {
+    write_text(dir, file, &remote_machines::to_text(list))
+}
+
+/// The keys of the machines removed here ([`REMOVED_FILE`]); none when it
+/// doesn't exist yet or can't be read (then nothing more is forgotten than
+/// before it was kept).
+fn read_removed(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join(REMOVED_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Save the keys of the machines removed here, atomically.
+fn write_removed(dir: &Path, removed: &[String]) -> Result<(), String> {
+    write_text(dir, REMOVED_FILE, &json!(removed).to_string())
+}
+
+/// Save `text` in `file` atomically: a temp file renamed over it.
+fn write_text(dir: &Path, file: &str, text: &str) -> Result<(), String> {
     let path = dir.join(file);
     let temp = dir.join(format!(".{file}.{}.tmp", std::process::id()));
     let written = std::fs::create_dir_all(dir)
-        .and_then(|()| std::fs::write(&temp, remote_machines::to_text(list)))
+        .and_then(|()| std::fs::write(&temp, text))
         .and_then(|()| std::fs::rename(&temp, &path));
     written.map_err(|e| {
         let _ = std::fs::remove_file(&temp);
