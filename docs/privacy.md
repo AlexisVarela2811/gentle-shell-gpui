@@ -10,6 +10,7 @@ Gentle AI sends a random install ID with an install event and a daily heartbeat,
 
 To turn it off, use any of these:
 
+- In the Windows installer: tick **Turn off Gentle AI's anonymous usage telemetry**. It sets `GENTLE_AI_TELEMETRY=0` for your user, which also covers other installs of Gentle AI and stays after uninstalling. Delete that variable to turn telemetry back on.
 - In the app, with an agent tab open: **Configuration → General → Diagnostics → Send usage telemetry**.
 - Set `GENTLE_AI_TELEMETRY=0` or `DO_NOT_TRACK=1` before starting the app.
 - Run `gentle-ai telemetry disable`.
@@ -43,4 +44,4 @@ Those services apply their own privacy policies, including [GitHub](https://docs
 
 ## Your data
 
-The app keeps its settings, logs, and themes on your computer. Gentle Shell keeps your sessions and sign-ins in its own folder, `~/.gentle-shell` by default, or in `~/.pi/agent` if you linked it to Pi. On Windows, the copy Gentle AI installs uses `%LOCALAPPDATA%\gentle-shell`. Uninstalling the app leaves these folders in place: see [Uninstall](install.md#uninstall) to delete them.
+The app keeps its settings, logs, and themes on your computer. Gentle Shell keeps your sessions and sign-ins in its own folder, `~/.gentle-shell` by default, or in `~/.pi/agent` if you linked it to Pi. The copy Gentle AI installs uses `~/.local/share/gentle-shell` or, on Windows, `%LOCALAPPDATA%\gentle-shell`. These are the defaults: environment variables can change them. Uninstalling the app leaves these folders in place: see [Uninstall](install.md#uninstall) to delete them.
