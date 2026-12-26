@@ -92,6 +92,9 @@ pub(super) struct DockRequest {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct DockRequests {
     pub(super) right_at: Option<Instant>,
+    /// The right tool was asked for with no room to dock it. One that was
+    /// just on yields to the panes instead of floating over them.
+    pub(super) right_floats: bool,
     pub(super) manual_float_at: Option<Instant>,
     pub(super) browser: DockRequest,
     pub(super) devices: DockRequest,
@@ -161,6 +164,9 @@ pub(super) fn coexist(
                 Auxiliary::Browser => browser_docked = true,
                 Auxiliary::Devices => devices_docked = true,
             }
+        } else if kind == Auxiliary::Right && !requests.right_floats {
+            // As if it were off, until there is room.
+            continue;
         } else if first && requests.manual_float_at <= requested_at {
             // Do not paint another auxiliary behind an overlay whose native
             // view could otherwise obscure it. A later explicit floating
@@ -307,6 +313,7 @@ mod tests {
             } else {
                 now
             }),
+            right_floats: true,
             manual_float_at: None,
             browser: DockRequest {
                 width: 420.,
@@ -383,6 +390,40 @@ mod tests {
             assert_eq!(a.browser_width, 0.);
             assert!(!a.devices_docked);
         }
+    }
+
+    #[test]
+    fn a_right_tool_nobody_asked_for_there_yields_to_the_panes() {
+        let mut requests = competing_requests(Auxiliary::Right);
+        requests.right_floats = false;
+        let at = |window: f32, requests| {
+            coexist(
+                window,
+                1,
+                (COMPACT_SIDEBAR_WIDTH, ROW_GAP),
+                (260., ROW_GAP),
+                true,
+                requests,
+            )
+        };
+        // It neither floats nor keeps the next request from its place.
+        let narrow = at(700., requests);
+        assert_eq!(narrow.layout.files.0, 0.);
+        assert_eq!(
+            narrow.overlay,
+            at(
+                700.,
+                DockRequests {
+                    right_at: None,
+                    ..requests
+                }
+            )
+            .overlay
+        );
+        requests.browser = DockRequest::default();
+        requests.devices = DockRequest::default();
+        assert_eq!(at(700., requests).overlay, None);
+        assert_eq!(at(1440., requests).layout.files.0, 260.);
     }
 
     #[test]

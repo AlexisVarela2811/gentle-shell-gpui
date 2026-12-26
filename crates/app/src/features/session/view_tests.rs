@@ -2,6 +2,7 @@
 //! headless window, its Desktop channel fed the records Gentle Shell would
 //! send, driven by simulated clicks.
 
+pub(in crate::features) mod command_center;
 mod conversation_only;
 mod profile_switch;
 mod remote_profiles;
@@ -623,6 +624,60 @@ fn the_activity_tab_reads_a_thread_the_widget_did_not_publish(cx: &mut TestAppCo
     view.read_with(cx, |view, _| {
         assert!(view.desktop.output().thread().is_none())
     });
+}
+
+/// S27: from outside the tab, only the helper chosen there is read, while it
+/// is; a session that can't tell what it did says so.
+#[gpui::test]
+fn a_helper_is_read_from_outside_only_while_it_is_chosen(cx: &mut TestAppContext) {
+    use super::command_center::{Did, Needs, Step};
+    let (view, cx) = open(&["get_subagent_thread"], cx);
+    let about = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.subagent_context("nobody"), None);
+            view.subagent_context("agent-1").expect("listed")
+        })
+    };
+    view.read_with(cx, |view, _| {
+        assert!(view.desktop.output().thread().is_none())
+    });
+    view.update(cx, |view, cx| view.read_subagent(Some("agent-1"), cx));
+    // No backend here: the read is lost, until it is asked again.
+    assert_eq!(about(cx).did, Did::Unreadable);
+    view.update(cx, |view, _| view.desktop.output_mut().refresh_thread());
+    let args = json!({"path": "src/a.rs"}).to_string();
+    answer(
+        &view,
+        cx,
+        json!({
+            "id": "agent-1", "version": 3, "dropped": 0, "truncated": false,
+            "items": [
+                {"kind": "tool", "name": "read", "args": args, "running": false,
+                 "isError": true, "output": ""},
+                {"kind": "text", "text": "It isn't there."},
+            ],
+        }),
+    );
+    let told = about(cx);
+    let step = Step {
+        text: "Read src/a.rs".into(),
+        running: false,
+        failed: true,
+    };
+    let steps = vec![step];
+    assert_eq!(told.did, Did::Steps { steps, more: false });
+    assert_eq!(told.said.as_deref(), Some("It isn't there."));
+    assert_eq!(told.needs, Needs::Nothing);
+
+    view.update(cx, |view, cx| view.read_subagent(None, cx));
+    view.read_with(cx, |view, _| {
+        assert!(view.desktop.output().thread().is_none())
+    });
+
+    let (view, cx) = open(&[], cx);
+    view.update(cx, |view, cx| view.read_subagent(Some("agent-1"), cx));
+    let told = view.read_with(cx, |view, _| view.subagent_context("agent-1"));
+    assert_eq!(told.expect("listed").did, Did::Unreadable);
 }
 
 /// A helper's answer reads like the transcript's: Markdown, its code in the
@@ -7436,6 +7491,56 @@ fn a_snapshot_equal_to_the_session_file_keeps_the_conversation_shown(cx: &mut Te
         ));
     });
     let _ = std::fs::remove_file(&saved);
+}
+
+/// S47: a session left waiting on a question, seen again after a restart:
+/// the row of its call waits, as before it, whatever brought the messages;
+/// with no turn running there, the same call was cut.
+#[gpui::test]
+fn an_open_question_of_a_loaded_conversation_never_says_failed(cx: &mut TestAppContext) {
+    use super::state::Preload;
+    use gentle_core::transcript::{Item, ToolStatus};
+    let messages = [
+        json!({"role": "user", "content": "go"}),
+        json!({"role": "assistant", "stopReason": "toolUse", "content": [
+            {"type": "toolCall", "id": "ask", "name": "ask_user_question", "arguments": {}},
+        ]}),
+    ];
+    let status = |view: &Entity<SessionView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| match view.transcript.items.last() {
+            Some(Item::Tool { status, .. }) => *status,
+            other => panic!("no call: {other:?}"),
+        })
+    };
+    for (file_first, running, expected) in [
+        (false, true, ToolStatus::Running),
+        (true, true, ToolStatus::Running),
+        (false, false, ToolStatus::Failed),
+        (true, false, ToolStatus::Failed),
+    ] {
+        let (view, cx) = tab(cx);
+        let what = format!("file first {file_first}, running {running}");
+        let snapshot = json!({"type": pi_rpc::remote::SNAPSHOT, "messages": messages,
+            "state": {"sessionId": "s1", "isStreaming": running}});
+        view.update(cx, |view, cx| {
+            if file_first {
+                view.backend.preload = Preload::Reading;
+                view.show_preloaded(messages.to_vec(), cx);
+            }
+            view.apply_snapshot(&snapshot, cx);
+        });
+        assert_eq!(status(&view, cx), expected, "{what}");
+        // The answer to a `get_messages` asked before the snapshot came.
+        view.update(cx, |view, _| {
+            view.messages_answered(Ok(json!({"messages": messages})))
+        });
+        assert_eq!(status(&view, cx), expected, "{what}, read again");
+        // Brought up to date after its turn ended elsewhere.
+        let mut over = snapshot.clone();
+        over["state"]["isStreaming"] = json!(false);
+        view.update(cx, |view, cx| view.apply_snapshot(&over, cx));
+        assert_eq!(status(&view, cx), ToolStatus::Failed, "{what}, over");
+    }
 }
 
 /// The file's conversation seeds the prompt history and the task list; a

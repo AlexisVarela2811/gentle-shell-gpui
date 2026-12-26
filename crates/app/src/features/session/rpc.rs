@@ -171,17 +171,31 @@ impl SessionView {
         self.desktop.take_telemetry_event()
     }
 
+    /// Whether `error` says that the connection to the session went before it
+    /// answered.
+    fn disconnected(&self, error: &anyhow::Error) -> bool {
+        matches!(self.link(), Some(Link::Remote(_)))
+            && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                error.kind() == std::io::ErrorKind::ConnectionAborted
+                    && error.to_string() == "the connection to the other machine was lost"
+            })
+    }
+
+    /// Why the agent didn't take a prompt or a `!command`, by its `result`. None too when it
+    /// went before it answered: it may have had it.
+    pub(super) fn refusal(&self, result: &Result<Value>) -> Option<String> {
+        let error = result.as_ref().err()?;
+        let unknown =
+            self.disconnected(error) || error.to_string() == "gentle-shell exited before answering";
+        (!unknown).then(|| format!("{error:#}"))
+    }
+
     /// The response data, or `None` with the error shown in the conversation.
     pub(super) fn report(&mut self, result: Result<Value>) -> Option<Value> {
         match result {
             Ok(data) => Some(data),
             Err(error) => {
-                let disconnected = matches!(self.link(), Some(Link::Remote(_)))
-                    && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                        error.kind() == std::io::ErrorKind::ConnectionAborted
-                            && error.to_string() == "the connection to the other machine was lost"
-                    });
-                if !disconnected {
+                if !self.disconnected(&error) {
                     self.transcript
                         .notice(NoticeLevel::Error, format!("{error:#}"));
                 }
@@ -383,17 +397,24 @@ impl SessionView {
             }
         }
         if question {
-            // Mention the question once its grace ran out, unless the app
-            // shows it as a dialog by then.
-            cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(desktop::sections::QUESTION_GRACE)
-                    .await;
-                let _ = this.update(cx, |_, cx| cx.notify());
-            })
-            .detach();
+            self.mention_after_grace(cx);
         }
         cx.notify();
+    }
+
+    /// Mention the feed's question once its grace ran out, unless the app
+    /// shows it as a dialog by then.
+    pub(super) fn mention_after_grace(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(desktop::sections::QUESTION_GRACE)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.sync_chrome(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Send what the review slice owes once the channel is free.
@@ -1217,7 +1238,14 @@ impl SessionView {
             }
             self.reset_conversation();
         }
-        self.extension.dialogs.clear();
+        let asked = self.extension.dialogs.drain(..);
+        let asked = asked.map(|dialog| (dialog.id, (dialog.asked_at, dialog.known)));
+        self.extension.asked_before.extend(asked);
+        self.extension.live = false;
+        // Its state says below whether a turn runs.
+        self.transcript.running = false;
+        // What was launched before isn't news.
+        self.activity.launches.clear();
         self.apply_state(&snapshot["state"]);
         if starting {
             self.models.provisional = Provisional::Off;
@@ -1250,7 +1278,11 @@ impl SessionView {
                 self.note_incomplete_history(empty, language::text(cx, "session.history.omitted"));
             }
         }
-        self.transcript.running = snapshot["state"]["isStreaming"].as_bool() == Some(true);
+        if snapshot["state"]["isStreaming"] == true {
+            self.transcript.resume(all.map_or(&[], Vec::as_slice));
+        } else {
+            self.transcript.running = false;
+        }
         self.refresh_models(cx);
         self.refresh_thinking_levels(cx);
         self.refresh_commands(cx);
@@ -1258,6 +1290,8 @@ impl SessionView {
         if starting {
             self.refresh_model_default(cx);
             self.run_pending_actions(cx);
+        } else {
+            self.run_pending_prompt(cx);
         }
     }
 
@@ -1332,6 +1366,9 @@ impl SessionView {
             return;
         }
         self.transcript.load_messages(messages);
+        if self.transcript.running {
+            self.transcript.resume(messages);
+        }
         self.seed_prompt_history();
         self.markdown.clear();
         self.sync_todo_from_history();
@@ -1935,7 +1972,12 @@ impl SessionView {
             self.capture = Some(builtins::Capture::new(self.capture_seq, &text));
             self.capture_seq
         });
+        let outside = std::mem::take(&mut self.from_outside).then_some(text);
         self.request(command, cx, move |this, result, cx| {
+            if let Some(text) = outside {
+                let refused = this.refusal(&result);
+                cx.emit(SessionEvent::Settled { text, refused });
+            }
             let reply = this.report(result);
             // A command that answered on its own started no conversation.
             if reply

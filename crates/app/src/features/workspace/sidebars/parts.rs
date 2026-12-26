@@ -8,7 +8,7 @@ use super::*;
 use crate::shared::language;
 
 /// A row, as tall as a Files tree row.
-pub(super) const ROW: f32 = 26.;
+pub(in super::super) const ROW: f32 = 26.;
 /// A tab row's indent under its workspace row: the chevron and its gap, so
 /// the tab's icon lines up with the workspace's badge.
 pub(super) const INDENT: f32 = 22.;
@@ -309,7 +309,11 @@ impl Workspace {
                 .layout
                 .leaves()
                 .iter()
-                .map(|pane| (None, saved_title(pane, cx), pane.kind, false, false, false))
+                .map(|pane| {
+                    let needs_you = saved_needs_you(pane, cx);
+                    let title = saved_title(pane, cx);
+                    (None, title, pane.kind, false, needs_you, false)
+                })
                 .collect(),
         };
         items
@@ -320,7 +324,11 @@ impl Workspace {
                     use gentle_core::tab_attention::{TabStatus, tab_status};
                     let selected = entry.shown && pane.is_some() && pane == entry.pane;
                     let status = tab_status(needs_you, running, done_unseen);
+                    // It outranks a success, as in a tab's row.
+                    let failed = matches!(status, None | Some(TabStatus::DoneUnseen))
+                        && pane.is_some_and(|id| self.pane_failed(id, cx));
                     let color = match status {
+                        _ if failed => ui::danger(),
                         Some(TabStatus::NeedsYou) => ui::warning(),
                         Some(TabStatus::Running) => ui::accent(),
                         Some(TabStatus::DoneUnseen) => ui::success(),
@@ -352,12 +360,16 @@ impl Workspace {
                                 .text_color(ui::fg())
                                 .child(title),
                         )
-                        .children(expanded_agent_status(
-                            running,
-                            needs_you,
-                            status == Some(TabStatus::DoneUnseen),
-                            cx.reduce_motion(),
-                        ))
+                        .children(if failed {
+                            Some(failed_agent_status())
+                        } else {
+                            expanded_agent_status(
+                                running,
+                                needs_you,
+                                status == Some(TabStatus::DoneUnseen),
+                                cx.reduce_motion(),
+                            )
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(pane) = pane {
                                 this.reveal_pane(pane, window, cx);

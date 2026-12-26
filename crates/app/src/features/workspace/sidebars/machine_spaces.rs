@@ -27,6 +27,7 @@ use crate::features::terminal::INITIAL_GRID;
 use crate::features::workspaces::{
     Badge, MachineItem, SavedMachinePin, SavedMachineWorkspace, unique_name,
 };
+use gentle_core::command_center::Site;
 use gentle_core::paths;
 use gentle_core::remote_machines::{self as machines, Pin, Placement};
 use gentle_core::workspaces::reorder_workspaces;
@@ -795,6 +796,42 @@ impl Workspace {
             })
             .collect();
         (rows, flat.matching(found))
+    }
+
+    /// What `machine`'s section lists its session `info` under: the workspace
+    /// that has it, else its folder; `None` when its server didn't say where
+    /// it runs.
+    pub(in super::super) fn machine_session_place(
+        &self,
+        machine: &remote::Machine,
+        info: &pi_rpc::remote::relay::SessionInfo,
+        cx: &App,
+    ) -> Option<Site> {
+        let owner = machine.saved.fingerprint.as_str();
+        let list = self.machine_spaces.list.iter();
+        let spaces: Vec<_> = list
+            .filter(|space| space.machine == owner)
+            .cloned()
+            .collect();
+        let session = ListedSession {
+            id: info.id.clone(),
+            title: info.title.clone(),
+            status: None,
+            cwd: info.cwd.clone(),
+        };
+        match self.place_in_machine_spaces(owner, &spaces, &[session], cx)[..] {
+            [Placement::Workspace(index)] => {
+                let SavedMachineWorkspace { root, name, .. } = &spaces[index];
+                Some(Site::folder(format!("space:{root}"), name.clone(), root))
+            }
+            _ => machines::group_by_folder(vec![(info.cwd.clone(), ())], machine.ignore_case())
+                .0
+                .pop()
+                .map(|group| {
+                    let machines::Folder { path, key, name } = group.folder;
+                    Site::folder(format!("folder:{key}"), name, &path)
+                }),
+        }
     }
 
     /// Where each of `machine`'s `sessions` lists among its workspaces

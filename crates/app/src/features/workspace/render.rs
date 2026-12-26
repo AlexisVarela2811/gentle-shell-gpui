@@ -323,9 +323,21 @@ impl Render for Workspace {
         let (files_width, files_gap) = geometry.files;
         let right_overlay =
             self.sidebar_visible && plan.overlay == Some(responsive::Auxiliary::Right);
-        let maximized = self.maximized_browser(cx);
+        if files_width > 0. && !files_moving {
+            let motion = &mut self.files_sidebar_motion;
+            motion.settled_at = motion.requested_at;
+            motion.turned_on = false;
+        }
+        // The Command center hides the web pages, and the tools not asked for
+        // there (the plan leaves them out).
+        let at_home = self.home.is_some();
+        let maximized = if at_home {
+            None
+        } else {
+            self.maximized_browser(cx)
+        };
         let browser_pane_zoom = self.browser_pane_zoom();
-        let show_other_cards = maximized.is_none() && browser_pane_zoom.is_none();
+        let show_other_cards = !at_home && maximized.is_none() && browser_pane_zoom.is_none();
         let active_overlay = plan.overlay.filter(|kind| match kind {
             responsive::Auxiliary::Right => self.sidebar_visible,
             responsive::Auxiliary::Browser => show_other_cards,
@@ -333,6 +345,10 @@ impl Render for Workspace {
         });
         self.files_sidebar_motion.suspended =
             self.sidebar_visible && files_width == 0. && !right_overlay;
+        // The tool isn't drawn from this frame on.
+        if self.files_sidebar_motion.suspended {
+            self.refocus_after_sidebar_hide(window, cx);
+        }
         let rail_width = responsive::ROW_GAP + right_sidebar::ACTIVITY_BAR_WIDTH;
         let floating_left =
             responsive::ROW_GAP + if left_rail { rail_width } else { 0. } + tabs_width + tabs_gap;
@@ -363,7 +379,9 @@ impl Render for Workspace {
         let covered = self.covered(agents_session.is_some(), window, cx);
         // Toasts draw over the pages as well; they don't end pane mode or
         // the leader guide, so they only count for the native views.
-        let pages_covered = covered || !window.notifications(cx).is_empty();
+        let devices_covered = covered || !window.notifications(cx).is_empty();
+        let pages_covered = devices_covered || at_home;
+        let home_hides_devices = self.home_hides_devices(cx);
         // A sidebar floating over the panes covers them too, so pane mode
         // ends when one opens.
         let away = covered || active_overlay.is_some() || !window.is_window_active();
@@ -377,6 +395,14 @@ impl Render for Workspace {
         {
             self.read_notices_of(id, cx);
         }
+        if !at_home && let Some((view, _)) = &self.command_center {
+            view.update(cx, |view, cx| view.hidden(cx));
+        }
+        crate::features::session::command_center::command_center_shows(
+            at_home && self.overlay.is_none(),
+            window,
+            cx,
+        );
         // The pane on screen is seen: its "done, unseen" mark goes before
         // the chrome is built from the snapshots (issue #586). Not while a
         // screen, dialog, floating terminal, floating sidebar or maximized
@@ -385,7 +411,7 @@ impl Render for Workspace {
         if !away
             && !self.card_maximized(cx)
             && let Some(pane) = self
-                .seen_pane(window)
+                .seen_pane(window, cx)
                 .and_then(|id| self.panes.get_mut(&id))
         {
             pane.done_unseen = false;
@@ -407,7 +433,8 @@ impl Render for Workspace {
         self.sync_tab_list(tabs_listed, window, cx);
         let maximized_id = maximized.as_ref().map(|panel| panel.entity_id());
         self.devices.update(cx, |panel, cx| {
-            let concealed = pages_covered
+            let concealed = devices_covered
+                || home_hides_devices
                 || maximized_id.is_some()
                 || panel.responsive_suspended()
                 || active_overlay.is_some_and(|kind| kind != responsive::Auxiliary::Devices);
@@ -421,7 +448,7 @@ impl Render for Workspace {
         let (devices_docked, devices_floating, devices_overlay) = {
             let panel = self.devices.read(cx);
             let docked = panel.mode() == crate::shared::floating::Mode::Docked;
-            let visible = panel.visible() && !panel.responsive_suspended();
+            let visible = !home_hides_devices && panel.visible() && !panel.responsive_suspended();
             (
                 visible && docked,
                 visible && !docked && !panel.responsive_floating(),
@@ -568,6 +595,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::behind_screen(Self::on_toggle_sidebar)))
             .on_action(cx.listener(Self::behind_screen(Self::on_toggle_compact_sidebar)))
             .on_action(cx.listener(Self::on_browse_tabs))
+            .on_action(cx.listener(Self::behind_screen(
+                |this, _: &ShowCommandCenter, window, cx| this.toggle_command_center(window, cx),
+            )))
             .on_action(cx.listener(Self::on_open_providers))
             .on_action(cx.listener(Self::on_open_sessions))
             .on_action(cx.listener(Self::on_open_palette))
@@ -680,6 +710,15 @@ impl Render for Workspace {
                                             this.open_empty_area_menu(event.position, window, cx);
                                         }),
                                     )
+                                    .when(horizontal_tabs, |row| {
+                                        row.child(self.command_center_entry(
+                                            command_center::Entry::Title {
+                                                named: window_px_at_100
+                                                    >= command_center::TITLE_NAME_MIN_WIDTH,
+                                            },
+                                            cx,
+                                        ))
+                                    })
                                     .child(self.render_workspace_chip(cx))
                                     // New tabs sit at the sidebar's foot (Agent,
                                     // Terminal) and on each rail workspace's +.
@@ -1067,6 +1106,7 @@ impl Render for Workspace {
                                 .child(
                                     h_flex().flex_none().justify_end().px_1().child(
                                         ActionButton::new("close-responsive-tool")
+                                            .debug_selector(|| "close-responsive-tool".into())
                                             .ghost()
                                             .xsmall()
                                             .icon(Icon::new(IconName::X))
@@ -1228,7 +1268,7 @@ impl Workspace {
             return None;
         }
         let panel = self.devices.read(cx);
-        let open = panel.visible() && !panel.responsive_suspended();
+        let open = panel.visible() && !panel.responsive_suspended() && !self.home_hides_devices(cx);
         Some(
             div()
                 // Clicks here are not title-bar drags.
@@ -1240,9 +1280,7 @@ impl Workspace {
                         .icon(Icon::new(IconName::Smartphone))
                         .when(open, |b| b.text_color(ui::petal()))
                         .tooltip(language::text(cx, "workspace.devices.tooltip"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.devices.update(cx, |panel, cx| panel.toggle(cx))
-                        })),
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_devices(cx))),
                 )
                 .into_any_element(),
         )

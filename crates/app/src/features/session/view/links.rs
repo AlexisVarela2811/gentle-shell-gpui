@@ -106,7 +106,7 @@ impl SessionView {
     }
 
     /// The link menu over everything, where it was asked for.
-    pub(super) fn render_link_menu(&self) -> Option<AnyElement> {
+    pub(crate) fn render_link_menu(&self) -> Option<AnyElement> {
         let open = self.live.link_menu.as_ref()?;
         Some(
             deferred(

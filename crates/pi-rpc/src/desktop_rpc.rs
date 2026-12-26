@@ -141,10 +141,11 @@ pub use session_state::{
     SessionChangesSummary, SessionCommand, SessionCommands, SessionContext, SessionCost,
     SessionJobs, SessionModel, SessionModelProfile, SessionOrchestratorRoute,
     SessionPendingQuestion, SessionPermission, SessionProfileItem, SessionProfiles, SessionProject,
-    SessionQuestion, SessionQuestionOption, SessionRecentJob, SessionReview, SessionRoleRoute,
-    SessionRunningJob, SessionSection, SessionSections, SessionSnapshotEvent, SessionSpend,
-    SessionStats, SessionStatsModel, SessionTodo, SessionTodoItem, SessionTodoProgress,
-    SessionUsage, SessionUsageEntry, SessionUsageLimit, SessionUsageWindow, SessionWorktree,
+    SessionQuestion, SessionQuestionContext, SessionQuestionOption, SessionRecentJob,
+    SessionReview, SessionRoleRoute, SessionRunningJob, SessionSection, SessionSections,
+    SessionSnapshotEvent, SessionSpend, SessionStats, SessionStatsModel, SessionTodo,
+    SessionTodoItem, SessionTodoProgress, SessionUsage, SessionUsageEntry, SessionUsageLimit,
+    SessionUsageWindow, SessionWorktree,
 };
 pub use sessions::{
     ListSessionsQuery, MAX_SESSION_ID_UNITS, MAX_SESSIONS_LIMIT, SessionEntry, SessionList,
