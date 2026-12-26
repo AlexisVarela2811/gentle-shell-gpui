@@ -1,5 +1,7 @@
 //! What a process of this computer is doing now, read from the system.
 
+#[cfg(unix)]
+use std::os::fd::RawFd;
 use std::path::PathBuf;
 
 /// The folder process `pid` works in now (a shell's, after its `cd`), as
@@ -9,6 +11,23 @@ use std::path::PathBuf;
 /// every other system, where callers keep the folder it started in.
 pub fn process_cwd(pid: u32) -> Option<PathBuf> {
     cwd(pid).filter(|path| path.is_absolute() && path.is_dir())
+}
+
+/// The folder of the program in the foreground of the terminal whose master
+/// side is `master`: the one the terminal's foreground process group runs
+/// (`tcgetpgrp`); when no group can be read, process `shell`, the shell
+/// typed into. `None` as for [`process_cwd`].
+#[cfg(unix)]
+pub fn foreground_cwd(master: RawFd, shell: u32) -> Option<PathBuf> {
+    process_cwd(foreground(master, shell))
+}
+
+/// The process of the terminal's foreground process group, or the shell's.
+#[cfg(unix)]
+fn foreground(master: RawFd, shell: u32) -> u32 {
+    // SAFETY: `tcgetpgrp` only reads the group of `master`'s terminal.
+    let group = unsafe { libc::tcgetpgrp(master) };
+    u32::try_from(group).unwrap_or(shell)
 }
 
 /// Linux names a deleted folder `<path> (deleted)`: no folder to show.
@@ -139,6 +158,15 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(found, Some(expected));
         assert_eq!(gone, None);
+    }
+
+    /// A terminal whose foreground process group can't be read (a master
+    /// side that is no terminal) gives the shell's own folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_without_a_readable_group_gives_the_shells_folder() {
+        let found = super::foreground_cwd(-1, std::process::id());
+        assert_eq!(found, std::env::current_dir().unwrap().canonicalize().ok());
     }
 
     /// A shell whose folder was deleted works nowhere that can be shown:

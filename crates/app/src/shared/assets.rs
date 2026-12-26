@@ -53,6 +53,8 @@ gpui_kit::assets::icon_assets!(
         X,
         Zap,
         Paperclip,
+        // The Command center.
+        Radar,
         // Configuration → Agent UI.
         Shapes,
         // Configuration → Water reminder.

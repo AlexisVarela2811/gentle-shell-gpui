@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use pi_rpc::desktop_rpc::{
@@ -355,7 +355,8 @@ impl SettingsView {
         });
     }
 
-    /// Gentle Shell's confirmation, exactly as sent, with its two answers.
+    /// Gentle Shell's confirmation, exactly as sent, under the app's own
+    /// heading in the interface language, with its two answers.
     fn background_confirm_card(
         &self,
         policy: ShellPolicy,
@@ -366,25 +367,47 @@ impl SettingsView {
             ShellPolicy::On => language::text(cx, "settings.agents.background.turn_on"),
             ShellPolicy::Off => language::text(cx, "settings.agents.background.turn_off"),
         };
+        let heading = language::text(cx, "settings.agents.background.confirm_heading");
+        let (title, message) = (confirmation.title.clone(), confirmation.message.clone());
         v_flex()
+            .debug_selector(|| "background-confirm-card".into())
             .gap_2()
             .p_3()
             .rounded_xl()
             .bg(ui::surface())
             .child(
                 div()
+                    .debug_selector({
+                        let heading = heading.clone();
+                        move || format!("background-confirm-heading:{heading}")
+                    })
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(ui::fg())
-                    .child(confirmation.title.clone()),
+                    .child(heading),
             )
-            .when(!confirmation.message.is_empty(), |d| {
+            .child(
+                div()
+                    .debug_selector({
+                        let title = title.clone();
+                        move || format!("background-confirm-title:{title}")
+                    })
+                    .text_sm()
+                    .text_color(ui::fg())
+                    .whitespace_normal()
+                    .child(title),
+            )
+            .when(!message.is_empty(), |d| {
                 d.child(
                     div()
+                        .debug_selector({
+                            let message = message.clone();
+                            move || format!("background-confirm-message:{message}")
+                        })
                         .text_xs()
                         .text_color(ui::muted())
                         .whitespace_normal()
-                        .child(confirmation.message.clone()),
+                        .child(message),
                 )
             })
             .child(
@@ -392,6 +415,7 @@ impl SettingsView {
                     .gap_2()
                     .child(
                         ActionButton::new("background-confirm")
+                            .debug_selector(|| "background-confirm".into())
                             .primary()
                             .small()
                             .icon(Icon::new(IconName::Check))
@@ -402,6 +426,7 @@ impl SettingsView {
                     )
                     .child(
                         ActionButton::new("background-cancel")
+                            .debug_selector(|| "background-cancel".into())
                             .secondary()
                             .small()
                             .label(language::text(cx, "settings.agents.background.cancel"))
@@ -478,6 +503,10 @@ impl SettingsView {
     /// Gentle Shell's agent behavior: permissions, persona and background
     /// subagents (with their existing shell-command switch).
     pub(super) fn gentle_ai_section(&self, s: &Snapshot, cx: &mut Context<Self>) -> Div {
+        // While Gentle Shell's confirmation waits, the switch says so and
+        // takes no click; the confirmation follows its row.
+        let confirming = self.background.confirmation.is_some();
+        let waiting = language::text(cx, "settings.agents.background.confirm_below");
         section(IconName::ShieldCheck, "Gentle AI")
             .child(setting(
                 language::text(cx, "settings.agents.gentle_ai.persona"),
@@ -487,20 +516,53 @@ impl SettingsView {
             .when_some(self.shell_config.persona_note.clone(), |d, text| {
                 d.child(note(Tone::Info, text))
             })
-            .child(setting(
-                language::text(cx, "settings.agents.background.send_helpers"),
-                Some(language::text(cx, "settings.agents.background.hint").into()),
-                h_flex()
-                    .gap_2()
-                    .when(self.background.pending, |d| {
-                        d.child(Spinner::new().xsmall())
-                    })
-                    .child(switch(
-                        "background-subagents",
-                        s.background_subagents.on,
-                        cx.listener(|this, on: &bool, _, cx| this.set_background(*on, cx)),
-                    )),
-            ))
+            .child(
+                setting(
+                    language::text(cx, "settings.agents.background.send_helpers"),
+                    Some(language::text(cx, "settings.agents.background.hint").into()),
+                    h_flex()
+                        .gap_2()
+                        .when(self.background.pending, |d| {
+                            d.child(Spinner::new().xsmall())
+                        })
+                        .when(confirming, |d| {
+                            d.child(
+                                div()
+                                    .debug_selector({
+                                        let waiting = waiting.clone();
+                                        move || format!("background-subagents-waiting:{waiting}")
+                                    })
+                                    .text_xs()
+                                    .text_color(ui::muted())
+                                    .child(waiting),
+                            )
+                        })
+                        .child(
+                            div()
+                                .debug_selector(|| "background-subagents-switch".into())
+                                .child(
+                                    switch(
+                                        "background-subagents",
+                                        s.background_subagents.on,
+                                        cx.listener(|this, on: &bool, _, cx| {
+                                            this.set_background(*on, cx)
+                                        }),
+                                    )
+                                    .disabled(confirming),
+                                ),
+                        ),
+                )
+                .debug_selector(|| "background-subagents-row".into()),
+            )
+            .when_some(
+                self.background
+                    .confirmation
+                    .as_ref()
+                    .map(|(policy, confirmation)| {
+                        self.background_confirm_card(*policy, confirmation, cx)
+                    }),
+                |d, card| d.child(div().pb_3().child(card)),
+            )
             .child(row(
                 language::text(cx, "settings.agents.background.title"),
                 describe(&s.background_subagents, cx),
@@ -523,15 +585,6 @@ impl SettingsView {
                     ))
                 },
             )
-            .when_some(
-                self.background
-                    .confirmation
-                    .as_ref()
-                    .map(|(policy, confirmation)| {
-                        self.background_confirm_card(*policy, confirmation, cx)
-                    }),
-                |d, card| d.child(div().pt_2().child(card)),
-            )
             .when_some(self.background.note.clone(), |d, (text, failed)| {
                 d.child(div().pt_2().child(note(
                     if failed { Tone::Danger } else { Tone::Success },
@@ -540,6 +593,10 @@ impl SettingsView {
             })
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "tests/background_confirm.rs"]
+mod confirm_tests;
 
 #[cfg(test)]
 mod tests {

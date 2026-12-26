@@ -503,6 +503,7 @@ mod tests {
         let rows = [(0, "A"), (2, "C"), (1, "B")]
             .into_iter()
             .map(|(index, name)| WorkspaceRow {
+                id: index as u64,
                 index,
                 name: name.into(),
                 tabs: 1,
@@ -527,6 +528,7 @@ mod tests {
     #[gpui::test]
     fn recent_folders_follow_the_workspaces(cx: &mut TestAppContext) {
         let alpha = WorkspaceRow {
+            id: 0,
             index: 0,
             name: "alpha".into(),
             tabs: 1,

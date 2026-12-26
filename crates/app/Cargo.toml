@@ -98,7 +98,9 @@ gstreamer-app = "0.24"
 gstreamer-video = "0.24"
 
 # A bounded git read checks how its leader ended before reaping it
-# (`waitid` with `WNOWAIT`, `features/git/bounded.rs`).
+# (`waitid` with `WNOWAIT`, `features/git/bounded.rs`). A named pipe is
+# opened without waiting for its writer: the file viewer refuses, on the
+# handle, what is no regular file (`features/files/viewer.rs`).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

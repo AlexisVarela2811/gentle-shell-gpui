@@ -235,3 +235,32 @@ fn host_offer_shows_update_required(cx: &mut TestAppContext) {
 fn host_offer_renders_the_make_host_action_when_offered(cx: &mut TestAppContext) {
     assert_host_row(cx, HostOffer::Offered, None, false, None, true);
 }
+
+/// S49: "Host" is only the machine that keeps the list. The switch that lets
+/// paired devices in, and the title bar's chip while it is on, are called
+/// another thing, and this machine's own server runs: it isn't "connected".
+#[gpui::test]
+fn this_machines_tags_and_its_switch_dont_contradict(cx: &mut TestAppContext) {
+    use super::connection_tag;
+    use crate::features::remote::{MachineState, SavedMachine};
+
+    cx.update(|cx| {
+        for language in ["en", "es"] {
+            language::use_for_test(language, cx);
+            let host = language::text(cx, "settings.remote.machines.host_chip").to_lowercase();
+            for key in [
+                "settings.remote.host",
+                "settings.remote.pair.switch_on",
+                "workspace.remote.host_chip",
+            ] {
+                let said = language::text(cx, key);
+                assert!(!said.to_lowercase().contains(&host), "{language}: {said}");
+            }
+        }
+    });
+    let mut machine = SavedMachine::this_machine();
+    let tag = |machine: &SavedMachine| connection_tag(machine, &MachineState::Connected).0;
+    assert_eq!(tag(&machine), "settings.remote.machines.running");
+    machine.fingerprint = "ssh://me@studio".into();
+    assert_eq!(tag(&machine), "settings.remote.machines.connected");
+}

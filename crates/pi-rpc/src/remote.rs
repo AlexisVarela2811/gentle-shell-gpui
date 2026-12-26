@@ -44,6 +44,7 @@ mod exec;
 mod host;
 mod identity;
 pub mod images;
+pub mod intercom;
 pub mod local;
 mod pairing;
 pub mod phone_serve;

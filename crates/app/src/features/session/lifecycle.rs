@@ -456,6 +456,7 @@ impl SessionView {
         self.backend.started = true;
         self.backend.status = BackendStatus::Starting;
         self.backend.launching_session = None;
+        self.identity.backend_gone();
         self.history.clear();
         self.awaiting_workspace_snapshot = false;
         self.reconnecting = false;
@@ -480,6 +481,7 @@ impl SessionView {
         self.expanded.clear();
         self.live = view::Live::default();
         self.extension.dialogs.clear();
+        self.extension.asked_before.clear();
         self.extension.statuses.clear();
         self.extension.widgets.clear();
         self.activity.agents = None;
@@ -573,6 +575,7 @@ impl SessionView {
                 let _ = this.update(cx, |this, cx| {
                     this.backend.status = BackendStatus::Failed(why);
                     this.backend.launching_session = None;
+                    this.sync_chrome(cx);
                     cx.notify();
                 });
                 return;
@@ -610,6 +613,7 @@ impl SessionView {
                     let _ = this.update(cx, |this, cx| {
                         this.backend.status = BackendStatus::Failed(format!("{error:#}"));
                         this.backend.launching_session = None;
+                        this.sync_chrome(cx);
                         cx.notify();
                     });
                     return;
@@ -652,6 +656,7 @@ impl SessionView {
                             let _ = this.update(cx, |this, cx| {
                                 this.backend.status = BackendStatus::Failed(why);
                                 this.backend.launching_session = None;
+                                this.sync_chrome(cx);
                                 cx.notify();
                             });
                             return;
@@ -694,6 +699,7 @@ impl SessionView {
                     let _ = this.update(cx, |this, cx| {
                         this.backend.status = BackendStatus::Failed(format!("{error:#}"));
                         this.backend.launching_session = None;
+                        this.sync_chrome(cx);
                         cx.notify();
                     });
                     return;
@@ -760,8 +766,12 @@ impl SessionView {
         if let Some(path) = self.backend.pending_session.clone() {
             self.open_session(path, cx);
         }
+        self.run_pending_prompt(cx);
+    }
+
+    pub(super) fn run_pending_prompt(&mut self, cx: &mut Context<Self>) {
         if let Some(prompt) = self.backend.pending_prompt.take() {
-            self.run_text(prompt, cx);
+            self.run_from_outside(prompt, cx);
         }
     }
 
@@ -772,6 +782,7 @@ impl SessionView {
             return;
         };
         self.reconnecting = false;
+        self.remote_shown = None;
         self._io = Task::ready(());
         match crate::features::remote::follow(&at, cx) {
             Ok((session, rx)) => {
@@ -873,6 +884,8 @@ impl SessionView {
             seeded: self.prompt_history.clone(),
         });
         self.backend.startup.file_shown();
+        // A tab in the background isn't drawn, which would do it.
+        self.sync_view(cx);
         cx.notify();
     }
 
@@ -944,10 +957,23 @@ impl SessionView {
         let (process, rx) = PiProcess::spawn(spec).expect("the stand-in backend starts");
         // Never the real one when it is first drawn.
         self.backend.started = true;
+        // A process of the tab's own, as a custom command's.
+        self.runs_on
+            .get_or_insert(gentle_core::backend::Backend::Command { prefix: Vec::new() });
         self.backend.status = BackendStatus::Ready(Link::Local(process));
+        self.run_pending_actions(cx);
         self._io = cx.spawn_in(window, async move |this, cx| {
             apply_incoming(&this, &rx, cx).await;
         });
+    }
+
+    /// Write `mark` to the stand-in backend, the way answers go: whatever was
+    /// sent before reaches it first. False when nothing reads it any more.
+    #[cfg(all(test, unix))]
+    pub(crate) fn mark(&self, mark: &str) -> bool {
+        let answer = pi_rpc::UiAnswer::Value(String::new());
+        self.link()
+            .is_some_and(|link| link.respond_ui(mark, answer).is_ok())
     }
 }
 

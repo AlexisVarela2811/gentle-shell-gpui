@@ -27,6 +27,7 @@ use crate::features::terminal::INITIAL_GRID;
 use crate::features::workspaces::{
     Badge, MachineItem, SavedMachinePin, SavedMachineWorkspace, unique_name,
 };
+use gentle_core::command_center::Site;
 use gentle_core::paths;
 use gentle_core::remote_machines::{self as machines, Pin, Placement};
 use gentle_core::workspaces::reorder_workspaces;
@@ -512,10 +513,13 @@ impl Workspace {
         start_agent(machine, &root, window, cx);
     }
 
-    /// Follow Remote access for machines removed from the list, to forget
-    /// their workspaces.
-    pub(in super::super) fn follow_machine_removals(cx: &mut Context<Self>) -> Subscription {
-        cx.observe_global::<remote::Remote>(|this, cx| this.forget_removed_machine_spaces(cx))
+    /// Follow Remote access: machines removed from the list, to forget their
+    /// workspaces, and the agents the servers list as failed.
+    pub(in super::super) fn follow_machines(cx: &mut Context<Self>) -> Subscription {
+        cx.observe_global::<remote::Remote>(|this, cx| {
+            this.forget_removed_machine_spaces(cx);
+            this.sync_marks(cx);
+        })
     }
 
     /// Forget the workspaces and pins of the machines forgotten from the
@@ -792,6 +796,42 @@ impl Workspace {
             })
             .collect();
         (rows, flat.matching(found))
+    }
+
+    /// What `machine`'s section lists its session `info` under: the workspace
+    /// that has it, else its folder; `None` when its server didn't say where
+    /// it runs.
+    pub(in super::super) fn machine_session_place(
+        &self,
+        machine: &remote::Machine,
+        info: &pi_rpc::remote::relay::SessionInfo,
+        cx: &App,
+    ) -> Option<Site> {
+        let owner = machine.saved.fingerprint.as_str();
+        let list = self.machine_spaces.list.iter();
+        let spaces: Vec<_> = list
+            .filter(|space| space.machine == owner)
+            .cloned()
+            .collect();
+        let session = ListedSession {
+            id: info.id.clone(),
+            title: info.title.clone(),
+            status: None,
+            cwd: info.cwd.clone(),
+        };
+        match self.place_in_machine_spaces(owner, &spaces, &[session], cx)[..] {
+            [Placement::Workspace(index)] => {
+                let SavedMachineWorkspace { root, name, .. } = &spaces[index];
+                Some(Site::folder(format!("space:{root}"), name.clone(), root))
+            }
+            _ => machines::group_by_folder(vec![(info.cwd.clone(), ())], machine.ignore_case())
+                .0
+                .pop()
+                .map(|group| {
+                    let machines::Folder { path, key, name } = group.folder;
+                    Site::folder(format!("folder:{key}"), name, &path)
+                }),
+        }
     }
 
     /// Where each of `machine`'s `sessions` lists among its workspaces
@@ -2455,7 +2495,7 @@ mod tests {
         std::fs::create_dir_all(scratch.0.join("remote")).unwrap();
         // As `Workspace::new` does; the test's workspace is built without it.
         let _removals =
-            cx.update(|_, cx| workspace.update(cx, |_, cx| Workspace::follow_machine_removals(cx)));
+            cx.update(|_, cx| workspace.update(cx, |_, cx| Workspace::follow_machines(cx)));
         cx.update(|_, cx| {
             workspace.update(cx, |ws, cx| {
                 ws.add_machine_space(&saved.fingerprint, "/srv/app", cx);
@@ -3267,7 +3307,7 @@ mod tests {
 
         // As `Workspace::new` does; the test's workspace is built without it.
         let _follow =
-            cx.update(|_, cx| workspace.update(cx, |_, cx| Workspace::follow_machine_removals(cx)));
+            cx.update(|_, cx| workspace.update(cx, |_, cx| Workspace::follow_machines(cx)));
         cx.update(|_, cx| remote::set_terminal_list(&saved.fingerprint, Vec::new(), cx));
         draw(&mut cx);
         assert_eq!(
@@ -3414,7 +3454,7 @@ mod tests {
             served_with(cx, "terminals-moved", Vec::new(), true);
         // As `Workspace::new` does; the test's workspace is built without it.
         let _follow =
-            cx.update(|_, cx| workspace.update(cx, |_, cx| Workspace::follow_machine_removals(cx)));
+            cx.update(|_, cx| workspace.update(cx, |_, cx| Workspace::follow_machines(cx)));
         let machine = saved.fingerprint.clone();
         cx.update(|_, cx| {
             workspace.update(cx, |ws, cx| {
@@ -3717,7 +3757,7 @@ mod tests {
             served_offering(cx, "closed-pin", sessions, &["closeUndo"]);
         // As `Workspace::new` does; the test's workspace is built without it.
         let _follow =
-            cx.update(|_, cx| workspace.update(cx, |_, cx| Workspace::follow_machine_removals(cx)));
+            cx.update(|_, cx| workspace.update(cx, |_, cx| Workspace::follow_machines(cx)));
         let machine = saved.fingerprint.clone();
         cx.update(|_, cx| {
             workspace.update(cx, |ws, cx| {

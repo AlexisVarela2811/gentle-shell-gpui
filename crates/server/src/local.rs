@@ -42,9 +42,9 @@ pub struct Listener {
     /// What clients must present first (Windows).
     token: Option<String>,
     endpoint: std::path::PathBuf,
-    /// Exclusive OS lock held for the server's lifetime (kept last so it is
-    /// released after `Drop` removes the endpoint file).
-    _lock: std::fs::File,
+    /// Exclusive OS lock held for the server's lifetime: `Drop` releases it
+    /// after removing the endpoint file.
+    lock: std::fs::File,
 }
 
 impl Listener {
@@ -111,7 +111,7 @@ impl Listener {
             inner,
             token,
             endpoint: paths.endpoint.clone(),
-            _lock: lock,
+            lock,
         })
     }
 
@@ -137,6 +137,8 @@ impl Listener {
 impl Drop for Listener {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.endpoint);
+        // Closing the file isn't enough: a process being spawned has a copy.
+        let _ = self.lock.unlock();
     }
 }
 
@@ -435,6 +437,23 @@ mod tests {
         assert!(!lock_held(&paths));
         let second = Listener::bind(&paths).expect("bind succeeds after the first listener drops");
         drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A process being spawned has a copy of every open file until it runs its
+    /// program: a listener dropped right then still frees its lock.
+    #[test]
+    fn a_dropped_listener_frees_its_lock_whoever_has_a_copy_of_the_file() {
+        let dir = std::env::temp_dir().join(format!("gss-lock-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::in_dir(&dir);
+
+        let listener = Listener::bind(&paths).unwrap();
+        let copy = listener.lock.try_clone().unwrap();
+        drop(listener);
+        assert!(!lock_held(&paths));
+        drop(copy);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

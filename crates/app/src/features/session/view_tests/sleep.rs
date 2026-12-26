@@ -14,6 +14,7 @@ use pi_rpc::remote::{Connection, RemoteSession, Stream};
 use serde_json::{Value, json};
 
 use super::super::SessionView;
+use super::super::command_center::{NotTaken, Taken};
 use super::super::state::{BackendStatus, Link};
 use crate::features::remote::{self, SavedMachine};
 use crate::features::session::{ReadRequest, ReadSupport};
@@ -687,4 +688,218 @@ fn a_settings_change_restarts_an_awake_session_as_it_always_did(cx: &mut TestApp
         !Arc::ptr_eq(&before, &attachment(&view, cx)),
         "an awake session was not restarted"
     );
+}
+
+/// A window with nothing in it: a tab outside it isn't drawn, so nothing
+/// starts it.
+struct Blank;
+
+impl gpui_kit::Render for Blank {
+    fn render(
+        &mut self,
+        _: &mut gpui_kit::Window,
+        _: &mut gpui_kit::Context<Self>,
+    ) -> impl gpui_kit::IntoElement {
+        gpui_kit::div()
+    }
+}
+
+/// Run the app until `connection` got a message of `kind`; everything it got
+/// goes to `heard`.
+fn hears(
+    connection: &async_channel::Receiver<Value>,
+    heard: &mut Vec<Value>,
+    kind: &str,
+    cx: &mut VisualTestContext,
+) -> Value {
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        cx.run_until_parked();
+        while let Ok(message) = connection.try_recv() {
+            heard.push(message);
+        }
+        if let Some(message) = heard.iter().find(|message| message["type"] == kind) {
+            return message.clone();
+        }
+        assert!(Instant::now() < deadline, "no {kind} in {heard:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Everything the Command center reads of a session.
+fn read_from_outside(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+    view.read_with(cx, |view, cx| {
+        let _ = view.question();
+        let _ = view.subagents();
+        let _ = view.last_said();
+        let _ = view.todo_brief(cx);
+    });
+}
+
+#[gpui_kit::test]
+fn a_session_read_from_outside_stays_asleep_until_a_message(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = tab(vec![listed(true)], cx);
+    frame(&view, false, cx);
+    read_from_outside(&view, cx);
+    played.settle(&view, cx);
+    assert!(played.sent.is_empty(), "reading asked {:?}", played.sent);
+
+    // Any message its server delivers wakes it.
+    let taken = view.update_in(cx, |view, window, cx| {
+        view.send_message("good morning", window, cx)
+    });
+    assert_eq!(taken, Ok(Taken::Now));
+    hears(&played.host, &mut played.sent, "request", cx);
+    let sent = played.sent_of("request");
+    assert_eq!(sent[0]["command"]["type"], "prompt");
+    assert_eq!(sent[0]["command"]["message"], "good morning");
+
+    // Its connection lost, there is nobody to take one.
+    played.session.lost();
+    played.settle(&view, cx);
+    let taken = view.update_in(cx, |view, window, cx| {
+        view.send_message("anyone?", window, cx)
+    });
+    assert_eq!(taken, Err(NotTaken::Away));
+}
+
+/// A machine whose server lists the session asleep, the other end of its
+/// connection, and a tab for the session that nothing has started.
+fn unstarted(cx: &mut TestAppContext) -> (Entity<SessionView>, Connection, &mut VisualTestContext) {
+    // The machine's connection wakes the app from its own threads.
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+        remote::load(None, None, false, cx);
+    });
+    let (machine_side, host) = pair();
+    let machine = SavedMachine {
+        name: MACHINE.into(),
+        host: "studio".into(),
+        port: 22,
+        fingerprint: KEY.into(),
+    };
+    let hello = json!({"version": 1});
+    cx.update(|cx| remote::serve_machine(machine, machine_side, &hello, vec![listed(true)], cx));
+    let (_, cx) = cx.add_window_view(|_, _| Blank);
+    let view = cx.update(|window, cx| {
+        let at = remote::SessionRef {
+            machine: KEY.into(),
+            machine_name: MACHINE.into(),
+            session: SESSION.into(),
+            title: "agent".into(),
+        };
+        gpui_kit::AppContext::new(cx, |cx| {
+            SessionView::new_remote(std::env::temp_dir(), at, window, cx)
+        })
+    });
+    (view, host, cx)
+}
+
+/// A tab never shown starts for the message; one its machine's reconnection
+/// left out because its session sleeps attaches for it. Either way the
+/// message goes once the session's snapshot came.
+#[gpui_kit::test]
+fn a_message_starts_or_attaches_the_tab_it_is_for(cx: &mut TestAppContext) {
+    let (view, host, cx) = unstarted(cx);
+    let hello = json!({"version": 1});
+    let prompted = |incoming: &async_channel::Receiver<Value>,
+                    heard: &mut Vec<Value>,
+                    cx: &mut VisualTestContext| {
+        hears(incoming, heard, "attach", cx);
+        assert!(heard.iter().all(|message| message["type"] != "request"));
+        attachment(&view, cx).deliver(&wire::snapshot(
+            SESSION,
+            json!([{"role": "user", "content": "hello"}]),
+            json!({"isStreaming": false}),
+            Vec::new(),
+        ));
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            hears(incoming, heard, "request", cx);
+            let prompt = heard.iter().find(|m| m["command"]["type"] == "prompt");
+            if let Some(prompt) = prompt {
+                return prompt["command"]["message"].as_str().unwrap().to_string();
+            }
+            assert!(Instant::now() < deadline, "no prompt in {heard:?}");
+        }
+    };
+
+    read_from_outside(&view, cx);
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |view, _| view.backend.started));
+    let (incoming, mut heard) = (host.incoming(), Vec::new());
+    let taken = view.update_in(cx, |view, window, cx| {
+        view.send_message("start", window, cx)
+    });
+    assert_eq!(taken, Ok(Taken::OnceUp));
+    assert_eq!(prompted(&incoming, &mut heard, cx), "start");
+
+    let (again, host) = pair();
+    cx.update(|_, cx| remote::reconnect(KEY, Some(again), &hello, cx));
+    let (incoming, mut heard) = (host.incoming(), Vec::new());
+    hears(&incoming, &mut heard, "list", cx);
+    host.send(&wire::sessions(&[listed(true)])).unwrap();
+    let deadline = Instant::now() + DEADLINE;
+    while !view.update(cx, |view, cx| {
+        view.sync_sleep(false, cx);
+        view.reconnecting() && view.asleep
+    }) {
+        assert!(Instant::now() < deadline, "never listed asleep");
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    read_from_outside(&view, cx);
+    cx.run_until_parked();
+    assert!(heard.iter().all(|message| message["type"] != "attach"));
+    // The list may still be on its way: the attach waits for it.
+    while view
+        .update_in(cx, |view, window, cx| view.send_message("wake", window, cx))
+        .is_err()
+    {
+        assert!(Instant::now() < deadline, "never taken");
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(prompted(&incoming, &mut heard, cx), "wake");
+}
+
+/// Followed and not caught up yet, now or after a restart, the tab can't tell
+/// that a turn runs: the message waits for the snapshot and steers.
+#[gpui_kit::test]
+fn a_message_waits_for_a_followed_sessions_snapshot(cx: &mut TestAppContext) {
+    let (view, host, cx) = unstarted(cx);
+    let incoming = host.incoming();
+    view.update_in(cx, |view, window, cx| view.ensure_started(window, cx));
+    for text in ["first", "again"] {
+        let mut heard = Vec::new();
+        hears(&incoming, &mut heard, "attach", cx);
+        view.update_in(cx, |view, window, cx| {
+            let sent = view.send_message(text, window, cx);
+            assert_eq!(sent, Ok(Taken::OnceUp));
+            assert_eq!(view.backend.pending_prompt.as_deref(), Some(text));
+        });
+        attachment(&view, cx).deliver(&wire::snapshot(
+            SESSION,
+            json!([{"role": "user", "content": "hello"}]),
+            json!({"isStreaming": true}),
+            Vec::new(),
+        ));
+        let deadline = Instant::now() + DEADLINE;
+        let prompt = loop {
+            hears(&incoming, &mut heard, "request", cx);
+            if let Some(prompt) = heard.iter().find(|m| m["command"]["type"] == "prompt") {
+                break prompt["command"].clone();
+            }
+            assert!(Instant::now() < deadline, "no prompt in {heard:?}");
+        };
+        assert_eq!(prompt["message"], text);
+        assert_eq!(prompt["streamingBehavior"], "steer");
+        // The followed session ends and is followed again.
+        view.update_in(cx, |view, window, cx| {
+            view.backend.status = BackendStatus::Exited(None);
+            view.restart_stopped(window, cx);
+        });
+    }
 }

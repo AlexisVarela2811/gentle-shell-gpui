@@ -2,6 +2,7 @@
 
 use std::time::{Duration, Instant};
 
+use gentle_core::todo_view::{self, ISLAND_EDGE, ISLAND_W};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -14,6 +15,16 @@ use crate::shared::ui;
 use crate::shared::ui::ScrollArea as _;
 
 impl SessionView {
+    /// The strip over the conversation that keeps the folded island off its
+    /// text, in its flow; none where the island fits beside the messages.
+    /// Unfolded, the list goes over the conversation until it folds.
+    pub(super) fn render_todo_strip(&self, rem_size: Pixels, cx: &App) -> Option<Div> {
+        let pane = self.pane_width.get() / f32::from(rems(1. / 16.).to_pixels(rem_size));
+        let beside = todo_view::island_beside(pane, super::super::chat_width::width(cx));
+        (!self.todo.tasks.is_empty() && !beside)
+            .then(|| div().flex_none().h(rems(TODO_STRIP / 16.)))
+    }
+
     /// The todo island: a Dynamic-Island-style pill at the top of the
     /// conversation that unfolds downward into the task list. It only exists
     /// while the session has tasks.
@@ -53,8 +64,8 @@ impl SessionView {
         // The island's geometry is in px at 100 % (drawn as rems), so measure
         // the pane in those units too.
         let pane = self.pane_width.get() / f32::from(rems(1. / 16.).to_pixels(rem_size));
-        let full_w = (pane - 32.).clamp(TODO_PILL_W, TODO_CARD_W);
-        let w = TODO_PILL_W + (full_w - TODO_PILL_W) * t;
+        let full_w = (pane - 32.).clamp(ISLAND_W, TODO_CARD_W);
+        let w = ISLAND_W + (full_w - ISLAND_W) * t;
         let left = todo_left(pane, w);
 
         let badge = div()
@@ -196,6 +207,7 @@ impl SessionView {
             });
 
         let card = div()
+            .debug_selector(|| "todo-island".into())
             .absolute()
             .top(rems(TODO_TOP / 16.))
             .left(rems(left / 16.))
@@ -311,10 +323,9 @@ pub(super) const TODO_TOP: f32 = 10.;
 /// Conversations wider than this dock the island to the top-right; narrower
 /// ones keep it centered over the transcript.
 const TODO_WIDE: f32 = 800.;
-/// Right inset when the island is docked.
-const TODO_EDGE: f32 = 24.;
-/// Folded width; it widens toward its card width as it unfolds.
-const TODO_PILL_W: f32 = 200.;
+/// The strip over the conversation the folded island takes where it doesn't
+/// fit beside the messages.
+const TODO_STRIP: f32 = TODO_TOP + TODO_FRAME + TODO_PILL + 4.;
 const TODO_CARD_W: f32 = 420.;
 /// The list never gets taller than this; past it, it scrolls.
 pub(super) const TODO_MAX_BODY: f32 = 288.;
@@ -334,7 +345,7 @@ pub(super) fn ease_out(t: f32) -> f32 {
 /// to the top-right once there is room beside the messages.
 fn todo_left(pane: f32, width: f32) -> f32 {
     if pane >= TODO_WIDE {
-        (pane - width - TODO_EDGE).max(0.)
+        (pane - width - ISLAND_EDGE).max(0.)
     } else {
         (pane - width) / 2.
     }

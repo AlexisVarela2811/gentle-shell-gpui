@@ -9,8 +9,8 @@ use anyhow::{Result, ensure};
 use pi_rpc::remote::relay;
 use serde_json::{Value, json};
 
-const COUNT: usize = 50;
-const BYTES: usize = 1024 * 1024;
+pub const COUNT: usize = 50;
+pub const BYTES: usize = 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
 const IMAGE_WINDOW: usize = 64;
 

@@ -77,7 +77,10 @@ impl PaletteView {
         let activity = row
             .workspace
             .and_then(|index| self.workspaces.iter().find(|w| w.index == index))
-            .and_then(|w| activity_badge(w.activity, cx));
+            .and_then(|w| {
+                let badge = activity_badge(w.activity, cx)?;
+                Some(badge.debug_selector(|| format!("palette-activity-{}", w.index)))
+            });
         h_flex()
             .id(("palette-row", i))
             .role(Role::ListBoxOption)
@@ -292,8 +295,8 @@ impl PaletteView {
     }
 }
 
-/// "needs you" or "working", with a dot in the tab bar's colors; nothing
-/// while every agent of the workspace is idle.
+/// "needs you", "working" or "finished", with a dot in the tab bar's
+/// colors; nothing while every agent of the workspace is idle and seen.
 fn activity_badge(activity: Activity, cx: &App) -> Option<Div> {
     let (count, one, many, color) = if activity.needs_you > 0 {
         (
@@ -308,6 +311,13 @@ fn activity_badge(activity: Activity, cx: &App) -> Option<Div> {
             "palette.activity.working",
             "palette.activity.working",
             ui::accent(),
+        )
+    } else if activity.done > 0 {
+        (
+            activity.done,
+            "palette.activity.done",
+            "palette.activity.done_other",
+            ui::success(),
         )
     } else {
         return None;
