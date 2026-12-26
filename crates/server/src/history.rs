@@ -24,8 +24,9 @@ struct Current {
 }
 
 impl History {
-    /// A snapshot uses the attachment serial; later get_messages requests
-    /// use increasing serials. A late reply cannot expire newer cursors.
+    /// A snapshot uses the attachment serial (a fresh one when it wakes);
+    /// later get_messages requests use increasing serials. A late reply
+    /// cannot expire newer cursors.
     pub fn refresh(&self, serial: u64, data: &mut Value) -> Result<(), &'static str> {
         let mut current = self.0.lock().unwrap();
         if serial <= current.serial {

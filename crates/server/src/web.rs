@@ -19,8 +19,9 @@
 //!   selection `{name,root}`; this server saves only a `{root}`.
 //! - `GET /api/session?machine=<id>&session=<id>`: Server-Sent Events,
 //!   `snapshot` `{messages,state,questions}`, then `record` per Pi record,
-//!   `resolved` `{id}`, and `ended` `{reason}` last. With messages before
-//!   those, the snapshot has `historyBefore`, where to read them from.
+//!   `resolved` `{id}`, another `snapshot` when the session hibernated and
+//!   woke, and `ended` `{reason}` last. With messages before those, a
+//!   snapshot has `historyBefore`, where to read them from.
 //! - `POST /api/command` `{machine,session,command}`: the Pi response, or
 //!   that machine's own for `{"type":"get_earlier_history","before":…}`:
 //!   `{messages,historyBefore}`, the page before that place, and for
@@ -1410,18 +1411,14 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
             return;
         }
     };
-    let snapshot = &watching.snapshot;
-    let mut first = json!({"messages": snapshot["messages"], "state": snapshot["state"],
-        "questions": snapshot["questions"]});
-    if snapshot["historyBefore"].is_string() {
-        first["historyBefore"] = snapshot["historyBefore"].clone();
-    }
-    if event(&mut stream, "snapshot", &first).is_err() {
+    if snapshot(&mut stream, &watching.snapshot).is_err() {
         return;
     }
     loop {
         let sent = match watching.records.recv_timeout(KEEP_ALIVE) {
             Ok(message) => match message["type"].as_str() {
+                // The session hibernated and woke: another agent answers.
+                Some("snapshot") => snapshot(&mut stream, &message),
                 Some("event") => event(&mut stream, "record", &message["record"]),
                 Some("resolved") => event(&mut stream, "resolved", &json!({"id": message["id"]})),
                 Some("detached") => {
@@ -1456,6 +1453,16 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
             return;
         }
     }
+}
+
+/// The session's `snapshot` as the phone reads it.
+fn snapshot(stream: &mut TcpStream, snapshot: &Value) -> std::io::Result<()> {
+    let mut data = json!({"messages": snapshot["messages"], "state": snapshot["state"],
+        "questions": snapshot["questions"]});
+    if snapshot["historyBefore"].is_string() {
+        data["historyBefore"] = snapshot["historyBefore"].clone();
+    }
+    event(stream, "snapshot", &data)
 }
 
 fn open_stream(stream: &mut TcpStream) -> std::io::Result<()> {

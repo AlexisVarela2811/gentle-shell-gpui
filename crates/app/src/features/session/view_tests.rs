@@ -439,6 +439,79 @@ fn seed_jobs(
     });
 }
 
+/// A remote tab that attaches again gets a snapshot of what may be another
+/// agent (its server restarted, or the session woke up), which numbers its
+/// Desktop events from the start again: the tab asks the channel over and
+/// lists that agent's helpers (#1173).
+#[gpui::test]
+fn a_snapshot_starts_the_desktop_channel_over(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = open(&[], cx);
+    let snapshot = json!({"type": pi_rpc::remote::SNAPSHOT, "messages": [],
+        "state": {"sessionName": "s", "isStreaming": false}});
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([Incoming::Event(snapshot)], window, cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        !view.read_with(cx, |view, _| view.desktop.subagents_ready()),
+        "the new agent's helpers are asked for again"
+    );
+
+    // The new agent's channel, then its first event.
+    seed(&view, &[], cx);
+    let event = widget(json!({
+        "schema": SCHEMA, "kind": "event", "seq": 2, "event": "agents_update",
+        "data": {"agents": [{
+            "id": "agent-2", "agent": "explore", "status": "running",
+            "model": "anthropic/claude-sonnet-4", "lastStep": "running",
+            "usage": {"total": 10, "cost": 0.0},
+        }]},
+    }));
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([Incoming::Ui(event)], window, cx);
+    });
+    let ids = view.read_with(cx, |view, _| {
+        let agents = view.desktop.subagents();
+        agents.iter().map(|a| a.id.clone()).collect::<Vec<_>>()
+    });
+    assert_eq!(ids, ["agent-2"]);
+}
+
+/// A command typed into an empty tab whose session slept is answered by the
+/// agent that wakes for it, after that agent's snapshot: the snapshot keeps
+/// gathering the command's output for its result card.
+#[gpui::test]
+fn a_snapshot_keeps_the_output_of_a_command_in_flight(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, _| {
+        view.capture_seq = 1;
+        view.capture = Some(super::builtins::Capture::new(1, "/gentle:status"));
+    });
+    let snapshot = json!({"type": pi_rpc::remote::SNAPSHOT, "messages": [],
+        "state": {"sessionName": "s", "isStreaming": false}});
+    let notify = Incoming::Ui(UiRequest {
+        id: "n1".into(),
+        timeout: None,
+        method: UiMethod::Notify {
+            message: "all good".into(),
+            notify_type: Some("info".into()),
+        },
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([Incoming::Event(snapshot), notify], window, cx);
+    });
+    let gathered = view.read_with(cx, |view, _| {
+        view.capture
+            .as_ref()
+            .map(|capture| (capture.id, capture.notices.len()))
+    });
+    assert_eq!(gathered, Some((1, 1)));
+}
+
 /// A tab beside the docked Agents panel, as the workspace's right sidebar
 /// shows it, with the Agents window's modal layer over both.
 struct DockHost {

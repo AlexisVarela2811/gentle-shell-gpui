@@ -3414,9 +3414,11 @@ impl Server {
             .ok_or(NOT_ATTACHED)?
             .number;
         let command = command(serial)?;
-        let history = (command["type"] == "get_messages").then(|| self.next());
         self.wake_locked(number, session)
             .map_err(|refusal| refusal.reason)?;
+        // After the wake: its snapshot pages with a serial of its own, which
+        // this request's later one must not lose to.
+        let history = (command["type"] == "get_messages").then(|| self.next());
         let mut state = self.state.lock().unwrap();
         // A wake can detach a client if its forwarder could not be started.
         let pending = state
@@ -3564,6 +3566,19 @@ impl Server {
                 attachment.forwarding = Some(Forwarding { gate, records });
             }
         }
+        // Each of them is told another agent answers now: a snapshot of it,
+        // as an attach gets, asked once every tap is in place (#1173).
+        let snapshot = if following.is_empty() {
+            None
+        } else {
+            let asked = (|| {
+                let messages = process.relay(json!({"type": "get_messages"}))?;
+                anyhow::Ok((messages, process.relay(json!({"type": "get_state"}))?))
+            })();
+            asked
+                .map_err(|error| eprintln!("session {id}: could not ask for a snapshot: {error:#}"))
+                .ok()
+        };
         state.refresh(id);
         state.persist(&self.saved_path());
         state.announce();
@@ -3571,9 +3586,16 @@ impl Server {
         eprintln!("session {id}: woken");
         self.follow_later(id, generation, incoming)?;
         self.remember_file_later(id);
-        // Their client never detached, so it gets what the new agent says
-        // from where it left off, without a snapshot of its own.
+        // Their client never detached: it gets the new agent's snapshot, then
+        // what it says, the waking request's answer included.
         for (number, serial, connection, pending, paging, gate, records) in following {
+            let Some((messages, state_id)) = snapshot.clone() else {
+                self.unforwarded(number, serial, id);
+                continue;
+            };
+            // Its paged history already took a refresh at this attachment's
+            // serial: the new snapshot pages with a later one.
+            let refresh = self.next();
             let forwarder = Forwarder {
                 session: id.to_string(),
                 tag: serial,
@@ -3590,7 +3612,7 @@ impl Server {
                 std::thread::Builder::new()
                     .name("forward".into())
                     .spawn(move || {
-                        let end = forwarder.run(None);
+                        let end = forwarder.run(&messages, &state_id, refresh);
                         server.ended(number, serial, end);
                     })
             {
@@ -4691,7 +4713,7 @@ impl Server {
         std::thread::Builder::new()
             .name("forward".into())
             .spawn(move || {
-                let end = forwarder.run(Some((&messages, &state_id)));
+                let end = forwarder.run(&messages, &state_id, serial);
                 server.ended(number, serial, end);
             })
             .map(|_| ())
@@ -4870,15 +4892,13 @@ struct Forwarder {
 }
 
 impl Forwarder {
-    /// Send the snapshot when there is one, then every record, until the
-    /// client falls behind or the agent stops. `messages` and `state` are the
-    /// ids of the `get_messages` and `get_state` requests sent after the tap
-    /// began; a session that woke under a client that never detached has
-    /// neither, and gets what its new agent says from where it left off.
-    fn run(self, snapshot: Option<(&str, &str)>) -> End {
-        if let Some((messages, state)) = snapshot
-            && let Err(end) = self.join(messages, state)
-        {
+    /// Send the snapshot, then every record, until the client falls behind
+    /// or the agent stops. `messages` and `state` are the ids of the
+    /// `get_messages` and `get_state` requests sent after the tap began. `refresh`
+    /// is the history refresh serial its snapshot pages with: the attachment's
+    /// on attach, a fresh one on a wake, which a stale refresh never beats.
+    fn run(self, messages: &str, state: &str, refresh: u64) -> End {
+        if let Err(end) = self.join(messages, state, refresh) {
             return end;
         }
         loop {
@@ -4893,31 +4913,70 @@ impl Forwarder {
     }
 
     /// Records before the `get_messages` answer are in it, except the
-    /// questions, which go in the snapshot; those after it wait until the
-    /// `get_state` answer completes the snapshot, then follow it.
-    fn join(&self, messages: &str, state: &str) -> Result<(), End> {
+    /// questions, which go in the snapshot, and, on a wake, the other UI
+    /// requests, which follow it; those after it wait until the `get_state`
+    /// answer completes the snapshot, then follow it. A wake that ends with
+    /// no snapshot forwards them all instead.
+    fn join(&self, messages: &str, state: &str, refresh: u64) -> Result<(), End> {
         let mut questions: Vec<Value> = Vec::new();
         let mut conversation = None;
+        // On a wake, all it said before the `get_messages` answer, in order:
+        // the wait's deadline bounds it.
+        let mut early: Vec<Value> = Vec::new();
         let mut held = Vec::new();
+        // A wake pages with a serial drawn after the attachment's. Its client
+        // already shows a conversation and waits on the request that woke
+        // the agent: an agent that never answers the reads is waited on as
+        // long as for its conversation file, not until the backlog fills.
+        // The wait counts from its first record: until then it is starting,
+        // and nothing is held back.
+        let woke = refresh != self.tag;
+        let mut deadline = None;
         loop {
-            let mut record = self.next()?;
+            let mut record = match deadline {
+                None => {
+                    let record = self.next()?;
+                    deadline = woke.then(|| Instant::now() + FILE_DEADLINE);
+                    record
+                }
+                Some(deadline) => match self.next_until(deadline)? {
+                    Some(record) => record,
+                    None => return self.follow_unread(early, held, "unanswered"),
+                },
+            };
+            if conversation.is_none() {
+                if is_question(&record) {
+                    questions.push(record.clone());
+                } else if record["type"] == "extension_ui_response" {
+                    questions.retain(|question| question["id"] != record["id"]);
+                }
+            }
             let answers = |id: &str| record["type"] == "response" && record["id"] == id;
             match &conversation {
                 None if answers(messages) => {
+                    // A failed answer, or one with no conversation, is none.
                     conversation = Some(
-                        record
-                            .pointer_mut("/data/messages")
-                            .map(Value::take)
-                            .unwrap_or_default(),
+                        (record["success"] == true)
+                            .then(|| record.pointer_mut("/data/messages"))
+                            .flatten()
+                            .filter(|messages| messages.is_array())
+                            .map(Value::take),
                     );
                 }
-                None if is_question(&record) => questions.push(record),
-                None if record["type"] == "extension_ui_response" => {
-                    questions.retain(|question| question["id"] != record["id"]);
-                }
+                None if woke => early.push(record),
                 None if record["type"] != "response" => {}
                 Some(_) if answers(state) => {
-                    let mut conversation = conversation.take().unwrap();
+                    let read = record["success"] == true && record["data"].is_object();
+                    let conversation = conversation.take().flatten();
+                    if woke && (conversation.is_none() || !read) {
+                        let why = if conversation.is_none() {
+                            "get_messages failed"
+                        } else {
+                            "get_state failed"
+                        };
+                        return self.follow_unread(early, held, why);
+                    }
+                    let mut conversation = conversation.unwrap_or_default();
                     self.keep_large_images(&mut conversation);
                     let mut snapshot = wire::snapshot(
                         &self.session,
@@ -4926,7 +4985,7 @@ impl Forwarder {
                         questions,
                     );
                     if let Some(history) = &self.paging {
-                        if history.refresh(self.tag, &mut snapshot).is_err() {
+                        if history.refresh(refresh, &mut snapshot).is_err() {
                             // Keep the bounded fallback usable, but distinguish a storage
                             // failure from a complete, unpaged conversation.
                             snapshot["historyError"] = json!("paging_unavailable");
@@ -4935,13 +4994,52 @@ impl Forwarder {
                     } else {
                         self.deliver(&self.with_earlier(snapshot))?;
                     }
-                    for record in held {
+                    // The snapshot has the questions, but not the statuses,
+                    // widgets, titles and notices.
+                    early.retain(|record| match record["type"].as_str() {
+                        Some("response") => true,
+                        Some("extension_ui_request") => !is_question(record),
+                        _ => false,
+                    });
+                    for record in early.into_iter().chain(held) {
                         self.forward(record)?;
                     }
                     return Ok(());
                 }
                 _ if held.len() == BACKLOG => return Err(End::Behind),
                 _ => held.push(record),
+            }
+        }
+    }
+
+    /// A woken agent could not be read for a snapshot (`why`): no made-up
+    /// snapshot replaces the conversation the client shows. It follows the
+    /// agent from its start: all it said before the `get_messages` answer
+    /// (`early`) and after it (`held`), in order, so the request that woke it
+    /// is answered once and never sent again. A read's late answer matches no
+    /// request of the client's and is not sent.
+    fn follow_unread(&self, early: Vec<Value>, held: Vec<Value>, why: &str) -> Result<(), End> {
+        eprintln!("session {}: no snapshot for a wake: {why}", self.session);
+        for record in early.into_iter().chain(held) {
+            self.forward(record)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::next`], or none by `deadline`.
+    fn next_until(&self, deadline: Instant) -> Result<Option<Value>, End> {
+        loop {
+            if self.gate.parked() {
+                return Err(End::Parked);
+            }
+            match self.records.try_recv() {
+                Ok(record) => return Ok(Some(record)),
+                Err(async_channel::TryRecvError::Empty) if Instant::now() < deadline => {
+                    std::thread::sleep(WAIT_STEP);
+                }
+                Err(async_channel::TryRecvError::Empty) => return Ok(None),
+                // Says why, as a closed tap does.
+                Err(async_channel::TryRecvError::Closed) => return self.next().map(Some),
             }
         }
     }
