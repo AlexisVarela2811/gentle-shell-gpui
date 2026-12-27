@@ -53,7 +53,6 @@ pub use gentle_core::remote_machines::Machine as SavedMachine;
 pub(crate) use login::TestLoginConnections;
 pub(crate) use login::{RemoteLogin, open_login};
 pub(crate) use machines::AddMachineError;
-pub(crate) use machines::attach_deferred;
 #[cfg(test)]
 pub(crate) use machines::set_terminal_list;
 pub(crate) use machines::{
@@ -71,6 +70,7 @@ pub use machines::{
     opening as opening_session, out_of_reach, remove as remove_machine, rename as rename_machine,
     serves, session_cwd, session_folder, start_here, start_there, terminal_folder, this_machine,
 };
+pub(crate) use machines::{WAKE_WAIT, attach_deferred, attaches_when_asked};
 pub(crate) use machines::{ask_session, listed_session, this_computer};
 #[cfg(test)]
 pub(crate) use machines::{reconnect, serve_machine};

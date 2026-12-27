@@ -75,6 +75,9 @@ const RETRY: Duration = Duration::from_secs(5);
 /// How long reconnect waits for a fresh session list before using the last one.
 const REATTACH_LIST_WAIT: Duration = Duration::from_secs(3);
 
+/// How long a sleeping session is given to wake before it is taken as silent.
+pub(crate) const WAKE_WAIT: Duration = Duration::from_secs(30);
+
 const BAD_LINK: &str = "That isn't a pairing link. Copy the whole link the other machine \
                         shows, starting with gentle-shell://pair.";
 const BAD_CODE: &str = "The pairing code is wrong, expired or already used. Create a new \
@@ -983,6 +986,9 @@ enum Attachment {
     AwaitingList,
     /// Don't attach until shown, even if another client wakes the session first.
     Deferred,
+    /// Sent to a session that slept, [`WAKE_WAIT`] ago: only the user asks
+    /// again, in case nothing came.
+    Expired,
 }
 
 /// The machine whose key is `fingerprint`.
@@ -2181,7 +2187,7 @@ fn attached(
         .runner
         .connect(Some((connection.clone(), execs.clone())));
     for follower in &mut machine.followers {
-        if follower.attachment == Attachment::Sent {
+        if matches!(follower.attachment, Attachment::Sent | Attachment::Expired) {
             follower.attachment = Attachment::AwaitingList;
         }
     }
@@ -3001,8 +3007,9 @@ pub fn out_of_reach(fingerprint: &str, cx: &App) -> bool {
 
 /// Attach a shown tab that was left out of a reconnect because its session
 /// slept. Once sent, the snapshot is on its way: other frames must not attach
-/// again, even if the session has meanwhile been listed awake.
-pub(crate) fn attach_deferred(fingerprint: &str, session: &str, cx: &mut App) -> bool {
+/// again, even if the session has meanwhile been listed awake. The user does,
+/// with `again`, once that one expired.
+pub(crate) fn attach_deferred(fingerprint: &str, session: &str, again: bool, cx: &mut App) -> bool {
     let Some(machine) = machine(fingerprint, cx) else {
         return false;
     };
@@ -3010,17 +3017,54 @@ pub(crate) fn attach_deferred(fingerprint: &str, session: &str, cx: &mut App) ->
         return false;
     };
     for follower in &mut machine.followers {
-        if follower.attachment == Attachment::Deferred
+        if (follower.attachment == Attachment::Deferred
+            || again && follower.attachment == Attachment::Expired)
             && let Some(remote) = follower.session.upgrade()
             && remote.following()
             && remote.session() == session
         {
             remote.attach(connection.clone());
             follower.attachment = Attachment::Sent;
+            let (fingerprint, source) = (fingerprint.to_owned(), Arc::downgrade(connection));
+            let follower = follower.session.clone();
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(WAKE_WAIT).await;
+                cx.update(|cx| {
+                    // A newer connection attached it by itself, or will.
+                    if is_current_connection(&fingerprint, &source, cx)
+                        && let Some(machine) = self::machine(&fingerprint, cx)
+                        && let Some(sent) = machine
+                            .followers
+                            .iter_mut()
+                            .find(|found| found.session.ptr_eq(&follower))
+                    {
+                        sent.attachment = Attachment::Expired;
+                        cx.refresh_windows();
+                    }
+                });
+            })
+            .detach();
             return true;
         }
     }
     false
+}
+
+/// Whether the user can have the tab of `session` attached again: it was left
+/// out of a reconnect, or its attach expired.
+pub(crate) fn attaches_when_asked(fingerprint: &str, session: &str, cx: &App) -> bool {
+    cx.try_global::<Remote>().is_some_and(|remote| {
+        let mut machines = remote.machines.list.iter();
+        let machine = machines.find(|machine| machine.saved.fingerprint == fingerprint);
+        machine.is_some_and(|machine| {
+            machine.followers.iter().any(|follower| {
+                let waits = [Attachment::Deferred, Attachment::Expired];
+                let remote = follower.session.upgrade();
+                waits.contains(&follower.attachment)
+                    && remote.is_some_and(|it| it.following() && it.session() == session)
+            })
+        })
+    })
 }
 
 /// Stop the session `session` on the machine whose key is `fingerprint`:

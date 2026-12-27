@@ -10,7 +10,7 @@ use super::refused::{NO_KEY, TOLD};
 use super::*;
 use crate::features::explorer::ExplorerEvent;
 
-const ON_BOX: &str = "command-center-target-new-on-0";
+pub(super) const ON_BOX: &str = "command-center-target-new-on-0";
 
 fn other() -> SessionInfo {
     listed("other", Activity::Idle, Some("/srv/app"))
@@ -19,7 +19,7 @@ fn other() -> SessionInfo {
 impl Home {
     /// Two sessions here and one on the machine `box`, with its end of the
     /// connection. Tabs follow their sessions for real.
-    fn with_box(cx: &mut TestAppContext) -> (Self, Served, Connection) {
+    pub(super) fn with_box(cx: &mut TestAppContext) -> (Self, Served, Connection) {
         let mut home = Self::pair(cx);
         let served = serve(Vec::new(), vec![other()], &mut home.cx);
         let end = home.answers(&served.1.fingerprint, None, &[other()]);

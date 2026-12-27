@@ -9,6 +9,7 @@ mod keyboard;
 mod loading;
 mod map;
 mod motion;
+mod new_session;
 mod one_input;
 mod question;
 mod refused;
@@ -810,8 +811,8 @@ fn the_keyboard_reaches_everything(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
     home.ask(ONE, "o", select(&["Here", "There"]));
     home.ask(TWO, "t", select(&["Up", "Down"]));
-    // Past the field: who it goes to, Send, the search, the map, the list.
-    home.keys("tab tab tab tab tab enter");
+    // Past the field: who it goes to, Send, a new session, the search, the map, the list.
+    home.keys("tab tab tab tab tab tab enter");
     home.says("1 of 2 for you");
     // From the panel: the way back to the list, then the first option.
     home.keys("tab tab enter");
@@ -887,7 +888,7 @@ impl Home {
         let field = nodes.find(|node| {
             let role = node["aria"]["role"].as_str().unwrap_or_default();
             let label = node["aria"]["label"].as_str().unwrap_or_default();
-            let mut names = ["What are you going", "Write to ", "Answer ", "Tell "].iter();
+            let mut names = ["New session", "Write to ", "Answer ", "Tell "].iter();
             names.any(|name| label.starts_with(name)) && role.contains("Input")
         });
         let field = field.unwrap_or_else(|| panic!("no message field in {tree}"));
@@ -1315,7 +1316,7 @@ fn a_closed_screen_gives_the_keyboard_back(cx: &mut TestAppContext) {
     assert_eq!(home.sent(ONE, 1), [json!(["w", "Rosa"])]);
     // The map had it: a digit still chooses.
     home.ask(TWO, "t", confirm());
-    home.keys("tab tab tab tab");
+    home.keys("tab tab tab tab tab");
     over(&mut home);
     home.keys("1");
     home.says("It goes to main");

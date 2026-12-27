@@ -542,8 +542,9 @@ impl SessionView {
         if self.holds_message() || holds || !due {
             return Loaded::Yes;
         }
-        // Asleep when its machine came back: nothing attached it again.
-        if self.reconnecting && self.asleep && self.waking.is_none() {
+        // Asleep when its machine came back, awake by now or not: nothing
+        // attached it again, or nothing answered.
+        if self.reconnecting && self.attaches_when_asked(cx) {
             return Loaded::No;
         }
         Loaded::Loading
@@ -553,7 +554,7 @@ impl SessionView {
     /// unless a server runs it already, and one asleep wakes.
     pub(crate) fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.reconnecting {
-            self.attach_deferred(cx);
+            self.attach_deferred(true, cx);
         } else {
             self.ensure_started(window, cx);
         }
@@ -797,7 +798,7 @@ impl SessionView {
         if self.backend.pending_prompt.is_some() {
             return Err(NotTaken::OneWaits);
         }
-        if self.reconnecting && !self.attach_deferred(cx) {
+        if self.reconnecting && !self.attach_deferred(false, cx) {
             return Err(NotTaken::Away);
         }
         let waits = self.reconnecting

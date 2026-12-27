@@ -55,6 +55,22 @@ impl Home {
         panic!("no session {name:?}");
     }
 
+    /// The server at `end`, `machine`'s, lists its session `far` awake.
+    fn lists_awake(&mut self, end: &Connection, machine: &str) {
+        let info = listed("far", Activity::Idle, Some("/srv/app"));
+        end.send(&relay::sessions(&[info])).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self
+            .cx
+            .update(|_, cx| crate::features::remote::asleep(machine, "far", cx))
+        {
+            assert!(Instant::now() < deadline, "never listed awake");
+            std::thread::sleep(Duration::from_millis(5));
+            self.redraw();
+        }
+        self.redraw();
+    }
+
     /// The element that has the keyboard, by its id.
     fn focused(&mut self) -> String {
         let tree: Value = serde_json::from_str(&self.heard()).unwrap();
@@ -302,6 +318,104 @@ fn out_of_reach_it_is_not_offered(cx: &mut TestAppContext) {
     home.click(LOAD);
     assert_eq!(home.asked_all(&end, "attach", 1)[0]["session"], "far");
     home.says("Loading session…");
+}
+
+/// S2: back after a reconnection, its machine takes the attach and never
+/// answers. Until that one is given up the button says that it loads and sends
+/// no other; then it is offered again, and pressing it asks again.
+#[gpui::test]
+fn left_unanswered_it_is_asked_again(cx: &mut TestAppContext) {
+    let (mut home, served, _end) = Home::beside_a_box(cx);
+    let machine = served.1.fingerprint.clone();
+    home.chooses("far");
+    home.click(LOAD);
+    home.loses(&served);
+    let end = home.answers(&machine, None, &[asleep("far")]);
+    let pass = |home: &mut Home, seconds: u64| {
+        let executor = home.cx.executor();
+        executor.advance_clock(Duration::from_secs(seconds));
+        home.redraw();
+    };
+    for time in ["first", "second", "third"] {
+        home.says("\"Load session\"");
+        home.click(LOAD);
+        let attached = home.asked_all(&end, "attach", 1);
+        assert_eq!(attached.len(), 1, "{time}");
+        assert_eq!(attached[0]["session"], "far");
+        pass(&mut home, 29);
+        home.says("Loading session…");
+        home.click(LOAD);
+        assert!(
+            home.asked_all(&end, "attach", 0).is_empty(),
+            "{time}, twice"
+        );
+        pass(&mut home, 2);
+        assert!(
+            home.asked_all(&end, "attach", 0).is_empty(),
+            "{time}, alone"
+        );
+    }
+    home.says("\"Load session\"");
+    home.click(LOAD);
+    assert_eq!(home.asked_all(&end, "attach", 1).len(), 1);
+    let (said, state) = (said("All tests pass"), json!({"sessionId": "s9"}));
+    end.send(&relay::snapshot("far", said, state, Vec::new()))
+        .unwrap();
+    home.comes_to_say("All tests pass");
+    home.quiet_about("Loading session…");
+}
+
+/// S2: a server says that a session is awake before it answers the attach that
+/// woke it. When the answer never comes the button is back all the same.
+#[gpui::test]
+fn listed_awake_and_unanswered_it_is_asked_again(cx: &mut TestAppContext) {
+    let (mut home, served, _end) = Home::beside_a_box(cx);
+    let machine = served.1.fingerprint.clone();
+    home.chooses("far");
+    home.click(LOAD);
+    home.loses(&served);
+    let end = home.answers(&machine, None, &[asleep("far")]);
+    home.click(LOAD);
+    assert_eq!(home.asked_all(&end, "attach", 1).len(), 1);
+    home.lists_awake(&end, &machine);
+    home.says("Loading session…");
+    home.quiet_about("Its machine is out of reach.");
+    home.click(LOAD);
+    assert!(home.asked_all(&end, "attach", 0).is_empty(), "twice");
+
+    home.cx.executor().advance_clock(Duration::from_secs(31));
+    home.redraw();
+    assert!(home.asked_all(&end, "attach", 0).is_empty(), "alone");
+    home.says("\"Load session\"");
+    home.click(LOAD);
+    assert_eq!(home.asked_all(&end, "attach", 1)[0]["session"], "far");
+    home.says("Loading session…");
+}
+
+/// S3, S4: one left asleep that somebody else wakes attaches by itself no
+/// more than before, and loads when the user asks.
+#[gpui::test]
+fn one_somebody_else_woke_loads_when_asked(cx: &mut TestAppContext) {
+    let (mut home, served, _end) = Home::beside_a_box(cx);
+    let machine = served.1.fingerprint.clone();
+    home.chooses("far");
+    home.click(LOAD);
+    home.loses(&served);
+    let end = home.answers(&machine, None, &[asleep("far")]);
+    home.lists_awake(&end, &machine);
+    assert!(home.asked_all(&end, "attach", 0).is_empty(), "alone");
+    home.says("\"Load session\"");
+    home.quiet_about("Its machine is out of reach.");
+    let states = home.heard_of("command-center-state");
+    assert!(states.is_empty(), "its machine is there: {states:?}");
+
+    home.click(LOAD);
+    assert_eq!(home.asked_all(&end, "attach", 1)[0]["session"], "far");
+    home.says("Loading session…");
+    let (said, state) = (said("All tests pass"), json!({"sessionId": "s9"}));
+    end.send(&relay::snapshot("far", said, state, Vec::new()))
+        .unwrap();
+    home.comes_to_say("All tests pass");
 }
 
 /// S2: one of this computer whose folder is gone says so, and stays to be

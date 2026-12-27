@@ -568,6 +568,10 @@ impl CommandCenter {
         chosen.or(self.workspaces.get(self.workspace))
     }
 
+    fn is_machine(&self, site: &Site) -> bool {
+        self.machines.iter().any(|machine| machine.id == site.id)
+    }
+
     /// What a session is called, with where it is when another one is called
     /// the same.
     fn called(&self, entry: &SessionEntry<SessionKey>) -> String {
@@ -1432,7 +1436,14 @@ impl CommandCenter {
     /// What the empty field says: who gets it, and whether it answers.
     fn message_hint(&self, cx: &App) -> String {
         let Some(to) = self.recipient() else {
-            return language::text(cx, "command_center.placeholder");
+            let Some(site) = self.new_in() else {
+                return language::text(cx, "command_center.placeholder");
+            };
+            let says = match self.is_machine(site) {
+                true => "command_center.hint.new_on",
+                false => "command_center.hint.new_in",
+            };
+            return language::text(cx, says).replace("{}", &site.name);
         };
         let says = match (&to.subagent, self.answering()) {
             (Some(_), _) => "command_center.hint.subagent",

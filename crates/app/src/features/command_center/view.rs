@@ -10,7 +10,7 @@ use gentle_core::tools::TodoTask;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::component::input::{IndentInline, OutdentInline, Textarea};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -54,6 +54,10 @@ const PANEL_RIGHT: f32 = 14.;
 
 /// The line under the field, px at 100 %: as high as its buttons.
 const LINE: f32 = 24.;
+
+/// Its width at least, px at 100 %, for the longest count of a state: with less
+/// beside the button that starts a new session, it goes under it.
+const LINE_LEAST: f32 = 140.;
 
 /// The field's width at most while it is alone, px at 100 %. Over the panel
 /// it is as wide as what is under it.
@@ -391,7 +395,8 @@ impl CommandCenter {
 
     /// The field and who gets what is written, under the question of the day
     /// when there is nothing else to look at. The line under them has always
-    /// its room: it says what was sent, else what the sessions do.
+    /// its room, beside the button that starts a new session: it says what was
+    /// sent, else what the sessions do.
     fn render_talk(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let hint = self.message_hint(cx);
         if hint != self.hint {
@@ -401,10 +406,6 @@ impl CommandCenter {
             });
         }
         let question = language::text(cx, "command_center.question");
-        let name = match self.chosen {
-            Some(_) => hint,
-            None => question.clone(),
-        };
         let send = match self.answering() {
             Some(_) => "command_center.answer",
             None => "command_center.send",
@@ -435,7 +436,7 @@ impl CommandCenter {
                             .child(
                                 Textarea::new(&self.message)
                                     .appearance(false)
-                                    .aria_label(name),
+                                    .aria_label(hint),
                             ),
                     )
                     .child(
@@ -447,7 +448,8 @@ impl CommandCenter {
                                     .flex_1()
                                     .min_w_0()
                                     .overflow_hidden()
-                                    .child(self.render_target(window, cx)),
+                                    // As wide as its name, which yields.
+                                    .child(div().min_w_0().child(self.render_target(window, cx))),
                             )
                             .child(
                                 main_button("command-center-send", language::text(cx, send))
@@ -458,7 +460,19 @@ impl CommandCenter {
                             ),
                     ),
             )
-            .child(self.render_line(window, cx))
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap_x_3()
+                    .gap_y_1()
+                    .child(div().flex_none().child(self.render_new(window, cx)))
+                    .child(
+                        self.render_line(window, cx)
+                            .flex_1()
+                            .min_w(rems(LINE_LEAST / 16.)),
+                    ),
+            )
             .children(self.render_returned(cx))
     }
 
@@ -502,11 +516,7 @@ impl CommandCenter {
     }
 
     fn render_line(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let line = v_flex()
-            .flex_none()
-            .min_w_0()
-            .min_h(rems(LINE / 16.))
-            .justify_center();
+        let line = v_flex().min_w_0().min_h(rems(LINE / 16.)).justify_center();
         if let Some(note) = &self.note {
             return line.child(self.render_note(note, cx));
         }
@@ -570,7 +580,6 @@ impl CommandCenter {
             (None, Some(site)) => self.new_in_words(site, cx),
             (None, None) => language::text(cx, "command_center.new_session"),
         };
-        let view = cx.entity().downgrade();
         let height = rems(MENU_MAX_HEIGHT / 16.).to_pixels(window.rem_size());
         let who = language::text(cx, "command_center.target");
         reached(ActionButton::new("command-center-target").small())
@@ -581,56 +590,57 @@ impl CommandCenter {
             .overflow_hidden()
             .dropdown_caret(true)
             .label(shown)
-            .dropdown_menu(move |menu, _, cx| {
-                let menu = menu.scrollable(true).max_h(height);
-                let Some(this) = view.upgrade() else {
-                    return menu;
-                };
-                let choices = this.read(cx).choices(cx);
-                choices.into_iter().fold(menu, |menu, choice| {
-                    let Choice {
-                        to,
-                        new_in,
-                        name,
-                        selector,
-                        chosen,
-                    } = choice;
-                    let view = view.clone();
-                    menu.item(
-                        PopupMenuItem::element({
-                            let name = name.clone();
-                            move |_, _| {
-                                let selector = selector.clone();
-                                div().debug_selector(move || selector).child(name.clone())
-                            }
-                        })
-                        .accessibility_label(name)
-                        .checked(chosen)
-                        .on_click(move |_, window, cx| {
-                            let _ = view.update(cx, |this, cx| {
-                                // It was on the menu, not on the map under it.
-                                this.map.left_at = Some(window.mouse_position());
-                                match &new_in {
-                                    Some(id) => this.choose_new_in(id.clone(), window, cx),
-                                    None => this.choose_to(to.clone(), window, cx),
-                                }
-                                this.focus_message(window, cx);
-                            });
-                        }),
-                    )
-                })
-            })
+            .dropdown_menu(menu_of(
+                cx.entity().downgrade(),
+                height,
+                Self::choices,
+                Self::choose_in_menu,
+            ))
     }
 
-    /// Who can get what is written: a new session in the shown workspace, in
-    /// each of the others and on each machine in reach, and the open ones.
-    fn choices(&self, cx: &App) -> Vec<Choice> {
-        let now = self.recipient();
-        let chosen =
-            |to: Option<&Recipient>| now.as_ref().map(Recipient::id) == to.map(Recipient::id);
+    /// Starts a new session with what is written: it asks where, unless there
+    /// is a single place. The message creates it.
+    fn render_new(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let id = "command-center-new";
+        let height = rems(MENU_MAX_HEIGHT / 16.).to_pixels(window.rem_size());
+        let new = button(id, language::text(cx, "command_center.new_session"))
+            .icon(Icon::new(IconName::Plus));
+        let mut places = self.places(cx);
+        if places.len() > 1 {
+            let view = cx.entity().downgrade();
+            let menu = menu_of(view, height, Self::places, Self::start_new);
+            return new.dropdown_menu(menu).into_any_element();
+        }
+        let place = places.remove(0);
+        new.on_click(cx.listener(move |this, _, window, cx| this.start_new(&place, window, cx)))
+            .into_any_element()
+    }
+
+    /// `choice`, taken from a menu, gets what is written.
+    fn choose_in_menu(&mut self, choice: &Choice, window: &mut Window, cx: &mut Context<Self>) {
+        // It was on the menu, not on the map under it.
+        self.map.left_at = Some(window.mouse_position());
+        match &choice.new_in {
+            Some(id) => self.choose_new_in(id.clone(), window, cx),
+            None => self.choose_to(choice.to.clone(), window, cx),
+        }
+        self.focus_message(window, cx);
+    }
+
+    /// The same for one of [`Self::places`], with the message in sight.
+    fn start_new(&mut self, place: &Choice, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_in_menu(place, window, cx);
+        self.page.set_offset(Point::default());
+        self.map_at.set(None);
+    }
+
+    /// Where a new session can go: the shown workspace, each of the others and
+    /// each machine in reach.
+    fn places(&self, cx: &App) -> Vec<Choice> {
+        let nobody = self.chosen.is_none();
         let into = self.new_in().map(|site| &site.id);
         let new = |shown: bool, ix: usize, site: &Site| Choice {
-            chosen: chosen(None) && into == Some(&site.id),
+            chosen: nobody && into == Some(&site.id),
             to: None,
             new_in: (!shown).then(|| site.id.clone()),
             name: self.new_in_words(site, cx),
@@ -642,7 +652,7 @@ impl CommandCenter {
         let mut choices: Vec<_> = match self.workspaces.get(self.workspace) {
             Some(site) => vec![new(true, self.workspace, site)],
             None => vec![Choice {
-                chosen: chosen(None),
+                chosen: nobody,
                 to: None,
                 new_in: None,
                 name: language::text(cx, "command_center.new_session"),
@@ -658,6 +668,16 @@ impl CommandCenter {
             selector: format!("command-center-target-new-on-{ix}"),
             ..new(false, ix, site)
         }));
+        choices
+    }
+
+    /// Who can get what is written: a new session in each of its places, and
+    /// the open ones.
+    fn choices(&self, cx: &App) -> Vec<Choice> {
+        let now = self.recipient();
+        let chosen =
+            |to: Option<&Recipient>| now.as_ref().map(Recipient::id) == to.map(Recipient::id);
+        let mut choices = self.places(cx);
         for (ix, entry) in self.sessions.iter().enumerate() {
             let to = Recipient {
                 talk: self.talk(&entry.key, cx),
@@ -694,8 +714,7 @@ impl CommandCenter {
 
     /// A new session in the workspace, or on the machine, `site`, in words.
     fn new_in_words(&self, site: &Site, cx: &App) -> String {
-        let machine = self.machines.iter().any(|machine| machine.id == site.id);
-        let says = match machine {
+        let says = match self.is_machine(site) {
             true => "command_center.new_session_on",
             false => "command_center.new_session_in",
         };
@@ -737,13 +756,15 @@ impl CommandCenter {
             .when(asks, |row| {
                 let waits = language::text(cx, "command_center.still_waits");
                 let answer = language::text(cx, "command_center.answer");
-                row.child(status("command-center-sent-waits", waits)).child(
-                    button("command-center-sent-answer", answer)
-                        .xsmall()
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.go_to_question(window, cx)),
-                        ),
-                )
+                let waits = status("command-center-sent-waits", waits);
+                row.child(waits.when(!note.refused, |waits| waits.truncate()))
+                    .child(
+                        button("command-center-sent-answer", answer)
+                            .xsmall()
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.go_to_question(window, cx)),
+                            ),
+                    )
             })
     }
 
@@ -1006,12 +1027,18 @@ impl CommandCenter {
         let loaded = agent
             .as_ref()
             .map_or(Loaded::No, |agent| agent.read(cx).loaded(cx));
+        // Nothing is known of what it needs until it loads.
+        let unknown = matches!(loaded, Loaded::No | Loaded::Loading);
+        let away = match &agent {
+            Some(agent) => agent.read(cx).cannot_load(cx),
+            None => self.unreached(&key, cx),
+        };
         // Its question already says that it needs the user, and what it does
-        // isn't known while it loads.
+        // isn't known while it loads, or waits to with its machine there.
         let state = entry
             .as_ref()
             .filter(|entry| gone.is_none() && entry.state != SessionState::NeedsYou)
-            .filter(|_| loaded != Loaded::Loading)
+            .filter(|entry| loaded != Loaded::Loading && (!unknown || away || !unreached(entry)))
             .map(|entry| entry_words(entry, cx));
         let mut position = match number {
             Some(number) => language::text(cx, "command_center.position")
@@ -1072,10 +1099,7 @@ impl CommandCenter {
         if let Some(gone) = gone {
             return panel.child(status("command-center-closed", language::text(cx, gone)));
         }
-        // Nothing is known of what it needs until it loads.
-        let unknown = matches!(loaded, Loaded::No | Loaded::Loading);
         if unknown && reading.is_none() && self.asks(&key, cx).is_none() {
-            let away = self.unreached(&key, cx);
             let loading = loaded == Loaded::Loading;
             let say = match (away, loading) {
                 (true, _) => Some("command_center.away"),
@@ -1110,7 +1134,7 @@ impl CommandCenter {
             Some((agent.clone(), label))
         });
         // Its question can be answered, and the rest of it is still to load.
-        let load = (unknown && !self.unreached(&key, cx))
+        let load = (unknown && !away)
             .then(|| self.load_button(key.clone(), loaded == Loaded::Loading, cx));
         let actions = self.part(Part::Actions, h_flex(), cx);
         let actions = self
@@ -1895,6 +1919,38 @@ impl CommandCenter {
             .test_support()
             .a11y_disabled(!live)
             .into_any_element()
+    }
+}
+
+/// A menu of the `choices` there are when it opens, each of which does
+/// `choose`.
+fn menu_of(
+    view: WeakEntity<CommandCenter>,
+    height: Pixels,
+    choices: fn(&CommandCenter, &App) -> Vec<Choice>,
+    choose: fn(&mut CommandCenter, &Choice, &mut Window, &mut Context<CommandCenter>),
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _, cx| {
+        let menu = menu.scrollable(true).max_h(height);
+        let Some(this) = view.upgrade() else {
+            return menu;
+        };
+        let choices = choices(this.read(cx), cx);
+        choices.into_iter().fold(menu, |menu, choice| {
+            let view = view.clone();
+            let (name, selector) = (choice.name.clone(), choice.selector.clone());
+            menu.item(
+                PopupMenuItem::element(move |_, _| {
+                    let selector = selector.clone();
+                    div().debug_selector(move || selector).child(name.clone())
+                })
+                .accessibility_label(choice.name.clone())
+                .checked(choice.chosen)
+                .on_click(move |_, window, cx| {
+                    let _ = view.update(cx, |this, cx| choose(this, &choice, window, cx));
+                }),
+            )
+        })
     }
 }
 
