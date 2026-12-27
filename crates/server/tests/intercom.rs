@@ -813,6 +813,21 @@ fn a_session_that_could_not_be_turned_off_is_asked_again() {
     until("stopped", || a.read("serve.log") == "stopped\n");
 }
 
+/// Turned off while its agent is still turning on, a session is turned off
+/// once it answers, and the intercom stops after it.
+#[test]
+fn a_session_still_turning_on_is_turned_off() {
+    let (a, b) = two("turning");
+    let (on_a, on_b) = (a.client(), b.client());
+    a.open(&on_a);
+    a.put("slow-on", "2");
+    turn_on((&a, &on_a), (&b, &on_b));
+    until("asking", || a.read("slow-on").is_empty());
+    done(&on_a, Ask::Stop { address: b.address });
+    until("turned off", || a.read("asked") == "on project\noff\n");
+    until("stopped", || a.read("serve.log") == "stopped\n");
+}
+
 /// An off that couldn't be saved is saved by the next one: a restart would
 /// bring the link back otherwise.
 #[test]

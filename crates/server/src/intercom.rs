@@ -731,7 +731,8 @@ fn forget_left_over(server: &Arc<Server>) -> Result<(), Failed> {
 fn rest(server: &Arc<Server>) {
     let reached = {
         let inner = server.intercom.inner.lock().unwrap();
-        !inner.reached.is_empty()
+        // One being asked now isn't in `reached` until it answers.
+        inner.settling || !inner.reached.is_empty()
     };
     if reached {
         settle(server);
@@ -1255,11 +1256,11 @@ fn revive(server: &Arc<Server>) {
 pub(crate) fn settle(server: &Arc<Server>) {
     {
         let mut inner = server.intercom.inner.lock().unwrap();
-        if !inner.machines.iter().any(|machine| machine.on) && inner.reached.is_empty() {
-            return;
-        }
         if inner.settling {
             inner.settle_again = true;
+            return;
+        }
+        if !inner.machines.iter().any(|machine| machine.on) && inner.reached.is_empty() {
             return;
         }
         inner.settling = true;
