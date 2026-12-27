@@ -517,18 +517,6 @@ impl Workspace {
         })
     }
 
-    /// Whether a shown card fills the window, over the panes. A card docked
-    /// again keeps its maximized flag but draws in its column.
-    pub(super) fn card_maximized(&self, cx: &App) -> bool {
-        self.stages.iter().any(|stage| {
-            let panel = stage.panel.read(cx);
-            stage.shown
-                && !panel.responsive_suspended()
-                && panel.mode() == floating::Mode::Floating
-                && panel.is_maximized()
-        })
-    }
-
     /// A switcher command for the card it was opened on.
     pub(super) fn run_card_command(
         &mut self,

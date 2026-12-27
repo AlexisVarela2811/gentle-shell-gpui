@@ -27,6 +27,12 @@ impl Home {
         home
     }
 
+    /// The notices of the bell nobody read.
+    fn unread(&self) -> usize {
+        self.workspace
+            .read_with(&self.cx, |ws, cx| ws.notices.read(cx).unread())
+    }
+
     fn open_page(&mut self, url: &str, show: bool) {
         act(&self.workspace, &mut self.cx, |ws, window, cx| {
             ws.open_web(url.into(), None, show, window, cx)
@@ -417,6 +423,47 @@ fn a_zoomed_page_hides_nothing_that_needs_you(cx: &mut TestAppContext) {
     home.redraw();
     home.ask(TWO, "t", confirm());
     assert_eq!(home.toasts(), 1);
+}
+
+/// What ends or is told under a page zoomed from its dock wasn't seen, there or
+/// over a session, until the page goes back to its place.
+#[gpui::test]
+fn what_ends_under_a_zoomed_page_is_not_seen(cx: &mut TestAppContext) {
+    let mut home = Home::docked(cx);
+    home.open_page("about:blank#one", true);
+    let page = home.page(1).unwrap();
+    for over_a_session in [false, true] {
+        if over_a_session {
+            home.at_tab(11);
+        } else {
+            home.target("command-center-target-0");
+        }
+        home.cx
+            .update(|window, cx| page.update(cx, |page, cx| page.maximize(window, cx)));
+        home.redraw();
+        home.turn(ONE, "stop");
+        home.feed(
+            ONE,
+            [Incoming::Ui(
+                serde_json::from_value(json!({"id": "n", "method": "notify",
+                    "notifyType": "error", "message": format!("It broke {over_a_session}")}))
+                .unwrap(),
+            )],
+        );
+        home.redraw();
+        assert!(home.unseen(11), "over a session: {over_a_session}");
+        assert_eq!(home.unread(), 1, "over a session: {over_a_session}");
+        home.cx
+            .update(|_, cx| page.update(cx, |page, cx| page.restore(cx)));
+        home.redraw();
+        assert!(!home.unseen(11), "over a session: {over_a_session}");
+        if over_a_session {
+            assert_eq!(home.unread(), 0);
+        }
+        act(&home.workspace, &mut home.cx, |ws, _, cx| {
+            ws.notices.update(cx, |notices, _| notices.mark_all_read())
+        });
+    }
 }
 
 /// The pages' button opens and shows them there, without leaving.

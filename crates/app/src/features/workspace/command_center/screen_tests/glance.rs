@@ -28,7 +28,7 @@ impl Home {
         self.cx.update(|window, cx| window.notifications(cx).len())
     }
 
-    fn unseen(&self, tab: usize) -> bool {
+    pub(super) fn unseen(&self, tab: usize) -> bool {
         self.workspace.read_with(&self.cx, |ws, _| {
             let mut tabs = ws.spaces.iter().flat_map(|space| &space.tabs);
             let tab = tabs.find(|found| found.id == tab).unwrap();

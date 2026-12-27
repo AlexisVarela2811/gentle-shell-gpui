@@ -397,7 +397,7 @@ impl Render for Workspace {
         // under a card that fills the window). Read before the bell draws,
         // so its count is already right this frame.
         if !away
-            && !self.card_maximized(cx)
+            && maximized.is_none()
             && let Some(id) = self.focused_pane()
         {
             self.read_notices_of(id, cx);
@@ -416,7 +416,7 @@ impl Render for Workspace {
         // card covers it: the mark waits until it shows again. Every run it
         // ended is seen too, so a later read doesn't mark it again.
         if !away
-            && !self.card_maximized(cx)
+            && maximized.is_none()
             && let Some(pane) = self
                 .seen_pane(window, cx)
                 .and_then(|id| self.panes.get_mut(&id))
