@@ -81,6 +81,8 @@ A session you send a message to from the Command center says **working** on its 
 
 When an agent writes to another one, a light goes between them and a note says who wrote and what. Nothing moves unless something happened, and with reduced motion the same is told without movement.
 
+**Web pages.** The pages beside your sessions are beside the Command center too: the same ones, in the same place, without loading again. A link in what a session or a subagent last said opens there, at the right, and you stay in the Command center; with **Open pages** set to your browser, it opens outside as before. In a window with no room for both, the page floats over it, as over a session, until you hide it.
+
 **Your other machines.** The machines you added in **Configuration → Remote access** have their own box in the map, and you can start a session on them, in the folder you choose. A machine that can't be reached keeps its sessions on the map and says so. In that same page, under each machine, **Let its agents and this computer’s write to each other** is off at first. A message from another machine never counts as your permission. [How it works](remote.md#agents-of-two-machines-writing-to-each-other-intercom).
 
 **The phone.** It opens on the same Command center: who needs you, what failed, and the sessions of each machine. Tap a session to see its card, with what it was asked, what it did and said, its to-do and its subagents. [Set up your phone](remote.md#quick-start-your-phone-in-five-minutes), or [read all it does](remote.md#the-command-center-on-the-phone).

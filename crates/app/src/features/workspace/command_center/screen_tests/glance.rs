@@ -24,7 +24,7 @@ impl Home {
         self.cx.run_until_parked();
     }
 
-    fn toasts(&mut self) -> usize {
+    pub(super) fn toasts(&mut self) -> usize {
         self.cx.update(|window, cx| window.notifications(cx).len())
     }
 

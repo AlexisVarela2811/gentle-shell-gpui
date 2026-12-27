@@ -25,6 +25,7 @@ use super::{
     CONTEXT, Chosen, CommandCenter, CommandCenterEvent, KEYS, LINE_MOST, Note, Part, Place,
     Recipient, Standing, Talk,
 };
+use crate::features::browser::popover_open;
 use crate::features::remote;
 use crate::features::session::command_center::{
     Did, Loaded, Needs, QuestionContext, QuestionKind, QuestionOption, SessionQuestion,
@@ -34,6 +35,12 @@ use crate::features::session::{SessionView, now_ms, prose, voice_confirm_card};
 use crate::features::workspace::SessionKey;
 use crate::shared::button::ActionButton;
 use crate::shared::{language, ui};
+
+/// What the menu of who gets the message is called among the open ones
+/// ([`popover_open`]).
+pub const TARGET_MENU: &str = "command-center-target";
+/// The same, the one of where a new session goes.
+pub const NEW_MENU: &str = "command-center-new";
 
 /// The lines shown at first of what a session last said, and the most letters
 /// drawn and read out, more than they hold: the rest shows when asked for.
@@ -187,6 +194,8 @@ impl Render for CommandCenter {
         if *self.in_sight.borrow() != focused {
             self.in_sight.take();
         }
+        let first = self.beside.is_none();
+        self.keep_reading(beside);
         let talk = self.render_talk(window, cx);
         let screen = v_flex()
             .id("command-center")
@@ -213,7 +222,7 @@ impl Render for CommandCenter {
                 window.focus_prev(cx);
                 cx.stop_propagation();
             }))
-            .child(self.measure(cx));
+            .child(self.measure(first, cx));
         if self.bare() {
             let talk = talk.max_w(rems(TALK_MAX_WIDTH / 16.)).mx_auto();
             return screen.child(v_flex().size_full().justify_center().p_4().child(talk));
@@ -291,6 +300,17 @@ impl Render for CommandCenter {
 }
 
 impl CommandCenter {
+    /// The panel goes beside the map, or over it in the only column: it is as
+    /// far under the field in both, so what is read of it stays in sight with
+    /// the same scroll.
+    fn keep_reading(&mut self, beside: bool) {
+        match self.beside.replace(beside) {
+            Some(true) if !beside => self.page.set_offset(self.panel_scroll.offset()),
+            Some(false) if beside => self.panel_scroll.set_offset(self.page.offset()),
+            _ => {}
+        }
+    }
+
     /// The screen's size in px at 100 %: as measured last frame, or the
     /// window's on the first one.
     fn available(&self, window: &Window) -> Size<f32> {
@@ -301,8 +321,10 @@ impl CommandCenter {
     }
 
     /// Records the screen's size and redraws when it changes, so a resize,
-    /// the sidebars or the interface size reach the layout.
-    fn measure(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// the sidebars or the interface size reach the layout. The `first` frame
+    /// since the screen shows used the size it had when it was left: nothing
+    /// was read in that layout.
+    fn measure(&self, first: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let size = self.size.clone();
         let view = cx.entity().downgrade();
         canvas(
@@ -311,7 +333,12 @@ impl CommandCenter {
                 let changed = |a: f32, b: f32| (a - b).abs() >= 0.5;
                 if changed(measured.width, was.width) || changed(measured.height, was.height) {
                     size.set(measured);
-                    let _ = view.update(cx, |_, cx| cx.notify());
+                    let _ = view.update(cx, |this, cx| {
+                        if first {
+                            this.beside = None;
+                        }
+                        cx.notify()
+                    });
                 }
             },
             |_, _, _, _| {},
@@ -647,12 +674,14 @@ impl CommandCenter {
                 Self::choices,
                 Self::choose_in_menu,
             ))
+            // A web page beside the screen would draw over it.
+            .on_open_change(|open, window, cx| popover_open(TARGET_MENU, *open, window, cx))
     }
 
     /// Starts a new session with what is written: it asks where, unless there
     /// is a single place. The message creates it.
     fn render_new(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let id = "command-center-new";
+        let id = NEW_MENU;
         let height = rems(MENU_MAX_HEIGHT / 16.).to_pixels(window.rem_size());
         let new = button(id, language::text(cx, "command_center.new_session"))
             .icon(Icon::new(IconName::Plus));
@@ -660,7 +689,10 @@ impl CommandCenter {
         if places.len() > 1 {
             let view = cx.entity().downgrade();
             let menu = menu_of(view, height, Self::places, Self::start_new);
-            return new.dropdown_menu(menu).into_any_element();
+            return new
+                .dropdown_menu(menu)
+                .on_open_change(|open, window, cx| popover_open(NEW_MENU, *open, window, cx))
+                .into_any_element();
         }
         let place = places.remove(0);
         new.on_click(cx.listener(move |this, _, window, cx| this.start_new(&place, window, cx)))

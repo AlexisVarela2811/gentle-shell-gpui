@@ -43,7 +43,7 @@ use map::Map;
 use motion::{Turn, Unfolding};
 use voice::{Destination, Dictation};
 
-pub use view::needs_you_text;
+pub use view::{NEW_MENU, TARGET_MENU, needs_you_text};
 
 /// Its key context.
 pub const CONTEXT: &str = "GentleCommandCenter";
@@ -174,6 +174,8 @@ pub struct CommandCenter {
     in_sight: Rc<RefCell<Option<FocusHandle>>>,
     /// The scroll of the panel, when it is beside the map.
     panel_scroll: ScrollHandle,
+    /// Whether it was on the last frame, since the screen shows.
+    beside: Option<bool>,
     /// The field that had the keyboard when it last was here, or the panel.
     had_keyboard: Option<FocusHandle>,
     /// The key or the click under way, until something is sent with it.
@@ -479,6 +481,7 @@ impl CommandCenter {
             agent_focus: HashMap::new(),
             in_sight: Rc::default(),
             panel_scroll: ScrollHandle::new(),
+            beside: None,
             came_from: None,
             had_keyboard: None,
             press: None,
@@ -756,6 +759,7 @@ impl CommandCenter {
         self.map.back_to_top(window);
         self.back = None;
         self.page.set_offset(Point::default());
+        self.beside = None;
         self.map_at.set(None);
         let written = self.written(cx);
         if let Some(talk) = self.target() {

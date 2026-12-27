@@ -105,11 +105,7 @@ impl Workspace {
                 right_at: self.files_sidebar_motion.requested_at,
                 right_floats: self.files_sidebar_motion.asked(),
                 manual_float_at: self.latest_manual_float(cx),
-                browser: if self.home.is_some() {
-                    responsive::DockRequest::default()
-                } else {
-                    self.browser_dock_request(window * scale, scale, cx)
-                },
+                browser: self.browser_dock_request(window * scale, scale, cx),
                 devices: device_request,
             },
         )
