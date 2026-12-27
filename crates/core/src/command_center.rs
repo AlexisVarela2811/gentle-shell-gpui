@@ -585,7 +585,7 @@ impl<K: Clone + Eq + Hash> Folds<K> {
 
     /// The boxes of the map, with `columns` cards side by side: this computer
     /// first, then the machines by name. The sessions that need the user,
-    /// failed, wrote to each other or are `chosen` have a card; the ones at work or finished
+    /// failed, are at work, wrote to each other or are `chosen` have a card; the ones finished
     /// unseen too, while they fit in two rows, the ones there already first;
     /// the quiet ones fold. A `held` one stays where it is, card or pill,
     /// whatever it does, and so do the others of its box: the place one
@@ -661,7 +661,7 @@ impl<K: Clone + Eq + Hash> Folds<K> {
                 folded.push(session);
             } else if chosen == Some(key)
                 || self.tied.contains(key)
-                || matches!(session.state, SessionState::NeedsYou | SessionState::Failed)
+                || !(quiet(session.state) || session.state == SessionState::DoneUnseen)
                 || stays(&slots.cards)
             {
                 cards.push((ix, session));
@@ -2512,9 +2512,29 @@ mod tests {
     }
 
     #[test]
-    fn past_two_rows_the_ones_that_need_nobody_fold_the_newest_first() {
+    fn one_at_work_has_a_card_however_many_there_are() {
         use SessionState::*;
-        let mut sessions = all::<8>(Working);
+        for state in [Working, SubagentsWork, Starting] {
+            let mut sessions = all::<7>(DoneUnseen);
+            let mut folds = Folds::default();
+            assert_eq!(
+                drawn(&mut folds, &sessions, None, &[]),
+                ["here: 1 2 3 4 5 6 +1"]
+            );
+            // It takes the place of one that is over, which folds.
+            sessions[6].state = state;
+            assert_eq!(
+                drawn(&mut folds, &sessions, None, &[]),
+                ["here: 1 2 3 4 5 7 +1"]
+            );
+            assert_eq!(found(&all::<8>(state), ""), ["here: 1 2 3 4 5 6 7 8"]);
+        }
+    }
+
+    #[test]
+    fn past_two_rows_the_ones_that_are_over_fold_the_newest_first() {
+        use SessionState::*;
+        let mut sessions = all::<8>(DoneUnseen);
         let mut folds = Folds::default();
         assert_eq!(
             drawn(&mut folds, &sessions, None, &[]),
@@ -2532,7 +2552,7 @@ mod tests {
             drawn(&mut folds, &sessions, None, &[]),
             ["here: 7 2 3 4 5 6 +2"]
         );
-        sessions[0].state = Working;
+        sessions[0].state = DoneUnseen;
         assert_eq!(
             drawn(&mut folds, &sessions, None, &[]),
             ["here: 7 2 3 4 5 6 +2"]
