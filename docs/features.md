@@ -7,7 +7,7 @@ Everything the Gentle Shell app does, screen by screen. The [README](../README.m
 | Section | What's in it |
 | --- | --- |
 | [How it works](#how-it-works) | One Gentle Shell per tab, and the limits of an RPC host. |
-| [Your workspace](#your-workspace) | Workspaces and tiling, vertical tabs, `gsd` and the folder explorer, terminals, files, Git, the command palette, sessions, instances and notifications. |
+| [Your workspace](#your-workspace) | The [Command center](#command-center), workspaces and tiling, vertical tabs, `gsd` and the folder explorer, terminals, files, Git, the command palette, sessions, instances and notifications. |
 | [The conversation](#the-conversation) | Start screen, streaming answers and tool cards, the composer, attachments, session chips, changed files and sounds. |
 | [Generative UI](#generative-ui) | Diagrams, panels, run plans, change review, sequence diagrams, data models, state machines, timelines and HTML pages. |
 | [Agents and control](#agents-and-control) | Agents, profiles, permissions, review mode, where agents run, providers, and usage. |
@@ -49,7 +49,60 @@ The app does not reimplement Gentle Shell. Each tab starts `gentle-shell --mode 
 
 ## Your workspace
 
-<img width="100%" src="images/command-center.jpg" alt="The Command center: every session of this computer with its state, its to-do and its subagents, and at the side the question that waits for you with its context">
+<a id="command-center"></a>
+
+### Command center (⌘⇧H) — Every agent in one place
+
+<img width="100%" src="images/command-center.jpg" alt="The Command center: the message box on top, the sessions of two machines as cards with their state, to-do and subagents, and at the side the two sessions that need you and the one that failed">
+
+The app opens here, unless you open it with a folder or a message. ⌘⇧H (Ctrl+Shift+H elsewhere) brings you back from any tab, and pressed again it returns to the tab you were on. Opening it starts no agent.
+
+**One box.** With nobody chosen, what you write starts a new session; the button under the text says where, and changes it. Choose a session in the map and the box writes to that one. Choose a subagent and your message goes to its session, naming that subagent: a subagent only listens to its session. If an agent refuses a message, it comes back to the box with the reason.
+
+What you write in the Command center and don't send is still there after closing and opening the app, for the same session or new session, also a message its agent refused. It is sent only when you send it, and until then no agent starts. A session on another machine waits for that machine to be connected; if its session closed, the text stays and goes to nobody until you choose somebody else.
+
+**Who needs you.** The sessions that ask something are numbered, the oldest question first, and the ones that failed come under them with the reason. Press a number to open its question.
+
+<img width="100%" src="images/command-center-question.jpg" alt="A question open in the Command center: what is happening, what was done, what can go wrong, what the agent recommends and what it does without an answer, over three options to choose from">
+
+The question shows what the agent said about it: what is happening, what was done, what can go wrong, what it recommends and what it does if you don't answer. Choose an option, or answer in your own words in the box when the question takes them. **Later** leaves it at the end of the list. A few questions can only be answered in their own tab; the panel says so, and **Open session** takes you there.
+
+**The map.** A box for each machine, and in it a card for each session: its project, its state, how far its to-do is and up to three of its subagents, with a count of the rest. Idle sessions fold into one line. **Find a session** searches by name, project, question or subagent. A session that isn't open in the app yet, here or on another machine, doesn't show its to-do or its subagents until you open it.
+
+<img width="100%" src="images/command-center-session.jpg" alt="A session chosen in the map: at the side what it last said, its to-do with two of five tasks done and one blocked, and its three subagents with their state">
+
+Choose a session to read what it last said, its whole to-do and its subagents. Choose a subagent to read what it needs, what it was asked and what it did.
+
+When an agent writes to another one, a light goes between them and a note says who wrote and what. Nothing moves unless something happened, and with reduced motion the same is told without movement.
+
+**Your other machines.** The machines you added in **Configuration → Remote access** have their own box in the map, and you can start a session on them, in the folder you choose. A machine that can't be reached keeps its sessions on the map and says so. In that same page, under each machine, **Let its agents and this computer’s write to each other** is off at first. A message from another machine never counts as your permission. [How it works](remote.md#agents-of-two-machines-writing-to-each-other-intercom).
+
+**The phone.** It opens on the same Command center: who needs you, what failed, and the sessions of each machine. Tap a session to see its card, with what it was asked, what it did and said, its to-do and its subagents. [Set up your phone](remote.md#quick-start-your-phone-in-five-minutes), or [read all it does](remote.md#the-command-center-on-the-phone).
+
+<table>
+  <tr>
+    <td align="center"><img src="images/phone-command-center.jpg" width="240" alt="The Command center on the phone: a question that waits for you, and the sessions of two machines, with their to-do and their subagents"><br><sub>Who needs you, and who does what</sub></td>
+    <td align="center"><img src="images/phone-session-card.jpg" width="240" alt="A session's card on the phone: what it was last asked, what it did and said, its to-do with one task blocked, and its two subagents"><br><sub>A session's card</sub></td>
+  </tr>
+</table>
+
+<details>
+<summary><kbd>More</kbd> <strong>What it needs, and its known limits</strong></summary>
+
+<br>
+
+- Update Gentle Shell to gentle-pi 5.6.0. With an older one the Command center works, but questions come without their context and agents on different machines can't write to each other by themselves. To answer from the phone, update `gentle-shell-server` on each machine too.
+- Agents on Windows can write to the ones on another machine, but can't be written to yet.
+- The switch that lets the agents of two machines write to each other was tried with simulated machines, not on two real ones yet.
+- A message with several large screenshots to a session on another machine can be lost without notice ([#1730](https://github.com/Gentleman-Programming/gentle-shell-gpui/issues/1730)). Send them in separate messages.
+- Text you have not sent is kept in `workspaces.json`, in the app's data folder, without encryption.
+- With the window under about 1000 px wide, choosing another session moves the map.
+- On the phone, if you choose another session while an answer with several options is being sent, it can stop halfway. The question stays open and you can finish it.
+- On the phone, an image attached in a conversation and not sent is lost when you leave that conversation. The text stays.
+
+</details>
+
+---
 
 ### Workspaces and tiling — Every project in its place
 
@@ -70,8 +123,6 @@ gsd workspace remove web --force
 Named workspaces (each with its own folder and tabs), saved and restored; agents in other workspaces keep running while you switch. An agent tab is named after its conversation, as Tern does: after your first prompt the tab's model writes a short title (2–6 words, in the prompt's language; one quick extra request with no tools or thinking) and the session takes it as its name. Until it arrives the tab shows your first prompt's first line; `/name` or a name Gentle Shell gives the session wins over it. Restored tabs show their name from the first frame, before they are opened again. A restored agent tab shows its conversation, read from its session file, while its Gentle Shell starts; what you type waits in the composer until it's ready. A dot on the title bar's workspace chip says an agent in another workspace is working (accent), needs you (amber) or finished while you weren't looking (green) (with vertical tabs, each project row also carries its own dot), and the switcher (⌃⌘K) shows which: "working", "needs you" or "finished" on each workspace. The green "finished, unseen" dot also marks the agent's own tab, its row in the vertical tabs sidebar and its outline in the compact rail. When several apply, the strongest wins: needs you, then working, then finished. It clears when you focus that pane while the window is active and no screen covers it. A failure of the agent clears it too, and only a new finished run brings it back. The bell and its notifications are unchanged.
 
 In the expanded vertical sidebar, right-click a workspace and choose **Project group…**. Enter a name to create or join a group; clear the name to ungroup that workspace. Click the group header to hide or show all its workspaces and sessions without stopping them; its dot still shows when an agent inside works or needs you. Right-click the header (or use its `…` button) to rename the group, give it an icon, color or static image logo, open a folder into it, or ungroup all its workspaces. The header's `+` opens a folder straight into the group, and dropping a workspace on the header adds it at the end. Dropping a workspace on another workspace's row moves it there, into that row's group or out of any group. To take a workspace out of its group and place it first, drag it onto the **Workspaces** heading. This also works when every workspace belongs to a group. Next/previous workspace and the numbered workspace shortcuts follow the sidebar's order, folded groups included. Membership and folding survive a restart. Searching for a workspace or session can reveal a match inside a folded group without unfolding it permanently.
-
-What you write in the Command center and don't send is still there after closing and opening the app, for the same session or new session, also a message its agent refused. It is sent only when you send it, and until then no agent starts. A session on another machine waits for that machine to be connected; if its session closed, the text stays and goes to nobody until you choose somebody else.
 
 Closing a workspace's last tab (⌘W, the tab's close button or its menu) asks whether to close the workspace too: **Close workspace** removes it and shows the one you used before it, **Keep it open** keeps it as before, and **Don't ask again** remembers the answer. **Configuration → General → Workspaces** changes it later (Ask, Close workspace or Keep it open). With only one workspace nothing is asked and it stays. Files and conversations stay on disk either way.
 
