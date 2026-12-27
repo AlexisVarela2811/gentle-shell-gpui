@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 
 import { markdown, tableCells, safeUrl, setCopyLabels } from '../rich.js';
 import { layered, mermaidDiagram, timelineRows, lineDiff, htmlDocument, snapshotOf, eventMessage, surface } from '../surfaces.js';
-import { transcriptModel, renderItem, todoTasks, todoProgress, usageRows, profileList, unifiedRows, customLook } from '../app.js';
+import { transcriptModel, renderItem, todoTasks, todoProgress, usageRows, unifiedRows, customLook } from '../app.js';
 
 // Just enough of a DOM: elements (HTML and SVG), text, attributes, clicks.
 class FakeNode {
@@ -220,19 +220,10 @@ test('the plan follows the latest todo call, and says where it is', () => {
   assert.equal(todoTasks({ name: 'bash', details: {} }), null);
 });
 
-test('subscription usage and profiles read from the extension', () => {
+test('subscription usage reads from the extension', () => {
   const rows = usageRows({ providers: [{ provider: 'anthropic', plan: 'max', status: 'ok', limits: [{ name: 'Weekly', limitReached: false, windows: [{ label: '7 days', usedPercent: 42.4, windowSeconds: 604800, resetAt: Date.now() / 1000 + 3 * 86400 + 60 }] }] }] });
   assert.equal(rows[0].limits[0].windows[0].percent, 42.4);
   assert.match(rows[0].limits[0].windows[0].reset, /^resets in 3d 0h$/);
-  // As a Gentle Shell extension answers `get_config` of the profiles.
-  const list = profileList({ store: 'profiles', scope: 'user', readOnly: false, status: 'ok', revision: 'r1', value: { kind: 'gentle-pi.agent_model_profiles', version: 1, active: 'openai', profiles: {
-    openai: { orchestrator: { model: 'openai-codex/gpt-6.2-astra', thinking: 'high' }, 'gentle-ai-worker': { model: 'openai-codex/gpt-6.2-sol', thinking: 'high' } },
-    claude: { 'gentle-ai-worker': { model: 'anthropic/claude-opus-5-5' } },
-  } } });
-  assert.deepEqual(list.names, ['claude', 'openai']);
-  assert.equal(list.active, 'openai');
-  assert.equal(list.summary('openai'), 'openai-codex/gpt-6.2-astra · high · 2 agents');
-  assert.equal(list.summary('claude'), 'keeps the session’s model · 1 agent');
 });
 
 test('a unified diff drops only the header before its first hunk', () => {

@@ -521,6 +521,7 @@ impl Render for OnboardingView {
         let (backdrop, panel) = ui::screen(Some(720.));
         backdrop
             .occlude()
+            .debug_selector(|| "setup-screen".into())
             .child(ui::pop_in(
                 "onboarding-screen",
                 panel

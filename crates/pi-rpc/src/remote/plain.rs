@@ -1,7 +1,8 @@
 //! The opening of a plain connection to a headless server, however it was
 //! reached (its local socket, SSH, the tailnet): each end sends `hello` in
 //! [`PROTOCOL_VERSION`] first; the server's adds its version,
-//! `"closeUndo": true` ([`closes_with_undo`]), `"exec": true` (it runs
+//! `"closeUndo": true` ([`closes_with_undo`]), `"answerListed": true`
+//! ([`answers_listed`]), `"exec": true` (it runs
 //! `exec` for the machine's owner, [`runs_exec`]), `"engram": true` (it
 //! reads its Engram for the same clients, [`runs_engram`]), `"files": true`
 //! (it lists and reads its files for them, read-only, [`runs_files`]),
@@ -58,6 +59,13 @@ pub fn check_hello(message: &Value) -> Result<()> {
 /// say so stops the agent at once, whatever the `close` asks.
 pub fn closes_with_undo(hello: &Value) -> bool {
     hello["closeUndo"] == true
+}
+
+/// Whether the server whose `hello` this is takes the answer to the question
+/// its list says from a client that isn't attached to the session
+/// (`"answerListed": true`): one that doesn't say so refuses it.
+pub fn answers_listed(hello: &Value) -> bool {
+    hello["answerListed"] == true
 }
 
 /// Whether the server whose `hello` this is runs `exec`

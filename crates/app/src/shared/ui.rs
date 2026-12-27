@@ -1472,6 +1472,15 @@ fn segmented_options(
         }))
 }
 
+/// A control Tab reaches, with the app's keyboard focus: its 1 px border in
+/// [`petal`] while the keyboard is what brought it there. The element draws
+/// a border of its own (an [`ActionButton`] or [`segmented`] does).
+pub fn tab_stop<E: gpui_kit::InteractiveElement>(element: E) -> E {
+    element
+        .tab_index(0)
+        .focus_visible(|style| style.border_color(petal()))
+}
+
 /// A fixed group of header actions. Flexible text and optional metadata
 /// belong outside this group, so they cannot clip its buttons.
 pub fn header_actions() -> Div {

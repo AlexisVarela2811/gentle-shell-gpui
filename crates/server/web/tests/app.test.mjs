@@ -10,7 +10,6 @@ import {
   groupOf,
   joinPath,
   parentPath,
-  profilesOf,
   renderItem,
   routeParts,
   testSummary,
@@ -141,7 +140,7 @@ test('an earlier page goes before the snapshot and the message being written goe
   applyRecord({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'new' } });
   assert.deepEqual(words(c), ['first', 'old answer', 'now', 'new']);
   assert.equal(c.before, 'e2');
-  assert.equal(latest.length, seen, 'the inbox keeps the latest action');
+  assert.equal(latest.length, seen, 'the list keeps the latest action');
   assert.equal(c.questions.size, 1);
   prepend({ messages: [], historyBefore: null });
   assert.equal(c.before, null);
@@ -225,7 +224,7 @@ test('parentPath and joinPath handle POSIX and Windows paths', () => {
   assert.equal(joinPath('C:\\Users', 'me'), 'C:\\Users\\me');
 });
 
-test('a malformed hash routes to the inbox and an invalid time reads as unknown', () => {
+test('a malformed hash has no parts and an invalid time reads as unknown', () => {
   assert.deepEqual(routeParts('#/s/%E0%A4%A/x'), []);
   assert.deepEqual(routeParts('#/s/m%201/s1'), ['s', 'm 1', 's1']);
   assert.equal(ago(Number.NaN), 'unknown time');
@@ -233,7 +232,7 @@ test('a malformed hash routes to the inbox and an invalid time reads as unknown'
   assert.equal(ago('soon'), 'unknown time');
 });
 
-test('groupOf maps states to inbox groups, unknown ones to done', () => {
+test('groupOf maps states to their group, unknown ones to open', () => {
   assert.deepEqual(['waiting', 'error', 'working', 'idle', 'odd'].map(groupOf), ['need', 'error', 'working', 'open', 'open']);
 });
 
@@ -1608,19 +1607,6 @@ test('an expanded tool shows its output in its own contained scroll', () => {
   assert.match(rule('.tool-line'), /text-overflow: ellipsis|overflow: hidden/);
 });
 
-test('the Profiles sheet names the machine whose profiles it shows when it is not the host', () => {
-  const there = profilesOf({ id: 'ssh://me@bee', name: 'bee', host: false });
-  assert.equal(there.title, 'Profiles on bee');
-  assert.equal(there.using('openai'), 'Using \u201copenai\u201d in this session on bee.');
-  assert.equal(there.failed('the session did not answer the request'), 'bee can\u2019t show its profiles here: the session did not answer the request');
-  assert.match(there.empty, /No profiles on bee yet/);
-  const here = profilesOf({ id: 'this', name: 'mac', host: true });
-  assert.equal(here.title, 'Profiles');
-  assert.equal(here.using('openai'), 'Using \u201copenai\u201d in this session.');
-  assert.equal(here.failed('nope'), 'nope');
-  assert.equal(profilesOf(null).title, 'Profiles');
-});
-
 const botCatalog = JSON.parse(readFileSync(new URL('../../../core/locales/en.json', import.meta.url), 'utf8'));
 const thisBot = '0000000000000001';
 const thatBot = '0000000000000002';
@@ -1632,7 +1618,7 @@ const machinesForBots = [
 ];
 const answer = (data, status = 200) => ({ ok: status === 200, status, json: async () => data });
 
-// The bot screen: one bot of one machine, its assignments as Inbox cards.
+// The bot screen: one bot of one machine, its assignments as session cards.
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 const session = (n) => `00000000000000${n}0`;
 const two = 'ssh://two';
@@ -1670,7 +1656,7 @@ function openBot(t, { list, other = () => assert.fail('unexpected request'), mac
 const reads = (calls) => calls.filter(([path, method]) => path.startsWith('api/bot-assignments?') && method === 'GET').length;
 const posts = (calls) => calls.filter(([, method]) => method === 'POST').map(([path, , body]) => [path, body]);
 
-test('the bot screen groups its assignments as Inbox cards by state, newest first, and a card with a session opens it', async (t) => {
+test('the bot screen groups its assignments as session cards by state, newest first, and a card with a session opens it', async (t) => {
   const runs = {
     [work(1).id]: { state: 'delivered', sessionId: session(1), sessionAvailable: true, activity: 'idle' },
     [work(2).id]: { state: 'notDelivered', sessionId: null, sessionAvailable: false, reason: 'the bot workspace is unavailable' },
@@ -1708,7 +1694,7 @@ test('the bot screen groups its assignments as Inbox cards by state, newest firs
   assert.equal(queuedTag.className, 'st info');
   assert.equal(queuedTag.textContent, 'Queued');
   assert.equal(ofClass(queuedTag, 'i').length, 1, 'with its clock');
-  // Every section carries its mark, as the Inbox's do.
+  // Every section carries its mark, as a session's do.
   const markOf = (h2) => ofClass(ofClass(h2, 'shead')[0], 'i')[0].childNodes[0].getAttribute('href');
   assert.deepEqual(byTag(root, 'H2').filter((h2) => ofClass(h2, 'shead').length).map(markOf),
     ['#i-error', '#i-mark', '#i-clock', '#i-check']);
@@ -1718,7 +1704,7 @@ test('the bot screen groups its assignments as Inbox cards by state, newest firs
   assert.equal(reply.tagName, 'SPAN', 'a mark inside the link, not a second control');
   assert.equal(reply.textContent, 'Reply');
   assert.equal(ofClass(cards[0], 'st')[0].className.includes('need'), true);
-  // Done work is one folded row, as the Inbox folds Open, and its cards show when asked.
+  // Done work is one folded row, as the Command center folds the quiet ones, and its cards show when asked.
   const doneCards = () => ofClass(root, 'cards').at(-1);
   const doneRow = () => ofClass(root, 'shead').find((el) => hasClass(el, 'rest'));
   assert.equal(doneRow().getAttribute('aria-expanded'), 'false');
@@ -1968,7 +1954,7 @@ const overviewRows = (root) => byTag(root, 'A').filter((a) => a.className.split(
   ofClass(a, 'ct')[0].textContent, ofClass(a, 'ca')[0].textContent, ofClass(a, 'chip')[0].textContent,
 ]]);
 
-test('a Bots tab right after Inbox lists every connected machine’s bots as Inbox cards with their latest state, only reading', async (t) => {
+test('a Bots tab right after Spaces lists every connected machine’s bots as session cards with their latest state, only reading', async (t) => {
   fakeDom();
   t.after(() => { delete globalThis.document; delete globalThis.Node; });
   const tabs = app.sectionLinks(botCatalog);
@@ -2646,7 +2632,7 @@ function page(t, machines = [], route) {
   const bar = new Dom('p');
   app.useShell(root, bar);
   app.useTexts(botCatalog);
-  Object.assign(app.state, { machines, linked: true, tried: true, filter: null, latest: new Map(), openShown: false });
+  Object.assign(app.state, { machines, linked: true, tried: true, filter: null, latest: new Map(), unsent: new Map(), profileEdits: new Map(), unfolded: new Set() });
   t.mock.method(globalThis, 'fetch', route ?? (async (path, request) => answer({ ok: true, success: true, data: {}, session: 's9', _path: path, _body: request?.body })));
   t.after(() => {
     for (const leave of leaves) leave();
@@ -2694,125 +2680,52 @@ test('a card’s one line of text is plain words, not markdown', () => {
   assert.equal(app.plainLine(''), '');
 });
 
-test('an unreachable machine says Offline once, in its filter chip, with no notice row above the sections', (t) => {
-  const { root, leaves } = page(t, [studio([]), { id: 'v', name: 'vps', status: 'unreachable', sessions: [] }, { id: 'w', name: 'wasp', status: 'unreachable', lastSeen: Date.now() - 60000, sessions: [] }]);
-  leaves.push(app.inbox().leave);
-  assert.equal(all(root).filter((n) => n.className === 'notice').length, 0, 'no notice row: the chip and the group say where it is');
-  const chips = all(root).filter((n) => n.className === 'fb').map(textOf);
-  assert.deepEqual(chips, ['All', 'studio', 'vps · Offline', 'wasp · Offline']);
-  for (const line of chips.filter((chip) => /offline/i.test(chip))) assert.equal(line.match(/offline/gi).length, 1, line);
-  assert.equal(all(root).filter((n) => /not reachable/i.test(textOf(n))).length, 0, 'the Inbox never says it twice');
-});
-
-test('the Inbox puts an unreachable machine’s sessions in Offline, dimmed and without a spinner', (t) => {
-  const { root, leaves } = page(t, [studio([{ id: 'a', state: 'working', title: 'Alive', since: Date.now() }]),
-    { id: 'v', name: 'vps', status: 'unreachable', lastSeen: Date.now(), sessions: [
-      { id: 'b', state: 'working', title: 'Gone', since: Date.now() },
-      { id: 'c', state: 'error', title: 'Failed', error: 'Build failed\nStack trace' },
-      { id: 'd', state: 'error', title: 'Ended' },
-    ] }]);
-  leaves.push(app.inbox().leave);
-  const cards = all(root).filter((n) => String(n.className).split(' ').includes('card'));
-  const gone = cards.find((c) => textOf(c).includes('Gone'));
-  assert.ok(gone.className.includes('offline') && gone.className.includes('off'));
-  assert.equal(all(gone).filter((n) => hasClass(n, 'spin')).length, 0, 'no spinner on stale work');
-  assert.equal(byTag(gone, 'USE')[0].getAttribute('href'), '#i-off');
-  assert.doesNotMatch(textOf(ofClass(gone, 'session-activity')[0]), /Offline/, 'the group heading already names this state');
-  const failed = cards.find((c) => textOf(c).includes('Failed'));
-  assert.deepEqual(ofClass(failed, 'ca').map(textOf), ['Build failed']);
-  assert.match(byTag(ofClass(failed, 'session-activity')[0], 'SMALL').map(textOf).join(' '), /^Last seen /);
-  const ended = cards.find((c) => textOf(c).includes('Ended'));
-  assert.deepEqual(ofClass(ended, 'ca').map(textOf), ['This session stopped with an error']);
-  const alive = cards.find((c) => textOf(c).includes('Alive'));
-  assert.equal(all(alive).filter((n) => hasClass(n, 'spin')).length, 1, 'live work keeps its spinner');
-});
-
-test('the Inbox labels hibernated sessions in the selected language without changing their link', (t) => {
-  const { root, leaves } = page(t, [studio([
-    { id: session(1), state: 'idle', title: 'Sleeping session', hibernated: true },
-    { id: session(2), state: 'idle', title: 'Awake session' },
-  ])]);
-  const view = app.inbox();
-  leaves.push(view.leave);
-  const badgeOf = (id) => {
-    const card = cardsOf(root).find((card) => card.getAttribute('href') === `#/s/m/${id}`);
-    assert.ok(card, 'the session card keeps its usual link');
-    return ofClass(card, 'st')[0] || ofClass(card, 'sr')[0];
+// The history of a browser's tab, with what each entry keeps. Going through it
+// is asynchronous, as there, and tells `fire` what a page hears.
+function tabHistory(fire, start) {
+  const entries = [{ hash: start, state: null }];
+  let at = 0;
+  const push = (hash, state) => {
+    entries.splice(++at);
+    entries.push({ hash, state });
   };
-  assert.equal(textOf(badgeOf(session(1))), 'Asleep');
-  assert.equal(badgeOf(session(1)).className, 'st');
-  assert.equal(textOf(badgeOf(session(2))), 'Open');
-
-  app.useTexts(JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8')));
-  view.machines();
-  assert.equal(textOf(badgeOf(session(1))), 'En reposo');
-  assert.equal(textOf(badgeOf(session(2))), 'Abierta');
-});
-
-for (const [source, status, linked] of [
-  ['machine', 'unreachable', true],
-  ['host', 'connected', false],
-]) {
-  test(`the Inbox shows Offline instead of Asleep when the ${source} is unreachable`, (t) => {
-    const { root, leaves } = page(t, [studio([
-      { id: session(1), state: 'idle', title: 'Sleeping session', hibernated: true },
-    ], { status })]);
-    app.state.linked = linked;
-    leaves.push(app.inbox().leave);
-    const [card] = cardsOf(root);
-    assert.match(textOf(card), /Offline/);
-    assert.doesNotMatch(textOf(card), /Asleep/);
-  });
+  const copy = (state) => (state == null ? null : structuredClone(state));
+  const location = {
+    get hash() { return entries[at].hash; },
+    set hash(hash) { if (hash !== entries[at].hash) push(hash, null); },
+    replace(hash) { entries[at] = { hash, state: null }; },
+  };
+  const history = {
+    entries,
+    get state() { return entries[at].state; },
+    pushState(state, _title, href = entries[at].hash) { push(href, copy(state)); },
+    replaceState(state, _title, href = entries[at].hash) { entries[at] = { hash: href, state: copy(state) }; },
+    back() { this.go(-1); },
+    go(steps) {
+      setImmediate(() => {
+        const to = at + steps;
+        assert.ok(to >= 0, 'Back never leaves the app');
+        const from = entries[at].hash;
+        at = to;
+        fire('popstate');
+        if (entries[at].hash !== from) fire('hashchange');
+      });
+    },
+  };
+  return { location, history };
 }
-
-test('when the host itself is gone working cards stop spinning and say Offline', (t) => {
-  const { root, leaves } = page(t, [studio([{ id: 'a', state: 'working', title: 'Alive', since: Date.now() }, { id: 'c', state: 'waiting', title: 'Asks', since: Date.now() }])]);
-  const view = app.inbox();
-  leaves.push(view.leave);
-  assert.equal(all(root).filter((n) => hasClass(n, 'spin')).length, 1);
-  app.state.linked = false;
-  view.machines();
-  assert.equal(all(root).filter((n) => hasClass(n, 'spin')).length, 0, 'the spinner is gone');
-  const alive = all(root).find((n) => String(n.className).includes('card') && textOf(n).includes('Alive'));
-  assert.match(textOf(alive), /Offline/);
-  const asks = all(root).find((n) => String(n.className).includes('card') && textOf(n).includes('Asks'));
-  assert.equal(byTag(asks, 'USE')[0].getAttribute('href'), '#i-bell', 'the card still belongs to Needs you');
-});
-
-test('Inbox leads with the agent, stacks folder and machine, and only shows useful state details', (t) => {
-  const now = Date.now();
-  const cwd = '/fixture/project';
-  const { root, leaves } = page(t, [studio([
-    { id: 'waiting', cwd, title: 'Review changes', state: 'waiting', since: now },
-    { id: 'failed', cwd, title: 'Build assets', state: 'error', error: 'Build failed\nPrivate trace', since: now },
-    { id: 'working', cwd, title: 'Run tests', state: 'working', since: now },
-    { id: 'idle', cwd, title: 'Plan release', state: 'idle', restored: true, since: now },
-  ])]);
-  leaves.push(app.inbox().leave);
-  const rows = ofClass(root, 'session-row');
-  assert.deepEqual(rows.map((row) => ofClass(row, 'ct')[0].textContent), ['Review changes', 'Build assets', 'Run tests', 'Plan release']);
-  for (const row of rows) {
-    const metadata = ofClass(row, 'session-context');
-    assert.deepEqual(metadata.map(textOf), ['project', 'studio']);
-    assert.equal(metadata[0].getAttribute('title'), cwd);
-    assert.equal(byTag(row, 'TIME')[0].getAttribute('datetime'), new Date(now).toISOString());
-    assert.deepEqual(ofClass(row, 'st'), [], 'a card does not repeat its section state');
-  }
-  assert.deepEqual(rows.map((row) => byTag(row, 'USE')[0].getAttribute('href')), ['#i-bell', '#i-error', '#i-spin', '#i-check']);
-  assert.deepEqual(rows.map((row) => ofClass(row, 'ca').map(textOf)), [[], ['Build failed'], [], ['Restored after a restart']]);
-});
 
 // Boot the real hash router against the same DOM and stream fakes as the other screens.
 async function phoneViews(t, language, request = (path) => {
   if (path === 'api/workspaces') return answer({ workspaces: [] });
   return assert.fail(`unexpected request: ${path}`);
-}) {
+}, at = '') {
   const env = page(t, [], request);
   // Nothing closes a booted page's streams: open, they wait for nothing.
   t.after(() => env.sources.forEach((s) => { if (s.readyState === 1) s.fire('open', {}); }));
   const listeners = {};
   const navigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
-  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { language } });
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { language, clipboard: globalThis.navigator?.clipboard } });
   globalThis.window = {
     innerWidth: 390, innerHeight: 760,
     addEventListener(name, fn) { listeners[name] = fn; },
@@ -2827,11 +2740,8 @@ async function phoneViews(t, language, request = (path) => {
     if (storage) Object.defineProperty(globalThis, 'localStorage', storage);
     else delete globalThis.localStorage;
   });
-  globalThis.history = {
-    state: null,
-    pushState(state, _unused, href) { this.state = state; location.hash = href; },
-    replaceState(state, _unused, href) { this.state = state; location.hash = href; },
-  };
+  const tab = tabHistory((name) => listeners[name]?.(), at);
+  Object.assign(globalThis, tab);
   const spanish = JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8'));
   document.getElementById = (id) => ({ screen: env.root, banner: env.bar,
     'bot-text': { textContent: JSON.stringify({ en: botCatalog, es: spanish }) } })[id];
@@ -2845,53 +2755,49 @@ async function phoneViews(t, language, request = (path) => {
   await import(`../app.js?phone-views=${language}`);
   function go(href) {
     assert.ok(href?.startsWith('#/'));
-    history.state = null;
     location.hash = href;
     listeners.hashchange();
   }
-  return { ...env, go, async follow(link) {
+  // The phone's own Back: its gesture or its button.
+  async function back() {
+    history.back();
+    await nextTurn();
+  }
+  return { ...env, go, back, async follow(link) {
     assert.ok(link, 'a visible link leads to the destination');
     let prevented = false;
     await link.fire('click', { button: 0, preventDefault() { prevented = true; } });
     if (!prevented) go(link.getAttribute('href'));
+    else await nextTurn();
   } };
 }
 
-test('Inbox activity supersedes the restored hint and remains visible alongside last seen when offline', async (t) => {
-  const { root, sources, follow } = await phoneViews(t, 'en-x-inbox-activity');
-  const machine = studio([{ id: 'restored', state: 'idle', restored: true, title: 'Review' }]);
-  const row = () => linkByHref(root, '#/s/m/restored');
-  sources[0].fire('machines', [machine]);
-  await follow(row());
+test('Command center: a session’s latest action supersedes the restored hint and stays when its machine goes', async (t) => {
+  const { root, sources, go, follow } = await phoneViews(t, 'en-x-center-activity');
+  const machine = (state, extra) => boxed([doing('r', state, { restored: true, title: 'Review' })], extra);
+  const row = () => ofClass(root, 'center-row')[0];
+  sources[0].fire('machines', [machine('idle')]);
+  await buttonNamed(root, '1 idle').click();
+  assert.deepEqual(ofClass(row(), 'ca').map(textOf), ['Restored after a restart']);
+  go('#/s/m/r');
   sources[1].fire('snapshot', { messages: [{ role: 'assistant', content: [{ type: 'text', text: 'Finished review' }] }] });
   await settle();
   await follow(ofClass(root, 'back')[0]);
+  assert.deepEqual(ofClass(row(), 'ca').map(textOf), ['Finished review'], 'still unfolded, too');
+  sources[0].fire('machines', [machine('unknown', { status: 'unreachable' })]);
   assert.deepEqual(ofClass(row(), 'ca').map(textOf), ['Finished review']);
-  sources[0].fire('machines', [{ ...machine, status: 'unreachable' }]);
-  assert.deepEqual(ofClass(row(), 'ca').map(textOf), ['Finished review']);
-  assert.match(byTag(ofClass(row(), 'session-activity')[0], 'SMALL').map(textOf).join(' '), /^Last seen /);
-});
-
-test('Inbox links expose localized status to assistive tech even without visible activity', async (t) => {
-  const { root, sources } = await phoneViews(t, 'es-x-inbox-status');
-  sources[0].fire('machines', [studio([{ id: 'waiting', state: 'waiting', title: 'Revisar' }])]);
-  const row = linkByHref(root, '#/s/m/waiting');
-  assert.deepEqual(ofClass(row, 'session-activity'), []);
-  assert.deepEqual(ofClass(row, 'st'), []);
-  const [status] = ofClass(row, 'sr');
-  assert.equal(status?.textContent, 'Te necesita');
-  assert.equal(status.getAttribute('aria-hidden'), null);
+  assert.match(textOf(ofClass(root, 'center-box')[0]), /studio Not reachable/i);
 });
 
 const sessionMachines = () => {
   const now = Date.now();
   return [studio([
-    { id: 'a', cwd: '/work/shop', title: 'Approve design', state: 'waiting', since: now },
-    { id: 'b', cwd: '/work/shop', title: 'Track orders', state: 'idle', since: now - 1000 },
-    { id: 'c', cwd: '/other/shop', title: 'Fix receipt', state: 'error', error: 'Build failed', since: now - 2000 },
-  ]), studio([
-    { id: 'gone /?', cwd: '/work/shop', title: 'Remote inventory', state: 'working', since: now },
-  ], { id: 'ssh://vps', name: 'vps', host: false, status: 'unreachable' })];
+    { id: 'a', cwd: '/work/shop', title: 'Approve design', state: 'waiting', since: now, center: { state: 'needs_you', project: 'shop', number: 1 } },
+    { id: 'b', cwd: '/work/shop', title: 'Track orders', state: 'idle', since: now - 1000, center: { state: 'idle', project: 'shop' } },
+    { id: 'c', cwd: '/other/shop', title: 'Fix receipt', state: 'error', error: 'Build failed', since: now - 2000, center: { state: 'failed', project: 'shop (other)' } },
+  ], { center: { cards: ['a', 'c'], folded: [{ state: 'idle', sessions: ['b'] }] } }), studio([
+    { id: 'gone /?', cwd: '/work/shop', title: 'Remote inventory', state: 'working', since: now, center: { state: 'unknown', project: 'shop' } },
+  ], { center: { place: 1, cards: [], folded: [{ state: 'unknown', sessions: ['gone /?'] }] }, id: 'ssh://vps', name: 'vps', host: false, status: 'unreachable' })];
 };
 const sessionLinks = (root) => byTag(root, 'A').map((a) => a.getAttribute('href')).filter((href) => href?.startsWith('#/s/'));
 const linkByHref = (root, href) => byTag(root, 'A').find((a) => a.getAttribute('href') === href);
@@ -2911,29 +2817,28 @@ async function searchSessions(root, text) {
   await field.fire('input');
 }
 
-test('phone views: one Sections landmark in Spanish routes to every original page and Spaces', async (t) => {
+test('phone views: one Sections landmark in Spanish routes to every page', async (t) => {
   const { root, sources, follow } = await phoneViews(t, 'es');
   sources[0].fire('machines', []);
   const sections = () => byTag(root, 'NAV').find((nav) => nav.getAttribute('aria-label') === 'Secciones');
   const heading = () => textOf(byTag(root, 'H1')[0]);
-  const expected = [['#/', 'Bandeja'], ['#/spaces', 'Espacios'], ['#/all-bots', 'Bots'],
+  const expected = [['#/', 'Centro'], ['#/spaces', 'Espacios'], ['#/all-bots', 'Bots'],
     ['#/machines', 'Máquinas'], ['#/stats', 'Uso'], ['#/settings', 'Ajustes']];
   const checkMenu = (active, title) => {
     assert.ok(sections(), 'the original Sections landmark exists');
     const links = byTag(sections(), 'A');
     const label = (a) => ofClass(a, 'tab-label').find((node) => !node.hidden)?.textContent;
     assert.deepEqual(links.map((a) => [a.getAttribute('href'), label(a)]), expected);
-    const icons = ['inbox', 'folder', 'agents', 'server', 'chart', 'gear'];
+    const icons = ['grid', 'folder', 'agents', 'server', 'chart', 'gear'];
     assert.deepEqual(links.map((a) => byTag(a, 'USE')[0]?.getAttribute('href')), icons.map((name) => `#i-${name}`));
     assert.equal(byTag(root, 'MAIN')[0].children.at(-1), sections(), 'the menu follows the scroll area');
     assert.equal(byTag(root, 'NAV').length, 1);
     assert.equal(byTag(root, 'A').filter((a) => a.getAttribute('href') === '#/').length, 1);
     assert.deepEqual(links.filter((a) => a.getAttribute('aria-current') === 'page').map((a) => a.getAttribute('href')), [active]);
-    assert.equal(byTag(root, 'HEADER').flatMap((bar) => byTag(bar, 'A')).find((a) => textOf(a) === 'Nueva sesión')?.getAttribute('href'), '#/machines');
     assert.equal(root.getAttribute('lang'), 'es');
     assert.equal(heading(), title);
   };
-  checkMenu('#/', 'Bandeja');
+  checkMenu('#/', 'Centro de mando');
   assert.equal(buttonNamed(root, 'Nuevo espacio'), undefined);
   await follow(linkByHref(sections(), '#/spaces'));
   checkMenu('#/spaces', 'Espacios');
@@ -2949,17 +2854,17 @@ test('phone views: one Sections landmark in Spanish routes to every original pag
   assert.ok(hasClass(create, 'iconbtn'), 'the plus keeps the full icon-button target');
   assert.equal(all(root).find((node) => node.getAttribute?.('id') === create.getAttribute('aria-describedby')).getAttribute('role'), 'status');
   await follow(linkByHref(sections(), '#/'));
-  checkMenu('#/', 'Bandeja');
+  checkMenu('#/', 'Centro de mando');
   for (const [href, title] of [['#/all-bots', 'Bots'], ['#/machines', 'Machines'], ['#/stats', 'Stats'], ['#/settings', 'Settings']]) {
     await follow(linkByHref(sections(), href));
     assert.equal(heading(), title);
     await follow(ofClass(root, 'back')[0]);
-    checkMenu('#/', 'Bandeja');
+    checkMenu('#/', 'Centro de mando');
   }
 });
 
-test('phone views: the compact menu has six columns below the scroll area, inside the shell safe area', () => {
-  assert.match(rule('.session-menu'), /grid-template-columns: repeat\(6, minmax\(0, 1fr\)\)/);
+test('phone views: the compact menu gives its six columns 44 px each, below the scroll area, inside the shell safe area', () => {
+  assert.match(rule('.session-menu'), /grid-template-columns: repeat\(6, minmax\(44px, auto\)\)/);
   assert.match(css, /@media \(min-width: 42rem\)\s*\{[^]*?\.session-menu\s*\{\s*order: -1/);
   assert.match(rule('.session-menu a'), /flex-direction: column/);
   assert.match(rule('.session-menu a'), /white-space: normal/);
@@ -2983,7 +2888,7 @@ test('phone views: empty and live workspace detail each keep the same six Sectio
   });
   const heading = () => textOf(byTag(root, 'H1')[0]);
   const destinations = [
-    ['#/', 'Bandeja', 'Bandeja'], ['#/spaces', 'Espacios', 'Espacios'], ['#/all-bots', 'Bots', 'Bots'],
+    ['#/', 'Centro', 'Centro de mando'], ['#/spaces', 'Espacios', 'Espacios'], ['#/all-bots', 'Bots', 'Bots'],
     ['#/machines', 'Máquinas', 'Machines'], ['#/stats', 'Uso', 'Stats'], ['#/settings', 'Ajustes', 'Settings'],
   ];
   const checkSections = () => {
@@ -3012,7 +2917,7 @@ test('phone views: empty and live workspace detail each keep the same six Sectio
   assert.equal(heading(), 'Espacios');
   go(detail);
   await nextTurn();
-  sources[0].fire('machines', [studio([{ id: 'a', cwd: saved.root, title: 'Agent', state: 'waiting' }])]);
+  sources[0].fire('machines', [studio([{ id: 'a', cwd: saved.root, title: 'Agent', state: 'waiting', center: { state: 'needs_you', number: 1 } }])]);
   for (const [href, , title] of destinations) {
     const menu = checkSections();
     assert.equal(sources.length, 1, 'detail only subscribes to the machine list');
@@ -3132,11 +3037,12 @@ test('phone views: every workspace row opens its canonical conversation and Back
   assert.equal(sources.length, 3, 'only explicit Open starts a viewer');
   await follow(back());
   assert.equal(textOf(byTag(root, 'H1')[0]), 'Spaces');
+  // Opened from Spaces itself, that is where it goes back to.
   go('#/s/m/b');
-  assert.equal(back().getAttribute('href'), '#/');
-  assert.equal(back().getAttribute('aria-label'), 'Back to Inbox');
+  assert.equal(back().getAttribute('href'), '#/spaces');
+  assert.equal(back().getAttribute('aria-label'), 'Back to Spaces');
   await follow(back());
-  assert.equal(textOf(byTag(root, 'H1')[0]), 'Inbox');
+  assert.equal(textOf(byTag(root, 'H1')[0]), 'Spaces');
   assert.equal(sources[0].readyState, 1);
   assert.deepEqual(writes, []);
 });
@@ -3165,8 +3071,8 @@ test('phone views: closing from a conversation returns to the workspace root eve
   assert.equal(location.hash, '#/s/m/b', 'stay in the conversation until the close is acknowledged');
   finish(answer({ ok: true }));
   await confirmed;
+  await nextTurn();
   assert.equal(location.hash, workspace);
-  go(location.hash);
   assert.deepEqual(agentNames(root), ['Approve design']);
   assert.equal(currentAgent(root), undefined);
   assert.equal(sources.length, 2);
@@ -3177,9 +3083,8 @@ test('phone views: workspace and session names are rendered as text, not markup'
   const { root, sources, follow } = await phoneViews(t, 'en-GB');
   const folder = '<mark data-space="demo">';
   const title = '<em data-session="demo">Draft</em>';
-  sources[0].fire('machines', [studio([{ id: 'demo', cwd: `/work/${folder}`, title, state: 'idle' }])]);
-  const href = '#/s/m/demo';
-  const row = linkByHref(root, href);
+  sources[0].fire('machines', [boxed([doing('demo', 'working', { cwd: `/work/${folder}`, title })])]);
+  const row = ofClass(root, 'center-row')[0];
   assert.equal(ofClass(row, 'ct')[0].textContent, title);
   assert.match(row.textContent, /<em data-session="demo">Draft<\/em>/);
   assert.equal(byTag(row, 'MARK').length + byTag(row, 'EM').length, 0);
@@ -3194,34 +3099,42 @@ test('phone views: workspace and session names are rendered as text, not markup'
   assert.equal(byTag(root, 'EM').length, 0);
 });
 
-test('phone views: Inbox searches folders and titles, keeps state groups, and opens the encoded session', async (t) => {
-  const { root, sources, go } = await phoneViews(t, 'en');
-  const machines = sessionMachines();
-  sources[0].fire('machines', machines);
-  assert.deepEqual(heads(root), [['Needs you', '1'], ['Error', '1'], ['Offline', '1'], ['Open', '1']]);
-  const openButton = () => byTag(root, 'BUTTON').find((el) => el.getAttribute('aria-controls') === 'group-open');
-  const openList = () => byTag(root, 'UL').find((el) => el.getAttribute('id') === 'group-open');
-  assert.equal(openList().hidden, false);
-  await openButton().click();
-  assert.equal(openButton().getAttribute('aria-expanded'), 'false');
-  assert.equal(openList().hidden, true);
+test('Command center: searches folders and titles of every session, the quiet ones too, and opens the encoded session', async (t) => {
+  const { root, sources, follow } = await phoneViews(t, 'en');
+  sources[0].fire('machines', sessionMachines());
+  const titles = () => ofClass(root, 'center-row').map((row) => ofClass(row, 'ct')[0].textContent);
+  const summary = () => textOf(byTag(ofClass(root, 'center-find')[0], 'P')[0]);
+  assert.deepEqual(titles(), ['Approve design', 'Fix receipt'], 'the quiet ones are folded');
+  assert.equal(summary(), '4 sessions · All machines');
   await searchSessions(root, '  /work/SHOP  ');
-  assert.equal(openList().hidden, false);
-  assert.deepEqual(heads(root), [['Needs you', '1'], ['Offline', '1'], ['Open', '1']]);
-  const remote = '#/s/ssh%3A%2F%2Fvps/gone%20%2F%3F';
-  assert.deepEqual(sessionLinks(root), ['#/s/m/a', remote, '#/s/m/b']);
+  assert.deepEqual(titles(), ['Approve design', 'Track orders', 'Remote inventory']);
+  assert.equal(summary(), '3 sessions · All machines');
+  assert.deepEqual(ofClass(root, 'center-box').map((box) => byTag(box, 'UL').length), [1, 1], 'one list per machine');
+  assert.match(textOf(root), /1 for you/, 'who needs you stays, whatever is searched');
   await searchSessions(root, 'TRACK orders');
-  assert.deepEqual(heads(root), [['Open', '1']]);
-  assert.deepEqual(sessionLinks(root), ['#/s/m/b']);
+  assert.deepEqual(titles(), ['Track orders']);
+  assert.equal(ofClass(root, 'center-box').length, 1, 'no empty boxes');
   await searchSessions(root, 'no match');
-  assert.deepEqual(sessionLinks(root), []);
-  assert.equal(byTag(root, 'P').map(textOf).find((text) => text.startsWith('No matches')), 'No matches. Clear the search to see all sessions.');
+  assert.deepEqual(titles(), []);
+  assert.match(textOf(root), /No matches\. Clear the search to see all sessions\./);
   await searchSessions(root, '');
-  assert.deepEqual(heads(root), [['Needs you', '1'], ['Error', '1'], ['Offline', '1'], ['Open', '1']]);
-  assert.deepEqual(sessionLinks(root), ['#/s/m/a', '#/s/m/c', remote, '#/s/m/b']);
-  assert.equal(openList().hidden, true, 'clearing search restores the folded Open group');
-  go(linkByHref(root, '#/s/m/a').getAttribute('href'));
-  assert.equal(sources.at(-1).url, 'api/session?machine=m&session=a');
+  assert.deepEqual(titles(), ['Approve design', 'Fix receipt'], 'clearing the search folds them again');
+  await searchSessions(root, 'inventory');
+  await ofClass(root, 'center-row')[0].click();
+  await follow(byTag(ofClass(root, 'center-panel')[0], 'A')[0]);
+  assert.equal(location.hash, '#/s/ssh%3A%2F%2Fvps/gone%20%2F%3F');
+  assert.equal(sources.at(-1).url, 'api/session?machine=ssh%3A%2F%2Fvps&session=gone%20%2F%3F');
+});
+
+test('phone views: old addresses of the Command center and the Command center open the Command center', async (t) => {
+  const { root, sources, go } = await phoneViews(t, 'en-x-old-addresses');
+  sources[0].fire('machines', sessionMachines());
+  for (const href of ['#/inbox', '#/center', '#/s/%E0%A4%A/x', '#/nothing/there', '#/']) {
+    go('#/spaces');
+    go(href);
+    assert.equal(textOf(byTag(root, 'H1')[0]), 'Command center', href);
+    assert.deepEqual(byTag(byTag(root, 'NAV')[0], 'A').filter((a) => a.getAttribute('aria-current')).map((a) => a.getAttribute('href')), ['#/'], href);
+  }
 });
 
 test('phone views: Spaces groups by exact folder and machine, and searches within its machine filter', async (t) => {
@@ -3232,7 +3145,6 @@ test('phone views: Spaces groups by exact folder and machine, and searches withi
     byTag(row, 'STRONG')[0].textContent, ofClass(row, 'space-path')[0]?.textContent,
     ofClass(row, 'space-count')[0]?.getAttribute('aria-label'),
   ]);
-  const remote = '#/s/ssh%3A%2F%2Fvps/gone%20%2F%3F';
   const allFolders = [
     ['shop', '/work/shop', '2 sessions'],
     ['shop', '/other/shop', '1 session'],
@@ -3253,14 +3165,14 @@ test('phone views: Spaces groups by exact folder and machine, and searches withi
   const checkGlobalBadge = () => {
     const tab = linkByHref(root, '#/');
     const [badge] = ofClass(tab, 'ct');
-    assert.equal(badge.hidden, false, 'machine selection does not hide the global Inbox badge');
+    assert.equal(badge.hidden, false, 'machine selection does not hide who needs you');
     assert.equal(badge.textContent, '1');
-    assert.equal(tab.getAttribute('aria-label'), 'Inbox, 1 needs you');
+    assert.equal(tab.getAttribute('aria-label'), 'Command center, 1 needs you');
   };
   checkGlobalBadge();
   go(linkByHref(root, '#/').getAttribute('href'));
   assert.equal(buttonNamed(root, 'vps · Offline').getAttribute('aria-pressed'), 'true');
-  assert.deepEqual(sessionLinks(root), [remote]);
+  assert.deepEqual(ofClass(root, 'center-box').map((box) => textOf(byTag(box, 'H2')[0]).split(' ')[0]), ['vps'], 'one filter for both');
   checkGlobalBadge();
   go(linkByHref(root, '#/spaces').getAttribute('href'));
   assert.deepEqual(folders(), [allFolders[2]]);
@@ -3295,7 +3207,7 @@ test('Spaces reads the saved host catalog, keeps its order and aliases, and filt
     requests.push([path, request?.method ?? 'GET']);
     return answer({ workspaces: saved });
   });
-  assert.deepEqual(requests, [], 'Inbox does not read the catalog');
+  assert.deepEqual(requests, [], 'the Command center does not read the catalog');
   go('#/spaces');
   await nextTurn();
   assert.deepEqual(requests, [['api/workspaces', 'GET']]);
@@ -3303,7 +3215,7 @@ test('Spaces reads the saved host catalog, keeps its order and aliases, and filt
     saved.map(({ name, color }) => [name, color, '—']), 'rows are visible before sessions are known, without claiming zero');
   assert.equal(byTag(root, 'EM').length, 0, 'an alias is text');
 
-  const local = studio([{ id: 'exact', cwd: '/fixture/1', title: 'Run report', state: 'waiting' },
+  const local = studio([{ id: 'exact', cwd: '/fixture/1', title: 'Run report', state: 'waiting', center: { state: 'needs_you', number: 1 } },
     { id: 'nested', cwd: '/fixture/1/tool', title: 'Update fixture', state: 'idle' }], { sessionsKnown: true });
   const remote = { ...studio([{ id: 'remote', cwd: '/fixture/1', title: 'Read report', state: 'idle' }]),
     id: 'remote', host: 'true', name: 'Remote' };
@@ -3335,7 +3247,7 @@ test('Spaces reads the saved host catalog, keeps its order and aliases, and filt
   await buttonNamed(root, 'Remote').click();
   assert.deepEqual(spaceRows(root), []);
   assert.equal(summaryOf(root), '0 spaces · 0 sessions');
-  assert.equal(linkByHref(root, '#/').getAttribute('aria-label'), 'Inbox, 1 needs you');
+  assert.equal(linkByHref(root, '#/').getAttribute('aria-label'), 'Command center, 1 needs you');
   await searchSessions(root, '');
   assert.deepEqual(spaceRows(root).map(({ name }) => name), ['1']);
   await buttonNamed(root, 'studio').click();
@@ -4412,21 +4324,23 @@ function conversationOf(t, session, machine = studio([session])) {
 }
 const classed = (root, cls) => all(root).filter((n) => hasClass(n, cls));
 
-test('standalone conversation Details still confirms a close and returns to Inbox', async (t) => {
+test('standalone conversation Details still confirms a close and returns to the Command center', async (t) => {
   const writes = [];
   const { root, appEl, sources, go } = await phoneViews(t, 'en-AU-x-close-conversation', (path, options) => {
     writes.push([path, options.method, JSON.parse(options.body)]);
     return answer({ ok: true });
   });
-  sources[0].fire('machines', [studio([{ id: 'a', title: 'Called from Inbox', cwd: '/fixture/inbox' }])]);
+  sources[0].fire('machines', [studio([{ id: 'a', title: 'Called from afar', cwd: '/fixture/afar' }])]);
   go('#/s/m/a');
   await buttonNamed(root, 'Details: machine, folder, model').click();
   await buttonNamed(appEl, 'Close this session…').click();
-  assert.match(textOf(appEl), /Close “Called from Inbox”\?/);
+  assert.match(textOf(appEl), /Close “Called from afar”\?/);
   assert.deepEqual(writes, []);
   await buttonNamed(appEl, 'Close session').click();
   assert.deepEqual(writes, [['api/close', 'POST', { machine: 'm', session: 'a' }]]);
-  assert.equal(location.hash, '#/');
+  await nextTurn();
+  assert.equal(location.hash, '');
+  assert.equal(textOf(byTag(root, 'H1')[0]), 'Command center');
 });
 
 test('an ended or failed session that sent no conversation stops loading and offers a new session in its folder', async (t) => {
@@ -5494,6 +5408,12 @@ test('a tap on transcript text dismisses the composer without disturbing selecti
   assert.equal(document.activeElement, null, 'plain text');
 });
 
+test('the composer’s field keeps the height set as it grows; alone in its row it fills the width', () => {
+  assert.match(rule('.box textarea'), /flex: none/);
+  assert.match(rule('.composer.bot textarea'), /flex: 1/, 'beside Send it fills the row');
+  assert.match(rule('html.tight .composer textarea'), /flex: 1/);
+});
+
 test('one action in the composer: Stop while the agent works and nothing is typed, Send otherwise', async (t) => {
   const { root, stream } = conversationOf(t, { id: 's1', state: 'working', title: 'Busy', cwd: '/work/x' });
   stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
@@ -5506,6 +5426,310 @@ test('one action in the composer: Stop while the agent works and nothing is type
   await field.fire('input');
   assert.equal(act.getAttribute('aria-label'), 'Send to the running agent');
   assert.equal(all(root).filter((n) => String(n.className).split(' ').includes('stop')).length, 0, 'no separate Stop button');
+});
+
+// A working session with `steering` and `followUp` queued, whose agent answers
+// each command with `reply(command)` (thrown: refused); `sent` is every command.
+async function queuedOf(t, { steering = [], followUp = [] }, reply = () => ({})) {
+  app.useTexts(botCatalog);
+  const env = conversationOf(t, { id: 's1', state: 'working', title: 'Busy', cwd: '/work/x' });
+  env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settle();
+  const sent = [];
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    if (path !== 'api/command') return answer({});
+    const { command } = JSON.parse(options.body);
+    if (!['clear_queue', 'abort', 'steer', 'follow_up', 'prompt'].includes(command.type)) return answer({});
+    sent.push(command);
+    return reply(command);
+  });
+  env.stream.fire('record', { type: 'queue_update', steering, followUp });
+  await settle();
+  const field = byTag(classed(env.root, 'composer')[0], 'TEXTAREA')[0];
+  return { ...env, sent, field, rows: () => byTag(classed(env.root, 'queued')[0], 'LI').map(textOf) };
+}
+// What `clear_queue` answers: Pi's whole reply, its texts in `data`.
+const taken = (steering, followUp = []) => answer({ type: 'response', success: true, data: { steering, followUp } });
+const refusal = (error) => answer({ error }, 409);
+
+test('editing a queued message brings it to the composer ahead of the draft and queues the others again in order', async (t) => {
+  const { root, stream, sent, field } = await queuedOf(t, { steering: ['one', 'two', 'three'], followUp: ['later'] },
+    (x) => (x.type === 'clear_queue' ? taken(['one', 'two', 'three'], ['later']) : answer({})));
+  field.value = 'my draft';
+  await buttonNamed(root, 'Edit queued message: two').click();
+  await settle();
+  assert.deepEqual(sent, [{ type: 'clear_queue' }, { type: 'steer', message: 'one' }, { type: 'steer', message: 'three' }, { type: 'follow_up', message: 'later' }]);
+  assert.equal(field.value, 'two\n\nmy draft');
+  stream.fire('record', { type: 'queue_update', steering: ['one', 'three'], followUp: ['later'] });
+  await settle();
+  assert.match(textOf(classed(root, 'queued')[0]), /3 queued/);
+});
+
+test('a queued message delivered before its edit is not invented: the rest is queued again and the draft stays', async (t) => {
+  const { root, sent, field } = await queuedOf(t, { steering: ['same', 'same'] },
+    (x) => (x.type === 'clear_queue' ? taken(['same']) : answer({})));
+  field.value = 'my draft';
+  await all(root).filter((n) => n.getAttribute?.('aria-label') === 'Edit queued message: same')[0].click();
+  await settle();
+  assert.deepEqual(sent, [{ type: 'clear_queue' }, { type: 'steer', message: 'same' }]);
+  assert.equal(field.value, 'my draft');
+  assert.match(root.textContent, /That message was already sent/);
+});
+
+test('an edit that finds the turn over sends nothing: every message waits in the composer, the edited one first', async (t) => {
+  let release;
+  const { root, stream, sent, field } = await queuedOf(t, { steering: ['one', 'two'] }, () => new Promise((resolve) => { release = resolve; }));
+  const editing = buttonNamed(root, 'Edit queued message: two').click();
+  await settle();
+  stream.fire('record', { type: 'agent_end', messages: [] });
+  await settle();
+  release(taken(['one', 'two']));
+  await editing;
+  await settle();
+  assert.deepEqual(sent, [{ type: 'clear_queue' }]);
+  assert.equal(field.value, 'two\n\none');
+});
+
+test('a message refused when queued again waits in the composer, and a failed edit leaves the queue as it was', async (t) => {
+  let broken = false;
+  const { root, stream, sent, field, rows } = await queuedOf(t, { steering: ['one', 'two'] },
+    (x) => (broken || x.type === 'steer' ? refusal('the agent said no') : taken(['one', 'two'])));
+  await buttonNamed(root, 'Edit queued message: two').click();
+  await settle();
+  assert.equal(field.value, 'one\n\ntwo');
+  assert.match(root.textContent, /the agent said no/);
+  stream.fire('record', { type: 'queue_update', steering: ['three'], followUp: [] });
+  await settle();
+  broken = true;
+  await buttonNamed(root, 'Edit queued message: three').click();
+  await settle();
+  assert.deepEqual(rows(), ['threeEdit'], 'its row is back');
+  assert.equal(field.value, 'one\n\ntwo');
+  assert.deepEqual(sent.map((x) => x.type), ['clear_queue', 'steer', 'clear_queue']);
+});
+
+test('Send now stops the turn and sends everything queued as one new prompt', async (t) => {
+  const { root, sent, field } = await queuedOf(t, { steering: ['one'], followUp: ['later'] },
+    (x) => (x.type === 'clear_queue' ? taken(['one'], ['later']) : answer({})));
+  field.value = 'my draft';
+  await buttonNamed(root, 'Send now').click();
+  await settle();
+  assert.deepEqual(sent, [{ type: 'clear_queue' }, { type: 'abort' }, { type: 'prompt', message: 'one\n\nlater' }]);
+  assert.equal(field.value, 'my draft');
+});
+
+test('Send now keeps the messages in the composer when the turn could not be stopped', async (t) => {
+  const { root, sent, field } = await queuedOf(t, { steering: ['one'] },
+    (x) => (x.type === 'abort' ? refusal('the agent said no') : taken(['one'])));
+  await buttonNamed(root, 'Send now').click();
+  await settle();
+  assert.deepEqual(sent.map((x) => x.type), ['clear_queue', 'abort']);
+  assert.equal(field.value, 'one');
+  assert.match(root.textContent, /Couldn't stop it: the agent said no/);
+});
+
+test('Stop puts the queued messages in the composer, unsent, and still stops when the queue can’t be read', async (t) => {
+  let broken = false;
+  const { root, sent, field } = await queuedOf(t, { steering: ['one'], followUp: ['later'] },
+    (x) => (x.type !== 'clear_queue' ? answer({}) : broken ? refusal('unknown command') : taken(['one'], ['later'])));
+  const stop = () => buttonNamed(root, 'Stop the agent').click();
+  await stop();
+  await settle();
+  assert.deepEqual(sent, [{ type: 'clear_queue' }, { type: 'abort' }]);
+  assert.equal(field.value, 'one\n\nlater');
+  field.value = '';
+  await field.fire('input');
+  broken = true;
+  sent.length = 0;
+  await stop();
+  await settle();
+  assert.deepEqual(sent, [{ type: 'clear_queue' }, { type: 'abort' }]);
+  assert.equal(field.value, '');
+});
+
+test('a tap edits the message it was shown on, though the queue moved before the row was drawn again', async (t) => {
+  const { root, stream, sent, field } = await queuedOf(t, { steering: ['one', 'two'] },
+    (x) => (x.type === 'clear_queue' ? taken(['two']) : answer({})));
+  const row = buttonNamed(root, 'Edit queued message: two');
+  stream.fire('record', { type: 'queue_update', steering: ['two'], followUp: [] });
+  await row.click();
+  await settle();
+  assert.equal(field.value, 'two');
+  assert.deepEqual(sent, [{ type: 'clear_queue' }]);
+});
+
+test('a photo still queued after a failed edit keeps its warning', async (t) => {
+  const { root, stream } = await queuedOf(t, {}, (x) => (x.type === 'clear_queue' ? refusal('no') : answer({})));
+  globalThis.FileReader = class { readAsDataURL() { this.result = 'data:image/png;base64,AA=='; queueMicrotask(() => this.onload()); } };
+  t.after(() => { delete globalThis.FileReader; });
+  const picker = byTag(root, 'INPUT').find((n) => n.getAttribute('type') === 'file');
+  for (const fn of picker.listeners.change) fn({ target: { files: [{ name: 'p.png', type: 'image/png', size: 8 }], value: '' } });
+  await settle();
+  await classed(root, 'composer')[0].fire('submit');
+  await settle();
+  // The answer to the send may arrive before its record.
+  stream.fire('record', { type: 'queue_update', steering: ['one', ''], followUp: [] });
+  await settle();
+  const warned = () => /Queued photos are lost/.test(root.textContent);
+  assert.ok(warned());
+  await buttonNamed(root, 'Edit queued message: one').click();
+  await settle();
+  assert.ok(warned());
+});
+
+test('a send and the queue wait for each other, so no message is taken twice', async (t) => {
+  let release;
+  const { root, sent, field } = await queuedOf(t, { steering: ['one'] },
+    (x) => new Promise((resolve) => { release = () => resolve(x.type === 'clear_queue' ? taken(['one']) : answer({})); }));
+  const composer = classed(root, 'composer')[0];
+  const row = buttonNamed(root, 'Edit queued message: one');
+  const now = buttonNamed(root, 'Send now');
+  field.value = 'two';
+  const sending = composer.fire('submit');
+  await settle();
+  row.click();
+  now.click();
+  await settle();
+  assert.deepEqual(sent, [{ type: 'steer', message: 'two' }]);
+  release();
+  await sending;
+  await settle();
+  buttonNamed(root, 'Send now').click();
+  await settle();
+  field.value = 'three';
+  composer.fire('submit');
+  await settle();
+  assert.deepEqual(sent.slice(1), [{ type: 'clear_queue' }]);
+});
+
+test('messages taken out of the queue and refused after leaving wait in the composer of the next visit', async (t) => {
+  let release;
+  const { root, view, field } = await queuedOf(t, { steering: ['one', 'two'] },
+    (x) => (x.type === 'clear_queue' ? new Promise((resolve) => { release = resolve; }) : x.message === 'one' ? refusal('no') : answer({})));
+  field.value = '';
+  const editing = buttonNamed(root, 'Edit queued message: two').click();
+  await settle();
+  view.leave();
+  release(taken(['one', 'two']));
+  await editing;
+  await settle();
+  const again = () => {
+    const visit = app.conversation('m', 's1');
+    const { value } = byTag(classed(root, 'composer')[0], 'TEXTAREA')[0];
+    visit.leave();
+    return value;
+  };
+  assert.equal(again(), 'one');
+  assert.equal(again(), 'one', 'until it is sent');
+});
+
+test('a text refused after its conversation was opened again reaches that screen', async (t) => {
+  let release;
+  const { root, view, stream, sources, leaves } = await queuedOf(t, { steering: ['one', 'two'] },
+    (x) => (x.type === 'clear_queue' ? new Promise((resolve) => { release = resolve; }) : refusal('no')));
+  const editing = buttonNamed(root, 'Edit queued message: two').click();
+  await settle();
+  view.leave();
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const visit = app.conversation('m', 's1');
+  leaves.push(() => visit.leave());
+  const again = sources.filter((s) => s.url.startsWith('api/session')).at(-1);
+  assert.notEqual(again, stream);
+  again.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  const field = byTag(classed(root, 'composer')[0], 'TEXTAREA')[0];
+  field.value = 'draft';
+  release(taken(['one', 'two']));
+  await editing;
+  await settle();
+  t.mock.timers.tick(1000);
+  assert.equal(field.value, 'one\n\ntwo\n\ndraft');
+  assert.equal(classed(root, 'act')[0].dataset.mode, 'send');
+});
+
+test('a text that comes back while another is being sent waits for it, so the one sent is not kept', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { root } = conversationOf(t, { id: 's1', state: 'idle', title: 'Idle', cwd: '/work/x' });
+  let answered;
+  t.mock.method(globalThis, 'fetch', async (path) => (path === 'api/command' ? new Promise((resolve) => { answered = () => resolve(answer({ success: true })); }) : answer({})));
+  const composer = classed(root, 'composer')[0];
+  const field = byTag(composer, 'TEXTAREA')[0];
+  field.value = 'new';
+  const sending = composer.fire('submit');
+  await settle();
+  app.state.unsent.set('m\ns1', ['old']);
+  t.mock.timers.tick(1000);
+  assert.equal(field.value, 'new');
+  answered();
+  await sending;
+  await settle();
+  t.mock.timers.tick(1000);
+  assert.equal(field.value, 'old');
+});
+
+test('a draft typed while the agent restarts is kept on leaving, and the command is not', async (t) => {
+  const { root, view } = conversationOf(t, { id: 's1', state: 'idle', title: 'Idle', cwd: '/work/x' });
+  t.mock.method(globalThis, 'fetch', async (path) => (path === 'api/restart' ? new Promise(() => {}) : answer({})));
+  const composer = () => classed(root, 'composer')[0];
+  const field = () => byTag(composer(), 'TEXTAREA')[0];
+  let visit = view;
+  for (const [typed, kept] of [['/reload', ''], ['next task', 'next task']]) {
+    field().value = '/reload';
+    composer().fire('submit');
+    await settle();
+    field().value = typed;
+    visit.leave();
+    visit = app.conversation('m', 's1');
+    assert.equal(field().value, kept);
+  }
+  visit.leave();
+});
+
+test('Send now says why when the queue can’t be taken out', async (t) => {
+  const { root } = await queuedOf(t, { steering: ['one'] }, (x) => (x.type === 'clear_queue' ? refusal('not now') : answer({})));
+  await buttonNamed(root, 'Send now').click();
+  await settle();
+  assert.match(root.textContent, /not now/);
+});
+
+test('what is typed and not sent waits for the next visit, and what was sent does not', async (t) => {
+  let answered;
+  const { root, view } = conversationOf(t, { id: 's1', state: 'idle', title: 'Idle', cwd: '/work/x' });
+  const composer = () => classed(root, 'composer')[0];
+  const field = () => byTag(composer(), 'TEXTAREA')[0];
+  const send = (reply) => t.mock.method(globalThis, 'fetch', async (path) => (path === 'api/command' ? new Promise((resolve) => { answered = () => resolve(reply); }) : answer({})));
+  field().value = 'half a thought';
+  view.leave();
+  let visit = app.conversation('m', 's1');
+  assert.equal(field().value, 'half a thought');
+  assert.equal(classed(root, 'act')[0].className.includes('idle'), false, 'ready to send');
+  for (const [reply, kept] of [[refusal('no'), 'half a thought'], [answer({ success: true }), '']]) {
+    send(reply);
+    const sending = composer().fire('submit');
+    await settle();
+    visit.leave();
+    answered();
+    await sending;
+    await settle();
+    visit = app.conversation('m', 's1');
+    assert.equal(field().value, kept);
+  }
+  visit.leave();
+});
+
+test('nothing is sent ahead of the queue while an edit waits, and leaving the screen queues every message again', async (t) => {
+  let release;
+  const { root, view, sent, field } = await queuedOf(t, { steering: ['one', 'two'] },
+    (x) => (x.type === 'clear_queue' ? new Promise((resolve) => { release = resolve; }) : answer({})));
+  const editing = buttonNamed(root, 'Edit queued message: one').click();
+  await settle();
+  field.value = 'too early';
+  await classed(root, 'composer')[0].fire('submit');
+  assert.deepEqual(sent, [{ type: 'clear_queue' }]);
+  view.leave();
+  release(taken(['one', 'two']));
+  await editing;
+  await settle();
+  assert.deepEqual(sent.slice(1), [{ type: 'steer', message: 'one' }, { type: 'steer', message: 'two' }]);
 });
 
 test('a photo attached while the agent works turns Stop into Send: the tap sends it as a steer and never stops the agent', async (t) => {
@@ -5542,15 +5766,15 @@ test('a photo attached while the agent works turns Stop into Send: the tap sends
   assert.equal(act.getAttribute('aria-label'), 'Stop the agent');
 });
 
-// The working line says what the Inbox says: a session whose agent waits on a
+// The working line says what the Command center says: a session whose agent waits on a
 // subagent or a background process is working, with no turn of its own running.
-test('the working line shows while the Inbox says Working with no turn running, the composer still sends a prompt, and the line goes when the Inbox stops saying it', async (t) => {
+test('the working line shows while the Command center says Working with no turn running, the composer still sends a prompt, and the line goes when the Command center stops saying it', async (t) => {
   const busy = { id: 's7', state: 'working', title: 'Waits on a worker', since: Date.now() - 60000, cwd: '/work/x' };
   const { root, stream, view } = conversationOf(t, busy);
   stream.fire('snapshot', { messages: [{ role: 'user', content: 'port it' }], state: { isStreaming: false }, questions: [] });
   await settle();
   const strip = classed(root, 'strip')[0];
-  assert.equal(strip.hidden, false, 'the Inbox says Working: so does the conversation');
+  assert.equal(strip.hidden, false, 'the Command center says Working: so does the conversation');
   assert.equal(textOf(all(strip).find((n) => n.getAttribute?.('role') === 'status')), 'Working');
   // What is sent is a prompt, not a steer: no turn of the agent's own runs.
   const act = classed(root, 'act')[0];
@@ -5569,38 +5793,38 @@ test('the working line shows while the Inbox says Working with no turn running, 
   assert.deepEqual(commands().slice(before), [{ type: 'prompt', message: 'and then the docs' }]);
   app.state.machines = [studio([{ ...busy, state: 'idle' }])];
   view.machines();
-  assert.equal(strip.hidden, true, 'the Inbox says it is done: the line goes');
+  assert.equal(strip.hidden, true, 'the Command center says it is done: the line goes');
 });
 
-// Once the host goes quiet the Inbox no longer says Working: neither does the
+// Once the host goes quiet the Command center no longer says Working: neither does the
 // conversation, unless a turn of the agent's own runs.
-test('the working line the Inbox gave goes when the host goes quiet, and a running turn keeps it', async (t) => {
+test('the working line the Command center gave goes when the host goes quiet, and a running turn keeps it', async (t) => {
   const busy = { id: 's8', state: 'working', title: 'Waits on a worker', since: Date.now() - 60000, cwd: '/work/x' };
   const { root, stream, view } = conversationOf(t, busy);
   stream.fire('snapshot', { messages: [{ role: 'user', content: 'port it' }], state: { isStreaming: false }, questions: [] });
   await settle();
   const strip = classed(root, 'strip')[0];
-  assert.equal(strip.hidden, false, 'connected, the Inbox says Working');
+  assert.equal(strip.hidden, false, 'connected, the Command center says Working');
   Object.assign(app.state, { linked: false, tried: true });
   view.machines();
-  assert.equal(strip.hidden, true, 'the Inbox no longer says Working: the line goes');
+  assert.equal(strip.hidden, true, 'the Command center no longer says Working: the line goes');
   stream.fire('snapshot', { messages: [{ role: 'user', content: 'port it' }], state: { isStreaming: true }, questions: [] });
   await settle();
   assert.equal(strip.hidden, false, 'a turn of its own runs: the line stays');
 });
 
-// The Inbox puts an unreachable machine's sessions in Offline, whatever state
+// The Command center puts an unreachable machine's sessions in Offline, whatever state
 // they were last in: the conversation doesn't say Working for them either.
-test('the working line the Inbox gave goes when the session\'s machine is out of reach, and a running turn keeps it', async (t) => {
+test('the working line the Command center gave goes when the session\'s machine is out of reach, and a running turn keeps it', async (t) => {
   const busy = { id: 's9', state: 'working', title: 'Waits on a worker', since: Date.now() - 60000, cwd: '/work/x' };
   const { root, stream, view } = conversationOf(t, busy);
   stream.fire('snapshot', { messages: [{ role: 'user', content: 'port it' }], state: { isStreaming: false }, questions: [] });
   await settle();
   const strip = classed(root, 'strip')[0];
-  assert.equal(strip.hidden, false, 'reachable, the Inbox says Working');
+  assert.equal(strip.hidden, false, 'reachable, the Command center says Working');
   app.state.machines = [studio([busy], { status: 'unreachable' })];
   view.machines();
-  assert.equal(strip.hidden, true, 'the Inbox says Offline: the line goes');
+  assert.equal(strip.hidden, true, 'the Command center says Offline: the line goes');
   stream.fire('snapshot', { messages: [{ role: 'user', content: 'port it' }], state: { isStreaming: true }, questions: [] });
   await settle();
   assert.equal(strip.hidden, false, 'a turn of its own runs: the line stays');
@@ -5680,8 +5904,8 @@ test('a sheet has a grabber, makes the page inert, keeps Tab inside and gives fo
   void sheet;
 });
 
-// The search row the model and the profile sheets open with. The models and
-// profiles are the ones those sheets already list, and `route` answers them.
+// The search row the model sheet opens with. The models are the ones it already
+// lists, and `route` answers them.
 const modelList = [
   { id: 'opus-5.5', name: 'Opus 5.5', provider: 'anthropic', contextWindow: 200000, reasoning: true },
   { id: 'sonnet-5.5', name: 'Sonnet 5.5', provider: 'anthropic', contextWindow: 200000, reasoning: true, input: ['text', 'image'] },
@@ -5689,12 +5913,6 @@ const modelList = [
   { id: 'gemini-3-pro', name: 'Gemini 3 Pro', provider: 'google', contextWindow: 1000000, reasoning: true },
   { id: 'gpt-5.2', name: 'GPT-5.2', provider: 'openai', contextWindow: 400000, reasoning: true },
 ];
-const profileSet = {
-  balanced: { orchestrator: { model: 'Opus 5.5', thinking: 'medium' } },
-  'deep-review': { orchestrator: { model: 'Opus 5.5', thinking: 'high' } },
-  'fast-triage': { orchestrator: { model: 'Haiku 4.5', thinking: 'low' } },
-  reviewer: { orchestrator: { model: 'Sonnet 5.5', thinking: 'medium' } },
-};
 function listSheet(t, route) {
   const env = page(t, [studio([{ id: 's1', state: 'idle', title: 'Work', cwd: '/work/x' }])], route);
   const view = app.conversation('m', 's1');
@@ -5785,44 +6003,846 @@ test('the model sheet filters as the reader types, keeps only the provider heade
   assert.equal(ofClass(env.appEl, 'sheet-back').length, 0, 'the sheet closes on the model it applied');
 });
 
-test('the profile sheet searches the names and the summary each profile already shows', async (t) => {
+// Profiles. A session on `studio` whose Gentle Shell answers as its Desktop
+// contract says (gentle-pi, docs/desktop-rpc.md): `shell` is its store, `on` what
+// it answers instead to a method, `asked` every request made of it.
+const OPUS = 'bridge/claude-opus-5-6';
+const ASTRA = 'openai/gpt-6.3-astra';
+const SOL = 'openai/gpt-6.2-sol';
+const profileModels = [
+  { provider: 'bridge', id: 'claude-opus-5-6', name: 'Opus 5.6', api: 'x', reasoning: true },
+  { provider: 'openai', id: 'gpt-6.3-astra', name: 'Astra', api: 'openai-responses', reasoning: true },
+  { provider: 'openai', id: 'gpt-6.2-sol', name: 'Sol', api: 'openai-responses', reasoning: true },
+];
+const profileAgents = ['gentle-ai-worker', 'gentle-ai-explore', 'jd-fix-agent', 'mine'];
+const refusedWith = (code, message = code) => answer({ ok: false, error: { code, message } });
+const lostAnswer = () => answer({ error: 'the session did not answer the request' }, 502);
+const saves = (asked) => asked.filter(([method, params]) => method === 'save_profile' && params.draft.config).map(([, params]) => params);
+const asksOf = (asked, wanted) => asked.filter(([method]) => method === wanted).map(([, params]) => params);
+async function profilesPage(t, { profiles, active = 'work', workflow, binding = { kind: 'explicit', profile: 'fable', origin: 'session' }, on = {}, sessions = 1, models = () => answer({ success: true, data: { models: profileModels } }) } = {}) {
+  const shell = { active, workflow, binding, profiles: profiles ?? {
+    work: { orchestrator: { model: OPUS, thinking: 'high' }, 'gentle-ai-worker': { model: OPUS, thinking: 'high', later: { kept: 1 } }, 'jd-fix-agent': { model: SOL, thinking: 'low' }, elsewhere: { model: 'x/y' } },
+    fable: { orchestrator: { model: ASTRA, thinking: 'high', tier: 'fast' } },
+  } };
   const asked = [];
-  const env = listSheet(t, async (path, request) => {
-    if (path === 'api/desktop' && request?.method === 'POST') {
-      const { method, params } = JSON.parse(request.body);
-      asked.push([method, params]);
-      if (method === 'get_config') return answer({ data: { value: { profiles: profileSet, active: 'balanced' } } });
-      if (method === 'apply_profile') return answer({ data: { status: 'applied' } });
+  const env = page(t, [studio(Array.from({ length: sessions }, (_, i) => ({ id: `s${i + 1}`, state: 'idle', title: 'Work', cwd: '/work/x' })))], async (path, request) => {
+    if (path === 'api/command') {
+      const { command } = JSON.parse(request.body);
+      return command.type === 'get_available_models' ? models() : answer({ success: true, data: {} });
     }
-    return answer({ ok: true, success: true, data: {} });
+    if (path !== 'api/desktop') return answer({ ok: true, data: {} });
+    const { method, params } = JSON.parse(request.body);
+    asked.push([method, params]);
+    const other = await on[method]?.(params, shell);
+    if (other) return other;
+    if (method === 'get_config') return answer({ ok: true, data: { store: 'profiles', status: 'ok', value: { active: shell.active, profiles: shell.profiles, workflow: shell.workflow } } });
+    if (method === 'get_profile_binding') return answer({ ok: true, data: shell.binding });
+    if (method === 'list_agent_definitions') return answer({ ok: true, data: { agents: profileAgents.map((name) => ({ name })) } });
+    if (method === 'save_profile') {
+      if (!params.draft.config) return refusedWith('invalid_request', 'Invalid save_profile parameters');
+      shell.profiles[params.profile] = params.draft.config;
+      return answer({ ok: true, data: { profile: params.profile, status: 'saved', notes: [{ level: 'info', text: `Saved "${params.profile}".` }] } });
+    }
+    if (method === 'apply_profile') {
+      shell.binding = { kind: 'explicit', profile: params.profile, origin: 'session' };
+      return answer({ ok: true, data: { status: 'applied', notes: [] } });
+    }
+    return answer({ ok: true, data: {} });
   });
-  await settle();
-  await buttonNamed(env.root, 'Profiles').click();
-  await settle();
+  const enter = async (session = 's1') => {
+    const view = app.conversation('m', session);
+    env.leaves.push(() => view.leave());
+    env.sources.at(-1).fire('snapshot', { messages: [], state: { isStreaming: false }, questions: [] });
+    for (let i = 0; i < 6; i += 1) await settle();
+  };
+  await enter();
+  const back = () => ofClass(env.appEl, 'sheet-back')[0];
   const body = () => sheetBodyOf(env);
-  assert.equal(textOf(byTag(ofClass(env.appEl, 'sheet-back')[0], 'H2')[0]), 'Profiles');
-  assert.equal(searchField(body()).getAttribute('aria-label'), 'Search profiles');
-  assert.equal(countLine(body()), '4 profiles');
-  assert.deepEqual(shownRows(body()), ['balanced', 'deep-review', 'fast-triage', 'reviewer']);
-  await typed(body, 'rev');
-  assert.deepEqual(shownRows(body()), ['deep-review', 'reviewer']);
-  assert.equal(countLine(body()), '2 of 4 profiles · matching “rev”');
-  // What the profile sets is searched too, not only its name.
-  await typed(body, 'sonnet');
-  assert.deepEqual(shownRows(body()), ['reviewer']);
-  assert.equal(countLine(body()), '1 of 4 profiles · matching “sonnet”');
-  await typed(body, 'zzz');
-  assert.equal(noMatch(body()).hidden, false);
-  assert.equal(textOf(byTag(noMatch(body()), 'H3')[0]), 'No profile matches');
-  assert.match(textOf(byTag(noMatch(body()), 'P')[0]), /“zzz”/);
-  await buttonNamed(noMatch(body()), 'Show every profile').click();
-  assert.deepEqual(shownRows(body()).length, 4);
-  assert.equal(countLine(body()), '4 profiles');
-  // Applying one still works exactly as before, from the list the search drew.
-  await byTag(listRows(body()).find((li) => rowName(li) === 'reviewer'), 'BUTTON')[0].click();
+  const button = (name) => byTag(back(), 'BUTTON').find((b) => b.getAttribute('aria-label') === name || textOf(b) === name || textOf(byTag(b, 'B')[0] ?? b) === name || byTag(b, 'B')[0]?.childNodes[0].textContent === name);
+  const tap = async (name) => {
+    assert.ok(button(name), `a button “${name}” in: ${textOf(back())}`);
+    await button(name).click();
+    await settle();
+    await settle();
+  };
+  const open = async (...path) => {
+    await ofClass(env.root, 'cbar')[0].childNodes.find((b) => /^Profiles/.test(b.getAttribute('aria-label'))).click();
+    await settle();
+    await settle();
+    for (const name of path) await tap(name);
+  };
+  // What a row of the sheet says under its name.
+  const says = (name) => textOf(button(name) ?? listRows(body()).find((li) => rowName(li) === name)).replace(name, '').trim();
+  return { ...env, shell, asked, enter, back, body, button, tap, open, says, title: () => textOf(byTag(back(), 'H2')[0]),
+    status: () => ofClass(back(), 'told').map(textOf).join(' '), chip: () => ofClass(env.root, 'cbar')[0].childNodes.find((b) => /^Profiles/.test(b.getAttribute('aria-label'))) };
+}
+
+test('the profile chip and the list show the session’s profile, not the default, and name the machine', async (t) => {
+  const phone = await profilesPage(t);
+  assert.equal(textOf(phone.chip()), 'fable');
+  await phone.open();
+  assert.equal(phone.title(), 'Profiles on studio');
+  assert.deepEqual(shownRows(phone.body()).map((name) => name.replace(/ .*/, '')), ['fablesession', 'workdefault']);
+  assert.match(textOf(phone.body()), /In usefable/);
+  assert.match(phone.says('fablesession'), /gpt-6\.3-astra · high/);
+});
+
+test('what came of saving or applying is brought in sight, wherever the profile was read', async (t) => {
+  const phone = await profilesPage(t);
+  await phone.open('workdefault', 'Full delegation');
+  for (const act of ['Save 1 change', 'Use in this session']) {
+    phone.body().scrollTop = 900;
+    await phone.tap(act);
+    assert.equal(phone.body().scrollTop, 0, act);
+  }
+});
+
+test('beside a long list the maker chips keep their height, and a profile’s tags go under its name', () => {
+  assert.match(rule('.sheet .flt'), /flex-wrap: wrap/);
+  assert.match(rule('.sheet .flt'), /overflow: visible/, 'one that scrolls is squeezed to nothing');
+  assert.match(rule('.part .opt b'), /flex-wrap: wrap/);
+});
+
+test('a session with no profile known shows none, never the default', async (t) => {
+  for (const on of [{ get_profile_binding: () => refusedWith('unsupported_method') }, { get_profile_binding: () => answer({ ok: true, data: { kind: 'inherited', profile: null, origin: null } }) }]) {
+    await t.test('page', async (t) => {
+      const phone = await profilesPage(t, { on });
+      assert.equal(textOf(phone.chip()), 'Profile');
+    });
+  }
+});
+
+test('the list searches every word, filters by maker with counts, and shows all again when nothing matches', async (t) => {
+  const names = ['solo', ...Array.from({ length: 9 }, (_, i) => `bench-${i + 1}`), 'claude', 'claude-b'];
+  const phone = await profilesPage(t, { profiles: Object.fromEntries(names.map((name) => [name, { orchestrator: { model: name.startsWith('claude') ? OPUS : ASTRA, thinking: name === 'claude-b' ? 'low' : 'high' } }])), active: 'solo', binding: { kind: 'explicit', profile: 'claude' } });
+  await phone.open();
+  const heads = () => ofClass(phone.body(), 'shead').map((head) => [textOf(head), head.getAttribute('aria-expanded')]);
+  assert.deepEqual(heads(), [['bench9', 'false'], ['claude1', 'true']], 'more than eight start folded');
+  await phone.button('bench9').click();
+  assert.deepEqual(heads()[0], ['bench9', 'true']);
+  assert.equal(shownRows(phone.body()).length, 12);
+  await phone.button('bench9').click();
+  const field = searchField(phone.body());
+  assert.equal(field.getAttribute('aria-label'), 'Name, model or effort');
+  const type = async (text) => { field.value = text; await field.fire('input'); };
+  await type('OPUS low');
+  assert.deepEqual(shownRows(phone.body()), ['claude-b']);
+  assert.equal(countLine(phone.body()), '1 of 12 profiles');
+  await type('bench');
+  assert.equal(shownRows(phone.body()).length, 9, 'whatever is folded');
+  await type('');
+  assert.deepEqual(heads()[0], ['bench9', 'false'], 'and it stays folded');
+  assert.equal(phone.button('OpenAI 10').getAttribute('aria-pressed'), 'false');
+  await phone.button('Claude 2').click();
+  assert.equal(phone.button('Claude 2').getAttribute('aria-pressed'), 'true');
+  assert.deepEqual(shownRows(phone.body()), ['claudesession', 'claude-b']);
+  await type('nothing like it');
+  assert.equal(textOf(byTag(noMatch(phone.body()), 'H3')[0]), 'No profile matches');
+  await buttonNamed(noMatch(phone.body()), 'Show all 12').click();
+  assert.equal(searchField(phone.body()).value, '');
+  assert.equal(shownRows(phone.body()).length, 3);
+});
+
+test('a profile opens by job, and All agents saves one model for everything with what the phone doesn’t know kept', async (t) => {
+  const phone = await profilesPage(t, { workflow: { work: { orchestratorMode: 'full-delegation' } }, active: 'fable' });
+  await phone.open('work');
+  assert.equal(phone.title(), 'work');
+  assert.deepEqual(ofClass(phone.body(), 'opt').map((row) => textOf(byTag(row, 'B')[0])), ['All agents', 'Orchestrator', 'Explore', 'Build2 agents', 'Review2 agents', 'Other agents']);
+  assert.match(phone.says('All agents'), /mixed models · mixed effort/);
+  assert.match(phone.says('Build2 agents'), /claude-opus-5-6 · high.*1 agent differs from this/);
+  await phone.tap('All agents');
+  assert.equal(phone.title(), 'All agents');
+  await phone.tap('Astra');
+  await phone.tap('Back to work');
+  assert.match(phone.says('All agents'), /gpt-6\.3-astra · mixed effort/);
+  assert.equal(phone.button('Use in this session'), undefined, 'what is applied is the saved version');
+  const before = structuredClone(phone.shell.profiles.work);
+  await phone.tap('Save 7 changes');
+  const [sent, ...more] = saves(phone.asked);
+  assert.equal(more.length, 0);
+  assert.deepEqual(Object.keys(sent).sort(), ['base', 'draft', 'profile']);
+  assert.deepEqual(sent.base, { config: before, orchestratorMode: 'full-delegation', controlledEngineering: false });
+  assert.deepEqual(sent.draft, { orchestratorMode: 'full-delegation', controlledEngineering: false, config: {
+    orchestrator: { model: ASTRA, thinking: 'high' }, 'gentle-ai-worker': { model: ASTRA, thinking: 'high', later: { kept: 1 } }, 'jd-fix-agent': { model: ASTRA, thinking: 'low' }, elsewhere: { model: 'x/y' },
+    'review-refuter': { model: ASTRA }, 'review-validator': { model: ASTRA }, 'gentle-ai-explore': { model: ASTRA }, mine: { model: ASTRA },
+  } });
+  assert.equal(phone.status(), 'Saved “work”.');
+  assert.ok(phone.button('Use in this session'), 'nothing left to save');
+});
+
+test('a job sets all its agents, and one of them on its own; effort and inherit too', async (t) => {
+  const phone = await profilesPage(t);
+  await phone.open('work', 'Build2 agents', 'Opus 5.6', 'medium', 'jd-fix-agent');
+  assert.match(textOf(phone.body()), /Only this agent of Build/);
+  await phone.tap('Sol');
+  await phone.tap('inherit');
+  await phone.tap('Back to Build');
+  assert.match(phone.says('jd-fix-agent'), /gpt-6\.2-sol · inherited effort/);
+  await phone.tap('Back to work');
+  await phone.tap('Save 2 changes');
+  const [{ draft }] = saves(phone.asked);
+  assert.deepEqual([draft.config['gentle-ai-worker'].thinking, draft.config['jd-fix-agent']], ['medium', { model: SOL }]);
+});
+
+test('Fast shows only where the model offers it, says what it costs, and saves', async (t) => {
+  const phone = await profilesPage(t);
+  await phone.open('work', 'Orchestrator');
+  assert.equal(phone.button('Fast'), undefined);
+  await phone.tap('Sol');
+  assert.match(textOf(phone.button('Fast')), /uses more of your OpenAI plan/);
+  assert.equal(phone.button('Fast').getAttribute('role'), 'switch');
+  await phone.tap('Fast');
+  assert.equal(phone.button('Fast').getAttribute('aria-checked'), 'true');
+  await phone.tap('Back to work');
+  assert.match(phone.says('Orchestrator'), /gpt-6\.2-sol · high · Fast/);
+  await phone.tap('All agents');
+  assert.equal(phone.button('Fast').getAttribute('aria-checked'), 'false', 'the fix agent offers it too');
+  await phone.tap('Fast');
+  await phone.tap('Back to work');
+  await phone.tap('Save 3 changes');
+  const { config } = saves(phone.asked)[0].draft;
+  assert.deepEqual([config.orchestrator.tier, config['jd-fix-agent'].tier, config['gentle-ai-worker'].tier], ['fast', 'fast', undefined]);
+});
+
+test('who writes code and Controlled Engineering are edited too, and Discard puts back the saved version', async (t) => {
+  const phone = await profilesPage(t);
+  await phone.open('work', 'Full delegation', 'Controlled Engineering');
+  assert.equal(phone.button('Full delegation').getAttribute('aria-pressed'), 'true');
+  assert.equal(phone.button('Controlled Engineering').getAttribute('aria-checked'), 'true');
+  assert.ok(phone.button('Save 2 changes'));
+  await phone.tap('Discard');
+  assert.equal(phone.button('Organic').getAttribute('aria-pressed'), 'true');
+  assert.equal(phone.button('Save 2 changes'), undefined);
+  await phone.tap('Controlled Engineering');
+  await phone.tap('Save 1 change');
+  const [{ draft }] = saves(phone.asked);
+  assert.deepEqual([draft.orchestratorMode, draft.controlledEngineering], ['organic', true]);
+});
+
+test('unsaved edits outlive the profile, the sheet and the conversation, and say so', async (t) => {
+  const phone = await profilesPage(t, { sessions: 2 });
+  await phone.open('work', 'Full delegation', 'Back to profiles');
+  assert.match(textOf(listRows(phone.body())[1]), /^workdefaultunsaved/);
+  await phone.tap('Close');
+  assert.equal(phone.back(), undefined);
+  assert.equal(phone.chip().getAttribute('aria-label'), 'Profiles. There are unsaved changes');
+  assert.ok(hasClass(phone.chip(), 'warn'));
+  await phone.enter('s2');
+  assert.ok(hasClass(phone.chip(), 'warn'));
+  await phone.open('workdefaultunsaved');
+  assert.equal(phone.status(), 'The changes you hadn’t saved in “work” are back.');
+  assert.ok(phone.button('Save 1 change'));
+  assert.equal(saves(phone.asked).length, 0);
+  await phone.tap('Save 1 change');
+  await phone.tap('Close');
+  assert.equal(phone.chip().getAttribute('aria-label'), 'Profiles');
+});
+
+test('a profile that changed elsewhere isn’t overwritten: the edits go on top of the latest, saved only when asked', async (t) => {
+  let first = true;
+  const phone = await profilesPage(t, { on: { save_profile: (params, shell) => {
+    if (!params.draft.config || !first) return null;
+    first = false;
+    shell.profiles.work = { ...shell.profiles.work, mine: { model: SOL } };
+    return answer({ ok: true, data: { profile: 'work', status: 'stale', notes: [{ level: 'warning', text: 'changed' }] } });
+  } } });
+  await phone.open('work', 'Orchestrator', 'Astra', 'Back to work', 'Save 1 change');
+  assert.match(phone.status(), /^Not saved: “work” changed elsewhere.*save again\.$/);
+  assert.equal(saves(phone.asked).length, 1, 'never by itself');
+  assert.match(phone.says('Other agents'), /gpt-6\.2-sol/);
+  await phone.tap('Save 1 change');
+  const again = saves(phone.asked)[1];
+  assert.deepEqual([again.base.config.mine, again.base.config.orchestrator.model], [{ model: SOL }, OPUS]);
+  assert.deepEqual([again.draft.config.mine, again.draft.config.orchestrator.model], [{ model: SOL }, ASTRA]);
+});
+
+test('a save that didn’t happen, or may have, says so, keeps the edits and isn’t tried again', async (t) => {
+  for (const [reply, said, offers] of [
+    [() => answer({ ok: true, data: { status: 'not_saved', notes: [{ level: 'error', text: 'profiles.json is invalid.' }] } }), /^“work” wasn’t saved: profiles\.json is invalid\. Your changes are still here\.$/],
+    [() => refusedWith('profile_apply_busy'), /^Not saved: Gentle Shell is applying a profile right now\./],
+    [() => refusedWith('profiles_unavailable', 'Profiles owner unavailable for this session'), /^“work” wasn’t saved: Profiles owner unavailable for this session\. Your changes/],
+    [() => answer({ error: 'no session s1' }), /^“work” wasn’t saved: no session s1\./],
+    [() => answer({ error: 'save_profile takes no x' }, 400), /^“work” wasn’t saved: save_profile takes no x\./],
+    [lostAnswer, /^The answer was lost, so it isn’t known whether “work” was saved\. Your changes are still here\./, 'Read it again'],
+    [() => { throw new TypeError('offline'); }, /^The answer was lost/, 'Read it again'],
+    [() => refusedWith('internal_error'), /^The answer was lost/, 'Read it again'],
+    [() => answer({ ok: true, data: null }), /^The answer was lost/, 'Read it again'],
+  ]) {
+    await t.test('page', async (t) => {
+      const phone = await profilesPage(t, { on: { save_profile: (params) => (params.draft.config ? reply() : null) } });
+      await phone.open('work', 'Full delegation', 'Save 1 change');
+      assert.match(phone.status(), said);
+      assert.equal(saves(phone.asked).length, 1);
+      assert.equal(phone.button('Full delegation').getAttribute('aria-pressed'), 'true');
+      assert.ok(phone.button('Save 1 change'));
+      assert.equal(Boolean(phone.button('Read it again')), Boolean(offers));
+    });
+  }
+});
+
+test('after a lost answer, reading the profile again says whether it was saved', async (t) => {
+  for (const [saved, said] of [[true, /^“work” already has your changes\./], [false, /^“work” was read again and doesn’t have these changes\./]]) {
+    await t.test('page', async (t) => {
+      const phone = await profilesPage(t, { on: { save_profile: (params, shell) => {
+        if (!params.draft.config) return null;
+        if (saved) shell.profiles.work = params.draft.config;
+        return lostAnswer();
+      } } });
+      await phone.open('work', 'Orchestrator', 'Astra', 'Back to work', 'Save 1 change', 'Read it again');
+      assert.match(phone.status(), said);
+      assert.equal(Boolean(phone.button('Save 1 change')), !saved);
+      assert.equal(saves(phone.asked).length, 1);
+    });
+  }
+});
+
+test('unsaved edits of a profile deleted there are said, not dropped, until discarded', async (t) => {
+  const phone = await profilesPage(t, { on: { save_profile: (params, shell) => {
+    if (!params.draft.config) return null;
+    delete shell.profiles.work;
+    return answer({ ok: true, data: { status: 'stale', notes: [] } });
+  } } });
+  await phone.open('work', 'Full delegation', 'Save 1 change');
+  assert.equal(phone.title(), 'Profiles on studio');
+  assert.match(textOf(phone.body()), /“work” no longer exists on studio, so its unsaved changes can’t be saved\./);
+  await phone.tap('Discard');
+  assert.doesNotMatch(textOf(phone.body()), /no longer exists/);
+});
+
+test('saving the default says its confirmation is given on the computer, and never sends one', async (t) => {
+  const phone = await profilesPage(t, { on: { save_profile: (params) => (params.draft.config
+    ? answer({ ok: true, data: { status: 'saved', notes: [{ level: 'info', text: 'Saved "work". The global routing was not refreshed; Make default refreshes it.' }], confirmation: { title: 'Apply?', message: 'x', token: '9b07' } } }) : null) } });
+  await phone.open('work', 'Full delegation', 'Save 1 change');
+  assert.match(phone.status(), /^Saved “work”\. It is the default for new sessions.*make it the default again on studio: the phone can’t confirm that\.$/);
+  assert.equal(phone.button('Save 1 change'), undefined);
+  assert.ok(phone.asked.every(([, params]) => !('confirmation' in params)));
+});
+
+test('a profile is applied to the session only, and the chip follows', async (t) => {
+  const phone = await profilesPage(t);
+  await phone.open('workdefault', 'Use in this session');
+  assert.deepEqual(asksOf(phone.asked, 'apply_profile'), [{ profile: 'work', mode: 'session' }]);
+  assert.equal(phone.status(), 'Using “work” in this session on studio.');
+  assert.equal(textOf(phone.chip()), 'work');
+  assert.match(textOf(phone.body()), /On studio · In this session · Default for new sessions/);
+  assert.ok(phone.button('Apply to this session again'), 'a save doesn’t reach a session that has it');
+  for (const other of ['Make default', 'Delete', 'Export', 'Import', 'New profile', 'Rename', 'Duplicate']) assert.equal(phone.button(other), undefined);
+});
+
+test('an apply that didn’t happen, or may have, says so and isn’t tried again', async (t) => {
+  for (const [reply, said] of [
+    [() => answer({ ok: true, data: { status: 'not_applied', notes: [{ level: 'warning', text: 'No sign-in.' }] } }), '“work” wasn’t applied.No sign-in.'],
+    [() => refusedWith('profile_apply_busy'), 'Not applied: Gentle Shell is applying a profile right now.'],
+    [() => refusedWith('unknown_profile'), 'it no longer exists on studio.'],
+    [() => refusedWith('profiles_unavailable', 'no owner'), '“work” wasn’t applied: no owner'],
+    [lostAnswer, 'it isn’t known whether this session uses “work”. Nothing was tried again.'],
+  ]) {
+    await t.test('page', async (t) => {
+      const phone = await profilesPage(t, { on: { apply_profile: reply } });
+      await phone.open('workdefault', 'Use in this session');
+      assert.ok(phone.status().includes(said), `${phone.status()} says ${said}`);
+      assert.equal(asksOf(phone.asked, 'apply_profile').length, 1);
+      assert.equal(textOf(phone.chip()), 'fable');
+    });
+  }
+});
+
+test('a Gentle Shell that can’t save lists and applies, and says to update it', async (t) => {
+  const phone = await profilesPage(t, { on: { save_profile: () => refusedWith('unsupported_method') } });
+  await phone.open('workdefault');
+  assert.match(textOf(phone.body()), /Update Gentle Shell on studio to edit its profiles from the phone\./);
+  for (const edits of ['All agents', 'Full delegation', 'Controlled Engineering']) assert.equal(phone.button(edits), undefined, edits);
+  assert.match(textOf(phone.body()), /Orchestratorclaude-opus-5-6 · high/);
+  assert.match(textOf(phone.body()), /Controlled Engineering is off/);
+  await phone.tap('Use in this session');
+  assert.equal(asksOf(phone.asked, 'apply_profile').length, 1);
+  assert.equal(saves(phone.asked).length, 0, 'asking whether it can writes nothing');
+});
+
+test('when the profiles can’t be read the sheet names the machine and says why', async (t) => {
+  const phone = await profilesPage(t, { on: { get_config: () => refusedWith('config_unavailable', 'no session') } });
+  await phone.open();
+  assert.equal(textOf(phone.body()), 'studio can’t show its profiles here: no sessionRead it again');
+});
+
+test('a machine with no profiles says so', async (t) => {
+  const none = await profilesPage(t, { profiles: {} });
+  await none.open();
+  assert.match(textOf(none.body()), /^No profiles on studio yet\./);
+});
+
+test('models or agents that can’t be read leave the ones the profile has', async (t) => {
+  await t.test('agents', async (t) => {
+    const phone = await profilesPage(t, { on: { list_agent_definitions: lostAnswer } });
+    await phone.open('workdefault');
+    assert.match(textOf(phone.body()), /studio’s agents couldn’t be read/);
+    assert.match(phone.says('Other agents'), /y · inherited effort/);
+  });
+  for (const models of [lostAnswer, () => answer({ success: false, error: 'no models' })]) {
+    await t.test('models', async (t) => {
+      const phone = await profilesPage(t, { models });
+      await phone.open('workdefault', 'Orchestrator');
+      assert.match(textOf(phone.body()), /studio’s models couldn’t be read, so only the ones in this profile are listed\./);
+      assert.deepEqual(shownRows(phone.body()), ['leave untouched', 'claude-opus-5-6', 'gpt-6.2-sol', 'y']);
+      await phone.tap('gpt-6.2-sol');
+      await phone.tap('Back to work');
+      await phone.tap('Save 1 change');
+      assert.equal(saves(phone.asked)[0].draft.config.orchestrator.model, SOL);
+    });
+  }
+});
+
+// A request held until `finish`, as one still in flight; `reply` answers it then.
+const held = (reply = () => null) => {
+  let finish;
+  const until = new Promise((resolve) => { finish = resolve; });
+  return { finish, answer: async (...args) => { await until; return reply(...args); } };
+};
+const settled = async () => { for (let i = 0; i < 6; i += 1) await settle(); };
+const heldSave = (reply) => {
+  const save = held(reply);
+  return { finish: save.finish, on: { save_profile: (params, shell) => (params.draft.config ? save.answer(params, shell) : null) } };
+};
+
+test('a save that ends after the sheet was opened again shows what was saved', async (t) => {
+  let finish;
+  const held = new Promise((resolve) => { finish = resolve; });
+  const env = await profilesPage(t, { on: { save_profile: async (params) => { if (params.draft.config) await held; } } });
+  await env.open('fable', 'Controlled Engineering');
+  const saving = env.button('Save 1 change').click(); // not awaited: its answer is held
   await settle();
-  assert.deepEqual(asked.filter(([method]) => method === 'apply_profile'), [['apply_profile', { profile: 'reviewer', mode: 'session' }]]);
-  assert.match(textOf(body()), /Using “reviewer” in this session\./);
+  await env.tap('Close');
+  await env.open();
+  finish();
+  await saving;
+  await settle();
+  assert.doesNotMatch(env.says('fable'), /unsaved/, 'the list says it is saved');
+  await env.tap('fable');
+  assert.equal(env.button('Controlled Engineering').getAttribute('aria-checked'), 'true', 'the saved version, not the one read before');
+});
+
+test('a save that ends while the sheet is being read again isn’t hidden by the older read', async (t) => {
+  const save = heldSave();
+  const read = held();
+  let reads = 0;
+  const phone = await profilesPage(t, { on: { ...save.on, get_config: async (params, shell) => {
+    const { active, profiles, workflow } = structuredClone({ active: shell.active, profiles: shell.profiles, workflow: shell.workflow });
+    reads += 1;
+    if (reads === 2) await read.answer();
+    return answer({ ok: true, data: { status: 'ok', value: { active, profiles, workflow } } });
+  } } });
+  await phone.open('work', 'Orchestrator', 'Astra', 'Back to work');
+  phone.button('Save 1 change').click();
+  await settle();
+  await phone.tap('Close');
+  await phone.open();
+  save.finish();
+  await settled();
+  read.finish();
+  await settled();
+  assert.match(phone.says('workdefault'), /gpt-6\.3-astra · high/);
+});
+
+test('Discard and Save leave the focus in the sheet', async (t) => {
+  const env = await profilesPage(t);
+  const focused = () => { for (let at = document.activeElement; at; at = at.parentNode) if (at === env.back()) return true; return false; };
+  await env.open('fable', 'Controlled Engineering');
+  for (const name of ['Discard', 'Save 1 change']) {
+    if (name !== 'Discard') await env.tap('Controlled Engineering');
+    env.button(name).focus();
+    await env.tap(name);
+    assert.ok(focused(), `after ${name}`);
+  }
+});
+
+test('applying, reading again and discarding a deleted profile leave the focus on the sheet’s title', async (t) => {
+  const phone = await profilesPage(t, { on: { save_profile: (params) => (params.draft.config ? lostAnswer() : null) } });
+  const press = async (name) => {
+    phone.button(name).focus();
+    await phone.tap(name);
+    assert.equal(document.activeElement?.tagName, 'H2', `after ${name}`);
+    assert.ok(phone.back().contains(document.activeElement), `after ${name}`);
+  };
+  await phone.open('work');
+  await press('Use in this session');
+  await phone.tap('Full delegation');
+  await phone.tap('Save 1 change');
+  await press('Read it again');
+  await phone.tap('Save 1 change');
+  delete phone.shell.profiles.work;
+  await press('Read it again');
+  await press('Discard');
+});
+
+test('an effort or Fast tapped after the profile was read again changes only itself', async (t) => {
+  for (const [pick, wanted] of [
+    [['low'], { model: SOL, thinking: 'low' }],
+    [['Fast'], { model: SOL, thinking: 'high', tier: 'fast' }],
+  ]) {
+    await t.test(pick[0], async (t) => {
+      const save = heldSave((params, shell) => {
+        shell.profiles.work = { ...shell.profiles.work, 'jd-fix-agent': { model: OPUS, thinking: 'xhigh' } };
+        return answer({ ok: true, data: { status: 'stale', notes: [] } });
+      });
+      const phone = await profilesPage(t, { on: save.on });
+      await phone.open('work', 'Orchestrator', 'Sol', 'Back to work');
+      phone.button('Save 1 change').click();
+      await settle();
+      await phone.tap('Orchestrator'); // its page is drawn before the answer
+      const drawn = phone.button(pick[0]);
+      save.finish();
+      await settled();
+      await drawn.click(); // even the button drawn before it
+      await phone.tap('Back to work');
+      const config = () => saves(phone.asked).at(-1).draft.config;
+      await phone.tap(textOf(byTag(phone.back(), 'BUTTON').find((b) => /^Save /.test(textOf(b)))));
+      assert.deepEqual(config()['jd-fix-agent'], { model: OPUS, thinking: 'xhigh' }, 'what changed elsewhere stays');
+      assert.deepEqual(config().orchestrator, wanted);
+    });
+  }
+});
+
+test('a job on screen shows the profile as it was read again', async (t) => {
+  const save = heldSave((params, shell) => {
+    shell.profiles.work = { ...shell.profiles.work, 'gentle-ai-explore': { model: SOL, thinking: 'low' } };
+    return answer({ ok: true, data: { status: 'stale', notes: [] } });
+  });
+  const phone = await profilesPage(t, { on: save.on });
+  await phone.open('work', 'Full delegation');
+  phone.button('Save 1 change').click();
+  await settle();
+  await phone.tap('Explore');
+  save.finish();
+  await settled();
+  assert.equal(phone.title(), 'Explore');
+  assert.equal(phone.button('low').getAttribute('aria-pressed'), 'true');
+  assert.equal(phone.button('Sol').getAttribute('aria-pressed'), 'true');
+  await phone.tap('Back to work');
+  assert.match(phone.status(), /^Not saved: “work” changed elsewhere/, 'and what came of the save is said on the way back');
+});
+
+test('a lost save that was written is said as saved when the sheet is opened again', async (t) => {
+  const phone = await profilesPage(t, { on: { save_profile: (params, shell) => {
+    if (!params.draft.config) return null;
+    shell.profiles.work = structuredClone(params.draft.config);
+    return lostAnswer();
+  } } });
+  await phone.open('work', 'Orchestrator', 'Astra', 'Back to work', 'Save 1 change', 'Close');
+  await phone.open('workdefaultunsaved');
+  assert.equal(phone.status(), '“work” already has your changes. There is nothing left to save.');
+  assert.ok(phone.button('Use in this session'));
+});
+
+test('edits opened again go on top of what is saved now, also where only what the phone doesn’t know changed', async (t) => {
+  const phone = await profilesPage(t);
+  await phone.open('work', 'Orchestrator', 'Astra', 'Back to work', 'Close');
+  phone.shell.profiles.work = structuredClone(phone.shell.profiles.work);
+  phone.shell.profiles.work['gentle-ai-worker'].later = { kept: 2 };
+  await phone.open('workdefaultunsaved');
+  assert.equal(phone.status(), 'The changes you hadn’t saved in “work” are back.');
+  await phone.tap('Save 1 change');
+  const [{ base, draft }] = saves(phone.asked);
+  assert.deepEqual([base.config['gentle-ai-worker'].later, draft.config['gentle-ai-worker'].later], [{ kept: 2 }, { kept: 2 }]);
+  assert.equal(draft.config.orchestrator.model, ASTRA);
+});
+
+test('a store that can’t be read is no empty store: it says so, keeps the edits and offers to read it again', async (t) => {
+  let status = 'ok';
+  const store = (params, shell) => (status === 'ok' ? null : answer({ ok: true, data: { store: 'profiles', status, layers: [] } }));
+  const phone = await profilesPage(t, { on: { get_config: store, save_profile: (params) => {
+    if (!params.draft.config) return null;
+    status = 'invalid';
+    return answer({ ok: true, data: { status: 'stale', notes: [] } });
+  } } });
+  await phone.open('work', 'Full delegation', 'Save 1 change');
+  assert.equal(phone.title(), 'work');
+  assert.match(phone.status(), /the latest version couldn’t be read\. Your changes are still here\..*Gentle Shell there can’t read its profiles file \(profiles\.json\)\./);
+  assert.ok(phone.button('Save 1 change'));
+  await phone.tap('Close');
+  await phone.open();
+  assert.match(textOf(phone.body()), /^studio can’t show its profiles here: Gentle Shell there can’t read its profiles file \(profiles\.json\)\./);
+  assert.doesNotMatch(textOf(phone.body()), /no longer exists|No profiles/);
+  assert.equal(phone.button('Discard'), undefined);
+  status = 'ok';
+  phone.button('Read it again').focus();
+  await phone.tap('Read it again');
+  assert.ok(phone.back().contains(document.activeElement));
+  await phone.tap('workdefaultunsaved');
+  assert.equal(phone.button('Full delegation').getAttribute('aria-pressed'), 'true');
+  assert.ok(phone.button('Save 1 change'));
+});
+
+test('a file with no profiles yet reads as none', async (t) => {
+  const phone = await profilesPage(t, { on: { get_config: () => answer({ ok: true, data: { store: 'profiles', status: 'missing' } }) } });
+  await phone.open();
+  assert.match(textOf(phone.body()), /^No profiles on studio yet\./);
+});
+
+test('an apply that asks for a confirmation wasn’t done, and says what it asks and where to answer', async (t) => {
+  const phone = await profilesPage(t, { on: { apply_profile: () => answer({ ok: true, data: { profile: 'work', mode: 'session', status: 'confirmation_required', confirmation: { title: 'Switch accounts?', message: 'It bills another plan.\nThis session restarts.', token: '9b07' } } }) } });
+  await phone.open('workdefault', 'Use in this session');
+  assert.deepEqual(byTag(ofClass(phone.back(), 'told')[0], 'P').map(textOf), [
+    '“work” wasn’t applied: Gentle Shell asks for a confirmation the phone can’t give. Confirm it on studio.',
+    'Switch accounts?', 'It bills another plan.', 'This session restarts.']);
+  assert.equal(asksOf(phone.asked, 'apply_profile').length, 1);
+  assert.ok(phone.asked.every(([, params]) => !('confirmation' in params)));
+  assert.equal(textOf(phone.chip()), 'fable');
+});
+
+test('leaving a profile while it is applied offers no second apply, and its outcome waits', async (t) => {
+  for (const leave of [['Back to profiles'], ['Close']]) {
+    await t.test(leave[0], async (t) => {
+      const apply = held(() => answer({ ok: true, data: { status: 'not_applied', notes: [{ level: 'warning', text: 'No sign-in.' }] } }));
+      const phone = await profilesPage(t, { on: { apply_profile: apply.answer } });
+      const open = async () => (leave[0] === 'Close' ? phone.open('workdefault') : phone.tap('workdefault'));
+      await phone.open('workdefault');
+      phone.button('Use in this session').click();
+      await settle();
+      await phone.tap(leave[0]);
+      await open();
+      assert.ok(phone.button('Applying…').hasAttribute('disabled'));
+      await phone.tap(leave[0]);
+      apply.finish();
+      await settled();
+      await open();
+      assert.match(phone.status(), /“work” wasn’t applied\.No sign-in\./);
+      assert.equal(asksOf(phone.asked, 'apply_profile').length, 1);
+      await phone.tap('Back to profiles');
+      await phone.tap('workdefault');
+      assert.equal(phone.status(), '', 'said once');
+    });
+  }
+});
+
+test('an apply is of its session: another one can still use the profile, and isn’t told about it', async (t) => {
+  const apply = held();
+  const phone = await profilesPage(t, { sessions: 2, on: { apply_profile: apply.answer } });
+  await phone.open('workdefault');
+  phone.button('Use in this session').click();
+  await settle();
+  await phone.tap('Close');
+  await phone.enter('s2');
+  await phone.open('workdefault');
+  assert.equal(phone.button('Use in this session').hasAttribute('disabled'), false);
+  apply.finish();
+  await settled();
+  assert.equal(phone.status(), '');
+  assert.ok(phone.button('Use in this session'), 'this session still uses its own');
+});
+
+test('what came of saving the default waits for whoever left before it ended', async (t) => {
+  const save = heldSave(() => answer({ ok: true, data: { status: 'saved', notes: [], confirmation: { title: 'Apply?', message: 'x', token: '9b07' } } }));
+  const phone = await profilesPage(t, { on: save.on });
+  await phone.open('work', 'Full delegation');
+  phone.button('Save 1 change').click();
+  await settle();
+  await phone.tap('Back to profiles');
+  save.finish();
+  await settled();
+  await phone.tap('workdefault');
+  assert.match(phone.status(), /^Saved “work”\. It is the default for new sessions/);
+});
+
+test('a profile’s name wraps beside the sheet’s buttons, however long', () => {
+  assert.match(rule('.sheet header h2'), /min-width: 0/);
+  assert.match(rule('.sheet header h2'), /overflow-wrap: anywhere/);
+  assert.match(rule('.part .notice span'), /overflow-wrap: anywhere/, 'and so does what is said of a deleted profile');
+});
+
+// A profile whose lost save is being read again: `finish` ends that read, taken
+// before anything that is saved meanwhile.
+async function readingAgain(t) {
+  const read = held();
+  let lost = true;
+  let reads = 0;
+  const phone = await profilesPage(t, { on: {
+    save_profile: (params) => {
+      if (!params.draft.config || !lost) return null;
+      lost = false;
+      return lostAnswer();
+    },
+    get_config: async (params, shell) => {
+      const value = structuredClone({ active: shell.active, profiles: shell.profiles, workflow: shell.workflow });
+      reads += 1;
+      if (reads === 2) await read.answer();
+      return answer({ ok: true, data: { status: 'ok', value } });
+    },
+  } });
+  await phone.open('work', 'Orchestrator', 'Astra', 'Back to work', 'Save 1 change');
+  phone.button('Read it again').click();
+  await settle();
+  return { ...phone, finish: async () => { read.finish(); await settled(); } };
+}
+
+test('a profile being read again waits to be saved or discarded, also in a sheet opened meanwhile', async (t) => {
+  const phone = await readingAgain(t);
+  const waits = () => ['Discard', 'Save 1 change'].map((name) => phone.button(name).hasAttribute('disabled'));
+  assert.deepEqual(waits(), [true, true]);
+  await phone.tap('Close');
+  await phone.open('workdefaultunsaved');
+  assert.deepEqual(waits(), [true, true]);
+  await phone.finish();
+  assert.deepEqual(waits(), [false, false]);
+  await phone.tap('Save 1 change');
+  assert.equal(phone.status(), 'Saved “work”.');
+});
+
+test('a profile being read again waits to be applied when its lost save was written', async (t) => {
+  const phone = await readingAgain(t);
+  phone.shell.profiles.work = saves(phone.asked)[0].draft.config;
+  await phone.tap('Close');
+  await phone.open('workdefaultunsaved', 'Back to profiles', 'workdefault');
+  assert.ok(phone.button('Use in this session').hasAttribute('disabled'));
+  await phone.finish();
+  assert.equal(phone.button('Use in this session').hasAttribute('disabled'), false);
+});
+
+test('a read older than another profile’s save doesn’t put its old values back', async (t) => {
+  const phone = await readingAgain(t);
+  await phone.tap('Back to profiles');
+  await phone.tap('fablesession');
+  for (const name of ['Orchestrator', 'Sol', 'Back to fable', 'Save 2 changes', 'Back to profiles']) await phone.tap(name);
+  assert.match(phone.says('fablesession'), /gpt-6\.2-sol · high/);
+  await phone.finish();
+  assert.match(phone.says('fablesession'), /gpt-6\.2-sol · high/);
+});
+
+test('an apply that ends after its session was left and entered again reaches the conversation on screen', async (t) => {
+  for (const [lang, reply, other] of [
+    ['en-x-apply', () => answer({ ok: true, data: { status: 'applied', notes: [] } })],
+    ['en-x-apply-lost', lostAnswer],
+    ['en-x-apply-other', () => answer({ ok: true, data: { status: 'applied', notes: [] } }), true],
+  ]) {
+    await t.test(lang, async (t) => {
+      const apply = held();
+      const bound = { s1: 'fable', s2: 'fable' };
+      const phone = await phoneViews(t, lang, async (path, request) => {
+        if (path === 'api/command') return answer({ success: true, data: { models: [] } });
+        const { method, params, session } = JSON.parse(request?.body || '{}');
+        if (method === 'get_config') return answer({ ok: true, data: { status: 'ok', value: { active: 'fable', profiles: { fable: {}, work: {} } } } });
+        if (method === 'get_profile_binding') return answer({ ok: true, data: { profile: bound[session] } });
+        if (method === 'apply_profile') {
+          await apply.answer();
+          bound[session] = params.profile;
+          return reply();
+        }
+        return answer({ ok: true, data: {} });
+      });
+      phone.sources[0].fire('machines', [studio(['s1', 's2'].map((id) => ({ id, state: 'idle', title: id, cwd: '/work/x' })))]);
+      const enter = async (session) => {
+        phone.go(`#/s/m/${session}`);
+        phone.sources.at(-1).fire('snapshot', { messages: [], state: { isStreaming: false }, questions: [] });
+        await settled();
+      };
+      const chip = () => ofClass(phone.root, 'cbar')[0].childNodes.find((b) => /^Profiles/.test(b.getAttribute('aria-label')));
+      await enter('s1');
+      await chip().click();
+      await settled();
+      const press = async (name) => {
+        byTag(ofClass(phone.appEl, 'sheet-back')[0], 'BUTTON').find((b) => textOf(b).startsWith(name)).click();
+        await settled();
+      };
+      await press('work');
+      await press('Use in this session');
+      phone.go('#/');
+      await enter(other ? 's2' : 's1');
+      assert.equal(textOf(chip()), 'fable');
+      apply.finish();
+      await settled();
+      assert.equal(textOf(chip()), other ? 'fable' : 'work');
+    });
+  }
+});
+
+test('a profile read older than an apply doesn’t put the previous profile back on the chip', async (t) => {
+  const old = held();
+  let reads = 0;
+  let uses = 'fable';
+  const phone = await phoneViews(t, 'en-x-old-binding', async (path, request) => {
+    if (path === 'api/command') return answer({ success: true, data: { models: [] } });
+    const { method, params } = JSON.parse(request?.body || '{}');
+    if (method === 'get_config') return answer({ ok: true, data: { status: 'ok', value: { active: 'fable', profiles: { fable: {}, work: {} } } } });
+    if (method === 'get_profile_binding') {
+      const profile = uses;
+      reads += 1;
+      if (reads === 1) await old.answer(); // the snapshot's own read
+      return answer({ ok: true, data: { profile } });
+    }
+    if (method === 'apply_profile') {
+      uses = params.profile;
+      return answer({ ok: true, data: { status: 'applied', notes: [] } });
+    }
+    return answer({ ok: true, data: {} });
+  });
+  phone.sources[0].fire('machines', [studio([{ id: 's1', state: 'idle', title: 's1', cwd: '/work/x' }])]);
+  phone.go('#/s/m/s1');
+  phone.sources.at(-1).fire('snapshot', { messages: [], state: { isStreaming: false }, questions: [] });
+  await settled();
+  const chip = () => ofClass(phone.root, 'cbar')[0].childNodes.find((b) => /^Profiles/.test(b.getAttribute('aria-label')));
+  await chip().click();
+  await settled();
+  for (const name of ['work', 'Use in this session']) {
+    byTag(ofClass(phone.appEl, 'sheet-back')[0], 'BUTTON').find((b) => textOf(b).startsWith(name)).click();
+    await settled();
+  }
+  assert.equal(textOf(chip()), 'work');
+  old.finish();
+  await settled();
+  assert.equal(textOf(chip()), 'work');
+});
+
+test('a save that ends in another session of the machine clears its unsaved mark', async (t) => {
+  const save = held();
+  const phone = await phoneViews(t, 'en-x-save-other', async (path, request) => {
+    if (path === 'api/command') return answer({ success: true, data: { models: [] } });
+    const { method, params } = JSON.parse(request?.body || '{}');
+    if (method === 'get_config') return answer({ ok: true, data: { status: 'ok', value: { active: 'fable', profiles: { fable: {} } } } });
+    if (method === 'get_profile_binding') return answer({ ok: true, data: { profile: 'fable' } });
+    if (method === 'list_agent_definitions') return answer({ ok: true, data: { agents: [] } });
+    if (method === 'save_profile' && params.draft.config) {
+      await save.answer();
+      return answer({ ok: true, data: { status: 'saved', notes: [] } });
+    }
+    return answer({ ok: true, data: {} });
+  });
+  phone.sources[0].fire('machines', [studio(['s1', 's2'].map((id) => ({ id, state: 'idle', title: id, cwd: '/work/x' })))]);
+  const enter = async (session) => {
+    phone.go(`#/s/m/${session}`);
+    phone.sources.at(-1).fire('snapshot', { messages: [], state: { isStreaming: false }, questions: [] });
+    await settled();
+  };
+  const chip = () => ofClass(phone.root, 'cbar')[0].childNodes.find((b) => /^Profiles/.test(b.getAttribute('aria-label')));
+  await enter('s1');
+  const saved = chip().getAttribute('aria-label');
+  await chip().click();
+  await settled();
+  for (const name of ['fable', 'Controlled Engineering', 'Save 1 change']) {
+    byTag(ofClass(phone.appEl, 'sheet-back')[0], 'BUTTON').find((b) => textOf(b).startsWith(name)).click();
+    await settled();
+  }
+  phone.go('#/');
+  await enter('s2');
+  assert.notEqual(chip().getAttribute('aria-label'), saved, 'still to be saved');
+  save.finish();
+  await settled();
+  assert.equal(chip().getAttribute('aria-label'), saved);
+});
+
+test('while searching or with a maker chosen the groups can’t be folded, and offer no toggle', async (t) => {
+  const phone = await profilesPage(t, { profiles: Object.fromEntries(['solo', ...Array.from({ length: 9 }, (_, i) => `bench-${i + 1}`)].map((name) => [name, { orchestrator: { model: name === 'solo' ? OPUS : ASTRA } }])), active: 'solo', binding: { kind: 'explicit', profile: 'solo' } });
+  await phone.open();
+  const heads = () => ofClass(phone.body(), 'shead').map((head) => [head.tagName, textOf(head), head.getAttribute('aria-expanded')]);
+  assert.deepEqual(heads(), [['BUTTON', 'bench9', 'false']]);
+  const field = searchField(phone.body());
+  field.value = 'bench';
+  await field.fire('input');
+  assert.deepEqual(heads(), [['H3', 'bench9', null]]);
+  field.value = '';
+  await field.fire('input');
+  await phone.tap('OpenAI 9');
+  assert.deepEqual(heads(), [['H3', 'bench9', null]]);
+  await phone.tap('OpenAI 9');
+  assert.deepEqual(heads(), [['BUTTON', 'bench9', 'false']]);
 });
 
 // The stylesheet.
@@ -6113,6 +7133,48 @@ test('unlocking the phone reopens the host’s stream when it was left reconnect
   assert.equal(hosts()[0].readyState, 2);
 });
 
+// A phone that slept or changed network keeps a connection that looks open and
+// brings nothing: only the host's silence tells.
+test('an open stream whose host goes silent gives way to a new one', (t) => {
+  const { view, streams } = streamsOf(t);
+  streams()[0].fire('alive', {});
+  t.mock.timers.tick(20000);
+  streams()[0].fire('record', {});
+  t.mock.timers.tick(20000);
+  assert.equal(streams().length, 1, 'anything it says shows that it is there');
+  t.mock.timers.tick(5000);
+  assert.equal(streams().length, 2);
+  assert.equal(streams()[0].readyState, 2, 'the dead one is closed');
+  streams()[1].fire('alive', {});
+  view.leave();
+  t.mock.timers.tick(60000);
+  assert.equal(streams().length, 2);
+});
+
+// A long conversation takes its time on a slow network, and the page hears
+// nothing until all of it came.
+test('a conversation still on its way is not taken for silence', (t) => {
+  const { streams } = streamsOf(t);
+  streams()[0].fire('alive', {});
+  t.mock.timers.tick(120000);
+  assert.equal(streams().length, 1, 'cut, it would start over and never come');
+  streams()[0].fire('record', {});
+  t.mock.timers.tick(25000);
+  assert.equal(streams().length, 2);
+});
+
+test('back in the foreground, the page asks the host again though its stream looks open', async (t) => {
+  const { sources } = await phoneViews(t, 'en-x-dead');
+  const hosts = () => sources.filter((s) => s.url === 'api/events');
+  document.visibilityState = 'hidden';
+  document.fire('visibilitychange');
+  assert.equal(hosts().length, 1, 'hidden, it opens nothing');
+  document.visibilityState = 'visible';
+  document.fire('visibilitychange');
+  assert.equal(hosts().length, 2);
+  assert.equal(hosts()[0].readyState, 2);
+});
+
 test('a session left while its stream reconnects opens no other', (t) => {
   const { view, streams } = streamsOf(t);
   drop(streams()[0], 0);
@@ -6316,7 +7378,7 @@ test('motion: everything animated is switched off for reduced motion, and no dec
   assert.ok(block, 'a reduced-motion block');
   assert.match(block[1], /\*, \*::before, \*::after \{ animation: none !important; transition: none !important \}/);
   // Every keyframe in use is one of the quiet ones: no sweep, shimmer or aurora.
-  assert.deepEqual([...sheetCss.matchAll(/@keyframes (\w+)/g)].map((m) => m[1]).sort(), ['appear', 'breathe', 'fade', 'glow', 'pop', 'rise', 'spin']);
+  assert.deepEqual([...sheetCss.matchAll(/@keyframes (\w+)/g)].map((m) => m[1]).sort(), ['appear', 'breathe', 'fade', 'glow', 'pop', 'rise', 'shine', 'spin', 'travel']);
   // The sheet comes in with a short entrance; the glow is on working and waiting cards only.
   assert.match(rule('.sheet'), /animation: rise \.26s/);
   assert.match(rule('.card.working::after'), /animation: glow/);
@@ -7094,4 +8156,1831 @@ test('question cards give way when the conversation column runs short', () => {
   // scroll inside themselves instead.
   assert.match(rule('.asks'), /flex: 0 1 auto/);
   assert.match(rule('.asks'), /overflow-y: auto/);
+});
+
+// ---------------------------------------------------------------------------
+// Files attached to a message
+
+const MB = 1024 * 1024;
+const doc = (name, size = 8, type = 'application/pdf') => ({ name, type, size });
+
+// A conversation whose `save_file` is answered by `save(command, n)`; `sent` has every
+// `save_file`, `prompt` and `steer`. A file reads as its name's bytes.
+async function filesOf(t, { working = false, save = (x, n) => answer({ success: true, data: { path: `/up/${n}/${x.name}` } }), message = () => answer({ success: true }), machine } = {}) {
+  app.useTexts(botCatalog);
+  globalThis.FileReader = class { readAsDataURL(file) { this.result = `data:${file.type};base64,${btoa(file.name)}`; queueMicrotask(() => this.onload()); } };
+  t.after(() => { delete globalThis.FileReader; });
+  const entry = { id: 's1', state: working ? 'working' : 'idle', title: 'Work', cwd: '/work/x' };
+  const env = conversationOf(t, entry, machine?.(entry));
+  env.stream.fire('snapshot', { messages: [], state: { isStreaming: working }, questions: [] });
+  await settle();
+  const sent = [];
+  let saves = 0;
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    const { command } = JSON.parse(options.body);
+    if (path !== 'api/command' || !['save_file', 'prompt', 'steer'].includes(command.type)) return answer({ success: true, data: {} });
+    sent.push(command);
+    return command.type === 'save_file' ? save(command, ++saves) : message(command);
+  });
+  const composer = classed(env.root, 'composer')[0];
+  const field = byTag(composer, 'TEXTAREA')[0];
+  const picker = byTag(env.root, 'INPUT').find((n) => n.getAttribute('type') === 'file');
+  return {
+    ...env, sent, field, picker,
+    act: classed(env.root, 'act')[0],
+    attach: async (...files) => {
+      for (const fn of picker.listeners.change) fn({ target: { files, value: '' } });
+      await settle();
+    },
+    submit: async (text = field.value) => {
+      field.value = text;
+      await composer.fire('submit');
+      await settle();
+    },
+    attached: () => byTag(classed(env.root, 'thumbs')[0], 'LI').map(textOf),
+    error: () => textOf(classed(composer, 'err')[0]),
+  };
+}
+const saveOf = (name) => ({ type: 'save_file', name, data: btoa(name) });
+
+test('any file is attached with its name, size and a remove button, and an image still travels as one', async (t) => {
+  const { root, picker, attach, attached, submit, act, sent } = await filesOf(t, { working: true });
+  assert.equal(picker.getAttribute('accept'), null, 'the clip takes any file');
+  assert.equal(act.getAttribute('aria-label'), 'Stop the agent');
+  // iOS and Android give many files no type, and some no name.
+  await attach(doc('report.pdf', 1536), doc('data', 12, ''), doc('', 3 * MB, ''), { name: 'shot.png', type: 'image/png', size: 8 });
+  assert.deepEqual(attached(), ['', 'report.pdf1.5 KB', 'data12 B', 'file3.0 MB']);
+  assert.equal(act.getAttribute('aria-label'), 'Send to the running agent', 'a file is something to send');
+  await buttonNamed(root, 'Remove file').click();
+  await submit('look');
+  assert.deepEqual(sent, [
+    saveOf('report.pdf'),
+    saveOf('data'),
+    { type: 'steer', message: 'look\n\nAttached files:\n- /up/1/report.pdf\n- /up/2/data', images: [pic('image/png', btoa('shot.png'))] },
+  ]);
+  assert.deepEqual(attached(), []);
+  assert.equal(act.getAttribute('aria-label'), 'Stop the agent');
+});
+
+test('pasted files are attached, and the text copied with one still pastes', async (t) => {
+  const { field, attached } = await filesOf(t);
+  const paste = async (text) => {
+    let kept = true;
+    await Promise.all(field.listeners.paste.map((fn) => fn({
+      clipboardData: { items: [{ kind: 'string', type: 'text/plain' }, { kind: 'file', type: '', getAsFile: () => doc('notes.zip') }], getData: () => text },
+      preventDefault() { kept = false; },
+    })));
+    await settle();
+    return kept;
+  };
+  assert.equal(await paste(''), false);
+  assert.equal(await paste('its text'), true);
+  assert.deepEqual(attached(), ['notes.zip8 B', 'notes.zip8 B']);
+});
+
+// What was copied on the phone: each item's types; `refused` when it isn't let read.
+function copied(t, ...items) {
+  const read = async () => {
+    if (items[0] === 'refused') throw new DOMException('no', 'NotAllowedError');
+    return items.map((types) => ({ types, getType: async (type) => ({ name: '', type, size: 8 }) }));
+  };
+  Object.defineProperty(globalThis.navigator, 'clipboard', { configurable: true, value: { read } });
+  const { navigator } = globalThis; // a page may come with its own
+  t.after(() => { delete navigator.clipboard; });
+  return (...others) => { items = others; };
+}
+
+test('a copied image is pasted by its button, and what can’t be is said', async (t) => {
+  const copy = copied(t, ['text/html', 'image/png']);
+  const { root, attached, error, submit, sent } = await filesOf(t);
+  const press = async () => {
+    await buttonNamed(root, 'Paste a copied image').click();
+    await settle();
+  };
+  await press();
+  assert.equal(attached().length, 1);
+  await submit('look');
+  assert.deepEqual(sent, [{ type: 'prompt', message: 'look', images: [pic('image/png', btoa(''))] }]);
+  copy(['text/plain']);
+  await press();
+  assert.match(error(), /no copied image/);
+  copy('refused');
+  await press();
+  assert.match(error(), /didn’t let/);
+  assert.equal(attached().length, 0);
+});
+
+test('where the browser can’t read what was copied there is no paste button', async (t) => {
+  const { root } = await filesOf(t);
+  assert.equal(buttonNamed(root, 'Paste a copied image'), undefined);
+});
+
+test('a message takes up to 15 MB of files: one past it is refused by name and the others stay', async (t) => {
+  const { attach, attached, error } = await filesOf(t);
+  await attach(doc('a.mov', 10 * MB), doc('b.mov', 5 * MB + 1), doc('c.mov', 5 * MB), { name: 'big.gif', type: 'image/gif', size: MB });
+  assert.deepEqual(attached(), ['', 'a.mov10.0 MB', 'c.mov5.0 MB']);
+  assert.match(error(), /b\.mov.*15 MB/);
+  assert.doesNotMatch(error(), /[ac]\.mov/);
+});
+
+test('files alone make a message of their block, and a command with a file is a message', async (t) => {
+  const { attach, submit, sent } = await filesOf(t);
+  await attach(doc('a.pdf'));
+  await submit('');
+  await attach(doc('b.pdf'));
+  await submit('/reload');
+  assert.deepEqual(sent.filter((x) => x.type !== 'save_file'), [
+    { type: 'prompt', message: 'Attached files:\n- /up/1/a.pdf' },
+    { type: 'prompt', message: '/reload\n\nAttached files:\n- /up/2/b.pdf' },
+  ]);
+});
+
+test('files added to a queued message being edited join the ones it names', async (t) => {
+  const { attach, submit, sent } = await filesOf(t);
+  await attach(doc('b.pdf'));
+  await submit('read\n\nAttached files:\n- C:\\up\\a.pdf');
+  assert.equal(sent.at(-1).message, 'read\n\nAttached files:\n- C:\\up\\a.pdf\n- /up/1/b.pdf');
+});
+
+test('queued messages with files joined with others or a draft keep one block, at the end', async (t) => {
+  const block = (...paths) => `Attached files:\n${paths.map((path) => `- ${path}`).join('\n')}`;
+  const queue = [`one\n\n${block('/up/a.pdf')}`, block('/up/b.pdf')];
+  const { root, stream, sent, field } = await queuedOf(t, { steering: queue }, (x) => (x.type === 'clear_queue' ? taken(queue) : answer({})));
+  field.value = 'my draft';
+  await buttonNamed(root, 'Edit queued message: one').click();
+  await settle();
+  assert.equal(field.value, `one\n\nmy draft\n\n${block('/up/a.pdf')}`);
+  stream.fire('record', { type: 'queue_update', steering: queue, followUp: [] });
+  await settle();
+  await buttonNamed(root, 'Send now').click();
+  await settle();
+  assert.deepEqual(sent.at(-1), { type: 'prompt', message: `one\n\n${block('/up/a.pdf', '/up/b.pdf')}` });
+});
+
+test('a failed send keeps the text and the files, and the next one saves only what is missing', async (t) => {
+  let broken = 'save';
+  const { attach, submit, attached, field, error, sent } = await filesOf(t, {
+    save: (x) => (broken === 'save' && x.name === 'b.pdf' ? answer({ success: false, error: 'the disk is full' }) : answer({ success: true, data: { path: `/up/${x.name}` } })),
+    message: () => (broken === 'send' ? refusal('the agent said no') : answer({ success: true })),
+  });
+  await attach(doc('a.pdf'), doc('b.pdf'));
+  const names = () => sent.splice(0).map((x) => x.name || x.type);
+  await submit('look');
+  assert.deepEqual(names(), ['a.pdf', 'b.pdf']);
+  assert.equal(error(), 'the disk is full');
+  broken = 'send';
+  await submit();
+  assert.deepEqual(names(), ['b.pdf', 'prompt']);
+  assert.equal(error(), 'the agent said no');
+  assert.equal(field.value, 'look');
+  assert.deepEqual(attached(), ['a.pdf8 B', 'b.pdf8 B']);
+  broken = '';
+  await submit();
+  assert.deepEqual(sent, [{ type: 'prompt', message: 'look\n\nAttached files:\n- /up/a.pdf\n- /up/b.pdf' }]);
+  assert.deepEqual([field.value, error(), attached()], ['', '', []]);
+});
+
+test('files attached while a send is on its way stay for the next message, with a 15 MB of their own', async (t) => {
+  const waiting = [];
+  const { attach, submit, attached, error, sent, stream } = await filesOf(t, {
+    working: true,
+    save: (x) => new Promise((resolve) => { waiting.push(() => resolve(answer({ success: true, data: { path: `/up/${x.name}` } }))); }),
+  });
+  await attach(doc('a.mov', 10 * MB));
+  const sending = submit('one');
+  await settle();
+  await attach(doc('b.mov', 10 * MB));
+  assert.equal(error(), '');
+  // The turn ended meanwhile: a steer would wait for one that isn't running.
+  stream.fire('record', { type: 'agent_end', messages: [] });
+  waiting.shift()();
+  await sending;
+  await settle();
+  assert.deepEqual(sent.at(-1), { type: 'prompt', message: 'one\n\nAttached files:\n- /up/a.mov' });
+  assert.deepEqual(attached(), ['b.mov10.0 MB']);
+});
+
+test('leaving the screen while its files are saved still sends the message, steering a turn that runs', async (t) => {
+  let saved;
+  const { attach, submit, sent, view } = await filesOf(t, {
+    working: true,
+    machine: (entry) => studio([{ ...entry, state: 'idle' }]),
+    save: (x) => new Promise((resolve) => { saved = () => resolve(answer({ success: true, data: { path: `/up/${x.name}` } })); }),
+  });
+  await attach(doc('a.mov'));
+  const sending = submit('one');
+  await settle();
+  view.leave();
+  saved();
+  await sending;
+  // Nobody tells a page that left whether a turn runs: Pi decides.
+  assert.deepEqual(sent.at(-1), { type: 'prompt', streamingBehavior: 'steer', message: 'one\n\nAttached files:\n- /up/a.mov' });
+});
+
+test('a file removed while the message is on its way is not in it, and those left say they are being sent', async (t) => {
+  const waiting = [];
+  const { root, attach, submit, attached, sent } = await filesOf(t, {
+    save: (x) => new Promise((resolve) => { waiting.push(() => resolve(answer({ success: true, data: { path: `/up/${x.name}` } }))); }),
+  });
+  await attach(doc('a.pdf'), doc('b.pdf'), doc('c.pdf'));
+  const sending = submit('look');
+  await settle();
+  assert.deepEqual(attached(), ['a.pdfSending…', 'b.pdfSending…', 'c.pdfSending…']);
+  await buttonNamed(root, 'Remove a.pdf').click();
+  await buttonNamed(root, 'Remove b.pdf').click();
+  waiting.shift()();
+  await settle();
+  waiting.shift()();
+  await sending;
+  await settle();
+  assert.deepEqual(sent.map((x) => x.name || x.message), ['a.pdf', 'c.pdf', 'look\n\nAttached files:\n- /up/c.pdf']);
+});
+
+test('a file removed while it was being saved does not stop the message when that fails', async (t) => {
+  let fail;
+  const { root, attach, submit, sent, error } = await filesOf(t, { save: () => new Promise((resolve) => { fail = () => resolve(refusal('the disk is full')); }) });
+  await attach(doc('a.pdf'));
+  const sending = submit('look');
+  await settle();
+  await buttonNamed(root, 'Remove a.pdf').click();
+  fail();
+  await sending;
+  await settle();
+  assert.deepEqual(sent.at(-1), { type: 'prompt', message: 'look' });
+  assert.equal(error(), '');
+});
+
+test('a message refused after leaving waits for the next visit with the files it had saved', async (t) => {
+  let refuse;
+  const { root, view, attach, submit } = await filesOf(t, { message: () => new Promise((resolve) => { refuse = () => resolve(refusal('no')); }) });
+  await attach(doc('a.pdf'));
+  const sending = submit('look');
+  await settle();
+  view.leave();
+  refuse();
+  await sending;
+  await settle();
+  const visit = app.conversation('m', 's1');
+  const { value } = byTag(classed(root, 'composer')[0], 'TEXTAREA')[0];
+  visit.leave();
+  assert.equal(value, 'look\n\nAttached files:\n- /up/1/a.pdf');
+});
+
+test('files already saved wait with the text when a send fails after leaving, without one removed', async (t) => {
+  let fail;
+  const { root, view, attach, submit } = await filesOf(t, {
+    save: (x) => (x.name === 'c.pdf' ? new Promise((resolve) => { fail = () => resolve(refusal('no')); }) : answer({ success: true, data: { path: `/up/${x.name}` } })),
+  });
+  await attach(doc('a.pdf'), doc('b.pdf'), doc('c.pdf'));
+  const sending = submit('look');
+  await settle();
+  await buttonNamed(root, 'Remove a.pdf').click();
+  view.leave();
+  assert.equal(app.state.unsent.size, 0, 'on its way');
+  fail();
+  await sending;
+  await settle();
+  assert.deepEqual(app.state.unsent.get('m\ns1'), ['look\n\nAttached files:\n- /up/b.pdf']);
+});
+
+test('files saved for a message that was refused wait with its text when the screen is left later', async (t) => {
+  const { root, view, attach, submit } = await filesOf(t, { message: () => refusal('no') });
+  await attach(doc('a.pdf'));
+  await submit('look');
+  view.leave();
+  const visit = app.conversation('m', 's1');
+  const { value } = byTag(classed(root, 'composer')[0], 'TEXTAREA')[0];
+  visit.leave();
+  assert.equal(value, 'look\n\nAttached files:\n- /up/1/a.pdf');
+});
+
+test('a message left with nothing once its files are removed is not sent', async (t) => {
+  let saved;
+  const { root, attach, submit, sent } = await filesOf(t, { save: () => new Promise((resolve) => { saved = () => resolve(answer({ success: true, data: { path: '/up/a' } })); }) });
+  await attach(doc('a.pdf'));
+  const sending = submit('');
+  await settle();
+  await buttonNamed(root, 'Remove a.pdf').click();
+  saved();
+  await sending;
+  await settle();
+  assert.deepEqual(sent.map((x) => x.type), ['save_file']);
+});
+
+test('attaching more while a send fails keeps the reason it failed', async (t) => {
+  let fail;
+  const { attach, submit, error } = await filesOf(t, { save: () => new Promise((resolve) => { fail = () => resolve(refusal('the disk is full')); }) });
+  await attach(doc('a.pdf'));
+  const sending = submit('look');
+  await settle();
+  let read;
+  globalThis.FileReader = class { readAsDataURL() { this.result = 'data:image/png;base64,AA=='; read = () => this.onload(); } };
+  await attach({ name: 'p.png', type: 'image/png', size: 8 });
+  fail();
+  await sending;
+  await settle();
+  read();
+  await settle();
+  assert.equal(error(), 'the disk is full');
+});
+
+test('the files of a send that failed and those added meanwhile are not sent together past 15 MB', async (t) => {
+  let fail;
+  const { attach, submit, attached, error, sent } = await filesOf(t, { save: () => new Promise((resolve) => { fail = () => resolve(refusal('no')); }) });
+  await attach(doc('a.mov', 10 * MB));
+  const sending = submit('one');
+  await settle();
+  await attach(doc('b.mov', 10 * MB));
+  fail();
+  await sending;
+  await settle();
+  sent.length = 0;
+  await submit();
+  assert.deepEqual(sent, []);
+  assert.match(error(), /b\.mov.*15 MB/);
+  assert.equal(attached().length, 2);
+});
+
+test('a machine whose server is too old to take files says to update it', async (t) => {
+  const { attach, submit, attached, error, field } = await filesOf(t, { save: () => answer({ type: 'response', success: false, error: 'Unknown command: save_file' }) });
+  await attach(doc('a.pdf'));
+  await submit('look');
+  assert.match(error(), /Update .*server/);
+  assert.doesNotMatch(error(), /Unknown command/);
+  assert.deepEqual([field.value, attached()], ['look', ['a.pdf8 B']]);
+});
+
+test('a sent message shows its text and the names of its files, each with its whole path', async (t) => {
+  const env = await filesOf(t);
+  const { root, stream } = env;
+  const note = '[Image: original 4000x3000, displayed at 2000x1500. Multiply coordinates by 2.00 to map to original image.]';
+  const block = 'Attached files:\n- /up/s1/a b.pdf\n- C:\\up\\s1\\c.txt\n- src/main.rs';
+  const shown = async (content) => {
+    stream.fire('snapshot', { messages: [{ role: 'user', content }], state: { isStreaming: false }, questions: [] });
+    await settle();
+    const prompt = classed(root, 'prompt-body')[0];
+    return [prompt.children[0].textContent, classed(prompt, 'sent-file').map(textOf)];
+  };
+  const names = ['a b.pdf', 'c.txt', 'main.rs'];
+  assert.deepEqual(await shown(`look\n\n${block}`), ['look', names]);
+  assert.deepEqual(await shown(block), ['', names]);
+  assert.deepEqual(await shown([{ type: 'text', text: `look\n\n${block}\n${note}` }, pic()]), ['look', names]);
+  // Only a block of its own, at the end, is one.
+  for (const text of ['look\nAttached files:\n- a', 'Attached files:\n- a\n\nand then', 'Attached files:', `look\n${note}`]) {
+    assert.deepEqual(await shown(text), [text, []]);
+  }
+  await shown(block);
+  const second = classed(root, 'sent-file')[1];
+  assert.equal(second.getAttribute('title'), 'C:\\up\\s1\\c.txt');
+  await second.click();
+  assert.match(textOf(sheetBodyOf(env)), /C:\\up\\s1\\c\.txt/);
+});
+
+test('a queued message of files alone is listed by their names', async (t) => {
+  const { rows } = await queuedOf(t, { steering: ['Attached files:\n- /up/a.pdf\n- /up/b.pdf'] });
+  assert.deepEqual(rows(), ['a.pdf, b.pdfEdit']);
+});
+
+// The Command center. The host says each session's state, number and names,
+// and each machine's cards and folds (`center`): these say them by hand.
+const asks = (id, number, question, extra = {}) => ({ id, state: 'waiting', title: `Talk ${id}`, cwd: `/w/${id}`,
+  question: question && { method: 'select', title: `Which for ${id}?`, options: ['Red', 'Blue'], asked: Date.now() - 300000, here: true, ...question },
+  center: { state: 'needs_you', project: `proj-${id}`, number }, ...extra });
+const doing = (id, state, extra = {}) => ({ id, state: 'idle', title: `Talk ${id}`, cwd: `/w/${id}`, center: { state, project: `proj-${id}` }, ...extra });
+const boxed = (sessions, extra = {}) => studio(sessions, { sessionsKnown: true, ...extra, center: { place: 0, name: extra.name || 'studio',
+  cards: sessions.filter((x) => !['idle', 'asleep', 'unknown'].includes(x.center.state)).map((x) => x.id),
+  folded: ['idle', 'asleep', 'unknown'].map((state) => ({ state, sessions: sessions.filter((x) => x.center.state === state).map((x) => x.id) }))
+    .filter((group) => group.sessions.length), ...extra.center } });
+
+function centerOf(t, machines, route) {
+  const posts = [];
+  const reads = []; // the sessions whose details were asked for
+  const details = {};
+  const env = page(t, machines, async (path, options) => {
+    if (path === 'api/workspaces') return answer({ workspaces: [] });
+    if (path.startsWith('api/session-details?')) {
+      const { searchParams } = new URL(path, 'https://phone.invalid/');
+      const asked = [searchParams.get('session'), searchParams.get('subagent')].filter(Boolean).join('/');
+      reads.push(asked);
+      return answer(details[asked] ?? {});
+    }
+    const body = JSON.parse(options.body);
+    posts.push([path, body]);
+    return (await route?.(path, body)) ?? answer({ ok: true, success: true, session: 'fresh' });
+  });
+  t.mock.method(globalThis, 'setInterval', () => 0);
+  const view = app.center();
+  env.leaves.push(() => view.leave());
+  const [main] = byTag(env.root, 'MAIN');
+  let at = 0;
+  const down = (after = 1000) => { at += after; return main.fire('pointerdown', { timeStamp: at }); };
+  return { ...env, view, posts, reads, details, down,
+    feed(...list) { app.state.machines = list; view.machines(); },
+    async tap(name, after) {
+      const button = typeof name === 'string' ? buttonNamed(env.root, name) : name;
+      assert.ok(button, `${name} is there`);
+      await down(after);
+      if (!button.disabled) await button.click();
+      await settled();
+    },
+    async write(text) {
+      const [field] = byTag(env.root, 'TEXTAREA');
+      field.value = text;
+      await field.fire('input');
+    },
+    field: () => byTag(env.root, 'TEXTAREA')[0],
+    queue: () => classed(env.root, 'center-ask'),
+    row: (id) => classed(env.root, 'center-row').find((row) => row.dataset?.key === `row-m\n${id}` || row.getAttribute('data-key') === `row-m\n${id}`),
+    panel: () => classed(env.root, 'center-panel')[0],
+    said: () => textOf(classed(env.root, 'center-note')[0]),
+  };
+}
+const answersOf = (posts) => posts.filter(([path]) => path === 'api/answer').map(([, body]) => body);
+
+test('Command center: who needs you is listed in the host’s order, answered there, and the next one follows', async (t) => {
+  const c = centerOf(t, [boxed([asks('b', 2, { id: 'qb' }), doing('w', 'working'), asks('a', 1, { id: 'qa' })])]);
+  assert.match(textOf(c.root), /2 for you/);
+  assert.equal(classed(byTag(c.root, 'NAV')[0], 'ct')[0].textContent, '2', 'the tab counts them');
+  assert.deepEqual(c.queue().map((row) => row.textContent.includes('Which for a?')), [true, false]);
+  for (const text of ['Talk a', 'proj-a', 'studio', '5m']) assert.ok(c.queue()[0].textContent.includes(text), text);
+  await c.tap(c.queue()[0]);
+  assert.match(textOf(c.panel()), /Which for a\?/);
+  await c.tap('Blue');
+  assert.deepEqual(c.posts, [['api/answer', { machine: 'm', session: 'a', id: 'qa', value: 'Blue' }]]);
+  c.feed(boxed([asks('b', 1, { id: 'qb' }), doing('w', 'working'), doing('a', 'working')]));
+  assert.match(textOf(c.panel()), /Which for b\?/, 'the next one opens');
+  await c.tap('Red');
+  c.feed(boxed([doing('b', 'working'), doing('w', 'working'), doing('a', 'working')]));
+  assert.equal(c.panel().hidden, true);
+  assert.match(textOf(c.root), /Nobody needs you/);
+});
+
+test('Command center: a press answers only the question on screen when it began, never as the next tap of a series', async (t) => {
+  const c = centerOf(t, [boxed([asks('a', 1, { id: 'q1' })])]);
+  await c.tap(c.queue()[0]);
+  await c.down();
+  c.feed(boxed([asks('a', 1, { id: 'q2' })]));
+  await buttonNamed(c.root, 'Red').click();
+  await settled();
+  assert.deepEqual(c.posts, [], 'it began on q1');
+  await c.tap('Red', 200);
+  assert.deepEqual(c.posts, [], 'the second tap of a series');
+  await c.tap('Red');
+  assert.deepEqual(answersOf(c.posts).map(({ id }) => id), ['q2']);
+});
+
+test('Command center: writing between two quick taps ends their series', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working')])]);
+  await c.tap(c.row('w'));
+  await c.write('go on');
+  await c.tap('Send', 200);
+  assert.deepEqual(c.posts.map(([path]) => path), ['api/command']);
+});
+
+test('Command center: a held key answers once', async (t) => {
+  const c = centerOf(t, [boxed([asks('a', 1, { id: 'q1' })])]);
+  await c.tap(c.queue()[0]);
+  const [main] = byTag(c.root, 'MAIN');
+  await main.fire('keydown', { key: 'Enter', timeStamp: 1 });
+  await buttonNamed(c.root, 'Red').click();
+  await settled();
+  c.feed(boxed([asks('a', 1, { id: 'q2' })]));
+  await main.fire('keydown', { key: 'Enter', repeat: true, timeStamp: 2 });
+  await buttonNamed(c.root, 'Red').click();
+  await settled();
+  assert.deepEqual(answersOf(c.posts).map(({ id }) => id), ['q1']);
+});
+
+const OWN = 'Type something.';
+test('Command center: own words go through the option that asks for them, and only to the field it opens', async (t) => {
+  const list = { id: 'q1', options: ['Red', OWN], own: OWN };
+  const c = centerOf(t, [boxed([asks('a', 1, list), asks('b', 2, { id: 'qb' })])]);
+  await c.tap(c.queue()[0]);
+  assert.equal(buttonNamed(c.root, OWN), undefined, 'the input stands for it');
+  await c.write('Green, please');
+  await c.tap('Answer');
+  assert.deepEqual(answersOf(c.posts).map(({ value }) => value), [OWN]);
+  c.feed(boxed([doing('a', 'working'), asks('b', 1, { id: 'qb' })]));
+  assert.match(textOf(c.panel()), /Talk a/, 'it waits there');
+  c.feed(boxed([asks('b', 1, { id: 'qb' }), asks('a', 2, { id: 'q2', method: 'input', title: 'Which for a?', options: undefined })]));
+  await settled();
+  assert.deepEqual(answersOf(c.posts).at(-1), { machine: 'm', session: 'a', id: 'q2', value: 'Green, please' });
+  assert.equal(c.field().value, '');
+});
+
+test('Command center: own words nobody asks for stay written', async (t) => {
+  const list = { id: 'q1', options: ['Red', OWN], own: OWN };
+  const c = centerOf(t, [boxed([asks('a', 1, list)])]);
+  await c.tap(c.queue()[0]);
+  await c.write('Green');
+  await c.tap('Answer');
+  c.feed(boxed([asks('a', 1, { id: 'q9', title: 'Something else?' })]));
+  await settled();
+  assert.equal(answersOf(c.posts).length, 1);
+  assert.equal(c.field().value, 'Green');
+  assert.match(c.said(), /weren’t sent/);
+});
+
+test('Command center: a refused answer says why and closes nothing', async (t) => {
+  const c = centerOf(t, [boxed([asks('a', 1, { id: 'q1', method: 'input', options: undefined })])],
+    () => answer({ error: 'that question was already answered, or it expired' }));
+  await c.tap(c.queue()[0]);
+  await c.write('Mine');
+  await c.tap('Answer');
+  assert.match(textOf(c.panel()), /already answered, or it expired/);
+  assert.equal(c.field().value, 'Mine');
+});
+
+test('Command center: what can’t be answered whole there, or an older server doesn’t say, is offered as Open session', async (t) => {
+  const c = centerOf(t, [boxed([asks('a', 1, { id: 'q1', options: ['[ ] Red', 'Done'], here: false }), asks('old', 2, null)])]);
+  for (const [at, says] of [[0, /Which for a\?/], [1, /doesn’t say what it asks/]]) {
+    await c.tap(c.queue()[at]);
+    assert.match(textOf(c.panel()), says);
+    assert.equal(buttonNamed(c.root, 'Done'), undefined);
+    await c.write('words');
+    await c.tap('Send');
+    assert.ok(byTag(c.panel(), 'A').some((a) => textOf(a) === 'Open session' && a.getAttribute('href').startsWith('#/s/m/')));
+  }
+  assert.deepEqual(c.posts, []);
+});
+
+// A list that takes several, as the host says it: what is `on`, then what ends it.
+const KEEP = ['Text', 'Files', 'Links'];
+const several = (id, on, extra = {}) => ({ id, title: 'Keep: What?', own: OWN,
+  options: [...KEEP.map((label) => `[${on.includes(label) ? 'x' : ' '}] ${label}`), 'Done', OWN],
+  marks: [...KEEP.map((label) => ({ on: on.includes(label), label })), null, null], ...extra });
+const boxes = (c) => all(c.panel()).filter((n) => n.getAttribute?.('role') === 'checkbox').map((n) => [textOf(n), n.getAttribute('aria-checked')]);
+const box = (c, label) => all(c.panel()).find((n) => n.getAttribute?.('role') === 'checkbox' && textOf(n) === label);
+
+test('Command center: several options are marked there and go once, with what ends the list', async (t) => {
+  const c = centerOf(t, [boxed([asks('a', 1, several('r1', ['Text']))])]);
+  await c.tap(c.queue()[0]);
+  assert.deepEqual(boxes(c), [['Text', 'true'], ['Files', 'false'], ['Links', 'false']]);
+  // As fast as they are tapped, once the panel is open.
+  for (const [label, after] of [['Text', 1000], ['Files', 100], ['Links', 100]]) await c.tap(box(c, label), after);
+  assert.deepEqual(boxes(c).map(([, on]) => on), ['false', 'true', 'true']);
+  assert.deepEqual(c.posts, [], 'nothing goes until it is sent');
+  await c.tap('Done', 100);
+  // One round at a time: unmarked first, as all of them marked would end it.
+  assert.deepEqual(answersOf(c.posts), [{ machine: 'm', session: 'a', id: 'r1', value: '[x] Text' }]);
+  await c.tap('Done');
+  await c.tap(box(c, 'Links'));
+  c.feed(boxed([asks('a', 1, several('r1', ['Text']))]));
+  c.feed(boxed([doing('a', 'working')]));
+  await settled();
+  assert.equal(c.posts.length, 1, 'neither a press nor the same list sends anything more');
+  c.feed(boxed([asks('a', 1, several('r2', []))]));
+  await settled();
+  c.feed(boxed([asks('a', 1, several('r3', ['Files']))]));
+  await settled();
+  c.feed(boxed([asks('a', 1, several('r4', ['Files', 'Links']))]));
+  await settled();
+  assert.deepEqual(answersOf(c.posts).map(({ id, value }) => [id, value]),
+    [['r1', '[x] Text'], ['r2', '[ ] Files'], ['r3', '[ ] Links'], ['r4', 'Done']]);
+  // The next question of the same call is answered there too.
+  c.feed(boxed([asks('a', 1, { id: 'next' })]));
+  await c.tap('Red');
+  assert.deepEqual(answersOf(c.posts).slice(4), [{ machine: 'm', session: 'a', id: 'next', value: 'Red' }]);
+});
+
+test('Command center: the rest of a list isn’t sent to one that changed, nor after a refusal', async (t) => {
+  let refuse = false;
+  const c = centerOf(t, [boxed([asks('a', 1, several('r1', []))])], () => (refuse ? answer({ error: 'that question was already answered, or it expired' }) : null));
+  await c.tap(c.queue()[0]);
+  await c.tap(box(c, 'Files'));
+  await c.tap('Done');
+  c.feed(boxed([asks('a', 1, several('r2', ['Links']))]));
+  await settled();
+  assert.deepEqual(answersOf(c.posts).map(({ id }) => id), ['r1'], 'someone else marked another');
+  assert.deepEqual(boxes(c).map(([, on]) => on), ['false', 'false', 'true']);
+  refuse = true;
+  await c.tap(box(c, 'Files'));
+  await c.tap('Done');
+  assert.match(textOf(c.panel()), /already answered, or it expired/);
+  c.feed(boxed([asks('a', 1, several('r3', ['Files', 'Links']))]));
+  await settled();
+  assert.deepEqual(answersOf(c.posts).map(({ id }) => id), ['r1', 'r2']);
+});
+
+test('Command center: own words go with what is marked', async (t) => {
+  const c = centerOf(t, [boxed([asks('a', 1, several('r1', []))])]);
+  await c.tap(c.queue()[0]);
+  await c.tap(box(c, 'Files'));
+  await c.write('and the logs');
+  await c.tap('Answer');
+  c.feed(boxed([asks('a', 1, several('r2', ['Files']))]));
+  await settled();
+  c.feed(boxed([asks('a', 1, { id: 'w', method: 'input', title: 'Keep: What?', options: undefined })]));
+  await settled();
+  assert.deepEqual(answersOf(c.posts).map(({ id, value }) => [id, value]), [['r1', '[ ] Files'], ['r2', OWN], ['w', 'and the logs']]);
+  assert.equal(c.field().value, '');
+});
+
+{
+  const long = 'Read this before the review runs. '.repeat(60).trim();
+  const cut = { options: undefined, cut: true, here: false };
+  for (const [method, listed, dialog, does, payload] of [
+    ['select', cut, { title: long, options: ['Run it', 'Not now'] }, (c) => c.tap('Run it'), { value: 'Run it' }],
+    ['confirm', cut, { title: 'Go?', message: long }, (c) => c.tap('Approve'), { confirmed: true }],
+    ['editor', { options: undefined, here: false }, { title: 'Edit it', prefill: 'one\ntwo' }, async (c) => {
+      const [form] = byTag(c.panel(), 'FORM');
+      const [field] = byTag(form, 'TEXTAREA');
+      assert.equal(field.textContent, 'one\ntwo');
+      field.value = 'one';
+      await field.fire('input');
+      c.feed(...app.state.machines);
+      assert.equal(byTag(c.panel(), 'TEXTAREA')[0], field, 'the field stays while the list goes on');
+      await c.down();
+      await form.fire('submit');
+      await settled();
+    }, { value: 'one' }],
+  ]) {
+    test(`Command center: a ${method} the list has no room for is read whole and answered there`, async (t) => {
+      const c = centerOf(t, [boxed([asks('a', 1, { id: `q-${method}`, method, title: 'Read this…', ...listed })])]);
+      c.details.a = { dialog: { id: `q-${method}`, method, here: true, ...dialog } };
+      await c.tap(c.queue()[0]);
+      assert.ok(textOf(c.panel()).includes(dialog.message || dialog.title), method);
+      assert.doesNotMatch(textOf(c.panel()), /in its conversation/);
+      // Only its own answers: no free words for it.
+      await c.write('sure');
+      await c.tap(byTag(classed(c.root, 'center-box-input')[0], 'BUTTON').at(-1));
+      assert.deepEqual(c.posts, [], method);
+      await c.write('');
+      await does(c);
+      assert.deepEqual(answersOf(c.posts), [{ machine: 'm', session: 'a', id: `q-${method}`, ...payload }]);
+    });
+  }
+}
+
+test('Command center: own words reach the field of a question the list has no room for', async (t) => {
+  const cut = { title: 'Read this…', options: undefined, cut: true, here: false };
+  const c = centerOf(t, [boxed([asks('a', 1, { id: 'q1', ...cut })])]);
+  const title = 'Read this before the review runs. '.repeat(60).trim();
+  c.details.a = { dialog: { id: 'q1', method: 'select', here: true, title, options: ['Yes', OWN], own: OWN } };
+  await c.tap(c.queue()[0]);
+  await c.write('Only the server');
+  await c.tap('Answer');
+  c.details.a = { dialog: { id: 'q2', method: 'input', here: true, title } };
+  c.feed(boxed([asks('a', 1, { id: 'q2', ...cut, method: 'input' })]));
+  await settled();
+  assert.deepEqual(answersOf(c.posts).map(({ id, value }) => [id, value]), [['q1', OWN], ['q2', 'Only the server']]);
+});
+
+test('Command center: a question that can’t be read whole says why it isn’t answered there', async (t) => {
+  const c = centerOf(t, [boxed([asks('a', 1, { id: 'q1', options: undefined, cut: true, here: false })])]);
+  const fetched = globalThis.fetch;
+  let fail;
+  globalThis.fetch = (path, options) => (path.startsWith('api/session-details?') ? new Promise((_, no) => { fail = no; }) : fetched(path, options));
+  await c.tap(c.queue()[0]);
+  assert.match(textOf(c.panel()), /Reading what it is about…/);
+  assert.doesNotMatch(textOf(c.panel()), /in its conversation/);
+  fail(new TypeError('gone'));
+  await settled();
+  assert.match(textOf(c.panel()), /couldn’t be read\..*answered in its conversation/);
+});
+
+for (const [kind, question, name] of [['choice', { id: 'q1' }, 'Red'], ['list that takes several', several('q1', []), 'Done']]) {
+  test(`Command center: a ${kind} isn’t answered while the list is stale`, async (t) => {
+    const c = centerOf(t, [boxed([asks('a', 1, question)])]);
+    await c.tap(c.queue()[0]);
+    const old = buttonNamed(c.root, name);
+    app.state.linked = false;
+    await c.down();
+    await old.click(); // before the page draws again
+    await settled();
+    assert.deepEqual(c.posts, []);
+    c.feed(...app.state.machines);
+    for (const button of byTag(classed(c.panel(), 'ask')[0], 'BUTTON')) assert.notEqual(button.getAttribute('disabled'), null, textOf(button));
+  });
+}
+
+test('Command center: a tap chooses a session, another or Close goes back, and each keeps what was written to it', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working'), doing('i', 'idle')])]);
+  await c.write('for a new one');
+  await c.tap(c.row('w'));
+  assert.equal(c.field().value, '');
+  assert.match(textOf(c.panel()), /Talk w.*Working.*proj-w/);
+  await c.write('for w');
+  await c.tap(c.row('w'));
+  assert.equal(c.field().value, 'for a new one');
+  await c.tap(c.row('w'));
+  assert.equal(c.field().value, 'for w');
+  await c.tap('Close');
+  assert.equal(c.field().value, 'for a new one');
+  await c.tap(c.row('w'));
+  await c.tap('Send');
+  assert.deepEqual(c.posts, [['api/command', { machine: 'm', session: 'w', command: { type: 'prompt', message: 'for w', streamingBehavior: 'steer' } }]]);
+  assert.equal(c.field().value, '');
+  // The new session's text is another test's too: this page keeps it.
+  await c.tap('Close');
+  await c.write('');
+});
+
+test('Command center: with nobody chosen the text starts a session, and one it can’t reach keeps it', async (t) => {
+  let fail = false;
+  const c = centerOf(t, [boxed([doing('w', 'working', { since: 5 })])], (path) => (fail && path === 'api/command' ? answer({ error: 'no agent' }) : null));
+  await c.write('build it');
+  await c.tap('Send');
+  assert.deepEqual(c.posts, [['api/open', { machine: 'm', cwd: '/w/w' }],
+    ['api/command', { machine: 'm', session: 'fresh', command: { type: 'prompt', message: 'build it', streamingBehavior: 'steer' } }]]);
+  assert.equal(c.field().value, '');
+  fail = true;
+  await c.write('again');
+  await c.tap('Send');
+  assert.equal(c.field().value, 'again');
+  assert.match(c.said(), /no agent/);
+  await c.write('');
+});
+
+test('Command center: a pasted image goes with its message, to whom it was pasted for, and stays when it isn’t sent', async (t) => {
+  copied(t, ['image/png']);
+  globalThis.FileReader = class { readAsDataURL(file) { this.result = `data:${file.type};base64,AA==`; queueMicrotask(() => this.onload()); } };
+  t.after(() => { delete globalThis.FileReader; });
+  let fail = true;
+  const c = centerOf(t, [boxed([doing('w', 'working', { since: 5 }), doing('f', 'failed'), asks('a', 1)])], (path) => (fail && path === 'api/command' ? answer({ error: 'no agent' }) : null));
+  const images = () => byTag(classed(c.root, 'thumbs')[0], 'LI').length;
+  await c.tap(c.row('w'));
+  await c.tap('Paste a copied image');
+  assert.equal(images(), 1);
+  await c.tap(c.row('f'));
+  assert.equal(images(), 0, 'it is for the other one');
+  await c.tap(c.row('w'));
+  await c.tap('Send');
+  assert.equal(images(), 1);
+  assert.match(c.said(), /no agent/);
+  fail = false;
+  await c.write('look');
+  await c.tap('Send');
+  assert.deepEqual(c.posts.at(-1), ['api/command', { machine: 'm', session: 'w', command: { type: 'prompt', message: 'look', streamingBehavior: 'steer', images: [{ type: 'image', mimeType: 'image/png', data: 'AA==' }] } }]);
+  assert.equal(images(), 0);
+  // A new session takes it along.
+  await c.tap('Close');
+  await c.tap('Paste a copied image');
+  await c.tap('Send');
+  assert.deepEqual(c.posts.slice(-2).map(([path, { command }]) => [path, command?.images?.length]), [['api/open', undefined], ['api/command', 1]]);
+  assert.equal(images(), 0);
+});
+
+test('Command center: an image goes to whom it was pasted for, though another is chosen while it is read', async (t) => {
+  copied(t, ['image/png']);
+  globalThis.FileReader = class { readAsDataURL(file) { this.result = `data:${file.type};base64,AA==`; queueMicrotask(() => this.onload()); } };
+  t.after(() => { delete globalThis.FileReader; });
+  const c = centerOf(t, [boxed([doing('w', 'working'), doing('f', 'failed')])]);
+  const images = () => byTag(classed(c.root, 'thumbs')[0], 'LI').length;
+  const { read } = navigator.clipboard;
+  let go;
+  navigator.clipboard.read = () => new Promise((done) => { go = () => done(read()); });
+  await c.tap(c.row('w'));
+  const pasted = buttonNamed(c.root, 'Paste a copied image').click();
+  await c.tap(c.row('f'));
+  go();
+  await pasted;
+  await settled();
+  assert.equal(images(), 0);
+  await c.tap(c.row('w'));
+  assert.equal(images(), 1);
+  await c.tap('Remove image 1');
+  assert.equal(images(), 0);
+});
+
+test('Command center: how a message went names whom it was for when another is chosen by then', async (t) => {
+  let end;
+  const c = centerOf(t, [boxed([doing('w', 'working'), doing('f', 'failed')])], (path) => (path === 'api/command' ? new Promise((done) => { end = done; }) : undefined));
+  for (const [how, said] of [[{ success: true }, '“Talk w”: Sent.'], [{ error: 'no agent' }, '“Talk w”: no agent']]) {
+    await c.tap(c.row('w'));
+    await c.write('go on');
+    const sent = c.tap('Send');
+    await settled();
+    await c.tap(c.row('f'));
+    end(answer(how));
+    await sent;
+    assert.equal(c.said(), said);
+  }
+});
+
+test('Command center: a box per machine in the host’s order, quiet ones folded with their counts, and one out of reach says so', async (t) => {
+  const c = centerOf(t, [
+    boxed([doing('u', 'unknown', { state: 'working' })], { id: 'far', name: 'far', host: false, status: 'unreachable', lastSeen: null, sessionsKnown: false, center: { place: 1 } }),
+    boxed([doing('w', 'working'), doing('f', 'failed'), doing('i', 'idle'), doing('j', 'idle'), doing('z', 'asleep')]),
+  ]);
+  const boxes = classed(c.root, 'center-box');
+  assert.deepEqual(boxes.map((box) => textOf(byTag(box, 'H2')[0])), ['studio', 'far Not reachable']);
+  assert.match(textOf(c.root), /Nobody needs you on the machines that answer/);
+  assert.deepEqual(classed(boxes[0], 'center-row').map((row) => textOf(classed(row, 'center-state')[0])), ['Working', 'Failed']);
+  assert.doesNotMatch(textOf(boxes[1]), /Working/, 'nothing is claimed of it');
+  const fold = buttonNamed(boxes[0], '2 idle · 1 asleep');
+  assert.equal(fold.getAttribute('aria-expanded'), 'false');
+  await c.tap(fold);
+  assert.equal(classed(classed(c.root, 'center-box')[0], 'center-row').length, 5);
+});
+
+test('Command center: Send starts a session only where it said when the press began', async (t) => {
+  const at = (id, since) => boxed([doing('w', 'working', { since: 5 }), ...(id ? [doing(id, 'idle', { since })] : [])]);
+  const c = centerOf(t, [at()]);
+  const place = () => textOf(classed(c.root, 'center-pick')[0]);
+  await c.write('build it');
+  const presses = [() => c.down(), () => byTag(c.root, 'MAIN')[0].fire('keydown', { key: 'Enter', timeStamp: 1 })];
+  for (const [n, press] of presses.entries()) {
+    await press();
+    c.feed(at(`new${n}`, 50 + n));
+    await buttonNamed(c.root, 'Send').click();
+    await settled();
+    assert.deepEqual(c.posts, [], 'it began on another folder');
+    assert.equal(c.field().value, 'build it');
+    assert.match(place(), new RegExp(`new${n} · studio`));
+    assert.match(c.said(), new RegExp(`Nothing was sent.*new${n}.*studio`));
+  }
+  await c.tap('Send');
+  assert.deepEqual(c.posts[0], ['api/open', { machine: 'm', cwd: '/w/new1' }]);
+});
+
+const plan = { done: 2, doing: 1, blocked: 1, total: 5, rev: 1, now: 'Check it on Windows' };
+const tasks = [
+  { title: 'Find it', status: 'done' }, { title: 'Rewrite', status: 'done' },
+  { title: 'Check it on Windows', status: 'in_progress', note: 'cutting the network' },
+  { title: 'Agree', status: 'blocked', note: 'waits for Remote' }, { title: 'Guide', status: 'pending' },
+];
+
+test('Command center: a running session shows its to-do in its row, and all of it once chosen, live', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working', { todo: plan })])]);
+  const row = () => classed(c.row('w'), 'center-todo')[0];
+  assert.equal(textOf(row()), 'Check it on Windows2 of 5');
+  const parts = (el) => classed(el, 'todo-bar')[0].childNodes.map((part) => part.className);
+  assert.deepEqual(parts(row()), ['done', 'done', 'doing', 'blocked', '']);
+  assert.deepEqual(c.reads, [], 'only the chosen one is asked for');
+  c.details.w = { todo: tasks };
+  await c.tap(c.row('w'));
+  const lines = () => byTag(classed(c.panel(), 'plan')[0], 'LI').map((line) => [line.className, textOf(line)]);
+  assert.deepEqual(lines(), [
+    ['done', '✓Find itDone'], ['done', '✓RewriteDone'],
+    ['in_progress', '◐Check it on Windowscutting the networkDoing'],
+    ['blocked', '!Agreewaits for RemoteBlocked'], ['pending', 'GuidePending'],
+  ]);
+  c.feed(boxed([doing('w', 'working', { todo: plan, title: 'Renamed' })]));
+  await settled();
+  assert.deepEqual(c.reads, ['w'], 'the same to-do is not read again');
+  c.details.w = { todo: tasks.slice(0, 1) };
+  c.feed(boxed([doing('w', 'working', { todo: { ...plan, rev: 2 } })]));
+  await settled();
+  assert.equal(lines().length, 1);
+  // Past 12 one bar, and the list opens around the task under way.
+  c.details.w = { todo: Array.from({ length: 30 }, (_, n) => ({ title: `Task ${n}`, status: n < 15 ? 'done' : n > 15 ? 'pending' : 'in_progress' })) };
+  c.feed(boxed([doing('w', 'working', { todo: { done: 15, doing: 1, blocked: 0, total: 30, rev: 3, now: 'Task 15' } })]));
+  await settled();
+  assert.equal(parts(row()).length, 1);
+  assert.equal(lines().length, 12);
+  assert.ok(lines().some(([, text]) => text.includes('Task 15')));
+  await c.tap('18 more');
+  assert.equal(lines().length, 30);
+});
+
+test('Command center: a long to-do opens around the task in progress, or the first unfinished one when none is', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working', { todo: { done: 0, doing: 1, blocked: 0, total: 40, rev: 1 } })])]);
+  const long = (now) => Array.from({ length: 40 }, (_, n) => ({ title: `Task ${n}.`, status: n === now ? 'in_progress' : n >= 1 && n < 5 ? 'done' : 'pending' }));
+  const shown = () => byTag(classed(c.panel(), 'plan')[0], 'LI').map((line) => Number(/Task (\d+)\./.exec(textOf(line))[1]));
+  c.details.w = { todo: long(30) };
+  await c.tap(c.row('w'));
+  assert.ok(shown().includes(30), shown().join());
+  c.details.w = { todo: long(-1) };
+  c.feed(boxed([doing('w', 'working', { todo: { done: 4, doing: 0, blocked: 0, total: 40, rev: 2 } })]));
+  await settled();
+  assert.ok(shown().includes(0), shown().join());
+});
+
+test('Command center: a failed read of what a session said is read again when it says something new or is chosen again, and what was read stays while it still holds', async (t) => {
+  const asking = (extra) => boxed([asks('a', 1, { id: 'q1', asked: 1 }, { todo: plan, ...extra })]);
+  const c = centerOf(t, [asking()]);
+  let fail = true;
+  const fetched = globalThis.fetch;
+  globalThis.fetch = (path, options) => {
+    if (!fail || !path.startsWith('api/session-details?')) return fetched(path, options);
+    c.reads.push('failed');
+    return Promise.reject(new TypeError('gone'));
+  };
+  const about = { question: { id: 'q1', number: 1, of: 2, context: { risk: 'Old links' } }, todo: tasks };
+  c.details.a = about;
+  const lines = () => (classed(c.panel(), 'plan')[0] ? byTag(classed(c.panel(), 'plan')[0], 'LI').length : 0);
+  await c.tap(c.queue()[0]);
+  assert.deepEqual([c.reads, lines()], [['failed'], 0]);
+  // Drawn again, or a list that says nothing new of it: no other read.
+  await c.write('x');
+  c.feed(asking(), boxed([doing('z', 'idle')], { id: 'other', name: 'other' }));
+  await settled();
+  assert.deepEqual(c.reads, ['failed']);
+  fail = false;
+  c.feed(asking({ title: 'Renamed' }));
+  await settled();
+  assert.deepEqual([c.reads, lines()], [['failed', 'a'], 5]);
+  assert.match(textOf(c.panel()), /Old links/);
+  // The to-do moved on and its read failed: its old tasks go, the question's stay.
+  fail = true;
+  c.feed(asking({ todo: { ...plan, rev: 2 } }));
+  await settled();
+  assert.equal(lines(), 0);
+  assert.match(textOf(c.panel()), /Old links/);
+  // Read again and failed again: what still holds stays.
+  c.feed(asking({ todo: { ...plan, rev: 2 }, title: 'Again' }));
+  await settled();
+  assert.match(textOf(c.panel()), /Old links/);
+  fail = false;
+  c.reads.length = 0;
+  await c.tap(c.queue()[0]);
+  await c.tap(c.queue()[0]);
+  assert.deepEqual([c.reads, lines()], [['a'], 5]);
+});
+
+test('Command center: after a failed read, tasks stay only under the to-do they were read with', async (t) => {
+  const asking = (rev, id) => boxed([asks('a', 1, { id, asked: 1 }, { todo: { ...plan, rev } })]);
+  const c = centerOf(t, [asking(1, 'q1')]);
+  const lines = () => byTag(c.panel(), 'LI').length;
+  c.details.a = { todo: tasks };
+  await c.tap(c.queue()[0]);
+  assert.equal(lines(), 5);
+  // The second to-do is still being read when another question opens, and
+  // that read fails: what is there is the first one's.
+  const fetched = globalThis.fetch;
+  let gone = () => new Promise(() => {});
+  globalThis.fetch = (path, options) => (path.startsWith('api/session-details?') ? gone() : fetched(path, options));
+  c.feed(asking(2, 'q1'));
+  gone = () => Promise.reject(new TypeError('gone'));
+  c.feed(asking(2, 'q2'));
+  await settled();
+  assert.equal(lines(), 0);
+  // Under the one it was read with, it stays.
+  globalThis.fetch = fetched;
+  c.feed(asking(3, 'q2'));
+  await settled();
+  globalThis.fetch = (path, options) => (path.startsWith('api/session-details?') ? gone() : fetched(path, options));
+  c.feed(asking(3, 'q3'));
+  await settled();
+  assert.equal(lines(), 5);
+});
+
+test('Command center: nothing is asked of a session that is no longer listed', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working', { todo: plan })])]);
+  await c.tap(c.row('w'));
+  assert.deepEqual(c.reads, ['w']);
+  c.feed(boxed([doing('z', 'idle')]));
+  await settled();
+  assert.deepEqual(c.reads, ['w']);
+  assert.match(textOf(c.panel()), /isn’t there anymore/);
+});
+
+test('Command center: nothing is said of the to-do of a session that stopped or can’t be known', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working', { todo: plan })])]);
+  c.details.w = { todo: tasks };
+  await c.tap(c.row('w'));
+  const none = (why) => {
+    assert.equal(classed(c.root, 'todo-bar').length, 0, why);
+    assert.equal(classed(c.root, 'plan').length, 0, why);
+  };
+  assert.equal(classed(c.panel(), 'plan').length, 1);
+  app.state.linked = false;
+  c.feed(boxed([doing('w', 'working', { todo: plan })]));
+  none('the list stopped');
+  app.state.linked = true;
+  c.feed(boxed([doing('w', 'unknown', { todo: plan })], { status: 'unreachable' }));
+  none('out of reach');
+  c.feed(boxed([doing('w', 'idle', { todo: plan })]));
+  none('it stopped');
+});
+
+test('Command center: failed sessions come after who needs you, with why, until they are well', async (t) => {
+  const failed = [doing('f', 'failed', { failed: '529 overloaded' }), doing('d', 'failed', { state: 'error', error: 'exit code 3\nmore' })];
+  const c = centerOf(t, [boxed([...failed, asks('a', 1, { id: 'q1' })])]);
+  const all = textOf(c.root);
+  assert.ok(all.indexOf('1 for you') < all.indexOf('2 failed') && all.indexOf('2 failed') < all.indexOf('Needs you'), all);
+  const rows = () => classed(c.root, 'center-failed');
+  assert.deepEqual(rows().map(textOf), ['Talk f529 overloadedproj-f · studioFailed', 'Talk dexit code 3proj-d · studioFailed']);
+  await c.tap(rows()[0]);
+  assert.match(textOf(c.panel()), /Failed.*529 overloaded/);
+  c.feed(boxed([doing('f', 'idle'), doing('d', 'working')]));
+  assert.equal(rows().length, 0);
+  assert.doesNotMatch(textOf(c.root), /failed|529/i);
+});
+
+test('Command center: an open question shows what was said about it, only what came, and a press begun before it answers nothing', async (t) => {
+  const c = centerOf(t, [boxed([asks('a', 1, { id: 'q1' })])]);
+  let give;
+  c.details.a = {};
+  const fetched = globalThis.fetch;
+  globalThis.fetch = async (path, options) => (path.startsWith('api/session-details?') ? new Promise((done) => { give = (data) => done(answer(data)); }) : fetched(path, options));
+  await c.tap(c.queue()[0]);
+  await c.down();
+  give({ question: { id: 'q1', number: 1, of: 2, descriptions: { Red: 'Warm' }, context: { happening: 'Two versions', ifUnanswered: 'It waits' } } });
+  await settled();
+  await byTag(c.panel(), 'BUTTON').find((b) => b.textContent.startsWith('Red')).click();
+  await settled();
+  assert.deepEqual(c.posts, [], 'the options moved under the press');
+  assert.match(textOf(c.panel()), /Question 1 of 2/);
+  assert.deepEqual(byTag(c.panel(), 'DT').map(textOf), ['What is happening', 'If you don’t answer']);
+  assert.deepEqual(byTag(c.panel(), 'DD').map(textOf), ['Two versions', 'It waits']);
+  await c.tap(byTag(c.panel(), 'BUTTON').find((b) => textOf(b) === 'RedWarm'));
+  assert.deepEqual(answersOf(c.posts), [{ machine: 'm', session: 'a', id: 'q1', value: 'Red' }]);
+  // Said of the question before: not of this one.
+  c.feed(boxed([asks('a', 1, { id: 'q2' })]));
+  give({ question: { id: 'q1', number: 1, of: 2, context: { risk: 'Old' } } });
+  await settled();
+  assert.equal(byTag(c.panel(), 'DT').length, 0);
+  assert.doesNotMatch(textOf(c.panel()), /1 of 2/);
+});
+
+test('Command center: a question answered in its conversation shows every option, and one just asked waits for no time', async (t) => {
+  const c = centerOf(t, [boxed([asks('a', 1, { id: 'q1', here: false })])]);
+  c.details.a = { question: { id: 'q1', number: 1, of: 1, descriptions: { Guide: '5 pages', Website: '' } } };
+  await c.tap(c.queue()[0]);
+  await settled();
+  assert.deepEqual(byTag(classed(c.panel(), 'ask-options')[0], 'LI').map(textOf), ['Guide 5 pages', 'Website']);
+  assert.doesNotMatch(textOf(c.panel()), /waiting now/);
+});
+
+test('Command center: back from a session opened there leads there, with what was written', async (t) => {
+  const { root, sources, go, follow } = await phoneViews(t, 'en-x-center-back');
+  sources[0].fire('machines', [boxed([doing('w', 'working')])]);
+  const field = () => byTag(root, 'TEXTAREA')[0];
+  await classed(root, 'center-row')[0].click();
+  field().value = 'half a thought';
+  await field().fire('input');
+  await follow(byTag(classed(root, 'center-panel')[0], 'A').find((a) => textOf(a) === 'Open session'));
+  assert.equal(location.hash, '#/s/m/w');
+  const back = ofClass(root, 'back')[0];
+  assert.equal(back.getAttribute('aria-label'), 'Back to the Command center');
+  assert.equal(back.getAttribute('href'), '#/');
+  await follow(back);
+  assert.equal(textOf(byTag(root, 'H1')[0]), 'Command center');
+  // On the card it was opened from.
+  assert.equal(textOf(byTag(classed(root, 'center-panel')[0], 'H2')[0]), 'Talk w');
+  assert.equal(field().value, 'half a thought');
+});
+
+test('Command center: a row says what the session did last or how it stopped, how long ago, and where', async (t) => {
+  const now = Date.now();
+  const c = centerOf(t, [boxed([doing('w', 'working', { since: now - 300000 }), doing('f', 'failed', { failed: '529', since: now }), doing('i', 'idle', { since: now, restored: true })]),
+    boxed([doing('g', 'unknown', { state: 'error', error: 'Build failed\nPrivate trace', since: now })], { id: 'v', name: 'vps', status: 'unreachable', center: { place: 1 } })]);
+  await c.tap('1 idle');
+  await c.tap('1 sessions from before');
+  const rows = classed(c.root, 'center-row');
+  assert.deepEqual(rows.map((row) => [ofClass(row, 'ct')[0].textContent, ofClass(row, 'ca').map(textOf).join(), byTag(row, 'TIME').map(textOf).join()]),
+    [['Talk w', '', '5m'], ['Talk f', '', 'now'], ['Talk i', 'Restored after a restart', 'now'], ['Talk g', 'Build failed', '']]);
+  assert.equal(byTag(rows[0], 'SMALL')[0].getAttribute('title'), '/w/w');
+  assert.equal(byTag(rows[0], 'TIME')[0].getAttribute('datetime'), new Date(now - 300000).toISOString());
+  // The app's robot, in the colour of its state.
+  const tiles = rows.map((row) => classed(row, 'state-tile')[0]);
+  assert.deepEqual(tiles.map((tile) => [byTag(tile, 'USE')[0].getAttribute('href'), tile.className]),
+    ['working', 'error', 'open', 'offline'].map((state) => ['#i-bot', `state-tile ${state}`]));
+  assert.equal(classed(rows[3], 'spin').length, 0);
+});
+
+test('Command center: Asleep in the phone’s language, and nothing works or sleeps once the host is gone', async (t) => {
+  const c = centerOf(t, [boxed([asks('a', 1, { id: 'q' }), doing('w', 'working'), doing('z', 'asleep', { hibernated: true })])]);
+  const word = (id) => textOf(classed(c.row(id), 'center-state')[0]);
+  await c.tap('1 asleep');
+  assert.equal(word('z'), 'Asleep');
+  app.useTexts(JSON.parse(readFileSync(new URL('../../../core/locales/es.json', import.meta.url), 'utf8')));
+  c.feed(boxed([asks('a', 1, { id: 'q' }), doing('w', 'working'), doing('z', 'asleep', { hibernated: true, title: 'Otra' })]));
+  assert.equal(word('z'), 'En reposo');
+  app.useTexts(botCatalog);
+  app.state.linked = false;
+  c.feed(...app.state.machines);
+  assert.deepEqual([word('w'), word('z'), word('a')], ['Not known now', 'Not known now', 'Needs you']);
+  assert.equal(classed(c.root, 'spin').length, 0);
+  assert.ok(buttonNamed(c.root, '1 sessions from before'), 'the fold says the same');
+});
+
+test('Command center: a machine out of reach says Offline in its filter, and with no machines it says how to add one', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working')]), boxed([], { id: 'v', name: 'vps', status: 'unreachable', center: { place: 1 } })]);
+  const chips = () => classed(c.root, 'fb').map(textOf);
+  assert.deepEqual(chips(), ['All', 'studio', 'vps · Offline']);
+  await c.tap(classed(c.root, 'fb')[2]);
+  assert.deepEqual(classed(c.root, 'center-row'), []);
+  await c.tap(classed(c.root, 'fb')[0]);
+  assert.equal(classed(c.root, 'center-row').length, 1);
+  c.feed();
+  assert.match(textOf(c.root), /No machines yet/);
+  assert.doesNotMatch(textOf(c.root), /Nobody needs you/);
+  assert.equal(classed(c.root, 'center-find')[0].hidden, true);
+});
+
+const helper = (id, name, state, extra = {}) => ({ id, name, agent: `gentle-ai-${name.toLowerCase()}`, task: `Task ${id}`, state, ...extra });
+const crew = (shown, extra = {}) => ({ subagents: { shown, more: 0, rev: 1, ...extra } });
+const three = [helper('w1', 'Worker 1', 'running'), helper('w2', 'Worker 2', 'waiting'), helper('v', 'Verify', 'failed')];
+const hanging = (c) => classed(c.root, 'subagent').filter((one) => one.tagName === 'BUTTON');
+
+test('Command center: subagents hang under their session as agents of their own, and the rest are in its panel', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working', { todo: plan, ...crew(three, { more: 2 }) })])]);
+  assert.deepEqual(hanging(c).map(textOf), ['Worker 1Task w1working', 'Worker 2Task w2waiting', 'VerifyTask vfailed']);
+  for (const one of [c.row('w'), ...hanging(c)]) assert.equal(byTag(one, 'USE')[0].getAttribute('href'), '#i-bot');
+  assert.equal(classed(c.row('w'), 'subagent').length, 0, 'outside its session’s card');
+  assert.deepEqual(c.reads, []);
+  const all = [...three, helper('d', 'Docs', 'finished'), helper('s', 'Scout', 'stopped')];
+  c.details.w = { todo: tasks, subagents: all };
+  await c.tap('2 more subagents');
+  assert.deepEqual(c.reads, ['w']);
+  const listed = () => classed(c.panel(), 'subagent').map(textOf);
+  assert.equal(listed().length, 5);
+  assert.deepEqual(listed().slice(3), ['DocsTask dfinished', 'ScoutTask sstopped']);
+  // Another change of theirs is read again, though none of the shown changed.
+  c.details.w = { subagents: all.slice(0, 4) };
+  c.feed(boxed([doing('w', 'working', { todo: plan, ...crew(three, { more: 1, rev: 2 }) })]));
+  await settled();
+  assert.equal(listed().length, 4);
+});
+
+test('Command center: the panel shows five subagents, those at work and then the latest, and the rest when asked', async (t) => {
+  const every = Array.from({ length: 9 }, (_, n) => helper(`s${n}`, `Agent ${n}`, n === 1 ? 'running' : n === 3 ? 'waiting' : 'finished'));
+  const c = centerOf(t, [boxed([doing('many', 'working', crew([every[0], every[1], every[3]], { more: 6 }))])]);
+  c.details.many = { subagents: every };
+  await c.tap(c.row('many'));
+  const names = () => classed(c.panel(), 'subagent').map((one) => textOf(byTag(one, 'STRONG')[0]).split(' ')[1]).join('');
+  const more = () => buttonNamed(c.panel(), '4 more subagents');
+  assert.equal(names(), '31876');
+  await c.tap(more());
+  assert.equal(names(), '318765420');
+  assert.equal(more().getAttribute('aria-expanded'), 'true');
+  // One of the rest is chosen, and back from it the list is as it was.
+  await c.tap(classed(c.panel(), 'subagent').at(-1));
+  assert.match(textOf(c.panel()), /Agent 0.*Subagent of “Talk many”/);
+  await c.tap('See “Talk many”');
+  assert.equal(names(), '318765420');
+  await c.tap(more());
+  assert.equal(names(), '31876');
+});
+
+for (const [what, subagents, tasks] of [
+  ['each say their task in a line, beside what they do, and nothing without one', [helper('a0', 'Worker 1', 'running', { task: 'Write the tests' }),
+    helper('a1', 'Worker 2', 'finished', { task: 'Map the links' }), helper('a2', 'Docs', 'finished', { task: undefined })], ['Write the tests', 'Map the links', null]],
+  ['still list on a server that doesn’t say their tasks', null, [null, null, null]],
+]) {
+  test(`a conversation’s subagents ${what}`, async (t) => {
+    const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
+    t.mock.method(globalThis, 'fetch', async (path, options) => {
+      if (path.startsWith('api/session-details?')) return answer(subagents ? { subagents } : { error: 'unknown request' });
+      const agents = ['running', 'completed', 'completed'].map((status, n) => ({ id: `a${n}`, agent: 'worker', status, lastStep: status, ...(!n && { activeTool: 'bash' }) }));
+      return answer({ ok: true, success: true, data: JSON.parse(options.body).method === 'list_subagents' ? { agents } : {} });
+    });
+    env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+    await settled();
+    await all(env.root).find((n) => n.getAttribute?.('aria-label')?.startsWith('Subagents:')).click();
+    await settled();
+    const rows = byTag(sheetBodyOf(env), 'LI');
+    assert.deepEqual(rows.map((li) => classed(li, 'run-task').map(textOf)[0] ?? null), tasks);
+    assert.match(textOf(rows[0]), /running bash/);
+    assert.match(rule('.runs .run-task'), /text-overflow: ellipsis; white-space: nowrap/);
+  });
+}
+
+test('a conversation’s subagents are listed, and can be stopped, before their tasks arrive', async (t) => {
+  const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
+  let tell;
+  t.mock.method(globalThis, 'fetch', async (path, options) => (path.startsWith('api/session-details?')
+    ? new Promise((resolve) => { tell = () => resolve(answer({ subagents: [helper('a0', 'Worker 1', 'running', { task: 'Write the tests' })] })); })
+    : answer({ ok: true, success: true, data: JSON.parse(options.body).method === 'list_subagents' ? { agents: [{ id: 'a0', agent: 'worker', status: 'running' }] } : {} })));
+  env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settled();
+  await all(env.root).find((n) => n.getAttribute?.('aria-label')?.startsWith('Subagents:')).click();
+  await settled();
+  const stop = buttonNamed(sheetBodyOf(env), 'Cancel');
+  assert.ok(stop);
+  assert.equal(classed(sheetBodyOf(env), 'run-task').length, 0);
+  tell();
+  await settled();
+  assert.deepEqual(classed(sheetBodyOf(env), 'run-task').map(textOf), ['Write the tests']);
+  assert.equal(buttonNamed(sheetBodyOf(env), 'Cancel'), stop, 'the list isn’t drawn again');
+});
+
+test('Command center: a chosen subagent says what it needs, was asked, did and got, and what is written names it to its session', async (t) => {
+  const listed = (extra = {}) => boxed([asks('b9', 1, { id: 'q1' }, { ...crew(three), ...extra })]);
+  const c = centerOf(t, [listed()]);
+  c.details['b9/w1'] = { subagent: { ...three[0], needs: 'answer', question: 'Which wait?', asked: 'Write the tests.', said: '**Halfway** there',
+    cut: true, steps: [{ text: 'Read a.rs', state: 'failed' }, { text: 'Bash cargo test', state: 'running' }] } };
+  await c.tap(hanging(c)[0]);
+  assert.deepEqual(c.reads, ['b9/w1']);
+  const says = textOf(c.panel());
+  for (const part of ['Worker 1', 'Task w1', 'Subagent of “Talk b9”', 'It asked “Talk b9”', 'Which wait?', 'Write the tests.', 'Read a.rs', 'Bash cargo test',
+    'Only its latest steps', 'Halfway there', 'It only listens to “Talk b9”', 'doesn’t answer the question “Talk b9” has']) assert.ok(says.includes(part), `${part}: ${says}`);
+  assert.equal(classed(c.panel(), 'choices').length, 0, 'the session’s question can’t be answered here');
+  const text = 'Pay $& {task} $$';
+  await c.write(text);
+  await c.tap('Send');
+  assert.deepEqual(c.posts, [['api/command', { machine: 'm', session: 'b9', command: { type: 'prompt', streamingBehavior: 'steer',
+    message: `About your subagent gentle-ai-worker 1 (Task w1): ${text}` } }]]);
+  assert.match(c.said(), /Sent to “Talk b9”, about Worker 1/);
+  assert.equal(c.field().value, '');
+  // Each keeps its own words.
+  await c.write('for the first');
+  await c.tap(hanging(c)[1]);
+  assert.equal(c.field().value, '');
+  await c.tap(hanging(c)[0]);
+  assert.equal(c.field().value, 'for the first');
+  await c.tap('See “Talk b9”');
+  assert.match(textOf(c.panel()), /Which for b9\?/);
+  assert.equal(c.field().value, '');
+});
+
+test('Command center: what isn’t known of a subagent is said so, and one no longer told keeps only that', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working', crew(three))])]);
+  c.details['w/v'] = { subagent: { ...three[2], needs: 'nothing', failure: 'exit code 3' } };
+  await c.tap(hanging(c)[2]);
+  let says = textOf(c.panel());
+  for (const part of ['It stopped because it failed', 'exit code 3', 'Its task isn’t known here', 'What it did isn’t known here']) assert.ok(says.includes(part), `${part}: ${says}`);
+  c.feed(boxed([doing('w', 'working', crew(three.slice(0, 2), { rev: 2 }))]));
+  c.details['w/v'] = {};
+  c.feed(boxed([doing('w', 'working', crew(three.slice(0, 2), { rev: 3 }))]));
+  await settled();
+  says = textOf(c.panel());
+  assert.match(says, /Verify/);
+  assert.match(says, /“Talk w” no longer lists this subagent/);
+  assert.doesNotMatch(says, /exit code 3|failed/);
+});
+
+test('Command center: a failed read of a subagent says so, and a new word of its session reads it again', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working', crew(three))])]);
+  const fetched = globalThis.fetch;
+  globalThis.fetch = (path, options) => (path.startsWith('api/session-details?') ? Promise.reject(new TypeError('gone')) : fetched(path, options));
+  await c.tap(hanging(c)[0]);
+  assert.match(textOf(c.panel()), /couldn’t be read/);
+  assert.doesNotMatch(textOf(c.panel()), /no longer lists/);
+  globalThis.fetch = fetched;
+  c.details['w/w1'] = { subagent: { ...three[0], needs: 'nothing', steps: [] } };
+  c.feed(boxed([doing('w', 'working', { ...crew(three), title: 'Renamed' })]));
+  await settled();
+  assert.match(textOf(c.panel()), /nothing to read of what it did/);
+});
+
+test('Command center: no subagents are told of a session out of reach, gone or on an older server', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working', crew(three)), doing('o', 'working')])]);
+  assert.equal(hanging(c).length, 3);
+  await c.tap(hanging(c)[0]);
+  const reads = c.reads.length;
+  c.feed(boxed([doing('w', 'unknown', crew(three))], { status: 'unreachable' }));
+  await c.tap('1 sessions from before');
+  assert.equal(hanging(c).length, 0);
+  assert.doesNotMatch(textOf(c.panel()), /working/);
+  c.feed(boxed([doing('o', 'working')]));
+  await settled();
+  assert.equal(c.reads.length, reads);
+  assert.match(textOf(c.panel()), /isn’t there anymore/);
+});
+
+for (const gone of [false, true]) {
+  test(`Command center: a message about a subagent that fails after it was dropped comes back to ${gone ? 'its session, as it is gone' : 'it'}`, async (t) => {
+    const id = gone ? 'dropped2' : 'dropped1';
+    const listed = (crewNow) => boxed([doing(id, 'working', crewNow)]);
+    let fail;
+    const c = centerOf(t, [listed(crew(three))], (path) => (path === 'api/command' ? new Promise((_, no) => { fail = no; }) : undefined));
+    c.details[`${id}/w1`] = { subagent: { ...three[0], needs: 'nothing' } };
+    await c.tap(hanging(c)[0]);
+    await c.write('Stop at 30 s');
+    const sent = c.tap('Send'); // ends once the send does
+    await settled();
+    await c.tap('Close');
+    if (gone) c.feed(listed(crew(three.slice(1), { rev: 2 })));
+    assert.equal(c.field().value, '');
+    fail(new TypeError('gone'));
+    await sent;
+    assert.match(c.said(), /No confirmation came back/);
+    assert.equal(c.field().value, 'Stop at 30 s');
+    const to = textOf(classed(c.root, 'center-to')[0]);
+    if (gone) {
+      assert.equal(to, `Talk ${id}`);
+      assert.match(c.said(), new RegExp(`Worker 1 is no longer listed, so your text is now for “Talk ${id}”`));
+    } else {
+      assert.equal(to, `Worker 1 · Talk ${id}`);
+      assert.match(textOf(c.panel()), /Subagent of/);
+    }
+  });
+}
+
+test('Command center: the open panel’s subagents agree with the list when their session rests or works again', async (t) => {
+  const done = [helper('d1', 'Docs', 'finished'), helper('d2', 'Scout', 'finished'), helper('d3', 'Verify', 'finished'), helper('d4', 'Judge', 'finished')];
+  const all = [...done, three[0]];
+  const working = boxed([doing('rest', 'working', crew([done[0], done[1], three[0]], { more: 2 }))]);
+  const c = centerOf(t, [working]);
+  c.details.rest = { subagents: all };
+  await c.tap(c.row('rest'));
+  const states = () => classed(c.panel(), 'subagent').map((one) => textOf(classed(one, 'center-state')[0]));
+  assert.deepEqual(states(), ['finished', 'finished', 'finished', 'finished', 'working']);
+  // It rests, and the read of that is on its way, then it fails.
+  const fetched = globalThis.fetch;
+  let fail;
+  globalThis.fetch = (path, options) => (path.startsWith('api/session-details?') ? new Promise((_, no) => { fail = no; }) : fetched(path, options));
+  c.feed(boxed([doing('rest', 'idle', crew(done.slice(0, 3), { more: 1 }))]));
+  assert.ok(!states().includes('working'), states().join());
+  fail(new TypeError('gone'));
+  await settled();
+  assert.ok(!states().includes('working'), states().join());
+  globalThis.fetch = fetched;
+  c.feed(working);
+  await settled();
+  assert.equal(states().at(-1), 'working');
+});
+
+test('Command center: a chosen subagent at work is read again every 30 s, until it ends or is dropped, and not by a hidden page', async (t) => {
+  const c = centerOf(t, [boxed([doing('tick', 'working', crew(three))])]);
+  const tick = async () => {
+    globalThis.setInterval.mock.calls.filter(({ arguments: [, ms] }) => ms === 30000).at(-1).arguments[0]();
+    await settled();
+    return c.reads.splice(0).length;
+  };
+  assert.equal(await tick(), 0);
+  c.details['tick/w1'] = { subagent: { ...three[0], needs: 'nothing', steps: [] } };
+  await c.tap(hanging(c)[0]);
+  c.reads.length = 0;
+  assert.equal(await tick(), 1);
+  assert.equal(await tick(), 1);
+  document.visibilityState = 'hidden';
+  assert.equal(await tick(), 0);
+  document.visibilityState = 'visible';
+  c.details['tick/w1'] = { subagent: { ...three[0], state: 'finished', needs: 'nothing', steps: [] } };
+  assert.equal(await tick(), 1);
+  assert.equal(await tick(), 0, 'it ended');
+  c.details['tick/w2'] = { subagent: { ...three[1], needs: 'answer' } };
+  await c.tap(hanging(c)[1]);
+  await c.tap('Close');
+  c.reads.length = 0;
+  assert.equal(await tick(), 0, 'nobody is chosen');
+});
+
+test('Command center: a chosen subagent the list only counts keeps what was read of it while it is read again', async (t) => {
+  const listed = (state, rev) => boxed([doing('count', state, crew(three, { more: 1, rev }))]);
+  const c = centerOf(t, [listed('working', 1)]);
+  const all = [...three, helper('d', 'Docs', 'finished'), helper('w4', 'Worker 4', 'running')];
+  c.details.count = { subagents: all };
+  const pick = async (n) => {
+    await c.tap(c.row('count'));
+    await c.tap(classed(c.panel(), 'subagent')[n]);
+  };
+  const fetched = globalThis.fetch;
+  const hang = () => { globalThis.fetch = (path, options) => (path.startsWith('api/session-details?') ? new Promise(() => {}) : fetched(path, options)); };
+  c.details['count/d'] = { subagent: { ...all[3], needs: 'nothing', said: 'The guide is ready' } };
+  await pick(3);
+  assert.match(textOf(c.panel()), /The guide is ready/);
+  hang();
+  c.feed(listed('working', 2));
+  assert.match(textOf(c.panel()), /The guide is ready/, 'until the new read comes');
+  // At work, it says nothing once its session rests.
+  globalThis.fetch = fetched;
+  await c.tap('Close');
+  c.details['count/w4'] = { subagent: { ...all[4], needs: 'nothing', said: 'Half way' } };
+  await pick(4);
+  assert.match(textOf(c.panel()), /Half way/);
+  hang();
+  c.feed(listed('idle', 3));
+  assert.doesNotMatch(textOf(c.panel()), /Half way/);
+});
+
+// Where the rows of the boxes are: 60 px each, one under the other, in a page
+// of 700.
+function laidOut(t) {
+  t.mock.method(Dom.prototype, 'getBoundingClientRect', function rect() {
+    if (hasClass(this, 'scroll')) return { top: 0, bottom: 700, left: 0, right: 390 };
+    let top = this;
+    while (top.parent) top = top.parent;
+    const rows = classed(top, 'center-box').flatMap((box) => all(box).filter((n) => n.tagName === 'BUTTON'));
+    const at = rows.indexOf(this);
+    return at < 0 ? { top: 0, bottom: 0, left: 0, right: 0 } : { top: 100 + at * 60, bottom: 160 + at * 60, left: hasClass(this, 'subagent') ? 40 : 10, right: 380 };
+  });
+}
+const here = (session, agent) => ({ machine: 'm', session, ...(agent && { agent, name: agent }) });
+const tells = (from, to, said, text) => ({ from, to, said, text });
+const flying = (c) => ({ lights: classed(c.root, 'air-light').map((n) => n.className), notes: classed(c.root, 'air-note').map(textOf), last: classed(c.root, 'center-last').filter((n) => !n.hidden).map(textOf) });
+
+test('Command center: a message goes by its line, then who gets it says who wrote and what, and a tap on the last one chooses them', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1e12 });
+  laidOut(t);
+  const c = centerOf(t, [boxed([doing('w', 'working', crew(three)), doing('v', 'working')])]);
+  assert.deepEqual(flying(c), { lights: [], notes: [], last: [] });
+  c.view.messages([tells(here('w', 'w1'), here('w'), 'result', 'All green')]);
+  assert.deepEqual(flying(c), { lights: ['air-light result homeward'], notes: [], last: ['Worker 1 to Talk w: All green'] });
+  t.mock.timers.tick(420);
+  assert.deepEqual(flying(c), { lights: [], notes: ['From Worker 1: All green'], last: ['Worker 1 to Talk w: All green'] });
+  // The rows drawn again keep it, and it goes by itself; the last one stays.
+  c.feed(boxed([doing('w', 'working', crew(three)), doing('v', 'working', { title: 'Renamed' })]));
+  assert.equal(flying(c).notes.length, 1);
+  t.mock.timers.tick(2280);
+  assert.deepEqual([flying(c).notes.length, flying(c).last.length], [0, 1]);
+  await c.tap(classed(c.root, 'center-last')[0]);
+  assert.equal(textOf(classed(c.root, 'center-to')[0]), 'Talk w');
+  // To a subagent; the tap chooses whom it was to when it began.
+  c.view.messages([tells(here('w'), here('w', 'w2'), 'reply', 'Use the short one')]);
+  const [last] = classed(c.root, 'center-last');
+  await last.fire('pointerdown');
+  c.view.messages([tells({ you: true }, here('v'), 'message', 'Go on')]);
+  assert.deepEqual(flying(c), { lights: ['air-light reply'], notes: ['From you: Go on'], last: ['You to Renamed: Go on'] });
+  await last.click();
+  assert.equal(textOf(classed(c.root, 'center-to')[0]), 'Worker 2 · Talk w');
+  // A press that ended elsewhere leaves nothing for the next one, by keyboard
+  // or by finger.
+  for (const ends of ['pointercancel', 'keydown']) {
+    c.view.messages([tells(here('w'), here('w', 'w2'), 'reply', 'Again')]);
+    await last.fire('pointerdown');
+    c.view.messages([tells({ you: true }, here('v'), 'message', 'Go on')]);
+    await last.fire(ends);
+    await last.click();
+    assert.equal(textOf(classed(c.root, 'center-to')[0]), 'Renamed', ends);
+  }
+});
+
+test('Command center: one light goes on each line and four in all, and those behind one go together', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1e12 });
+  laidOut(t);
+  const c = centerOf(t, [boxed([doing('a', 'working', crew(three)), doing('b', 'working', crew(three))])]);
+  const lights = () => flying(c).lights.length;
+  c.view.messages(['one', 'two', 'three'].map((text) => tells(here('a'), here('a', 'w1'), 'message', text)));
+  assert.equal(lights(), 1);
+  t.mock.timers.tick(420);
+  assert.deepEqual(flying(c).notes, ['From Talk a: one']);
+  assert.equal(lights(), 0, 'its line waits until who gets it shone');
+  t.mock.timers.tick(220);
+  assert.equal(lights(), 1);
+  t.mock.timers.tick(420);
+  assert.deepEqual(flying(c).notes, ['From Talk a: three'], 'the last one is read');
+  t.mock.timers.tick(220);
+  assert.equal(lights(), 0);
+  c.view.messages(['a', 'b'].flatMap((id) => three.map((one) => tells(here(id), here(id, one.id), 'task', 'Go'))));
+  assert.equal(lights(), 4);
+  t.mock.timers.tick(420);
+  t.mock.timers.tick(220);
+  assert.equal(lights(), 2);
+});
+
+test('Command center: with reduced motion a message is said the same and nothing travels', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1e12 });
+  laidOut(t);
+  globalThis.matchMedia = (query) => ({ matches: query.includes('reduce') });
+  t.after(() => { delete globalThis.matchMedia; });
+  const c = centerOf(t, [boxed([doing('w', 'working', crew(three))])]);
+  c.view.messages([tells(here('w', 'w1'), here('w'), 'question', 'Which port?')]);
+  assert.deepEqual(flying(c), { lights: [], notes: ['From Worker 1: Which port?'], last: ['Worker 1 to Talk w: Which port?'] });
+});
+
+test('Command center: a hidden page shows no message, and none from before once it is back', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1e12 });
+  laidOut(t);
+  const c = centerOf(t, [boxed([doing('w', 'working', crew(three))])]);
+  const one = [tells(here('w'), here('w', 'w1'), 'task', 'Go')];
+  c.view.messages(one);
+  assert.equal(flying(c).lights.length, 1);
+  const none = { lights: [], notes: [], last: [] };
+  const turn = (to) => {
+    document.visibilityState = to;
+    return document.fire('visibilitychange');
+  };
+  await turn('hidden');
+  assert.deepEqual(flying(c), none);
+  c.view.messages(one);
+  assert.deepEqual(flying(c), none);
+  await turn('visible');
+  c.view.messages(one); // what waited in the stream
+  t.mock.timers.tick(999);
+  assert.deepEqual(flying(c), none);
+  t.mock.timers.tick(1);
+  c.view.messages(one);
+  assert.equal(flying(c).lights.length, 1);
+});
+
+test('Command center: two sessions that wrote to each other say so on the line of their facts, the latest pairs only', (t) => {
+  const ids = ['a', 'b', 'c', 'd', 'e', 'f'];
+  const c = centerOf(t, [boxed(ids.map((id) => doing(id, 'working')))]);
+  const says = (id) => classed(c.row(id), 'center-wrote').map(textOf);
+  c.view.messages([tells(here('a'), here('b'), 'message', 'Hi')]);
+  assert.deepEqual([says('a'), says('b'), says('c')], [['Wrote to Talk b · proj-a'], ['Talk a wrote to it · proj-b'], []]);
+  c.view.messages([tells(here('b'), here('a'), 'message', 'Hi you')]);
+  assert.deepEqual(says('a'), ['Talk b wrote to it · proj-a']);
+  c.view.messages(['c', 'd', 'e'].map((id) => tells(here(id), here('f'), 'message', 'Hi')));
+  c.view.messages([tells({ name: 'Elsewhere' }, here('f'), 'message', 'Hi')]);
+  assert.deepEqual([says('a'), says('c')], [[], ['Wrote to Talk f · proj-c']]);
+  assert.deepEqual(says('f'), ['Elsewhere wrote to it · proj-f']);
+  // Nothing of it takes a tap.
+  assert.match(rule('.center-air'), /pointer-events: none/);
+});
+
+test('Command center: a subagent’s step breaks only between words', async (t) => {
+  const c = centerOf(t, [boxed([doing('steps', 'working', crew(three))])]);
+  c.details['steps/w1'] = { subagent: { ...three[0], needs: 'nothing', steps: [{ text: 'Bash cargo test -- --nocapture', state: 'done' }] } };
+  await c.tap(hanging(c)[0]);
+  const [line] = byTag(classed(c.panel(), 'subagent-steps')[0], 'LI');
+  assert.equal(textOf(line), 'Bash cargo test -- --nocapture');
+  assert.deepEqual(classed(line, 'word').map(textOf), ['Bash', 'cargo', 'test', '--', '--nocapture']);
+  assert.match(sheetCss, /\.subagent-steps \.word \{ display: inline-block; max-width: 100% \}/);
+});
+
+test('the Plan sheet names each task’s state', async (t) => {
+  const env = conversationOf(t, { id: 's5', state: 'working', title: 'Plan', cwd: '/w' });
+  const list = ['done', 'in_progress', 'blocked', 'pending', 'dropped'].map((status) => ({ title: `Task ${status}`, status }));
+  env.stream.fire('snapshot', { messages: [{ role: 'assistant', content: [{ type: 'toolCall', id: 't', name: 'todo', arguments: {} }] },
+    { role: 'toolResult', toolCallId: 't', content: '', details: { gentleTodo: { tasks: list } } }], state: { isStreaming: true }, questions: [] });
+  await settle();
+  await classed(env.root, 'todo-pill')[0].click();
+  assert.equal(byTag(env.appEl, 'H2').at(-1).textContent, 'Plan');
+  assert.deepEqual(classed(env.appEl, 'ps').map(textOf), ['Done', 'Doing', 'Blocked', 'Pending', 'Dropped']);
+});
+
+// Last: the folder chosen here is kept until the page closes, for any test after.
+test('Command center: a session starts in the folder chosen, and with no place for it the text waits', async (t) => {
+  const near = boxed([], { id: 'near', name: 'near' });
+  const far = (extra) => boxed([doing('x', 'idle'), doing('y', 'idle')], { id: 'far', name: 'far', host: false, ...extra });
+  const c = centerOf(t, [near]);
+  const picked = () => textOf(classed(c.root, 'center-pick')[0]);
+  const folders = () => byTag(c.appEl, 'BUTTON').filter((b) => hasClass(b, 'opt'));
+  await c.write('build it');
+  assert.equal(picked(), 'Choose a workspace');
+  await c.tap('Send');
+  assert.equal(byTag(c.appEl, 'H2')[0]?.textContent, 'Start the session in', 'the chooser opens');
+  assert.equal(folders().length, 0);
+  await buttonNamed(c.appEl, 'Close').click();
+  assert.deepEqual(c.posts, []);
+  assert.equal(c.field().value, 'build it');
+
+  c.feed(near, far());
+  await c.tap(classed(c.root, 'center-pick')[0]);
+  await folders().find((b) => textOf(b).startsWith('y')).click();
+  assert.match(picked(), /y · far/);
+  c.feed(near, far({ status: 'unreachable' }));
+  assert.equal(picked(), 'Choose a workspace', 'its machine went: no other takes its place unsaid');
+  await c.tap('Send');
+  await buttonNamed(c.appEl, 'Close').click();
+  assert.deepEqual(c.posts, []);
+  assert.equal(c.field().value, 'build it');
+  c.feed(near, far());
+  await c.tap('Send');
+  assert.deepEqual(c.posts, [['api/open', { machine: 'far', cwd: '/w/y' }],
+    ['api/command', { machine: 'far', session: 'fresh', command: { type: 'prompt', message: 'build it', streamingBehavior: 'steer' } }]]);
+});
+
+// A session's card, as its details say it.
+const card = { asked: 'Fix the build', said: 'One line is **missing**.', model: 'big-1', effort: 'high',
+  steps: [{ text: 'Read src/a.rs', state: 'done' }, { text: 'Bash make', state: 'failed' }], context: { tokens: 4150, window: 200000 } };
+const parts = (panel) => all(panel).filter((n) => n.tagName === 'H3').map((n) => n.childNodes[0].textContent);
+
+test('Command center: a session’s card says what it was asked, did and said, its to-do, its subagents and what it runs on', async (t) => {
+  const crew = [{ id: 'w1', name: 'Worker 1', agent: 'worker 1', state: 'finished', task: 'Task w1' }];
+  const c = centerOf(t, [boxed([doing('w', 'working', { state: 'working', todo: plan, subagents: { shown: crew, more: 0, rev: 1 } }), asks('a', 1, { id: 'q' }),
+    doing('i', 'idle'), doing('z', 'asleep', { hibernated: true }), doing('f', 'failed', { failed: '529 overloaded' })])]);
+  for (const id of ['w', 'a', 'i', 'z', 'f']) c.details[id] = { ...card, todo: tasks, subagents: crew };
+  await c.tap('1 idle · 1 asleep');
+  for (const id of ['w', 'i', 'z']) {
+    await c.tap(c.row(id));
+    assert.deepEqual(parts(c.panel()), ['What it was last asked', 'What it did lately', 'What it last said', 'Its to-do', 'Its subagents'], id);
+    for (const text of ['Fix the build', 'Read src/a.rs', 'Bash make', 'One line is missing.', 'Worker 1', 'big-1 · high', '4,150 / 200,000 · 2%']) {
+      assert.ok(textOf(c.panel()).includes(text), `${id}: ${text}`);
+    }
+  }
+  await c.tap(c.queue()[0]);
+  const order = textOf(c.panel());
+  assert.ok(order.indexOf('Which for a?') < order.indexOf('Fix the build'), 'what it needs comes first');
+  await c.tap(classed(c.root, 'center-failed')[0]);
+  assert.match(textOf(c.panel()), /529 overloaded.*Fix the build/);
+  // One out of reach is as it was listed, with nothing read as if it were now.
+  c.feed(boxed([doing('w', 'unknown', { state: 'idle' })], { status: 'unreachable' }));
+  await c.tap(c.row('w') || '1 sessions from before');
+  if (c.row('w') && c.panel().hidden) await c.tap(c.row('w'));
+  assert.doesNotMatch(textOf(c.panel()), /Fix the build/);
+});
+
+test('Command center: a card says what isn’t known of a session, and with an older server that its machine is to be updated', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working', { todo: plan })])]);
+  c.details.w = { card: true };
+  await c.tap(c.row('w'));
+  assert.match(textOf(c.panel()), /What it did isn’t known here\./);
+  await c.tap('Close');
+  c.details.w = {};
+  await c.tap(c.row('w'));
+  assert.doesNotMatch(textOf(c.panel()), /isn’t known here/);
+  assert.match(textOf(c.panel()), /Update Gentle Shell on studio to see here what this session was asked, did and said\./);
+  assert.deepEqual(parts(c.panel()), ['Its to-do']);
+  assert.equal(classed(c.panel(), 'kvs').length, 0);
+});
+
+test('Command center: a session at rest shows the to-do it left, and one of another list never counts as this one', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working', { todo: plan })])]);
+  c.details.w = { todo: tasks };
+  await c.tap(c.row('w'));
+  const lines = () => byTag(classed(c.panel(), 'plan')[0] ?? c.panel(), 'LI').map((line) => classed(line, 'pt')[0]?.textContent);
+  assert.equal(lines()[0], 'Find it');
+  // The list moved on: until its own tasks come, the old ones aren't its.
+  let give;
+  const fetched = globalThis.fetch;
+  globalThis.fetch = (path, options) => (path.startsWith('api/session-details?') ? new Promise((done) => { give = done; }) : fetched(path, options));
+  c.feed(boxed([doing('w', 'working', { todo: { done: 0, doing: 0, blocked: 0, total: 1, rev: 9 } })]));
+  assert.match(textOf(c.panel()), /0 of 1/);
+  assert.equal(classed(c.panel(), 'plan').length, 0);
+  give(answer({ todo: [{ title: 'New one', status: 'pending' }] }));
+  await settled();
+  assert.deepEqual(lines(), ['New one']);
+  globalThis.fetch = fetched;
+  c.details.w = { todo: [{ title: 'New one', status: 'done' }] };
+  c.feed(boxed([doing('w', 'idle')]));
+  await settled();
+  assert.match(textOf(c.panel()), /Its to-do1 of 1/);
+});
+
+test('Command center: a long text shows its first lines, and all of it when asked', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working')])]);
+  c.details.w = { ...card, asked: 'word '.repeat(300) };
+  await c.tap(c.row('w'));
+  assert.equal(classed(c.panel(), 'clamped').length, 1);
+  await c.tap('Show all of it');
+  assert.equal(classed(c.panel(), 'clamped').length, 0);
+  await c.tap('Show less');
+  assert.equal(classed(c.panel(), 'clamped').length, 1);
+  assert.match(rule('.center-panel .clamped'), /overflow: hidden/);
+});
+
+test('Command center: a subagent’s card says what it runs on, spent and took, only what is known; and one of a session asleep opens', async (t) => {
+  const one = { id: 'w1', name: 'Worker 1', agent: 'worker 1', state: 'finished' };
+  const c = centerOf(t, [boxed([doing('z', 'asleep', { hibernated: true })])]);
+  c.details.z = { subagents: [one] };
+  c.details['z/w1'] = { subagent: { ...one, needs: 'nothing', model: 'lab/big-1 · high', tokens: 34210, cost: 0.27, elapsed: 65000, turns: 3, toolCalls: 7 } };
+  await c.tap('1 asleep');
+  await c.tap(c.row('z'));
+  await c.tap(classed(c.panel(), 'subagent')[0]);
+  const rows = () => classed(c.panel(), 'kv').map((row) => row.childNodes.map(textOf).join(': '));
+  assert.deepEqual(rows(), ['Model: lab/big-1 · high', 'Tokens: 34,210', 'Cost: $0.270', 'Time: 1m 5s', 'Turns: 3', 'Tools used: 7']);
+  assert.match(textOf(c.panel()), /What it did isn’t known here/);
+  c.details['z/w1'] = { subagent: { ...one, needs: 'nothing' } };
+  await c.tap(buttonNamed(c.panel(), 'Back to “Talk z”') || 'See “Talk z”');
+  await c.tap(classed(c.panel(), 'subagent')[0]);
+  assert.deepEqual(rows(), []);
+});
+
+test('Command center: a long word breaks inside its card, which is one column no wider than the page', () => {
+  for (const box of ['.center-panel:not([hidden])', '.ask']) {
+    assert.match(rule(box), /grid-template-columns: minmax\(0, 1fr\)/, box);
+    assert.match(rule(box), /overflow-wrap: anywhere/, box);
+  }
+});
+
+// -- Back
+
+const headingOf = (root) => textOf(byTag(root, 'H1')[0]);
+const cardOf = (root) => { const panel = classed(root, 'center-panel')[0]; return panel && !panel.hidden ? textOf(byTag(panel, 'H2')[0]) : null; };
+const arrow = (root) => ofClass(root, 'back')[0];
+
+for (const [how, step] of [['its own arrow', async (v) => {
+  const inCard = classed(v.root, 'center-back')[0];
+  if (inCard && cardOf(v.root)) await inCard.click();
+  else await v.follow(arrow(v.root));
+  await nextTurn();
+}], ['the browser’s Back', (v) => v.back()]]) {
+  test(`Back, by ${how}, goes from a conversation to its subagent’s card, its session’s and the list, with everything as it was`, async (t) => {
+    const v = await phoneViews(t, `en-x-back-${how.length}`, (path) => (path.startsWith('api/session-details?') ? answer({}) : assert.fail(path)));
+    const { root, sources } = v;
+    const crew = { shown: [{ id: 'w1', name: 'Worker 1', agent: 'worker 1', state: 'running' }], more: 0, rev: 1 };
+    sources[0].fire('machines', [boxed([doing('w', 'working', { subagents: crew }), doing('i', 'idle')])]);
+    await buttonNamed(root, '1 idle').click();
+    await searchSessions(root, 'Talk');
+    const scroll = () => classed(root, 'scroll')[0];
+    scroll().scrollTop = 120;
+    await classed(root, 'center-row')[0].click();
+    const field = () => byTag(root, 'TEXTAREA')[0];
+    field().value = 'half a thought';
+    await field().fire('input');
+    await classed(classed(root, 'center-panel')[0], 'subagent')[0].click();
+    assert.equal(cardOf(root), 'Worker 1');
+    await step(v);
+    assert.deepEqual([cardOf(root), field().value], ['Talk w', 'half a thought']);
+    scroll().scrollTop = 40;
+    await v.follow(byTag(classed(root, 'center-panel')[0], 'A').find((a) => textOf(a) === 'Open session'));
+    assert.equal(location.hash, '#/s/m/w');
+    await step(v);
+    assert.deepEqual([headingOf(root), cardOf(root), field().value, scroll().scrollTop], ['Command center', 'Talk w', 'half a thought', 40]);
+    await step(v);
+    assert.deepEqual([headingOf(root), cardOf(root), scroll().scrollTop], ['Command center', null, 120]);
+    assert.equal(byTag(root, 'INPUT').find((el) => el.getAttribute('type') === 'search').value, 'Talk');
+  });
+}
+
+test('a card has its way back above it, 44 px, in the phone’s language; its × and another card leave no step behind', async (t) => {
+  const v = await phoneViews(t, 'es-x-back-card', (path) => (path.startsWith('api/session-details?') ? answer({}) : assert.fail(path)));
+  const { root, sources } = v;
+  const crew = { shown: [{ id: 'w1', name: 'Worker 1', agent: 'worker 1', state: 'running' }], more: 0, rev: 1 };
+  sources[0].fire('machines', [boxed([doing('w', 'working', { subagents: crew }), doing('v', 'working')])]);
+  const depth = history.entries.length;
+  const panel = classed(root, 'center-panel')[0];
+  await classed(root, 'center-row')[0].click();
+  assert.equal(panel.childNodes[0].getAttribute('data-key'), 'back');
+  assert.equal(textOf(panel.childNodes[0]), 'Volver al Centro de mando');
+  assert.match(rule('.ghost'), /min-height: 44px/);
+  await classed(panel, 'subagent')[0].click();
+  assert.equal(textOf(panel.childNodes[0]), 'Volver a “Talk w”');
+  await classed(root, 'center-row')[1].click();
+  await nextTurn();
+  assert.equal(cardOf(root), 'Talk v', 'another card takes the place of both');
+  await v.back();
+  assert.equal(cardOf(root), null);
+  await classed(root, 'center-row')[0].click();
+  await classed(panel, 'subagent')[0].click();
+  await all(classed(root, 'center-to')[0]).find((n) => n.getAttribute?.('data-key') === 'close').click();
+  await nextTurn();
+  assert.equal(cardOf(root), null);
+  assert.equal(headingOf(root), 'Centro de mando');
+  await classed(root, 'center-row')[0].click();
+  assert.equal(history.entries.length, depth + 1, 'closed, they are no step to go back over');
+});
+
+for (const [hash, above, title] of [['#/s/m/w', 'Back to the Command center', 'Command center'], ['#/spaces/folder/m/@%2Fw%2Fw', 'Back to Spaces', 'Spaces'],
+  ['#/machines', 'Back to the Command center', 'Command center'], ['#/settings', 'Back to the Command center', 'Command center']]) {
+  test(`${hash}, opened directly, goes back to the screen above it, by its arrow and by the browser’s Back`, async (t) => {
+    for (const how of ['arrow', 'browser']) {
+      const v = await phoneViews(t, `en-x-direct-${encodeURIComponent(hash)}-${how}`, (path) => (path === 'api/workspaces' ? answer({ workspaces: [] }) : answer({})), hash);
+      v.sources[0].fire('machines', [boxed([doing('w', 'working')])]);
+      assert.equal(location.hash, hash);
+      assert.equal(arrow(v.root).getAttribute('aria-label'), above);
+      if (how === 'arrow') await v.follow(arrow(v.root));
+      else await v.back();
+      assert.equal(headingOf(v.root), title);
+    }
+  });
+}
+
+test('Back leads to the screen each one was opened from, and never between two of them', async (t) => {
+  const v = await phoneViews(t, 'en-x-origin', (path) => (path === 'api/workspaces' ? answer({ workspaces: [] }) : answer({})));
+  const { root, sources } = v;
+  sources[0].fire('machines', [boxed([doing('w', 'working'), doing('i', 'idle')])]);
+  await v.follow(linkByHref(root, '#/spaces'));
+  await searchSessions(root, 'w');
+  await v.follow(linkByHref(root, '#/machines'));
+  assert.equal(arrow(root).getAttribute('aria-label'), 'Back to Spaces', 'New session, from Spaces');
+  await v.follow(arrow(root));
+  assert.equal(headingOf(root), 'Spaces');
+  assert.equal(byTag(root, 'INPUT').find((el) => el.getAttribute('type') === 'search').value, 'w');
+  // A notification of another session, while one is being read.
+  await v.follow(linkByHref(root, '#/'));
+  v.go('#/s/m/w');
+  v.go('#/s/m/i');
+  assert.equal(arrow(root).getAttribute('aria-label'), 'Back to “Talk w”');
+  const seen = [];
+  for (let n = 0; n < 4; n += 1) {
+    await v.back();
+    seen.push(headingOf(root));
+  }
+  assert.deepEqual(seen, ['Talk w', 'Command center', 'Spaces', 'Command center']);
+});
+
+// -- a text on its way, and one written for a folder still to choose
+
+test('Command center: a text on its way goes once though the screen is left, and what is written after it stays', async (t) => {
+  let give;
+  const c = centerOf(t, [boxed([doing('w', 'working')])], () => new Promise((done) => { give = done; }));
+  await c.tap(c.row('w'));
+  await c.write('go on');
+  await c.down();
+  buttonNamed(c.root, 'Send').click(); // it waits for its answer
+  await settled();
+  assert.equal(c.posts.length, 1);
+  c.view.leave();
+  const again = app.center();
+  c.leaves.push(() => again.leave());
+  await c.row('w').click();
+  const send = () => byTag(classed(c.root, 'center-box-input')[0], 'BUTTON').at(-1);
+  assert.equal(c.field().value, 'go on');
+  assert.equal(send().disabled, true, 'it is still on its way');
+  send().click();
+  await c.write('go on, and test');
+  give(answer({ ok: true, success: true }));
+  await settled();
+  assert.equal(c.posts.length, 1);
+  assert.equal(c.said(), 'Sent.');
+  assert.equal(c.field().value, 'go on, and test');
+  assert.equal(send().disabled, false);
+});
+
+test('Command center: what was written for a new session waits, unsent, in the one started in another folder', async (t) => {
+  copied(t, ['image/png']);
+  globalThis.FileReader = class { readAsDataURL(file) { this.result = `data:${file.type};base64,AA==`; queueMicrotask(() => this.onload()); } };
+  t.after(() => { delete globalThis.FileReader; });
+  const posts = [];
+  const v = await phoneViews(t, 'en-x-other-folder', (path, options) => {
+    if (path === 'api/workspaces') return answer({ workspaces: [] });
+    if (path.startsWith('api/browse?')) return answer({ path: '/w', entries: [] });
+    if (options?.method === 'POST') posts.push(path);
+    return answer({ session: 'w' });
+  });
+  const { root, appEl, sources } = v;
+  sources[0].fire('machines', [boxed([doing('w', 'working')])]);
+  const field = () => byTag(root, 'TEXTAREA')[0];
+  field().value = 'a new idea';
+  await field().fire('input');
+  await buttonNamed(root, 'Paste a copied image').click();
+  await settled();
+  assert.equal(byTag(classed(root, 'thumbs')[0], 'LI').length, 1);
+  await classed(root, 'center-pick')[0].click();
+  await nextTurn();
+  await v.follow(byTag(appEl, 'A').find((a) => textOf(a) === 'Another folder'));
+  assert.equal(headingOf(root), 'Machines');
+  await nextTurn();
+  if (!byTag(root, 'BUTTON').some((b) => /\/w|w$/.test(textOf(b)) && hasClass(b, 'primary') && !b.disabled)) {
+    await byTag(root, 'BUTTON').find((b) => /studio/.test(textOf(b))).click();
+    await nextTurn();
+  }
+  await byTag(root, 'BUTTON').find((b) => hasClass(b, 'primary')).click();
+  await nextTurn();
+  v.go(location.hash);
+  assert.equal(location.hash, '#/s/m/w');
+  assert.equal(field().value, 'a new idea');
+  assert.equal(byTag(classed(root, 'thumbs')[0], 'LI').length, 1, 'its image goes along');
+  assert.deepEqual(posts, ['api/open'], 'nothing was sent');
+  v.go('#/');
+  assert.equal(byTag(classed(root, 'thumbs')[0], 'LI').length, 0, 'and is for no other');
 });

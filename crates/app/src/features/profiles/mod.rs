@@ -1,7 +1,7 @@
 //! Profiles: the native `/gentle:profiles` models screen. Profiles are named
-//! routing snapshots in `<config home>/profiles.json`; the table edits one
-//! profile's orchestrator and agent routes, and the footer decides where it
-//! applies. Semantics follow gentle-pi `lib/agent-profiles.ts`,
+//! routing snapshots in `<config home>/profiles.json`: a library finds one
+//! (search, makers, in use, groups), and the editor beside it sets where it
+//! applies and its models by job, or all of them at once. Semantics follow gentle-pi `lib/agent-profiles.ts`,
 //! `lib/model-routing-authority.ts`, `lib/agent-profile-pin.ts`,
 //! `lib/profiles-orchestrator.ts` and the `RoutingTablePanel` handler in
 //! `extensions/gentle-ai.ts`.
@@ -11,8 +11,9 @@
 //! and discovers agents, `files` reads and writes the store, routing and Pi
 //! settings, `pins` the repository pin files, and `apply` materializes routes
 //! and runs Make default. `ProfilesView` keeps its state and queries here; its
-//! draft edits (`draft`), store actions (`actions`) and render (`view`) live
-//! in child modules.
+//! draft edits (`draft`), store actions (`actions`), the list's own state
+//! (`library`), the composer's quick switch (`switch`), the unsaved edits kept
+//! when the screen goes (`parked`) and render (`view`) live in child modules.
 //!
 //! When the tab's Gentle Shell serves its config over Desktop RPC
 //! (`get_config`/`set_config`), the `profiles`, `profile_fallbacks` and
@@ -42,8 +43,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gentle_core::profiles::{
-    ClaudeAccounts, ORCHESTRATOR, OrchestratorMode, PinStatus, ProfilesFile, RouteEntry, Routing,
-    assignment_names, evaluate_pin,
+    ClaudeAccounts, Job, ORCHESTRATOR, OrchestratorMode, PinStatus, ProfilesFile, RouteEntry,
+    Routing, agent_jobs, assignment_names, evaluate_pin,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
@@ -57,10 +58,16 @@ mod apply;
 mod draft;
 mod env;
 mod files;
+mod library;
+mod parked;
 mod pins;
+mod row;
+mod switch;
 #[cfg(test)]
 mod tests;
 mod view;
+#[cfg(test)]
+mod view_tests;
 
 pub(crate) use env::{
     ConfigChange, ConfigFailure, ConfigOutcome, ConfigSupport, ConfigTicket, ProfileApply,
@@ -74,6 +81,9 @@ use files::{
     Loaded, RpcLoad, load_screen, orchestrator_route, profiles_write, read_orchestrator_settings,
     reported_names, rpc_load,
 };
+use library::Library;
+use parked::ParkedDraft;
+pub(crate) use switch::ProfileSwitch;
 
 /// How long the screen waits for the tab's Shell to report whether it serves
 /// the config stores before saying so instead of spinning.
@@ -220,8 +230,27 @@ enum Confirm {
     },
 }
 
-/// Rows: the orchestrator, "every agent", then each assignment name.
+/// The row of every agent, the orchestrator included.
 const ALL_ROW: &str = "__all";
+
+/// The row of one job, for all the agents that do it. The other rows are one
+/// agent's, keyed by its name.
+fn job_row(job: Job) -> String {
+    format!("__job:{job:?}")
+}
+
+/// The levels a model of `models` takes; an unknown one takes every level
+/// (`None`).
+fn supported_levels(models: &[ModelChoice], model: Option<&str>) -> Option<Vec<&'static str>> {
+    let model = model?;
+    let choice = models.iter().find(|choice| choice.route_id() == model)?;
+    Some(choice.thinking_levels.clone())
+}
+
+/// The models `session`'s agent offers, as the screen lists them.
+pub(crate) fn session_models(session: &SessionView) -> Vec<ModelChoice> {
+    session.model_choices()
+}
 
 pub struct ProfilesView {
     env: Option<Env>,
@@ -266,6 +295,13 @@ pub struct ProfilesView {
     /// The read of that file in flight.
     _accounts_read: Task<()>,
     selected: Option<String>,
+    /// The list's search aside: its maker, folds, focus and scroll.
+    library: Library,
+    /// Unsaved edits of an earlier screen, until their profile shows again.
+    parked: Option<ParkedDraft>,
+    /// The screen's own focus: what holds the keyboard when none of its
+    /// controls does, and what keeps Tab inside it.
+    focus: FocusHandle,
     stored: Routing,
     draft: Routing,
     /// The shown profile's orchestrator mode as saved, and as edited.
@@ -282,6 +318,7 @@ pub struct ProfilesView {
     busy: bool,
     name_mode: Option<NameMode>,
     name_input: Entity<InputState>,
+    profile_search: Entity<InputState>,
     custom_target: Option<String>,
     custom_input: Entity<InputState>,
     confirm: Option<Confirm>,
@@ -343,6 +380,35 @@ impl ProfilesView {
         self.sign_in
     }
 
+    /// Whether it asks to confirm Gentle Shell's own dialog.
+    pub(crate) fn asks_to_confirm(&self) -> bool {
+        matches!(self.confirm, Some(Confirm::ApplyProfile { .. }))
+    }
+
+    /// Set every agent's effort, unsaved.
+    pub(crate) fn edit_effort(&mut self, level: &str, cx: &mut Context<Self>) {
+        self.set_thinking(ALL_ROW, Some(level.into()), cx);
+    }
+
+    /// The efforts offered for `agent`, or for every agent at once.
+    pub(crate) fn offered_efforts(&self, agent: Option<&str>) -> Vec<&'static str> {
+        self.row_levels(agent.unwrap_or(ALL_ROW))
+    }
+
+    /// Set `agent`'s model, unsaved.
+    pub(crate) fn edit_model(&mut self, agent: &str, model: &str, cx: &mut Context<Self>) {
+        self.set_model(agent, Some(model.into()), cx);
+    }
+
+    /// Press Save.
+    pub(crate) fn press_save(&mut self, cx: &mut Context<Self>) {
+        self.save(cx);
+    }
+
+    pub(crate) fn has_unsaved_edits(&self) -> bool {
+        self.change_count() > 0
+    }
+
     /// Press Use in this session.
     pub(crate) fn press_use_in_session(&mut self, cx: &mut Context<Self>) {
         self.use_in_session(cx);
@@ -373,6 +439,9 @@ impl ProfilesView {
         cx: &mut Context<Self>,
     ) -> Self {
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("profile-name"));
+        let profile_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(language::text(cx, "profiles.list.search"))
+        });
         let custom_input = cx.new(|cx| InputState::new(window, cx).placeholder("provider/model"));
         let model_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder(language::text(cx, "profiles.search_models"))
@@ -386,12 +455,18 @@ impl ProfilesView {
                     cx.notify();
                 }
             }),
+            cx.subscribe(&profile_search, |_, _, event: &InputEvent, cx| {
+                if let InputEvent::Change = event {
+                    cx.notify();
+                }
+            }),
             // ↑/↓/Enter/Esc in the open picker beat its focused search field
             // and the workspace's Esc, which would close the whole screen.
             cx.intercept_keystrokes(move |event, window, cx| {
                 let consumed = weak
                     .update(cx, |this, cx| {
                         this.model_menu_key(&event.keystroke, window, cx)
+                            || this.search_key(&event.keystroke, window, cx)
                     })
                     .unwrap_or(false);
                 if consumed {
@@ -417,6 +492,7 @@ impl ProfilesView {
                 },
             ),
         ];
+        subscriptions.push(cx.on_release(|this, cx| this.park(cx)));
         if let Some(session) = &session {
             subscriptions.push(cx.observe(session, |this, _, cx| this.session_changed(cx)));
         }
@@ -426,6 +502,7 @@ impl ProfilesView {
         let machine = session
             .as_ref()
             .and_then(|s| s.read(cx).remote_machine().map(str::to_string));
+        let machine_key = machine.clone();
         let mut this = Self {
             env: None,
             cwd,
@@ -450,6 +527,9 @@ impl ProfilesView {
             claude_accounts: None,
             _accounts_read: Task::ready(()),
             selected: None,
+            library: Library::opening(),
+            parked: parked::take(machine_key.as_deref(), cx),
+            focus: cx.focus_handle(),
             stored: Routing::default(),
             draft: Routing::default(),
             stored_mode: OrchestratorMode::default(),
@@ -461,6 +541,7 @@ impl ProfilesView {
             busy: false,
             name_mode: None,
             name_input,
+            profile_search,
             custom_target: None,
             custom_input,
             confirm: None,
@@ -1103,6 +1184,8 @@ impl ProfilesView {
         self.loading = false;
         self.error = None;
         let dirty = self.change_count() > 0;
+        let shown = self.selected.clone();
+        let waiting = self.parked.is_some();
         self.file = loaded.file;
         self.names = loaded.names;
         self.pin = loaded.pin;
@@ -1113,15 +1196,59 @@ impl ProfilesView {
             cx.emit(ProfilesEvent::Changed);
         }
         self.reselect(dirty);
+        if waiting && self.parked.is_none() {
+            self.say(
+                language::text(cx, "profiles.say.restored")
+                    .replace("{profile}", self.selected.as_deref().unwrap_or_default()),
+                Tone::Info,
+            );
+        }
+        if self.selected != shown || !self.library.revealed {
+            self.reveal_selected();
+        }
+    }
+
+    /// Show `profile`, for whoever opens the library on one: at once when it
+    /// is listed, else as soon as the list is read.
+    pub(crate) fn show_profile(&mut self, profile: String, cx: &mut Context<Self>) {
+        self.library.editing = true;
+        if self.file.has(&profile) {
+            self.set_aside();
+            self.select(Some(profile), false);
+            self.reveal_selected();
+        } else {
+            self.selected = Some(profile);
+        }
+        cx.notify();
+    }
+
+    /// It shows as a screen from here on (the composer's quick switch uses
+    /// it undrawn). A control that had the keyboard may go with it (a
+    /// confirmation, a name being typed): the screen takes it, not what is
+    /// behind.
+    pub(crate) fn keep_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._subscriptions
+            .push(cx.on_focus_lost(window, |this, window, cx| {
+                this.focus.focus(window, cx);
+            }));
+    }
+
+    /// The screen's focus, for the workspace to give it the keyboard.
+    pub(crate) fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
     }
 
     /// After `file` (and `pin`) changed: keep the shown profile while it
     /// still exists, and its unsaved edits (`dirty`) against the fresh store;
-    /// otherwise show the pin winner, the active profile or the first one.
+    /// otherwise show the one whose edits an earlier screen left unsaved,
+    /// this session's, the pin winner, the active profile or the first one.
     fn reselect(&mut self, dirty: bool) {
         let keep = self.selected.clone().filter(|s| self.file.has(s));
         let target = keep
             .clone()
+            .or_else(|| self.parked.as_ref().map(|parked| parked.profile.clone()))
+            .filter(|name| self.file.has(name))
+            .or_else(|| self.in_session.clone().filter(|s| self.file.has(s)))
             .or_else(|| self.pin_winner())
             .or_else(|| self.file.active.clone().filter(|a| self.file.has(a)))
             .or_else(|| self.file.names().next().map(str::to_string));
@@ -1143,12 +1270,18 @@ impl ProfilesView {
             .as_deref()
             .is_some_and(|n| self.file.controlled_engineering(n));
         if !keep_draft {
-            self.draft = self.stored.clone();
-            self.draft_mode = self.stored_mode;
-            self.draft_controlled = self.stored_controlled;
+            self.reset_draft();
         }
         self.selected = name;
+        self.unpark();
         self.custom_target = None;
+    }
+
+    /// Forget the shown profile's unsaved edits.
+    fn reset_draft(&mut self) {
+        self.draft = self.stored.clone();
+        self.draft_mode = self.stored_mode;
+        self.draft_controlled = self.stored_controlled;
     }
 
     fn say(&mut self, message: impl Into<String>, tone: Tone) {
@@ -1170,13 +1303,6 @@ impl ProfilesView {
         model
             .and_then(|m| self.catalog_model(m))
             .is_some_and(ModelChoice::supports_fast)
-    }
-
-    /// The levels a model supports: a catalog model without reasoning offers
-    /// only `off`; reasoning or unknown models offer every level.
-    fn supported_levels(&self, model: Option<&str>) -> Option<Vec<&'static str>> {
-        let choice = self.catalog_model(model?)?;
-        (!choice.reasoning).then(|| vec!["off"])
     }
 
     fn row_keys(&self) -> Vec<String> {
@@ -1204,19 +1330,33 @@ impl ProfilesView {
             + usize::from(self.draft_controlled != self.stored_controlled)
     }
 
+    /// Each job with the agents known here that do it.
+    fn jobs(&self) -> Vec<(Job, Vec<String>)> {
+        agent_jobs(&self.names)
+    }
+
+    /// The agents row `key` sets: every one, a job's, or the one it names.
     fn target_keys(&self, key: &str) -> Vec<String> {
         if key == ALL_ROW {
-            self.names.clone()
-        } else {
-            vec![key.to_string()]
+            return self.row_keys();
         }
+        self.jobs()
+            .into_iter()
+            .find(|(job, _)| job_row(*job) == key)
+            .map_or_else(|| vec![key.to_string()], |(_, agents)| agents)
     }
 
     fn row_label(key: &str, cx: &App) -> String {
         match key {
-            ORCHESTRATOR => language::text(cx, "profiles.say.row_orchestrator"),
-            ALL_ROW => language::text(cx, "profiles.say.row_every_agent"),
-            other => other.to_string(),
+            ORCHESTRATOR => language::text(cx, "profiles.job.orchestrator"),
+            ALL_ROW => language::text(cx, "profiles.row.all"),
+            other => Job::ALL
+                .into_iter()
+                .find(|job| job_row(*job) == other)
+                .map_or_else(
+                    || other.to_string(),
+                    |job| language::text(cx, library::job_texts(job).0),
+                ),
         }
     }
 }

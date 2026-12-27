@@ -696,17 +696,27 @@ impl SessionView {
             .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx)));
         // The mic toggle beside send, only on a Shell with the voice domain.
         let voice = self.render_voice_button(cx);
-        // The model, effort and plan chips every style keeps together.
+        // The profile, model, effort and plan chips every style keeps together.
         let controls = h_flex()
             .min_w_0()
             .flex_shrink(1.)
             .gap_1p5()
             .items_center()
+            // The profile gives its room up before the others: its name
+            // first, then to its icon, and a tiny pane leaves it out (the
+            // Profiles screen still opens from the menus).
+            .when(!collapse, |this| {
+                this.children(
+                    self.render_profile_picker(narrow, cx)
+                        .map(|chip| div().min_w_0().flex_shrink(1000.).child(chip)),
+                )
+            })
             .child(
                 div()
                     .min_w_0()
                     .flex_shrink(1.)
                     .overflow_hidden()
+                    .debug_selector(|| "model-chip".into())
                     .child(self.render_model_picker(narrow, cx)),
             )
             .when(

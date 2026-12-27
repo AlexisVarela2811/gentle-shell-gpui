@@ -21,12 +21,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.no_folder_chosen(cx);
         match &overlay {
             // Their query took the keyboard as they were built.
             Overlay::Palette(_) | Overlay::Explorer(_) => {}
             // Its search did too, when the window is wide enough to draw it.
             Overlay::Settings(view) if view.read(cx).search_focus(cx).is_focused(window) => {}
             Overlay::Review(view) => view.focus_handle(cx).focus(window, cx),
+            Overlay::Profiles(view) => view.read(cx).focus_handle().focus(window, cx),
             Overlay::Welcome(view) => view.read(cx).focus_handle().clone().focus(window, cx),
             // No focusable root of their own: the workspace's, which the
             // root tracks while an overlay is shown.
@@ -59,7 +61,7 @@ impl Workspace {
             .active_session()
             .map(|t| t.read(cx).commands())
             .unwrap_or_default();
-        let workspaces = self.workspace_rows();
+        let workspaces = self.workspace_rows(cx);
         let input = PaletteInput {
             tabs: self.palette_tabs(cx),
             commands,
@@ -95,18 +97,36 @@ impl Workspace {
 
     /// Every workspace as the switcher lists it, in the order the sidebar
     /// draws them, with what its agents do.
-    pub(super) fn workspace_rows(&self) -> Vec<WorkspaceRow> {
+    pub(super) fn workspace_rows(&self, cx: &App) -> Vec<WorkspaceRow> {
         self.workspace_sidebar_order()
             .into_iter()
             .map(|index| (index, &self.spaces[index]))
             .map(|(index, space)| WorkspaceRow {
+                id: space.id,
                 index,
                 name: space.name.clone(),
                 tabs: space.tabs.len(),
                 current: index == self.current,
-                activity: self.space_activity(space),
+                activity: self.space_activity(space, cx),
             })
             .collect()
+    }
+
+    /// Bring every pane's "finished" mark up to date, and what an open
+    /// switcher counts with them.
+    pub(super) fn sync_marks(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for pane in self.panes.values_mut() {
+            changed |= pane.sync_mark(cx);
+        }
+        if !changed {
+            return;
+        }
+        if let Some((Overlay::Palette(view), _)) = &self.overlay {
+            let rows = self.workspace_rows(cx);
+            view.update(cx, |view, cx| view.set_activity(rows, cx));
+        }
+        cx.notify();
     }
 
     /// Lists keymap file problems (one line each) among the notifications and
@@ -272,6 +292,7 @@ impl Workspace {
             PaletteAction::ContinueLastSession => self.continue_last_session(window, cx),
             PaletteAction::ToggleSidebar => self.request_sidebar(window, cx),
             PaletteAction::BrowseTabs => self.on_browse_tabs(&BrowseTabs, window, cx),
+            PaletteAction::CommandCenter => self.show_command_center(window, cx),
             PaletteAction::ToggleCompactSidebar => self.toggle_sidebar_compact(cx),
             PaletteAction::OpenFiles => self.select_right_tool(LayoutTool::Files, window, cx),
             PaletteAction::OpenGit => self.select_right_tool(LayoutTool::Git, window, cx),
@@ -407,10 +428,22 @@ impl Workspace {
             &view,
             window,
             |this, _, event: &ExplorerEvent, window, cx| {
+                // The Command center's message that waited for this folder.
+                let message = match event {
+                    ExplorerEvent::OpenAgent(_) | ExplorerEvent::OpenTerminal(_) => {
+                        this.message_for_the_folder(cx)
+                    }
+                    _ => None,
+                };
                 this.close_overlay(window, cx);
                 match event {
                     ExplorerEvent::OpenAgent(folder) => {
                         this.show_folder(folder.clone(), window, cx);
+                        if let Some(message) = message {
+                            this.show_command_center(window, cx);
+                            this.start_with(&message, this.current, window, cx);
+                            return;
+                        }
                         // "Open Gentle Shell in this folder": a workspace that
                         // has no agent yet gets one; one that has is shown.
                         if !this.agent_tabs().contains(&true) {
@@ -419,6 +452,9 @@ impl Workspace {
                     }
                     ExplorerEvent::OpenTerminal(folder) => {
                         this.show_folder(folder.clone(), window, cx);
+                        if let Some(message) = message {
+                            this.start_with(&message, this.current, window, cx);
+                        }
                         this.open_tab(PaneKind::Terminal, folder.clone(), None, None, window, cx);
                     }
                     ExplorerEvent::OpenFile(path) => this.open_file(path.clone(), window, cx),
@@ -493,11 +529,18 @@ impl Workspace {
                     &view,
                     window,
                     move |this, _, event: &ExplorerEvent, window, cx| {
+                        // The Command center's message that waited for this folder.
+                        let message = match event {
+                            ExplorerEvent::OpenAgent(_) => this.message_for_the_folder(cx),
+                            _ => None,
+                        };
                         this.close_overlay(window, cx);
                         match event {
                             ExplorerEvent::OpenAgent(folder) => {
                                 let folder = crate::features::explorer::remote_path(folder);
-                                if let Err(why) =
+                                if let Some(message) = message {
+                                    this.start_there(&fingerprint, &folder, message, window, cx);
+                                } else if let Err(why) =
                                     crate::features::remote::open_session(&fingerprint, &folder, cx)
                                 {
                                     window.push_notification(Notification::warning(why), cx);
@@ -1001,32 +1044,17 @@ impl Workspace {
             window,
             |this, _, event: &SessionsEvent, window, cx| match event {
                 SessionsEvent::Close => this.close_overlay(window, cx),
+                // With no agent in front (the Command center) it is a new tab.
                 SessionsEvent::NewSession => {
                     this.close_overlay(window, cx);
-                    if let Some(tab) = this.active_session() {
-                        tab.update(cx, |s, cx| s.new_session(window, cx));
+                    match this.active_session() {
+                        Some(tab) => tab.update(cx, |s, cx| s.new_session(window, cx)),
+                        None => this.on_new_tab(&NewTab, window, cx),
                     }
                 }
-                // The agent in the conversation's folder switches to it;
-                // with none there (another project's, or the only agent was
-                // closed) it opens in a new agent tab.
                 SessionsEvent::Open { path, cwd } => {
                     this.close_overlay(window, cx);
-                    let path = path.clone();
-                    match this
-                        .active_session()
-                        .filter(|tab| tab.read(cx).cwd() == cwd)
-                    {
-                        Some(tab) => tab.update(cx, |s, cx| s.open_session(path, cx)),
-                        None => this.open_tab(
-                            PaneKind::Agent,
-                            cwd.clone(),
-                            None,
-                            Some(path),
-                            window,
-                            cx,
-                        ),
-                    }
+                    this.open_conversation(path.clone(), cwd.clone(), window, cx);
                 }
                 SessionsEvent::Renamed { files, name } => this.show_renamed(files, name, cx),
             },
@@ -1038,10 +1066,82 @@ impl Workspace {
     /// built panes with their agent (a canvas keeps its floating agent's
     /// file), and the saved panes of tabs not built yet.
     pub(super) fn open_conversations(&self, cx: &App) -> Vec<OpenTab> {
-        let mut open: Vec<OpenTab> = self
+        let open = self.keyed_conversations(None, cx).into_iter();
+        open.map(|(_, tab)| tab).collect()
+    }
+
+    /// Open the conversation saved in `path`, worked on in `cwd`. The tab
+    /// that has it shows, also when it spells the file differently. Else the
+    /// agent in that folder switches to it; with none there (another
+    /// project's, or the only agent was closed) it opens in a new agent tab.
+    /// Of several tabs that have it, the one in front shows, else the first.
+    pub(super) fn open_conversation(
+        &mut self,
+        path: PathBuf,
+        cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let front = self.focused_pane();
+        let open = self.keyed_conversations(front, cx);
+        // The one in front may have it under another folder's path: only then
+        // are the files compared, for each one's name is its own.
+        let leads = front.map(SessionKey::Pane);
+        let other = open.first().is_some_and(|(key, tab)| {
+            Some(key) == leads.as_ref()
+                && tab.file != path
+                && tab.file.file_name() == path.file_name()
+        });
+        if let Some((key, _)) = open.iter().find(|(_, tab)| tab.file == path)
+            && !other
+        {
+            self.open_by_key(key, window, cx);
+            return;
+        }
+        let mut files: Vec<PathBuf> = open.into_iter().map(|(_, tab)| tab.file).collect();
+        files.push(path.clone());
+        let folder = cwd.clone();
+        // Chosen now: the user may show another tab meanwhile.
+        let agent = self
+            .active_session()
+            .filter(|tab| *tab.read(cx).cwd() == cwd);
+        cx.spawn_in(window, async move |this, cx| {
+            let resolved = cx
+                .background_executor()
+                .spawn(async move {
+                    resolved_open_paths(&files, &crate::features::backend::for_tab(&folder))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                // The tabs as they are now: one opened meanwhile compares by
+                // the path it gives.
+                let file = |file: &PathBuf| resolved.get(file).unwrap_or(file).clone();
+                let wanted = file(&path);
+                let mut open = this.keyed_conversations(front, cx).into_iter();
+                if let Some((key, _)) = open.find(|(_, tab)| file(&tab.file) == wanted) {
+                    this.open_by_key(&key, window, cx);
+                    return;
+                }
+                // Closed meanwhile, it has no tab to show it in.
+                let mut panes = this.panes.values();
+                let agent =
+                    agent.filter(|agent| panes.any(|pane| pane.session.as_ref() == Some(agent)));
+                match agent {
+                    Some(tab) => tab.update(cx, |s, cx| s.open_session(path, cx)),
+                    None => this.open_tab(PaneKind::Agent, cwd, None, Some(path), window, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// [`Self::open_conversations`], each with how its tab opens: pane
+    /// `front`'s first, then in the order of the tabs.
+    fn keyed_conversations(&self, front: Option<PaneId>, cx: &App) -> Vec<(SessionKey, OpenTab)> {
+        let mut open: Vec<(SessionKey, OpenTab)> = self
             .panes
-            .values()
-            .filter_map(|pane| match &pane.session {
+            .iter()
+            .filter_map(|(id, pane)| match &pane.session {
                 Some(session) => {
                     let file = {
                         let agent = session.read(cx);
@@ -1049,27 +1149,41 @@ impl Workspace {
                             .session_file()
                             .or_else(|| agent.launching_session().cloned())
                     };
-                    file.map(|file| OpenTab {
-                        file,
-                        session: Some(session.clone()),
+                    file.map(|file| {
+                        let session = Some(session.clone());
+                        (SessionKey::Pane(*id), OpenTab { file, session })
                     })
                 }
-                None => pane.session_file.clone().map(|file| OpenTab {
-                    file,
-                    session: None,
+                None => pane.session_file.clone().map(|file| {
+                    let session = None;
+                    (SessionKey::Pane(*id), OpenTab { file, session })
                 }),
             })
             .collect();
-        for tab in self.spaces.iter().flat_map(|space| &space.tabs) {
+        // Where each one's tab is, the ones in none last.
+        let mut place = HashMap::new();
+        let tabs = self.spaces.iter().flat_map(|space| &space.tabs);
+        for (ix, tab) in tabs.enumerate() {
+            for (leaf, id) in tab.leaves().into_iter().enumerate() {
+                place.insert(SessionKey::Pane(id), (ix, leaf));
+            }
             if let Some(saved) = tab.state.unbuilt() {
-                open.extend(saved.layout.leaves().into_iter().filter_map(|pane| {
-                    pane.session.map(|file| OpenTab {
-                        file,
-                        session: None,
-                    })
-                }));
+                for (leaf, pane) in saved.layout.leaves().into_iter().enumerate() {
+                    let Some(file) = pane.session else {
+                        continue;
+                    };
+                    let key = SessionKey::Saved { tab: tab.id, leaf };
+                    place.insert(key.clone(), (ix, leaf));
+                    let session = None;
+                    open.push((key, OpenTab { file, session }));
+                }
             }
         }
+        let front = front.map(SessionKey::Pane);
+        open.sort_by_key(|(key, _)| {
+            let place = place.get(key);
+            (Some(key) != front.as_ref(), place.is_none(), place.copied())
+        });
         open
     }
 
@@ -1123,22 +1237,39 @@ impl Workspace {
     }
 
     pub(super) fn open_profiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_profile(None, window, cx);
+    }
+
+    /// Open the profiles library, on `profile` when one is given.
+    pub(super) fn open_profile(
+        &mut self,
+        profile: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.start_active_session(window, cx);
         let cwd = self.active_cwd(cx);
         let models = self
             .active_session()
-            .map(|t| t.read(cx).model_choices())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(provider, id, name, reasoning)| ModelChoice {
-                provider,
-                id,
-                name,
-                reasoning,
-            })
-            .collect();
+            .map(|t| session_models(t.read(cx)))
+            .unwrap_or_default();
         let session = self.active_session();
         let view = cx.new(|cx| ProfilesView::new(cwd, models, session, window, cx));
+        if let Some(profile) = profile {
+            view.update(cx, |view, cx| view.show_profile(profile, cx));
+        }
+        self.show_profiles(view, window, cx);
+    }
+
+    /// Show the profiles library `view`, which reads and edits the active
+    /// agent's.
+    pub(super) fn show_profiles(
+        &mut self,
+        view: Entity<ProfilesView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        view.update(cx, |view, cx| view.keep_keyboard(window, cx));
         let subscription = cx.subscribe_in(&view, window, |this, _, event: &ProfilesEvent, window, cx| {
             let tab = this.active_session();
             match event {
@@ -1168,21 +1299,7 @@ impl Workspace {
                 ProfilesEvent::UseInSession { profile, model, thinking } => {
                     if let Some(tab) = tab {
                         let (profile, model, thinking) = (profile.clone(), model.clone(), thinking.clone());
-                        let note = format!(
-                            "{} \u{201c}{profile}\u{201d} {}",
-                            language::text(cx, "workspace.overlay.profile_applied.prefix"),
-                            language::text(cx, "workspace.overlay.profile_applied.suffix")
-                        );
-                        tab.update(cx, |s, cx| {
-                            s.note(note, cx);
-                            s.set_session_profile(Some(profile), cx);
-                            if let Some((provider, id)) = model {
-                                s.send_command(serde_json::json!({"type": "set_model", "provider": provider, "modelId": id}), cx);
-                            }
-                            if let Some(level) = thinking {
-                                s.send_command(serde_json::json!({"type": "set_thinking_level", "level": level}), cx);
-                            }
-                        });
+                        tab.update(cx, |s, cx| s.use_profile(profile, model, thinking, cx));
                     }
                 }
             }
@@ -1795,7 +1912,14 @@ mod tests {
             ws.close_overlay(window, cx);
 
             ws.open_profiles(window, cx);
-            assert!(ws.focus.is_focused(window), "Profiles took the keyboard");
+            let Some((Overlay::Profiles(profiles), _)) = &ws.overlay else {
+                panic!("Profiles is open")
+            };
+            let profiles = profiles.read(cx).focus_handle();
+            assert!(
+                profiles.contains_focused(window, cx),
+                "Profiles took the keyboard"
+            );
         });
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -1893,7 +2017,14 @@ mod tests {
         cx.update(|window, cx| {
             let ws = workspace.read(cx);
             assert!(ws.overlay.is_some(), "Profiles is open");
-            assert!(ws.focus.is_focused(window), "Profiles took the keyboard");
+            let Some((Overlay::Profiles(profiles), _)) = &ws.overlay else {
+                panic!("Profiles is open")
+            };
+            let profiles = profiles.read(cx).focus_handle();
+            assert!(
+                profiles.contains_focused(window, cx),
+                "Profiles took the keyboard"
+            );
         });
 
         // Its field takes the keyboard, then the field closes: nothing
@@ -1907,8 +2038,12 @@ mod tests {
         draw(&mut cx);
         draw(&mut cx);
         cx.update(|window, cx| {
+            let Some((Overlay::Profiles(profiles), _)) = &workspace.read(cx).overlay else {
+                panic!("Profiles is still open")
+            };
+            let profiles = profiles.read(cx).focus_handle();
             assert!(
-                workspace.read(cx).focus.is_focused(window),
+                profiles.contains_focused(window, cx),
                 "the screen took the keyboard back"
             );
         });
@@ -2378,6 +2513,46 @@ mod tests {
                 ws.pane_agent(ws.focused_pane().unwrap(), cx)
                     .expect("its agent")
             })
+        }
+
+        /// A canvas pane follows its floating agent to another conversation:
+        /// a notice of the new one opens it and is read with it, and one of
+        /// the last conversation no longer opens (review on issue #586).
+        #[gpui_kit::test]
+        fn a_canvas_agents_notices_follow_its_conversation(cx: &mut TestAppContext) {
+            use crate::features::notices::Reach;
+            use pi_rpc::Incoming;
+            let hello = json!({"type":"hello", "version":1, "exec":true});
+            let (workspace, mut cx, dir, _) = studio(cx, "canvas-notices", hello);
+            let agent = canvas_agent(&workspace, &dir, Default::default(), &mut cx);
+            for session in ["a", "b"] {
+                let shown = json!({"type": pi_rpc::remote::SNAPSHOT,
+                    "messages": [], "state": {"sessionId": session}});
+                let error = json!({"id": session, "method": "notify",
+                    "message": format!("from {session}"), "notifyType": "error"});
+                let batch = [
+                    Incoming::Event(shown),
+                    Incoming::Ui(serde_json::from_value(error).unwrap()),
+                ];
+                cx.update(|window, cx| {
+                    agent.update(cx, |agent, cx| agent.handle_batch(batch, window, cx))
+                });
+                cx.run_until_parked();
+            }
+            let notices = workspace.update(&mut cx, |ws, cx| {
+                ws.read_notices_of(ws.focused_pane().unwrap(), cx);
+                let store = ws.notices.read(cx);
+                store
+                    .iter()
+                    .filter(|notice| notice.message.starts_with("from "))
+                    .map(|notice| {
+                        let reach = ws.notice_reach(&notice.origin.unwrap());
+                        (notice.message.clone(), reach, notice.read)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(notices[0], ("from b".into(), Reach::Open, true));
+            assert_eq!(notices[1].1, Reach::SessionGone);
         }
 
         /// A Sign in button in a canvas' floating agent signs in where that

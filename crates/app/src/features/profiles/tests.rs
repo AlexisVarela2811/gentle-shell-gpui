@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use gentle_core::profiles::{
     AccountsProblem, AgentSource, OrchestratorMode, PinRead, PinStatus, RouteEntry, Routing,
     assignment_names, assignment_names_of, bootstrap_profiles, create_profile, delete_profile,
-    evaluate_pin, serialize_profiles, set_controlled_engineering, set_orchestrator_mode,
-    update_frontmatter_routing, update_profile,
+    evaluate_pin, parse_claude_accounts, serialize_profiles, set_controlled_engineering,
+    set_orchestrator_mode, update_frontmatter_routing, update_profile,
 };
 use pi_rpc::desktop_rpc::{
     AgentDefinitions, ApplyProfileOutcome, ApplyProfileResult, ConfigErrorCode, ConfigLayer,
@@ -37,6 +37,7 @@ use super::files::{
 use super::pins::{
     local_pin_write, pin_status_at, renamed_pin_write, repo_pin_write, rpc_pin_status, write_pin,
 };
+use super::row::{AccountMark, AccountTone, row_marks};
 
 struct Scratch(PathBuf);
 
@@ -77,6 +78,71 @@ fn entry(model: Option<&str>, thinking: Option<&str>, tier: Option<&str>) -> Rou
         thinking: thinking.map(str::to_string),
         tier: tier.map(str::to_string),
     }
+}
+
+#[test]
+fn declared_but_not_winning_shows_the_declared_mark() {
+    let marks = row_marks(true, false, false, false, None, "team");
+    assert!(marks.declared, "the declared marker stays visible");
+    assert!(!marks.pinned, "it is never presented as the winning pin");
+}
+
+#[test]
+fn unconfigured_bound_account_yields_the_warning_state() {
+    let accounts = parse_claude_accounts(
+        r#"{"version":1,"accounts":{"work":"t"},"bindings":{"missing-profile":"gone"}}"#,
+    )
+    .unwrap();
+    let marks = row_marks(
+        false,
+        false,
+        false,
+        false,
+        Some(&accounts),
+        "missing-profile",
+    );
+    assert_eq!(
+        marks.account,
+        Some(AccountMark {
+            name: "gone".into(),
+            tone: AccountTone::Warning,
+        })
+    );
+    let mark = marks.account.unwrap();
+    assert_eq!(
+        mark.description("Claude: {}", "not configured"),
+        "Claude: gone (not configured)"
+    );
+}
+
+#[test]
+fn configured_bound_account_yields_the_muted_state() {
+    let accounts = parse_claude_accounts(
+        r#"{"version":1,"accounts":{"work":"t"},"bindings":{"work-profile":"work"}}"#,
+    )
+    .unwrap();
+    let marks = row_marks(false, false, false, false, Some(&accounts), "work-profile");
+    assert_eq!(
+        marks.account,
+        Some(AccountMark {
+            name: "work".into(),
+            tone: AccountTone::Muted,
+        })
+    );
+    assert_eq!(
+        marks
+            .account
+            .unwrap()
+            .description("Claude: {}", "not configured"),
+        "Claude: work"
+    );
+}
+
+#[test]
+fn a_winning_pin_does_not_gain_a_declared_mark() {
+    let marks = row_marks(true, true, false, false, None, "team");
+    assert!(marks.pinned);
+    assert!(!marks.declared, "only the winner is marked");
 }
 
 #[test]

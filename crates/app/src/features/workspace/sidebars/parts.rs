@@ -8,7 +8,7 @@ use super::*;
 use crate::shared::language;
 
 /// A row, as tall as a Files tree row.
-pub(super) const ROW: f32 = 26.;
+pub(in super::super) const ROW: f32 = 26.;
 /// A tab row's indent under its workspace row: the chevron and its gap, so
 /// the tab's icon lines up with the workspace's badge.
 pub(super) const INDENT: f32 = 22.;
@@ -301,6 +301,7 @@ impl Workspace {
                         pane.item.kind,
                         pane.running,
                         pane.needs_you,
+                        pane.done_unseen,
                     ))
                 })
                 .collect(),
@@ -308,72 +309,88 @@ impl Workspace {
                 .layout
                 .leaves()
                 .iter()
-                .map(|pane| (None, saved_title(pane, cx), pane.kind, false, false))
+                .map(|pane| {
+                    let needs_you = saved_needs_you(pane, cx);
+                    let title = saved_title(pane, cx);
+                    (None, title, pane.kind, false, needs_you, false)
+                })
                 .collect(),
         };
         items
             .into_iter()
             .enumerate()
-            .map(|(index, (pane, title, kind, running, needs_you))| {
-                let selected = entry.shown && pane.is_some() && pane == entry.pane;
-                let color = if needs_you {
-                    ui::warning()
-                } else if running {
-                    ui::accent()
-                } else {
-                    ui::muted()
-                };
-                h_flex()
-                    .id(SharedString::from(format!(
-                        "sidebar-split-{tab_id}-{index}"
-                    )))
-                    .role(Role::Tab)
-                    .aria_label(title.clone())
-                    .aria_selected(selected)
-                    .relative()
-                    .h(rems(ROW / 16.))
-                    .pl(rems(30. / 16.))
-                    .pr_2()
-                    .gap_1p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .when(selected, |d| d.bg(ui::raised()))
-                    .hover(|d| d.bg(ui::surface_hover()))
-                    .child(Icon::new(kind.icon()).small().text_color(color))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(ui::fg())
-                            .child(title),
-                    )
-                    .children(expanded_agent_status(
-                        running,
-                        needs_you,
-                        cx.reduce_motion(),
-                    ))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(pane) = pane {
-                            this.reveal_pane(pane, window, cx);
-                        } else if let Some(tab_index) = this
-                            .spaces
-                            .get(space)
-                            .and_then(|s| s.tabs.iter().position(|t| t.id == tab_id))
-                        {
-                            if let TabState::Unbuilt(saved) =
-                                &mut this.spaces[space].tabs[tab_index].state
+            .map(
+                |(index, (pane, title, kind, running, needs_you, done_unseen))| {
+                    use gentle_core::tab_attention::{TabStatus, tab_status};
+                    let selected = entry.shown && pane.is_some() && pane == entry.pane;
+                    let status = tab_status(needs_you, running, done_unseen);
+                    // It outranks a success, as in a tab's row.
+                    let failed = matches!(status, None | Some(TabStatus::DoneUnseen))
+                        && pane.is_some_and(|id| self.pane_failed(id, cx));
+                    let color = match status {
+                        _ if failed => ui::danger(),
+                        Some(TabStatus::NeedsYou) => ui::warning(),
+                        Some(TabStatus::Running) => ui::accent(),
+                        Some(TabStatus::DoneUnseen) => ui::success(),
+                        None => ui::muted(),
+                    };
+                    h_flex()
+                        .id(SharedString::from(format!(
+                            "sidebar-split-{tab_id}-{index}"
+                        )))
+                        .role(Role::Tab)
+                        .aria_label(title.clone())
+                        .aria_selected(selected)
+                        .relative()
+                        .h(rems(ROW / 16.))
+                        .pl(rems(30. / 16.))
+                        .pr_2()
+                        .gap_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .when(selected, |d| d.bg(ui::raised()))
+                        .hover(|d| d.bg(ui::surface_hover()))
+                        .child(Icon::new(kind.icon()).small().text_color(color))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(ui::fg())
+                                .child(title),
+                        )
+                        .children(if failed {
+                            Some(failed_agent_status())
+                        } else {
+                            expanded_agent_status(
+                                running,
+                                needs_you,
+                                status == Some(TabStatus::DoneUnseen),
+                                cx.reduce_motion(),
+                            )
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(pane) = pane {
+                                this.reveal_pane(pane, window, cx);
+                            } else if let Some(tab_index) = this
+                                .spaces
+                                .get(space)
+                                .and_then(|s| s.tabs.iter().position(|t| t.id == tab_id))
                             {
-                                saved.focused = index;
+                                if let TabState::Unbuilt(saved) =
+                                    &mut this.spaces[space].tabs[tab_index].state
+                                {
+                                    saved.focused = index;
+                                }
+                                this.spaces[space].active = tab_index;
+                                this.switch_workspace(space, window, cx);
                             }
-                            this.spaces[space].active = tab_index;
-                            this.switch_workspace(space, window, cx);
-                        }
-                    }))
-                    .test_support()
-                    .into_any_element()
-            })
+                        }))
+                        .test_support()
+                        .into_any_element()
+                },
+            )
             .collect()
     }
 

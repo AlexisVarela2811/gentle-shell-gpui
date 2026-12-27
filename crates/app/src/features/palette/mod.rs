@@ -94,6 +94,8 @@ pub enum PaletteAction {
     ToggleCompactSidebar,
     /// Move through the tab sidebar from the keyboard.
     BrowseTabs,
+    /// Go back to the Command center.
+    CommandCenter,
     OpenFiles,
     OpenGit,
     SetLayoutPreset(LayoutPreset),
@@ -238,6 +240,8 @@ impl Category {
 /// A workspace as the switcher lists it.
 #[derive(Clone, Debug)]
 pub struct WorkspaceRow {
+    /// The same workspace's while the app runs, wherever it moves.
+    pub id: u64,
     /// Index in the window's workspace list.
     pub index: usize,
     pub name: String,
@@ -246,12 +250,14 @@ pub struct WorkspaceRow {
     pub activity: Activity,
 }
 
-/// What a workspace's agents are doing: how many work and how many wait on
-/// you (an agent that waits isn't counted as working).
+/// What a workspace's agents are doing: how many work, how many wait on
+/// you (an agent that waits isn't counted as working), and how many finished
+/// a run nobody has seen yet (issue #586).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Activity {
     pub working: usize,
     pub needs_you: usize,
+    pub done: usize,
 }
 
 /// A tab of any workspace as the palette lists it.
@@ -456,6 +462,18 @@ impl PaletteView {
     pub fn set_workspaces(&mut self, workspaces: Vec<WorkspaceRow>, cx: &mut Context<Self>) {
         self.workspaces = workspaces;
         self.refresh_rows(cx);
+        cx.notify();
+    }
+
+    /// Only what their agents do changed: the rows stay, and with them the
+    /// one Enter runs. The workspaces they name may have moved or gone since:
+    /// each takes its own's activity, or keeps what it had.
+    pub fn set_activity(&mut self, workspaces: Vec<WorkspaceRow>, cx: &mut Context<Self>) {
+        for shown in &mut self.workspaces {
+            if let Some(now) = workspaces.iter().find(|now| now.id == shown.id) {
+                shown.activity = now.activity;
+            }
+        }
         cx.notify();
     }
 }

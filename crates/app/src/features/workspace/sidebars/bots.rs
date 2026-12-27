@@ -392,6 +392,7 @@ impl Workspace {
                     .children(super::expanded_agent_status(
                         working > 0,
                         needs_you && working == 0,
+                        false,
                         cx.reduce_motion(),
                     ))
                     .child(
@@ -569,11 +570,11 @@ impl Workspace {
         }
         .into();
         let indicator = match doing {
-            Doing::Working => super::expanded_agent_status(true, false, cx.reduce_motion()),
-            Doing::NeedsYou => super::expanded_agent_status(false, true, cx.reduce_motion()),
-            Doing::Starting => super::expanded_agent_status(true, false, cx.reduce_motion()),
+            Doing::Working => super::expanded_agent_status(true, false, false, cx.reduce_motion()),
+            Doing::NeedsYou => super::expanded_agent_status(false, true, false, cx.reduce_motion()),
+            Doing::Starting => super::expanded_agent_status(true, false, false, cx.reduce_motion()),
             Doing::Failed => Some(super::failed_agent_status()),
-            _ => None,
+            _ => super::session_status(None, self.finished_unseen(open), cx.reduce_motion()),
         };
         let selector = format!("bot-assignment-{id}");
         let tag = format!("bot-assignment-{id}-{}", doing.tag());

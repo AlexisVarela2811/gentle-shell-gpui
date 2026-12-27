@@ -1,91 +1,128 @@
-//! The route table's model, effort and tier cells and their menus; the
-//! model picker itself is `model_menu`.
+//! A row's model, effort and Fast cells and their menus; the model picker
+//! itself is `model_menu`. A row stands for one agent, a job or every agent.
 
 use crate::shared::button::ActionButton;
 use gentle_core::profiles::{
-    ORCHESTRATOR, RouteEntry, THINKING_LEVELS, clamp_level, is_review_role,
+    RouteEntry, Shared, THINKING_LEVELS, clamp_level, is_review_role, job_route, parse_model_ref,
+    shared_model, shared_thinking, takes_effort,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::features::profiles::{ALL_ROW, ProfilesView};
+use crate::features::profiles::{ALL_ROW, ProfilesView, supported_levels};
 use crate::shared::language;
 use crate::shared::ui;
 
-use super::{EFFORT_W, TIER_W};
+/// The effort and Fast cells' widths, px at 100 %.
+const EFFORT_W: f32 = 108.;
+const FAST_W: f32 = 76.;
 
 impl ProfilesView {
     pub(in crate::features::profiles) fn inherit_label(&self, key: &str, cx: &App) -> String {
         match key {
-            ORCHESTRATOR => language::text(cx, "profiles.cell.leave_untouched"),
-            ALL_ROW => language::text(cx, "profiles.cell.inherit"),
+            k if Self::is_orchestrator(k) => language::text(cx, "profiles.cell.leave_untouched"),
             k if is_review_role(k) => language::text(cx, "profiles.cell.pi_persisted_model"),
             _ => language::text(cx, "profiles.cell.inherit"),
         }
     }
 
-    /// The value one row shows; the every-agent row shows the shared value or
-    /// "mixed".
-    pub(super) fn current_value(
-        &self,
-        key: &str,
-        field: fn(&RouteEntry) -> &Option<String>,
-    ) -> Result<Option<String>, ()> {
+    /// The model a row shows: every agent's when they share it, else what
+    /// most of the row's agents have.
+    pub(super) fn row_model(&self, key: &str) -> Shared {
+        let keys = self.target_keys(key);
         if key == ALL_ROW {
-            let values: Vec<Option<String>> = self
-                .names
-                .iter()
-                .map(|n| self.draft.get(n).and_then(|e| field(e).clone()))
-                .collect();
-            return match values.first() {
-                Some(first) if values.iter().all(|v| v == first) => Ok(first.clone()),
-                Some(_) => Err(()),
-                None => Ok(None),
-            };
+            shared_model(&self.draft, &keys)
+        } else {
+            Shared::Same(job_route(&self.draft, &keys).entry.model)
         }
-        Ok(self.draft.get(key).and_then(|e| field(e).clone()))
     }
 
-    fn is_edited(&self, key: &str, field: fn(&RouteEntry) -> &Option<String>) -> bool {
+    /// The effort a row shows, as [`Self::row_model`].
+    fn row_thinking(&self, key: &str) -> Shared {
+        let keys = self.target_keys(key);
         if key == ALL_ROW {
-            return false;
+            shared_thinking(&self.draft, &keys)
+        } else {
+            Shared::Same(job_route(&self.draft, &keys).entry.thinking)
         }
-        self.draft.get(key).and_then(|e| field(e).as_ref())
-            != self.stored.get(key).and_then(|e| field(e).as_ref())
+    }
+
+    /// Whether any agent of the row has an unsaved `field`.
+    fn is_edited(&self, key: &str, field: fn(&RouteEntry) -> &Option<String>) -> bool {
+        self.target_keys(key).iter().any(|key| {
+            self.draft.get(key).and_then(|e| field(e).as_ref())
+                != self.stored.get(key).and_then(|e| field(e).as_ref())
+        })
+    }
+
+    /// The efforts to choose from: the ones some agent of the row can take.
+    pub(in crate::features::profiles) fn row_levels(&self, key: &str) -> Vec<&'static str> {
+        let supported: Vec<_> = self
+            .target_keys(key)
+            .iter()
+            .filter(|key| takes_effort(&self.draft, key))
+            .map(|key| {
+                let model = self.draft.get(key).and_then(|e| e.model.as_deref());
+                supported_levels(&self.models, model)
+            })
+            .collect();
+        THINKING_LEVELS
+            .iter()
+            .copied()
+            .filter(|level| {
+                supported
+                    .iter()
+                    .any(|levels| levels.as_ref().is_none_or(|l| l.contains(level)))
+            })
+            .collect()
+    }
+
+    /// A cell's trigger, as every select in the app: the value, and a
+    /// chevron; `warning` while it isn't saved.
+    fn cell_trigger(&self, id: String, label: String, set: bool, edited: bool) -> ActionButton {
+        ui::tab_stop(
+            ActionButton::new(SharedString::from(id))
+                .small()
+                .w_full()
+                .font_family(ui::mono())
+                .text_size(ui::code_rems(12.))
+                .text_color(if edited {
+                    ui::warning()
+                } else if set {
+                    ui::fg()
+                } else {
+                    ui::muted()
+                })
+                .label(label)
+                .dropdown_caret(true)
+                .disabled(self.busy),
+        )
     }
 
     pub(super) fn render_model_cell(&self, key: &str, cx: &mut Context<Self>) -> AnyElement {
-        let current = self.current_value(key, |e| &e.model);
+        let current = self.row_model(key);
         let inherit = self.inherit_label(key, cx);
         let label = match &current {
-            Ok(Some(model)) => model.clone(),
-            Ok(None) if key != ORCHESTRATOR && is_review_role(key) => {
+            Shared::Same(Some(model)) => {
+                parse_model_ref(model).map_or_else(|| model.clone(), |(_, id)| id)
+            }
+            Shared::Same(None) if is_review_role(key) => {
                 language::text(cx, "profiles.cell.pi_default")
             }
-            Ok(None) => inherit.clone(),
-            Err(()) => language::text(cx, "profiles.cell.mixed"),
+            Shared::Same(None) => inherit.clone(),
+            Shared::Mixed => language::text(cx, "profiles.cell.mixed"),
         };
         let edited = self.is_edited(key, |e| &e.model);
-        let color = if edited {
-            ui::warning()
-        } else if matches!(current, Ok(Some(_))) {
-            ui::fg()
-        } else {
-            ui::muted()
-        };
-        let trigger = ActionButton::new(SharedString::from(format!("model-{key}")))
-            .ghost()
-            .xsmall()
-            .w_full()
-            .font_family(ui::mono())
-            .text_size(ui::code_rems(12.))
-            .text_color(color)
-            .label(label)
-            .dropdown_caret(true)
-            .disabled(self.busy);
+        let set = matches!(current, Shared::Same(Some(_)));
+        let mut trigger = self.cell_trigger(format!("model-{key}"), label, set, edited);
+        // The provider too: two may serve the same model.
+        if let Shared::Same(Some(model)) = current {
+            trigger = trigger.tooltip(model);
+        }
         // A stretched column gives the trigger a definite width, so a long
         // model id ellipsizes instead of spilling into the effort column.
         v_flex()
@@ -97,12 +134,8 @@ impl ProfilesView {
     }
 
     pub(super) fn render_effort_cell(&self, key: &str, cx: &mut Context<Self>) -> AnyElement {
-        let model = if key == ALL_ROW {
-            None
-        } else {
-            self.draft.get(key).and_then(|e| e.model.clone())
-        };
-        if key == ORCHESTRATOR && model.is_none() {
+        let model = self.row_model(key);
+        if Self::is_orchestrator(key) && model == Shared::Same(None) {
             return div()
                 .w(rems(EFFORT_W / 16.))
                 .flex_shrink_0()
@@ -112,49 +145,28 @@ impl ProfilesView {
                 .child(language::text(cx, "profiles.cell.follows_model"))
                 .into_any_element();
         }
-        let supported = if key == ALL_ROW {
-            let known: Vec<Vec<&str>> = self
-                .names
-                .iter()
-                .filter_map(|n| {
-                    self.supported_levels(self.draft.get(n).and_then(|e| e.model.as_deref()))
-                })
-                .collect();
-            (!known.is_empty()).then(|| {
-                THINKING_LEVELS
-                    .iter()
-                    .copied()
-                    .filter(|l| known.iter().all(|k| k.contains(l)))
-                    .collect::<Vec<_>>()
-            })
-        } else {
-            self.supported_levels(model.as_deref())
+        let current = self.row_thinking(key);
+        let supported = match &model {
+            Shared::Same(model) => supported_levels(&self.models, model.as_deref()),
+            Shared::Mixed => None,
         };
-        let current = self.current_value(key, |e| &e.thinking);
         let label = match &current {
-            Ok(Some(level)) => match &supported {
+            Shared::Same(Some(level)) => match &supported {
                 Some(levels) if !levels.contains(&level.as_str()) => {
                     format!("{level} → {}", clamp_level(level, levels))
                 }
                 _ => level.clone(),
             },
-            Ok(None) if is_review_role(key) => language::text(cx, "profiles.cell.pi_default"),
-            Ok(None) => language::text(cx, "profiles.cell.inherit"),
-            Err(()) => language::text(cx, "profiles.cell.mixed"),
+            Shared::Same(None) if is_review_role(key) => {
+                language::text(cx, "profiles.cell.pi_default")
+            }
+            Shared::Same(None) => language::text(cx, "profiles.cell.inherit"),
+            Shared::Mixed => language::text(cx, "profiles.cell.mixed"),
         };
         let edited = self.is_edited(key, |e| &e.thinking);
-        let color = if edited {
-            ui::warning()
-        } else if matches!(current, Ok(Some(_))) {
-            ui::fg()
-        } else {
-            ui::muted()
-        };
-        let options: Vec<&'static str> = THINKING_LEVELS
-            .iter()
-            .copied()
-            .filter(|l| supported.as_ref().is_none_or(|s| s.contains(l)))
-            .collect();
+        let set = matches!(current, Shared::Same(Some(_)));
+        let trigger = self.cell_trigger(format!("effort-{key}"), label, set, edited);
+        let options = self.row_levels(key);
         let inherit = if is_review_role(key) {
             language::text(cx, "profiles.cell.pi_persisted_effort")
         } else {
@@ -166,17 +178,10 @@ impl ProfilesView {
         let key = key.to_string();
         let toggle_key = key.clone();
         // `None` when the agents differ: then no option is the chosen one.
-        let current = current.ok();
-        let trigger = ActionButton::new(SharedString::from(format!("effort-{key}")))
-            .ghost()
-            .xsmall()
-            .w_full()
-            .font_family(ui::mono())
-            .text_size(ui::code_rems(12.))
-            .text_color(color)
-            .label(label)
-            .dropdown_caret(true)
-            .disabled(self.busy);
+        let current = match current {
+            Shared::Same(level) => Some(level),
+            Shared::Mixed => None,
+        };
         let menu = Popover::new(SharedString::from(format!("effort-menu-{key}")))
             .anchor(Anchor::TopLeft)
             .trigger(trigger)
@@ -283,44 +288,34 @@ impl ProfilesView {
             .into_any_element()
     }
 
-    pub(super) fn render_tier_cell(&self, key: &str, cx: &mut Context<Self>) -> AnyElement {
-        let entry = self.draft.get(key);
-        let model = entry.and_then(|e| e.model.as_deref());
-        let tier = entry.and_then(|e| e.tier.as_deref());
-        let edited = self.is_edited(key, |e| &e.tier);
-        let cell = div().w(rems(TIER_W / 16.)).flex_shrink_0();
-        if key == ALL_ROW {
+    /// The Fast switch, on the rows whose model offers it.
+    pub(super) fn render_fast_cell(&self, key: &str, cx: &mut Context<Self>) -> AnyElement {
+        let cell = div().w(rems(FAST_W / 16.)).flex_none();
+        let Some(on) = self.row_fast(key) else {
             return cell.into_any_element();
-        }
-        if !self.fast_capable(model) {
-            let text = match tier {
-                Some(tier) => format!("{tier}{}", language::text(cx, "profiles.cell.na_suffix")),
-                None => "—".into(),
-            };
-            return cell
-                .px_2()
-                .text_xs()
-                .text_color(ui::faint())
-                .child(text)
-                .into_any_element();
-        }
-        let fast = tier == Some("fast");
+        };
+        let edited = self.is_edited(key, |e| &e.tier);
+        let row = Self::row_label(key, cx);
         let key = key.to_string();
-        cell.child(
-            ActionButton::new(SharedString::from(format!("tier-{key}")))
-                .xsmall()
-                .when(fast, |b| b.outline().selected(true))
-                .when(!fast, |b| b.ghost())
-                .when(edited, |b| b.text_color(ui::warning()))
-                .icon(Icon::new(IconName::Zap).when(fast, |i| i.text_color(ui::champagne())))
-                .label(match tier {
-                    Some("fast") => language::text(cx, "profiles.cell.fast"),
-                    Some(_) => language::text(cx, "profiles.cell.standard"),
-                    None => language::text(cx, "profiles.cell.standard"),
-                })
+        cell.text_color(if edited {
+            ui::warning()
+        } else if on {
+            ui::fg()
+        } else {
+            ui::muted()
+        })
+        .child(
+            Switch::new(SharedString::from(format!("fast-{key}")))
+                .small()
+                .checked(on)
+                .color(ui::accent())
+                .label(language::text(cx, "profiles.cell.fast"))
+                .accessibility_label(
+                    language::text(cx, "profiles.cell.fast_for").replace("{row}", &row),
+                )
                 .tooltip(language::text(cx, "profiles.cell.fast_tip"))
                 .disabled(self.busy)
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle_tier(&key, cx))),
+                .on_click(cx.listener(move |this, on: &bool, _, cx| this.set_fast(&key, *on, cx))),
         )
         .into_any_element()
     }
