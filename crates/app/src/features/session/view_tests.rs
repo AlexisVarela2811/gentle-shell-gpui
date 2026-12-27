@@ -479,6 +479,65 @@ fn a_snapshot_starts_the_desktop_channel_over(cx: &mut TestAppContext) {
     assert_eq!(ids, ["agent-2"]);
 }
 
+/// A session that woke without a snapshot has another agent all the same,
+/// which numbers its Desktop events from 1: the tab follows them from the
+/// first one and reads that agent's commands, and what it shows and the draft
+/// stay (#1649).
+#[cfg(unix)]
+#[gpui::test]
+fn a_replaced_agent_without_a_snapshot_starts_the_desktop_channel_over(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let agents = |seq: u64, id: &str| {
+        Incoming::Ui(widget(json!({
+            "schema": SCHEMA, "kind": "event", "seq": seq, "event": "agents_update",
+            "data": {"agents": [{
+                "id": id, "agent": "explore", "status": "running",
+                "model": "anthropic/claude-sonnet-4", "lastStep": "running",
+                "usage": {"total": 10, "cost": 0.0},
+            }]},
+        })))
+    };
+    let last_seq = |view: &Entity<SessionView>, cx: &mut VisualTestContext| {
+        view.update(cx, |view, _| view.desktop.session().last_sequence())
+    };
+    let (view, cx) = open(&[], cx);
+    let backend = Backend::start(&view, cx);
+    view.update_in(cx, |view, window, cx| {
+        view.transcript
+            .load_messages(&[json!({"role": "user", "content": "hello"})]);
+        view.composer()
+            .update(cx, |state, cx| state.set_value("draft", window, cx));
+        view.handle_batch((2..=9).map(|seq| agents(seq, "old")), window, cx);
+    });
+    assert_eq!(last_seq(&view, cx), Some(9));
+
+    // The new agent's first event comes before its channel is asked over.
+    view.update_in(cx, |view, window, cx| {
+        let replaced = Incoming::Event(json!({"type": pi_rpc::remote::AGENT_REPLACED}));
+        view.handle_batch([replaced, agents(1, "new")], window, cx);
+    });
+    assert_eq!(last_seq(&view, cx), Some(1), "its first event is accepted");
+    seed(&view, &[], cx);
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([agents(2, "new")], window, cx);
+    });
+    view.read_with(cx, |view, cx| {
+        let ids: Vec<_> = view.desktop.subagents().iter().map(|a| &a.id).collect();
+        assert_eq!(ids, ["new"]);
+        assert!(
+            matches!(
+                view.transcript.items.as_slice(),
+                [gentle_core::transcript::Item::User { text, .. }] if text == "hello"
+            ),
+            "the conversation stays"
+        );
+        assert_eq!(view.composer().read(cx).value().to_string(), "draft");
+    });
+    backend.settle(&view, cx, |read| read.iter().any(|c| c == "get_commands"));
+    backend.stop(&view, cx);
+}
+
 /// A command typed into an empty tab whose session slept is answered by the
 /// agent that wakes for it, after that agent's snapshot: the snapshot keeps
 /// gathering the command's output for its result card.

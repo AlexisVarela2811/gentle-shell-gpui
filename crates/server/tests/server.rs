@@ -12561,6 +12561,11 @@ fn hibernating_stops_the_agent_keeps_the_session_listed_and_a_prompt_wakes_it() 
         .find(|message| message["type"] == "snapshot")
         .unwrap_or_else(|| panic!("no snapshot after the wake: {before:?}"));
     assert_eq!(snapshot["session"], session.as_str());
+    // The snapshot says so on its own (#1649).
+    assert!(
+        !before.iter().any(|m| m["type"] == "agent_replaced"),
+        "{before:?}"
+    );
     let started = agents_started(&scratch);
     assert_eq!(started.len(), 2, "{started:?}");
     assert_eq!(
@@ -12652,6 +12657,21 @@ fn a_get_messages_that_wakes_a_paged_session_answers_with_its_page() {
     );
 }
 
+/// Of what a client got from a wake without a snapshot, one message says
+/// another agent answers now, before anything that agent said (#1649).
+fn assert_agent_replaced_once(session: &str, messages: &[Value]) {
+    let told = json!({"type": "agent_replaced", "session": session});
+    let first = messages.iter().find(|message| {
+        matches!(
+            message["type"].as_str(),
+            Some("agent_replaced" | "event" | "response")
+        )
+    });
+    assert_eq!(first, Some(&told), "{messages:?}");
+    let times = messages.iter().filter(|m| m["type"] == "agent_replaced");
+    assert_eq!(times.count(), 1, "{messages:?}");
+}
+
 /// A wake whose new agent can't be read for a snapshot (its `get_state`
 /// fails) sends no made-up snapshot: the client keeps following, and the
 /// waking prompt is answered once, as the agent answered it (#1173).
@@ -12704,6 +12724,8 @@ fn a_wake_whose_snapshot_fails_answers_the_waking_request_once() {
         }
     }
     assert!(!after.iter().any(|m| m["id"] == "p2"), "{after:?}");
+    seen.append(&mut after);
+    assert_agent_replaced_once(&session, &seen);
     assert_eq!(agents_started(&scratch).len(), 2);
 }
 
@@ -12760,6 +12782,8 @@ fn a_wake_whose_snapshot_read_stalls_answers_the_waking_request_once() {
         }
     }
     assert!(!after.iter().any(|m| m["id"] == "p2"), "{after:?}");
+    seen.append(&mut after);
+    assert_agent_replaced_once(&session, &seen);
     assert_eq!(agents_started(&scratch).len(), 2);
 }
 
@@ -12800,6 +12824,7 @@ fn a_wake_whose_messages_read_stalls_keeps_what_the_agent_said() {
             match message["type"].as_str() {
                 Some("event") => seen.push(message["record"]["type"].clone()),
                 Some("response") => seen.push(message["id"].clone()),
+                Some("agent_replaced") => seen.push(message["type"].clone()),
                 Some("snapshot" | "detached") => panic!("{message}"),
                 _ => {}
             }
@@ -12810,7 +12835,14 @@ fn a_wake_whose_messages_read_stalls_keeps_what_the_agent_said() {
     }
     assert_eq!(
         seen,
-        ["agent_start", "r2", "extension_ui_request", "q3", "p4"]
+        [
+            "agent_replaced",
+            "agent_start",
+            "r2",
+            "extension_ui_request",
+            "q3",
+            "p4"
+        ]
     );
     assert_eq!(agents_started(&scratch).len(), 2);
 }

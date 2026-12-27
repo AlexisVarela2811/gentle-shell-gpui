@@ -5013,13 +5013,15 @@ impl Forwarder {
     }
 
     /// A woken agent could not be read for a snapshot (`why`): no made-up
-    /// snapshot replaces the conversation the client shows. It follows the
+    /// snapshot replaces the conversation the client shows. It is told another
+    /// agent answers now, which a snapshot says on its own, and follows that
     /// agent from its start: all it said before the `get_messages` answer
     /// (`early`) and after it (`held`), in order, so the request that woke it
     /// is answered once and never sent again. A read's late answer matches no
     /// request of the client's and is not sent.
     fn follow_unread(&self, early: Vec<Value>, held: Vec<Value>, why: &str) -> Result<(), End> {
         eprintln!("session {}: no snapshot for a wake: {why}", self.session);
+        self.deliver(&wire::agent_replaced(&self.session))?;
         for record in early.into_iter().chain(held) {
             self.forward(record)?;
         }

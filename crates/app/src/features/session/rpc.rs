@@ -1013,7 +1013,7 @@ impl SessionView {
     /// decides whether Gentle Desktop's extension is there at all. The prompt
     /// carrying a Desktop record must never be sent on a guess, because a Shell
     /// without the command would run that JSON as a conversation prompt.
-    fn refresh_commands(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_commands(&mut self, cx: &mut Context<Self>) {
         self.request(json!({"type": "get_commands"}), cx, |this, result, cx| {
             // Read before the result is consumed: a failed listing leaves the
             // channel closed, and `report` puts that error in the conversation.

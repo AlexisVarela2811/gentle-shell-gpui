@@ -269,6 +269,9 @@
 //!   oversized session records yield a session error with the request id
 //!   when applicable.
 //! - `{"type":"event","session":"…","record":{…}}`
+//! - `{"type":"agent_replaced","session":"…"}`: a hibernated session woke for
+//!   an attached device and its new agent gave no snapshot. What follows is
+//!   that agent's, from its start: it numbers its Desktop events from 1 again.
 //! - `{"type":"response","session":"…","id":"…","record":{…}}`: the
 //!   backend's response record, its `id` the device's.
 //! - `{"type":"resolved","session":"…","id":"…"}`: a question was answered,
@@ -3454,6 +3457,12 @@ pub fn response(session: &str, id: &str, mut record: Value) -> Value {
 
 pub fn resolved(session: &str, id: &str) -> Value {
     json!({"type": "resolved", "session": session, "id": id})
+}
+
+/// A new agent answers `session` from here on, with no snapshot of it. Older
+/// clients ignore it.
+pub fn agent_replaced(session: &str) -> Value {
+    json!({"type": "agent_replaced", "session": session})
 }
 
 pub fn detached(session: &str, reason: &str) -> Value {

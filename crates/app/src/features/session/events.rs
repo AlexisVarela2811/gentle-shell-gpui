@@ -188,6 +188,14 @@ impl SessionView {
                 self.refresh_stats(cx);
             }
             Some(pi_rpc::remote::SNAPSHOT) => self.apply_snapshot(event, cx),
+            // As a snapshot does for the agent behind it, but what the tab
+            // shows stays. It marks the tab `live`: a question that follows
+            // is one this agent just asked.
+            Some(pi_rpc::remote::AGENT_REPLACED) => {
+                self.reset_desktop_channel();
+                self.permission.reset(self.desktop.session());
+                self.refresh_commands(cx);
+            }
             Some(pi_rpc::remote::RESOLVED) => {
                 let id = event["id"].as_str().unwrap_or_default();
                 if let Some(index) = self.extension.dialogs.iter().position(|d| d.id == id) {

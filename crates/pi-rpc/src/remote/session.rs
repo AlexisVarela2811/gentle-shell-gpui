@@ -1,9 +1,9 @@
 //! The device side of the session relay: one of a host's sessions followed
 //! through this computer's [`Connection`] to it, as a tab follows its own
 //! backend. What the host sends for the session comes out as the
-//! [`Incoming`] items a [`crate::PiProcess`] gives, plus four events of
-//! the relay's own ([`SNAPSHOT`], [`RESOLVED`], [`RECONNECTING`],
-//! [`RECORD_DROPPED`]); requests go out as `request` messages and come
+//! [`Incoming`] items a [`crate::PiProcess`] gives, plus five events of
+//! the relay's own ([`SNAPSHOT`], [`RESOLVED`], [`AGENT_REPLACED`],
+//! [`RECONNECTING`], [`RECORD_DROPPED`]); requests go out as `request` messages and come
 //! back by id, answers as `answer`.
 
 use std::collections::HashMap;
@@ -23,6 +23,9 @@ use crate::{Incoming, Record, Response, StderrTail, UiAnswer, parse_record};
 pub const SNAPSHOT: &str = "remote_snapshot";
 /// The question `id` was answered, from anywhere, or ended unanswered.
 pub const RESOLVED: &str = "remote_resolved";
+/// The session woke with a new agent that gave no [`SNAPSHOT`]: the records
+/// after this are that agent's.
+pub const AGENT_REPLACED: &str = "remote_agent_replaced";
 /// The connection to the host was lost; a [`SNAPSHOT`] comes once it is back.
 pub const RECONNECTING: &str = "remote_reconnecting";
 /// The host dropped one of the session's records, over the relay's line
@@ -248,6 +251,9 @@ impl RemoteSession {
                     &mut link,
                     Incoming::Event(json!({"type": RESOLVED, "id": message["id"]})),
                 );
+            }
+            Some("agent_replaced") => {
+                self.emit(&mut link, Incoming::Event(json!({"type": AGENT_REPLACED})));
             }
             _ => {}
         }
