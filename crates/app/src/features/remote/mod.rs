@@ -13,7 +13,7 @@
 //! channels it notifies through besides Web Push ([`set_ntfy`],
 //! [`test_notify`]). The server keeps
 //! listening after the app quits, so a paired device reaches the agents
-//! running here. The title bar shows a Host chip while it listens.
+//! running here. The title bar shows a Listening chip while it listens.
 //!
 //! The other way round, this computer reaches machines it paired with
 //! (`machines.rs`): each is added from its pairing link, saved next to this
@@ -35,6 +35,7 @@ use serde_json::Value;
 
 use crate::shared::{data_dir, qr::Qr, themes};
 
+mod agents;
 mod login;
 mod machines;
 mod runner;
@@ -42,6 +43,11 @@ mod terminals;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use agents::{
+    Again, Row as AgentsRow, Trouble, Why, Work, own as own_agents, port as agents_port,
+    row as agents_row, still_allowed, try_again, turn_off as turn_agents_off,
+    turn_on as turn_agents_on,
+};
 pub use gentle_core::remote_machines::Machine as SavedMachine;
 #[cfg(test)]
 pub(crate) use login::TestLoginConnections;
@@ -62,9 +68,10 @@ pub use machines::{
     Machine, NOT_CONNECTED, State as MachineState, add as add_machine, asleep, browse,
     close as close_session, engram_folder, engram_machines, files_folder, follow, is_server,
     make_host, offers_close_undo, offers_engram, offers_exec, offers_files, open_session,
-    opening as opening_session, remove as remove_machine, rename as rename_machine, serves,
-    session_cwd, session_folder, start_here, terminal_folder, this_machine,
+    opening as opening_session, out_of_reach, remove as remove_machine, rename as rename_machine,
+    serves, session_cwd, session_folder, start_here, start_there, terminal_folder, this_machine,
 };
+pub(crate) use machines::{ask_session, listed_session, this_computer};
 #[cfg(test)]
 pub(crate) use machines::{reconnect, serve_machine};
 #[cfg(all(test, unix))]

@@ -44,6 +44,7 @@ mod history;
 mod host;
 mod hub;
 mod images;
+mod intercom;
 mod local;
 mod login;
 mod notify;

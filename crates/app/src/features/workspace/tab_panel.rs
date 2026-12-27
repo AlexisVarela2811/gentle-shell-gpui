@@ -613,6 +613,7 @@ impl Workspace {
             // Kept, the shown workspace gets a fresh agent tab.
             self.after_last_tab(space, window, cx, |this, space, window, cx| {
                 if space == this.current
+                    && this.home.is_none()
                     && let Some(root) = this
                         .space()
                         .filter(|s| s.tabs.is_empty())
@@ -624,7 +625,7 @@ impl Workspace {
             });
             self.schedule_save(cx);
             cx.notify();
-        } else if space == self.current {
+        } else if space == self.current && self.home.is_none() {
             self.activate(self.spaces[space].active, window, cx);
         } else {
             self.schedule_save(cx);
@@ -1427,6 +1428,8 @@ pub(super) mod tests {
                         next_id: 100,
                         tab_stamps: HashMap::new(),
                         last_stamp: 0,
+                        home: None,
+                        command_center: None,
                         overlay: None,
                         floating_terminal: None,
                         web_shown: Default::default(),
@@ -1638,6 +1641,7 @@ pub(super) mod tests {
                     title: "notes.md".into(),
                     running: false,
                     needs_you: false,
+                    asked: false,
                     done_unseen: false,
                     seen_run: 0,
                     todo: None,

@@ -686,8 +686,10 @@ impl Workspace {
                         if op.drives() {
                             panel.update(cx, |panel, cx| panel.set_driven(true, cx));
                         }
-                        // The user picks on a page they can see.
+                        // The user picks on a page they can see: the Command
+                        // center would hide it.
                         if matches!(op, Op::Pick { .. }) {
+                            self.leave_command_center(window, cx);
                             self.set_stage_shown(id, true, window, cx);
                         }
                         let surface = panel.read(cx).surface().clone();
@@ -710,7 +712,7 @@ impl Workspace {
     }
 
     /// A page by the name it was opened with, or its number in `tabs`.
-    fn find_stage(&self, tab: &str, cx: &App) -> Option<(u64, Entity<BrowserPanel>)> {
+    pub(super) fn find_stage(&self, tab: &str, cx: &App) -> Option<(u64, Entity<BrowserPanel>)> {
         let tab = tab.trim();
         self.stages
             .iter()
@@ -1446,9 +1448,12 @@ fn tray_panel(
               window: &mut Window,
               cx: &mut Context<PopoverState>| {
             state.dismiss(window, cx);
-            let _ = workspace.update(cx, |this, cx| match id {
-                Some(id) => this.set_stage_shown(id, true, window, cx),
-                None => this.new_page(window, cx),
+            let _ = workspace.update(cx, |this, cx| {
+                this.leave_command_center(window, cx);
+                match id {
+                    Some(id) => this.set_stage_shown(id, true, window, cx),
+                    None => this.new_page(window, cx),
+                }
             });
         }
     };
@@ -1554,6 +1559,9 @@ fn tray_panel(
                             })
                             .on_click(move |_, window, cx| {
                                 let _ = toggle.update(cx, |this, cx| {
+                                    if !shown {
+                                        this.leave_command_center(window, cx);
+                                    }
                                     this.set_stage_shown(id, !shown, window, cx)
                                 });
                             }),
@@ -1719,6 +1727,8 @@ mod tests {
                     next_id: 1,
                     tab_stamps: HashMap::new(),
                     last_stamp: 0,
+                    home: None,
+                    command_center: None,
                     overlay: None,
                     floating_terminal: None,
                     web_shown: Default::default(),

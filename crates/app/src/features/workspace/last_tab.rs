@@ -97,7 +97,8 @@ impl Workspace {
         );
         let shows = self
             .previous_workspace(space)
-            .filter(|_| space == self.current)
+            // The Command center stays: closing shows nothing else.
+            .filter(|_| space == self.current && self.home.is_none())
             .map(|previous| {
                 format!(
                     " {} \u{201c}{}\u{201d}.",

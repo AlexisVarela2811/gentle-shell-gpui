@@ -65,6 +65,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(index) = self.add_pane_tab(pane, window, cx) {
+            self.activate(index, window, cx);
+        }
+    }
+
+    /// Adds an already built pane as the last tab of the workspace, without
+    /// showing it: the tab's place.
+    pub(super) fn add_pane_tab(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
         // A tab lives in a workspace: with none open yet, the pane's folder
         // becomes the first one, as if chosen in the explorer.
         if self.spaces.is_empty() {
@@ -74,10 +87,13 @@ impl Workspace {
                 .map_or_else(|| self.root(), |p| self.pane_cwd(p, cx));
             self.show_folder(folder, window, cx);
         }
+        (!self.spaces.is_empty()).then(|| self.push_tab_in(self.current, pane))
+    }
+
+    /// The same at the end of the workspace `space`, whichever is shown.
+    pub(super) fn push_tab_in(&mut self, space: usize, pane: PaneId) -> usize {
         let id = self.alloc_id();
-        let Some(space) = self.space_mut() else {
-            return;
-        };
+        let space = &mut self.spaces[space];
         space.tabs.push(Tab {
             id,
             pinned: false,
@@ -87,8 +103,7 @@ impl Workspace {
                 focused: pane,
             },
         });
-        let index = space.tabs.len() - 1;
-        self.activate(index, window, cx);
+        space.tabs.len() - 1
     }
 
     /// Approximate on-screen size of each pane in the current tab.
@@ -206,6 +221,7 @@ impl Workspace {
             title: SharedString::default(),
             running: false,
             needs_you: false,
+            asked: false,
             done_unseen: false,
             seen_run,
             todo: None,
@@ -295,11 +311,12 @@ impl Workspace {
                 };
                 // A new conversation in the pane sets apart the notices of
                 // the last one.
-                let waited = pane.needs_you;
+                let waited = pane.asked;
                 let changed = pane.sync_chrome(cx) || pane.conversation != conversation;
                 pane.conversation = conversation;
-                // Answered (here or from a paired device): its notices are moot.
-                let answered = waited && !pane.needs_you;
+                // Answered (here or from a paired device, also while it was out
+                // of reach): its notices are moot.
+                let answered = waited && !pane.asked;
                 if pane.session_file != file {
                     pane.session_file = file;
                     self.schedule_save(cx);
@@ -316,13 +333,31 @@ impl Workspace {
                 if changed {
                     // An open switcher lists every workspace's activity.
                     if let Some((Overlay::Palette(view), _)) = &self.overlay {
-                        let (view, rows) = (view.clone(), self.workspace_rows());
+                        let (view, rows) = (view.clone(), self.workspace_rows(cx));
                         view.update(cx, |view, cx| view.set_workspaces(rows, cx));
                     }
-                    cx.notify();
                 }
+                // Also when no pane's chrome changed: the Command center's
+                // count reads what the session asks.
+                cx.notify();
             }
             SessionEvent::Activity => self.record_tab_activity(id, cx),
+            SessionEvent::Wrote(letter) => {
+                if let Some((view, _)) = &self.command_center {
+                    let key = SessionKey::Pane(id);
+                    view.update(cx, |view, cx| view.heard(&key, session, letter, cx));
+                }
+            }
+            SessionEvent::Settled { text, refused } => {
+                // A new session may not be listed there yet.
+                self.sync_command_center(cx);
+                if let Some((view, _)) = &self.command_center {
+                    let (key, why) = (SessionKey::Pane(id), refused.as_deref());
+                    view.update(cx, |view, cx| {
+                        view.settled(&key, session, text, why, window, cx)
+                    });
+                }
+            }
             SessionEvent::AgentsPanelChanged => cx.notify(),
             SessionEvent::OpenAgentActivity(helper) => {
                 self.open_agent_activity(id, session, helper.clone(), window, cx);
@@ -519,6 +554,7 @@ impl Workspace {
             title: SharedString::default(),
             running: false,
             needs_you: false,
+            asked: false,
             done_unseen: false,
             seen_run: 0,
             todo: None,
@@ -605,6 +641,7 @@ impl Workspace {
             title: SharedString::default(),
             running: false,
             needs_you: false,
+            asked: false,
             done_unseen: false,
             seen_run: 0,
             todo: None,
@@ -1023,6 +1060,17 @@ impl Workspace {
             self.prune_tab_selection(cx);
             return;
         };
+        if let Some((view, _)) = &self.command_center {
+            let tab = self.spaces[space_index].tabs[tab_index].id;
+            view.update(cx, |view, cx| {
+                for (leaf, pane) in built.iter().enumerate() {
+                    if let Some(pane) = pane {
+                        let saved = SessionKey::Saved { tab, leaf };
+                        view.rekey(&saved, SessionKey::Pane(*pane), cx);
+                    }
+                }
+            });
+        }
         let focused = built
             .get(saved.focused.min(leaves.len().saturating_sub(1)))
             .copied()
@@ -1042,6 +1090,7 @@ impl Workspace {
         let index = index.min(space.tabs.len().saturating_sub(1));
         tab_panel::record_previous(space, index);
         space.active = index;
+        self.home = None;
         // A tab that restores nothing (its file is gone) is dropped and the
         // tab shown before it (else the next one) takes its place, so the
         // shown tab is always built.
@@ -1094,6 +1143,14 @@ impl Workspace {
         }
         if self.pane_mode {
             self.pane_mode_focus.focus(window, cx);
+            return;
+        }
+        // A machine chosen there is drawn in its place.
+        if self.home.is_some()
+            && self.selected_machine.is_none()
+            && let Some((view, _)) = &self.command_center
+        {
+            view.update(cx, |view, cx| view.take_keyboard(window, cx));
             return;
         }
         // Leaving pane mode on a browser card hands it the keyboard.
@@ -1214,9 +1271,10 @@ impl Workspace {
             return;
         }
         let Some(focused) = self.focused_pane() else {
+            // No pane to split: a tab of its own.
             if !self.ask_for_workspace(window, cx) {
-                let root = self.root();
-                self.open_tab(PaneKind::Agent, root, None, None, window, cx);
+                let (kind, target) = what.unwrap_or_else(|| (PaneKind::Agent, self.root()));
+                self.open_tab(kind, target, None, None, window, cx);
             }
             return;
         };
@@ -2110,12 +2168,13 @@ impl Workspace {
         tab_panel::after_removal(&mut self.spaces[space], index);
         self.prune_tab_selection(cx);
         self.announce_close(window, cx);
-        if space == self.current && !self.spaces[space].tabs.is_empty() {
+        if space == self.current && !self.spaces[space].tabs.is_empty() && self.home.is_none() {
             self.activate(self.spaces[space].active, window, cx);
         } else {
             // Closing the last tab leaves an empty workspace with no pane to
-            // own the keyboard: keep the root handle focused so the
-            // window-level shortcuts stay reachable there.
+            // own the keyboard, and the Command center shows none: keep the
+            // root handle focused so the window-level shortcuts stay
+            // reachable there.
             if space == self.current {
                 self.focus_active(window, cx);
             }

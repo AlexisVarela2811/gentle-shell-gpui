@@ -125,6 +125,71 @@ fn the_panel_follows_the_room_the_pane_has(cx: &mut TestAppContext) {
     }
 }
 
+/// S50: the island covers no text while it is folded: in a pane of any
+/// width, at the start of a conversation and in the middle of it.
+#[gpui::test]
+fn the_folded_island_covers_no_text(cx: &mut TestAppContext) {
+    use gpui_kit::{ListOffset, Pixels};
+    use serde_json::json;
+
+    let (root, cx) = sized_tab(cx, 1000.);
+    let session = root.read_with(cx, |root, _| root.session.clone());
+    session.update(cx, |view, cx| {
+        let line = "a first line with no break in it that runs the whole width of its row ";
+        let said = |role: &str| json!({"role": role, "content": [{"type": "text", "text": line.repeat(6)}]});
+        let messages: Vec<_> = (0..12).flat_map(|_| [said("user"), said("assistant")]).collect();
+        view.transcript.load_messages(&messages);
+        cx.notify();
+    });
+    cx.update(|_, cx| super::super::todo_style::set_test_style(TodoStyle::Island, cx));
+    let mut beside = 0;
+    for chat in ChatWidth::ALL {
+        cx.update(|_, cx| super::super::chat_width::set_test_width(chat, cx));
+        for width in [360., 540., 700., 799., 800., 940., 1200., 1300., 1600.] {
+            cx.simulate_resize(gpui_kit::size(px(width), px(700.)));
+            root.update(cx, |root, cx| {
+                root.width = width;
+                cx.notify();
+            });
+            settle(cx);
+            for row in [0, 1, 2, 7, 12] {
+                let state = session.read_with(cx, |view, _| view.list.state());
+                state.scroll_to(ListOffset {
+                    item_ix: row,
+                    offset_in_item: px(if row > 1 { 30. } else { 0. }),
+                });
+                session.update(cx, |_, cx| cx.notify());
+                settle(cx);
+                let what = format!("{chat:?} at {width}, row {row}");
+                let pill = cx.debug_bounds("todo-island").expect("the pill");
+                let rows = state.viewport_bounds();
+                if pill.bottom() <= rows.top() {
+                    continue;
+                }
+                // Beside the messages: none of them reaches it.
+                beside += 1;
+                let mut seen = 0;
+                for ix in (0..24).step_by(2) {
+                    let text = cx.debug_bounds(format!("user-text-{ix}").leak());
+                    let Some(text) = text.filter(|text| text.size.width > Pixels::ZERO) else {
+                        continue;
+                    };
+                    seen += 1;
+                    assert!(
+                        text.right() <= pill.left(),
+                        "{what}: {text:?} under {pill:?}"
+                    );
+                }
+                assert!(seen > 0, "{what}: no message was drawn");
+            }
+        }
+    }
+    assert!(
+        beside > 0,
+        "a wide pane has room for it beside the messages"
+    );
+}
+
 /// The line style is untouched by the Panel's room: no column, the
 /// conversation keeps the tab's width, and nothing keeps redrawing.
 #[gpui::test]

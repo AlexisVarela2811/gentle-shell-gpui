@@ -7,13 +7,14 @@ use std::rc::Rc;
 use gentle_core::profiles::{OrchestratorMode, ProfilesFile, Routing, parse_profiles};
 use gpui_kit::component::input::InputState;
 use gpui_kit::{
-    AppContext as _, Context, Entity, Focusable as _, KeyBinding, Keystroke, ScrollHandle, Task,
-    TestAppContext, VisualTestContext, Window, px, size,
+    AppContext as _, Context, Entity, Focusable as _, KeyBinding, Keystroke, Modifiers,
+    ScrollHandle, Task, TestAppContext, VisualTestContext, Window, px, size,
 };
 use serde_json::json;
 
 use super::library::Library;
 use super::{ALL_ROW, Backend, Confirm, Leave, ModelChoice, ProfilesEvent, ProfilesView, parked};
+use crate::features::session::{InertTestBackend, SessionView};
 use crate::features::workspace::CloseOverlay;
 
 const AGENTS: [&str; 3] = ["gentle-ai-worker", "review-risk", "my-agent"];
@@ -164,6 +165,32 @@ fn panes(cx: &mut VisualTestContext) -> (bool, bool) {
         cx.debug_bounds("profiles-list-pane").is_some(),
         cx.debug_bounds("profiles-editor-pane").is_some(),
     )
+}
+
+/// "Use in this session" needs one in front: with none (the Command center)
+/// it is off; with one it applies the profile, as always.
+#[gpui::test]
+fn using_a_profile_in_the_session_needs_one(cx: &mut TestAppContext) {
+    for in_front in [false, true] {
+        let (view, events, cx) = opened(&["daily"], 1200., 16., cx);
+        view.update_in(cx, |view, window, cx| {
+            if in_front {
+                cx.set_global(InertTestBackend(Default::default()));
+                let cwd = std::env::temp_dir();
+                view.session = Some(cx.new(|cx| SessionView::new(cwd, None, window, cx, false)));
+            }
+            view.show_profile("daily".into(), cx);
+        });
+        draw(cx);
+        let button = cx.debug_bounds("use-session").unwrap().center();
+        cx.simulate_click(button, Modifiers::none());
+        draw(cx);
+        assert_eq!(events.borrow().contains(&"other"), in_front);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.status.is_some()),
+            in_front
+        );
+    }
 }
 
 #[gpui::test]

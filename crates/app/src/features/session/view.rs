@@ -55,6 +55,7 @@ mod voice;
 
 pub(super) use activity::parse_rate_limit;
 pub(super) use cards::{custom_markdown, markdown_custom};
+pub(crate) use dialogs::{checkbox_box, checkbox_option};
 use live::{ConfirmedSkill, Relay, Span, TICK, label_stamp, ticker_needed, track};
 pub(super) use live::{Live, RateLimit};
 pub(super) use path_menu::PathMenu;
@@ -293,6 +294,7 @@ impl SessionView {
             self.transcript.touch_all();
         }
         let dirty = self.transcript.take_dirty();
+        self.sync_last_said(dirty);
         if let Some(dirty) = dirty {
             if dirty.reset {
                 self.segment_plans.get_mut().clear();
@@ -728,12 +730,7 @@ impl SessionView {
             }
             _ => {
                 column = column.child(
-                    TextView::new(state)
-                        .selectable(true)
-                        .on_link_click(links::on_link_click(cx.entity().downgrade()))
-                        .style(ui::prose_style())
-                        .list_style(ui::prose_list_style())
-                        .code_block_actions(|block, _, cx| native_code_header(block, cx))
+                    prose(cx.entity().downgrade(), state)
                         .image_source(move |uri| {
                             diagrams.image(uri).unwrap_or_else(|| uri.clone().into())
                         })
@@ -2966,6 +2963,12 @@ impl Render for SessionView {
                     .flatten(),
                 |main, line| main.child(line),
             )
+            .when_some(
+                (todo_look == TodoStyle::Island && !surface_open)
+                    .then(|| self.render_todo_strip(rem_size, cx))
+                    .flatten(),
+                |main, strip| main.child(strip),
+            )
             .map(|main| match expanded {
                 Some(surface) => main.child(
                     div()
@@ -4186,6 +4189,18 @@ fn notice_card(level: NoticeLevel, text: &str) -> Div {
 }
 
 /// The original native header remains in nested blocks and fallback views.
+/// What a session said, as Markdown: its links and the copy button of its code
+/// do the same wherever it is drawn. The link's menu is
+/// [`SessionView::render_link_menu`].
+pub(crate) fn prose(view: WeakEntity<SessionView>, state: &Entity<TextViewState>) -> TextView {
+    TextView::new(state)
+        .selectable(true)
+        .on_link_click(links::on_link_click(view))
+        .style(ui::prose_style())
+        .list_style(ui::prose_list_style())
+        .code_block_actions(|block, _, cx| native_code_header(block, cx))
+}
+
 fn native_code_header(block: &gpui_kit::base::text::CodeBlock, cx: &App) -> Div {
     use gpui_kit::component::WindowExt as _;
     let code = block.code();
