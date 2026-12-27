@@ -127,6 +127,66 @@ fn a_woken_session_works_on_its_message(cx: &mut TestAppContext) {
     home.one_is("idle");
 }
 
+/// S5: the conversation that comes with the connection back may have the
+/// message already, with its reply or its turn under way: it isn't in flight
+/// any more, nor shown twice. The same words said before are another message.
+#[gpui::test]
+fn a_message_the_session_already_has_is_not_on_its_way(cx: &mut TestAppContext) {
+    let user = |text: &str| json!({"role": "user", "content": text});
+    let says =
+        |text: &str| json!({"role": "assistant", "content": [{"type": "text", "text": text}]});
+    let snapshot = |messages: &[Value], running: bool| {
+        event(
+            json!({"type": pi_rpc::remote::SNAPSHOT, "messages": messages,
+            "state": {"sessionId": "s1", "sessionName": "One", "isStreaming": running}}),
+        )
+    };
+    // Read otherwise than before, or the same with something of its tab after.
+    for (first, noted) in [
+        ("Compacted", false),
+        ("All of it", false),
+        ("All of it", true),
+    ] {
+        let what = format!("{first} {noted}");
+        let mut sent_after = |messages: &[Value]| {
+            let mut home = Home::new(cx);
+            home.feed(ONE, [snapshot(messages, false)]);
+            let agent = home.agents[ONE].clone();
+            let notes = ["One thing", "Another", "And another"];
+            for note in notes.into_iter().filter(|_| noted) {
+                home.cx
+                    .update(|_, cx| agent.update(cx, |agent, cx| agent.note(note.into(), cx)));
+            }
+            home.target("command-center-target-0");
+            home.sends_one("go on");
+            home.one_works();
+            home
+        };
+        let mut home = sent_after(&[says("All of it"), user("go on")]);
+        let before = [says(first), user("go on")];
+        home.feed(ONE, [snapshot(&before, false)]);
+        home.one_works();
+
+        let mut home = sent_after(&[says("All of it"), user("go on")]);
+        let under_way = [&before[..], &[user("go on")]].concat();
+        home.feed(ONE, [snapshot(&under_way, true)]);
+        home.one_works();
+        home.at_tab(11);
+        let shown = [home.shows("user-text-2"), home.shows("user-text-3")];
+        assert_eq!(shown, [true, false], "{what}: once");
+        home.back_home();
+        let over = [&under_way[..], &[says("Done")]].concat();
+        home.feed(ONE, [snapshot(&over, false)]);
+        assert_eq!(home.card("One"), "One, idle, A", "{what}");
+
+        // Its reply came with the connection.
+        let mut home = sent_after(&[says("All of it"), user("thanks")]);
+        let over = [says(first), user("thanks"), user("go on"), says("Done")];
+        home.feed(ONE, [snapshot(&over, false)]);
+        assert_eq!(home.card("One"), "One, idle, A", "{what}");
+    }
+}
+
 /// S5: the session of a tab that doesn't follow it, for the other one of its
 /// split is the one the user opened, says what its server lists.
 #[gpui::test]

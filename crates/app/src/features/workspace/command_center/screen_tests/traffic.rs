@@ -96,7 +96,7 @@ impl Home {
 
 impl Home {
     /// [`Self::pair`] and FAR, a session of another machine, in its own tab.
-    fn apart(cx: &mut TestAppContext) -> (Self, Served) {
+    pub(super) fn apart(cx: &mut TestAppContext) -> (Self, Served) {
         let mut home = Self::pair(cx);
         let there = vec![listed("far", Activity::Idle, Some("/srv/app"))];
         let served = serve(Vec::new(), there, &mut home.cx);

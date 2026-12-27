@@ -20,6 +20,7 @@ mod to_do;
 mod traffic;
 mod truth;
 mod unopened;
+mod voice;
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -29,6 +30,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::{
     Entity, KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext, px, size,
 };
+use pi_rpc::desktop_rpc::PROMPT_COMMAND;
 use pi_rpc::{Incoming, UiAnswer, UiMethod, UiRequest};
 use serde_json::{Value, json};
 
@@ -242,8 +244,11 @@ impl Home {
                     !id.starts_with("mark-")
                 })
                 .filter(|line: &Value| {
+                    let message = line["message"].as_str().unwrap_or_default();
                     ["prompt", "steer", "extension_ui_response"]
                         .contains(&line["type"].as_str().unwrap_or_default())
+                        // What the app asks on its own.
+                        && !message.starts_with(PROMPT_COMMAND)
                 })
                 .map(|line| match line["type"].as_str() {
                     Some("extension_ui_response") => match &line["value"] {

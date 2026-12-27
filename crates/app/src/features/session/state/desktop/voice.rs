@@ -127,6 +127,9 @@ pub(in crate::features::session) struct Voice {
     start_check: Option<StartCheck>,
     /// Resync reads, like the deadline check, can race the worker opening.
     status_for_start: bool,
+    /// How many backends or conversations it was forgotten with: what one of
+    /// them was recording never ends in another.
+    run: u64,
 }
 
 impl Voice {
@@ -160,6 +163,11 @@ impl Voice {
     /// and let the user ask for status again, never a second start.
     pub(in crate::features::session) fn start_unconfirmed(&self) -> bool {
         self.start_check == Some(StartCheck::Unconfirmed)
+    }
+
+    /// Which backend and conversation it is of, as a number never used again.
+    pub(in crate::features::session) fn run(&self) -> u64 {
+        self.run
     }
 
     /// Whether the install confirmation is showing.
@@ -224,7 +232,10 @@ impl Voice {
             self.queued = None;
             return self.machine.cancel_accepted();
         }
-        self.queued = Some(Action::Cancel);
+        // One on its way isn't followed by another.
+        if self.pending != Some(Action::Cancel) {
+            self.queued = Some(Action::Cancel);
+        }
         true
     }
 
@@ -390,6 +401,7 @@ impl Voice {
     pub(in crate::features::session) fn reset(&mut self) {
         *self = Self {
             generation: self.generation + 1,
+            run: self.run + 1,
             ..Self::default()
         };
     }
@@ -467,6 +479,8 @@ impl Voice {
                         return Applied::default();
                     }
                     Action::Stop => self.machine.stop_accepted(),
+                    // The next take, asked for meanwhile, is not the one it ended.
+                    Action::Cancel if self.queued == Some(Action::Start) => true,
                     Action::Cancel => {
                         self.start_check = None;
                         self.machine.cancel_accepted()
@@ -890,6 +904,28 @@ mod tests {
         voice.apply(&mut session, &ok(&next, json!({"ok": true})));
         voice.expire(&mut session, generation);
         assert!(voice.pump(&mut session).sends.is_empty());
+    }
+
+    /// The take ended before its cancel was answered, and the next one was
+    /// asked for meanwhile: the answer isn't about that one.
+    #[test]
+    fn a_late_cancel_answer_leaves_the_next_take_opening() {
+        let (mut voice, mut session) = seeded();
+        voice.apply(
+            &mut session,
+            &event(1, VOICE_UPDATE, status(true, true, false)),
+        );
+        assert!(voice.cancel());
+        let (cancel, _) = sent(&voice.pump(&mut session));
+        voice.apply(
+            &mut session,
+            &event(2, VOICE_UPDATE, status(true, false, false)),
+        );
+        assert!(voice.toggle());
+        voice.apply(&mut session, &ok(&cancel, json!({"ok": true})));
+        assert_eq!(voice.machine().phase(), VoicePhase::Starting);
+        assert_eq!(sent(&voice.pump(&mut session)).1, "voice_start");
+        assert!(voice.recording(), "Esc cancels it");
     }
 
     #[test]

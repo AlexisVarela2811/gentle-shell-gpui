@@ -98,7 +98,7 @@ crates/
 │       │   └── app_update/  updates/  welcome/  genui/  diagnostics/  canvas/  tower/  review/  agents_dock/  command_center/
 │       ├── platform/            # OS integration: single instance, agent command shims, Dock and window icons, installed editors, power state, whether a terminal's shell is idle, the system's trash
 │       └── shared/              # pieces used by several features, with no logic of their own:
-│                                # ui, overlay (live indicators' layer), floating, themes, backdrop (theme scenes and GPU layers), assets, banner, surge, pane, gentle_state, qr
+│                                # ui, overlay (live indicators' layer), floating, themes, backdrop (theme scenes and GPU layers), assets, banner, surge, pane, gentle_state, qr, dictation (the text voice is still writing in an input)
 ├── core/                        # shared pure logic (gentle-core)
 ├── pi-rpc/
 └── server/                      # gentle-shell-server: host (sessions, clients, relay), bridge (stdio), service (start, stop, systemd)
@@ -170,7 +170,7 @@ session/
 
 `transcript_list.rs` owns the row shape, the computation of partial updates, the cache of prepared data and the GPUI list state. `view.rs` decides what content to render for each row, but does not directly modify the list's internal structure.
 
-Voice dictation is a composer toggle (mic button or `ctrl-shift-space` while the composer is focused): the `state/desktop/voice.rs` slice drives `core`'s pure `voice` machine over the desktop RPC `voice_*` methods and the `voice_update` event, capabilities-gated like supervision. Start/stop answer immediately; the one-shot transcript arrives in an event and inserts through `submit.rs`'s paste path (long text becomes a paste chip), never auto-sent. Esc cancels; the local model install (~670 MB) asks for confirmation first. The backend side is Gentle Shell's `voice` desktop-rpc domain (`docs/voice.md` in that repo).
+Voice dictation is a composer toggle (mic button or `ctrl-shift-space` while the composer is focused): the `state/desktop/voice.rs` slice drives `core`'s pure `voice` machine over the desktop RPC `voice_*` methods and the `voice_update` event, capabilities-gated like supervision. Start/stop answer immediately; the one-shot transcript arrives in an event and inserts through `submit.rs`'s paste path (long text becomes a paste chip), never auto-sent. Esc cancels; the local model install (~670 MB) asks for confirmation first. The Command center borrows the voice of a session on this computer (`command_center/voice.rs`): while lent, that session tells what it hears in `SessionEvent::Dictated` instead of writing it in its composer. The backend side is Gentle Shell's `voice` desktop-rpc domain (`docs/voice.md` in that repo).
 
 The agent tab is one drop target for both a drag from Finder and one from the file tree (`files::FileDrag`): `view.rs` follows the drag (`follow_file_drag`, since GPUI has no drag-leave hook) and veils the tab (`render_drop_veil`) while it lasts, and both payloads go through `submit.rs`'s `attach_paths`, so the rules for folders, duplicates and warnings stay in one place.
 

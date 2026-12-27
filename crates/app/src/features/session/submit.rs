@@ -72,7 +72,7 @@ impl SessionView {
         // A send while recording cuts the transcription: the recognized text
         // commits over the provisional region and submits once its decode
         // lands. A second send while the cut awaits starts nothing.
-        if self.desktop.voice().recording() {
+        if self.dictating() {
             self.voice_send_cut(cx);
             return;
         }
@@ -721,16 +721,14 @@ impl SessionView {
             self.toast(Notification::warning(note), cx);
             return false;
         }
-        let region = self.voice_provisional_range(cx);
-        self.voice_provisional = None;
         self.voice_writing = true;
         if attachments::is_long_paste(&text) {
-            if let Some((start, len)) = region {
+            if let Some(region) = self.voice_provisional.take(&self.composer, cx) {
                 // The chip replaces exactly the region voice owned.
                 self.pasted.push(attachments::PastedText::new(text));
                 let n = self.pasted.len();
                 self.composer.update(cx, |state, cx| {
-                    state.set_selected_range(start..start + len, cx);
+                    state.set_selected_range(region, cx);
                     if state
                         .replace_with_token(chip(Kind::Pasted, n), window, cx)
                         .is_err()
@@ -743,14 +741,8 @@ impl SessionView {
                 self.paste_text(text, window, cx);
             }
         } else {
-            self.composer.update(cx, |state, cx| {
-                if let Some((start, len)) = region {
-                    state.set_selected_range(start..start + len, cx);
-                    state.replace(text, window, cx);
-                } else {
-                    state.insert(text, window, cx);
-                }
-            });
+            self.voice_provisional
+                .confirm(&self.composer, text, window, cx);
         }
         self.voice_done_writing(cx);
         cx.notify();
@@ -767,59 +759,23 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let region = self.voice_provisional_range(cx);
-        if region.is_none() {
-            self.voice_provisional = None;
-        }
-        let cursor = self.composer.read(cx).cursor();
         self.voice_writing = true;
-        self.composer.update(cx, |state, cx| {
-            if let Some((start, len)) = region {
-                state.set_selected_range(start..start + len, cx);
-                state.replace(text.clone(), window, cx);
-            } else {
-                state.insert(text.clone(), window, cx);
-            }
-        });
+        self.voice_provisional
+            .write(&self.composer, text, window, cx);
         self.voice_done_writing(cx);
-        let start = region.map_or(cursor, |(start, _)| start);
-        self.voice_provisional = Some(super::voice::Provisional {
-            start,
-            len: text.len(),
-            text,
-        });
         cx.notify();
     }
 
     /// Remove the provisional region from the draft, leaving every other
     /// byte as it was. A detached or mismatched region is left as-is.
     pub(super) fn voice_remove_provisional(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(provisional) = self.voice_provisional.take() else {
-            return;
-        };
-        let value = self.composer.read(cx).value();
-        let end = provisional.start + provisional.len;
-        if value.get(provisional.start..end) != Some(provisional.text.as_str()) {
-            return;
-        }
         self.voice_writing = true;
-        self.composer.update(cx, |state, cx| {
-            state.set_selected_range(provisional.start..end, cx);
-            state.replace("", window, cx);
-        });
-        self.voice_done_writing(cx);
-        cx.notify();
-    }
-
-    /// The tracked region, verified against the draft's current text: a
-    /// user edit inside (or before) it no longer matches, and the tracking
-    /// detaches instead of ever clobbering their text.
-    fn voice_provisional_range(&self, cx: &App) -> Option<(usize, usize)> {
-        let provisional = self.voice_provisional.as_ref()?;
-        let value = self.composer.read(cx).value();
-        let end = provisional.start + provisional.len;
-        (value.get(provisional.start..end) == Some(provisional.text.as_str()))
-            .then_some((provisional.start, provisional.len))
+        let removed = self.voice_provisional.remove(&self.composer, window, cx);
+        self.voice_writing = false;
+        if removed {
+            self.voice_done_writing(cx);
+            cx.notify();
+        }
     }
 
     /// Type attachment `n`'s token of `kind` at the cursor as its chip,

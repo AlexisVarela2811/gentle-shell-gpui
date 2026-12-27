@@ -2,6 +2,8 @@
 //! beside it, or in one column with the panel first when both don't fit
 //! (`gentle_core::command_center::panel_beside`).
 
+use std::rc::Rc;
+
 use gentle_core::command_center::{
     OWN_WORDS, PANEL_WIDTH, SessionEntry, SessionState, Site, one_line, panel_beside,
     subagents_listed, totals, waited, without_marks,
@@ -20,15 +22,15 @@ use pi_rpc::desktop_rpc::SessionQuestionContext;
 
 use super::map::{count_words, entry_words, number_badge, state_words, tasks_done, unreached};
 use super::{
-    Chosen, CommandCenter, CommandCenterEvent, KEYS, LINE_MOST, Note, Part, Place, Recipient,
-    Standing, Talk,
+    CONTEXT, Chosen, CommandCenter, CommandCenterEvent, KEYS, LINE_MOST, Note, Part, Place,
+    Recipient, Standing, Talk,
 };
 use crate::features::remote;
 use crate::features::session::command_center::{
     Did, Loaded, Needs, QuestionContext, QuestionKind, QuestionOption, SessionQuestion,
     SessionSubagent, SubagentState, checkbox_box, checkbox_option,
 };
-use crate::features::session::{SessionView, now_ms, prose};
+use crate::features::session::{SessionView, now_ms, prose, voice_confirm_card};
 use crate::features::workspace::SessionKey;
 use crate::shared::button::ActionButton;
 use crate::shared::{language, ui};
@@ -151,8 +153,16 @@ fn focused(on: StyleRefinement) -> StyleRefinement {
 
 /// The main button of its group, which is `petal` itself.
 fn main_button(id: &'static str, label: String) -> ActionButton {
-    let button = button(id, label).primary();
-    button.focus_visible(|on| on.border_color(ui::fg()).shadow(ring(ui::fg())))
+    dressed(button(id, label).primary(), true)
+}
+
+/// A button reached with Tab, as this screen's are; `main`, its group's.
+fn dressed(button: ActionButton, main: bool) -> ActionButton {
+    let button = reached(button);
+    match main {
+        true => button.focus_visible(|on| on.border_color(ui::fg()).shadow(ring(ui::fg()))),
+        false => button,
+    }
 }
 
 pub(super) fn button(id: &'static str, label: String) -> ActionButton {
@@ -180,6 +190,7 @@ impl Render for CommandCenter {
         let talk = self.render_talk(window, cx);
         let screen = v_flex()
             .id("command-center")
+            .key_context(CONTEXT)
             .debug_selector(|| "command-center".into())
             .role(Role::Group)
             .aria_label(language::text(cx, "command_center.name"))
@@ -192,6 +203,7 @@ impl Render for CommandCenter {
                 cx.listener(|this, event, window, cx| this.on_key_press(event, window, cx)),
             )
             .on_key_down(cx.listener(Self::on_key))
+            .on_action(cx.listener(Self::on_toggle_voice))
             // Tab indents in a field of several lines: here it goes on.
             .capture_action(cx.listener(|_, _: &IndentInline, window, cx| {
                 window.focus_next(cx);
@@ -451,6 +463,7 @@ impl CommandCenter {
                                     // As wide as its name, which yields.
                                     .child(div().min_w_0().child(self.render_target(window, cx))),
                             )
+                            .child(div().flex_none().child(self.render_voice(cx)))
                             .child(
                                 main_button("command-center-send", language::text(cx, send))
                                     .disabled(gone)
@@ -460,6 +473,7 @@ impl CommandCenter {
                             ),
                     ),
             )
+            .children(self.render_install(cx))
             .child(
                 h_flex()
                     .min_w_0()
@@ -474,6 +488,43 @@ impl CommandCenter {
                     ),
             )
             .children(self.render_returned(cx))
+    }
+
+    /// The button that dictates, as a session's composer has it; disabled,
+    /// saying why, while no session can lend its voice.
+    fn render_voice(&self, cx: &mut Context<Self>) -> AnyElement {
+        let weak = cx.entity().downgrade();
+        let toggle = move |window: &mut Window, cx: &mut App| {
+            let _ = weak.update(cx, |this, cx| this.toggle_voice(window, cx));
+        };
+        let lender = self.lender(cx);
+        let why = match lender.map(|agent| agent.read(cx).voice_button(dressed, toggle, cx)) {
+            Ok(Some(button)) => return button,
+            Ok(None) => "command_center.voice.none",
+            Err(why) => why,
+        };
+        ActionButton::new("voice")
+            .ghost()
+            .small()
+            .icon(Icon::new(IconName::Mic))
+            .tooltip(language::text(cx, why))
+            .disabled(true)
+            .debug_selector(|| "voice-button".into())
+            .into_any_element()
+    }
+
+    /// Asks before the voice model is installed, as a session does.
+    fn render_install(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let lender = self.lender(cx).ok()?;
+        if !lender.read(cx).lent_voice_confirms() {
+            return None;
+        }
+        let weak = cx.entity().downgrade();
+        let answer = move |install: bool, window: &mut Window, cx: &mut App| {
+            let _ = weak.update(cx, |this, cx| this.answer_install(install, window, cx));
+        };
+        let card = voice_confirm_card(dressed, Rc::new(answer), cx);
+        Some(div().max_w(rems(TALK_MAX_WIDTH / 16.)).child(card))
     }
 
     /// What was sent and didn't arrive while the user wrote something else.

@@ -359,6 +359,8 @@ impl Workspace {
                 }
             }
             SessionEvent::AgentsPanelChanged => cx.notify(),
+            // For the Command center, which listens to the one it borrowed.
+            SessionEvent::Dictated(_) => {}
             SessionEvent::OpenAgentActivity(helper) => {
                 self.open_agent_activity(id, session, helper.clone(), window, cx);
             }

@@ -726,7 +726,7 @@ crate::app::shortcuts::define_shortcuts! {
     // The composer's mic toggle, while the composer has the keyboard (the
     // handler keeps the keys for any other focus). Clear of the ctrl-space
     // leader: shift makes it another chord.
-    ("Agents", "Toggle voice dictation", "ctrl-shift-space", session::ToggleVoice, Some(session::CONTEXT)),
+    ("Agents", "Toggle voice dictation", "ctrl-shift-space", session::ToggleVoice, Some("GentleSession || GentleCommandCenter")),
     ("Agents", "Toggle Agents panel", command("cmd-shift-a", "ctrl-shift-a"), session::ToggleAgents, Some(session::CONTEXT)),
     // ⌘N in an agent: a new session in a new agent tab, as ⌘T, never in
     // place of the conversation it shows.
@@ -1968,31 +1968,29 @@ mod tests {
         use gpui::{KeyContext, Keystroke};
         use gpui_kit::Action as _;
 
-        use crate::features::session;
+        use crate::features::{command_center, session};
 
         cx.update(gpui_kit::init);
         cx.update(|cx| bind_keys_from(keymap::Keymap::default(), cx));
-        let in_agent = [
-            KeyContext::parse("GentleWorkspace").unwrap(),
-            KeyContext::parse(session::CONTEXT).unwrap(),
-        ];
-        let resolve = |cx: &mut gpui_kit::TestAppContext, keys: &'static str| {
+        let resolve = |cx: &mut gpui_kit::TestAppContext, keys: &'static str, context| {
             let input = [Keystroke::parse(keys).unwrap()];
+            let at = ["GentleWorkspace", context].map(|it| KeyContext::parse(it).unwrap());
             cx.update(|cx| {
                 cx.key_bindings()
                     .borrow()
-                    .bindings_for_input(&input, &in_agent)
+                    .bindings_for_input(&input, &at)
                     .0
                     .iter()
                     .map(|b| b.action().name().to_string())
                     .collect::<Vec<_>>()
             })
         };
-        assert_eq!(
-            resolve(cx, "ctrl-shift-space"),
-            [session::ToggleVoice.name()]
-        );
-        // The leader is plain ctrl-space: the toggle never starts it.
-        assert!(!resolve(cx, "ctrl-space").contains(&session::ToggleVoice.name().to_string()));
+        let toggle = session::ToggleVoice.name().to_string();
+        for context in [session::CONTEXT, command_center::CONTEXT] {
+            let bound = resolve(cx, "ctrl-shift-space", context);
+            assert_eq!(bound, [toggle.as_str()], "{context}");
+            // The leader is plain ctrl-space: the toggle never starts it.
+            assert!(!resolve(cx, "ctrl-space", context).contains(&toggle));
+        }
     }
 }

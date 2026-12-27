@@ -9,7 +9,7 @@ mod remote_profiles;
 mod remote_resume;
 mod sleep;
 mod todo_panel_layout;
-mod voice;
+pub(in crate::features) mod voice;
 
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
 use std::cell::RefCell;

@@ -52,6 +52,7 @@ mod todo_island;
 pub(super) mod todo_styles;
 mod transcript_list;
 mod voice;
+pub(crate) use voice::voice_confirm_card;
 
 pub(super) use activity::parse_rate_limit;
 pub(super) use cards::{custom_markdown, markdown_custom};

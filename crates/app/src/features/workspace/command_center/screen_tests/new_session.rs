@@ -147,6 +147,7 @@ fn the_message_is_in_sight(cx: &mut TestAppContext) {
 #[gpui::test]
 fn it_is_always_whole(cx: &mut TestAppContext) {
     let mut home = Home::with_quiet(cx, 3);
+    home.offers_voice(ONE, true);
     home.ask(ONE, "o", select(&["Here"]));
     home.works(TWO);
     home.redraw();
@@ -168,7 +169,12 @@ fn it_is_always_whole(cx: &mut TestAppContext) {
         let what = format!("{width} px at {scale}");
         let screen = home.bounds("command-center");
         let new = home.bounds(NEW);
-        for part in [NEW, "command-center-send", "command-center-target"] {
+        for part in [
+            NEW,
+            "command-center-send",
+            "voice-button",
+            "command-center-target",
+        ] {
             let at = home.bounds(part);
             let fits = at.left() >= screen.left() && at.right() <= screen.right();
             assert!(fits, "{what}: {part} {at:?} in {screen:?}");
@@ -176,7 +182,7 @@ fn it_is_always_whole(cx: &mut TestAppContext) {
         }
         let target = home.bounds("command-center-target");
         assert!(
-            target.right() <= home.bounds("command-center-send").left(),
+            target.right() <= home.bounds("voice-button").left(),
             "{what}"
         );
         assert!(new.top() >= home.bounds("command-center-send").bottom());

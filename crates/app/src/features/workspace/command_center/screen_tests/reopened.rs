@@ -136,6 +136,26 @@ fn what_is_written_is_kept_with_its_recipient(cx: &mut TestAppContext) {
     home.nothing_opened();
 }
 
+/// What is still being dictated isn't written yet: only the user's own words
+/// are kept, and all of it once it was heard.
+#[gpui::test]
+fn what_is_being_dictated_is_not_kept(cx: &mut TestAppContext) {
+    in_its_own_app!("what_is_being_dictated_is_not_kept");
+    let mut home = Home::saving(cx);
+    home.offers_voice(ONE, true);
+    home.types("note: ");
+    home.records(ONE, 3);
+    home.partial(ONE, 4, "hello wor");
+    assert_eq!(home.message(), "note: hello wor");
+    let saved = home.saved().to_string();
+    assert!(saved.contains(r#""note: ""#), "{saved}");
+    home.click("voice-button");
+    home.takes_voice(ONE, "voice_stop");
+    home.whole(ONE, 5, "hello world");
+    let saved = home.saved().to_string();
+    assert!(saved.contains(r#""note: hello world""#), "{saved}");
+}
+
 /// One its agent refused is kept, in the field or, with something else
 /// written there, in its own line with the reason: for the session that
 /// refused it, also one it was the first message of.

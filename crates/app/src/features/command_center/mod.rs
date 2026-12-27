@@ -12,6 +12,7 @@ mod map;
 mod motion;
 mod traffic;
 mod view;
+mod voice;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -40,8 +41,12 @@ use crate::features::workspaces::{SavedMessage, SavedRecipient, SavedSubagent};
 use crate::shared::language;
 use map::Map;
 use motion::{Turn, Unfolding};
+use voice::{Destination, Dictation};
 
 pub use view::needs_you_text;
+
+/// Its key context.
+pub const CONTEXT: &str = "GentleCommandCenter";
 
 /// The number keys, from 1: past them nothing has a number.
 const KEYS: usize = 9;
@@ -116,6 +121,11 @@ pub struct CommandCenter {
     /// What is being written, whoever gets it.
     message: Entity<TextareaState>,
     _submit: Subscription,
+    /// The voice that writes in it, once it was asked for.
+    voice: Option<Dictation>,
+    /// Who gets the message that opens a tab
+    /// ([`CommandCenterEvent::OpenBehind`]).
+    opening: Option<Recipient>,
     /// What the empty field says.
     hint: String,
     /// The messages and answers that didn't arrive and wait for the user,
@@ -421,6 +431,9 @@ impl CommandCenter {
                 for start in &mut this.starting {
                     start.left = false;
                 }
+                if let Some(voice) = &mut this.voice {
+                    voice.text.check(&this.message, cx);
+                }
                 cx.emit(CommandCenterEvent::Unsent)
             }
             _ => {}
@@ -440,6 +453,8 @@ impl CommandCenter {
             chosen: None,
             message,
             _submit: submit,
+            voice: None,
+            opening: None,
             hint,
             returned: Vec::new(),
             titles: HashMap::new(),
@@ -550,8 +565,11 @@ impl CommandCenter {
         let of = waiting.chain(returned).flatten().map(|to| &to.talk);
         let own_words = self.own_words.iter().map(|words| &words.talk);
         let chosen = self.chosen.iter().map(|chosen| &chosen.to.talk);
+        let sends = self.voice.iter().filter_map(|voice| voice.sends.as_ref());
+        let sends = sends.filter_map(|sends| sends.to.as_ref());
+        let sends = sends.chain(&self.opening).map(|to| &to.talk);
         let mut talks: Vec<Talk> = Vec::new();
-        for talk in chosen.chain(of).chain(own_words) {
+        for talk in chosen.chain(of).chain(own_words).chain(sends) {
             if !talks.contains(talk) {
                 talks.push(talk.clone());
             }
@@ -642,9 +660,9 @@ impl CommandCenter {
                 why,
             }
         };
-        let text = self.message.read(cx).value();
+        let text = self.confirmed(cx);
         let goes = self.starting.iter().any(|start| self.in_field(start, cx));
-        let field = (self.written(cx) && !goes).then(|| {
+        let field = (!text.trim().is_empty() && !goes).then(|| {
             let to = self.recipient();
             message(to.as_ref(), self.new_in.as_ref(), &text, None)
         });
@@ -762,6 +780,14 @@ impl CommandCenter {
         self.for_you.rekey(&from.key, &to.key);
         let chosen = self.chosen.iter_mut().map(|chosen| &mut chosen.to);
         let returned = self.returned.iter_mut().filter_map(|back| back.to.as_mut());
+        let voice = self.voice.as_mut();
+        let mut sends = voice.and_then(|voice| voice.sends.as_mut());
+        let answers = sends.as_mut().and_then(|sends| sends.answers.as_mut());
+        if let Some((talk, _)) = answers.filter(|(talk, _)| talk == from) {
+            *talk = to.clone();
+        }
+        let sends = sends.and_then(|sends| sends.to.as_mut());
+        let chosen = chosen.chain(sends).chain(&mut self.opening);
         for of in chosen.chain(returned).filter(|of| of.talk == *from) {
             of.talk = to.clone();
         }
@@ -883,7 +909,9 @@ impl CommandCenter {
 
     /// The screen isn't shown any more: nothing is read for it.
     pub fn hidden(&mut self, cx: &mut Context<Self>) {
-        self.shows = false;
+        if std::mem::take(&mut self.shows) {
+            self.leave_dictation(cx);
+        }
         self.lighting = None;
         self.traffic.unseen();
         self.read_agent(false, cx);
@@ -1346,13 +1374,18 @@ impl CommandCenter {
         self.message_focused(window, cx) || search.is_focused(window)
     }
 
-    /// Esc empties the search, or leaves the chosen one. With nothing written,
-    /// 1 to 9 open that session of the list; off the fields they go to that
-    /// option of the question, and any other letter starts a message.
+    /// Esc drops what is being dictated, else empties the search, or leaves
+    /// the chosen one. With nothing written, 1 to 9 open that session of the
+    /// list; off the fields they go to that option of the question, and any
+    /// other letter starts a message.
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let modifiers = &keystroke.modifiers;
         if keystroke.key == "escape" && !modifiers.modified() {
+            if self.drop_dictation(window, cx) {
+                cx.stop_propagation();
+                return;
+            }
             let search = self.map.search.read(cx);
             if search.focus_handle(cx).is_focused(window) && !search.value().is_empty() {
                 cx.stop_propagation();
@@ -1467,20 +1500,47 @@ impl CommandCenter {
     /// Send what is written to the chosen one, or answer its question with
     /// it. The field empties only once it is taken.
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.message.read(cx).value().trim().to_string();
-        if !self.may_act() || text.is_empty() {
+        if self.may_act() {
+            self.send_written(window, cx);
+        }
+    }
+
+    /// Send the field's text to who is chosen now; while some of it is still
+    /// being dictated, once it is whole.
+    fn send_written(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sends_once_heard(cx) {
             return;
         }
-        self.note = None;
+        let text = self.message.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
         // Also with the button, to go on writing.
         self.focus_message(window, cx);
+        let to = Destination {
+            to: self.recipient(),
+            new_in: self.new_in.clone(),
+            answers: self.answering(),
+        };
+        self.send_to(to, text, window, cx);
+    }
+
+    /// Send `text`, which the field has, to `to`.
+    fn send_to(
+        &mut self,
+        to: Destination,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.note = None;
         cx.notify();
-        if let Some((talk, question)) = self.answering() {
+        if let Some((talk, question)) = to.answers {
             self.answer_written(talk, question, text, window, cx);
             return;
         }
-        let Some(Recipient { talk, .. }) = self.recipient() else {
-            let new_in = self.new_in.clone();
+        let new_in = to.new_in;
+        let Some(to) = to.to else {
             if let Some(machine) = &new_in {
                 if remote::out_of_reach(machine, cx) {
                     self.refused(language::text(cx, "command_center.refused.away"), cx);
@@ -1494,11 +1554,13 @@ impl CommandCenter {
             cx.emit(CommandCenterEvent::NewSession(text, new_in));
             return;
         };
-        let why = match self.place(&talk, cx) {
-            Place::Here => match self.agent(&talk.key) {
-                Some(agent) => return self.give(&agent, &text, window, cx),
+        let why = match self.place(&to.talk, cx) {
+            Place::Here => match self.agent(&to.talk.key) {
+                Some(agent) => return self.give(to, &agent, &text, window, cx),
                 None => {
-                    cx.emit(CommandCenterEvent::OpenBehind(talk.key, Some(text)));
+                    let key = to.talk.key.clone();
+                    self.opening = Some(to);
+                    cx.emit(CommandCenterEvent::OpenBehind(key, Some(text)));
                     return;
                 }
             },
@@ -1511,31 +1573,28 @@ impl CommandCenter {
 
     /// Send what was written for a question that went as a message.
     fn send_instead(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.message.read(cx).value().trim().to_string();
-        if !self.may_act() || text.is_empty() {
+        if !self.may_act() || !self.written(cx) {
             return;
         }
         let here = self
             .target()
-            .filter(|talk| self.place(talk, cx) == Place::Here);
-        let Some(talk) = here else {
+            .is_some_and(|talk| self.place(&talk, cx) == Place::Here);
+        if !here {
             return;
-        };
+        }
         if let Some(chosen) = &mut self.chosen {
             chosen.reading = None;
         }
-        self.focus_message(window, cx);
-        match self.agent(&talk.key) {
-            Some(agent) => self.give(&agent, &text, window, cx),
-            None => cx.emit(CommandCenterEvent::OpenBehind(talk.key, Some(text))),
-        }
+        self.send_written(window, cx);
         cx.notify();
     }
 
-    /// The session talked to has its tab now: send it `text`.
+    /// The session written to has its tab now: send it `text`.
     pub fn send_opened(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        match self.target().and_then(|talk| self.agent(&talk.key)) {
-            Some(agent) => self.give(&agent, text, window, cx),
+        let to = self.opening.take();
+        let agent = to.as_ref().and_then(|to| self.agent(&to.talk.key));
+        match to.zip(agent) {
+            Some((to, agent)) => self.give(to, &agent, text, window, cx),
             None => {
                 let why = language::text(cx, "command_center.refused.no_tab");
                 self.note = Some(Note::refused(why));
@@ -1587,17 +1646,15 @@ impl CommandCenter {
         cx.notify();
     }
 
-    /// Send `text` to `agent`, the chosen session's.
+    /// Send `text` to `to`, whose session is `agent`'s.
     fn give(
         &mut self,
+        to: Recipient,
         agent: &Entity<SessionView>,
         text: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(to) = self.recipient() else {
-            return;
-        };
         // The session is told which of its subagents it is about: they listen
         // to nobody else.
         let about = to.subagent.as_ref().map(|subagent| {
@@ -1993,14 +2050,14 @@ impl CommandCenter {
         }
     }
 
-    /// `text`, for a new session, went to `key`, in the shown workspace or on
-    /// the machine `on`.
+    /// `text`, for a new session, went to `key`, in the workspace `space`, by
+    /// its [`Site`]'s id, or on the machine `on`.
     pub fn sent_to_new(
         &mut self,
         key: SessionKey,
         agent: &Entity<SessionView>,
         text: &str,
-        on: Option<&str>,
+        (space, on): (&str, Option<&str>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2016,8 +2073,10 @@ impl CommandCenter {
         let (says, place) = match on {
             Some(machine) => ("command_center.sent_new_on", self.name_there(machine)),
             None => {
-                let workspace = self.new_in().map(|site| site.name.as_str());
-                ("command_center.sent_new", workspace.unwrap_or_default())
+                let mut sites = self.workspaces.iter();
+                let site = sites.find(|site| site.id == space).or(self.new_in());
+                let name = site.map(|site| site.name.as_str());
+                ("command_center.sent_new", name.unwrap_or_default())
             }
         };
         let said = language::text(cx, says).replace("{}", place);
@@ -2354,7 +2413,12 @@ impl CommandCenter {
         }
         self.clear(&text, window, cx);
         if !list {
+            // Dictated, the user may be on something else by now.
+            let reading = self.shows && self.reads(&talk, &question);
             self.went(&talk, &text, cx);
+            if !reading {
+                return;
+            }
             if more {
                 self.wait_for_more(&talk, &question, cx);
                 return;

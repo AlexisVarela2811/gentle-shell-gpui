@@ -12,28 +12,44 @@ use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 use pi_rpc::desktop_rpc::{DesktopMethod, PROMPT_COMMAND, SCHEMA, WIDGET_KEY};
 use serde_json::{Value, json};
 
-fn status(installed: bool, recording: bool, transcribing: bool) -> Value {
+pub(crate) fn status(installed: bool, recording: bool, transcribing: bool) -> Value {
     json!({
         "installed": installed, "installing": false, "download": null,
         "recording": recording, "transcribing": transcribing, "error": null,
     })
 }
 
-fn event(seq: u64, data: Value) -> pi_rpc::UiRequest {
+/// Gentle Shell takes the request `id`.
+#[cfg(unix)]
+pub(crate) fn accepted(id: &str) -> pi_rpc::UiRequest {
+    answered(id, json!({"ok": true}))
+}
+
+/// Gentle Shell answers the request `id` with `data`.
+#[cfg(unix)]
+pub(crate) fn answered(id: &str, data: Value) -> pi_rpc::UiRequest {
+    response(id, data)
+}
+
+/// Gentle Shell refuses the request `id`.
+#[cfg(unix)]
+pub(crate) fn refused(id: &str, code: &str) -> pi_rpc::UiRequest {
+    widget(json!({
+        "schema": SCHEMA, "kind": "response", "requestId": id, "ok": false,
+        "error": {"code": code, "message": "no"},
+    }))
+}
+
+pub(crate) fn event(seq: u64, data: Value) -> pi_rpc::UiRequest {
     widget(json!({
         "schema": SCHEMA, "kind": "event", "seq": seq, "event": "voice_update", "data": data,
     }))
 }
 
-/// A tab whose channel advertises the voice domain and whose first status
-/// read has landed.
-fn voice_tab(
-    installed: bool,
-    cx: &mut TestAppContext,
-) -> (Entity<SessionView>, &mut VisualTestContext) {
-    let (view, cx) = rooted_tab(cx);
-    view.update(cx, |view, _| {
-        let desktop = &mut view.desktop;
+impl SessionView {
+    /// Its channel offers dictation, and its first status was read.
+    pub(crate) fn offer_voice(&mut self, installed: bool) {
+        let desktop = &mut self.desktop;
         let probe = desktop.ready(true).sends.remove(0);
         let snapshot = desktop
             .ui(&response(
@@ -57,7 +73,24 @@ fn voice_tab(
             seed.request.request_id(),
             status(installed, false, false),
         ));
-    });
+    }
+
+    /// The request of its channel that waits for an answer: id and method.
+    #[cfg(unix)]
+    pub(crate) fn asked_desktop(&mut self) -> Option<(String, &'static str)> {
+        let (id, method) = self.desktop.session().pending()?;
+        Some((id.to_string(), method.as_str()))
+    }
+}
+
+/// A tab whose channel advertises the voice domain and whose first status
+/// read has landed.
+fn voice_tab(
+    installed: bool,
+    cx: &mut TestAppContext,
+) -> (Entity<SessionView>, &mut VisualTestContext) {
+    let (view, cx) = rooted_tab(cx);
+    view.update(cx, |view, _| view.offer_voice(installed));
     (view, cx)
 }
 
@@ -137,13 +170,13 @@ fn stop(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
     answer(view, cx, &id, json!({"ok": true}));
 }
 
-fn partial_event(seq: u64, text: &str) -> pi_rpc::UiRequest {
+pub(crate) fn partial_event(seq: u64, text: &str) -> pi_rpc::UiRequest {
     let mut speaking = status(true, true, false);
     speaking["partial"] = json!(text);
     event(seq, speaking)
 }
 
-fn final_event(seq: u64, text: &str) -> pi_rpc::UiRequest {
+pub(crate) fn final_event(seq: u64, text: &str) -> pi_rpc::UiRequest {
     let mut idle = status(true, false, false);
     idle["transcript"] = json!({"text": text, "truncated": false});
     event(seq, idle)

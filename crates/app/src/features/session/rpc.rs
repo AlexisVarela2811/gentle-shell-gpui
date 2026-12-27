@@ -435,22 +435,42 @@ impl SessionView {
     /// recording submits once the commit lands; an empty or failed outcome
     /// removes the provisional, keeps the draft and never submits.
     pub(super) fn apply_voice(&mut self, applied: VoiceApplied, cx: &mut Context<Self>) {
-        if let Some(report) = applied.report {
+        let report = applied.report.map(|report| {
             let words = desktop::voice::Words::read(cx);
-            self.transcript
-                .notice(NoticeLevel::Warning, report.message(&words));
+            report.message(&words)
+        });
+        if let Some(report) = report.clone().filter(|_| !self.voice_lent) {
+            self.transcript.notice(NoticeLevel::Warning, report);
         }
+        let asks = !applied.sends.is_empty();
         self.send_desktop(applied.sends, cx);
         // A gap seen while the voice request was in flight is due now that
         // it settled or rolled back.
         let resync = self.desktop.flush_resync();
         self.send_desktop(resync, cx);
+        if self.voice_lent && asks {
+            // What only goes out tells nothing yet.
+            cx.notify();
+            return;
+        }
+        if self.voice_lent {
+            let error = applied.error.map(super::voice::error_key);
+            cx.emit(SessionEvent::Dictated(super::voice::Dictated {
+                report,
+                error: error.map(|error| language::text(cx, error)),
+                partial: applied.partial,
+                transcript: applied.transcript,
+                over: self.desktop.voice().machine().phase() == VoicePhase::Idle,
+            }));
+            cx.notify();
+            return;
+        }
         if let Some(code) = applied.error {
             let message = language::text(cx, super::voice::error_key(code));
             self.toast(Notification::warning(message), cx);
             // A failed outcome never submits: the provisional leaves and the
             // user's draft stays as it was.
-            if self.voice_send_pending || self.voice_provisional.is_some() {
+            if self.voice_send_pending || !self.voice_provisional.is_none() {
                 self.voice_send_pending = false;
                 self.in_window(cx, |this, window, cx| {
                     this.voice_remove_provisional(window, cx);
@@ -478,7 +498,7 @@ impl SessionView {
                 }
             });
         } else if self.desktop.voice().machine().phase() == VoicePhase::Idle
-            && self.voice_provisional.is_some()
+            && !self.voice_provisional.is_none()
         {
             // Recording ended without a delivery (a cancel, a failure, a
             // reset): the provisional leaves with it.
@@ -1229,7 +1249,13 @@ impl SessionView {
                 conversation_key(session, omitted, &messages[..count]),
             )
         });
-        let mut in_flight = None;
+        // A prompt still in flight, and how many times in a row the user had
+        // said it already: the snapshot may have it, and its reply.
+        let in_flight = self.live.pending.take().map(|prompt| {
+            let items = &self.transcript.items;
+            let said = prompt.said_last(&items[..prompt.base().min(items.len())]).0;
+            (prompt, said)
+        });
         if !starting && !continues {
             // Another conversation than the file's: the prompt history goes
             // back to before the file seeded it, for the snapshot's to seed.
@@ -1238,10 +1264,8 @@ impl SessionView {
                 self.unseed_history(file);
             }
             // A command still in flight is answered after the snapshot (the
-            // agent that woke for it): its output still goes to its card. So
-            // is a prompt, whose turn is still to start.
+            // agent that woke for it): its output still goes to its card.
             let capture = self.capture.take();
-            in_flight = self.live.pending.take();
             self.reset_conversation();
             self.capture = capture;
         }
@@ -1290,8 +1314,18 @@ impl SessionView {
         } else {
             self.transcript.running = false;
         }
-        if let Some(prompt) = in_flight {
-            self.live.await_again(prompt, self.transcript.items.len());
+        if let Some((prompt, said)) = in_flight {
+            let items = &self.transcript.items;
+            let (times, last) = prompt.said_last(items);
+            let has = last.filter(|_| times > said);
+            // In the same conversation Pi may have it in other words (a prompt
+            // template): it is still past what there was.
+            let base = match starting || continues {
+                true => prompt.base().min(items.len()),
+                false => items.len(),
+            };
+            self.live
+                .await_again(prompt, has.unwrap_or(base), has.is_some());
         }
         // The agent behind it may be a new one (its server restarted, or the
         // session woke up), numbering its Desktop events from 1 again: the

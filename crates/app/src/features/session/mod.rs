@@ -44,9 +44,9 @@ mod submit;
 pub mod thinking_view;
 pub mod todo_style;
 mod view;
-mod voice;
-pub(crate) use view::prose;
+pub(crate) mod voice;
 pub use view::todo_styles::{TodoBrief, tab_ring};
+pub(crate) use view::{prose, voice_confirm_card};
 #[cfg(test)]
 pub(super) mod view_tests;
 
@@ -113,6 +113,9 @@ pub enum SessionEvent {
         text: String,
         refused: Option<String>,
     },
+    /// What came of the voice the Command center borrowed
+    /// ([`SessionView::lend_voice`]).
+    Dictated(voice::Dictated),
     /// The session's Agents window was opened or closed.
     AgentsPanelChanged,
     /// A helper was picked in the composer's Helpers card: show its
@@ -193,6 +196,9 @@ struct Chrome {
     last_finished: (u64, u64),
     /// An agent that fails while idle changes nothing else here either.
     failed: bool,
+    /// What its voice is at, once it offers it, and whether it installs its
+    /// model: the Command center borrows it.
+    voice: Option<(gentle_core::voice::VoicePhase, bool)>,
 }
 
 pub struct SessionView {
@@ -293,15 +299,18 @@ pub struct SessionView {
     composer_focused: bool,
     /// The draft region voice owns while recording: the live partial text,
     /// replaced by each event, committed or removed when recording ends.
-    /// `None` when voice owns nothing — including after a user edit inside
-    /// the region detaches it, leaving their text as-is.
-    voice_provisional: Option<voice::Provisional>,
+    /// Voice owns nothing after a user edit inside the region detaches it,
+    /// leaving their text as-is.
+    voice_provisional: crate::shared::dictation::Provisional,
     /// A send while recording cut the transcription: its final text is
     /// committed over the provisional region and auto-submitted once.
     voice_send_pending: bool,
     /// Voice is writing the composer right now: its own Change events must
     /// not detach the provisional region.
     voice_writing: bool,
+    /// Voice was last asked for by the Command center, for its own input
+    /// ([`Self::lend_voice`]): nothing it hears is for this composer.
+    voice_lent: bool,
     /// When the composer last took the keyboard: its pulse plays for
     /// `PULSE` from then (see `composer_shell`), a frame at a time.
     composer_pulse: Option<std::time::Instant>,
@@ -484,6 +493,7 @@ impl SessionView {
         });
         // GPUI keeps decoded images until told to drop them.
         cx.on_release(|this, cx| {
+            this.close_lent_voice();
             this.image_cache.release_all(cx);
             for attachment in this.attachments.drain(..) {
                 attachment.image.remove_asset(cx);
@@ -643,9 +653,10 @@ impl SessionView {
             remote_shown: None,
             composer,
             composer_focused: false,
-            voice_provisional: None,
+            voice_provisional: Default::default(),
             voice_send_pending: false,
             voice_writing: false,
+            voice_lent: false,
             composer_pulse: None,
             kisses: Vec::new(),
             kisses_blown: 0,
@@ -1283,6 +1294,13 @@ impl SessionView {
             todo: self.todo_brief(cx),
             last_finished: self.last_finished(),
             failed: self.agent_failed() || self.turn_error().is_some(),
+            voice: {
+                let voice = self.desktop.voice();
+                let machine = voice.machine();
+                voice
+                    .available()
+                    .then(|| (machine.phase(), machine.installing()))
+            },
         };
         if self.chrome.as_ref() != Some(&chrome) {
             self.chrome = Some(chrome);

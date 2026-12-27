@@ -6,6 +6,8 @@ use std::hash::Hash;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gentle_core::attachments::{mixed_attachment_text, parse_skill_block};
+use gentle_core::transcript::Item;
 use gpui_kit::*;
 
 use super::BubbleText;
@@ -192,6 +194,28 @@ pub(in crate::features::session) struct Pending {
     pub(super) started: bool,
 }
 
+impl Pending {
+    pub(in crate::features::session) fn base(&self) -> usize {
+        self.base
+    }
+
+    /// How many of the user's messages at the end of `items` are this one's
+    /// words, and where the last of them is.
+    pub(in crate::features::session) fn said_last(&self, items: &[Item]) -> (usize, Option<usize>) {
+        let said = items.iter().enumerate().rev();
+        let said = said.filter_map(|(ix, item)| match item {
+            Item::User { text, images } => Some((ix, mixed_attachment_text(text, images.len()))),
+            _ => None,
+        });
+        let same = |(_, text): &(usize, &str)| {
+            text.trim() == self.text || parse_skill_block(text, &self.text).is_some()
+        };
+        let mut same = said.take_while(same).map(|(ix, _)| ix);
+        let last = same.next();
+        (last.map_or(0, |_| 1 + same.count()), last)
+    }
+}
+
 impl Live {
     pub(in crate::features::session) fn expect_reply(
         &mut self,
@@ -212,19 +236,29 @@ impl Live {
         });
     }
 
-    /// `prompt` is still in flight in a conversation loaded anew, which has
-    /// `base` items.
-    pub(in crate::features::session) fn await_again(&mut self, prompt: Pending, base: usize) {
-        self.pending = Some(Pending { base, ..prompt });
+    /// `prompt` is still in flight in a conversation loaded anew: its message
+    /// is its item `base` when Pi `has` it, and else goes there.
+    pub(in crate::features::session) fn await_again(
+        &mut self,
+        prompt: Pending,
+        base: usize,
+        has: bool,
+    ) {
+        let started = prompt.started || has;
+        self.pending = Some(Pending {
+            base,
+            started,
+            ..prompt
+        });
     }
 
     /// The confirmation for item `ix`, if it still holds the confirmed echo.
     pub(in crate::features::session) fn confirmed(
         &self,
         ix: usize,
-        item: &gentle_core::transcript::Item,
+        item: &Item,
     ) -> Option<&ConfirmedSkill> {
-        let gentle_core::transcript::Item::User { text, .. } = item else {
+        let Item::User { text, .. } = item else {
             return None;
         };
         self.skills.get(&ix).filter(|skill| skill.echo == *text)

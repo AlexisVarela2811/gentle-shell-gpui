@@ -859,7 +859,10 @@ impl Workspace {
                 // on to Pi before the exit closes its stdin (GPUI caps it).
                 let mut signalled = false;
                 for session in this.sessions() {
-                    signalled |= session.read(cx).shutdown_backend();
+                    signalled |= session.update(cx, |session, _| {
+                        session.close_lent_voice();
+                        session.shutdown_backend()
+                    });
                 }
                 let settle =
                     signalled.then(|| cx.background_executor().timer(Duration::from_millis(100)));
