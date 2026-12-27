@@ -185,6 +185,26 @@ fn applies(played: &Played) -> Vec<Value> {
         .collect()
 }
 
+/// What the switch says under its list.
+fn status(cx: &mut VisualTestContext) -> Option<String> {
+    cx.simulate_accessibility_activation();
+    cx.run_until_parked();
+    let tree = cx.update(|window, _| window.debug_a11y_tree_json())?;
+    let tree: Value = serde_json::from_str(&tree).unwrap();
+    let mut nodes = vec![&tree];
+    while let Some(node) = nodes.pop() {
+        if node["aria"]["role"] == "Status" {
+            return node["aria"]["label"].as_str().map(str::to_owned);
+        }
+        match node {
+            Value::Array(items) => nodes.extend(items),
+            Value::Object(items) => nodes.extend(items.values()),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn is_open(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> bool {
     cx.run_until_parked();
     view.read_with(cx, |view, _| view.live.profile_picker)
@@ -299,7 +319,8 @@ fn a_refusal_stays_in_the_list_and_says_why(cx: &mut TestAppContext) {
         &view,
         cx,
         &|message: &Value| shell.answer(message),
-        |_, cx| drawn(cx, "profile-switch-status"),
+        // It also says that it applies, before the refusal comes.
+        |_, cx| status(cx).is_some_and(|said| said.contains("was not applied")),
     );
     cx.run_until_parked();
     assert_eq!(applies(&played).len(), 1, "never retried");

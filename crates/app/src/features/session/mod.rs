@@ -21,6 +21,7 @@ mod agents_dock;
 mod attachments;
 pub(crate) mod builtins;
 pub mod chat_width;
+pub(crate) mod command_center;
 mod events;
 mod fork;
 mod history;
@@ -44,10 +45,12 @@ pub mod thinking_view;
 pub mod todo_style;
 mod view;
 mod voice;
+pub(crate) use view::prose;
 pub use view::todo_styles::{TodoBrief, tab_ring};
 #[cfg(test)]
-mod view_tests;
+pub(super) mod view_tests;
 
+pub(crate) use agents::now_ms;
 pub use agents::{AgentsPanel, AgentsTab};
 pub(crate) use fork::{ForkEvent, ForkView};
 pub(crate) use reads::READ_DECIDE_WAIT;
@@ -90,7 +93,7 @@ pub enum SessionEvent {
         message: String,
     },
     /// Something the window chrome shows may have changed: [`SessionView::title`],
-    /// [`SessionView::is_running`], [`SessionView::session_file`],
+    /// [`SessionView::is_running`], [`SessionView::question`], [`SessionView::session_file`],
     /// [`SessionView::conversation`], [`SessionView::cwd`] or
     /// [`SessionView::model_choices`]. Streaming
     /// output does not emit it, so the window need not redraw per token.
@@ -99,6 +102,17 @@ pub enum SessionEvent {
     /// the tab moves to the front when tabs are ordered by activity.
     /// Streaming output, failed sends and stopped turns don't emit it.
     Activity,
+    /// It wrote to one of its helpers or to another session, or got something
+    /// from them, now: nothing its history has says it.
+    Wrote(gentle_core::command_center::Letter),
+    /// It is done with the message `text` that the Command center gave it
+    /// ([`SessionView::send_message`]). `refused` is why its agent didn't take
+    /// it; none when it did, when it was no message for the agent, and when
+    /// the agent or its connection went before it answered.
+    Settled {
+        text: String,
+        refused: Option<String>,
+    },
     /// The session's Agents window was opened or closed.
     AgentsPanelChanged,
     /// A helper was picked in the composer's Helpers card: show its
@@ -164,6 +178,9 @@ struct Chrome {
     title: String,
     running: bool,
     needs_you: bool,
+    /// The question in front, by id: one can follow another with
+    /// `needs_you` unchanged.
+    question: Option<String>,
     session_file: Option<PathBuf>,
     conversation: u64,
     models: u64,
@@ -173,7 +190,7 @@ struct Chrome {
     /// yet the window must hear of it (issue #586).
     last_finished: (u64, u64),
     /// An agent that fails while idle changes nothing else here either.
-    own_agent_failed: bool,
+    failed: bool,
 }
 
 pub struct SessionView {
@@ -189,6 +206,8 @@ pub struct SessionView {
     credentials_reload: Option<ReadTicket>,
     transcript: Transcript,
     history: history::History,
+    /// The live item [`Self::last_said`] reads.
+    said_at: Option<usize>,
     /// Rendered Markdown per (item, block): the state, the byte length of
     /// the shown text already pushed and how many Mermaid diagrams it showed
     /// drawn (a new drawing replaces source, so the text is set again).
@@ -244,6 +263,9 @@ pub struct SessionView {
     /// A Workspace agent on this machine's server starts with the state
     /// and conversation in its first attachment snapshot.
     awaiting_workspace_snapshot: bool,
+    /// What runs now came from outside the composer
+    /// ([`Self::run_from_outside`]), until it goes to the agent.
+    from_outside: bool,
     /// The session of this machine's server the tab's agent runs in, once
     /// it does: a restart starts it again there, under the same id.
     served: Option<String>,
@@ -261,7 +283,8 @@ pub struct SessionView {
     end_remote: bool,
     /// The last snapshot of that session: how many of its messages were
     /// settled (all but the last, which may have been mid-turn), and a hash
-    /// of its session id and them (`rpc::conversation_key`).
+    /// of its session id and them (`rpc::conversation_key`). `None` until the
+    /// attachment's first one.
     remote_shown: Option<(usize, u64)>,
     composer: Entity<TextareaState>,
     /// The composer has the keyboard: its border takes the accent.
@@ -587,6 +610,7 @@ impl SessionView {
             permission: state::desktop::permission::Permission::default(),
             transcript: Transcript::default(),
             history: Default::default(),
+            said_at: None,
             markdown: HashMap::new(),
             segment_plans: Default::default(),
             paths,
@@ -608,6 +632,7 @@ impl SessionView {
             wake_attempt: 0,
             wake_asked: false,
             awaiting_workspace_snapshot: false,
+            from_outside: false,
             served: None,
             attach_served: false,
             served_file: None,
@@ -1247,14 +1272,15 @@ impl SessionView {
         let chrome = Chrome {
             title: self.title(),
             running: self.is_running(),
-            needs_you: self.needs_you(),
+            needs_you: self.needs_you() && !self.out_of_reach(cx),
+            question: self.question().map(|question| question.id),
             session_file: self.session_file(),
             conversation: self.conversation(),
             models: self.models.rev,
             skills: self.skill_dirs.len(),
             todo: self.todo_brief(cx),
             last_finished: self.last_finished(),
-            own_agent_failed: self.own_agent_failed(),
+            failed: self.agent_failed() || self.turn_error().is_some(),
         };
         if self.chrome.as_ref() != Some(&chrome) {
             self.chrome = Some(chrome);

@@ -263,8 +263,10 @@ impl UsageView {
                     }),
             )
             .children(limit.windows.iter().map(|window| {
-                let percent = window.used_percent.max(0.0);
-                let color = bar_color(percent);
+                // Without a ceiling there is no figure and no meter: an empty
+                // one would read as 0%.
+                let percent = window.percent().map(|percent| percent.max(0.0));
+                let color = bar_color(percent.unwrap_or(0.0));
                 let label = if window.label.is_empty() {
                     language::text(cx, "usage.card.period")
                 } else {
@@ -282,24 +284,24 @@ impl UsageView {
                             .text_color(ui::muted())
                             .child(label),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(rems(60. / 16.))
-                            .h(px(6.))
-                            .rounded_full()
-                            .bg(ui::well())
-                            .border_1()
-                            .border_color(ui::border())
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(relative((percent / 100.0).min(1.0) as f32))
-                                    .rounded_full()
-                                    .bg(color),
-                            ),
-                    )
+                    .child(div().flex_1().min_w(rems(60. / 16.)).h(px(6.)).when_some(
+                        percent,
+                        |d, percent| {
+                            d.debug_selector(|| format!("usage-meter-{}", window.label))
+                                .rounded_full()
+                                .bg(ui::well())
+                                .border_1()
+                                .border_color(ui::border())
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative((percent / 100.0).min(1.0) as f32))
+                                        .rounded_full()
+                                        .bg(color),
+                                )
+                        },
+                    ))
                     .child(
                         div()
                             .w(rems(44. / 16.))
@@ -308,7 +310,9 @@ impl UsageView {
                             .font_family(ui::mono())
                             .text_color(color)
                             .text_right()
-                            .child(format!("{}%", percent.round() as i64)),
+                            .children(
+                                percent.map(|percent| format!("{}%", percent.round() as i64)),
+                            ),
                     )
                     .child(
                         div()
@@ -323,5 +327,60 @@ impl UsageView {
                     )
             }))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Named imports: a glob over gpui would shadow `#[test]`.
+    use gentle_core::usage::subscription::{UsageLimit, UsageWindow};
+    use gpui_kit::{
+        AppContext as _, Context, IntoElement, ParentElement as _, Render, Styled as _,
+        TestAppContext, Window, div,
+    };
+
+    use super::UsageView;
+
+    struct Card(UsageLimit);
+
+    impl Render for Card {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(UsageView::render_limit(&self.0, 0, cx))
+        }
+    }
+
+    /// Only a window with a ceiling draws a meter, whatever percentage an
+    /// unlimited one carries; a metered 0% keeps its empty one.
+    #[gpui_kit::test]
+    fn an_unlimited_window_draws_no_meter(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = |label: &str, used_percent, unlimited| UsageWindow {
+            label: label.into(),
+            used_percent,
+            unlimited,
+            window_seconds: 0.0,
+            reset_at: None,
+            used: None,
+            budget: None,
+        };
+        let limit = UsageLimit {
+            name: "plan".into(),
+            limit_reached: false,
+            windows: vec![
+                window("month", 0.0, true),
+                window("week", 97.0, true),
+                window("5h", 0.0, false),
+            ],
+        };
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let card = cx.new(|_| Card(limit));
+            gpui_kit::base::Root::new(card, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("usage-meter-month").is_none());
+        assert!(cx.debug_bounds("usage-meter-week").is_none());
+        assert!(cx.debug_bounds("usage-meter-5h").is_some());
     }
 }

@@ -1108,7 +1108,7 @@ mod tests {
             ws.spaces[2].project_group = Some("G".into());
         });
         ws.read_with(cx, |ws, cx| {
-            let names: Vec<_> = ws.workspace_rows().into_iter().map(|r| r.name).collect();
+            let names: Vec<_> = ws.workspace_rows(cx).into_iter().map(|r| r.name).collect();
             assert_eq!(names, ["A", "C", "B"]);
             let tabs: Vec<_> = ws.palette_tabs(cx).into_iter().map(|t| t.id).collect();
             assert_eq!(tabs, [11, 12, 31, 21, 22]);

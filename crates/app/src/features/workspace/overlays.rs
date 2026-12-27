@@ -21,6 +21,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.no_folder_chosen(cx);
         match &overlay {
             // Their query took the keyboard as they were built.
             Overlay::Palette(_) | Overlay::Explorer(_) => {}
@@ -60,7 +61,7 @@ impl Workspace {
             .active_session()
             .map(|t| t.read(cx).commands())
             .unwrap_or_default();
-        let workspaces = self.workspace_rows();
+        let workspaces = self.workspace_rows(cx);
         let input = PaletteInput {
             tabs: self.palette_tabs(cx),
             commands,
@@ -96,7 +97,7 @@ impl Workspace {
 
     /// Every workspace as the switcher lists it, in the order the sidebar
     /// draws them, with what its agents do.
-    pub(super) fn workspace_rows(&self) -> Vec<WorkspaceRow> {
+    pub(super) fn workspace_rows(&self, cx: &App) -> Vec<WorkspaceRow> {
         self.workspace_sidebar_order()
             .into_iter()
             .map(|index| (index, &self.spaces[index]))
@@ -106,7 +107,7 @@ impl Workspace {
                 name: space.name.clone(),
                 tabs: space.tabs.len(),
                 current: index == self.current,
-                activity: self.space_activity(space),
+                activity: self.space_activity(space, cx),
             })
             .collect()
     }
@@ -122,7 +123,7 @@ impl Workspace {
             return;
         }
         if let Some((Overlay::Palette(view), _)) = &self.overlay {
-            let rows = self.workspace_rows();
+            let rows = self.workspace_rows(cx);
             view.update(cx, |view, cx| view.set_activity(rows, cx));
         }
         cx.notify();
@@ -291,6 +292,7 @@ impl Workspace {
             PaletteAction::ContinueLastSession => self.continue_last_session(window, cx),
             PaletteAction::ToggleSidebar => self.request_sidebar(window, cx),
             PaletteAction::BrowseTabs => self.on_browse_tabs(&BrowseTabs, window, cx),
+            PaletteAction::CommandCenter => self.show_command_center(window, cx),
             PaletteAction::ToggleCompactSidebar => self.toggle_sidebar_compact(cx),
             PaletteAction::OpenFiles => self.select_right_tool(LayoutTool::Files, window, cx),
             PaletteAction::OpenGit => self.select_right_tool(LayoutTool::Git, window, cx),
@@ -426,10 +428,22 @@ impl Workspace {
             &view,
             window,
             |this, _, event: &ExplorerEvent, window, cx| {
+                // The Command center's message that waited for this folder.
+                let message = match event {
+                    ExplorerEvent::OpenAgent(_) | ExplorerEvent::OpenTerminal(_) => {
+                        this.message_for_the_folder(cx)
+                    }
+                    _ => None,
+                };
                 this.close_overlay(window, cx);
                 match event {
                     ExplorerEvent::OpenAgent(folder) => {
                         this.show_folder(folder.clone(), window, cx);
+                        if let Some(message) = message {
+                            this.show_command_center(window, cx);
+                            this.start_with(&message, this.current, window, cx);
+                            return;
+                        }
                         // "Open Gentle Shell in this folder": a workspace that
                         // has no agent yet gets one; one that has is shown.
                         if !this.agent_tabs().contains(&true) {
@@ -438,6 +452,9 @@ impl Workspace {
                     }
                     ExplorerEvent::OpenTerminal(folder) => {
                         this.show_folder(folder.clone(), window, cx);
+                        if let Some(message) = message {
+                            this.start_with(&message, this.current, window, cx);
+                        }
                         this.open_tab(PaneKind::Terminal, folder.clone(), None, None, window, cx);
                     }
                     ExplorerEvent::OpenFile(path) => this.open_file(path.clone(), window, cx),
@@ -512,11 +529,18 @@ impl Workspace {
                     &view,
                     window,
                     move |this, _, event: &ExplorerEvent, window, cx| {
+                        // The Command center's message that waited for this folder.
+                        let message = match event {
+                            ExplorerEvent::OpenAgent(_) => this.message_for_the_folder(cx),
+                            _ => None,
+                        };
                         this.close_overlay(window, cx);
                         match event {
                             ExplorerEvent::OpenAgent(folder) => {
                                 let folder = crate::features::explorer::remote_path(folder);
-                                if let Err(why) =
+                                if let Some(message) = message {
+                                    this.start_there(&fingerprint, &folder, message, window, cx);
+                                } else if let Err(why) =
                                     crate::features::remote::open_session(&fingerprint, &folder, cx)
                                 {
                                     window.push_notification(Notification::warning(why), cx);
@@ -1020,32 +1044,17 @@ impl Workspace {
             window,
             |this, _, event: &SessionsEvent, window, cx| match event {
                 SessionsEvent::Close => this.close_overlay(window, cx),
+                // With no agent in front (the Command center) it is a new tab.
                 SessionsEvent::NewSession => {
                     this.close_overlay(window, cx);
-                    if let Some(tab) = this.active_session() {
-                        tab.update(cx, |s, cx| s.new_session(window, cx));
+                    match this.active_session() {
+                        Some(tab) => tab.update(cx, |s, cx| s.new_session(window, cx)),
+                        None => this.on_new_tab(&NewTab, window, cx),
                     }
                 }
-                // The agent in the conversation's folder switches to it;
-                // with none there (another project's, or the only agent was
-                // closed) it opens in a new agent tab.
                 SessionsEvent::Open { path, cwd } => {
                     this.close_overlay(window, cx);
-                    let path = path.clone();
-                    match this
-                        .active_session()
-                        .filter(|tab| tab.read(cx).cwd() == cwd)
-                    {
-                        Some(tab) => tab.update(cx, |s, cx| s.open_session(path, cx)),
-                        None => this.open_tab(
-                            PaneKind::Agent,
-                            cwd.clone(),
-                            None,
-                            Some(path),
-                            window,
-                            cx,
-                        ),
-                    }
+                    this.open_conversation(path.clone(), cwd.clone(), window, cx);
                 }
                 SessionsEvent::Renamed { files, name } => this.show_renamed(files, name, cx),
             },
@@ -1057,10 +1066,82 @@ impl Workspace {
     /// built panes with their agent (a canvas keeps its floating agent's
     /// file), and the saved panes of tabs not built yet.
     pub(super) fn open_conversations(&self, cx: &App) -> Vec<OpenTab> {
-        let mut open: Vec<OpenTab> = self
+        let open = self.keyed_conversations(None, cx).into_iter();
+        open.map(|(_, tab)| tab).collect()
+    }
+
+    /// Open the conversation saved in `path`, worked on in `cwd`. The tab
+    /// that has it shows, also when it spells the file differently. Else the
+    /// agent in that folder switches to it; with none there (another
+    /// project's, or the only agent was closed) it opens in a new agent tab.
+    /// Of several tabs that have it, the one in front shows, else the first.
+    pub(super) fn open_conversation(
+        &mut self,
+        path: PathBuf,
+        cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let front = self.focused_pane();
+        let open = self.keyed_conversations(front, cx);
+        // The one in front may have it under another folder's path: only then
+        // are the files compared, for each one's name is its own.
+        let leads = front.map(SessionKey::Pane);
+        let other = open.first().is_some_and(|(key, tab)| {
+            Some(key) == leads.as_ref()
+                && tab.file != path
+                && tab.file.file_name() == path.file_name()
+        });
+        if let Some((key, _)) = open.iter().find(|(_, tab)| tab.file == path)
+            && !other
+        {
+            self.open_by_key(key, window, cx);
+            return;
+        }
+        let mut files: Vec<PathBuf> = open.into_iter().map(|(_, tab)| tab.file).collect();
+        files.push(path.clone());
+        let folder = cwd.clone();
+        // Chosen now: the user may show another tab meanwhile.
+        let agent = self
+            .active_session()
+            .filter(|tab| *tab.read(cx).cwd() == cwd);
+        cx.spawn_in(window, async move |this, cx| {
+            let resolved = cx
+                .background_executor()
+                .spawn(async move {
+                    resolved_open_paths(&files, &crate::features::backend::for_tab(&folder))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                // The tabs as they are now: one opened meanwhile compares by
+                // the path it gives.
+                let file = |file: &PathBuf| resolved.get(file).unwrap_or(file).clone();
+                let wanted = file(&path);
+                let mut open = this.keyed_conversations(front, cx).into_iter();
+                if let Some((key, _)) = open.find(|(_, tab)| file(&tab.file) == wanted) {
+                    this.open_by_key(&key, window, cx);
+                    return;
+                }
+                // Closed meanwhile, it has no tab to show it in.
+                let mut panes = this.panes.values();
+                let agent =
+                    agent.filter(|agent| panes.any(|pane| pane.session.as_ref() == Some(agent)));
+                match agent {
+                    Some(tab) => tab.update(cx, |s, cx| s.open_session(path, cx)),
+                    None => this.open_tab(PaneKind::Agent, cwd, None, Some(path), window, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// [`Self::open_conversations`], each with how its tab opens: pane
+    /// `front`'s first, then in the order of the tabs.
+    fn keyed_conversations(&self, front: Option<PaneId>, cx: &App) -> Vec<(SessionKey, OpenTab)> {
+        let mut open: Vec<(SessionKey, OpenTab)> = self
             .panes
-            .values()
-            .filter_map(|pane| match &pane.session {
+            .iter()
+            .filter_map(|(id, pane)| match &pane.session {
                 Some(session) => {
                     let file = {
                         let agent = session.read(cx);
@@ -1068,27 +1149,41 @@ impl Workspace {
                             .session_file()
                             .or_else(|| agent.launching_session().cloned())
                     };
-                    file.map(|file| OpenTab {
-                        file,
-                        session: Some(session.clone()),
+                    file.map(|file| {
+                        let session = Some(session.clone());
+                        (SessionKey::Pane(*id), OpenTab { file, session })
                     })
                 }
-                None => pane.session_file.clone().map(|file| OpenTab {
-                    file,
-                    session: None,
+                None => pane.session_file.clone().map(|file| {
+                    let session = None;
+                    (SessionKey::Pane(*id), OpenTab { file, session })
                 }),
             })
             .collect();
-        for tab in self.spaces.iter().flat_map(|space| &space.tabs) {
+        // Where each one's tab is, the ones in none last.
+        let mut place = HashMap::new();
+        let tabs = self.spaces.iter().flat_map(|space| &space.tabs);
+        for (ix, tab) in tabs.enumerate() {
+            for (leaf, id) in tab.leaves().into_iter().enumerate() {
+                place.insert(SessionKey::Pane(id), (ix, leaf));
+            }
             if let Some(saved) = tab.state.unbuilt() {
-                open.extend(saved.layout.leaves().into_iter().filter_map(|pane| {
-                    pane.session.map(|file| OpenTab {
-                        file,
-                        session: None,
-                    })
-                }));
+                for (leaf, pane) in saved.layout.leaves().into_iter().enumerate() {
+                    let Some(file) = pane.session else {
+                        continue;
+                    };
+                    let key = SessionKey::Saved { tab: tab.id, leaf };
+                    place.insert(key.clone(), (ix, leaf));
+                    let session = None;
+                    open.push((key, OpenTab { file, session }));
+                }
             }
         }
+        let front = front.map(SessionKey::Pane);
+        open.sort_by_key(|(key, _)| {
+            let place = place.get(key);
+            (Some(key) != front.as_ref(), place.is_none(), place.copied())
+        });
         open
     }
 

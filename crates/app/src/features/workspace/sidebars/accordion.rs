@@ -5,6 +5,7 @@
 //! sessions no tab holds whose folder is in it, detached; those in no
 //! workspace's folder list after the workspaces.
 
+use super::super::command_center::Entry;
 use super::machines::Detached;
 use super::parts::INDENT;
 use gentle_core::remote_machines::Placement;
@@ -133,6 +134,7 @@ impl Workspace {
             .size_full()
             .pt_2()
             .child(self.sidebar_search(cx))
+            .child(self.command_center_entry(Entry::Row, cx))
             .child(
                 div()
                     .relative()
