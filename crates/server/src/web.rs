@@ -8,7 +8,8 @@
 //! - `GET /`, `/app.js`, `/app.css`, `/manifest.webmanifest`, `/sw.js`,
 //!   `/icon.svg`: the client, built into the server (`crates/server/web`).
 //! - `GET /api/events`: Server-Sent Events, `machines` with every machine
-//!   of the hub (`hub.rs`) on connect and on every change.
+//!   of the hub (`hub.rs`) on connect and on every change, with what the
+//!   Command center draws ([`crate::hub::center`]).
 //! - `GET /api/workspaces`: the host's saved `{owner,workspaces:[{root,name,color}]}`,
 //!   with `cwd` where the root's canonical folder reads otherwise. `owner`
 //!   keeps them: `desktop`, or `server` on a host without the app.
@@ -18,10 +19,20 @@
 //!   selection `{name,root}`; this server saves only a `{root}`.
 //! - `GET /api/session?machine=<id>&session=<id>`: Server-Sent Events,
 //!   `snapshot` `{messages,state,questions}`, then `record` per Pi record,
-//!   `resolved` `{id}`, and `ended` `{reason}` last.
-//! - `POST /api/command` `{machine,session,command}`: the Pi response.
+//!   `resolved` `{id}`, another `snapshot` when the session hibernated and
+//!   woke, and `ended` `{reason}` last. With messages before those, a
+//!   snapshot has `historyBefore`, where to read them from.
+//! - `POST /api/command` `{machine,session,command}`: the Pi response, or
+//!   that machine's own for `{"type":"get_earlier_history","before":…}`:
+//!   `{messages,historyBefore}`, the page before that place, and for
+//!   `{"type":"save_file","name":…,"data":<base64>}`: `{path}`, where it kept
+//!   the file for the agent ([`crate::uploads`]).
 //! - `POST /api/answer` `{machine,session,id,value|confirmed|cancelled}`:
 //!   `{ok:true}`, or `{error}`.
+//! - `GET /api/session-details?machine=<id>&session=<id>`: the to-do of a
+//!   session at work, what was said about its open question, and the question
+//!   itself when the list has no room for it, `{todo?,question?,dialog?}`
+//!   ([`crate::hub::details`]), or `{error}`; it wakes no agent.
 //! - `GET /api/browse?machine=<id>&path=<path>`: the server's `folder`.
 //! - `GET /api/theme`: the host's active terminal theme as CSS-var roles, and
 //!   `app`, whether the host has the desktop app whose theme it is.
@@ -117,10 +128,10 @@ static LARGE_READING: AtomicUsize = AtomicUsize::new(0);
 
 /// The Desktop requests the phone may make of a session: what it reads, and
 /// the few changes the composer offers (cancel a subagent or a job, refresh
-/// the subscription usage, apply a profile, resume a conversation of its
-/// project). Settings, telemetry, other projects' conversations and
-/// credentials stay with the computer.
-const DESKTOP_METHODS: [&str; 15] = [
+/// the subscription usage, save a profile's edits, apply one to the session,
+/// resume a conversation of its project). Settings, telemetry, other
+/// projects' conversations and credentials stay with the computer.
+const DESKTOP_METHODS: [&str; 18] = [
     "get_subscription_usage",
     "refresh_subscription_usage",
     "get_usage_stats",
@@ -132,6 +143,9 @@ const DESKTOP_METHODS: [&str; 15] = [
     "get_changes",
     "get_change_diff",
     "get_config",
+    "list_agent_definitions",
+    "get_profile_binding",
+    "save_profile",
     "apply_profile",
     "get_status",
     "list_sessions",
@@ -158,7 +172,7 @@ const MACHINE_FOR: Duration = Duration::from_secs(5 * 60);
 
 /// The client, by path: its type and its bytes, from `crates/server/web/`,
 /// which is committed with the server and built into it (no build step).
-const FILES: [(&str, &str, &[u8]); 14] = [
+const FILES: [(&str, &str, &[u8]); 15] = [
     (
         "/",
         "text/html; charset=utf-8",
@@ -183,6 +197,11 @@ const FILES: [(&str, &str, &[u8]); 14] = [
         "/surfaces.js",
         "text/javascript; charset=utf-8",
         include_bytes!("../web/surfaces.js"),
+    ),
+    (
+        "/profiles.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../web/profiles.js"),
     ),
     (
         "/sky.js",
@@ -845,6 +864,7 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         }
         ("POST", "/api/command") => command(hub, &request),
         ("POST", "/api/answer") => answer(hub, &request),
+        ("GET", "/api/session-details") => session_details(hub, &request),
         ("GET", "/api/browse") => browse(hub, &request),
         ("GET", "/api/workspaces") => workspaces::catalog(hub.state()),
         ("POST", "/api/workspaces/rename") => workspaces::rename(hub.state(), &request),
@@ -886,6 +906,7 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
             | "/api/themes",
         )
         | (_, "/api/command" | "/api/answer" | "/api/open" | "/api/desktop")
+        | (_, "/api/session-details")
         | (_, "/api/approve" | "/api/push" | "/api/close" | "/api/restart")
         | (_, "/api/workspaces" | "/api/workspaces/rename" | "/api/workspaces/create") => {
             Err((405, "that method is not served there".into()))
@@ -1107,6 +1128,17 @@ fn answer(hub: &Hub, request: &Request) -> Answer {
     }
 }
 
+/// `GET /api/session-details?machine=<id>&session=<id>[&subagent=<id>]`.
+fn session_details(hub: &Hub, request: &Request) -> Answer {
+    let asked = |name: &str| {
+        let missing = || (400, format!("{name} is missing"));
+        request.query(name).ok_or_else(missing)
+    };
+    let subagent = request.query("subagent");
+    hub.session_details(asked("machine")?, asked("session")?, subagent)
+        .or_else(failed)
+}
+
 /// The hub's notification sender, started with it the first time.
 fn notifications(hub: &Arc<Hub>, state: &Path) -> Option<Arc<crate::push::Sender>> {
     type Started = Option<(std::sync::Weak<Hub>, Arc<crate::push::Sender>)>;
@@ -1222,12 +1254,23 @@ fn desktop_allowed(method: &str, params: &Value) -> Result<(), (u16, String)> {
             "the phone applies a profile to its session only".into(),
         ));
     }
+    // Approving a save refreshes the machine's global routing.
+    if method == "save_profile" && params.get("confirmation").is_some() {
+        return Err((
+            403,
+            "the default profile's routing is refreshed on the computer only".into(),
+        ));
+    }
     let known: &[&str] = match method {
+        // With a `draft`, applying to a session may write profiles.json.
+        "apply_profile" => &["profile", "mode"],
+        "save_profile" => &["profile", "draft", "base"],
+        "list_agent_definitions" | "get_profile_binding" => &[],
         "list_sessions" => &["scope", "limit", "cursor"],
         "switch_session" => &["scope", "id"],
         _ => return Ok(()),
     };
-    if params["scope"] != "project" {
+    if matches!(method, "list_sessions" | "switch_session") && params["scope"] != "project" {
         return Err((
             403,
             "the phone resumes only conversations of the session's project".into(),
@@ -1238,6 +1281,10 @@ fn desktop_allowed(method: &str, params: &Value) -> Result<(), (u16, String)> {
         .and_then(|params| params.keys().find(|key| !known.contains(&key.as_str())))
     {
         return Err((400, format!("{method} takes no {other}")));
+    }
+    // Without a saved version (`base: null`) it would create a profile.
+    if method == "save_profile" && !(params["draft"].is_object() && params["base"].is_object()) {
+        return Err((400, "draft and base must be JSON objects".into()));
     }
     if method == "switch_session" && params["id"].as_str().is_none_or(str::is_empty) {
         return Err((400, "id must be text".into()));
@@ -1296,20 +1343,27 @@ fn open(hub: &Hub, request: &Request) -> Answer {
     }
 }
 
-/// `GET /api/events`: the machines now, then again on every change.
+/// `GET /api/events`: the machines now, then again on every change, and each
+/// message told from now on, once, after the machines it is of.
 fn events(mut stream: TcpStream, hub: &Hub, stop: &AtomicBool) {
     let changes = hub.watch();
     if open_stream(&mut stream).is_err() {
         return;
     }
     let mut sent = Value::Null;
+    let mut told = hub.told();
     loop {
+        let (now, letters) = hub.told_since(told);
+        told = now;
         let machines = hub.machines();
         if machines != sent {
             if event(&mut stream, "machines", &machines).is_err() {
                 return;
             }
             sent = machines;
+        }
+        if !letters.is_empty() && event(&mut stream, "messages", &letters.into()).is_err() {
+            return;
         }
         match changes.recv_timeout(KEEP_ALIVE) {
             Ok(()) => {}
@@ -1357,15 +1411,14 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
             return;
         }
     };
-    let snapshot = &watching.snapshot;
-    let first = json!({"messages": snapshot["messages"], "state": snapshot["state"],
-        "questions": snapshot["questions"]});
-    if event(&mut stream, "snapshot", &first).is_err() {
+    if snapshot(&mut stream, &watching.snapshot).is_err() {
         return;
     }
     loop {
         let sent = match watching.records.recv_timeout(KEEP_ALIVE) {
             Ok(message) => match message["type"].as_str() {
+                // The session hibernated and woke: another agent answers.
+                Some("snapshot") => snapshot(&mut stream, &message),
                 Some("event") => event(&mut stream, "record", &message["record"]),
                 Some("resolved") => event(&mut stream, "resolved", &json!({"id": message["id"]})),
                 Some("detached") => {
@@ -1402,12 +1455,22 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
     }
 }
 
+/// The session's `snapshot` as the phone reads it.
+fn snapshot(stream: &mut TcpStream, snapshot: &Value) -> std::io::Result<()> {
+    let mut data = json!({"messages": snapshot["messages"], "state": snapshot["state"],
+        "questions": snapshot["questions"]});
+    if snapshot["historyBefore"].is_string() {
+        data["historyBefore"] = snapshot["historyBefore"].clone();
+    }
+    event(stream, "snapshot", &data)
+}
+
 fn open_stream(stream: &mut TcpStream) -> std::io::Result<()> {
     stream.write_all(
         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\
           Connection: close\r\n\r\n",
     )?;
-    stream.flush()
+    keep_alive(stream)
 }
 
 /// One Server-Sent Event: `name` with `data` as one line of JSON.
@@ -1416,9 +1479,10 @@ fn event(stream: &mut TcpStream, name: &str, data: &Value) -> std::io::Result<()
     stream.flush()
 }
 
+/// Says that the stream is alive: an event, as a page never sees a comment,
+/// and a dead connection looks open to it.
 fn keep_alive(stream: &mut TcpStream) -> std::io::Result<()> {
-    stream.write_all(b": keep-alive\n\n")?;
-    stream.flush()
+    event(stream, "alive", &json!({}))
 }
 
 /// Answer with `body` as JSON, never cached.
@@ -1655,7 +1719,7 @@ mod tests {
         assert!(index.contains("href=\"app.css\""), "{index}");
         // The modules app.js imports are served too.
         let app = String::from_utf8(FILES[1].2.to_vec()).unwrap();
-        for module in ["dom.js", "rich.js", "surfaces.js"] {
+        for module in ["dom.js", "rich.js", "surfaces.js", "profiles.js"] {
             assert!(app.contains(&format!("'./{module}'")), "{module}");
             assert!(
                 FILES
@@ -1701,6 +1765,13 @@ mod tests {
                 json!({"profile": "deep", "mode": "default"}),
             ),
             ("apply_profile", json!({"profile": "deep"})),
+            // It would refresh the global routing.
+            (
+                "save_profile",
+                json!({"profile": "deep", "draft": {"config": {}}, "base": {"config": {}}, "confirmation": "9b07"}),
+            ),
+            ("clear_profile_binding", json!({})),
+            ("capabilities", json!({})),
         ] {
             assert_eq!(
                 desktop_allowed(method, &params).map_err(|(status, _)| status),
@@ -1712,6 +1783,57 @@ mod tests {
             desktop_allowed("list_jobs", &json!([1])).map_err(|(status, _)| status),
             Err(400)
         );
+    }
+
+    #[test]
+    fn the_phone_edits_a_profile_and_applies_it_with_only_the_keys_it_needs() {
+        let config = json!({"config": {"worker": {"model": "openai/beta"}}});
+        for (method, params) in [
+            (
+                "save_profile",
+                json!({"profile": "deep", "draft": config, "base": config}),
+            ),
+            ("list_agent_definitions", json!({})),
+            ("list_agent_definitions", Value::Null),
+            ("get_profile_binding", json!({})),
+        ] {
+            assert_eq!(desktop_allowed(method, &params), Ok(()), "{method}");
+        }
+        for (method, params) in [
+            // A draft applied to a session may be written to profiles.json.
+            (
+                "apply_profile",
+                json!({"profile": "deep", "mode": "session", "draft": config, "base": config}),
+            ),
+            (
+                "apply_profile",
+                json!({"profile": "deep", "mode": "session", "save": "draft"}),
+            ),
+            (
+                "apply_profile",
+                json!({"profile": "deep", "mode": "session", "confirmation": "3f1c"}),
+            ),
+            (
+                "save_profile",
+                json!({"profile": "deep", "draft": config, "base": config, "mode": "default"}),
+            ),
+            // With no saved version it would create a profile.
+            (
+                "save_profile",
+                json!({"profile": "deep", "draft": config, "base": null}),
+            ),
+            ("save_profile", json!({"profile": "deep", "draft": config})),
+            ("save_profile", json!({"profile": "deep", "base": config})),
+            ("save_profile", Value::Null),
+            ("list_agent_definitions", json!({"path": "/x"})),
+            ("get_profile_binding", json!({"session": "other"})),
+        ] {
+            assert_eq!(
+                desktop_allowed(method, &params).map_err(|(status, _)| status),
+                Err(400),
+                "{method} {params}"
+            );
+        }
     }
 
     #[test]

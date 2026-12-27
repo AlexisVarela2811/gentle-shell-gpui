@@ -2,10 +2,13 @@
 //! headless window, its Desktop channel fed the records Gentle Shell would
 //! send, driven by simulated clicks.
 
+pub(in crate::features) mod command_center;
 mod conversation_only;
+mod profile_switch;
 mod remote_profiles;
 mod remote_resume;
 mod sleep;
+mod todo_panel_layout;
 mod voice;
 
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
@@ -264,6 +267,45 @@ fn blocked_tasks_stay_in_the_list_without_a_notice(cx: &mut TestAppContext) {
     }
 }
 
+/// #1364: a status written for a terminal is kept as plain text, and one that
+/// is only styling clears the key like an empty one.
+#[gpui::test]
+fn an_extension_status_loses_its_terminal_styling(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let mut status = |key: &str, text: &str| {
+        let request = UiRequest {
+            id: "ui-1".into(),
+            timeout: None,
+            method: UiMethod::SetStatus {
+                key: key.into(),
+                text: Some(text.into()),
+            },
+        };
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([pi_rpc::Incoming::Ui(request)], window, cx);
+            (view.extension.statuses.get(key).cloned(), view.mode)
+        })
+    };
+    assert_eq!(
+        status("usage", "\x1b[2mclaude\x1b[22;39m 3%").0.as_deref(),
+        Some("claude 3%")
+    );
+    assert_eq!(status("usage", "\x1b[0m").0, None);
+
+    // The permission mode is read from the text as sent, never the cleaned one.
+    use gentle_core::gentle_state::PermissionMode;
+    let (_, mode) = status("gentle:mode", "Permissions: NORMAL");
+    assert_eq!(mode, Some(PermissionMode::Normal));
+    for styled in [
+        "\x1b[31mPermissions: SUPER-YOLO\x1b[0m",
+        "Permissions: NOR\0MAL",
+        "\x1b[0m",
+    ] {
+        assert_eq!(status("gentle:mode", styled).1, None, "{styled:?}");
+        status("gentle:mode", "Permissions: NORMAL");
+    }
+}
+
 /// What the composer holds.
 fn composer_text(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> String {
     view.read_with(cx, |view, cx| view.composer.read(cx).value().to_string())
@@ -395,6 +437,79 @@ fn seed_jobs(
         ));
         assert!(desktop.jobs_ready() && desktop.subagents_ready());
     });
+}
+
+/// A remote tab that attaches again gets a snapshot of what may be another
+/// agent (its server restarted, or the session woke up), which numbers its
+/// Desktop events from the start again: the tab asks the channel over and
+/// lists that agent's helpers (#1173).
+#[gpui::test]
+fn a_snapshot_starts_the_desktop_channel_over(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = open(&[], cx);
+    let snapshot = json!({"type": pi_rpc::remote::SNAPSHOT, "messages": [],
+        "state": {"sessionName": "s", "isStreaming": false}});
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([Incoming::Event(snapshot)], window, cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        !view.read_with(cx, |view, _| view.desktop.subagents_ready()),
+        "the new agent's helpers are asked for again"
+    );
+
+    // The new agent's channel, then its first event.
+    seed(&view, &[], cx);
+    let event = widget(json!({
+        "schema": SCHEMA, "kind": "event", "seq": 2, "event": "agents_update",
+        "data": {"agents": [{
+            "id": "agent-2", "agent": "explore", "status": "running",
+            "model": "anthropic/claude-sonnet-4", "lastStep": "running",
+            "usage": {"total": 10, "cost": 0.0},
+        }]},
+    }));
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([Incoming::Ui(event)], window, cx);
+    });
+    let ids = view.read_with(cx, |view, _| {
+        let agents = view.desktop.subagents();
+        agents.iter().map(|a| a.id.clone()).collect::<Vec<_>>()
+    });
+    assert_eq!(ids, ["agent-2"]);
+}
+
+/// A command typed into an empty tab whose session slept is answered by the
+/// agent that wakes for it, after that agent's snapshot: the snapshot keeps
+/// gathering the command's output for its result card.
+#[gpui::test]
+fn a_snapshot_keeps_the_output_of_a_command_in_flight(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = tab(cx);
+    view.update(cx, |view, _| {
+        view.capture_seq = 1;
+        view.capture = Some(super::builtins::Capture::new(1, "/gentle:status"));
+    });
+    let snapshot = json!({"type": pi_rpc::remote::SNAPSHOT, "messages": [],
+        "state": {"sessionName": "s", "isStreaming": false}});
+    let notify = Incoming::Ui(UiRequest {
+        id: "n1".into(),
+        timeout: None,
+        method: UiMethod::Notify {
+            message: "all good".into(),
+            notify_type: Some("info".into()),
+        },
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([Incoming::Event(snapshot), notify], window, cx);
+    });
+    let gathered = view.read_with(cx, |view, _| {
+        view.capture
+            .as_ref()
+            .map(|capture| (capture.id, capture.notices.len()))
+    });
+    assert_eq!(gathered, Some((1, 1)));
 }
 
 /// A tab beside the docked Agents panel, as the workspace's right sidebar
@@ -582,6 +697,60 @@ fn the_activity_tab_reads_a_thread_the_widget_did_not_publish(cx: &mut TestAppCo
     view.read_with(cx, |view, _| {
         assert!(view.desktop.output().thread().is_none())
     });
+}
+
+/// S27: from outside the tab, only the helper chosen there is read, while it
+/// is; a session that can't tell what it did says so.
+#[gpui::test]
+fn a_helper_is_read_from_outside_only_while_it_is_chosen(cx: &mut TestAppContext) {
+    use super::command_center::{Did, Needs, Step};
+    let (view, cx) = open(&["get_subagent_thread"], cx);
+    let about = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.subagent_context("nobody"), None);
+            view.subagent_context("agent-1").expect("listed")
+        })
+    };
+    view.read_with(cx, |view, _| {
+        assert!(view.desktop.output().thread().is_none())
+    });
+    view.update(cx, |view, cx| view.read_subagent(Some("agent-1"), cx));
+    // No backend here: the read is lost, until it is asked again.
+    assert_eq!(about(cx).did, Did::Unreadable);
+    view.update(cx, |view, _| view.desktop.output_mut().refresh_thread());
+    let args = json!({"path": "src/a.rs"}).to_string();
+    answer(
+        &view,
+        cx,
+        json!({
+            "id": "agent-1", "version": 3, "dropped": 0, "truncated": false,
+            "items": [
+                {"kind": "tool", "name": "read", "args": args, "running": false,
+                 "isError": true, "output": ""},
+                {"kind": "text", "text": "It isn't there."},
+            ],
+        }),
+    );
+    let told = about(cx);
+    let step = Step {
+        text: "Read src/a.rs".into(),
+        running: false,
+        failed: true,
+    };
+    let steps = vec![step];
+    assert_eq!(told.did, Did::Steps { steps, more: false });
+    assert_eq!(told.said.as_deref(), Some("It isn't there."));
+    assert_eq!(told.needs, Needs::Nothing);
+
+    view.update(cx, |view, cx| view.read_subagent(None, cx));
+    view.read_with(cx, |view, _| {
+        assert!(view.desktop.output().thread().is_none())
+    });
+
+    let (view, cx) = open(&[], cx);
+    view.update(cx, |view, cx| view.read_subagent(Some("agent-1"), cx));
+    let told = view.read_with(cx, |view, _| view.subagent_context("agent-1"));
+    assert_eq!(told.expect("listed").did, Did::Unreadable);
 }
 
 /// A helper's answer reads like the transcript's: Markdown, its code in the
@@ -801,6 +970,57 @@ fn the_agent_card_draws_the_whole_model_id(cx: &mut TestAppContext) {
         "model line {:?} narrower than its card {:?}",
         model.size.width,
         card.size.width
+    );
+}
+
+/// The detail pane takes the width it declares in the Agents window: the
+/// detail and its model line span the pane instead of shrinking to the
+/// width of their content (issue #1485).
+#[gpui::test]
+fn the_agent_detail_pane_fills_its_width(cx: &mut TestAppContext) {
+    let (view, cx) = open(&[], cx);
+    view.update(cx, |view, cx| view.open_agents_panel(AgentsTab::Agents, cx));
+    cx.run_until_parked();
+    // Wide enough for the pane to take its 420 px maximum.
+    cx.simulate_resize(gpui_kit::size(px(1200.), px(800.)));
+    cx.update(|window, _| window.set_rem_size(px(16.)));
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+
+    let pane = cx.debug_bounds("agents-detail").expect("detail pane drawn");
+    let card = cx
+        .debug_bounds("agent-detail-card")
+        .expect("detail card drawn");
+    let model = cx
+        .debug_bounds("agent-detail-model-anthropic/claude-sonnet-4")
+        .expect("the model line");
+    assert!(
+        pane.size.width >= px(400.),
+        "the detail pane took {:?}",
+        pane.size.width
+    );
+    // The pane's 1 px left edge and its p_5 (20 px a side at 100 % UI size).
+    let left = pane.origin.x + px(1.) + px(20.);
+    let right = pane.origin.x + pane.size.width - px(20.);
+    assert!(
+        (card.origin.x - left).abs() < px(1.),
+        "the detail starts at the pane's padding, got {:?} vs {:?}",
+        card.origin.x,
+        left
+    );
+    assert!(
+        ((card.origin.x + card.size.width) - right).abs() < px(1.),
+        "the detail fills the pane's width, got {:?} vs {:?}",
+        card.origin.x + card.size.width,
+        right
+    );
+    // The model line runs to the same edge, so a long id is not cut in a
+    // strip of the pane.
+    assert!(
+        ((model.origin.x + model.size.width) - right).abs() < px(1.),
+        "the model line ends at the pane's padding, got {:?} vs {:?}",
+        model.origin.x + model.size.width,
+        right
     );
 }
 
@@ -5407,6 +5627,44 @@ fn ctrl_shift_k_between_ctrl_c_presses_does_not_close(cx: &mut TestAppContext) {
     assert_eq!(composer_text(&view, cx), "");
 }
 
+/// `/exit` and `/quit` close the agent's pane, as the × does: the window is
+/// asked to close it and no turn is opened. Plain `exit` is a prompt.
+#[gpui::test]
+fn the_exit_commands_close_the_pane_and_open_no_turn(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let (closes, _subscription) = close_requests(&view, cx);
+
+    // The `/` menu lists both names with the sentence of the app.
+    view.read_with(cx, |view, _| {
+        let commands = view.commands();
+        for name in ["exit", "quit"] {
+            let command = commands
+                .iter()
+                .find(|command| command.name == name)
+                .unwrap_or_else(|| panic!("/{name} is not in the menu"));
+            assert_eq!(command.description, "session.builtins.exit");
+            assert!(!command.is_soon());
+        }
+    });
+
+    for (index, command) in ["/exit", "/quit"].into_iter().enumerate() {
+        view.update(cx, |view, cx| view.run_prompt(command.to_string(), cx));
+        cx.run_until_parked();
+        assert_eq!(*closes.borrow(), index + 1, "{command} closes the pane");
+        assert!(
+            view.read_with(cx, |view, _| view.live.pending.is_none()),
+            "{command} opens no turn"
+        );
+    }
+    assert_eq!(*closes.borrow(), 2, "both names close the pane");
+
+    // Plain `exit` is the agent's, not a command: it closes nothing. That it
+    // reaches the model is the parser's rule (`builtins::classify`).
+    view.update(cx, |view, cx| view.run_prompt("exit".to_string(), cx));
+    cx.run_until_parked();
+    assert_eq!(*closes.borrow(), 2, "plain exit closes nothing");
+}
+
 /// Ctrl+C while a turn runs stops it, as Esc does, and never arms the close:
 /// the next press, the agent idle again, only shows the hint.
 #[gpui::test]
@@ -7308,6 +7566,56 @@ fn a_snapshot_equal_to_the_session_file_keeps_the_conversation_shown(cx: &mut Te
     let _ = std::fs::remove_file(&saved);
 }
 
+/// S47: a session left waiting on a question, seen again after a restart:
+/// the row of its call waits, as before it, whatever brought the messages;
+/// with no turn running there, the same call was cut.
+#[gpui::test]
+fn an_open_question_of_a_loaded_conversation_never_says_failed(cx: &mut TestAppContext) {
+    use super::state::Preload;
+    use gentle_core::transcript::{Item, ToolStatus};
+    let messages = [
+        json!({"role": "user", "content": "go"}),
+        json!({"role": "assistant", "stopReason": "toolUse", "content": [
+            {"type": "toolCall", "id": "ask", "name": "ask_user_question", "arguments": {}},
+        ]}),
+    ];
+    let status = |view: &Entity<SessionView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| match view.transcript.items.last() {
+            Some(Item::Tool { status, .. }) => *status,
+            other => panic!("no call: {other:?}"),
+        })
+    };
+    for (file_first, running, expected) in [
+        (false, true, ToolStatus::Running),
+        (true, true, ToolStatus::Running),
+        (false, false, ToolStatus::Failed),
+        (true, false, ToolStatus::Failed),
+    ] {
+        let (view, cx) = tab(cx);
+        let what = format!("file first {file_first}, running {running}");
+        let snapshot = json!({"type": pi_rpc::remote::SNAPSHOT, "messages": messages,
+            "state": {"sessionId": "s1", "isStreaming": running}});
+        view.update(cx, |view, cx| {
+            if file_first {
+                view.backend.preload = Preload::Reading;
+                view.show_preloaded(messages.to_vec(), cx);
+            }
+            view.apply_snapshot(&snapshot, cx);
+        });
+        assert_eq!(status(&view, cx), expected, "{what}");
+        // The answer to a `get_messages` asked before the snapshot came.
+        view.update(cx, |view, _| {
+            view.messages_answered(Ok(json!({"messages": messages})))
+        });
+        assert_eq!(status(&view, cx), expected, "{what}, read again");
+        // Brought up to date after its turn ended elsewhere.
+        let mut over = snapshot.clone();
+        over["state"]["isStreaming"] = json!(false);
+        view.update(cx, |view, cx| view.apply_snapshot(&over, cx));
+        assert_eq!(status(&view, cx), ToolStatus::Failed, "{what}, over");
+    }
+}
+
 /// The file's conversation seeds the prompt history and the task list; a
 /// backend that answers with no conversation, or another one, gets neither:
 /// they go back to what they were before the file was shown.
@@ -7493,16 +7801,17 @@ fn only_another_session_replaces_the_conversation(cx: &mut TestAppContext) {
     assert_eq!(conversation(cx), 0, "resuming the one shown");
 
     view.update_in(cx, |view, window, cx| view.new_session(window, cx));
-    assert_eq!(conversation(cx), 1, "counted when asked");
+    // The resume asked took an id too, unused.
+    assert_eq!(conversation(cx), 2, "counted when asked");
     backend.settle(&view, cx, get_states(2));
-    assert_eq!(conversation(cx), 1);
+    assert_eq!(conversation(cx), 2);
 
     view.update(cx, |view, cx| {
         view.session_file = Some(shown.clone());
         view.open_session(other.clone(), cx);
     });
     backend.settle(&view, cx, get_states(3));
-    assert_eq!(conversation(cx), 2);
+    assert_eq!(conversation(cx), 3);
     backend.stop(&view, cx);
 }
 
@@ -7667,7 +7976,9 @@ fn loaded_tool_and_shell_cards_show_their_title_subject_and_line_count(cx: &mut 
         ]);
         cx.notify();
     });
-    // The finished step shows its quiet line; the shell its card.
+    // The finished step and its note are under their run's line, which shows
+    // the step's quiet line; the shell shows its card.
+    click(cx, "run-line:1");
     assert!(drawn(cx, "step-row:Run the tests:cargo test"));
     assert!(drawn(cx, "step-row:Shell:"));
     assert!(drawn(cx, "fold:4 earlier lines"));
@@ -8867,6 +9178,34 @@ fn a_snapshot_of_the_conversation_shown_keeps_the_view(cx: &mut TestAppContext) 
     assert_eq!(composer_text(&view, cx), "draft");
 }
 
+/// A snapshot or a state naming another session replaces the conversation, as
+/// a switch asked here does; one of the same session (compacted) doesn't.
+#[gpui::test]
+fn a_snapshot_of_another_session_replaces_the_conversation(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let mut after = |session: &str, text: &str| {
+        let event = json!({"type": pi_rpc::remote::SNAPSHOT,
+            "messages": [{"role": "user", "content": text}, {"role": "user", "content": text}],
+            "state": {"sessionId": session}});
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([pi_rpc::Incoming::Event(event)], window, cx);
+            view.conversation()
+        })
+    };
+    assert_eq!(after("a", "hello"), 0, "attached");
+    assert_eq!(after("a", "summary"), 0, "compacted");
+    assert_eq!(after("b", "hello"), 1, "another session");
+    let mut read = |state: Value| {
+        view.update(cx, |view, _| {
+            view.apply_state(&state);
+            view.conversation()
+        })
+    };
+    let saved = json!({"sessionId": "b", "sessionFile": "b.jsonl"});
+    assert_eq!(read(saved), 1, "its first message created its file");
+    assert_eq!(read(json!({"sessionId": "c"})), 2, "read on waking");
+}
+
 /// A snapshot that doesn't continue the conversation shown (the host
 /// compacted it, or its tab went to another session) starts the view over:
 /// cards and code opened by index would name other items.
@@ -9146,6 +9485,69 @@ fn a_plain_transcript_click_returns_the_keyboard_to_a_waiting_question(cx: &mut 
     });
 }
 
+/// A tab attached to a session this computer's server already ran (an
+/// assignment's) is this computer's, whatever backend its folder opens now.
+#[gpui::test]
+fn an_attached_session_of_this_computer_signs_in_here(cx: &mut TestAppContext) {
+    use gentle_core::backend::Backend;
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let cwd = std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\dev\app");
+    assert_ne!(crate::features::backend::for_tab(&cwd), Backend::Local);
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let at = crate::features::remote::SessionRef {
+            machine: gentle_core::remote_machines::THIS_MACHINE.into(),
+            machine_name: "This machine".into(),
+            session: "7".into(),
+            title: "agent".into(),
+        };
+        let mut view = SessionView::new_remote(cwd, at, window, cx);
+        view.backend.started = true;
+        view
+    });
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.credential_backend(), Backend::Local);
+    });
+}
+
+/// An expired login says so and offers the Sign in screen, on a failed
+/// answer and on a notice; a refresh that failed otherwise keeps its text.
+#[gpui::test]
+fn an_expired_login_offers_to_sign_in_again(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let opened = Rc::new(RefCell::new(0));
+    let seen = opened.clone();
+    let _events = cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, event: &super::SessionEvent, _| {
+            if matches!(event, super::SessionEvent::OpenProviders) {
+                *seen.borrow_mut() += 1;
+            }
+        })
+    });
+    let expired = "OAuth refresh failed for anthropic: body={\"error\": \"invalid_grant\"}; \
+                   stack=Error\n    at postJson (a.js:1:1)";
+    view.update(cx, |view, cx| {
+        for error in [expired, "OAuth refresh failed for anthropic: fetch failed"] {
+            view.transcript.apply(
+                &json!({"type": "message_start", "message": {"role": "assistant", "content": []}}),
+            );
+            view.transcript
+                .apply(&json!({"type": "message_end", "message": {
+                "role": "assistant", "stopReason": "error", "errorMessage": error, "content": []}}));
+        }
+        view.transcript
+            .apply(&json!({"type": "compaction_end", "errorMessage": expired}));
+        cx.notify();
+    });
+    assert!(drawn(cx, "expired-login-0"));
+    assert!(!drawn(cx, "expired-login-1"));
+    assert!(drawn(cx, "expired-login-2"));
+    click(cx, "expired-login-sign-in-0");
+    assert_eq!(*opened.borrow(), 1);
+}
+
 /// Z.AI's balance error (code 1113) is explained once: not under each
 /// attempt that is retried, only under the failure that stays.
 #[gpui::test]
@@ -9257,4 +9659,165 @@ fn model_picker_keys_need_the_tab_focused(cx: &mut TestAppContext) {
         view.read_with(cx, |view, _| !view.live.model_picker),
         "its own Esc closes it"
     );
+}
+
+/// A question that times out while another waits behind it hands the
+/// keyboard to the next one, as answering it already does (#1387).
+#[gpui::test]
+fn the_question_behind_a_timed_out_one_takes_the_keyboard(cx: &mut TestAppContext) {
+    let (view, cx) = rooted_tab(cx);
+    view.update_in(cx, |view, window, cx| view.focus_composer(window, cx));
+    cx.run_until_parked();
+    view.update_in(cx, |view, window, cx| {
+        view.receive_ui(
+            UiRequest {
+                id: "a".into(),
+                timeout: Some(50),
+                method: UiMethod::Select {
+                    title: "Pick one".into(),
+                    options: vec!["First".into(), "Second".into()],
+                },
+            },
+            window,
+            cx,
+        );
+        view.receive_ui(
+            UiRequest {
+                id: "b".into(),
+                timeout: None,
+                method: UiMethod::Input {
+                    title: "Name".into(),
+                    placeholder: Some("your name".into()),
+                },
+            },
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(view.read(cx).keyboard_target(cx).is_focused(window));
+    });
+
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.extension.dialogs.len(), 1);
+        assert!(
+            matches!(view.extension.dialogs.front(), Some(dialog) if dialog.id == "b"),
+            "the expired question is gone and the next one is in front"
+        );
+    });
+    cx.update(|window, cx| {
+        assert!(
+            view.read(cx).keyboard_target(cx).is_focused(window),
+            "the next question takes the keyboard"
+        );
+    });
+    cx.simulate_input("Ada");
+    assert_eq!(view.read_with(cx, |view, cx| view.dialog_text(cx)), "Ada");
+}
+
+/// The turn's work shows as one line whose title follows the work; a click
+/// unfolds what it covers, and once done it sums the run up over the answer.
+#[gpui::test]
+fn a_turn_at_work_is_one_line_whose_title_moves_on(cx: &mut TestAppContext) {
+    let (view, cx) = pane_tab(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    let send = |cx: &mut VisualTestContext, events: Vec<Value>| {
+        view.update_in(cx, |view, window, cx| {
+            let events = events.into_iter().map(pi_rpc::Incoming::Event);
+            view.handle_batch(events, window, cx);
+        });
+        cx.run_until_parked();
+    };
+    let title = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            let relay = view.live.relay.as_ref()?;
+            let before = relay.before.as_ref().map(|(title, _)| title.to_string());
+            Some((relay.start, relay.title.to_string(), before))
+        })
+    };
+    let message = |kind: &str, content: Value| json!({"type": kind, "message": {"role": "assistant", "content": content}});
+    let start = |id: &str, path: &str| json!({"type": "tool_execution_start", "toolCallId": id, "toolName": "read", "args": {"path": path}});
+    let end = |id: &str, failed: bool| {
+        json!({"type": "tool_execution_end", "toolCallId": id, "toolName": "read",
+            "isError": failed, "result": {"content": [{"type": "text", "text": "x"}]}})
+    };
+
+    // From the moment the agent writes, the line holds the same place.
+    send(
+        cx,
+        vec![
+            json!({"type": "agent_start"}),
+            message("message_start", json!([])),
+        ],
+    );
+    assert_eq!(title(cx), Some((0, "Working…".into(), None)));
+    let call = json!({"type": "toolCall", "id": "a", "name": "read", "arguments": {}});
+    send(
+        cx,
+        vec![
+            message("message_end", json!([call])),
+            start("a", "src/scroll.rs"),
+        ],
+    );
+    assert_eq!(
+        title(cx),
+        Some((0, "Reading scroll.rs".into(), Some("Working…".into())))
+    );
+    // A language chosen meanwhile reaches the title at once.
+    let mut choose = |code: &str| {
+        cx.update(|_, cx| crate::shared::language::use_for_test(code, cx));
+        cx.run_until_parked();
+        title(cx).map(|(_, title, _)| title)
+    };
+    assert_eq!(choose("es").as_deref(), Some("Leyendo scroll.rs"));
+    assert_eq!(choose("en").as_deref(), Some("Reading scroll.rs"));
+    assert!(drawn(cx, "run-line:0"));
+    assert!(!drawn(cx, "step-row:Read:src/scroll.rs"));
+
+    // The agent's own words take over, and stay out of the conversation.
+    let note = json!([{"type": "text", "text": "Now the tests. They cover it."}, call]);
+    send(
+        cx,
+        vec![
+            end("a", false),
+            message("message_start", json!([])),
+            message("message_end", note),
+            start("b", "src/tests.rs"),
+        ],
+    );
+    assert_eq!(
+        title(cx),
+        Some((0, "Now the tests".into(), Some("Reading scroll.rs".into())))
+    );
+    click(cx, "run-line:0");
+    assert!(drawn(cx, "step-row:Read:src/scroll.rs"));
+    assert!(drawn(cx, "step-row:Read:src/tests.rs"));
+    click(cx, "run-line:0");
+    assert!(!drawn(cx, "step-row:Read:src/tests.rs"));
+
+    // A failed step stays in view and the work goes on in a line after it.
+    send(cx, vec![end("b", true), start("c", "src/list.rs")]);
+    assert!(drawn(cx, "step-row:Read:src/tests.rs"));
+    assert_eq!(title(cx), Some((4, "Reading list.rs".into(), None)));
+
+    // Done: no live line; a step alone shows as itself, above the answer.
+    let answer = json!([{"type": "text", "text": "Fixed."}]);
+    send(
+        cx,
+        vec![
+            end("c", false),
+            message("message_start", json!([])),
+            message("message_end", answer),
+            json!({"type": "agent_settled"}),
+        ],
+    );
+    assert_eq!(title(cx), None);
+    assert!(drawn(cx, "run-line:0"));
+    assert!(!drawn(cx, "run-line:4"));
+    assert!(drawn(cx, "step-row:Read:src/list.rs"));
+    assert!(!drawn(cx, "working-indicator"));
 }

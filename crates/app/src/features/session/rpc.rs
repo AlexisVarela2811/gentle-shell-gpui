@@ -171,17 +171,31 @@ impl SessionView {
         self.desktop.take_telemetry_event()
     }
 
+    /// Whether `error` says that the connection to the session went before it
+    /// answered.
+    fn disconnected(&self, error: &anyhow::Error) -> bool {
+        matches!(self.link(), Some(Link::Remote(_)))
+            && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                error.kind() == std::io::ErrorKind::ConnectionAborted
+                    && error.to_string() == "the connection to the other machine was lost"
+            })
+    }
+
+    /// Why the agent didn't take a prompt or a `!command`, by its `result`. None too when it
+    /// went before it answered: it may have had it.
+    pub(super) fn refusal(&self, result: &Result<Value>) -> Option<String> {
+        let error = result.as_ref().err()?;
+        let unknown =
+            self.disconnected(error) || error.to_string() == "gentle-shell exited before answering";
+        (!unknown).then(|| format!("{error:#}"))
+    }
+
     /// The response data, or `None` with the error shown in the conversation.
     pub(super) fn report(&mut self, result: Result<Value>) -> Option<Value> {
         match result {
             Ok(data) => Some(data),
             Err(error) => {
-                let disconnected = matches!(self.link(), Some(Link::Remote(_)))
-                    && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                        error.kind() == std::io::ErrorKind::ConnectionAborted
-                            && error.to_string() == "the connection to the other machine was lost"
-                    });
-                if !disconnected {
+                if !self.disconnected(&error) {
                     self.transcript
                         .notice(NoticeLevel::Error, format!("{error:#}"));
                 }
@@ -383,17 +397,24 @@ impl SessionView {
             }
         }
         if question {
-            // Mention the question once its grace ran out, unless the app
-            // shows it as a dialog by then.
-            cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(desktop::sections::QUESTION_GRACE)
-                    .await;
-                let _ = this.update(cx, |_, cx| cx.notify());
-            })
-            .detach();
+            self.mention_after_grace(cx);
         }
         cx.notify();
+    }
+
+    /// Mention the feed's question once its grace ran out, unless the app
+    /// shows it as a dialog by then.
+    pub(super) fn mention_after_grace(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(desktop::sections::QUESTION_GRACE)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.sync_chrome(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Send what the review slice owes once the channel is free.
@@ -581,6 +602,37 @@ impl SessionView {
     pub(crate) fn set_session_profile(&mut self, profile: Option<String>, cx: &mut Context<Self>) {
         self.desktop.set_session_profile(profile);
         cx.notify();
+    }
+
+    /// Use `profile` in this session on a Shell without `apply_profile`:
+    /// remember it, and send its orchestrator's `model` (provider, id) and
+    /// `thinking`. Without a model the session keeps its own.
+    pub(crate) fn use_profile(
+        &mut self,
+        profile: String,
+        model: Option<(String, String)>,
+        thinking: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let note = format!(
+            "{} \u{201c}{profile}\u{201d} {}",
+            crate::shared::language::text(cx, "workspace.overlay.profile_applied.prefix"),
+            crate::shared::language::text(cx, "workspace.overlay.profile_applied.suffix")
+        );
+        self.note(note, cx);
+        self.set_session_profile(Some(profile), cx);
+        if let Some((provider, id)) = model {
+            self.send_command(
+                serde_json::json!({"type": "set_model", "provider": provider, "modelId": id}),
+                cx,
+            );
+        }
+        if let Some(level) = thinking {
+            self.send_command(
+                serde_json::json!({"type": "set_thinking_level", "level": level}),
+                cx,
+            );
+        }
     }
 
     /// Whether this tab's Gentle Shell clears the session binding itself
@@ -1114,6 +1166,9 @@ impl SessionView {
 
     /// What `get_state` says of the model, thinking, name and compaction.
     pub(super) fn apply_state(&mut self, state: &Value) {
+        if let Some(id) = state["sessionId"].as_str() {
+            self.identity.identified(id);
+        }
         self.models.current = ModelInfo::parse(&state["model"]);
         self.models.thinking = state["thinkingLevel"].as_str().unwrap_or("off").to_string();
         self.session_name = state["sessionName"].as_str().map(str::to_string);
@@ -1181,9 +1236,20 @@ impl SessionView {
             {
                 self.unseed_history(file);
             }
+            // A command still in flight is answered after the snapshot (the
+            // agent that woke for it): its output still goes to its card.
+            let capture = self.capture.take();
             self.reset_conversation();
+            self.capture = capture;
         }
-        self.extension.dialogs.clear();
+        let asked = self.extension.dialogs.drain(..);
+        let asked = asked.map(|dialog| (dialog.id, (dialog.asked_at, dialog.known)));
+        self.extension.asked_before.extend(asked);
+        self.extension.live = false;
+        // Its state says below whether a turn runs.
+        self.transcript.running = false;
+        // What was launched before isn't news.
+        self.activity.launches.clear();
         self.apply_state(&snapshot["state"]);
         if starting {
             self.models.provisional = Provisional::Off;
@@ -1216,7 +1282,16 @@ impl SessionView {
                 self.note_incomplete_history(empty, language::text(cx, "session.history.omitted"));
             }
         }
-        self.transcript.running = snapshot["state"]["isStreaming"].as_bool() == Some(true);
+        if snapshot["state"]["isStreaming"] == true {
+            self.transcript.resume(all.map_or(&[], Vec::as_slice));
+        } else {
+            self.transcript.running = false;
+        }
+        // The agent behind it may be a new one (its server restarted, or the
+        // session woke up), numbering its Desktop events from 1 again: the
+        // channel starts over, and the commands read below probe it (#1173).
+        self.reset_desktop_channel();
+        self.permission.reset(self.desktop.session());
         self.refresh_models(cx);
         self.refresh_thinking_levels(cx);
         self.refresh_commands(cx);
@@ -1224,6 +1299,8 @@ impl SessionView {
         if starting {
             self.refresh_model_default(cx);
             self.run_pending_actions(cx);
+        } else {
+            self.run_pending_prompt(cx);
         }
     }
 
@@ -1298,6 +1375,9 @@ impl SessionView {
             return;
         }
         self.transcript.load_messages(messages);
+        if self.transcript.running {
+            self.transcript.resume(messages);
+        }
         self.seed_prompt_history();
         self.markdown.clear();
         self.sync_todo_from_history();
@@ -1638,58 +1718,58 @@ impl SessionView {
     }
 
     /// `new_session` or `clone` (`/new`, `/clone` from the session feed's
-    /// command list): Pi replaces the session on the same backend, so the
-    /// conversation and the channel start over on the one it reports.
+    /// command list): Pi replaces the session on the same backend.
     pub(super) fn replace_session(&mut self, command: Value, cx: &mut Context<Self>) {
-        if self.fork_pending {
-            self.note("Wait for the conversation fork to finish.".into(), cx);
-            return;
-        }
-        // Counted when asked, not on the answer: what the backend says while
-        // it switches (the new session's startup notices) is the new one's.
-        let before = self.conversation;
-        self.conversation += 1;
-        self.request(command, cx, move |this, result, cx| {
-            if let Some(data) = this.report(result)
-                && data["cancelled"] != true
-            {
-                this.reset_conversation();
-                this.reset_desktop_channel();
-                this.refresh_state(cx);
+        self.switch(command, false, cx, |this, replaced, cx| {
+            if replaced {
                 this.refresh_git(cx);
-            } else {
-                this.conversation = before;
             }
         });
     }
 
     /// RPC `switch_session` to a saved conversation.
     pub fn open_session(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.fork_pending {
-            self.note("Wait for the conversation fork to finish.".into(), cx);
-            return;
-        }
-        // Another conversation, counted when asked (see `replace_session`);
-        // resuming the one shown (at launch, on a restart) is not.
-        let before = self.conversation;
-        if self.session_file().as_ref() != Some(&path) {
-            self.conversation += 1;
-        }
+        let same = self.session_file().as_ref() == Some(&path);
         let command = json!({"type": "switch_session", "sessionPath": path});
-        self.request(command, cx, move |this, result, cx| {
-            let switched = this
-                .report(result)
-                .is_some_and(|data| data["cancelled"] != true);
+        self.switch(command, same, cx, move |this, switched, _| {
             if this.backend.pending_session.as_ref() == Some(&path) {
                 this.backend.pending_session = None;
             }
             if switched {
-                this.reset_conversation();
                 this.session_file = Some(path);
+            }
+        });
+    }
+
+    /// Ask the backend for another conversation (`same`: for the one shown)
+    /// with `command`; `then` learns whether it happened. The conversation and
+    /// the channel start over on the one it reports. Without a backend nothing
+    /// is sent, so there is no switch to wait for either.
+    fn switch(
+        &mut self,
+        command: Value,
+        same: bool,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
+    ) {
+        if self.fork_pending {
+            self.note("Wait for the conversation fork to finish.".into(), cx);
+            return;
+        }
+        if self.link().is_none() {
+            return;
+        }
+        let asked = self.identity.ask(same);
+        self.request(command, cx, move |this, result, cx| {
+            let switched = this
+                .report(result)
+                .is_some_and(|data| data["cancelled"] != true);
+            this.identity.answered(asked, switched);
+            then(this, switched, cx);
+            if switched {
+                this.reset_conversation();
                 this.reset_desktop_channel();
                 this.refresh_state(cx);
-            } else {
-                this.conversation = before;
             }
         });
     }
@@ -1736,11 +1816,11 @@ impl SessionView {
             || !first
             || self.session_name.is_some()
             || self.remote.is_some()
-            || self.title_asked == Some(self.conversation)
+            || self.title_asked == Some(self.conversation())
         {
             return;
         }
-        let conversation = self.conversation;
+        let conversation = self.conversation();
         self.title_asked = Some(conversation);
         let cwd = self.cwd.clone();
         let model = self
@@ -1758,7 +1838,7 @@ impl SessionView {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                if this.conversation == conversation && this.session_name.is_none() {
+                if this.conversation() == conversation && this.session_name.is_none() {
                     this.rename(title, cx);
                 }
             });
@@ -1901,7 +1981,12 @@ impl SessionView {
             self.capture = Some(builtins::Capture::new(self.capture_seq, &text));
             self.capture_seq
         });
+        let outside = std::mem::take(&mut self.from_outside).then_some(text);
         self.request(command, cx, move |this, result, cx| {
+            if let Some(text) = outside {
+                let refused = this.refusal(&result);
+                cx.emit(SessionEvent::Settled { text, refused });
+            }
             let reply = this.report(result);
             // A command that answered on its own started no conversation.
             if reply

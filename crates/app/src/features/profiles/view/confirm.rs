@@ -28,19 +28,17 @@ impl ProfilesView {
                     ),
                     vec![language::text(cx, "profiles.confirm.unsaved_why")],
                     vec![
-                        ActionButton::new("unsaved-discard")
+                        ui::tab_stop(ActionButton::new("unsaved-discard"))
                             .small()
                             .danger()
                             .icon(Icon::new(IconName::Trash))
                             .label(language::text(cx, "profiles.confirm.discard"))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.draft = this.stored.clone();
-                                this.draft_mode = this.stored_mode;
-                                this.draft_controlled = this.stored_controlled;
+                                this.reset_draft();
                                 this.proceed(discard_leave.clone(), window, cx);
                             }))
                             .into_any_element(),
-                        ActionButton::new("unsaved-save")
+                        ui::tab_stop(ActionButton::new("unsaved-save"))
                             .small()
                             .primary()
                             .icon(Icon::new(IconName::Check))
@@ -72,7 +70,7 @@ impl ProfilesView {
                         language::text(cx, "profiles.confirm.delete_why_suffix")
                     )],
                     vec![
-                        ActionButton::new("delete-ok")
+                        ui::tab_stop(ActionButton::new("delete-ok"))
                             .small()
                             .danger()
                             .icon(Icon::new(IconName::Trash))
@@ -90,7 +88,7 @@ impl ProfilesView {
                     plan.title.clone(),
                     plan.lines.clone(),
                     vec![
-                        ActionButton::new("default-ok")
+                        ui::tab_stop(ActionButton::new("default-ok"))
                             .small()
                             .primary()
                             .icon(Icon::new(if plan.pinned {
@@ -122,7 +120,7 @@ impl ProfilesView {
                         language::text(cx, "profiles.confirm.replace_why_suffix")
                     )],
                     vec![
-                        ActionButton::new("import-replace")
+                        ui::tab_stop(ActionButton::new("import-replace"))
                             .small()
                             .danger()
                             .icon(Icon::new(IconName::Download))
@@ -146,7 +144,7 @@ impl ProfilesView {
                     title.clone(),
                     message.lines().map(str::to_string).collect(),
                     vec![
-                        ActionButton::new("apply-ok")
+                        ui::tab_stop(ActionButton::new("apply-ok"))
                             .small()
                             .primary()
                             .icon(Icon::new(IconName::Star))
@@ -212,7 +210,7 @@ impl ProfilesView {
                             .flex_wrap()
                             .justify_end()
                             .child(
-                                ActionButton::new("confirm-cancel")
+                                ui::tab_stop(ActionButton::new("confirm-cancel"))
                                     .small()
                                     .label(language::text(cx, "profiles.confirm.cancel"))
                                     .on_click(cx.listener(|this, _, _, cx| {

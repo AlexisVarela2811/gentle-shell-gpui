@@ -304,7 +304,7 @@ impl Render for Workspace {
         } else {
             None
         };
-        // First-run screens keep their original full-window presentation.
+        // First-run screens dim the rails too, with a scrim of their own.
         let workspace_modal = agents_session.is_some()
             || self.overlay.as_ref().is_some_and(|(overlay, _)| {
                 !matches!(overlay, Overlay::Onboarding(_) | Overlay::Welcome(_))
@@ -323,9 +323,21 @@ impl Render for Workspace {
         let (files_width, files_gap) = geometry.files;
         let right_overlay =
             self.sidebar_visible && plan.overlay == Some(responsive::Auxiliary::Right);
-        let maximized = self.maximized_browser(cx);
+        if files_width > 0. && !files_moving {
+            let motion = &mut self.files_sidebar_motion;
+            motion.settled_at = motion.requested_at;
+            motion.turned_on = false;
+        }
+        // The Command center hides the web pages, and the tools not asked for
+        // there (the plan leaves them out).
+        let at_home = self.home.is_some();
+        let maximized = if at_home {
+            None
+        } else {
+            self.maximized_browser(cx)
+        };
         let browser_pane_zoom = self.browser_pane_zoom();
-        let show_other_cards = maximized.is_none() && browser_pane_zoom.is_none();
+        let show_other_cards = !at_home && maximized.is_none() && browser_pane_zoom.is_none();
         let active_overlay = plan.overlay.filter(|kind| match kind {
             responsive::Auxiliary::Right => self.sidebar_visible,
             responsive::Auxiliary::Browser => show_other_cards,
@@ -333,6 +345,10 @@ impl Render for Workspace {
         });
         self.files_sidebar_motion.suspended =
             self.sidebar_visible && files_width == 0. && !right_overlay;
+        // The tool isn't drawn from this frame on.
+        if self.files_sidebar_motion.suspended {
+            self.refocus_after_sidebar_hide(window, cx);
+        }
         let rail_width = responsive::ROW_GAP + right_sidebar::ACTIVITY_BAR_WIDTH;
         let floating_left =
             responsive::ROW_GAP + if left_rail { rail_width } else { 0. } + tabs_width + tabs_gap;
@@ -363,7 +379,9 @@ impl Render for Workspace {
         let covered = self.covered(agents_session.is_some(), window, cx);
         // Toasts draw over the pages as well; they don't end pane mode or
         // the leader guide, so they only count for the native views.
-        let pages_covered = covered || !window.notifications(cx).is_empty();
+        let devices_covered = covered || !window.notifications(cx).is_empty();
+        let pages_covered = devices_covered || at_home;
+        let home_hides_devices = self.home_hides_devices(cx);
         // A sidebar floating over the panes covers them too, so pane mode
         // ends when one opens.
         let away = covered || active_overlay.is_some() || !window.is_window_active();
@@ -376,6 +394,30 @@ impl Render for Workspace {
             && let Some(id) = self.focused_pane()
         {
             self.read_notices_of(id, cx);
+        }
+        if !at_home && let Some((view, _)) = &self.command_center {
+            view.update(cx, |view, cx| view.hidden(cx));
+        }
+        crate::features::session::command_center::command_center_shows(
+            at_home && self.overlay.is_none(),
+            window,
+            cx,
+        );
+        // The pane on screen is seen: its "done, unseen" mark goes before
+        // the chrome is built from the snapshots (issue #586). Not while a
+        // screen, dialog, floating terminal, floating sidebar or maximized
+        // card covers it: the mark waits until it shows again. Every run it
+        // ended is seen too, so a later read doesn't mark it again.
+        if !away
+            && !self.card_maximized(cx)
+            && let Some(pane) = self
+                .seen_pane(window, cx)
+                .and_then(|id| self.panes.get_mut(&id))
+        {
+            pane.done_unseen = false;
+            if let Some(session) = &pane.session {
+                pane.seen_run = session.read(cx).last_finished().0;
+            }
         }
         // The leader guide keeps its own focus; anything that covers the
         // window or takes focus away cancels it (Esc handled in the guide).
@@ -391,7 +433,8 @@ impl Render for Workspace {
         self.sync_tab_list(tabs_listed, window, cx);
         let maximized_id = maximized.as_ref().map(|panel| panel.entity_id());
         self.devices.update(cx, |panel, cx| {
-            let concealed = pages_covered
+            let concealed = devices_covered
+                || home_hides_devices
                 || maximized_id.is_some()
                 || panel.responsive_suspended()
                 || active_overlay.is_some_and(|kind| kind != responsive::Auxiliary::Devices);
@@ -405,7 +448,7 @@ impl Render for Workspace {
         let (devices_docked, devices_floating, devices_overlay) = {
             let panel = self.devices.read(cx);
             let docked = panel.mode() == crate::shared::floating::Mode::Docked;
-            let visible = panel.visible() && !panel.responsive_suspended();
+            let visible = !home_hides_devices && panel.visible() && !panel.responsive_suspended();
             (
                 visible && docked,
                 visible && !docked && !panel.responsive_floating(),
@@ -552,6 +595,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::behind_screen(Self::on_toggle_sidebar)))
             .on_action(cx.listener(Self::behind_screen(Self::on_toggle_compact_sidebar)))
             .on_action(cx.listener(Self::on_browse_tabs))
+            .on_action(cx.listener(Self::behind_screen(
+                |this, _: &ShowCommandCenter, window, cx| this.toggle_command_center(window, cx),
+            )))
             .on_action(cx.listener(Self::on_open_providers))
             .on_action(cx.listener(Self::on_open_sessions))
             .on_action(cx.listener(Self::on_open_palette))
@@ -664,6 +710,15 @@ impl Render for Workspace {
                                             this.open_empty_area_menu(event.position, window, cx);
                                         }),
                                     )
+                                    .when(horizontal_tabs, |row| {
+                                        row.child(self.command_center_entry(
+                                            command_center::Entry::Title {
+                                                named: window_px_at_100
+                                                    >= command_center::TITLE_NAME_MIN_WIDTH,
+                                            },
+                                            cx,
+                                        ))
+                                    })
                                     .child(self.render_workspace_chip(cx))
                                     // New tabs sit at the sidebar's foot (Agent,
                                     // Terminal) and on each rail workspace's +.
@@ -926,6 +981,12 @@ impl Render for Workspace {
                                 .flex_none()
                                 .h_full()
                                 .relative()
+                                // The sidebar holds no selectable text: a press
+                                // here must not start a window text selection that
+                                // follows the pointer over the conversation (#884).
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    gpui_kit::base::GlobalState::suppress_text_selection(cx)
+                                })
                                 .on_mouse_down(
                                     MouseButton::Right,
                                     cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -1045,6 +1106,7 @@ impl Render for Workspace {
                                 .child(
                                     h_flex().flex_none().justify_end().px_1().child(
                                         ActionButton::new("close-responsive-tool")
+                                            .debug_selector(|| "close-responsive-tool".into())
                                             .ghost()
                                             .xsmall()
                                             .icon(Icon::new(IconName::X))
@@ -1102,8 +1164,18 @@ impl Render for Workspace {
                     Overlay::Settings(view) => (view.clone().into_any_element(), false),
                     Overlay::Profiles(view) => (view.clone().into_any_element(), false),
                     Overlay::Review(view) => (view.clone().into_any_element(), false),
-                    // First-run screens still cover the whole window.
-                    Overlay::Onboarding(view) => (view.clone().into_any_element(), true),
+                    // It dims the rails too, but leaves the window's buttons.
+                    Overlay::Onboarding(view) => {
+                        let below = div()
+                            .absolute()
+                            .top(rems(TITLE_BAR_HEIGHT / 16.))
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .child(view.clone());
+                        (below.into_any_element(), true)
+                    }
+                    // It leaves room for them itself.
                     Overlay::Welcome(view) => (view.clone().into_any_element(), true),
                 };
                 if full_window {
@@ -1196,7 +1268,7 @@ impl Workspace {
             return None;
         }
         let panel = self.devices.read(cx);
-        let open = panel.visible() && !panel.responsive_suspended();
+        let open = panel.visible() && !panel.responsive_suspended() && !self.home_hides_devices(cx);
         Some(
             div()
                 // Clicks here are not title-bar drags.
@@ -1208,9 +1280,7 @@ impl Workspace {
                         .icon(Icon::new(IconName::Smartphone))
                         .when(open, |b| b.text_color(ui::petal()))
                         .tooltip(language::text(cx, "workspace.devices.tooltip"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.devices.update(cx, |panel, cx| panel.toggle(cx))
-                        })),
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_devices(cx))),
                 )
                 .into_any_element(),
         )
@@ -1646,6 +1716,21 @@ pub(super) mod tests {
         });
     }
 
+    /// The setup screen opens below the title bar, as the others do: over it,
+    /// the window's own buttons took no click on Windows and Linux.
+    #[gpui_kit::test]
+    fn the_setup_screen_leaves_the_title_bar_free(cx: &mut TestAppContext) {
+        let (workspace, _downs, mut cx) = probed_vertical_workspace(cx);
+        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.open_onboarding(None, window, cx)));
+        draw(&mut cx);
+        let screen = cx.debug_bounds("setup-screen").expect("the setup screen");
+        let (left, top) = (screen.origin.x, screen.origin.y);
+        assert_eq!((left, top), (px(0.), px(super::TITLE_BAR_HEIGHT)));
+        let window = cx.update(|window, _| window.viewport_size());
+        assert_eq!(screen.right(), window.width);
+        assert_eq!(screen.bottom(), window.height);
+    }
+
     /// The other two ways to the same switcher keep working: the Ctrl+Alt+K
     /// shortcut and the sidebar + next to WORKSPACES.
     #[gpui_kit::test]
@@ -1676,5 +1761,117 @@ pub(super) mod tests {
         cx.simulate_click(at, Modifiers::none());
         cx.run_until_parked();
         assert_workspaces(&workspace, &mut cx);
+    }
+
+    /// A pane showing selectable text, as a conversation does.
+    struct Prose(gpui_kit::FocusHandle);
+
+    impl Render for Prose {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let text = gpui_kit::component::text::TextView::markdown(
+                "pane-prose",
+                "Some conversation text the pointer passes over.",
+            );
+            div().size_full().track_focus(&self.0).child(
+                div()
+                    .debug_selector(|| "pane-prose".into())
+                    .child(text.selectable(true)),
+            )
+        }
+    }
+
+    fn selected_text(cx: &mut VisualTestContext) -> String {
+        draw(cx);
+        cx.update(gpui_kit::base::TextSelection::selected_text)
+    }
+
+    /// #884: a press on the left sidebar is a press on chrome, not on text.
+    /// Carried over the conversation with the button held (as a release
+    /// lost to a workspace switch leaves it), it selects nothing. The
+    /// sidebar's own clicks and tab drags, and the text's own drag
+    /// selection, keep working.
+    #[gpui_kit::test]
+    fn a_press_on_the_sidebar_starts_no_text_selection(cx: &mut TestAppContext) {
+        use super::super::tab_panel::tests::space_with;
+        use crate::shared::pane::{PaneFactories, PaneItem};
+        let spaces = vec![space_with("A", &[1, 2]), space_with("B", &[3])];
+        let (workspace, mut cx) = drawn_workspaces(cx, spaces, 0, 1280., 1.);
+        cx.update(|window, cx| {
+            cx.set_reduce_motion(true);
+            cx.set_global(PaneFactories {
+                terminal: Some(Rc::new(|_, _, cx| {
+                    let focus = cx.focus_handle();
+                    PaneItem {
+                        kind: PaneKind::Terminal,
+                        view: cx.new(|_| Prose(focus.clone())).into(),
+                        focus,
+                        title: Rc::new(|_| "Terminal".into()),
+                        unsaved: None,
+                    }
+                })),
+                ..Default::default()
+            });
+            workspace.update(cx, |ws, cx| {
+                ws.spaces[0].sidebar_expanded = true;
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                ws.set_sidebar_compact(true, cx);
+                ws.activate(0, window, cx);
+            });
+        });
+        draw(&mut cx);
+        let at = |cx: &mut VisualTestContext, selector: &'static str| {
+            cx.debug_bounds(selector).expect(selector).center()
+        };
+        let text = cx.debug_bounds("pane-prose").expect("the pane's text");
+        let over = point(text.left() + px(120.), text.top() + px(8.));
+        let drag = |cx: &mut VisualTestContext, from, to| {
+            cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+            cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+            cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        };
+
+        // A workspace tile of the compact rail.
+        let tile = at(&mut cx, "compact-workspace-1");
+        drag(&mut cx, tile, over);
+        assert_eq!(
+            selected_text(&mut cx),
+            "",
+            "the sidebar press selected text"
+        );
+        let open =
+            |cx: &mut VisualTestContext| workspace.read_with(cx, |ws, _| ws.sidebar_space_open(1));
+        let before = open(&mut cx);
+        cx.simulate_click(tile, Modifiers::none());
+        assert_eq!(open(&mut cx), !before, "the click folds B's tabs");
+
+        // A tab row of the accordion: its click opens the tab, its drag
+        // reorders, and moves with no button held select nothing.
+        workspace.update(&mut cx, |ws, cx| ws.set_sidebar_compact(false, cx));
+        draw(&mut cx);
+        let second = at(&mut cx, "sidebar-tab-0-1");
+        cx.simulate_click(second, Modifiers::none());
+        draw(&mut cx);
+        assert_eq!(workspace.read_with(&cx, |ws, _| ws.tab().unwrap().id), 2);
+        cx.simulate_mouse_move(over, None, Modifiers::none());
+        assert_eq!(selected_text(&mut cx), "");
+        let (from, to) = (
+            at(&mut cx, "sidebar-tab-0-1"),
+            at(&mut cx, "sidebar-tab-0-0"),
+        );
+        drag(&mut cx, from, to);
+        let order: Vec<usize> = workspace.read_with(&cx, |ws, _| {
+            ws.spaces[0].tabs.iter().map(|t| t.id).collect()
+        });
+        assert_eq!(order, [2, 1], "the drag reorders the tabs");
+
+        // The text itself still selects with a drag (the wider sidebar moved it).
+        let text = cx.debug_bounds("pane-prose").expect("the pane's text");
+        let (start, end) = (text.left() + px(2.), text.left() + px(120.));
+        drag(&mut cx, point(start, over.y), point(end, over.y));
+        assert!(
+            !selected_text(&mut cx).is_empty(),
+            "a drag on the text selects it"
+        );
     }
 }

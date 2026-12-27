@@ -19,6 +19,17 @@ impl Workspace {
             .is_some_and(|f| f.return_to.is_some())
     }
 
+    /// The floating terminal's focus, while it is shown and has the keyboard.
+    pub(super) fn focused_floating_terminal(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<FocusHandle> {
+        let float = self.floating_terminal.as_ref()?;
+        let focus = float.view.focus_handle(cx);
+        (float.return_to.is_some() && focus.is_focused(window)).then_some(focus)
+    }
+
     /// A launcher is about to reveal and focus its destination. Drop only
     /// the presentation, without restoring stale focus or stopping the PTY.
     pub(crate) fn dismiss_floating_terminal(&mut self, cx: &mut Context<Self>) {
@@ -77,6 +88,11 @@ impl Workspace {
                 cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
                     // The floating shell moves no pane's folder.
                     TerminalEvent::TitleChanged | TerminalEvent::ShellWrote => {}
+                    TerminalEvent::OpenPath { path, line } => {
+                        this.open_file_at(path.clone(), *line, window, cx);
+                        // S27: the file is shown; the overlay would cover it.
+                        this.dismiss_floating_terminal(cx);
+                    }
                     TerminalEvent::CloseRequested => this.hide_floating_terminal(window, cx),
                     TerminalEvent::Exited => {
                         this.hide_floating_terminal(window, cx);
@@ -147,5 +163,83 @@ impl Workspace {
                     ),
             ),
         )
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::rc::Rc;
+
+    use gpui_kit::{AppContext as _, TestAppContext};
+
+    use super::ToggleFloatingTerminal;
+    use crate::features::terminal::TerminalEvent;
+    use crate::features::workspace::Invisible;
+    use crate::features::workspace::view::tests::{isolated_with_shell, workspace_window};
+    use crate::shared::pane::{PaneFactories, PaneItem, PaneKind};
+
+    /// S27: a file opened from the floating terminal is not covered by it,
+    /// and the shell that named it keeps running.
+    #[gpui::test]
+    fn an_opened_file_is_uncovered(cx: &mut TestAppContext) {
+        if isolated_with_shell(
+            "features::workspace::floating_terminal::tests::an_opened_file_is_uncovered",
+            true,
+        ) {
+            return;
+        }
+        cx.executor().allow_parking();
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|window, cx| {
+            crate::app::bind_keys(cx);
+            // An inert file pane: the open request needs a factory to
+            // create its destination.
+            cx.set_global(PaneFactories {
+                file: Some(Rc::new(|_, _, cx| PaneItem {
+                    kind: PaneKind::File,
+                    view: cx.new(|_| Invisible).into(),
+                    focus: cx.focus_handle(),
+                    title: Rc::new(|_| "opened.rs".into()),
+                    unsaved: Some(Rc::new(|_| false)),
+                })),
+                ..PaneFactories::get(cx)
+            });
+            let _ = window.draw(cx);
+            ws.update(cx, |ws, cx| {
+                ws.on_toggle_floating_terminal(&ToggleFloatingTerminal, window, cx)
+            });
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(ws.read(cx).floating_terminal_visible());
+        });
+        cx.run_until_parked();
+        let shell = cx.update(|_, cx| ws.read(cx).floating_terminal.as_ref().unwrap().view.clone());
+        let opened = std::env::temp_dir().join("opened.rs");
+        cx.update(|_, cx| {
+            assert!(shell.read(cx).has_pty());
+            shell.update(cx, |_, cx| {
+                cx.emit(TerminalEvent::OpenPath {
+                    path: opened.clone(),
+                    line: None,
+                })
+            })
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let workspace = ws.read(cx);
+            let file = workspace
+                .focused_pane()
+                .and_then(|id| workspace.panes.get(&id))
+                .expect("the opened file has a pane");
+            assert_eq!(file.item.kind, PaneKind::File);
+            assert_eq!(file.path.as_ref(), Some(&opened));
+            assert!(
+                !workspace.floating_terminal_visible(),
+                "the opened file is under the floating terminal"
+            );
+            assert_eq!(workspace.floating_terminal.as_ref().unwrap().view, shell);
+            assert!(shell.read(cx).has_pty(), "the shell was stopped");
+        });
     }
 }

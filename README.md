@@ -211,7 +211,7 @@ When a diagram, a table or a form beats a text answer, the agent shows one right
 Everything Gentle Shell lets you decide in the terminal, on native screens.
 
 - **Agents (`⌘⇧A`)**: every helper live, with its model, tokens, cost and thread, and a Stop button; background jobs in their own tab.
-- **Profiles**: model, effort and Fast tier per agent, saved through Gentle Shell itself.
+- **Profiles**: a searchable library; model, effort and Fast per job, per agent or for all of them at once, saved through Gentle Shell itself.
 - **Permissions**: Normal, Auto, YOLO or Super YOLO, applied to the live session; review mode (receipt-driven development) one click away.
 - **Providers (🔑)**: sign in with a subscription or an API key from the app, as `/login` does.
 - **Usage & stats**: subscription windows and local token and cost stats.
@@ -276,7 +276,7 @@ flowchart LR
 
 <table>
   <tr>
-    <td align="center"><img src="docs/images/phone-inbox.jpg" width="200" alt="Phone inbox: sessions by state across machines"><br><sub>Inbox by state</sub></td>
+    <td align="center"><img src="docs/images/phone-command-center.jpg" width="200" alt="The Command center on the phone: a question that waits for you, and each session with its to-do and its subagents under it"><br><sub>Command center</sub></td>
     <td align="center"><img src="docs/images/phone-conversation.jpg" width="200" alt="A conversation on the phone with a diagram, the plan and the composer bar"><br><sub>Conversation</sub></td>
     <td align="center"><img src="docs/images/phone-stats.jpg" width="200" alt="Stats: subscription usage per machine and the week's tokens"><br><sub>Stats</sub></td>
     <td align="center"><img src="docs/images/phone-settings.jpg" width="200" alt="Settings: machines and notifications"><br><sub>Notifications</sub></td>
@@ -328,7 +328,7 @@ Your existing Gentle Shell setup (home, models, profiles, sign-ins, permission m
 | **Windows** | `gentle-shell-gpui-<version>-windows-x86_64-setup.exe` | Run it; it installs for your user only, without admin rights. If SmartScreen warns: **More info** → **Run anyway**. |
 | **Linux** | `gentle-shell-gpui-<version>-linux-x86_64.tar.gz` | Extract it and run `gentle-shell-gpui-<version>/gentle-shell-gpui`. It needs WebKitGTK 4.1 (`libwebkit2gtk-4.1-0` on Debian or Ubuntu). |
 
-To check a download, compare its SHA-256 with `SHA256SUMS` in the same release. Later versions install from inside the app.
+To check a download, compare its SHA-256 with `SHA256SUMS` in the same release. Later versions install from inside the app. Windows files are not signed yet: see the [code signing policy](docs/code-signing-policy.md), [privacy](docs/privacy.md) and [how to uninstall](docs/install.md#uninstall).
 
 ---
 
@@ -372,6 +372,8 @@ cargo run --release -- .
 | [Architecture](docs/architecture.md) | Boundaries, dependency rules, testing, and where each thing goes. |
 | [Design system](docs/design-system.md) | Colors, typography, components, animations and screen patterns. |
 | [Integrations](docs/integrations.md) | How the app talks to Gentle Shell and other services. |
+| [Code signing policy](docs/code-signing-policy.md) | What gets signed, who approves it, and the current status. |
+| [Privacy](docs/privacy.md) | What leaves your computer and how to turn off telemetry. |
 | [Development](docs/development.md) | Building, isolated testing, CI and releases. |
 | [Decisions (ADRs)](docs/adr/) | Why things are the way they are. |
 | [AGENTS.md](AGENTS.md) | The short entry point for new developers and AI agents. |
@@ -438,4 +440,4 @@ Everyone who has committed to this repository is credited in [CREDITS.md](CREDIT
   <img src="https://img.shields.io/badge/License-MIT-F095C8?style=for-the-badge&labelColor=1A1218" alt="MIT License">
 </p>
 
-> **Trademark notice:** The gentle-shell™ and gentle-pi™ names and associated logos are trademarks of Alan Buscaglia. The MIT License applies to the code; it does not permit implying endorsement or official affiliation. See Gentle Shell's [TRADEMARKS.md](https://github.com/Gentleman-Programming/gentle-shell/blob/main/TRADEMARKS.md).
+> **Trademark notice:** The gentle-shell™ and gentle-pi™ names and associated logos are trademarks of Alan Buscaglia. The [MIT License](LICENSE) applies to the code; it does not permit implying endorsement or official affiliation. See Gentle Shell's [TRADEMARKS.md](https://github.com/Gentleman-Programming/gentle-shell/blob/main/TRADEMARKS.md).

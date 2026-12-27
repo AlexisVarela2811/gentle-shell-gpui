@@ -9,7 +9,7 @@ use crate::shared::button::ActionButton;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
@@ -1875,7 +1875,11 @@ fn read_text(path: &Path, asked: bool) -> Result<(String, u64), Notice> {
             Detail::Text(e.to_string()),
         )
     };
-    let meta = std::fs::metadata(path).map_err(unreadable)?;
+    let mut file = open_without_waiting(path).map_err(unreadable)?;
+    // PR #1310, round 3: the kind is read off the opened handle, so a file
+    // that became a named pipe between a link's check and this read is
+    // refused here, and never waited for.
+    let meta = file.metadata().map_err(unreadable)?;
     if meta.is_dir() {
         return Err(Notice::new(
             IconName::FolderOpen,
@@ -1883,8 +1887,30 @@ fn read_text(path: &Path, asked: bool) -> Result<(String, u64), Notice> {
             Detail::Text(path.display().to_string()),
         ));
     }
+    if !meta.is_file() {
+        return Err(unreadable(std::io::Error::other("not a regular file")));
+    }
     fits(meta.len(), preview::FILE, asked)?;
-    text_of(std::fs::read(path).map_err(unreadable)?)
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut bytes).map_err(unreadable)?;
+    text_of(bytes)
+}
+
+/// The file opened for reading, waiting for no writer: a named pipe's
+/// open would block the UI thread until a writer comes.
+#[cfg(unix)]
+fn open_without_waiting(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+}
+
+/// Windows has no named pipes on the file system's paths.
+#[cfg(not(unix))]
+fn open_without_waiting(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
 }
 
 /// A file of `len` bytes loads within `limits` (past the soft one only
@@ -2589,6 +2615,29 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    /// PR #1310, round 3: the viewer reads a regular file only, off the
+    /// handle it opened, and waits for no writer: a named pipe is refused
+    /// on the UI thread without blocking the read.
+    #[cfg(unix)]
+    #[test]
+    fn a_named_pipe_is_unreadable_and_never_blocks_the_read() {
+        let dir = temp_dir("pipe");
+        let pipe = dir.join("pipe");
+        let name = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
+        // Safety: `name` is a valid path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (sent, answers) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sent.send(read_text(&pipe, false));
+        });
+        let answer = answers.recv_timeout(std::time::Duration::from_secs(5));
+        assert!(
+            matches!(&answer, Ok(Err(notice)) if notice.title == "files.viewer.notice.unreadable"),
+            "{answer:?}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     const MODIFIED: &str = "diff --git a/src/lib.rs b/src/lib.rs

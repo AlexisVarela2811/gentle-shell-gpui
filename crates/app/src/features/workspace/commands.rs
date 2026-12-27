@@ -826,6 +826,46 @@ mod tests {
         });
     }
 
+    /// `gsd` with no tab to open shows the folder's workspace behind the
+    /// floating terminal it was typed in, which keeps the keyboard.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn gsd_folder_leaves_the_floating_terminal_its_keyboard(cx: &mut TestAppContext) {
+        use gpui_kit::Focusable as _;
+        if super::super::view::tests::isolated_with_shell(
+            "features::workspace::commands::tests::gsd_folder_leaves_the_floating_terminal_its_keyboard",
+            true,
+        ) {
+            return;
+        }
+        cx.executor().allow_parking();
+        super::super::tab_panel::tests::with_workspace(cx, vec![], 0, |ws, window, cx| {
+            let toggle = super::ToggleFloatingTerminal;
+            let root = std::env::current_dir().unwrap().canonicalize().unwrap();
+            let gsd = |folder: std::path::PathBuf| crate::platform::instance::OpenRequest {
+                folder: Some(folder),
+                ..Default::default()
+            };
+            ws.on_toggle_floating_terminal(&toggle, window, cx);
+            let shell = ws.floating_terminal.as_ref().unwrap().view.clone();
+            assert!(shell.focus_handle(cx).is_focused(window));
+
+            // A folder with no workspace yet, then one that has it.
+            for folder in [root.join("src"), root.clone(), root.join("src")] {
+                ws.open_request(gsd(folder.clone()), window, cx);
+                assert_eq!(ws.root(), folder);
+                assert!(ws.floating_terminal_visible());
+                assert!(shell.focus_handle(cx).is_focused(window), "{folder:?}");
+            }
+
+            // Hidden, it takes nothing: the workspace gets the keyboard.
+            ws.on_toggle_floating_terminal(&toggle, window, cx);
+            ws.open_request(gsd(root), window, cx);
+            assert!(!ws.floating_terminal_visible());
+            assert!(!shell.focus_handle(cx).is_focused(window));
+        });
+    }
+
     #[gpui::test]
     fn gsd_opens_one_tab_in_the_requested_workspace(cx: &mut TestAppContext) {
         if super::super::view::tests::isolated_with_shell(

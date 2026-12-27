@@ -711,6 +711,7 @@ crate::app::shortcuts::define_shortcuts! {
     ("Workspaces & tabs", "Go to last workspace", command("ctrl-cmd-9", "alt-9"), GoToWorkspace9, None),
     // Focus chords. Off macOS never bind plain ctrl-letter globally:
     // ctrl-l is the terminal's clear screen.
+    ("Navigation", "Command center", command("cmd-shift-h", "ctrl-shift-h"), workspace::ShowCommandCenter, None),
     ("Navigation", "Focus composer", command("cmd-l", "ctrl-shift-l"), FocusComposer, None),
     ("Navigation", "Focus Files", command("cmd-shift-b", "ctrl-shift-b"), FocusFiles, None),
     ("Navigation", "Focus Changes", command("cmd-shift-g", "ctrl-shift-g"), FocusChanges, None),

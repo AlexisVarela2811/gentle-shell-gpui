@@ -24,6 +24,12 @@ pub struct Package {
 /// Serves each device's live screen and input over loopback.
 pub const HUB: Package = Package {
     name: "expo-device-hub",
+    // 0.22.1's serve-emu boots every Android device with an `imagefile`
+    // camera, which emulators before 36 refuse. The workaround in
+    // features/devices/hub.rs leans on serve-emu internals (a file at
+    // SERVE_EMU_CAMERA_DIR makes `cameraFeeds.seedPlaceholders` throw and
+    // `bootAndroidHubDevice` boot with `extraArgs: undefined`); whoever
+    // bumps this version must recheck that (see hub.rs).
     version: "0.22.1",
     entry: "dist/server/cli.mjs",
 };

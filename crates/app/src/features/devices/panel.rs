@@ -714,6 +714,16 @@ impl DevicePanel {
                     .child(error.to_string()),
             );
         }
+        if hub.camera_off() {
+            list = list.child(
+                div()
+                    .px_2()
+                    .pt_1()
+                    .text_xs()
+                    .text_color(ui::faint())
+                    .child(language::text(cx, "devices.hub.camera_off")),
+            );
+        }
         list
     }
 

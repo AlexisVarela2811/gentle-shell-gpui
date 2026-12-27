@@ -29,6 +29,8 @@ pub(in crate::features::session) struct Live {
     /// Keyboard highlight of the front dialog, by dialog id.
     pub(super) dialog_cursor: Option<(String, usize)>,
     pub(in crate::features::session) model_picker: bool,
+    /// Whether the composer's profile switch is open.
+    pub(in crate::features::session) profile_picker: bool,
     pub(in crate::features::session) history_picker: bool,
     pub(in crate::features::session) history_cursor: usize,
     pub(in crate::features::session) history_scroll: ScrollHandle,
@@ -79,6 +81,8 @@ pub(in crate::features::session) struct Live {
     /// When each answer finished streaming: its petal line and dot draw
     /// back and fade out over `ANSWER_FADE` from then (dropped once faded).
     pub(in crate::features::session) answer_done: HashMap<usize, Instant>,
+    /// The run of steps the turn is working on, whose line says what goes on.
+    pub(in crate::features::session) relay: Option<Relay>,
     /// When the turn (or prompt in flight) a stop was asked for began: the
     /// activity line reads "stopping…" while that turn lasts.
     pub(in crate::features::session) stopping: Option<Instant>,
@@ -98,6 +102,16 @@ pub(in crate::features::session) struct Live {
     pub(in crate::features::session) escape_down: bool,
     /// Counts the close and stop hints shown, so each one runs its own fade.
     pub(in crate::features::session) close_hints: u64,
+}
+
+/// The live line of the run being worked on.
+pub(in crate::features::session) struct Relay {
+    /// The run's first item: where the line shows.
+    pub(in crate::features::session) start: usize,
+    pub(in crate::features::session) title: SharedString,
+    /// The title this one replaced, and when: the change plays from then.
+    /// None for a line's first title and with reduced motion.
+    pub(in crate::features::session) before: Option<(SharedString, Instant)>,
 }
 
 /// How often live timers are re-checked.

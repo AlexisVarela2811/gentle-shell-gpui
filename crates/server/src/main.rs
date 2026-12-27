@@ -36,6 +36,7 @@ mod activations;
 mod assignments;
 mod bots;
 mod bridge;
+mod earlier;
 mod engram;
 mod exec;
 mod files;
@@ -43,6 +44,7 @@ mod history;
 mod host;
 mod hub;
 mod images;
+mod intercom;
 mod local;
 mod login;
 mod notify;
@@ -58,6 +60,7 @@ mod tailnet;
 #[cfg(unix)]
 mod terminal;
 mod theme;
+mod uploads;
 mod web;
 
 use std::process::ExitCode;
@@ -142,6 +145,7 @@ fn run(command: &str) -> anyhow::Result<()> {
     match command {
         "run" => {
             service::drop_forwarded_agent();
+            service::use_installed_path();
             host::serve(&paths, &options()?)
         }
         "start" => service::start(&paths, &options()?).map(|started| {

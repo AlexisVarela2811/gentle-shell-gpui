@@ -647,6 +647,63 @@ fn paged_history_unavailable_warns_once_on_attach_and_reconnect(cx: &mut TestApp
     }
 }
 
+/// S47: earlier messages loaded while a question is open leave its row
+/// waiting, also once they took the newest ones off the screen and back.
+#[gpui::test]
+fn paged_history_keeps_an_open_question_waiting(cx: &mut TestAppContext) {
+    use gentle_core::transcript::{Item, ToolStatus};
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let pages = five_pages();
+    let answer = |m: &Value| {
+        let mut replies = pages(m);
+        if m["type"] == "attach" {
+            replies[0]["state"] = json!({"isStreaming": true});
+        }
+        let page = match m["command"]["type"].as_str() {
+            _ if m["type"] == "attach" => &mut replies[0],
+            Some("get_history_page") => &mut replies[0]["record"]["data"],
+            _ => return replies,
+        };
+        if page["historyPage"]["start"] == 4 {
+            page["messages"] = json!([{"role":"assistant","content":[
+                {"type":"toolCall","id":"ask","name":"ask_user_question","arguments":{}}]}]);
+        }
+        replies
+    };
+    let asked = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |v, _| {
+            v.transcript.items.iter().find_map(|item| match item {
+                Item::Tool { status, .. } => Some(*status),
+                _ => None,
+            })
+        })
+    };
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    assert_eq!(asked(cx), Some(ToolStatus::Running));
+    let mut turn = |up: bool, cx: &mut VisualTestContext| {
+        view.update(cx, |v, cx| v.history_scroll(up, !up, cx));
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| v.history_status().is_none())
+        });
+        asked(cx)
+    };
+    for (up, expected) in [
+        (true, Some(ToolStatus::Running)),
+        (true, Some(ToolStatus::Running)),
+        (true, None),
+        (false, Some(ToolStatus::Running)),
+    ] {
+        assert_eq!(turn(up, cx), expected, "up {up}");
+    }
+    // Answered, it stays so when earlier messages are read again.
+    view.update_in(cx, |v, w, cx| {
+        let end = json!({"type":"tool_execution_end","toolCallId":"ask","result":{"content":[]}});
+        v.handle_batch(vec![Incoming::Event(end)], w, cx);
+    });
+    assert_eq!(asked(cx), Some(ToolStatus::Done));
+}
+
 #[gpui::test]
 fn paged_history_ordinary_results_survive_call_eviction(cx: &mut TestAppContext) {
     use gentle_core::transcript::Item;
@@ -688,7 +745,109 @@ fn paged_history_ordinary_results_survive_call_eviction(cx: &mut TestAppContext)
             let id=last.max(1).to_string();
             assert!(rows.iter().any(|r|matches!(r,Item::Tool{call_id,output,..} if call_id==&id && output==&id.repeat(600*1024))));
         });
+        // A turn at work past the window being read: the finished steps on
+        // screen are not what it is working on.
+        if step == 3 {
+            for (kind, running) in [("agent_start", true), ("agent_settled", false)] {
+                view.update_in(cx, |v, w, cx| {
+                    v.handle_batch(vec![Incoming::Event(json!({"type": kind}))], w, cx);
+                });
+                cx.run_until_parked();
+                view.read_with(cx, |v, _| {
+                    assert_eq!(v.transcript.running, running);
+                    assert!(v.live.relay.is_none(), "{kind}");
+                });
+            }
+            // Read from outside, the session said what its live end does.
+            view.update_in(cx, |v, w, cx| {
+                let said = ["message_start", "message_end"].map(|kind| {
+                    let content = json!([{"type": "text", "text": "Live"}]);
+                    let message = json!({"role": "assistant", "content": content});
+                    Incoming::Event(json!({"type": kind, "message": message}))
+                });
+                v.handle_batch(said, w, cx);
+                assert!(v.history.is_detached());
+                assert_eq!(v.last_said(), Some("Live"));
+            });
+        }
     }
+}
+
+/// Five pages of one answer each, saying which page they are.
+fn five_answers() -> impl Fn(&Value) -> Vec<Value> {
+    let pages = five_pages();
+    move |m: &Value| {
+        let mut replies = pages(m);
+        if m["type"] == "attach" || m["command"]["type"] == "get_history_page" {
+            let page = if m["type"] == "attach" {
+                &mut replies[0]
+            } else {
+                &mut replies[0]["record"]["data"]
+            };
+            let text = format!("answer {}", page["historyPage"]["start"]);
+            page["messages"] = json!([{"role": "assistant",
+                "content": [{"type": "text", "text": text}]}]);
+        }
+        replies
+    }
+}
+
+/// Scrolled up until the newest page is let go, the session still said what it
+/// last said, and not what the older pages on screen have.
+#[gpui::test]
+fn paged_history_keeps_the_last_thing_said(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let answer = five_answers();
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    let mut detached = 0;
+    for up in [true, true, true, true, false, false] {
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.last_said(), Some("answer 4"));
+            detached += usize::from(v.history.is_detached());
+        });
+        view.update(cx, |v, cx| v.history_scroll(up, !up, cx));
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| v.history_status().is_none())
+        });
+    }
+    assert!(detached > 0, "the newest page was never let go");
+    view.read_with(cx, |v, _| assert_eq!(v.last_said(), Some("answer 4")));
+}
+
+/// An answer still being written as the newest page is let go, and that ends
+/// with no text, isn't what was last said.
+#[gpui::test]
+fn paged_history_forgets_an_answer_that_ended_empty(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let answer = five_answers();
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    let message =
+        |kind: &str| json!({"type": kind, "message": {"role": "assistant", "content": []}});
+    let hears = |cx: &mut VisualTestContext, event: Value| {
+        view.update_in(cx, |v, w, cx| {
+            v.handle_batch(vec![Incoming::Event(event)], w, cx)
+        });
+    };
+    hears(cx, message("message_start"));
+    hears(
+        cx,
+        json!({"type": "message_update", "assistantMessageEvent":
+            {"type": "text_delta", "contentIndex": 0, "delta": "Sec"}}),
+    );
+    for _ in 0..4 {
+        view.update(cx, |v, cx| v.history_scroll(true, false, cx));
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| v.history_status().is_none())
+        });
+    }
+    view.read_with(cx, |v, _| {
+        assert!(v.history.is_detached());
+        assert_eq!(v.last_said(), Some("Sec"));
+    });
+    hears(cx, message("message_end"));
+    view.read_with(cx, |v, _| assert_eq!(v.last_said(), Some("answer 4")));
 }
 
 #[gpui::test]

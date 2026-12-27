@@ -8,7 +8,12 @@ impl Workspace {
         self.next_id
     }
 
+    /// The tab on screen: none in an empty workspace, nor while the Command
+    /// center shows in its place.
     pub(super) fn tab(&self) -> Option<&Tab> {
+        if self.home.is_some() {
+            return None;
+        }
         let space = self.space()?;
         space.tabs.get(space.active)
     }
@@ -84,10 +89,18 @@ impl Workspace {
         let Some(pane) = self.panes.get(&rename.pane) else {
             return;
         };
-        // Enter and Escape hand the keyboard back to the agent; a click
-        // elsewhere keeps its new focus.
+        // Enter and Escape hand the keyboard back to the agent, or to what
+        // is on screen when the agent isn't; a click elsewhere keeps its new
+        // focus.
         if focused {
-            pane.item.focus.focus(window, cx);
+            if self
+                .tab()
+                .is_some_and(|tab| tab.state.contains(&rename.pane))
+            {
+                pane.item.focus.focus(window, cx);
+            } else {
+                self.focus_active(window, cx);
+            }
         }
         if commit
             && !name.is_empty()
@@ -99,6 +112,9 @@ impl Workspace {
     }
 
     pub(super) fn tab_mut(&mut self) -> Option<&mut Tab> {
+        if self.home.is_some() {
+            return None;
+        }
         let space = self.space_mut()?;
         space.tabs.get_mut(space.active)
     }

@@ -40,9 +40,10 @@ impl Workspace {
     /// What a launch shows once the saved workspaces are restored: the one
     /// rooted at `folder` (the command-line argument, created when new),
     /// else the one shown last; `prompt` opens in a new agent tab there.
-    /// With neither a saved workspace nor a folder none is created: the
-    /// explorer opens to choose one (a prompt opens in the launch folder,
-    /// which becomes the first workspace).
+    /// With neither, the Command center shows and no tab is opened, so no
+    /// agent starts. With neither a saved workspace nor a folder none is
+    /// created: the explorer opens to choose one (a prompt opens in the
+    /// launch folder, which becomes the first workspace).
     pub(super) fn show_launch(
         &mut self,
         folder: Option<PathBuf>,
@@ -50,6 +51,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if folder.is_none() && prompt.is_none() {
+            self.show_command_center(window, cx);
+        }
         let target = match folder {
             Some(folder) => match self.spaces.iter().position(|s| s.root == folder) {
                 Some(index) => index,
@@ -71,7 +75,7 @@ impl Workspace {
         if let Some(prompt) = prompt {
             let root = self.spaces[target].root.clone();
             self.open_tab(PaneKind::Agent, root, Some(prompt), None, window, cx);
-        } else {
+        } else if self.home.is_none() {
             let active = self.spaces[target].active;
             self.activate(active, window, cx);
         }
@@ -144,6 +148,7 @@ impl Workspace {
             .rposition(|tab| self.tab_machine(&tab.state, cx).is_none());
         match local {
             Some(local) if shown_remote => self.activate(local, window, cx),
+            _ if self.home.is_some() => self.switch_workspace(index, window, cx),
             _ => self.focus_active(window, cx),
         }
         self.selected_machine = None;
@@ -166,6 +171,7 @@ impl Workspace {
         self.finish_workspace_rename(true, window, cx);
         let changed = index != self.current;
         self.current = index;
+        self.home = None;
         if !self.spaces[index].tabs.is_empty() {
             let active = self.spaces[index].active;
             self.activate(active, window, cx);
@@ -219,6 +225,7 @@ impl Workspace {
         self.close_popups(window, cx);
         self.clear_tab_selection(cx);
         self.selected_machine = None;
+        self.home = None;
         self.dismiss_floating_terminal(cx);
         // A native tab activation can start a restored agent or terminal.
         // Leave those tabs dormant until the Desktop user opens one.
@@ -525,7 +532,13 @@ impl Workspace {
         self.finish_workspace_rename(false, window, cx);
         if index == self.current {
             let next = self.previous_workspace(index).unwrap_or(0);
-            self.switch_workspace(next, window, cx);
+            if self.home.is_some() {
+                // Removing opens nothing: the Command center stays.
+                self.current = next;
+                cx.emit(WorkspaceEvent::RootChanged(self.spaces[next].root.clone()));
+            } else {
+                self.switch_workspace(next, window, cx);
+            }
         }
         let space = self.spaces.remove(index);
         self.remember_folder(space.root.clone());

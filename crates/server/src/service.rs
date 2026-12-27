@@ -67,6 +67,20 @@ pub fn drop_forwarded_agent() {
     }
 }
 
+/// The launch agent's variable for the PATH `install` read ([`plist_text`]).
+/// Not `PATH`: `run` searches it only while the login shell can't be read
+/// ([`use_installed_path`]), so the login shell doesn't inherit it, a
+/// folder removed from the login shell isn't searched once it answers, and
+/// the Tailscale CLI that names tailnet callers is never taken from it.
+const INSTALLED_PATH: &str = "GENTLE_SHELL_SERVER_PATH";
+
+/// Search the PATH `install` kept in the launch agent, if any, while the
+/// login shell can't be read (right after login it can time out, #1440):
+/// what `run` does before serving.
+pub fn use_installed_path() {
+    pi_rpc::set_path_fallback(std::env::var_os(INSTALLED_PATH));
+}
+
 /// Whether the process starting the server runs inside an SSH session.
 fn inside_ssh(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
     ["SSH_CONNECTION", "SSH_CLIENT"]
@@ -557,13 +571,7 @@ fn unit_text(exe: &Path, args: &[String], log: &Path, path: Option<&str>) -> Str
 /// `\` and `"` are escaped, and `%` (systemd's specifiers) doubled.
 fn unit_path(dirs: impl IntoIterator<Item = PathBuf>) -> Option<String> {
     let mut value = String::new();
-    for dir in dirs {
-        let Some(text) = dir.to_str() else {
-            continue;
-        };
-        if !text.starts_with('/') || text.chars().any(char::is_control) {
-            continue;
-        }
+    for text in service_dirs(dirs) {
         if !value.is_empty() {
             value.push(':');
         }
@@ -578,6 +586,21 @@ fn unit_path(dirs: impl IntoIterator<Item = PathBuf>) -> Option<String> {
             }
         }
     }
+    (!value.is_empty()).then_some(value)
+}
+
+/// The folders of `dirs` a service's PATH keeps ([`unit_path`]): absolute,
+/// UTF-8 and without control characters.
+fn service_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> impl Iterator<Item = String> {
+    dirs.into_iter()
+        .filter_map(|dir| dir.to_str().map(str::to_string))
+        .filter(|text| text.starts_with('/') && !text.chars().any(char::is_control))
+}
+
+/// `dirs` as the launch agent's `PATH` ([`plist_text`] escapes it), or
+/// `None` when none is left; the same folders as [`unit_path`] keeps.
+fn launchd_path(dirs: impl IntoIterator<Item = PathBuf>) -> Option<String> {
+    let value = service_dirs(dirs).collect::<Vec<_>>().join(":");
     (!value.is_empty()).then_some(value)
 }
 
@@ -605,7 +628,12 @@ fn install_launchd(paths: &Paths, exe: &Path, options: &Options) -> Result<()> {
     }
     let mut args = vec![exe.display().to_string(), "run".into()];
     args.extend(options.args());
-    std::fs::write(&plist, plist_text(&args, &paths.log))
+    // launchd's PATH lacks the login shell's folders, and reading them when
+    // the agent starts at login can time out (#1440): `run` searches this
+    // one meanwhile (`use_installed_path`).
+    let path =
+        launchd_path(std::env::split_paths(&pi_rpc::child_path()).filter(|dir| dir.is_dir()));
+    std::fs::write(&plist, plist_text(&args, &paths.log, path.as_deref()))
         .with_context(|| format!("could not write {}", plist.display()))?;
     let domain = launchd_domain()?;
     // A previous install is replaced.
@@ -633,8 +661,9 @@ fn uninstall_launchd() -> Result<Option<String>> {
 }
 
 /// The launchd agent running `args`, restarted when it fails, its output
-/// in `log`.
-fn plist_text(args: &[String], log: &Path) -> String {
+/// in `log`, with `path` ([`launchd_path`]) as [`INSTALLED_PATH`] when
+/// there is one.
+fn plist_text(args: &[String], log: &Path, path: Option<&str>) -> String {
     let escape = |text: &str| {
         text.replace('&', "&amp;")
             .replace('<', "&lt;")
@@ -645,6 +674,13 @@ fn plist_text(args: &[String], log: &Path) -> String {
         .map(|arg| format!("    <string>{}</string>\n", escape(arg)))
         .collect();
     let log = escape(&log.display().to_string());
+    let environment = path.map_or_else(String::new, |path| {
+        format!(
+            "  <key>EnvironmentVariables</key>\n  <dict>\n    <key>{INSTALLED_PATH}</key>\n    \
+             <string>{}</string>\n  </dict>\n",
+            escape(path)
+        )
+    });
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -665,6 +701,7 @@ fn plist_text(args: &[String], log: &Path) -> String {
          \x20 </dict>\n\
          \x20 <key>ThrottleInterval</key>\n\
          \x20 <integer>5</integer>\n\
+         {environment}\
          \x20 <key>StandardOutPath</key>\n\
          \x20 <string>{log}</string>\n\
          \x20 <key>StandardErrorPath</key>\n\
@@ -829,11 +866,46 @@ mod tests {
         .into_iter()
         .chain(options().args())
         .collect::<Vec<_>>();
-        let text = plist_text(&args, Path::new("/Users/me/Library/A & B/server.log"));
+        let text = plist_text(&args, Path::new("/Users/me/Library/A & B/server.log"), None);
         assert!(text.contains("<string>dev.gentle-shell.server</string>"));
         assert!(text.contains("<string>--tailnet=47471</string>"));
         assert!(text.contains("<string>/Users/me/Library/A &amp; B/server.log</string>"));
         assert!(text.contains("<key>SuccessfulExit</key>"));
+    }
+
+    #[test]
+    fn the_launch_agent_carries_the_path_the_install_read_so_it_finds_the_launcher() {
+        let args = ["/Users/me/.local/bin/gentle-shell-server".to_string()];
+        let log = Path::new("/Users/me/Library/server.log");
+        // launchd starts agents with /usr/bin:/bin:/usr/sbin:/sbin, without
+        // ~/.local/bin or nvm's folder; reading the login shell at boot can
+        // time out (#1440), so `install` writes the PATH it read.
+        let path = launchd_path(
+            [
+                "/Users/me/.local/bin",
+                "relative",
+                "/x\ny",
+                "/Users/A&B/bin",
+                "/usr/bin",
+            ]
+            .map(PathBuf::from),
+        );
+        assert_eq!(
+            path.as_deref(),
+            Some("/Users/me/.local/bin:/Users/A&B/bin:/usr/bin")
+        );
+        let text = plist_text(&args, log, path.as_deref());
+        // Not as its PATH: the server searches it only while the login
+        // shell can't be read, never for the Tailscale CLI, and the login
+        // shell doesn't inherit it.
+        assert!(text.contains(
+            "  <key>EnvironmentVariables</key>\n  <dict>\n    <key>GENTLE_SHELL_SERVER_PATH</key>\n    \
+             <string>/Users/me/.local/bin:/Users/A&amp;B/bin:/usr/bin</string>\n  </dict>\n"
+        ));
+        assert!(!text.contains("<key>PATH</key>"));
+        // Nothing an agent can carry: no key, launchd's default PATH.
+        assert!(!plist_text(&args, log, None).contains("EnvironmentVariables"));
+        assert_eq!(launchd_path(["relative"].map(PathBuf::from)), None);
     }
 
     #[test]

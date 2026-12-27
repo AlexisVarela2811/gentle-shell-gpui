@@ -131,6 +131,13 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Take the docked history down, remembering its scope and graph mode.
+    pub(super) fn drop_sidebar_history(&mut self, cx: &App) {
+        if let Some((_, history)) = self.sidebar_history.take() {
+            history.read(cx).remember(&mut self.history_choices);
+        }
+    }
+
     pub(super) fn ensure_sidebar_history(
         &mut self,
         cwd: crate::features::git::Folder,
@@ -144,9 +151,15 @@ impl Workspace {
             view.update(cx, |view, cx| view.set_integrated_git(integrated, cx));
             return;
         }
+        self.drop_sidebar_history(cx);
+        let remembered = self.history_choices.clone();
         let view = cx.new(|cx| {
-            let mut view =
-                crate::features::history::HistoryView::new_docked(cwd.clone(), window, cx);
+            let mut view = crate::features::history::HistoryView::new_docked(
+                cwd.clone(),
+                remembered,
+                window,
+                cx,
+            );
             view.set_integrated_git(integrated, cx);
             view
         });
@@ -358,7 +371,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let shown = self.sidebar_visible
+        let shown = self.right_tool_shown()
             && match self.active_right_tool(cx) {
                 LayoutTool::History => {
                     tool == LayoutTool::Git && self.layout_profiles.active == LayoutPreset::Expanded
@@ -468,7 +481,7 @@ impl Workspace {
             self.close_overlay(window, cx);
         }
         match action {
-            PaletteAction::Devices => self.devices.update(cx, |panel, cx| panel.toggle(cx)),
+            PaletteAction::Devices => self.toggle_devices(cx),
             PaletteAction::Screen(Screen::Tower) if self.shown_tower().is_some() => {
                 if let Some(id) = self.shown_tower() {
                     self.close_pane(id, window, cx);
@@ -480,29 +493,41 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Whether the right tool is on, and there was room for it.
+    fn right_tool_shown(&self) -> bool {
+        self.right_tool_on() && !self.files_sidebar_motion.suspended
+    }
+
     fn rail_has_open_panel(&self, cx: &App) -> bool {
-        self.sidebar_visible
+        self.right_tool_shown()
             || self.overlay.is_some()
-            || self.devices.read(cx).visible()
+            || (self.devices.read(cx).visible() && !self.home_hides_devices(cx))
             || self.agents_window_open(cx)
     }
 
-    fn toggle_rail_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_rail_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.rail_has_open_panel(cx) {
-            self.toggle_sidebar(window, cx);
+            self.request_sidebar(window, cx);
             return;
         }
         if self.overlay.is_some() {
             self.close_overlay(window, cx);
         }
-        if self.devices.read(cx).visible() {
+        if self.right_tool_shown() {
+            self.toggle_sidebar(window, cx);
+        }
+        if self.devices.read(cx).visible() && !self.home_hides_devices(cx) {
+            // The tool whose place they took would come back as they go.
+            let displaced = !self.devices.read(cx).responsive_floating()
+                && self.files_sidebar_motion.suspended
+                && self.right_tool_on();
+            if displaced {
+                self.switch_sidebar(window, cx);
+            }
             self.devices.update(cx, |panel, cx| panel.hide(cx));
         }
         if let Some(session) = self.agents_overlay_session(cx) {
             session.update(cx, |session, cx| session.close_agents_panel(cx));
-        }
-        if self.sidebar_visible {
-            self.toggle_sidebar(window, cx);
         }
         cx.notify();
     }
@@ -584,7 +609,7 @@ impl Workspace {
             }
         }
         if self.sidebar_visible != p.sidebar_visible {
-            self.toggle_sidebar(window, cx);
+            self.switch_sidebar(window, cx);
         } else {
             cx.emit(WorkspaceEvent::FilesVisibilityChanged(
                 self.files_sidebar_visible(),
@@ -607,7 +632,7 @@ impl Workspace {
         match tool {
             LayoutTool::Devices => {
                 let devices = self.devices.read(cx);
-                devices.visible() && !devices.responsive_suspended()
+                devices.visible() && !devices.responsive_suspended() && !self.home_hides_devices(cx)
             }
             LayoutTool::Tower => self.shown_tower().is_some(),
             LayoutTool::Docs => matches!(self.overlay, Some((Overlay::Docs(_), _))),
@@ -905,8 +930,11 @@ mod history_refresh_tests {
 
     use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 
-    use super::super::{Space, Workspace, render::tests::drawn_workspace};
-    use crate::features::git::{self, Folder};
+    use super::super::{
+        Space, Workspace,
+        render::tests::{drawn_workspace, drawn_workspaces},
+    };
+    use crate::features::git::{self, Folder, Scope};
     use crate::features::history::GitSection;
     use crate::features::workspaces::LayoutTool;
 
@@ -1297,6 +1325,96 @@ mod history_refresh_tests {
         assert_eq!(docked(&workspace, &mut cx), ["on other", "first"]);
     }
 
+    /// Workspaces at `root` and at another repository, the first one's
+    /// docked history opened on `opened` showing every branch.
+    fn all_branches(
+        cx: &mut TestAppContext,
+        root: &Path,
+        opened: &Path,
+        other: &Path,
+    ) -> (Entity<Workspace>, VisualTestContext) {
+        let spaces = vec![
+            Space::new("a".into(), root.to_path_buf()),
+            Space::new("b".into(), other.to_path_buf()),
+        ];
+        let (workspace, mut cx) = drawn_workspaces(cx, spaces, 0, 1280., 1.);
+        cx.update(|window, cx| {
+            crate::features::files::init(cx);
+            crate::app::integration::attach_sidebar(&workspace, window, cx);
+            workspace.update(cx, |ws, cx| {
+                ws.show_git_history(Folder::here(opened), window, cx);
+                if let Some((_, view)) = &ws.sidebar_history {
+                    view.update(cx, |view, cx| view.show(Scope::All, cx));
+                }
+            });
+        });
+        assert_eq!(docked(&workspace, &mut cx), ["on other", "first"]);
+        (workspace, cx)
+    }
+
+    /// Repositories at `a`, which has a folder `sub`, and at `b`, both on
+    /// `main` with a commit more on `other`.
+    fn two_repositories(a: &Path, b: &Path) -> bool {
+        if !repository(a, "first") || !repository(b, "other first") {
+            return false;
+        }
+        for dir in [a, b] {
+            let here = Folder::here(dir);
+            git::run(&here, &["switch", "-q", "-c", "other"]).unwrap();
+            commit(dir, "b.txt", "on other");
+            git::run(&here, &["switch", "-q", "main"]).unwrap();
+        }
+        std::fs::create_dir(a.join("sub")).unwrap();
+        true
+    }
+
+    fn switch_to(workspace: &Entity<Workspace>, index: usize, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.switch_workspace(index, window, cx))
+        });
+    }
+
+    /// #1246: a workspace keeps the docked history's all-branches scope
+    /// after switching to another workspace and coming back, also one rooted
+    /// in a folder of the repository, whichever of the two it was opened on.
+    #[gpui_kit::test]
+    fn a_workspace_keeps_the_docked_historys_scope_across_a_switch(cx: &mut TestAppContext) {
+        for (root, opened) in [("", ""), ("sub", "sub"), ("sub", "")] {
+            let scratch = crate::TestDir::new();
+            let (a, b) = (scratch.0.join("a"), scratch.0.join("b"));
+            if !two_repositories(&a, &b) {
+                return;
+            }
+            let (workspace, mut cx) = all_branches(cx, &a.join(root), &a.join(opened), &b);
+
+            switch_to(&workspace, 1, &mut cx);
+            assert_eq!(docked(&workspace, &mut cx), ["other first"]);
+            switch_to(&workspace, 0, &mut cx);
+            assert_eq!(
+                docked(&workspace, &mut cx),
+                ["on other", "first"],
+                "rooted at {root:?}, opened on {opened:?}"
+            );
+        }
+    }
+
+    /// Leaving a workspace again before its docked history was read keeps
+    /// the scope it had, not the one it starts with.
+    #[gpui_kit::test]
+    fn a_docked_history_left_unread_keeps_its_scope(cx: &mut TestAppContext) {
+        let scratch = crate::TestDir::new();
+        let (a, b) = (scratch.0.join("a"), scratch.0.join("b"));
+        if !two_repositories(&a, &b) {
+            return;
+        }
+        let a = git::toplevel(&Folder::here(&a)).unwrap();
+        let (workspace, mut cx) = all_branches(cx, &a, &a, &b);
+        for index in [1, 0, 1, 0] {
+            switch_to(&workspace, index, &mut cx);
+        }
+        assert_eq!(docked(&workspace, &mut cx), ["on other", "first"]);
+    }
+
     /// A docked history showing another repository is not read again for
     /// a commit from Changes in the sidebar's: it keeps what it listed.
     #[gpui_kit::test]
@@ -1316,6 +1434,161 @@ mod history_refresh_tests {
         assert_eq!(docked(&workspace, &mut cx), ["other first"]);
         let log = git::run(&Folder::here(&root), &["log", "--format=%s"]).unwrap();
         assert_eq!(log.lines().collect::<Vec<_>>(), ["second", "first"]);
+    }
+}
+
+/// S50: the right tool yields to the conversation in a narrow window.
+#[cfg(test)]
+mod narrow_window_tests {
+    use gpui_kit::{
+        AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size,
+    };
+
+    use super::super::command_center::tests::{act, nodes, restored};
+    use super::super::{LayoutTool, Workspace};
+
+    /// A window with an agent's tab and Files on since the launch: the
+    /// default, with nobody asking for it.
+    fn with_files(
+        on: bool,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, VisualTestContext, crate::TestDir) {
+        let folder = crate::TestDir::new();
+        let root = folder.0.clone();
+        let (workspace, mut cx, _) = restored(cx);
+        act(&workspace, &mut cx, |ws, window, cx| {
+            crate::features::files::init(cx);
+            ws.sidebar =
+                Some(cx.new(|cx| crate::features::files::FileTreeView::new(root, window, cx)));
+            ws.activate(0, window, cx);
+            ws.sidebar_visible = on;
+        });
+        (workspace, cx, folder)
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Shown {
+        Docked,
+        Over,
+        No,
+    }
+
+    fn at(width: f32, workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Shown {
+        cx.simulate_resize(size(px(width), px(800.)));
+        act(workspace, cx, |_, _, _| ());
+        let over = !nodes("close-responsive-tool", cx).is_empty();
+        match (cx.debug_bounds("files-sidebar-panel").is_some(), over) {
+            (true, false) => Shown::Docked,
+            (false, true) => Shown::Over,
+            (false, false) => Shown::No,
+            both => panic!("docked and over the panes at once: {both:?}"),
+        }
+    }
+
+    fn saved(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+        workspace.read_with(cx, |ws, cx| ws.snapshot(cx).sidebar)
+    }
+
+    fn close(cx: &mut VisualTestContext) {
+        let button = cx.debug_bounds("close-responsive-tool").expect("a way out");
+        cx.simulate_click(button.center(), Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn a_tool_with_no_room_yields_and_comes_back(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _folder) = with_files(true, cx);
+        // Launched narrow, and narrowed from a window that had room.
+        for width in [540., 700., 1440., 700., 540., 1440.] {
+            let expected = if width == 1440. {
+                Shown::Docked
+            } else {
+                Shown::No
+            };
+            assert_eq!(at(width, &workspace, &mut cx), expected, "{width}");
+            assert!(saved(&workspace, &mut cx), "{width}: the preference stays");
+        }
+        // Also one turned on by hand while there was room.
+        for _ in 0..2 {
+            act(&workspace, &mut cx, |ws, window, cx| {
+                ws.toggle_sidebar(window, cx)
+            });
+        }
+        assert_eq!(at(1440., &workspace, &mut cx), Shown::Docked);
+        assert_eq!(at(700., &workspace, &mut cx), Shown::No);
+    }
+
+    /// The keyboard was in it: the pane has it, not what isn't drawn any more.
+    #[gpui_kit::test]
+    fn a_tool_that_yields_gives_the_keyboard_back(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _folder) = with_files(true, cx);
+        assert_eq!(at(1440., &workspace, &mut cx), Shown::Docked);
+        act(&workspace, &mut cx, |ws, window, cx| {
+            let files = ws.sidebar.clone().unwrap();
+            files.update(cx, |files, cx| files.focus_files(window, cx));
+        });
+        let held = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            act(workspace, cx, |ws, window, cx| {
+                let agent = ws.active_session().unwrap();
+                let pane = agent.read(cx).keyboard_target(cx);
+                let files = ws.right_sidebar_focus.contains_focused(window, cx);
+                (files, pane.is_focused(window))
+            })
+        };
+        assert_eq!(held(&workspace, &mut cx), (true, false));
+        assert_eq!(at(700., &workspace, &mut cx), Shown::No);
+        assert_eq!(held(&workspace, &mut cx), (false, true));
+        assert!(saved(&workspace, &mut cx), "the preference stays");
+        // It takes nothing from the pane when it comes back.
+        assert_eq!(at(1440., &workspace, &mut cx), Shown::Docked);
+        assert_eq!(held(&workspace, &mut cx), (false, true));
+    }
+
+    #[gpui_kit::test]
+    fn a_tool_asked_for_with_no_room_shows_until_it_is_closed(cx: &mut TestAppContext) {
+        type Ask = fn(&mut Workspace, &mut super::Window, &mut super::Context<Workspace>);
+        let asks: [(&str, Ask); 4] = [
+            ("its shortcut", |ws, window, cx| {
+                ws.request_sidebar(window, cx)
+            }),
+            ("its rail button", |ws, window, cx| {
+                ws.select_right_tool(LayoutTool::Files, window, cx)
+            }),
+            ("Focus files", |ws, window, cx| {
+                ws.reveal_right_tool(LayoutTool::Files, window, cx)
+            }),
+            ("the rail's toggle", |ws, window, cx| {
+                ws.toggle_rail_panels(window, cx)
+            }),
+        ];
+        for on in [true, false] {
+            let (workspace, mut cx, _folder) = with_files(on, cx);
+            for (what, ask) in asks {
+                let what = format!("{what}, on before: {on}");
+                assert_eq!(at(700., &workspace, &mut cx), Shown::No, "{what}");
+                act(&workspace, &mut cx, ask);
+                assert_eq!(at(700., &workspace, &mut cx), Shown::Over, "{what}");
+                close(&mut cx);
+                assert_eq!(at(700., &workspace, &mut cx), Shown::No, "{what}");
+                assert_eq!(saved(&workspace, &mut cx), on, "{what}: as it was");
+                let wide = if on { Shown::Docked } else { Shown::No };
+                assert_eq!(at(1440., &workspace, &mut cx), wide, "{what}");
+            }
+        }
+    }
+
+    /// What closes it with the keyboard is what opened it.
+    #[gpui_kit::test]
+    fn the_shortcut_closes_the_tool_it_opened_over_the_panes(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _folder) = with_files(true, cx);
+        at(700., &workspace, &mut cx);
+        for expected in [Shown::Over, Shown::No, Shown::Over] {
+            act(&workspace, &mut cx, |ws, window, cx| {
+                ws.request_sidebar(window, cx)
+            });
+            assert_eq!(at(700., &workspace, &mut cx), expected);
+            assert!(saved(&workspace, &mut cx));
+        }
     }
 }
 
