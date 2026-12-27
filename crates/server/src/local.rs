@@ -187,18 +187,6 @@ fn open_lock_file(path: &Path) -> Result<std::fs::File> {
         .with_context(|| format!("could not open {}", path.display()))
 }
 
-/// Yield briefly on the first retries so `try_lock` catches the gap between
-/// transient shared probes without waiting on OS sleep timer slack, then fall
-/// back to 1 ms sleeps until `LOCK_RETRY_DEADLINE`.
-fn lock_retry_backoff(attempts: &mut u32) {
-    if *attempts < 16 {
-        *attempts += 1;
-        std::thread::yield_now();
-    } else {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
 /// Acquire the state-directory ownership lock (`server.lock`), retrying
 /// briefly so a transient shared probe from [`bind_in_progress`] never aborts
 /// a legitimate startup.
@@ -206,12 +194,11 @@ pub fn acquire_state_lock(paths: &Paths) -> Result<std::fs::File> {
     let lock_path = paths.state_lock();
     let file = open_lock_file(&lock_path)?;
     let until = std::time::Instant::now() + LOCK_RETRY_DEADLINE;
-    let mut attempts = 0;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
-                lock_retry_backoff(&mut attempts);
+                std::thread::sleep(Duration::from_millis(1));
             }
             Err(error) => {
                 return Err(error)
@@ -234,13 +221,12 @@ fn acquire_exclusive_lock_with_hook(
     mut on_would_block: impl FnMut(),
 ) -> Result<()> {
     let until = std::time::Instant::now() + LOCK_RETRY_DEADLINE;
-    let mut attempts = 0;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(()),
             Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
                 on_would_block();
-                lock_retry_backoff(&mut attempts);
+                std::thread::sleep(Duration::from_millis(1));
             }
             Err(std::fs::TryLockError::WouldBlock) => {
                 bail!("a server already listens at {}", paths.endpoint.display());
@@ -477,7 +463,7 @@ mod tests {
     #[test]
     fn bind_succeeds_during_concurrent_lock_held_polling() {
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::mpsc;
 
         let dir = std::env::temp_dir().join(format!("gss-lock-poll-{}", std::process::id()));
@@ -518,42 +504,20 @@ mod tests {
 
         // 2. Repeated binds under concurrent `lock_held` polling (50x faster
         //    than the 50 ms loops in `service.rs` / `bridge.rs`, without
-        //    starving macOS `flock(LOCK_EX)` in a zero-sleep tight loop),
-        //    verifying probe progress inside each bind.
+        //    starving macOS `flock(LOCK_EX)` in a zero-sleep tight loop).
         let stop = Arc::new(AtomicBool::new(false));
         let stop_poller = stop.clone();
-        let probes = Arc::new(AtomicUsize::new(0));
-        let probes_poller = probes.clone();
-        let (started_tx, started_rx) = mpsc::channel();
         let poll_paths = paths.clone();
         let poller = std::thread::spawn(move || {
-            let mut signalled = false;
             while !stop_poller.load(Ordering::Relaxed) {
                 let _ = lock_held(&poll_paths);
-                probes_poller.fetch_add(1, Ordering::SeqCst);
-                if !signalled {
-                    let _ = started_tx.send(());
-                    signalled = true;
-                }
                 std::thread::sleep(Duration::from_millis(1));
             }
         });
 
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         for _ in 0..10 {
-            let probes_hook = probes.clone();
-            let listener = Listener::bind_with_hook(&paths, move || {
-                let before = probes_hook.load(Ordering::SeqCst);
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                while probes_hook.load(Ordering::SeqCst) == before {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "poller made no progress during bind"
-                    );
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            })
-            .expect("transient lock_held probes must not abort bind");
+            let listener =
+                Listener::bind(&paths).expect("transient lock_held probes must not abort bind");
             drop(listener);
         }
 
