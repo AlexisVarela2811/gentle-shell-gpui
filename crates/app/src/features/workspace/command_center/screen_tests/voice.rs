@@ -3,6 +3,7 @@
 
 use gpui_kit::component::WindowExt as _;
 
+use super::attaching::{UNREAD, images};
 use super::traffic::FAR;
 use super::*;
 use crate::features::session::ToggleVoice;
@@ -516,6 +517,30 @@ fn a_session_goes_on_dictating_behind(cx: &mut TestAppContext) {
     assert_eq!(home.composer(ONE), "hello");
     home.at_tab(11);
     assert!(home.shows("voice-recording-pulse"));
+}
+
+/// The text is whole while an image pasted since is still being read: nothing
+/// goes without it, and both stay to be sent.
+#[gpui::test]
+fn a_dictated_message_does_not_go_without_what_is_being_read(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, true);
+    home.target("command-center-target-0");
+    home.records(ONE, 3);
+    home.keys("enter");
+    home.takes_voice(ONE, "voice_stop");
+    let agent = home.agents[ONE].clone();
+    home.pastes_image_and(1, |window, cx| {
+        let whole = Incoming::Ui(final_event(4, "Hello world."));
+        agent.update(cx, |agent, cx| agent.handle_batch([whole], window, cx));
+    });
+    assert!(home.sent(ONE, 0).is_empty());
+    home.says(UNREAD);
+    let message = home.message();
+    assert!(message.contains("Hello world."), "{message}");
+    assert!(message.contains("[Image #1]"), "{message}");
+    home.keys("enter");
+    assert_eq!(images(&home.prompts(ONE, 1)[0]), ["#1"]);
 }
 
 /// Without the model, the same card as in a session asks before anything is

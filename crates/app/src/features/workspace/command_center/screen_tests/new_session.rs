@@ -107,7 +107,7 @@ fn the_keyboard_starts_a_new_session(cx: &mut TestAppContext) {
     home.types("fix");
     let label = nodes(NEW, &mut home.cx)[0]["aria"]["label"].clone();
     assert_eq!(label, "New session");
-    home.keys("tab tab tab enter");
+    home.keys("tab tab tab tab enter");
     home.redraw();
     assert!(home.shows(IN_B));
     home.keys("down down enter");

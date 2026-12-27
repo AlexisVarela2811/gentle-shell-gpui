@@ -61,7 +61,9 @@ The app opens here, unless you open it with a folder or a message. ⌘⇧H (Ctrl
 
 You can dictate in the Command center as in a session: the microphone button next to **Send**, or Ctrl+Shift+Space while you write. It uses the voice of a session that runs on this computer, the chosen one when it does; never one on another machine, and it starts none. With no such session the button is off and its tooltip says why. What you dictate goes to the Command center's input, whichever session you choose meanwhile, and is sent only if you press Enter: pressed while it records, it stops and sends the text, once it is ready, to who was chosen then. If that was a new session in a workspace or on a machine that is gone by then, the text stays in the input and the screen says why. Esc discards the recording. Leaving the Command center stops it and keeps the text in the input.
 
-What you write in the Command center and don't send is still there after closing and opening the app, for the same session or new session, also a message its agent refused. It is sent only when you send it, and until then no agent starts. A session on another machine waits for that machine to be connected; if its session closed, the text stays and goes to nobody until you choose somebody else.
+You can attach files, images and long pastes as in a session: with the button next to **Send**, by pasting, or by dropping them anywhere on the screen. They go with your message to whoever you choose, and a message can be only that. If they can't go, the screen says why and keeps them with your text: a model that takes no images, an answer to a question, which is only text (a long paste goes whole), or a file for a session on another machine, where only images go for now. A message sent while something attached is still being read doesn't go either: send it again.
+
+What you write in the Command center and don't send is still there after closing and opening the app, with what you attached, for the same session or new session, also a message its agent refused. It is sent only when you send it, and until then no agent starts. A session on another machine waits for that machine to be connected; if its session closed, the text stays and goes to nobody until you choose somebody else.
 
 **Who needs you.** The sessions that ask something are numbered, the oldest question first, and the ones that failed come under them with the reason. Press a number to open its question.
 
@@ -103,7 +105,7 @@ When an agent writes to another one, a light goes between them and a note says w
 - Agents on Windows can write to the ones on another machine, but can't be written to yet.
 - The switch that lets the agents of two machines write to each other was tried with simulated machines, not on two real ones yet.
 - A message with several large screenshots to a session on another machine can be lost without notice ([#1730](https://github.com/Gentleman-Programming/gentle-shell-gpui/issues/1730)). Send them in separate messages.
-- Text you have not sent is kept in `workspaces.json`, in the app's data folder, without encryption.
+- Text you have not sent is kept in `workspaces.json`, in the app's data folder, without encryption. So are its images, in the `command-center` folder next to it, which only your user can read, until you send or remove them. One the app couldn't read again, couldn't delete before it closed, or that a crash left behind, stays there. An attached file isn't copied: only where it is.
 - With the window under about 1000 px wide, choosing another session moves the map.
 - On the phone, if you choose another session while an answer with several options is being sent, it can stop halfway. The question stays open and you can finish it.
 - On the phone, an image attached in a conversation and not sent is lost when you leave that conversation. The text stays.

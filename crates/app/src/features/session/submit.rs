@@ -6,14 +6,15 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use gpui_kit::component::input::{
-    BufferPoint, DisplayPoint, InlineToken, InputContent, Position, RopeExt as _,
-};
+use gpui_kit::component::input::{BufferPoint, DisplayPoint, InlineToken, Position, RopeExt as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 use serde_json::json;
 
+use super::attach::{self, Beside, Tile, chip};
 use super::attachments::Kind;
+use super::command_center::Refused;
+use super::message::{Attached, Message};
 use super::{SessionEvent, SessionView, attachments, builtins};
 use crate::shared::language;
 use gentle_core::commands::PiBuiltin;
@@ -314,14 +315,49 @@ impl SessionView {
         }
     }
 
-    /// [`Self::run_text`], telling what became of it
-    /// ([`SessionEvent::Settled`]): at once when nothing went to the agent.
-    pub(super) fn run_from_outside(&mut self, text: String, cx: &mut Context<Self>) {
-        self.from_outside = true;
-        self.run_text(text.clone(), cx);
-        if std::mem::take(&mut self.from_outside) {
+    /// Why this session can't take what goes with `message`, as far as is known
+    /// without the disk: what [`Self::submit`] refuses, and a file it couldn't
+    /// name to its agent.
+    pub(super) fn unfit(&self, message: &Message, cx: &App) -> Option<String> {
+        let Attached { images, files, .. } = &message.attached;
+        if message.text.starts_with('!') {
+            let carries = !images.is_empty() || !files.is_empty();
+            return carries.then(|| language::text(cx, SHELL_ATTACHMENTS));
+        }
+        if !images.is_empty()
+            && let Some(model) = self.no_image_model()
+        {
+            return Some(image_warning(model, &language::text(cx, IMAGES_REFUSED)));
+        }
+        let unprintable = files.iter().filter_map(|file| {
+            attachments::unprintable(&file.path, &self.cwd, self.runs_on.as_ref())
+        });
+        attachments::rejection_warning(&unprintable.collect::<Vec<_>>())
+    }
+
+    /// Send `message` as [`Self::send`] does the composer's, telling what
+    /// became of it ([`SessionEvent::Settled`]): at once when nothing went to
+    /// the agent.
+    pub(super) fn run_from_outside(&mut self, message: Message, cx: &mut Context<Self>) {
+        self.from_outside = Some(message.id);
+        let text = message.words();
+        // Told apart as written: a paste that starts with `!` or `/` is no
+        // command.
+        let shell = message.text.trim_start().starts_with('!');
+        let Attached {
+            images,
+            files,
+            pasted,
+        } = message.attached;
+        if shell || (images.is_empty() && files.is_empty() && pasted.is_empty()) {
+            self.run_text(text, cx);
+        } else {
+            self.send_prompt_with(self.prompt_message(&text, &files), images, cx);
+            cx.notify();
+        }
+        if let Some(message) = self.from_outside.take() {
             cx.emit(SessionEvent::Settled {
-                text,
+                message,
                 refused: None,
             });
         }
@@ -329,11 +365,10 @@ impl SessionView {
 
     /// `command` is what follows the first `!`.
     fn run_shell(&mut self, command: &str, cx: &mut Context<Self>) {
-        let typed = command;
-        let Some((command, exclude)) = shell_command(typed) else {
+        let Some((command, exclude)) = shell_command(command) else {
             return;
         };
-        let outside = std::mem::take(&mut self.from_outside).then(|| format!("!{typed}"));
+        let outside = self.from_outside.take();
         let command = command.to_string();
         let index = self.live_transcript().start_shell(command.clone());
         self.active_shell = Some(index);
@@ -341,9 +376,9 @@ impl SessionView {
             json!({"type": "bash", "command": command, "excludeFromContext": exclude}),
             cx,
             move |this, result, cx| {
-                if let Some(text) = outside {
-                    let refused = this.refusal(&result);
-                    cx.emit(SessionEvent::Settled { text, refused });
+                if let Some(message) = outside {
+                    let refused = this.refusal(&result).map(Refused::Agent);
+                    cx.emit(SessionEvent::Settled { message, refused });
                 }
                 this.active_shell = None;
                 match result {
@@ -561,42 +596,28 @@ impl SessionView {
             .update(cx, |state, cx| state.focus(window, cx));
     }
 
-    /// Attach what was dropped, pasted or picked and warn about the rest:
-    /// images wait as numbered thumbnails, files as cards, both in the strip
-    /// above the composer. Each new image also types its `[Image #N]` token
-    /// at the cursor (N its place in the strip), shown as a chip; files type
-    /// nothing. A file or image already waiting is not attached twice (one
-    /// card, one token either way).
+    /// The composer and what waits beside its text.
+    fn beside(&mut self) -> Beside<'_> {
+        Beside {
+            input: &self.composer,
+            images: &mut self.attachments,
+            files: &mut self.files,
+            pasted: &mut self.pasted,
+        }
+    }
+
+    /// Attach what was dropped, pasted or picked ([`Beside::attach`]) and warn
+    /// about the rest.
     pub(super) fn attach(
         &mut self,
         loaded: Vec<Result<attachments::Loaded, attachments::Rejection>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut rejected = Vec::new();
-        for result in loaded {
-            match result {
-                Ok(attachments::Loaded::Image(image)) => {
-                    // The same bytes (a screenshot pasted twice, a file
-                    // dropped twice) are the same image.
-                    if !self.attachments.iter().any(|a| a.key == image.key) {
-                        self.attachments.push(image);
-                        self.type_token(Kind::Image, self.attachments.len(), window, cx);
-                    }
-                }
-                Ok(attachments::Loaded::File(file)) => {
-                    // One file is one tile, however its path is spelled (a
-                    // symlink, a `./` in it): the canonical path decides.
-                    if !self.files.iter().any(|f| f.canonical == file.canonical) {
-                        self.files.push(file);
-                    }
-                }
-                Err(rejection) => rejected.push(rejection),
-            }
-        }
+        let refused = self.beside().attach(loaded, window, cx);
         self.composer
             .update(cx, |state, cx| state.focus(window, cx));
-        if let Some(message) = attachments::rejection_warning(&rejected) {
+        if let Some(message) = refused {
             self.warn(message, window, cx);
         }
         cx.notify();
@@ -617,91 +638,48 @@ impl SessionView {
         // the prompt names them as the tab's backend reads them.
         let cwd = self.cwd.clone();
         let backend = self.runs_on.clone();
-        self.attach_off_thread(
+        attach::read(
             move || {
                 paths
                     .iter()
                     .map(|path| attachments::load_path(path, &cwd, backend.as_ref()))
                     .collect()
             },
+            Self::attach,
             window,
             cx,
         );
     }
 
-    /// Run `load` on the background executor, then attach what it read.
-    fn attach_off_thread(
-        &mut self,
-        load: impl FnOnce() -> Vec<Result<attachments::Loaded, attachments::Rejection>> + Send + 'static,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let loading = cx.background_executor().spawn(async move { load() });
-        cx.spawn_in(window, async move |this, cx| {
-            let loaded = loading.await;
-            let _ = this.update_in(cx, |this, window, cx| this.attach(loaded, window, cx));
-        })
-        .detach();
-    }
-
     /// The composer's paste hook: clipboard images and copied files become
     /// attachments (a copied folder is refused, as when dropped), and so does
-    /// long text ([`Self::paste_text`]); anything else pastes as text.
+    /// long text ([`Beside::paste_text`]); anything else pastes as text.
     pub(super) fn paste_clipboard(
         &mut self,
         item: &ClipboardItem,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let mut images = Vec::new();
-        let mut paths = Vec::new();
-        for entry in item.entries() {
-            match entry {
-                ClipboardEntry::Image(image) => images.push(image.bytes.clone()),
-                ClipboardEntry::ExternalPaths(external) => {
-                    paths.extend(external.paths().iter().cloned())
-                }
-                _ => {}
-            }
-        }
-        if images.is_empty() && paths.is_empty() {
+        let Some((images, paths)) = attach::copied(item) else {
             return item
                 .text()
                 .is_some_and(|text| self.paste_text(text, window, cx));
-        }
+        };
         if !images.is_empty() {
-            // Off the UI thread: a BMP or TIFF screenshot is re-encoded first.
-            let pasted = language::text(cx, "session.attachments.pasted_image");
-            self.attach_off_thread(
-                move || {
-                    images
-                        .into_iter()
-                        .map(|bytes| {
-                            attachments::Attachment::from_bytes(&pasted, bytes)
-                                .map(attachments::Loaded::Image)
-                        })
-                        .collect()
-                },
-                window,
-                cx,
-            );
+            attach::read_copied(images, Self::attach, window, cx);
         }
         self.attach_paths(paths, window, cx);
         true
     }
 
-    /// Keep a long paste ([`attachments::is_long_paste`]) as an attachment,
-    /// its `[Pasted text #N]` token at the cursor shown as a chip (a file
-    /// icon and `#N`, see the composer's token renderer);
-    /// false: it's short, paste it as text.
     fn paste_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !attachments::is_long_paste(&text) {
-            return false;
+        let kept = self.beside().paste_text(text, window, cx);
+        if kept {
+            self.composer
+                .update(cx, |state, cx| state.focus(window, cx));
+            cx.notify();
         }
-        self.pasted.push(attachments::PastedText::new(text));
-        self.type_token(Kind::Pasted, self.pasted.len(), window, cx);
-        cx.notify();
-        true
+        kept
     }
 
     /// Commit the finished decode into the draft: over the provisional
@@ -778,62 +756,14 @@ impl SessionView {
         }
     }
 
-    /// Type attachment `n`'s token of `kind` at the cursor as its chip,
-    /// spaced from the word before it and followed by a space.
-    fn type_token(&mut self, kind: Kind, n: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.composer.update(cx, |state, cx| {
-            let value = state.value();
-            let before = value[..state.cursor().min(value.len())].chars().next_back();
-            if attachments::needs_lead(before) {
-                state.replace(" ", window, cx);
-            }
-            if state.replace_with_token(chip(kind, n), window, cx).is_err() {
-                // Mid-composition the chip can't go in; the token still works.
-                state.replace(attachments::token(kind, n), window, cx);
-            }
-            state.insert(" ", window, cx);
-            state.focus(window, cx);
-        });
-    }
-
     /// The 📎 button: pick files or images.
     pub(super) fn pick_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let prompt = language::text(cx, "session.submit.attach_prompt");
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some(prompt.into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            let _ = this.update_in(cx, |this, window, cx| this.attach_paths(paths, window, cx));
-        })
-        .detach();
-    }
-
-    /// Drop image `index` (0-based) and its token; later ones shift down.
-    pub(super) fn remove_attachment(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if index >= self.attachments.len() {
-            return;
-        }
-        self.attachments.remove(index);
-        self.remove_token(Kind::Image, index + 1, window, cx);
+        attach::pick(Self::attach_paths, window, cx);
     }
 
     /// Drop file `index` (0-based) from the strip; the text stays as typed.
     pub(super) fn remove_file(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index >= self.files.len() {
-            return;
-        }
-        self.files.remove(index);
+        self.beside().remove(Tile::File(index), cx);
         cx.notify();
     }
 
@@ -844,49 +774,32 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if index >= self.pasted.len() {
-            return;
+        self.remove_with_token(Tile::Pasted(index), window, cx);
+    }
+
+    /// Drop what a tile of the strip shows.
+    pub(super) fn remove_tile(&mut self, tile: Tile, window: &mut Window, cx: &mut Context<Self>) {
+        match tile {
+            Tile::File(index) => self.remove_file(index, cx),
+            Tile::Pasted(index) => self.remove_pasted(index, window, cx),
+            Tile::Image(_) => self.remove_with_token(tile, window, cx),
         }
-        self.pasted.remove(index);
-        self.remove_token(Kind::Pasted, index + 1, window, cx);
     }
 
-    /// Take token `n` of `kind` out of the text, its attachment already
-    /// dropped; later tokens of that kind shift down.
-    fn remove_token(&mut self, kind: Kind, n: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let text = attachments::remove_token(&self.composer.read(cx).value(), kind, n);
-        let end = text.len();
-        self.set_composer_text(text, end, window, cx);
-        cx.notify();
+    fn remove_with_token(&mut self, tile: Tile, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.beside().remove(tile, cx) {
+            let end = text.len();
+            self.set_composer_text(text, end, window, cx);
+            cx.notify();
+        }
     }
 
-    /// After an edit: drop the pastes and images whose token left the text
-    /// (deleted, cut, typed over) and renumber the rest, as removing their
-    /// cards would.
+    /// After an edit: what lost its token goes ([`Beside::sync`]).
     pub(super) fn sync_tokens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pasted.is_empty() && self.attachments.is_empty() {
-            return;
+        if let Some((text, cursor)) = self.beside().sync(cx) {
+            self.set_composer_text(text, cursor, window, cx);
+            cx.notify();
         }
-        let (mut text, cursor) = {
-            let state = self.composer.read(cx);
-            let text = state.value().to_string();
-            let cursor = state.cursor().min(text.len());
-            (text, cursor)
-        };
-        let pasted = attachments::present(&text, Kind::Pasted, self.pasted.len());
-        let images = attachments::present(&text, Kind::Image, self.attachments.len());
-        if pasted.len() == self.pasted.len() && images.len() == self.attachments.len() {
-            return;
-        }
-        retain_numbered(&mut self.pasted, &pasted);
-        retain_numbered(&mut self.attachments, &images);
-        let mut before = text[..cursor].to_string();
-        for (kind, kept) in [(Kind::Pasted, &pasted), (Kind::Image, &images)] {
-            before = attachments::renumber(&before, kind, kept);
-            text = attachments::renumber(&text, kind, kept);
-        }
-        self.set_composer_text(text, before.len(), window, cx);
-        cx.notify();
     }
 
     /// Put `text` in the composer with the pastes' and images' tokens as
@@ -900,28 +813,12 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let position = position_at(&text, cursor);
         // A skill's reference keeps its marking through a rebuild (a paste
         // card removed, a prompt recalled): the command is still the one the
         // prompt invokes.
         let references = self.skill_references(&text);
-        let mut content = InputContent::new(text.clone());
-        for (kind, count) in [
-            (Kind::Pasted, self.pasted.len()),
-            (Kind::Image, self.attachments.len()),
-        ] {
-            for (range, n) in attachments::find_tokens(&text, kind) {
-                if (1..=count).contains(&n) {
-                    content = content
-                        .clone()
-                        .with_token(range, chip(kind, n))
-                        .unwrap_or(content);
-                }
-            }
-        }
-        for (range, token) in references {
-            content = content.clone().with_token(range, token).unwrap_or(content);
-        }
+        let position = position_at(&text, cursor);
+        let content = self.beside().content(&text, references);
         self.composer.update(cx, |state, cx| {
             state.set_value(content, window, cx);
             state.set_cursor_position(position, window, cx);
@@ -1133,31 +1030,6 @@ fn after_check(
         return AfterCheck::Abort;
     }
     AfterCheck::Send
-}
-
-/// Keep the items of `items` whose 1-based number is in `kept` (ascending).
-fn retain_numbered<T>(items: &mut Vec<T>, kept: &[usize]) {
-    let mut number = 0;
-    items.retain(|_| {
-        number += 1;
-        kept.binary_search(&number).is_ok()
-    });
-}
-
-/// The id of the inline token over an image's `[Image #N]`, so the composer
-/// draws it with an image icon instead of a paste's file icon.
-pub(super) const IMAGE_TOKEN_ID: &str = "image";
-
-/// The chip attachment `n` of `kind` shows as in the composer over its token:
-/// `#N`, after the renderer's icon (a file for a paste, a picture for an
-/// image). The icon is not an emoji in the label: gpui-kit's tokens draw
-/// stray glyphs after an emoji label.
-fn chip(kind: Kind, n: usize) -> InlineToken {
-    let id = match kind {
-        Kind::Pasted => "pasted-text",
-        Kind::Image => IMAGE_TOKEN_ID,
-    };
-    InlineToken::new(id, attachments::token(kind, n)).with_label(format!("#{n}"))
 }
 
 /// The id of the inline token marking a skill the prompt invokes, so the

@@ -225,6 +225,45 @@ fn only_the_refused_one_comes_back_and_the_draft_stays(cx: &mut TestAppContext) 
     assert_eq!(home.tabs(), 4);
 }
 
+/// A refusal takes from the map only the message it is of, not another one with
+/// the same words that arrived: before it, or right after.
+#[gpui::test]
+fn a_refusal_takes_no_other_message_from_the_map(cx: &mut TestAppContext) {
+    use base64::Engine as _;
+    let mut home = Home::new(cx);
+    home.answering(ONE, "nothing at all");
+    home.target("command-center-target-0");
+    home.types("go on");
+    home.keys("enter");
+    home.settles();
+    home.redraw();
+    assert!(home.shows("command-center-latest"));
+    home.types("go on");
+    home.attaches("notes.txt");
+    std::fs::remove_file(home.dir.0.join("notes.txt")).unwrap();
+    home.keys("enter");
+    home.comes_to_say("notes.txt is no longer there");
+    assert!(home.shows("command-center-latest"), "the first one arrived");
+
+    let mut home = Home::new(cx);
+    let first = base64::engine::general_purpose::STANDARD.encode(super::attaching::png(1));
+    home.answering(ONE, &first);
+    home.holds(ONE, true);
+    home.target("command-center-target-0");
+    for n in [1, 2] {
+        home.pastes_image(n);
+        home.keys("enter");
+    }
+    home.holds(ONE, false);
+    home.comes_to_say(TOLD);
+    home.settles();
+    home.redraw();
+    assert!(
+        home.shows("command-center-latest"),
+        "the second one arrived"
+    );
+}
+
 /// Its session closed since: put back, it is still for that one, and sent it
 /// goes to nobody, not to the one that was chosen.
 #[gpui::test]

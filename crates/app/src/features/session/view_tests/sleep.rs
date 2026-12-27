@@ -878,7 +878,7 @@ fn a_message_waits_for_a_followed_sessions_snapshot(cx: &mut TestAppContext) {
         view.update_in(cx, |view, window, cx| {
             let sent = view.send_message(text, window, cx);
             assert_eq!(sent, Ok(Taken::OnceUp));
-            assert_eq!(view.backend.pending_prompt.as_deref(), Some(text));
+            assert_eq!(view.waiting_text(), Some(text));
         });
         attachment(&view, cx).deliver(&wire::snapshot(
             SESSION,

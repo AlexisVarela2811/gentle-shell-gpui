@@ -14,11 +14,12 @@ use pi_rpc::PiProcess;
 
 use pi_rpc::desktop_rpc::DesktopMethod;
 
-use super::SessionView;
+use super::command_center::Refused;
 use super::state::desktop::permission::Report;
 use super::state::{BackendStatus, Link, Preload, Preloaded, Provisional};
 use super::view;
 use super::{ReadFailure, ReadOutcome, ReadRequest, ReadSupport};
+use super::{SessionEvent, SessionView, attachments};
 use crate::shared::language;
 use gentle_core::remote_machines::{ServerTrouble, local_agent_error};
 use gentle_core::transcript::{NoticeLevel, Transcript};
@@ -174,8 +175,13 @@ impl SessionView {
         }
     }
 
-    /// Restart the backend in another folder; the conversation starts fresh.
+    /// Restart the backend in another folder; the conversation starts fresh,
+    /// and a message that waited for the old one comes back. A tab that follows
+    /// another machine's session goes on with it.
     pub fn change_cwd(&mut self, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remote.is_none() {
+            self.give_back_moved(cx);
+        }
         self.paths = std::sync::Arc::new(super::view::PathLookup::new(cwd.clone()));
         self.cwd = cwd;
         // A conversation still waiting to be resumed belongs to the old folder.
@@ -757,21 +763,95 @@ impl SessionView {
         }
         self.sync_genui_mode(cx);
         self.refresh_state(cx);
-        self.run_pending_actions(cx);
+        let waiting = self.backend.pending_prompt.as_ref();
+        if waiting.is_some_and(|message| !message.attached.images.is_empty()) {
+            // The state asked for says whether its model takes them, and then
+            // the message goes.
+            self.open_pending_session(cx);
+        } else {
+            self.run_pending_actions(cx);
+        }
     }
 
-    pub(super) fn run_pending_actions(&mut self, cx: &mut Context<Self>) {
+    fn open_pending_session(&mut self, cx: &mut Context<Self>) {
         // Kept until the switch lands, so the window saves this
         // path rather than the blank session it replaces.
         if let Some(path) = self.backend.pending_session.clone() {
             self.open_session(path, cx);
         }
+    }
+
+    pub(super) fn run_pending_actions(&mut self, cx: &mut Context<Self>) {
+        self.open_pending_session(cx);
         self.run_pending_prompt(cx);
     }
 
+    /// Send the message that waits, now that its agent can get it. Its files
+    /// are looked for first, off the UI thread, and it goes on waiting. So does
+    /// one with images while a session is resumed: its model decides, and its
+    /// state, asked for then, comes here again.
     pub(super) fn run_pending_prompt(&mut self, cx: &mut Context<Self>) {
-        if let Some(prompt) = self.backend.pending_prompt.take() {
-            self.run_from_outside(prompt, cx);
+        let Some(message) = &self.backend.pending_prompt else {
+            return;
+        };
+        if !message.attached.images.is_empty() && self.backend.pending_session.is_some() {
+            return;
+        }
+        let (id, files) = (message.id, message.attached.files.clone());
+        if files.is_empty() {
+            self.deliver(id, None, cx);
+            return;
+        }
+        let check = cx
+            .background_executor()
+            .spawn(async move { attachments::missing_files(&files, |path| path.is_file()) });
+        cx.spawn(async move |this, cx| {
+            let gone = check.await;
+            let _ = this.update(cx, |this, cx| {
+                // Lost meanwhile, it goes once it is back.
+                let lost = this.awaiting_workspace_snapshot || this.reconnecting;
+                if this.stopped() {
+                    let why = language::text(cx, "command_center.refused.stopped");
+                    this.deliver(id, Some(why), cx);
+                } else if this.link().is_some() && !lost {
+                    this.deliver(id, gone, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Send the message `id`, if it is still the one that waits. It goes back
+    /// when `not` says why it can't, when the tab went on to another
+    /// conversation than the one it is for, and when it is unfit for the agent
+    /// now that it is known. While an edit of a queued message waits it stays:
+    /// it goes behind those queued again, once the edit ends. While the turn is
+    /// being stopped too: the stop would take it along.
+    pub(super) fn deliver(&mut self, id: u64, not: Option<String>, cx: &mut Context<Self>) {
+        if not.is_none() && (self.edit_waiting() || self.live.stopping.is_some()) {
+            return;
+        }
+        let moved = self.conversation() != self.backend.prompt_for;
+        let waiting = &mut self.backend.pending_prompt;
+        let Some(message) = waiting.take_if(|message| message.id == id) else {
+            return;
+        };
+        let moved = moved.then(|| language::text(cx, "command_center.moved"));
+        match not.or(moved).or_else(|| self.unfit(&message, cx)) {
+            Some(why) => cx.emit(SessionEvent::Settled {
+                message: id,
+                refused: Some(Refused::Unfit(why)),
+            }),
+            None => self.run_from_outside(message, cx),
+        }
+        cx.notify();
+    }
+
+    /// Give back the message that waits: its conversation isn't the tab's now.
+    pub(super) fn give_back_moved(&mut self, cx: &mut Context<Self>) {
+        if let Some(message) = &self.backend.pending_prompt {
+            let (id, why) = (message.id, language::text(cx, "command_center.moved"));
+            self.deliver(id, Some(why), cx);
         }
     }
 
@@ -980,6 +1060,14 @@ impl SessionView {
         let answer = pi_rpc::UiAnswer::Value(String::new());
         self.link()
             .is_some_and(|link| link.respond_ui(mark, answer).is_ok())
+    }
+
+    /// Its model is `name`, which takes no images.
+    #[cfg(all(test, unix))]
+    pub(crate) fn takes_no_images(&mut self, name: &str) {
+        let model =
+            serde_json::json!({"provider": "p", "id": name, "name": name, "input": ["text"]});
+        self.models.current = super::state::ModelInfo::parse(&model);
     }
 }
 

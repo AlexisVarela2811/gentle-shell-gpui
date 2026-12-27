@@ -18,7 +18,8 @@ use gentle_core::transcript::{NoticeLevel, Transcript};
 
 mod agents;
 mod agents_dock;
-mod attachments;
+pub(crate) mod attach;
+pub(crate) mod attachments;
 pub(crate) mod builtins;
 pub mod chat_width;
 pub(crate) mod command_center;
@@ -36,6 +37,7 @@ pub(crate) struct InertTestBackend(pub std::rc::Rc<std::cell::Cell<usize>>);
 #[cfg(test)]
 impl Global for InertTestBackend {}
 
+pub(crate) mod message;
 mod reads;
 mod rpc;
 mod sleep;
@@ -45,6 +47,7 @@ pub mod thinking_view;
 pub mod todo_style;
 mod view;
 pub(crate) mod voice;
+pub(crate) use view::attach as attach_view;
 pub use view::todo_styles::{TodoBrief, tab_ring};
 pub(crate) use view::{prose, voice_confirm_card};
 #[cfg(test)]
@@ -105,13 +108,13 @@ pub enum SessionEvent {
     /// It wrote to one of its helpers or to another session, or got something
     /// from them, now: nothing its history has says it.
     Wrote(gentle_core::command_center::Letter),
-    /// It is done with the message `text` that the Command center gave it
-    /// ([`SessionView::send_message`]). `refused` is why its agent didn't take
-    /// it; none when it did, when it was no message for the agent, and when
-    /// the agent or its connection went before it answered.
+    /// It is done with the `message` that the Command center gave it, by its
+    /// id ([`SessionView::send_message`]). `refused` is why it didn't go;
+    /// none when it did, when it was no message for the agent, and when the
+    /// agent or its connection went before it answered.
     Settled {
-        text: String,
-        refused: Option<String>,
+        message: u64,
+        refused: Option<command_center::Refused>,
     },
     /// What came of the voice the Command center borrowed
     /// ([`SessionView::lend_voice`]).
@@ -272,8 +275,8 @@ pub struct SessionView {
     /// and conversation in its first attachment snapshot.
     awaiting_workspace_snapshot: bool,
     /// What runs now came from outside the composer
-    /// ([`Self::run_from_outside`]), until it goes to the agent.
-    from_outside: bool,
+    /// ([`Self::run_from_outside`]), until it goes to the agent: its id.
+    from_outside: Option<u64>,
     /// The session of this machine's server the tab's agent runs in, once
     /// it does: a restart starts it again there, under the same id.
     served: Option<String>,
@@ -644,7 +647,7 @@ impl SessionView {
             wake_attempt: 0,
             wake_asked: false,
             awaiting_workspace_snapshot: false,
-            from_outside: false,
+            from_outside: None,
             served: None,
             attach_served: false,
             served_file: None,

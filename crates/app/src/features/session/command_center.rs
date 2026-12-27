@@ -18,6 +18,7 @@ use pi_rpc::remote::relay::{Question, SessionInfo};
 use serde_json::Value;
 
 use super::events::{content_text, tool_output};
+use super::message::Message;
 use super::state::{BackendStatus, Preload};
 use super::submit::shell_command;
 pub(crate) use super::view::{checkbox_box, checkbox_option};
@@ -250,7 +251,7 @@ pub(crate) enum Taken {
 }
 
 /// Why a session didn't take a message: nothing was sent or kept.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NotTaken {
     /// It says nothing: blank, or a `!` with no command.
     Empty,
@@ -262,6 +263,17 @@ pub(crate) enum NotTaken {
     Away,
     /// Its agent stopped or couldn't start.
     Stopped,
+    /// What goes with it can't go to this session, and why.
+    Unfit(String),
+}
+
+/// Why a message a session took didn't go after all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// What its agent said.
+    Agent(String),
+    /// What goes with it can't, as [`NotTaken::Unfit`] says.
+    Unfit(String),
 }
 
 /// What the tab holds of its session's conversation.
@@ -570,8 +582,14 @@ impl SessionView {
         self.backend.pending_prompt.is_some()
     }
 
+    #[cfg(test)]
+    pub(super) fn waiting_text(&self) -> Option<&str> {
+        let waiting = self.backend.pending_prompt.as_ref();
+        waiting.map(|message| message.text.as_str())
+    }
+
     /// Take back the message that waits for its agent: it gets it no more.
-    pub(crate) fn take_waiting_message(&mut self) -> Option<String> {
+    pub(crate) fn take_waiting_message(&mut self) -> Option<Message> {
         self.backend.pending_prompt.take()
     }
 
@@ -776,19 +794,21 @@ impl SessionView {
         };
     }
 
-    /// Send `text` as typing it in the composer would (a steer while a turn
+    /// Send `message` as typing it in the composer would (a steer while a turn
     /// runs, a `!command`, a native command), leaving the composer as it is.
     /// A session not up yet starts, or attaches again, and gets it then.
-    /// An error says why it can't take it: nothing was sent or kept.
+    /// An error says why it can't take it: nothing was sent or kept. What only
+    /// the disk or its agent can tell comes with [`SessionEvent::Settled`].
     pub(crate) fn send_message(
         &mut self,
-        text: &str,
+        message: impl Into<Message>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Taken, NotTaken> {
-        let text = text.trim();
+        let mut message = message.into();
+        message.text = message.text.trim().to_string();
         let no_command = |command| shell_command(command).is_none();
-        if text.is_empty() || text.strip_prefix('!').is_some_and(no_command) {
+        if message.is_blank() || message.text.strip_prefix('!').is_some_and(no_command) {
             return Err(NotTaken::Empty);
         }
         let switching = self.conversation() != self.conversation_shown();
@@ -797,6 +817,9 @@ impl SessionView {
         }
         if self.backend.pending_prompt.is_some() {
             return Err(NotTaken::OneWaits);
+        }
+        if let Some(why) = self.unfit(&message, cx) {
+            return Err(NotTaken::Unfit(why));
         }
         if self.reconnecting && !self.attach_deferred(false, cx) {
             return Err(NotTaken::Away);
@@ -809,11 +832,12 @@ impl SessionView {
                 | BackendStatus::Exited(_)
                 | BackendStatus::FolderMissing => return Err(NotTaken::Stopped),
             };
+        self.backend.pending_prompt = Some(message);
+        self.backend.prompt_for = self.conversation();
         if !waits {
-            self.run_from_outside(text.to_string(), cx);
+            self.run_pending_prompt(cx);
             return Ok(Taken::Now);
         }
-        self.backend.pending_prompt = Some(text.to_string());
         self.ensure_started(window, cx);
         if matches!(
             self.backend.status,

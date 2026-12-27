@@ -310,8 +310,8 @@ impl CommandCenter {
             self.note = Some(Note::refused(why));
         }
         if let Some(to) = sends {
-            let text = input.read(cx).value().trim().to_string();
-            self.send_to(to, text, window, cx);
+            let message = self.composed(cx);
+            self.send_to(to, message, window, cx);
         }
         if truncated {
             let note = language::text(cx, "session.voice.truncated");

@@ -138,6 +138,8 @@ session/
 ├── agents.rs       # agents panel
 ├── agents_dock.rs  # the docked Agents panel's body: helper list, one helper's activity (`features/agents_dock` draws the frame and follows the shown tab's agent)
 ├── builtins.rs     # command classification and capture of extension output (pure)
+├── attach.rs       # attaching to an input (`Beside`): what waits beside its text and its chips; the composer and the Command center's field both use it
+├── message.rs      # a message with what goes with it (`Message`, `Attached`), told apart by its id
 ├── attachments.rs  # image validation, payload and decode cache; reading a dropped or picked path (the pure rules live in `core`'s `attachments`)
 ├── voice.rs        # dictation actions: toggle, install confirmation, Esc cancel; the slice lives in `state/desktop/voice.rs` over `core`'s `voice` machine
 └── view.rs, view/  # render (see below)
@@ -157,6 +159,7 @@ session/
     ├── transcript_list.rs    # rows, measurements and caches of the virtualized list
     ├── cards.rs              # extension custom message cards
     ├── composer.rs           # composer: context ring, attachments, text and bottom bar
+    ├── attach.rs             # the tiles over an input, its chips and the drop veil, also for the Command center
     ├── activity.rs           # activity line and status chips (jobs, widgets, usage, helpers, limits)
     ├── slash_menu.rs         # `/` command menu and its keyboard handling
     ├── model_picker.rs       # model picker, search and keyboard handling
@@ -172,7 +175,7 @@ session/
 
 Voice dictation is a composer toggle (mic button or `ctrl-shift-space` while the composer is focused): the `state/desktop/voice.rs` slice drives `core`'s pure `voice` machine over the desktop RPC `voice_*` methods and the `voice_update` event, capabilities-gated like supervision. Start/stop answer immediately; the one-shot transcript arrives in an event and inserts through `submit.rs`'s paste path (long text becomes a paste chip), never auto-sent. Esc cancels; the local model install (~670 MB) asks for confirmation first. The Command center borrows the voice of a session on this computer (`command_center/voice.rs`): while lent, that session tells what it hears in `SessionEvent::Dictated` instead of writing it in its composer. The backend side is Gentle Shell's `voice` desktop-rpc domain (`docs/voice.md` in that repo).
 
-The agent tab is one drop target for both a drag from Finder and one from the file tree (`files::FileDrag`): `view.rs` follows the drag (`follow_file_drag`, since GPUI has no drag-leave hook) and veils the tab (`render_drop_veil`) while it lasts, and both payloads go through `submit.rs`'s `attach_paths`, so the rules for folders, duplicates and warnings stay in one place.
+The agent tab is one drop target for both a drag from Finder and one from the file tree (`files::FileDrag`): `view.rs` follows the drag (`follow_file_drag`, since GPUI has no drag-leave hook) and veils the tab (`render_drop_veil`) while it lasts, and both payloads go through `submit.rs`'s `attach_paths`, so the rules for folders, duplicates and warnings stay in one place. The Command center's screen is one too (`command_center/attach.rs`), with the same rules (`session/attach.rs`). What it sends is a `Message`: the session that gets it judges it once its model is known (`SessionView::deliver`), and one it can't take comes back whole in `SessionEvent::Settled`, by its id.
 
 Child modules add their own `impl SessionView` blocks; what another module consumes is marked `pub(super)`, and what `session/mod.rs` uses is marked `pub(in crate::features::session)` or re-exported from `view.rs`. The width constants (`NARROW`, `TINY`), the collapse states and the shared pieces (`clock`, `image_tile`, `number_badge`) stay in `view.rs`.
 

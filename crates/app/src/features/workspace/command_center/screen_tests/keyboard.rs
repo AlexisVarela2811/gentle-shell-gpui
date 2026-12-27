@@ -88,7 +88,7 @@ fn the_keyboard_ends_in_the_field(cx: &mut TestAppContext) {
 
     // Send, with the keyboard on it.
     home.target("command-center-target-1");
-    home.keys("tab tab enter");
+    home.keys("tab tab tab enter");
     assert_eq!(home.sent(TWO, 1), [json!("7 to go")]);
     home.types("and more");
     assert_eq!(home.message(), "and more");

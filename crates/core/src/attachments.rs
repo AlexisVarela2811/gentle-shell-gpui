@@ -570,6 +570,23 @@ pub fn renumber(text: &str, kind: Kind, kept: &[usize]) -> String {
     out
 }
 
+/// `text`, with its `count` attachments of `kind`, after `by` others: their
+/// tokens are numbered from there. Any other number stays as typed.
+pub fn shift(text: &str, kind: Kind, count: usize, by: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (range, number) in find_tokens(text, kind) {
+        out.push_str(&text[last..range.start]);
+        match (1..=count).contains(&number) {
+            true => out.push_str(&token(kind, number + by)),
+            false => out.push_str(&text[range.clone()]),
+        }
+        last = range.end;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 // ── Pasted text ────────────────────────────────────────────────────────────
 
 /// A paste of at least this many lines, or this many characters, is kept
@@ -1293,6 +1310,20 @@ mod tests {
         );
         assert!(present("all gone", Kind::Pasted, 2).is_empty());
         assert!(present("[Pasted text #1]", Kind::Pasted, 0).is_empty());
+    }
+
+    /// Two messages put together keep each attachment with its own token.
+    #[test]
+    fn a_message_put_after_another_is_numbered_after_it() {
+        assert_eq!(
+            shift(
+                "[Image #1] [Image#2] [Image #3] [Pasted text #1]",
+                Kind::Image,
+                2,
+                3
+            ),
+            "[Image #4] [Image #5] [Image #3] [Pasted text #1]"
+        );
     }
 
     /// S4: an image's `[Image #N]` token follows the same rules as a paste's,
