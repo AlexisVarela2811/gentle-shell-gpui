@@ -13,11 +13,12 @@ pub(super) const TOLD: &str = "Its agent didn't take your message, which is stil
 /// Writes down what it reads, as [`Home::back`]'s, and answers each message
 /// and `!command`:
 /// the ones that have what `$1.no` says are refused with `$2`, and while
-/// `$1.hold` is there it answers none. One that says "exit" ends it.
+/// `$1.hold` is there, and the test runs, it answers none. One that says
+/// "exit" ends it.
 const ANSWERS: &str = r#"while IFS= read -r l; do printf '%s\n' "$l" >> "$1"
 case "$l" in *'"type":"prompt"'*|*'"type":"bash"'*) ;; *) continue ;; esac
 id=$(printf '%s' "$l" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-while [ -e "$1.hold" ]; do sleep 0.01; done
+while [ -e "$1.hold" ] && kill -0 $PPID 2>/dev/null; do sleep 0.01; done
 no=$(cat "$1.no" 2>/dev/null || echo 'nothing at all')
 case "$l" in
 *'"message":"exit"'*) exit 3 ;;

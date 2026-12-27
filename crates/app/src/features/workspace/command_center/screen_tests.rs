@@ -139,7 +139,10 @@ impl Home {
             program: "/bin/sh".into(),
             args: vec![
                 "-c".into(),
-                "exec cat >> \"$1\"".into(),
+                // It keeps its stdout open, as an agent does: the app takes
+                // its end for the agent's, and what it was asked until then
+                // fails.
+                "exec cat 3>&1 >> \"$1\"".into(),
                 "sh".into(),
                 self.log(n).to_string_lossy().into_owned(),
             ],
@@ -1253,10 +1256,11 @@ fn with_no_draft_the_panel_follows_the_tab(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_message_during_a_switch_waits_with_the_user(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
+    // It waits only while the test runs, however that ends.
     let script = r#"while IFS= read -r l; do printf '%s\n' "$l" >> "$1"
 raw=$(printf '%s' "$l" | sed -n 's/.*"id":\("\{0,1\}[^",}]*"\{0,1\}\).*/\1/p')
 case "$l" in
-*'"switch_session"'*) while [ ! -e "$1.go" ]; do sleep 0.01; done
+*'"switch_session"'*) while [ ! -e "$1.go" ] && kill -0 $PPID 2>/dev/null; do sleep 0.01; done
 printf '{"type":"response","id":%s,"command":"switch_session","success":true,"data":{"cancelled":false}}\n' "$raw";;
 *'"get_state"'*) printf '{"type":"response","id":%s,"command":"get_state","success":true,"data":{"sessionId":"other","sessionName":"Something else"}}\n' "$raw";;
 esac; done"#;

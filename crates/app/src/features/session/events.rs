@@ -505,7 +505,13 @@ impl SessionView {
             _ => true,
         };
         let pending = self.desktop.session().pending().map(|(_, method)| method);
-        match route_desktop_widget(&decoded, pending) {
+        // Whoever's request is pending, a late first status is the voice's.
+        let route = if self.desktop.voice().answers_late(&decoded) {
+            DesktopRoute::Voice
+        } else {
+            route_desktop_widget(&decoded, pending)
+        };
+        match route {
             DesktopRoute::Permission => {
                 // Capture the intent before the slice consumes it, so a server
                 // `unsupported_method` can still fall back to the legacy

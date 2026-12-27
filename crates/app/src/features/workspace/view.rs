@@ -2086,7 +2086,7 @@ done
         /// It answers `get_state` with `state` and a switch with `switch`
         /// (refused without that file) once `go` is there, or `once` for one
         /// switch, and the switch after that with `then`, if any. It stops waiting when
-        /// the test's folder goes.
+        /// the test's folder goes, or the test itself: a killed one leaves it.
         const BACKEND: &str = r#"PATH=/usr/bin:/bin
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
@@ -2095,7 +2095,7 @@ while IFS= read -r line; do
     *'"get_state"'*) data=$(cat "$1/state") ;;
     *'"get_fork_messages"'*) data='{"messages":[{"entryId":"e","text":"hello"}]}' ;;
     *'"new_session"'*|*'"switch_session"'*|*'"fork"'*)
-      while [ -d "$1" ] && [ ! -e "$1/go" ] && ! mv "$1/once" "$1/used" 2>/dev/null; do sleep 0.01; done
+      while kill -0 $PPID 2>/dev/null && [ -d "$1" ] && [ ! -e "$1/go" ] && ! mv "$1/once" "$1/used" 2>/dev/null; do sleep 0.01; done
       data=$(cat "$1/switch" 2>/dev/null) || { ok=false; data='{}'; }
       [ ! -e "$1/then" ] || mv "$1/then" "$1/switch" ;;
   esac
