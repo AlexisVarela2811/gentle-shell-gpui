@@ -13,7 +13,6 @@ use serde_json::json;
 
 use super::attach::{self, Beside, Tile, chip};
 use super::attachments::Kind;
-use super::command_center::Refused;
 use super::message::{Attached, Message};
 use super::{SessionEvent, SessionView, attachments, builtins};
 use crate::shared::language;
@@ -261,16 +260,17 @@ impl SessionView {
         if self.edit_waiting() {
             return;
         }
-        let typed = self.composer.read(cx).value().trim().to_string();
+        let written = self.composer.read(cx).value().to_string();
+        let typed = written.trim();
         let shell = typed.starts_with('!');
-        let text = attachments::expand(&typed, &self.pasted);
+        let text = attachments::expand(typed, &self.pasted);
         if self.link().is_none() {
             return;
         }
         self.composer
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.prompt_history.record(&text);
-        let pasted = !std::mem::take(&mut self.pasted).is_empty();
+        let pasted = std::mem::take(&mut self.pasted);
         self.list.scroll_to_end();
 
         if let Some(command) = text.strip_prefix('!').filter(|_| shell) {
@@ -281,18 +281,22 @@ impl SessionView {
 
         if self.attachments.is_empty()
             && self.files.is_empty()
-            && !pasted
+            && pasted.is_empty()
             && self.intercept(&text, cx)
         {
             cx.notify();
             return;
         }
 
-        let images = std::mem::take(&mut self.attachments);
-        let files = std::mem::take(&mut self.files);
+        let attached = Attached {
+            pasted,
+            images: std::mem::take(&mut self.attachments),
+            files: std::mem::take(&mut self.files),
+        };
+        let draft = Message::new(written, attached);
         // What the prompt says: the text, then where the agent reads the files.
-        let message = self.prompt_message(&text, &files);
-        self.send_prompt_with(message, images, cx);
+        let message = self.prompt_message(&text, &draft.attached.files);
+        self.send_prompt_with(message, draft, cx);
         cx.notify();
     }
 
@@ -339,7 +343,7 @@ impl SessionView {
     /// became of it ([`SessionEvent::Settled`]): at once when nothing went to
     /// the agent.
     pub(super) fn run_from_outside(&mut self, message: Message, cx: &mut Context<Self>) {
-        self.from_outside = Some(message.id);
+        self.from_outside = Some(message.clone());
         let text = message.words();
         // Told apart as written: a paste that starts with `!` or `/` is no
         // command.
@@ -348,11 +352,11 @@ impl SessionView {
             images,
             files,
             pasted,
-        } = message.attached;
+        } = &message.attached;
         if shell || (images.is_empty() && files.is_empty() && pasted.is_empty()) {
             self.run_text(text, cx);
         } else {
-            self.send_prompt_with(self.prompt_message(&text, &files), images, cx);
+            self.send_prompt_with(self.prompt_message(&text, files), message, cx);
             cx.notify();
         }
         if let Some(message) = self.from_outside.take() {
@@ -377,7 +381,7 @@ impl SessionView {
             cx,
             move |this, result, cx| {
                 if let Some(message) = outside {
-                    let refused = this.refusal(&result).map(Refused::Agent);
+                    let refused = this.refused(&result, cx);
                     cx.emit(SessionEvent::Settled { message, refused });
                 }
                 this.active_shell = None;
@@ -823,6 +827,44 @@ impl SessionView {
             state.set_value(content, window, cx);
             state.set_cursor_position(position, window, cx);
         });
+    }
+
+    /// Put `draft` in the composer ahead of what it holds, a blank line apart,
+    /// with the cursor at the end. Nothing of either goes: the tokens of what
+    /// was there move past the draft's, so each keeps its attachment.
+    pub(super) fn put_ahead(
+        &mut self,
+        draft: Message,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (mut ahead, draft) = (draft.text, draft.attached);
+        let mut behind = self.composer.read(cx).value().to_string();
+        for (kind, added, waiting) in [
+            (Kind::Pasted, draft.pasted.len(), self.pasted.len()),
+            (Kind::Image, draft.images.len(), self.attachments.len()),
+        ] {
+            // A number typed past the draft's own attachments stands for
+            // none, here either.
+            ahead = attachments::shift(&ahead, kind, added + 1.., waiting);
+            behind = attachments::shift(&behind, kind, 1.., added);
+        }
+        self.pasted.splice(0..0, draft.pasted);
+        self.attachments.splice(0..0, draft.images);
+        // One file is one tile, as when it is attached.
+        let again = |file: &attachments::AttachedFile| {
+            draft.files.iter().any(|f| f.canonical == file.canonical)
+        };
+        self.files.retain(|file| !again(file));
+        self.files.splice(0..0, draft.files);
+        let text = [ahead, behind]
+            .into_iter()
+            .filter(|part| !part.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let end = text.len();
+        self.set_composer_text(text, end, window, cx);
+        cx.notify();
     }
 
     /// The known skills' references in `text`, each with the token marking it:

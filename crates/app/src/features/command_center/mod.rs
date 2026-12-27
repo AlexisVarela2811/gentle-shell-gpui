@@ -1830,7 +1830,8 @@ impl CommandCenter {
     /// The session `key`, of `agent`, is done with the `message` with that id.
     /// With `refused`, why it didn't go, it comes back,
     /// and nothing says any more that it was sent. One for a new session is
-    /// for the one that was created: sent again, it starts no other.
+    /// for the one that was created: sent again, it starts no other. False
+    /// when it wasn't sent from here.
     pub fn settled(
         &mut self,
         key: &SessionKey,
@@ -1839,20 +1840,20 @@ impl CommandCenter {
         refused: Option<&Refused>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let ours = |way: &OnTheWay| way.key == *key && way.message.id == message;
         if !self.on_the_way.iter().any(ours) {
-            return;
+            return false;
         }
         if refused.is_none() {
             self.given(agent, cx);
         }
         let Some(at) = self.on_the_way.iter().position(ours) else {
-            return;
+            return true;
         };
         let way = self.on_the_way.remove(at);
         let Some(why) = refused else {
-            return;
+            return true;
         };
         // The map knows it by its words. One that still waited was never told
         // there, and with the same words sent again after it, those stay.
@@ -1883,6 +1884,7 @@ impl CommandCenter {
             Refused::Unfit(why) => why.clone(),
         };
         self.come_back(Some(to), None, way.message, why, window, cx);
+        true
     }
 
     /// The agent of `to` got the message: the note no longer says that it

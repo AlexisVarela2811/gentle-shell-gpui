@@ -52,6 +52,11 @@ impl Home {
         self.cx.run_until_parked();
     }
 
+    /// What `n`'s own composer holds.
+    fn written(&self, n: usize) -> String {
+        self.agents[n].read_with(&self.cx, |agent, cx| agent.written(cx))
+    }
+
     fn refuses(&mut self, n: usize, no: &str) {
         std::fs::write(self.dir.0.join(format!("{n}.jsonl.no")), no).unwrap();
     }
@@ -135,6 +140,17 @@ fn a_new_session_that_refuses_gives_the_message_back(cx: &mut TestAppContext) {
     home.quiet_about("No API key");
 }
 
+/// A prompt the session started with (`-p`) wasn't written in the Command
+/// center: refused, it goes to its tab's composer.
+#[gpui::test]
+fn a_first_prompt_that_is_refused_goes_to_its_tab(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.agents[ONE].update(&mut home.cx, |agent, _| agent.starts_with("go on"));
+    home.answering(ONE, "go on");
+    home.until("its tab has it", |home| home.written(ONE) == "go on");
+    assert_eq!(home.message(), "");
+}
+
 /// A session that was open gives it back as the user wrote it, also when the
 /// message named one of its subagents.
 #[gpui::test]
@@ -151,6 +167,7 @@ fn a_session_that_refuses_gives_the_message_back(cx: &mut TestAppContext) {
     );
     home.quiet_about("Sent to “One”");
     assert!(!home.shows("command-center-latest"));
+    assert_eq!(home.written(ONE), "", "it comes back to one place");
 
     let mut home = Home::new(cx);
     home.answering(ONE, "About your subagent");
@@ -363,6 +380,10 @@ fn what_was_not_answered_does_not_come_back(cx: &mut TestAppContext) {
         home.settles();
         home.quiet_about("still here");
         assert_eq!(home.message(), "");
+        if !closed {
+            let back = |home: &mut Home| home.written(ONE) == "exit";
+            home.until("its own tab has it", back);
+        }
         assert_eq!(home.heard_of("command-center-put-back").len(), 0);
     }
 }

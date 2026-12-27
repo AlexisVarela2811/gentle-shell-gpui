@@ -271,6 +271,17 @@ impl Live {
         }
     }
 
+    /// The prompt Pi accepted whose message is not among `items` yet.
+    pub(in crate::features::session) fn accepted_unseen(
+        &self,
+        items: &[gentle_core::transcript::Item],
+    ) -> Option<&str> {
+        let pending = self.pending.as_ref().filter(|p| p.acked.is_some())?;
+        let user = |item| matches!(item, &gentle_core::transcript::Item::User { .. });
+        let shown = items.iter().skip(pending.base).any(user);
+        (!shown).then_some(pending.text.as_str())
+    }
+
     pub(in crate::features::session) fn reply_failed(&mut self) {
         self.pending = None;
     }

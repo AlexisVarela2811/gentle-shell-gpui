@@ -33,6 +33,20 @@ pub const RECONNECTING: &str = "remote_reconnecting";
 /// brought the tab up to date without it.
 pub const RECORD_DROPPED: &str = "remote_record_dropped";
 
+/// A request whose line would pass [`super::LINE_LIMIT`]: the peer closes the
+/// connection on such a line, so it is refused here and nothing is sent.
+#[derive(Debug)]
+pub struct RequestTooLarge;
+
+impl std::fmt::Display for RequestTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let limit = super::LINE_LIMIT / (1024 * 1024);
+        write!(f, "the request is over the {limit} MiB limit")
+    }
+}
+
+impl std::error::Error for RequestTooLarge {}
+
 /// The `detached` reason a host gives when a session's agent stopped on its
 /// own.
 const AGENT_STOPPED: &str = "the session's agent stopped";
@@ -444,6 +458,9 @@ impl RemoteSession {
             Some(payload) => wire::desktop(&self.session, &id, payload),
             None => wire::request(&self.session, &id, command),
         };
+        if wire::compact_len(&message, super::LINE_LIMIT).is_none() {
+            return Err(RequestTooLarge.into());
+        }
         let mut link = self.state.lock().unwrap();
         let connection = link
             .connection

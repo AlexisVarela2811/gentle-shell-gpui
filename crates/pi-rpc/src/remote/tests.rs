@@ -1529,6 +1529,38 @@ mod remote_session {
         future.poll(&mut Context::from_waker(Waker::noop()))
     }
 
+    /// The limit is the line's as sent, envelope and escapes included.
+    #[test]
+    fn a_request_over_the_line_limit_is_refused_and_the_connection_goes_on() {
+        let temp = TempDir::new("session-too-large");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, _rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        snapshot(&tab);
+        let prompt = |message: String| json!({"type": "prompt", "message": message});
+        // Both ids below have one digit, so their envelopes are as long.
+        let envelope = relay::request("s", "d-1", prompt(String::new()));
+        let room = LINE_LIMIT - serde_json::to_vec(&envelope).unwrap().len();
+
+        // One byte over, by an escape: `\n` is two bytes on the line.
+        let over = prompt(format!("{}\n", "x".repeat(room - 1)));
+        let mut refused = std::pin::pin!(tab.request(over));
+        let Poll::Ready(Err(error)) = poll(refused.as_mut()) else {
+            panic!("a request over the limit was sent");
+        };
+        assert!(error.is::<RequestTooLarge>(), "{error:#}");
+
+        // Exactly the limit goes out, as the peer's first line since.
+        let mut fits = std::pin::pin!(tab.request(prompt("x".repeat(room))));
+        assert!(poll(fits.as_mut()).is_pending());
+        let line = first_within(served.incoming(), Duration::from_secs(30)).expect("the line");
+        assert_eq!(line["id"], "d-2");
+        assert_eq!(serde_json::to_vec(&line).unwrap().len(), LINE_LIMIT);
+        tab.deliver(&relay::response("s", "d-2", json!({"success": true})));
+        assert!(matches!(poll(fits.as_mut()), Poll::Ready(Ok(_))));
+    }
+
     // Both ways to move a live tab to a new attachment, without lost() intervening.
     fn changes_attachment(replace: bool) {
         let temp = TempDir::new("session-change");

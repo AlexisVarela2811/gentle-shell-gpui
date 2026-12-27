@@ -351,10 +351,15 @@ impl Workspace {
             SessionEvent::Settled { message, refused } => {
                 // A new session may not be listed there yet.
                 self.sync_command_center(cx);
-                if let Some((view, _)) = &self.command_center {
+                let ours = self.command_center.as_ref().is_some_and(|(view, _)| {
                     let (key, why) = (SessionKey::Pane(id), refused.as_ref());
                     view.update(cx, |view, cx| {
-                        view.settled(&key, session, *message, why, window, cx)
+                        view.settled(&key, session, message.id, why, window, cx)
+                    })
+                });
+                if let Some(why) = refused.as_ref().filter(|_| !ours) {
+                    session.update(cx, |session, cx| {
+                        session.not_taken(message.clone(), why, cx)
                     });
                 }
             }

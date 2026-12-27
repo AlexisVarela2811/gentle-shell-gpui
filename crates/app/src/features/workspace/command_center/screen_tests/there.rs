@@ -228,6 +228,57 @@ fn a_session_there_that_refuses_gives_the_message_back(cx: &mut TestAppContext) 
     home.quiet_about("Sent to");
 }
 
+/// Too large for the connection to that machine (#1730), it isn't sent: it is
+/// in the field again, whole, and the screen says that it doesn't fit, in the
+/// user's language. Its tab has none of it, and with one image less it goes.
+#[gpui::test]
+fn a_message_too_large_for_the_machine_comes_back(cx: &mut TestAppContext) {
+    for (language, why, agent) in [
+        (
+            "en",
+            "This message is too large and wasn't sent: with its attachments it goes over \
+             32 MiB. It is still here: remove an attachment or shorten it.",
+            "Its agent didn't take",
+        ),
+        (
+            "es",
+            "Este mensaje es demasiado grande y no se envió: con sus adjuntos supera los \
+             32 MiB. Sigue aquí: quita un adjunto o acórtalo.",
+            "Su agente no aceptó",
+        ),
+    ] {
+        let (mut home, _served, end) = Home::with_box(cx);
+        home.cx
+            .update(|_, cx| crate::shared::language::use_for_test(language, cx));
+        home.target("command-center-target-3");
+        home.types("look at");
+        home.pastes_large_image(1);
+        home.pastes_large_image(2);
+        home.keys("enter");
+        home.redraw();
+        assert_eq!(home.asked_all(&end, "attach", 1)[0]["session"], "other");
+        let snapshot = relay::snapshot("other", json!([]), json!({"sessionId": "s8"}), Vec::new());
+        end.send(&snapshot).unwrap();
+        home.comes_to_say(why);
+        home.quiet_about(agent);
+        home.says("look at [Image #1] [Image #2]");
+        assert!(home.shows("composer-image-0") && home.shows("composer-image-1"));
+        let (written, notices) = home.workspace.read_with(&home.cx, |ws, cx| {
+            let mut panes = ws.panes.values().filter_map(|pane| pane.session.as_ref());
+            let agent = panes.find(|agent| agent.read(cx).remote_session().is_some());
+            let agent = agent.unwrap().read(cx);
+            (agent.written(cx), agent.notices())
+        });
+        assert_eq!((written, notices), (String::new(), Vec::new()));
+
+        home.click("attachment-remove-0");
+        home.redraw();
+        home.keys("enter");
+        let asked = home.prompted(&end, "other", "look at [Image #1]");
+        assert_eq!(super::attaching::images(&asked["command"]), ["#2"]);
+    }
+}
+
 /// With no folder chosen, refused by the machine, or with its connection cut
 /// before it said, no tab opens, the message stays and the screen says why.
 #[gpui::test]

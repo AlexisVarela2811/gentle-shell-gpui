@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::ops::Range;
+use std::ops::{Range, RangeBounds};
 use std::path::{Path, PathBuf};
 
 use crate::backend::Backend;
@@ -280,21 +280,53 @@ pub fn split_files(message: &str) -> (&str, Vec<&str>) {
     (body, files)
 }
 
-/// Transcript display text; never used to build the outbound prompt.
-pub fn mixed_attachment_text(message: &str, images: usize) -> &str {
+/// The note Pi ends a message with for an image it made smaller.
+fn is_shrunk_note(line: &str) -> bool {
     static NOTE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^\[Image: original [1-9][0-9]*x[1-9][0-9]*, displayed at [1-9][0-9]*x[1-9][0-9]*\. Multiply coordinates by [0-9]+\.[0-9]{2} to map to original image\.\]$").expect("valid image resize note")
     });
+    NOTE.is_match(line)
+}
+
+/// The same for one it couldn't make small enough, and left out.
+fn is_left_out_note(line: &str) -> bool {
+    line == "[Image omitted: could not be resized below the inline image size limit.]"
+}
+
+/// `message` without the last lines that are a `note`, one for each of its
+/// `images` at most.
+fn without_notes(message: &str, images: usize, note: impl Fn(&str) -> bool) -> &str {
     let mut prefix = message;
     for _ in 0..images {
-        let Some((rest, last)) = prefix.trim_end().rsplit_once('\n') else {
-            break;
-        };
-        if !NOTE.is_match(last) {
+        let left = prefix.trim_end();
+        let (rest, last) = left.rsplit_once('\n').unwrap_or(("", left));
+        if !note(last) {
             break;
         }
         prefix = rest.trim_end();
     }
+    prefix
+}
+
+/// Whether a message that the conversation shows, with `shown_images`, is
+/// `sent`, which had `images`: Pi adds a note under it for each one it made
+/// smaller or left out. In one without images those words are the user's.
+pub fn is_sent(shown: &str, shown_images: usize, sent: &str, images: usize) -> bool {
+    let sent = sent.trim();
+    if shown.trim() == sent && shown_images == images {
+        return true;
+    }
+    let words = without_notes(shown, images, |line| {
+        is_shrunk_note(line) || is_left_out_note(line)
+    });
+    let notes = shown[words.len()..].lines();
+    let left_out = notes.filter(|line| is_left_out_note(line)).count();
+    words.trim() == sent && shown_images + left_out == images
+}
+
+/// Transcript display text; never used to build the outbound prompt.
+pub fn mixed_attachment_text(message: &str, images: usize) -> &str {
+    let prefix = without_notes(message, images, is_shrunk_note);
     if prefix.len() < message.len() && !split_files(prefix).1.is_empty() {
         prefix
     } else {
@@ -570,18 +602,17 @@ pub fn renumber(text: &str, kind: Kind, kept: &[usize]) -> String {
     out
 }
 
-/// `text`, with its `count` attachments of `kind`, after `by` others: their
-/// tokens are numbered from there. Any other number stays as typed.
-pub fn shift(text: &str, kind: Kind, count: usize, by: usize) -> String {
+/// `text` after `by` other attachments of `kind`: its tokens with one of
+/// `numbers` move up by as many. Any other number stays as typed.
+pub fn shift(text: &str, kind: Kind, numbers: impl RangeBounds<usize>, by: usize) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     for (range, number) in find_tokens(text, kind) {
-        out.push_str(&text[last..range.start]);
-        match (1..=count).contains(&number) {
-            true => out.push_str(&token(kind, number + by)),
-            false => out.push_str(&text[range.clone()]),
+        if by > 0 && numbers.contains(&number) {
+            out.push_str(&text[last..range.start]);
+            out.push_str(&token(kind, number.saturating_add(by)));
+            last = range.end;
         }
-        last = range.end;
     }
     out.push_str(&text[last..]);
     out
@@ -1312,6 +1343,24 @@ mod tests {
         assert!(present("[Pasted text #1]", Kind::Pasted, 0).is_empty());
     }
 
+    /// Only as many notes as images it had are Pi's; the rest are its words.
+    #[test]
+    fn a_message_is_the_one_sent_without_the_notes_of_its_images() {
+        let note = "[Image: original 3000x2000, displayed at 2000x1333. Multiply coordinates by 1.50 to map to original image.]";
+        let left_out = "[Image omitted: could not be resized below the inline image size limit.]";
+        let noted = format!("look\n\n{note}");
+        assert!(is_sent("look", 1, "look ", 1));
+        assert!(is_sent(&noted, 1, "look", 1));
+        assert!(is_sent(&format!("{noted}\n{left_out}"), 1, "look", 2));
+        assert!(is_sent(&format!("{noted}\n{note}"), 1, &noted, 1));
+        assert!(is_sent(&noted, 0, &noted, 0));
+        assert!(is_sent(note, 1, "", 1), "images alone");
+        assert!(!is_sent(&noted, 0, "look", 0));
+        assert!(!is_sent(&format!("{noted}\n{note}"), 1, "look", 1));
+        assert!(!is_sent(&format!("look\n\n{left_out}"), 1, "look", 1));
+        assert!(!is_sent("look", 1, "look", 2));
+    }
+
     /// Two messages put together keep each attachment with its own token.
     #[test]
     fn a_message_put_after_another_is_numbered_after_it() {
@@ -1319,7 +1368,7 @@ mod tests {
             shift(
                 "[Image #1] [Image#2] [Image #3] [Pasted text #1]",
                 Kind::Image,
-                2,
+                1..=2,
                 3
             ),
             "[Image #4] [Image #5] [Image #3] [Pasted text #1]"

@@ -44,6 +44,15 @@ impl Home {
         self.pastes(ClipboardItem::new_image(&image));
     }
 
+    /// One that fits in a message to another machine, and two of them don't.
+    pub(super) fn pastes_large_image(&mut self, n: u8) {
+        let mut bytes = png(0);
+        bytes.resize(13 * 1024 * 1024, 0);
+        bytes.push(n);
+        let image = Image::from_bytes(ImageFormat::Png, bytes);
+        self.pastes(ClipboardItem::new_image(&image));
+    }
+
     /// Paste the image `n`, and `then` before it is read.
     pub(super) fn pastes_image_and(
         &mut self,

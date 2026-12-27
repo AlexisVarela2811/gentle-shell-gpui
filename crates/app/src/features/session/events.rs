@@ -101,6 +101,7 @@ impl SessionView {
                 self.desktop.reset();
                 self.permission.reset(self.desktop.session());
                 self.set_model_default(None, cx);
+                self.give_back_held(cx);
             }
         }
     }

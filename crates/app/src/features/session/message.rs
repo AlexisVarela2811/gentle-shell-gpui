@@ -1,5 +1,6 @@
-//! A message for a session that isn't written in its own composer: one of the
-//! Command center, or the `--prompt` of a launch.
+//! A message for a session with what goes with it: as its composer held it
+//! until its agent takes it, one of the Command center, or the `--prompt` of a
+//! launch.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -59,6 +60,12 @@ impl Message {
         }
     }
 
+    /// The words of one that Pi gave back, without its images, or that no
+    /// input wrote: an `[Image #N]` in them stands for no attachment.
+    pub(crate) fn only_words(text: &str) -> Self {
+        attachments::chip_text(text).into()
+    }
+
     /// Whether it says nothing: images or files alone are a message.
     pub(crate) fn is_blank(&self) -> bool {
         let Attached { images, files, .. } = &self.attached;
@@ -98,7 +105,7 @@ impl Message {
             (Kind::Pasted, pasted.len(), attached.pasted.len()),
         ];
         let own = own.iter().fold(self.text, |own, (kind, count, by)| {
-            attachments::shift(&own, *kind, *count, *by)
+            attachments::shift(&own, *kind, 1..=*count, *by)
         });
         attached.images.extend(images);
         attached.pasted.extend(pasted);
