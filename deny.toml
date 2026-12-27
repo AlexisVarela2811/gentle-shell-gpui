@@ -11,6 +11,9 @@ all-features = true
 # ours to replace. To accept an advisory, add it to `ignore` with a reason:
 # ignore = [{ id = "RUSTSEC-YYYY-NNNN", reason = "…" }]
 unmaintained = "workspace"
+ignore = [
+  { id = "RUSTSEC-2026-0724", reason = "Linux only: another program of the same user can cut the app off from D-Bus (notifications, file dialogs, accessibility); no data is exposed. zbus 6 is on the fixed 6.9.0, but GPUI, accesskit, ashpd and notify-rust still need zbus 5, which has no fixed version. Remove this when they move to a fixed zbus." },
+]
 
 [bans]
 multiple-versions = "allow"
