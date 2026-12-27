@@ -306,6 +306,8 @@ impl Intercom {
         let _closing = self.closing.lock().unwrap();
         let daemon = std::mem::take(&mut self.inner.lock().unwrap().daemon);
         if let Daemon::Ours { stop, stopped, .. } = daemon {
+            // Every session's reach ends with it.
+            self.inner.lock().unwrap().ends += 1;
             stop.store(true, Ordering::SeqCst);
             if stopped.recv_timeout(STOP_GRACE * 2).is_ok() {
                 self.inner.lock().unwrap().process = None;
@@ -665,6 +667,11 @@ fn undo(server: &Arc<Server>, address: IpAddr) -> Result<(), Failed> {
                 .unwrap()
                 .machines
                 .retain(|machine| machine.address != address);
+        }
+        if forgotten.is_err() {
+            // It may still have access: cut off now, not once the sessions are
+            // off.
+            close_unneeded(server);
         }
         rest(server);
         changed(server);
