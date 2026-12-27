@@ -828,6 +828,51 @@ fn a_session_still_turning_on_is_turned_off() {
     until("stopped", || a.read("serve.log") == "stopped\n");
 }
 
+/// A session whose turning off got no thread is asked again, and the intercom
+/// stops after it. Root has no such limit.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_the_system_gave_no_thread_is_asked_again() {
+    let (a, b) = two("thread");
+    let (on_a, on_b) = (a.client(), b.client());
+    a.open(&on_a);
+    a.put("slow-on", "5");
+    turn_on((&a, &on_a), (&b, &on_b));
+    until("asking", || a.read("slow-on").is_empty());
+    done(&on_a, Ask::Stop { address: b.address });
+    let server = a.read("server.pid").trim().parse().unwrap();
+    let had = limit_threads(server, 0);
+    until("turned on", || a.read("asked") == "on project\n");
+    // Short of the next try.
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(a.read("asked"), "on project\n", "it got its thread");
+    limit_threads(server, had);
+    until("turned off", || a.read("asked") == "on project\noff\n");
+    until("stopped", || a.read("serve.log") == "stopped\n");
+}
+
+/// Let `pid` start no thread or process past `most` of its user's; what it
+/// had.
+#[cfg(target_os = "linux")]
+fn limit_threads(pid: i32, most: u64) -> u64 {
+    let mut had = libc::rlimit64 {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both limits outlive the calls, which only read or fill them.
+    unsafe {
+        let same = std::ptr::null();
+        assert_eq!(libc::prlimit64(pid, libc::RLIMIT_NPROC, same, &mut had), 0);
+        let new = libc::rlimit64 {
+            rlim_cur: most,
+            ..had
+        };
+        let none = std::ptr::null_mut();
+        assert_eq!(libc::prlimit64(pid, libc::RLIMIT_NPROC, &new, none), 0);
+    }
+    had.rlim_cur
+}
+
 /// A machine whose access couldn't be taken away is cut off at once, without
 /// waiting for a session that is still turning on.
 #[test]
