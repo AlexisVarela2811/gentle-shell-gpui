@@ -828,6 +828,52 @@ fn a_session_still_turning_on_is_turned_off() {
     until("stopped", || a.read("serve.log") == "stopped\n");
 }
 
+/// A machine whose access couldn't be taken away is cut off at once, without
+/// waiting for a session that is still turning on.
+#[test]
+fn a_machine_that_may_still_have_access_is_cut_off_at_once() {
+    let (a, b) = two("access");
+    let (on_a, on_b) = (a.client(), b.client());
+    a.open(&on_a);
+    a.put("slow-on", "5");
+    turn_on((&a, &on_a), (&b, &on_b));
+    until("asking", || a.read("slow-on").is_empty());
+    a.put("stuck", "");
+    let stop = || ask(&on_a, Ask::Stop { address: b.address });
+    let failed = intercom::failure(&stop()).map(|(code, _)| code.to_string());
+    assert_eq!(failed.as_deref(), Some("broken"));
+    assert_eq!(a.read("serve.log"), "stopped\n");
+    assert_eq!(a.read("asked"), "", "the session is still turning on");
+    until("turned off", || a.read("asked") == "on project\noff\n");
+    // Asking again takes the rest away.
+    a.take("stuck");
+    assert_eq!(State::parse(&stop()).unwrap().links, []);
+    assert!(a.kept().is_empty());
+}
+
+/// Turned on again before its agent turned off, a session is asked again: the
+/// intercom it was in was cut off.
+#[test]
+fn a_session_of_an_intercom_cut_off_is_asked_again() {
+    let (a, b) = two("again");
+    let (on_a, on_b) = (a.client(), b.client());
+    a.open(&on_a);
+    turn_on((&a, &on_a), (&b, &on_b));
+    until("reached", || a.read("asked") == "on project\n");
+    a.put("stuck", "");
+    a.put("fail-off", "");
+    let stopped = ask(&on_a, Ask::Stop { address: b.address });
+    assert!(intercom::failure(&stopped).is_some(), "{stopped}");
+    assert_eq!(a.read("serve.log"), "stopped\n");
+    until("refused", || !a.dir.join("home/fail-off").exists());
+    a.take("stuck");
+    turn_on((&a, &on_a), (&b, &on_b));
+    until("asked again", || {
+        let asked = a.read("asked");
+        asked.lines().filter(|line| *line == "on project").count() == 2
+    });
+}
+
 /// An off that couldn't be saved is saved by the next one: a restart would
 /// bring the link back otherwise.
 #[test]
