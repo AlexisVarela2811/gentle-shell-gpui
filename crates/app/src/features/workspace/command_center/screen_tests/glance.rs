@@ -8,7 +8,7 @@ use gpui_kit::component::notification::Notification;
 use super::*;
 
 impl Home {
-    fn resized(&mut self, width: f32, height: f32, scale: f32) {
+    pub(super) fn resized(&mut self, width: f32, height: f32, scale: f32) {
         self.cx.simulate_resize(size(px(width), px(height)));
         self.cx
             .update(|_, cx| gpui_kit::component::Theme::global_mut(cx).font_size = px(16. * scale));

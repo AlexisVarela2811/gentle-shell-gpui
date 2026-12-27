@@ -1229,6 +1229,7 @@ impl SessionView {
                 conversation_key(session, omitted, &messages[..count]),
             )
         });
+        let mut in_flight = None;
         if !starting && !continues {
             // Another conversation than the file's: the prompt history goes
             // back to before the file seeded it, for the snapshot's to seed.
@@ -1237,8 +1238,10 @@ impl SessionView {
                 self.unseed_history(file);
             }
             // A command still in flight is answered after the snapshot (the
-            // agent that woke for it): its output still goes to its card.
+            // agent that woke for it): its output still goes to its card. So
+            // is a prompt, whose turn is still to start.
             let capture = self.capture.take();
+            in_flight = self.live.pending.take();
             self.reset_conversation();
             self.capture = capture;
         }
@@ -1286,6 +1289,9 @@ impl SessionView {
             self.transcript.resume(all.map_or(&[], Vec::as_slice));
         } else {
             self.transcript.running = false;
+        }
+        if let Some(prompt) = in_flight {
+            self.live.await_again(prompt, self.transcript.items.len());
         }
         // The agent behind it may be a new one (its server restarted, or the
         // session woke up), numbering its Desktop events from 1 again: the
@@ -1971,6 +1977,7 @@ impl SessionView {
             let idle = !self.busy();
             self.live
                 .expect_reply(&text, shown, self.transcript.items.len(), idle);
+            self.sync_chrome(cx);
         }
         // An extension command may answer with notices: gather them.
         let capture = text.trim_start().starts_with('/').then(|| {

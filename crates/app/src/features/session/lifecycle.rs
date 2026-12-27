@@ -967,6 +967,12 @@ impl SessionView {
         });
     }
 
+    /// Ask the stand-in backend what a real one is asked once it is up.
+    #[cfg(all(test, unix))]
+    pub(crate) fn ask_stand_in(&mut self, cx: &mut Context<Self>) {
+        self.refresh_state(cx);
+    }
+
     /// Write `mark` to the stand-in backend, the way answers go: whatever was
     /// sent before reaches it first. False when nothing reads it any more.
     #[cfg(all(test, unix))]

@@ -2,9 +2,11 @@
 //! the keyboard. What reached an agent is what its backend read.
 
 mod answering;
+mod at_work;
 mod away;
 mod glance;
 mod keyboard;
+mod loading;
 mod map;
 mod motion;
 mod one_input;
@@ -641,7 +643,7 @@ fn what_cannot_be_answered_here_offers_to_open(cx: &mut TestAppContext) {
         ..home
     };
     home.target("command-center-target-0");
-    home.says("Open it to read it and answer");
+    home.says("Load it to read it here");
     assert!(home.shows("command-center-open"));
     home.types("hello");
     assert_eq!(home.started.get(), 0);

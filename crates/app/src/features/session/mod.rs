@@ -177,6 +177,8 @@ pub enum SessionEvent {
 struct Chrome {
     title: String,
     running: bool,
+    /// Or a prompt is on its way to its turn: the Command center says so.
+    busy: bool,
     needs_you: bool,
     /// The question in front, by id: one can follow another with
     /// `needs_you` unchanged.
@@ -872,7 +874,6 @@ impl SessionView {
     }
 
     /// Whether a remote tab waits for its machine to be reachable again.
-    #[cfg(test)]
     pub(crate) fn reconnecting(&self) -> bool {
         self.reconnecting
     }
@@ -1272,6 +1273,7 @@ impl SessionView {
         let chrome = Chrome {
             title: self.title(),
             running: self.is_running(),
+            busy: self.busy(),
             needs_you: self.needs_you() && !self.out_of_reach(cx),
             question: self.question().map(|question| question.id),
             session_file: self.session_file(),

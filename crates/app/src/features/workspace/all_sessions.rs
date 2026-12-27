@@ -48,7 +48,8 @@ impl Workspace {
     /// built or not, in every workspace, then those the servers of this
     /// computer and of the other machines list and no tab has. A machine that
     /// is this computer under another address is this computer. A built
-    /// one's state is its session's, and any other's what its server listed.
+    /// one's state is its session's, unless its tab doesn't follow it
+    /// ([`listed_works`]), and any other's what its server listed.
     /// Those of a machine out of reach stay, [`SessionState::Unopened`]: what
     /// they do isn't known. One that closed on its machine is none, though its
     /// tab is still open here.
@@ -269,7 +270,9 @@ impl Workspace {
         let away = far.filter(|_| !machine.is_some_and(remote::Machine::is_this_computer));
         let unreached = session.out_of_reach(cx);
         let question = session.question().filter(|_| !unreached);
-        let failure = session.failure(cx);
+        let listed_works = listed_works(session, cx);
+        let works = listed_works.unwrap_or_else(|| session.busy());
+        let failure = session.failure(cx).filter(|_| !works);
         let subagents = session.subagents();
         let running = subagents
             .iter()
@@ -306,12 +309,12 @@ impl Workspace {
                     space_site(listed.map_or(space, |index| &self.spaces[index]))
                 }
             },
-            state: if unreached && far.is_some() {
+            state: if unreached && far.is_some() && listed_works != Some(true) {
                 SessionState::Unopened
             } else {
                 session_state(
                     question.is_some(),
-                    session.is_running(),
+                    works,
                     failure.is_some(),
                     pane.done_unseen,
                     session.listed_asleep(cx),
@@ -470,6 +473,21 @@ fn listed_here<'a>(
     let machine = remote::this_computer(cx)?;
     let info = machine.sessions.iter().find(|info| info.id == id)?;
     Some((machine, info))
+}
+
+/// Whether `session` works as its server lists it, while its tab doesn't
+/// follow it: never started, or left out when its machine came back. None
+/// when the tab follows it, or its server says nothing of it now.
+fn listed_works(session: &SessionView, cx: &App) -> Option<bool> {
+    if session.started() && !session.reconnecting() {
+        return None;
+    }
+    let far = session.remote_session();
+    let far = far.map(|at| (at.machine.as_str(), at.session.as_str()));
+    let (machine, id) = session.served().map(|id| (THIS_MACHINE, id)).or(far)?;
+    let machine = lists(machine, cx).filter(|machine| machine.sessions_known())?;
+    let info = machine.sessions.iter().find(|info| info.id == id)?;
+    Some(listed_state(machine, info).0 == SessionState::Working)
 }
 
 /// Whether the session of `pane`, in a tab not built yet, failed.
@@ -936,7 +954,7 @@ pub(super) mod tests {
         // How many there are is of all of them, not of the ones found.
         assert!(heard(&mut cx).contains("9 sessions · 2 machines"));
         click("command-center-card-5", &mut cx);
-        assert!(heard(&mut cx).contains("Open it to read it and answer"));
+        assert!(heard(&mut cx).contains("Load it to read it here"));
         assert!(at_home(&workspace, &mut cx));
         assert_eq!(started.get(), 0);
         for server in &servers {

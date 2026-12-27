@@ -25,8 +25,8 @@ use super::{
 };
 use crate::features::remote;
 use crate::features::session::command_center::{
-    Did, Needs, QuestionContext, QuestionKind, QuestionOption, SessionQuestion, SessionSubagent,
-    SubagentState, checkbox_box, checkbox_option,
+    Did, Loaded, Needs, QuestionContext, QuestionKind, QuestionOption, SessionQuestion,
+    SessionSubagent, SubagentState, checkbox_box, checkbox_option,
 };
 use crate::features::session::{SessionView, now_ms, prose};
 use crate::features::workspace::SessionKey;
@@ -203,6 +203,7 @@ impl Render for CommandCenter {
             return screen.child(v_flex().size_full().justify_center().p_4().child(talk));
         }
         let panel = self.render_panel(cx);
+        let loads = self.follow_load(window, cx);
         let latest = self.render_latest(cx);
         if beside {
             self.map_at.set(None);
@@ -242,7 +243,8 @@ impl Render for CommandCenter {
         let width = available.width - 2. * GAP;
         let map = (!self.sessions.is_empty()).then(|| {
             let map = self.render_map(width, Some(available.height), window, cx);
-            map.relative().child(self.hold_map(window, cx))
+            let map = map.relative();
+            map.child(self.hold_map(loads, window, cx))
         });
         screen
             .child(
@@ -347,8 +349,9 @@ impl CommandCenter {
     }
 
     /// In the only column, keeps the map under the pointer, or with the
-    /// keyboard, where it is when what is over it takes more room, or less.
-    fn hold_map(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// keyboard, where it is when what is over it takes more room, or less. Not
+    /// while the chosen session `loads`: the user is on what they write.
+    fn hold_map(&self, loads: bool, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (page, was) = (self.page.clone(), self.map_at.clone());
         let focus = self.map.focus.clone();
         let rests = self.map.pointer_rests(window);
@@ -364,7 +367,7 @@ impl CommandCenter {
                 let pointer = window.mouse_position() - point(px(0.), scrolled);
                 let moved = at.top() - was.top();
                 let looked_at = (was.contains(&pointer) && !rests) || focus.is_focused(window);
-                if moved.abs() >= px(0.5) && looked_at {
+                if moved.abs() >= px(0.5) && looked_at && !loads {
                     page.set_offset(point(px(0.), scrolled - moved));
                     let _ = view.update(cx, |_, cx| cx.notify());
                 }
@@ -759,6 +762,24 @@ impl CommandCenter {
             }))
     }
 
+    /// Loads the session `key` behind this screen; while it does, it says so.
+    fn load_button(&self, key: SessionKey, loading: bool, cx: &mut Context<Self>) -> ActionButton {
+        let label = match loading {
+            true => "command_center.loading",
+            false => "command_center.load",
+        };
+        button("command-center-load", language::text(cx, label))
+            .icon(Icon::new(IconName::Download))
+            .loading(loading)
+            // Pressed with the mouse, whatever has the keyboard keeps it.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.pressed() {
+                    cx.emit(CommandCenterEvent::OpenBehind(key.clone(), None));
+                }
+            }))
+    }
+
     /// What needs the user, or what the chosen session is at.
     fn render_panel(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
         let body = match &self.chosen {
@@ -974,6 +995,7 @@ impl CommandCenter {
         let place = entry.as_ref().map(place).unwrap_or_default();
         let failure = entry.as_ref().filter(|_| gone.is_none());
         let failure = failure.and_then(|entry| entry.failure.as_deref());
+        let failure_told = failure.is_some();
         let failure = failure.map(|why| {
             let why = cut(why.trim());
             text("command-center-failure", Role::Paragraph, why)
@@ -981,10 +1003,15 @@ impl CommandCenter {
                 .line_clamp(FAILURE_LINES)
                 .text_ellipsis()
         });
-        // Its question already says that it needs the user.
+        let loaded = agent
+            .as_ref()
+            .map_or(Loaded::No, |agent| agent.read(cx).loaded(cx));
+        // Its question already says that it needs the user, and what it does
+        // isn't known while it loads.
         let state = entry
             .as_ref()
             .filter(|entry| gone.is_none() && entry.state != SessionState::NeedsYou)
+            .filter(|_| loaded != Loaded::Loading)
             .map(|entry| entry_words(entry, cx));
         let mut position = match number {
             Some(number) => language::text(cx, "command_center.position")
@@ -1045,12 +1072,26 @@ impl CommandCenter {
         if let Some(gone) = gone {
             return panel.child(status("command-center-closed", language::text(cx, gone)));
         }
-        // Nothing is known of what it needs until it opens.
-        if agent.is_none() && reading.is_none() && self.asks(&key, cx).is_none() {
-            let unopened = language::text(cx, "command_center.unopened");
-            return panel
-                .child(status("command-center-unopened", unopened))
-                .child(h_flex().child(self.open_button("command-center-open", key, cx)));
+        // Nothing is known of what it needs until it loads.
+        let unknown = matches!(loaded, Loaded::No | Loaded::Loading);
+        if unknown && reading.is_none() && self.asks(&key, cx).is_none() {
+            let away = self.unreached(&key, cx);
+            let loading = loaded == Loaded::Loading;
+            let say = match (away, loading) {
+                (true, _) => Some("command_center.away"),
+                (false, false) => Some("command_center.unopened"),
+                (false, true) => None,
+            };
+            let say = say.map(|say| status("command-center-unopened", language::text(cx, say)));
+            let load = (!away).then(|| self.load_button(key.clone(), loading, cx));
+            let actions = self.part(Part::Actions, h_flex(), cx);
+            return panel.children(say).child(
+                actions
+                    .flex_wrap()
+                    .gap_2()
+                    .children(load)
+                    .child(self.open_button("command-center-open", key, cx)),
+            );
         }
         let told = reading.as_ref();
         let told = told.map(|question| self.question_context(&key, question, cx));
@@ -1068,6 +1109,9 @@ impl CommandCenter {
             let label = agent.read(cx).restart_label()?;
             Some((agent.clone(), label))
         });
+        // Its question can be answered, and the rest of it is still to load.
+        let load = (unknown && !self.unreached(&key, cx))
+            .then(|| self.load_button(key.clone(), loaded == Loaded::Loading, cx));
         let actions = self.part(Part::Actions, h_flex(), cx);
         let actions = self
             .settles(actions, cx)
@@ -1078,10 +1122,12 @@ impl CommandCenter {
                     .icon(Icon::new(IconName::RotateCw))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.pressed() {
+                            this.loads(window);
                             agent.update(cx, |agent, cx| agent.start_again(window, cx));
                         }
                     }))
             }))
+            .children(load)
             .child(self.open_button("command-center-open", key, cx))
             .when(number.is_some(), |row| {
                 let later = language::text(cx, "command_center.later");
@@ -1100,7 +1146,16 @@ impl CommandCenter {
             let said = said.map(|said| self.render_said(&to, &said, &agent, cx));
             self.render_state(&talk, &agent, said, cx)
         });
+        // Its card may not say it failed: another machine only refused it.
+        let failed = match loaded {
+            Loaded::Failed(why) if !failure_told => {
+                let why = cut(why.trim());
+                Some(status("command-center-not-loaded", why))
+            }
+            _ => None,
+        };
         panel
+            .children(failed)
             .children(about)
             .children(answers.map(|answers| self.settles(answers, cx)))
             .child(actions)
@@ -1357,6 +1412,14 @@ impl CommandCenter {
         let subagents = agent.read(cx).subagents();
         let subagents = (!subagents.is_empty()).then(|| self.render_agents(talk, subagents, cx));
         let quiet_now = said.is_none() && tasks.is_none() && subagents.is_none();
+        // Until its agent says which session it has, nothing is known of it.
+        // One that stopped has its reason in the place of that.
+        let nothing = match agent.read(cx) {
+            agent if agent.stopped() => None,
+            agent if agent.pi_id().is_none() => Some("command_center.loading"),
+            _ => Some("command_center.nothing_yet"),
+        };
+        let nothing = nothing.filter(|_| quiet_now);
         let section =
             |id: &'static str, title: &'static str| section(id, language::text(cx, title));
         v_flex()
@@ -1368,10 +1431,7 @@ impl CommandCenter {
             }))
             .children(tasks)
             .children(subagents)
-            .when(quiet_now, |state| {
-                let nothing = language::text(cx, "command_center.nothing_yet");
-                state.child(quiet("command-center-nothing", nothing))
-            })
+            .children(nothing.map(|says| quiet("command-center-nothing", language::text(cx, says))))
     }
 
     /// The `subagents` of the session of `talk`: the ones at work or waiting

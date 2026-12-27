@@ -212,6 +212,12 @@ impl Live {
         });
     }
 
+    /// `prompt` is still in flight in a conversation loaded anew, which has
+    /// `base` items.
+    pub(in crate::features::session) fn await_again(&mut self, prompt: Pending, base: usize) {
+        self.pending = Some(Pending { base, ..prompt });
+    }
+
     /// The confirmation for item `ix`, if it still holds the confirmed echo.
     pub(in crate::features::session) fn confirmed(
         &self,

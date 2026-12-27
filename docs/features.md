@@ -67,11 +67,15 @@ What you write in the Command center and don't send is still there after closing
 
 The question shows what the agent said about it: what is happening, what was done, what can go wrong, what it recommends and what it does if you don't answer. Choose an option, or answer in your own words in the box when the question takes them. **Later** leaves it at the end of the list. A few questions can only be answered in their own tab; the panel says so, and **Open session** takes you there.
 
-**The map.** A box for each machine, and in it a card for each session: its project, its state, how far its to-do is and up to three of its subagents, with a count of the rest. Idle sessions fold into one line. **Find a session** searches by name, project, question or subagent. A session that isn't open in the app yet, here or on another machine, doesn't show its to-do or its subagents until you open it.
+**The map.** A box for each machine, and in it a card for each session: its project, its state, how far its to-do is and up to three of its subagents, with a count of the rest. Idle sessions fold into one line. **Find a session** searches by name, project, question or subagent. A session that isn't open in the app yet, here or on another machine, doesn't show its to-do or its subagents until you load or open it.
 
 <img width="100%" src="images/command-center-session.jpg" alt="A session chosen in the map: at the side what it last said, its to-do with two of five tasks done and one blocked, and its three subagents with their state">
 
 Choose a session to read what it last said, its whole to-do and its subagents. Choose a subagent to read what it needs, what it was asked and what it did.
+
+Choosing a session in the Command center starts nothing. When it isn't open yet, or sleeps, its context offers **Load session**: it opens that session's tab in the background, and you stay in the Command center with what you were writing. Its agent starts, or wakes, as when you open the tab; one that its server already runs is only followed. If it can't load, the context says why and lets you try again. A session on a machine out of reach doesn't offer it.
+
+A session you send a message to from the Command center says **working** on its card, in its context and in the totals from then until its turn ends, fails or is stopped, also while its agent wakes or compacts the conversation first. If its agent refuses the message, it goes back to what it was.
 
 When an agent writes to another one, a light goes between them and a note says who wrote and what. Nothing moves unless something happened, and with reduced motion the same is told without movement.
 

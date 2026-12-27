@@ -283,7 +283,10 @@ impl Workspace {
                 self.open_behind(key, window, cx);
                 self.sync_command_center(cx);
                 if let Some((view, _)) = &self.command_center {
-                    view.update(cx, |view, cx| view.send_opened(text, window, cx));
+                    view.update(cx, |view, cx| match text {
+                        Some(text) => view.send_opened(text, window, cx),
+                        None => view.load_opened(window, cx),
+                    });
                 }
                 cx.notify();
             }

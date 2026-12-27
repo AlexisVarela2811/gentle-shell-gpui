@@ -220,7 +220,7 @@ pub(super) fn shown_markdown<'a>(
 
 impl SessionView {
     /// A prompt is in flight: Pi is working or has not picked it up yet.
-    pub(super) fn busy(&self) -> bool {
+    pub(crate) fn busy(&self) -> bool {
         self.transcript.running || self.live.pending.is_some()
     }
 
@@ -798,7 +798,7 @@ impl SessionView {
 
     /// Update the turn clock and the prompt in flight; whether live timers
     /// still need ticking.
-    fn refresh_live(&mut self) -> bool {
+    fn refresh_live(&mut self, cx: &mut Context<Self>) -> bool {
         let now = Instant::now();
         let running = self.transcript.running;
         if running {
@@ -850,6 +850,7 @@ impl SessionView {
                 !pending.started && (dialogs || pending.acked.is_some_and(|t| t.elapsed() > grace));
             if answered || (pending.started && !running) || idle_command || !ready {
                 self.live.pending = None;
+                self.sync_chrome(cx);
             }
         }
         ticker_needed(
@@ -862,7 +863,7 @@ impl SessionView {
     /// Keep a ticker running exactly while something is live. Runs on every
     /// state change (not only on render), so hidden tabs stop ticking too.
     fn sync_live(&mut self, cx: &mut Context<Self>) {
-        if !self.refresh_live() {
+        if !self.refresh_live(cx) {
             self.live.ticker = None;
             self.live.ticking = false;
             return;
@@ -888,7 +889,7 @@ impl SessionView {
     /// (or the prompt in flight resolved); false once nothing is live.
     fn tick(&mut self, cx: &mut Context<Self>) -> bool {
         let had_pending = self.live.pending.is_some();
-        let live = self.refresh_live();
+        let live = self.refresh_live(cx);
         self.live.ticks += 1;
         let stamp = label_stamp(
             (self.live.open_spans > 0).then_some(self.live.ticks),

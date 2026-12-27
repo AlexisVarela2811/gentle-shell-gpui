@@ -6,7 +6,7 @@
 //! The workspace owns when it shows, the sessions it lists
 //! ([`CommandCenter::sync`]) and what opens from it
 //! (`workspace/command_center.rs`). Showing, choosing and reading start and
-//! ask nothing: only sending does.
+//! ask nothing: only sending, or asking to load a session, does.
 
 mod map;
 mod motion;
@@ -32,8 +32,8 @@ use serde_json::{Value, json};
 use crate::features::remote;
 use crate::features::session::SessionView;
 use crate::features::session::command_center::{
-    NotTaken, QuestionContext, QuestionKind, SessionQuestion, SessionSubagent, SubagentState,
-    Taken, checkbox_option,
+    Loaded, NotTaken, QuestionContext, QuestionKind, SessionQuestion, SessionSubagent,
+    SubagentState, Taken, checkbox_option,
 };
 use crate::features::workspace::SessionKey;
 use crate::features::workspaces::{SavedMessage, SavedRecipient, SavedSubagent};
@@ -66,8 +66,9 @@ pub enum CommandCenterEvent {
     /// Show a session in its tab, with its Agents window on that subagent.
     OpenAgents(SessionKey, String),
     /// Give a session with no tab open its own, behind this screen, and this
-    /// message, which [`CommandCenter::send_opened`] sends.
-    OpenBehind(SessionKey, String),
+    /// message, which [`CommandCenter::send_opened`] sends. With none, it is
+    /// only loaded ([`CommandCenter::load_opened`]).
+    OpenBehind(SessionKey, Option<String>),
     /// What is written and not sent, or who it is for, changed: it is to be
     /// saved ([`CommandCenter::unsent`]).
     Unsent,
@@ -189,6 +190,8 @@ pub struct CommandCenter {
     /// Where the map was in that column on the last frame, until the user
     /// goes to another session.
     map_at: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The user had the chosen session loaded, and did nothing since but write.
+    load: Option<Load>,
     /// The tab the user came from, by its id, and what had the keyboard there:
     /// the window goes back to them.
     pub came_from: Option<(usize, Option<WeakFocusHandle>)>,
@@ -250,6 +253,14 @@ struct Chosen {
     /// That one was answered here, and it isn't the last its session asks in
     /// one go: the next one takes its place.
     answered: Option<Answered>,
+}
+
+/// The chosen session loads, or did ([`CommandCenter::follow_load`]).
+struct Load {
+    /// It was still loading on the last frame.
+    going: bool,
+    /// Where the pointer was when it ended.
+    pointer: Point<Pixels>,
 }
 
 struct Answered {
@@ -467,6 +478,7 @@ impl CommandCenter {
             page: ScrollHandle::new(),
             back: None,
             map_at: Rc::default(),
+            load: None,
         }
     }
 
@@ -1156,6 +1168,7 @@ impl CommandCenter {
     }
 
     fn on_mouse_press(&mut self, event: &MouseDownEvent) {
+        self.load.take_if(|load| !load.going);
         self.press = (event.click_count <= 1).then(|| Press {
             on: self.drawn.clone(),
             key: None,
@@ -1163,6 +1176,9 @@ impl CommandCenter {
     }
 
     fn on_key_press(&mut self, event: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) {
+        if !self.message_focused(window, cx) {
+            self.load.take_if(|load| !load.going);
+        }
         let key = Some(event.keystroke.key.clone());
         if !event.is_held {
             let on = self.drawn.clone();
@@ -1233,6 +1249,7 @@ impl CommandCenter {
         // Back from one of its subagents, its list is as it was.
         let same = to.as_ref().map(|to| &to.talk) == was.as_ref().map(|was| &was.talk);
         if !same {
+            self.load = None;
             self.all_subagents = false;
             self.unfolding = None;
             self.agent_focus.clear();
@@ -1470,7 +1487,7 @@ impl CommandCenter {
             Place::Here => match self.agent(&talk.key) {
                 Some(agent) => return self.give(&agent, &text, window, cx),
                 None => {
-                    cx.emit(CommandCenterEvent::OpenBehind(talk.key, text));
+                    cx.emit(CommandCenterEvent::OpenBehind(talk.key, Some(text)));
                     return;
                 }
             },
@@ -1499,7 +1516,7 @@ impl CommandCenter {
         self.focus_message(window, cx);
         match self.agent(&talk.key) {
             Some(agent) => self.give(&agent, &text, window, cx),
-            None => cx.emit(CommandCenterEvent::OpenBehind(talk.key, text)),
+            None => cx.emit(CommandCenterEvent::OpenBehind(talk.key, Some(text))),
         }
         cx.notify();
     }
@@ -1511,6 +1528,49 @@ impl CommandCenter {
             None => {
                 let why = language::text(cx, "command_center.refused.no_tab");
                 self.note = Some(Note::refused(why));
+            }
+        }
+        cx.notify();
+    }
+
+    /// The user has the chosen session loaded.
+    fn loads(&mut self, window: &Window) {
+        self.load = Some(Load {
+            going: true,
+            pointer: window.mouse_position(),
+        });
+    }
+
+    /// Whether what the panel takes or leaves is of a load: until it ends, and
+    /// then until the user does something but write, for its context comes in parts.
+    fn follow_load(&mut self, window: &Window, cx: &App) -> bool {
+        let agent = self.target().and_then(|talk| self.agent(&talk.key));
+        let loading = agent.is_some_and(|agent| agent.read(cx).loaded(cx) == Loaded::Loading);
+        let pointer = window.mouse_position();
+        let Some(load) = &mut self.load else {
+            return false;
+        };
+        let was = std::mem::replace(&mut load.going, loading);
+        if was || loading {
+            load.pointer = pointer;
+        } else if load.pointer != pointer {
+            self.load = None;
+        }
+        self.load.is_some()
+    }
+
+    /// The chosen session has its tab now: bring its conversation.
+    pub fn load_opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.note = None;
+        self.loads(window);
+        match self.target().and_then(|talk| self.agent(&talk.key)) {
+            Some(agent) => agent.update(cx, |agent, cx| agent.load(window, cx)),
+            None => {
+                let why = match self.workspaces.is_empty() {
+                    true => "command_center.not_loaded.no_workspace",
+                    false => "command_center.not_loaded.no_tab",
+                };
+                self.note = Some(Note::refused(language::text(cx, why)));
             }
         }
         cx.notify();
