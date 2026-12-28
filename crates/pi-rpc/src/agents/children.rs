@@ -157,6 +157,8 @@ pub(super) struct Children {
     sessions: PathBuf,
     /// Who serves the session's own model, when that is known.
     pub provider: Option<String>,
+    /// The session's own profile, in place of the one of the user's files.
+    pub profile: Option<Profile>,
     input: Sender<Input>,
     list: Vec<Child>,
     /// Their files, from the first one's.
@@ -168,6 +170,7 @@ impl Children {
         let provider = options.spec.profile;
         Self {
             provider: (!provider.is_empty()).then(|| provider.into()),
+            profile: None,
             options,
             cwd: cwd.into(),
             sessions: sessions.into(),
@@ -203,8 +206,11 @@ impl Children {
         let profile = self.profile(&places);
         let about = match &profile {
             Ok(Some(profile)) => {
-                let name = &profile.name;
-                format!("The user's profile {name:?} says who runs some of them. ")
+                let whose = match &profile.name {
+                    Some(name) => format!("user's profile {name:?}"),
+                    None => "session's profile".into(),
+                };
+                format!("The {whose} says who runs some of them. ")
             }
             Ok(None) => String::new(),
             Err(why) => format!("The user's profile can't be used: {why}. "),
@@ -277,7 +283,10 @@ impl Children {
     }
 
     fn profile(&self, places: &Places) -> Result<Option<Profile>, String> {
-        profile::active(&self.cwd, &places.config)
+        match &self.profile {
+            Some(profile) => Ok(Some(profile.clone())),
+            None => profile::active(&self.cwd, &places.config),
+        }
     }
 
     /// `run_agent`. The agent takes the session's permission mode as it starts,

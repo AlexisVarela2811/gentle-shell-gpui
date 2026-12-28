@@ -1,6 +1,7 @@
 //! The user's profile, which says the model and effort of each role: Gentle
 //! Shell's own files (gentle-pi `lib/agent-profiles.ts` and
-//! `lib/agent-profile-pin.ts`), only read, each time they are needed.
+//! `lib/agent-profile-pin.ts`), only read, each time they are needed; or what a
+//! Gentle Shell session says its own is.
 
 use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
@@ -8,29 +9,55 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use gentle_core::profiles::{
-    PinRead, PinStatus, RouteEntry, Routing, inherited_profile, parse_pin, parse_profiles,
+    PinRead, PinStatus, RouteEntry, Routing, inherited_profile, normalize_routing, parse_pin,
+    parse_profiles,
 };
+use serde_json::Value;
 
 /// Far more than a pin has.
 const MAX_PIN: u64 = 64 * 1024;
 
-/// The profile that counts in a folder.
+/// The profile that counts in a folder, or in a session.
+#[derive(Clone)]
 pub(super) struct Profile {
-    pub name: String,
+    /// One the session made for itself can have none.
+    pub name: Option<String>,
     routing: Routing,
     /// The roles it says something about that can't be read.
     unread: Vec<String>,
-    store: PathBuf,
+    /// The file it is in; none of a session's.
+    store: Option<PathBuf>,
 }
 
 impl Profile {
+    /// A session's own: `{"name":...,"agents":{ROLE: entry}}`, each entry as in
+    /// the files. None when it is something else.
+    pub fn of_session(given: &Value) -> Option<Self> {
+        let agents = &given["agents"];
+        let routing = normalize_routing(agents)?;
+        let roles = agents.as_object()?.keys();
+        let unread = roles.filter(|role| !routing.contains(role));
+        Some(Self {
+            unread: unread.cloned().collect(),
+            name: given["name"].as_str().map(Into::into),
+            routing,
+            store: None,
+        })
+    }
+
     /// What it says about `role`. The session itself has a name in it that
     /// isn't a role's.
     pub fn of(&self, role: &str) -> Result<Option<&RouteEntry>, String> {
         if self.unread.iter().any(|name| name == role) {
-            let (name, store) = (&self.name, self.store.display());
+            let name = match &self.name {
+                Some(name) => format!("{name:?}"),
+                None => "the session's".into(),
+            };
+            let store = self.store.as_ref();
+            let store = store.map(|store| format!(" in {}", store.display()));
+            let store = store.unwrap_or_default();
             return Err(format!(
-                "what {name:?} says about {role:?} in {store} can't be read"
+                "what {name} says about {role:?}{store} can't be read"
             ));
         }
         let mut roles = self.routing.roles();
@@ -69,9 +96,9 @@ pub(super) fn active(cwd: &Path, config: &Path) -> Result<Option<Profile>, Strin
     let unread = drops.agents.into_iter().filter(|(of, _)| *of == name);
     Ok(Some(Profile {
         unread: unread.map(|(_, role)| role).collect(),
-        name,
+        name: Some(name),
         routing,
-        store,
+        store: Some(store),
     }))
 }
 

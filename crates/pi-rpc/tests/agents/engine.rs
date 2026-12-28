@@ -143,6 +143,125 @@ fn a_role_takes_the_model_of_the_session() {
     assert_eq!(after(&args(&shell, 1), "--model"), Some("openai/gpt"));
 }
 
+/// The session's own profile, which Gentle Shell can have changed only here.
+#[test]
+fn the_profile_of_the_session_counts_in_place_of_the_files() {
+    let child = Folder::of("claude");
+    child.script(0, &answers("Hi"));
+    let folder = session("claude", &[&child]);
+    role(
+        &folder,
+        "named",
+        "model: claude-code/defined\nthinking: high",
+    );
+    role(&folder, "only", "model: claude-code/defined");
+    let files = json!({"kind": "gentle-pi.agent_model_profiles", "version": 1,
+        "active": "files", "profiles": {"files": {
+            "named": "claude-code/files", "only": "claude-code/files"}}});
+    let store = folder.dir.join("gentle-ai").join("profiles.json");
+    std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+    std::fs::write(&store, files.to_string()).unwrap();
+    let mut pi = engine(&folder, LONG);
+    let mut calls = 0;
+    let mut run = |pi: &mut Translator, mut ask: Value| {
+        calls += 1;
+        ask["task"] = json!("x");
+        call(pi, &format!("c{calls}"), "run_agent", ask);
+        result(pi, &format!("c{calls}"))
+    };
+    let mut with = |pi: &mut Translator, ask: Value, model: &str, effort: Option<&str>| {
+        let (said, failed) = run(pi, ask);
+        assert!(!failed, "{said}");
+        let got = args(&child, child.starts());
+        let got = (after(&got, "--model"), after(&got, "--effort"));
+        assert_eq!(got, (Some(model), effort));
+    };
+    let (named, only) = (json!({"role": "named"}), json!({"role": "only"}));
+    let about = |pi: &mut Translator, id: &str| {
+        ask(pi, id, "tools/list", json!({}));
+        let about = reply(pi, id)["result"]["tools"][0]["description"].take();
+        about.as_str().unwrap().to_string()
+    };
+    with(&mut pi, named.clone(), "files", Some("high"));
+
+    let entry = json!({"model": "claude-code/session", "thinking": "low"});
+    let mine = json!({"name": "mine", "agents": {"named": entry}});
+    pi.get(json!({"type": "set_profile", "profile": mine}));
+    with(&mut pi, named.clone(), "session", Some("low"));
+    // The files' names this one, and the session's doesn't.
+    with(&mut pi, only.clone(), "defined", None);
+    let asked = json!({"role": "named", "model": "claude-code/asked"});
+    with(&mut pi, asked, "asked", Some("low"));
+    let said = about(&mut pi, "l1");
+    for part in [
+        "The user's profile \"mine\" says who runs some of them.",
+        "- named (claude-code/session, low)",
+        "- only (claude-code/defined)",
+    ] {
+        assert!(said.contains(part), "{said}");
+    }
+
+    // Without a name, and a model alone, as Gentle Shell also keeps them.
+    let plain = json!({"agents": {"named": "claude-code/plain"}});
+    pi.get(json!({"type": "set_profile", "profile": plain}));
+    with(&mut pi, named.clone(), "plain", Some("high"));
+    let said = about(&mut pi, "l2");
+    assert!(
+        said.contains("The session's profile says who runs some of them."),
+        "{said}"
+    );
+
+    // What isn't a profile changes nothing.
+    for wrong in [
+        json!({}),
+        json!({"profile": 7}),
+        json!({"profile": {"agents": []}}),
+    ] {
+        let mut command = wrong;
+        command["type"] = json!("set_profile");
+        assert_eq!(
+            pi.refused(command),
+            "This isn't a profile: the one before stays"
+        );
+    }
+    with(&mut pi, named.clone(), "plain", Some("high"));
+
+    pi.get(json!({"type": "set_profile", "profile": null}));
+    with(&mut pi, named, "files", Some("high"));
+    with(&mut pi, only, "files", None);
+}
+
+#[test]
+fn a_role_the_sessions_profile_says_something_unreadable_of_does_not_start() {
+    let child = Folder::of("claude");
+    child.script(0, &answers("Hi"));
+    let folder = session("claude", &[&child]);
+    role(&folder, "bad", "model: claude-code/defined");
+    role(&folder, "good", "model: claude-code/defined");
+    let mut pi = engine(&folder, LONG);
+    for entry in [json!(7), json!({"thinking": "enormous"}), json!("a model")] {
+        let profile = json!({"name": "mine", "agents": {"bad": entry}});
+        pi.get(json!({"type": "set_profile", "profile": profile}));
+        call(
+            &mut pi,
+            "b",
+            "run_agent",
+            json!({"role": "bad", "task": "x"}),
+        );
+        let why = "The agent wasn't started, because the user's profile can't be used: \
+            what \"mine\" says about \"bad\" can't be read.";
+        assert_eq!(result(&mut pi, "b"), (why.into(), true));
+    }
+    assert_eq!(child.starts(), 0);
+    call(
+        &mut pi,
+        "g",
+        "run_agent",
+        json!({"role": "good", "task": "x"}),
+    );
+    assert!(!result(&mut pi, "g").1);
+}
+
 /// Until it is told, and when it doesn't know the mode, the one that asks.
 #[test]
 fn an_agent_is_never_freer_than_the_tab() {

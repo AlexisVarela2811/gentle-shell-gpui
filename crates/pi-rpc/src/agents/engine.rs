@@ -50,6 +50,15 @@
 //!   know, it is `normal`, which asks for everything.
 //! - `{"type":"set_model","id":ID,"provider":P,"modelId":M}`: the session's, at
 //!   the start and at every change. A role that has none takes it.
+//! - `{"type":"set_profile","id":ID,"profile":{"name":NAME,"agents":{ROLE:
+//!   "provider/model"|{"model":...,"thinking":...}}}|null}`: the profile this
+//!   session has, at the start and at every change, with the entries as Gentle
+//!   Shell keeps them (`modelProfiles`); NAME is only for the texts and can be
+//!   left out. It counts in place of the one of the user's files, for the
+//!   agents that start and the descriptions listed from then on: a role it
+//!   doesn't name runs as its definition says, whatever the files say. A role
+//!   whose entry can't be read doesn't start. `null`, as until it is told: the
+//!   files'. Something else is refused, and the one before stays.
 //! - `{"type":"abort","id":ID}`: the user stopped the turn. The agents that a
 //!   call waits for stop, the rest go on, and every open dialog is a no.
 //! - `{"type":"cancel_subagent","id":ID,"taskId":TASK}`: the user stops the
@@ -71,6 +80,7 @@ use super::host::{GRACE, Input, read_commands};
 use super::log::Log;
 use super::mcp::{self, Server};
 use super::pi::Pi;
+use super::profile::Profile;
 use super::{Options, Reply, Spec};
 use crate::desktop_rpc::PermissionMode;
 
@@ -189,6 +199,15 @@ impl Engine {
                 self.children.provider = given("provider");
                 self.pi.model = given("modelId");
                 Ok(Value::Null)
+            }
+            "set_profile" => {
+                let own = match command.get("profile") {
+                    Some(Value::Null) => Ok(None),
+                    given => given.and_then(Profile::of_session).map(Some).ok_or(()),
+                };
+                let own = own.map(|own| self.children.profile = own);
+                own.map(|()| Value::Null)
+                    .map_err(|()| "This isn't a profile: the one before stays".into())
             }
             "abort" => {
                 self.children.stop_turn(&mut self.pi, &mut self.server);
