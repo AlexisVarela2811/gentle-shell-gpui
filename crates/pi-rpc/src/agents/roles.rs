@@ -252,7 +252,7 @@ fn parse(text: &str, file: &Path, overlay: &Overlay) -> Result<Definition, Strin
     let given = given.into_iter().filter(|tool| !tool.is_empty()).collect();
     let marked = text.lines().any(|line| line == LOCAL_TOOLS);
     Ok(Definition {
-        tools: overlay.apply(&name, given, marked),
+        tools: overlay.apply(&name, given, marked)?,
         description: line("description").unwrap_or_default(),
         prompt: body.into(),
         model: line("model"),
@@ -336,8 +336,9 @@ fn overlay(places: &Places) -> Overlay {
 
 impl Overlay {
     /// The tools of `role`, whose definition gives `tools`; `marked` when none
-    /// there means none.
-    fn apply(&self, role: &str, mut tools: Vec<String>, marked: bool) -> Tools {
+    /// there means none. An error when some are taken from one that has all:
+    /// which ones all are, only its program knows.
+    fn apply(&self, role: &str, mut tools: Vec<String>, marked: bool) -> Result<Tools, String> {
         let all = tools.is_empty() && !marked;
         for (_, tool, given) in self.0.iter().filter(|(of, ..)| of == role) {
             if !*given {
@@ -347,9 +348,17 @@ impl Overlay {
             }
         }
         if all && tools.is_empty() {
-            return None;
+            let of_role = self.0.iter().filter(|(of, ..)| of == role);
+            let taken: Vec<_> = of_role.map(|(_, tool, _)| &**tool).collect();
+            if taken.is_empty() {
+                return Ok(None);
+            }
+            return Err(format!(
+                "the user takes {} from it, and it doesn't list its tools: list them in \"tools\"",
+                taken.join(", ")
+            ));
         }
         tools.retain(|name| name != NO_OTHER);
-        Some(tools)
+        Ok(Some(tools))
     }
 }

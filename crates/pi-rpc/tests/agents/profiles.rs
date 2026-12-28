@@ -281,3 +281,26 @@ fn the_tool_says_who_runs_each_role() {
         "{said}"
     );
 }
+
+/// One whose definition gives it every tool can't lose some: it doesn't start
+/// as if the user had taken nothing.
+#[test]
+fn a_role_with_every_tool_does_not_start_once_the_user_takes_some() {
+    let child = Folder::of("claude");
+    child.script(0, &answers("Hi"));
+    let folder = session("claude", &[&child]);
+    role(&folder, "every", "description: x");
+    let tools = store(&folder).with_file_name("tools.json");
+    let mut pi = folder.start_with(&["--wait-ms", LONG]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    write(&tools, r#"{"every": {"remove": ["bash", "write"]}}"#);
+    let (said, failed) = mcp.run("run_agent", task("every", "x"));
+    assert!(
+        failed && said.contains("takes bash, write from it"),
+        "{said}"
+    );
+    assert_eq!(child.starts(), 0);
+    write(&tools, "{}");
+    let (said, failed) = mcp.run("run_agent", task("every", "x"));
+    assert!(!failed, "{said}");
+}
