@@ -2,7 +2,8 @@
 //! out. The browser card puts one in its body, the device panel one per
 //! device tab and generative UI one per expanded HTML surface (sandboxed).
 //! The native view sits above everything GPUI draws, so it hides while a
-//! screen or a dialog covers the window, and it only exists while the
+//! screen or a dialog covers the window, gives way to a toast over it (see
+//! [`super::toasts`]), and only exists while the
 //! surface is shown: a hidden page costs no web process. A page an agent
 //! drives keeps running out of sight, until the agent leaves it alone for
 //! [`PARKED_PAGE_IDLE`].
@@ -68,6 +69,9 @@ pub struct WebSurface {
     /// calls at that boundary instead, including their visibility argument.
     #[cfg(test)]
     pub(crate) placements: Option<Rc<std::cell::Cell<(usize, bool)>>>,
+    /// The toasts over the page at its last recorded placement.
+    #[cfg(test)]
+    pub(crate) under_toasts: Vec<Bounds<Pixels>>,
     /// The view is being built (see `place`).
     creating: bool,
     failed: Option<String>,
@@ -114,6 +118,8 @@ impl WebSurface {
             view: None,
             #[cfg(test)]
             placements: None,
+            #[cfg(test)]
+            under_toasts: Vec::new(),
             creating: false,
             failed: None,
             _pump: None,
@@ -377,14 +383,22 @@ impl WebSurface {
         if self.failed.is_some() || self.creating || self.hidden {
             return;
         }
-        let visible = !self.covered;
+        // A page under a toast is clipped around it where the system can
+        // (Linux), and hidden elsewhere.
+        let toasts = super::toasts::toasts_over(bounds, window, cx);
+        let visible = !self.covered && (cfg!(target_os = "linux") || toasts.is_empty());
         #[cfg(test)]
         if let Some(placements) = &self.placements {
             placements.set((placements.get().0 + 1, visible));
+            self.under_toasts = toasts;
             return;
         }
         if let Some(view) = &mut self.view {
+            #[cfg(target_os = "linux")]
+            let visible = visible && (toasts.is_empty() || native::can_clip());
             view.place(window, bounds, visible);
+            #[cfg(target_os = "linux")]
+            view.clip(window.scale_factor(), bounds, &toasts);
             return;
         }
         self.build(bounds, true, window, cx);

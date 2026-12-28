@@ -41,6 +41,7 @@ pub mod cli;
 pub mod external;
 mod surface;
 pub use surface::WebSurface;
+mod toasts;
 
 /// The `browser` tool every agent loads (`gentle-browser.ts`), written into
 /// the app's extensions folder with this executable's path in it.
@@ -554,6 +555,7 @@ impl Global for NamedProfiles {}
 /// the app open.
 pub fn init(cx: &mut App) {
     external::init(cx);
+    toasts::init(cx);
     let layout = crate::shared::themes::store_path()
         .and_then(|path| crate::shared::themes::read_key(&path, LAYOUT_KEY))
         .map(|value| CardLayout::from_json(&value))
@@ -907,7 +909,7 @@ impl BrowserPanel {
     }
 
     /// Dock the card or float it; later cards open the same way.
-    fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+    pub(crate) fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.mode = mode;
         self.responsive_floating = false;
         self.responsive_suspended = false;
