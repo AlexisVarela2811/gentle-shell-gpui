@@ -1,5 +1,6 @@
-//! Where the toasts are, for the native pages. A native view paints above
-//! everything GPUI draws, so a page under a toast has to give way. The toast
+//! Where the toasts are, for the native pages on Linux and Windows (on macOS
+//! toasts float over them). There a native view paints above everything GPUI
+//! draws, so a page under a toast has to give way. The toast
 //! library exposes no bounds, so each toast gets, as it is created, an
 //! invisible element in its content slot that records where it was drawn:
 //! every prepaint of a frame runs before its paint, where the pages are

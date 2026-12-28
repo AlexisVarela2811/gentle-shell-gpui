@@ -424,7 +424,7 @@ fn x11_rect(bounds: Bounds<Pixels>, scale: f32) -> wry::Rect {
 
 /// The page lives in its own native window here, which gives the keyboard
 /// back when the app's window is clicked.
-pub(super) fn reclaim_keyboard(_window: &Window) {}
+pub(super) fn reclaim_keyboard(_window: &mut Window, _cx: &mut gpui_kit::App) {}
 
 /// A cairo surface (premultiplied BGRA) as PNG bytes.
 fn surface_png(surface: gtk::cairo::Surface) -> Result<Vec<u8>, String> {

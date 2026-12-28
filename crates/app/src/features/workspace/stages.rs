@@ -2056,6 +2056,81 @@ mod tests {
         Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
     }
 
+    /// A page with the keyboard gives it back to where it was in the app when
+    /// the app is clicked, something covers the page, it hides or it goes;
+    /// covering a page without the keyboard moves nothing.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn a_page_gives_the_keyboard_back_to_the_app(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, VisualTestContext};
+
+        let (mut cx, panel, _) = idle_page(cx);
+        let surface = panel.read_with(&cx, |panel, _| panel.surface().clone());
+        let app = cx.update(|window, cx| window.focused(cx).expect("the app has the keyboard"));
+        let host = |cx: &mut VisualTestContext| {
+            let page = cx.update(|window, cx| {
+                surface.update(cx, |surface, cx| surface.host_test_page(window, cx))
+            });
+            cx.run_until_parked();
+            page
+        };
+        let click_page = |cx: &mut VisualTestContext, page: &gpui_kit::FocusHandle| {
+            cx.update(|window, cx| window.focus(page, cx));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert!(panel.read(cx).has_keyboard(window, cx), "the page has it")
+            });
+        };
+        let given_back = |cx: &mut VisualTestContext, how: &str| {
+            cx.run_until_parked();
+            cx.update(|window, _| {
+                assert!(
+                    app.is_focused(window),
+                    "{how}: {:?}",
+                    window.context_stack()
+                )
+            });
+        };
+        let cover = |cx: &mut VisualTestContext, covered| {
+            cx.update(|_, cx| {
+                surface.update(cx, |surface, cx| surface.set_covered(covered, cx));
+            })
+        };
+
+        let page = host(&mut cx);
+        cover(&mut cx, true);
+        given_back(&mut cx, "it never left");
+
+        click_page(&mut cx, &page);
+        let title_bar = gpui_kit::point(gpui_kit::px(4.), gpui_kit::px(4.));
+        cx.simulate_mouse_down(title_bar, gpui_kit::MouseButton::Left, Modifiers::none());
+        given_back(&mut cx, "the app was clicked");
+
+        click_page(&mut cx, &page);
+        let inside = panel.read_with(&cx, |panel, _| panel.geometry.page.get().unwrap().center());
+        cx.simulate_mouse_down(inside, gpui_kit::MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(page.is_focused(window), "the page was clicked"));
+
+        click_page(&mut cx, &page);
+        cover(&mut cx, true);
+        given_back(&mut cx, "covered");
+
+        click_page(&mut cx, &page);
+        cx.update(|_, cx| surface.update(cx, |surface, cx| surface.hide(cx)));
+        given_back(&mut cx, "hidden");
+
+        cx.update(|_, cx| surface.update(cx, |surface, cx| surface.show(cx)));
+        cx.run_until_parked();
+        click_page(&mut cx, &page);
+        cx.update(|_, cx| {
+            surface.update(cx, |surface, cx| {
+                surface.set_profile(gentle_core::browser::Profile::Private, cx)
+            })
+        });
+        given_back(&mut cx, "started again in another profile");
+    }
+
     /// Insertion order is deliberately the opposite of paint order: even a
     /// newer dock sits behind the float. Only the float's header overlaps.
     #[gpui::test]
@@ -2215,11 +2290,11 @@ mod tests {
         );
     }
 
-    /// Toasts draw over a page's native view, which paints above them: a
-    /// touched page gives way (clipped around the toast on Linux, hidden
-    /// elsewhere), comes back whole when the toast leaves, and then idles.
+    /// A toast is readable over a page it touches: it floats over it on
+    /// macOS, the page is clipped around it on Linux and hides on Windows.
+    /// The page is whole again when the toast leaves, and then idles.
     #[gpui::test]
-    fn a_toast_clips_or_hides_only_the_page_it_touches(cx: &mut TestAppContext) {
+    fn a_toast_hides_only_the_page_it_touches_and_only_on_windows(cx: &mut TestAppContext) {
         use gpui_kit::component::{WindowExt as _, button::Button, notification::Notification};
         use gpui_kit::{InteractiveElement as _, Modifiers, point, px};
 
@@ -2231,7 +2306,7 @@ mod tests {
         let count = |cx: &mut gpui_kit::VisualTestContext| {
             cx.update(|window, cx| window.notifications(cx).len())
         };
-        let clips = cfg!(target_os = "linux");
+        let shows = !cfg!(target_os = "windows");
         let mode = |cx: &mut gpui_kit::VisualTestContext, mode| {
             cx.update(|_, cx| panel.update(cx, |p, cx| p.set_mode(mode, cx)));
             cx.run_until_parked();
@@ -2259,7 +2334,7 @@ mod tests {
             .advance_clock(std::time::Duration::from_secs(2));
         let toasts = under(&mut cx);
         assert_eq!(toasts.len(), 1, "the docked page is under the toast");
-        assert_eq!(placements.get().1, clips, "clipped on Linux, else hidden");
+        assert_eq!(placements.get().1, shows, "hidden only on Windows");
         assert!(!panel.read_with(&cx, |p, cx| p.surface().read(cx).is_covered()));
         let card = toasts[0];
         let action = cx
