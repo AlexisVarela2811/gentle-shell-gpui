@@ -2056,10 +2056,11 @@ mod tests {
         Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
     }
 
-    /// Toasts draw over the page; its native view would hide them, so it
-    /// hides while one is up and comes back when they are gone.
+    /// On macOS GPUI draws over the page, so a toast floats on it and the
+    /// page stays; elsewhere the native view would hide the toast, so it
+    /// hides while one is up. A dialog hides the page everywhere.
     #[gpui::test]
-    fn a_toast_hides_the_page_under_it(cx: &mut TestAppContext) {
+    fn a_toast_leaves_the_page_only_where_it_can_float_over_it(cx: &mut TestAppContext) {
         use super::super::view::tests::workspace_window;
         use gpui_kit::VisualTestContext;
         use gpui_kit::component::{WindowExt as _, notification::Notification};
@@ -2079,12 +2080,96 @@ mod tests {
         cx.update(|window, cx| {
             window.push_notification(Notification::warning("Blocked: T12").autohide(false), cx)
         });
-        assert!(covered(&mut cx), "the page must not draw over the toast");
+        assert_eq!(
+            covered(&mut cx),
+            !cfg!(target_os = "macos"),
+            "the page shows under the toast on macOS and hides elsewhere"
+        );
+        cx.update(|window, cx| {
+            window.open_alert_dialog(cx, |alert, _, _| alert.title("Cover the page"))
+        });
+        assert!(covered(&mut cx), "a dialog hides the page, toast or not");
+        cx.update(|window, cx| window.close_dialog(cx));
         cx.update(|window, cx| window.clear_notifications(cx));
         // It still draws while it slides out.
         cx.executor()
             .advance_clock(std::time::Duration::from_secs(2));
         assert!(!covered(&mut cx), "the page comes back with the toast gone");
+    }
+
+    /// A page with the keyboard gives it back to where it was in the app when
+    /// the app is clicked, something covers the page, it hides or it goes;
+    /// covering a page without the keyboard moves nothing.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn a_page_gives_the_keyboard_back_to_the_app(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, VisualTestContext};
+
+        let (mut cx, panel, _) = idle_page(cx);
+        let surface = panel.read_with(&cx, |panel, _| panel.surface().clone());
+        let app = cx.update(|window, cx| window.focused(cx).expect("the app has the keyboard"));
+        let host = |cx: &mut VisualTestContext| {
+            let page = cx.update(|window, cx| {
+                surface.update(cx, |surface, cx| surface.host_test_page(window, cx))
+            });
+            cx.run_until_parked();
+            page
+        };
+        let click_page = |cx: &mut VisualTestContext, page: &gpui_kit::FocusHandle| {
+            cx.update(|window, cx| window.focus(page, cx));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert!(panel.read(cx).has_keyboard(window, cx), "the page has it")
+            });
+        };
+        let given_back = |cx: &mut VisualTestContext, how: &str| {
+            cx.run_until_parked();
+            cx.update(|window, _| {
+                assert!(
+                    app.is_focused(window),
+                    "{how}: {:?}",
+                    window.context_stack()
+                )
+            });
+        };
+        let cover = |cx: &mut VisualTestContext, covered| {
+            cx.update(|_, cx| {
+                surface.update(cx, |surface, cx| surface.set_covered(covered, cx));
+            })
+        };
+
+        let page = host(&mut cx);
+        cover(&mut cx, true);
+        given_back(&mut cx, "it never left");
+
+        click_page(&mut cx, &page);
+        let title_bar = gpui_kit::point(gpui_kit::px(4.), gpui_kit::px(4.));
+        cx.simulate_mouse_down(title_bar, gpui_kit::MouseButton::Left, Modifiers::none());
+        given_back(&mut cx, "the app was clicked");
+
+        click_page(&mut cx, &page);
+        let inside = panel.read_with(&cx, |panel, _| panel.geometry.page.get().unwrap().center());
+        cx.simulate_mouse_down(inside, gpui_kit::MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(page.is_focused(window), "the page was clicked"));
+
+        click_page(&mut cx, &page);
+        cover(&mut cx, true);
+        given_back(&mut cx, "covered");
+
+        click_page(&mut cx, &page);
+        cx.update(|_, cx| surface.update(cx, |surface, cx| surface.hide(cx)));
+        given_back(&mut cx, "hidden");
+
+        cx.update(|_, cx| surface.update(cx, |surface, cx| surface.show(cx)));
+        cx.run_until_parked();
+        click_page(&mut cx, &page);
+        cx.update(|_, cx| {
+            surface.update(cx, |surface, cx| {
+                surface.set_profile(gentle_core::browser::Profile::Private, cx)
+            })
+        });
+        given_back(&mut cx, "started again in another profile");
     }
 
     /// Insertion order is deliberately the opposite of paint order: even a

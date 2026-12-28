@@ -1,12 +1,21 @@
-//! The in-app browser on macOS: WKWebView as a subview of the window's
-//! content view. AppKit clips nothing GPUI draws, so its layer is rounded to
-//! the card body's corners.
+//! The in-app browser on macOS: WKWebView in a view GPUI composites under
+//! what it draws ([`gpui_kit::NativeView`]), so a toast floats over the page.
+//! GPUI decides where that view is, whether it shows and, by its own focus,
+//! whether it has the keyboard; the page only fills it.
 
+use std::collections::HashMap;
 use std::ptr::NonNull;
+use std::rc::Rc;
 
 use gentle_core::browser::Profile;
 
-use gpui_kit::{Bounds, Pixels, Window};
+use gpui_kit::{
+    App, FocusHandle, Focusable as _, Global, Pixels, Size, WeakFocusHandle, Window, WindowId,
+};
+use objc2::rc::Retained;
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::{NSAutoresizingMaskOptions, NSView};
+use objc2_foundation::NSSize;
 use raw_window_handle::{
     AppKitWindowHandle, HandleError, HasWindowHandle, RawWindowHandle, WindowHandle,
 };
@@ -39,17 +48,65 @@ pub(super) fn host(window: &Window) -> Result<Host, String> {
     }
 }
 
+define_class!(
+    /// The view GPUI places, with the page inside. In full screen WebKit
+    /// swaps the page for a placeholder of its own in here, so GPUI sizes
+    /// and hides that one and never the page in WebKit's window.
+    // SAFETY: NSView has no subclassing requirements this breaks.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    struct PageFrame;
+
+    impl PageFrame {
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            true
+        }
+
+        /// GPUI gives the keyboard to this view: it is the page's.
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            match (self.window(), self.subviews().firstObject()) {
+                (Some(window), Some(page)) => window.makeFirstResponder(Some(&page)),
+                _ => false,
+            }
+        }
+    }
+);
+
+impl PageFrame {
+    /// Rounded to the card body's corners, which GPUI paints around it.
+    fn new(main: MainThreadMarker) -> Retained<Self> {
+        // SAFETY: NSView's plain initializer.
+        let frame: Retained<Self> = unsafe { msg_send![Self::alloc(main), init] };
+        frame.setWantsLayer(true);
+        if let Some(layer) = frame.layer() {
+            layer.setCornerRadius(crate::shared::floating::BODY_RADIUS as f64);
+            layer.setMasksToBounds(true);
+        }
+        frame
+    }
+
+    /// Put `page` in here, filling it at any size.
+    fn hold(&self, page: &NSView) {
+        self.addSubview(page);
+        page.setFrame(self.bounds());
+        page.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+    }
+}
+
 pub(super) struct NativeView {
     _leader: Option<LeaderMonitor>,
+    /// GPUI's hold on `frame`, once attached. Dropping it takes the frame
+    /// out of the window, so it goes before the page.
+    hosted: Option<gpui_kit::NativeView>,
+    frame: Retained<PageFrame>,
     /// Shared with what waits for WebKit to be done with a page in full
-    /// screen: its drop, and showing it where it was asked meanwhile.
-    webview: std::rc::Rc<wry::WebView>,
-    /// Where the page was asked to show while WebKit had it.
-    wanted: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
-    /// GPUI's view, which gets the keyboard back when this view goes.
-    host: NonNull<std::ffi::c_void>,
-    /// Where it was last placed, and whether it showed.
-    placed: Option<(Bounds<Pixels>, bool)>,
+    /// screen: its drop.
+    webview: Rc<wry::WebView>,
 }
 
 impl NativeView {
@@ -63,6 +120,7 @@ impl NativeView {
         relays: super::Relays,
     ) -> Result<Self, String> {
         use wry::WebViewBuilderExtDarwin as _;
+        let main = MainThreadMarker::new().ok_or("The browser needs the main thread.")?;
         let builder = wry::WebViewBuilder::new()
             .with_url(url)
             // Runs before the page's own scripts (a device panel names its device).
@@ -85,14 +143,46 @@ impl NativeView {
         }
         .build_as_child(&host)
         .map_err(|error| format!("The browser could not start: {error}"))?;
-        round_corners(&webview);
         Ok(Self {
             _leader: None,
-            webview: std::rc::Rc::new(webview),
-            wanted: Default::default(),
-            host: host.0,
-            placed: None,
+            hosted: None,
+            frame: PageFrame::new(main),
+            webview: Rc::new(webview),
         })
+    }
+
+    /// Hand the page to GPUI, which hides it until it is drawn as an element
+    /// ([`Self::page`]) and leaves it at `size` until then: a page an agent
+    /// drives out of sight is laid out at that size.
+    pub(super) fn attach(
+        &mut self,
+        size: Size<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<(), String> {
+        use wry::WebViewExtMacOS as _;
+        self.frame.setFrameSize(NSSize::new(
+            size.width.as_f32().max(1.) as f64,
+            size.height.as_f32().max(1.) as f64,
+        ));
+        // wry built it hidden in GPUI's view; from here only the frame hides.
+        self.frame.hold(&self.webview.webview());
+        let _ = self.webview.set_visible(true);
+        let frame = NonNull::from(&*self.frame).cast();
+        // SAFETY: a live NSView in no other view, which only GPUI places,
+        // hides and moves from here on.
+        let hosted = unsafe { gpui_kit::NativeView::new(frame, window, cx) }
+            .map_err(|error| format!("The browser could not start: {error}"))?;
+        let (r, g, b, _) = super::page_background();
+        hosted.set_background(gpui_kit::rgb(u32::from_be_bytes([0, r, g, b])), cx);
+        know_page(&hosted, cx);
+        self.hosted = Some(hosted);
+        Ok(())
+    }
+
+    /// The page as GPUI draws it; `None` until it is attached.
+    pub(super) fn page(&self) -> Option<&gpui_kit::NativeView> {
+        self.hosted.as_ref()
     }
 
     /// WebKit has the page: an element went full screen (a video's own
@@ -103,61 +193,12 @@ impl NativeView {
         full_screen_state(&*self.webview.webview()) != 0
     }
 
-    /// Put the page back in the app's window: WebKit leaves a page it was
-    /// asked to take out of full screen (`conceal`) in no window at all.
-    fn attach(webview: &wry::WebView, host: NonNull<std::ffi::c_void>) {
-        use wry::WebViewExtMacOS as _;
-        let page = webview.webview();
-        // SAFETY: on the main thread; GPUI's content view outlives the page.
-        unsafe {
-            if page.superview().is_none() {
-                let host: &objc2_app_kit::NSView = host.cast().as_ref();
-                host.addSubview(&page);
-            }
-        }
-    }
-
     /// Watch the page for the surface's leader binding (read at each key,
     /// so a rebind needs no new monitor).
     pub(super) fn watch_pane_leader(&mut self, leader: super::PaneLeaderSlot) {
         if self._leader.is_none() {
-            self._leader = LeaderMonitor::install(&self.webview, self.host, leader);
+            self._leader = LeaderMonitor::install(&self.webview, leader);
         }
-    }
-
-    pub(super) fn place(&mut self, _window: &Window, bounds: Bounds<Pixels>, visible: bool) {
-        // In full screen the page fills WebKit's window: sizing it here would
-        // shrink it there. A call that hides it takes it out, as `conceal`
-        // does; the last one that shows it is applied when WebKit is done.
-        if self.in_full_screen() {
-            if !visible {
-                self.conceal();
-            } else if self.wanted.replace(Some(bounds)).is_none() {
-                use wry::WebViewExtMacOS as _;
-                let (webview, host) = (std::rc::Rc::downgrade(&self.webview), self.host);
-                let page = self.webview.webview();
-                show_after_full_screen(page, self.wanted.clone(), move |bounds| {
-                    if let Some(webview) = webview.upgrade() {
-                        Self::attach(&webview, host);
-                        let _ = webview.set_bounds(super::logical_rect(bounds));
-                        let _ = webview.set_visible(true);
-                    }
-                });
-            }
-            self.placed = None;
-            return;
-        }
-        if self.placed == Some((bounds, visible)) {
-            return;
-        }
-        self.wanted.set(None);
-        Self::attach(&self.webview, self.host);
-        let _ = self.webview.set_bounds(super::logical_rect(bounds));
-        let _ = self.webview.set_visible(visible);
-        if !visible {
-            give_keyboard_to(self.host);
-        }
-        self.placed = Some((bounds, visible));
     }
 
     pub(super) fn load_url(&self, url: &str) {
@@ -214,17 +255,23 @@ impl NativeView {
         let _ = self.webview.clear_all_browsing_data();
     }
 
-    /// Hide the view now; the next `place` shows it again.
+    /// The page is about to hide, which GPUI does once it isn't drawn: a
+    /// page in full screen has to leave it, as WebKit's window would stay.
     pub(super) fn conceal(&mut self) {
-        self.wanted.set(None);
-        if self.in_full_screen() {
-            // Its placeholder would stay over whatever covers the page.
-            use wry::WebViewExtMacOS as _;
-            leave_full_screen(&*self.webview.webview());
+        if !self.in_full_screen() {
+            return;
         }
-        let _ = self.webview.set_visible(false);
-        give_keyboard_to(self.host);
-        self.placed = None;
+        use wry::WebViewExtMacOS as _;
+        let page = self.webview.webview();
+        leave_full_screen(&*page);
+        // WebKit leaves a page it was asked to take out in no view at all.
+        let (frame, back) = (self.frame.clone(), page.clone());
+        after_full_screen(page, move || {
+            // SAFETY: asked on the main thread; the superview is retained.
+            if unsafe { back.superview() }.is_none() {
+                frame.hold(&back);
+            }
+        });
     }
 
     /// The page has the keyboard: a click in it made it the window's first
@@ -265,11 +312,7 @@ fn composing(window: &objc2_app_kit::NSWindow) -> bool {
 struct LeaderMonitor(objc2::rc::Retained<objc2::runtime::AnyObject>);
 
 impl LeaderMonitor {
-    fn install(
-        webview: &wry::WebView,
-        host: NonNull<std::ffi::c_void>,
-        leader: super::PaneLeaderSlot,
-    ) -> Option<Self> {
+    fn install(webview: &wry::WebView, leader: super::PaneLeaderSlot) -> Option<Self> {
         use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags as Flags};
         use wry::WebViewExtMacOS as _;
         let mtm = objc2::MainThreadMarker::new()?;
@@ -306,7 +349,6 @@ impl LeaderMonitor {
                         composing(&window),
                     )
                 {
-                    give_keyboard_to(host);
                     return std::ptr::null_mut();
                 }
             }
@@ -327,36 +369,23 @@ impl Drop for LeaderMonitor {
 
 impl Drop for NativeView {
     fn drop(&mut self) {
-        // A page that had the keyboard would take it with it: keys would go
-        // nowhere until the window is recreated.
-        give_keyboard_to(self.host);
-        self.wanted.set(None);
         use wry::WebViewExtMacOS as _;
+        let hosted = self.hosted.take();
         let page = self.webview.webview();
         if full_screen_state(&*page) != 0 {
-            // Dropped now, the page would leave its placeholder in the app's
-            // window for good: nothing else removes it. So it leaves full
-            // screen first, and goes once WebKit is done (dropped while
-            // WebKit is still leaving, the app aborts inside WebKit).
+            // The page leaves full screen first, and goes once WebKit is
+            // done (dropped while WebKit is still leaving, the app aborts
+            // inside WebKit). Its frame waits with it, hidden since nothing
+            // draws it, so WebKit's placeholder keeps its place until then
+            // and goes with the frame.
             leave_full_screen(&*page);
             let webview = self.webview.clone();
-            after_full_screen(page, move || drop(webview));
+            after_full_screen(page, move || {
+                drop(hosted);
+                drop(webview);
+            });
         }
     }
-}
-
-/// Show the page at the last of `wanted` once WebKit is done with it, unless
-/// that was withdrawn meanwhile (the page was hidden, or dropped).
-fn show_after_full_screen<T: objc2::Message + 'static>(
-    page: objc2::rc::Retained<T>,
-    wanted: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
-    show: impl FnOnce(Bounds<Pixels>) + 'static,
-) {
-    after_full_screen(page, move || {
-        if let Some(bounds) = wanted.take() {
-            show(bounds);
-        }
-    });
 }
 
 /// `WKFullscreenState`: 0 while the page is in the app's window, anything
@@ -420,41 +449,57 @@ fn after_full_screen<T: objc2::Message + 'static>(
     }
 }
 
-/// Make GPUI's view (`ns_view`) the window's first responder again. AppKit
-/// sends keys to the first responder; a click in a web page makes the page
-/// it, and GPUI's view never asks for it back on its own clicks, so typing
-/// in the app would stop working.
-fn give_keyboard_to(ns_view: NonNull<std::ffi::c_void>) {
-    // SAFETY: GPUI's content view lives as long as its window.
-    let view: &objc2_app_kit::NSView = unsafe { ns_view.cast().as_ref() };
-    let Some(window) = view.window() else { return };
-    let current = window.firstResponder();
-    let is_view = current
-        .as_deref()
-        .is_some_and(|responder| std::ptr::eq(responder, &**view));
-    if !is_view {
-        window.makeFirstResponder(Some(view));
+/// A click in a page moves GPUI's focus to the page. This is where the
+/// focus of the app's own was in each window, to go back there.
+#[derive(Default)]
+struct Keyboard {
+    pages: Vec<WeakFocusHandle>,
+    app: HashMap<WindowId, WeakFocusHandle>,
+}
+
+impl Global for Keyboard {}
+
+impl Keyboard {
+    fn is_page(focus: &FocusHandle, cx: &App) -> bool {
+        cx.try_global::<Self>()
+            .is_some_and(|keyboard| keyboard.pages.iter().any(|page| page == focus))
     }
 }
 
-/// A click reached GPUI (so not a web page): GPUI's view gets the keyboard.
-pub(super) fn reclaim_keyboard(window: &Window) {
-    if let Ok(RawWindowHandle::AppKit(handle)) =
-        HasWindowHandle::window_handle(window).map(|handle| handle.as_raw())
+/// Tell `page`'s focus from the app's own.
+pub(super) fn know_page(page: &gpui_kit::NativeView, cx: &mut App) {
+    let focus = page.focus_handle(cx).downgrade();
+    let pages = &mut cx.default_global::<Keyboard>().pages;
+    pages.retain(|page| page.upgrade().is_some());
+    pages.push(focus);
+}
+
+/// Remember what of the app's own has the focus. Called as a page is drawn:
+/// moving the focus draws the window, so that is before a click in the page.
+pub(super) fn remember_app_focus(window: &Window, cx: &mut App) {
+    if let Some(focus) = window.focused(cx).filter(|f| !Keyboard::is_page(f, cx)) {
+        let id = Window::window_handle(window).window_id();
+        cx.default_global::<Keyboard>()
+            .app
+            .insert(id, focus.downgrade());
+    }
+}
+
+/// If a page has the keyboard, the app gets it back, where it was.
+pub(super) fn reclaim_keyboard(window: &mut Window, cx: &mut App) {
+    if !window
+        .focused(cx)
+        .is_some_and(|focus| Keyboard::is_page(&focus, cx))
     {
-        give_keyboard_to(handle.ns_view);
+        return;
     }
-}
-
-/// Round the native view's own layer: GPUI's rounding doesn't clip a native
-/// view, which would otherwise show square corners inside the card.
-fn round_corners(webview: &wry::WebView) {
-    use wry::WebViewExtMacOS as _;
-    let view = webview.webview();
-    view.setWantsLayer(true);
-    if let Some(layer) = view.layer() {
-        layer.setCornerRadius(crate::shared::floating::BODY_RADIUS as f64);
-        layer.setMasksToBounds(true);
+    let id = Window::window_handle(window).window_id();
+    let app = cx
+        .try_global::<Keyboard>()
+        .and_then(|keyboard| keyboard.app.get(&id)?.upgrade());
+    match app {
+        Some(focus) => window.focus(&focus, cx),
+        None => window.blur(cx),
     }
 }
 
@@ -467,9 +512,7 @@ mod tests {
     use objc2::runtime::{AnyObject, NSObject};
     use objc2::{AllocAnyThread as _, DefinedClass as _, class, define_class, msg_send};
 
-    use gpui_kit::{Bounds, Pixels, point, px, size};
-
-    use super::{after_full_screen, show_after_full_screen};
+    use super::after_full_screen;
 
     define_class!(
         /// Stands for a web view: answers `fullscreenState` with what the
@@ -495,31 +538,6 @@ mod tests {
                 msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: seconds];
             let _: () = msg_send![&*run_loop, runUntilDate: &*until];
         }
-    }
-
-    /// Hidden and shown again at once, a page is asked to show while WebKit
-    /// is still taking it out of full screen: it shows where it was last
-    /// asked once WebKit is done, with no further layout, unless it was
-    /// hidden again meanwhile.
-    #[test]
-    fn a_page_shown_during_the_exit_shows_once_webkit_is_done() {
-        let at = |x: f32| Bounds::new(point(px(x), px(0.)), size(px(400.), px(300.)));
-        let run = |last: Option<Bounds<Pixels>>| {
-            let page = Page::alloc().set_ivars(Cell::new(3));
-            // SAFETY: NSObject's plain initializer.
-            let page: Retained<Page> = unsafe { msg_send![super(page), init] };
-            let (wanted, shown) = (Rc::new(Cell::new(Some(at(1.)))), Rc::new(Cell::new(None)));
-            let seen = shown.clone();
-            show_after_full_screen(page.clone(), wanted.clone(), move |b| seen.set(Some(b)));
-            run_for(0.3);
-            assert_eq!(shown.get(), None, "WebKit still has the page");
-            wanted.set(last);
-            page.ivars().set(0);
-            run_for(0.3);
-            shown.get()
-        };
-        assert_eq!(run(Some(at(2.))), Some(at(2.)));
-        assert_eq!(run(None), None);
     }
 
     /// A page dropped in full screen is kept while WebKit has it, however

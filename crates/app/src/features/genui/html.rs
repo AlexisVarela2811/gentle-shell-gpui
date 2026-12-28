@@ -945,7 +945,12 @@ impl HtmlView {
                     .whitespace_normal()
                     .child(error.clone()),
             ),
-            (None, None, Some(live)) => page.child(live.clone()),
+            (None, None, Some(live)) => {
+                live.update(cx, |live, _| {
+                    live.set_card(vec![ui::panel(), ui::surface()])
+                });
+                page.child(live.clone())
+            }
             (None, None, None) => page,
         };
         div()
