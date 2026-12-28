@@ -1009,7 +1009,7 @@ impl ManagedInstall {
         // the separators this computer joins with.
         if [&root, &prefix, &agent]
             .iter()
-            .any(|dir| dir.contains('\\'))
+            .any(|dir| !dir.starts_with('/') || dir.contains('\\'))
         {
             return None;
         }
@@ -1166,6 +1166,12 @@ impl ManagedInstall {
     }
 }
 
+/// `path` is absolute on this computer or in a backend, whose `/…`
+/// [`Path::is_absolute`] refuses on Windows.
+fn unix_install_path(path: &str) -> bool {
+    path.starts_with('/') || Path::new(path).is_absolute()
+}
+
 /// `path` of an install in a backend, always Unix: with `/`, whatever this
 /// computer joins paths with.
 fn there(path: &Path) -> String {
@@ -1242,8 +1248,7 @@ fn parse_unix_manifest(root: &Path, manifest: &Path) -> Option<(PathBuf, PathBuf
 /// `None` when `text` is invalid JSON, has an unknown schema or mode, has a
 /// `Destination` that does not match `canonical_root`, uses a PNPM layout, or
 /// specifies a non-absolute `Prefix`/`Agent`. Reads nothing: the paths may be
-/// a backend's, so they are told absolute by their `/`, which
-/// [`Path::is_absolute`] refuses on Windows.
+/// a backend's ([`unix_install_path`]).
 fn unix_manifest_paths(root: &str, canonical_root: &OsStr, text: &str) -> Option<(String, String)> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
     let obj = value.as_object()?;
@@ -1276,7 +1281,7 @@ fn unix_manifest_paths(root: &str, canonical_root: &OsStr, text: &str) -> Option
             None | Some(serde_json::Value::Null) => Some(format!("{root}/{lower}")),
             Some(v) => {
                 let s = v.as_str()?;
-                s.starts_with('/').then(|| s.to_string())
+                unix_install_path(s).then(|| s.to_string())
             }
         }
     };
@@ -1323,8 +1328,8 @@ fn windows_supervisor_root(script: &str) -> Option<PathBuf> {
     })
 }
 
-/// [`unix_binding_root`] on this computer: never on Windows, where a Unix
-/// path is not absolute.
+/// [`unix_binding_root`] on this computer, by its own idea of absolute: on
+/// Windows, not a backend's `/…`.
 fn unix_supervisor_root(script: &str) -> Option<PathBuf> {
     unix_binding_root(script)
         .map(PathBuf::from)
@@ -1356,7 +1361,9 @@ fn unix_binding_root(script: &str) -> Option<String> {
         let (supervisor, rest) = parse_posix_single_quoted(rest)?;
         let after = rest.trim_start().strip_prefix("shell launch ")?;
         let (root, trailing) = parse_posix_single_quoted(after.trim_start())?;
-        if !root.starts_with('/') || supervisor.strip_suffix("/supervisor") != Some(root.as_str()) {
+        if !unix_install_path(&root)
+            || supervisor.strip_suffix("/supervisor") != Some(root.as_str())
+        {
             return None;
         }
         let next = trailing.split_whitespace().next();
