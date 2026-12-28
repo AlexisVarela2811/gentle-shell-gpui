@@ -1602,6 +1602,43 @@ mod remote_session {
         changes_attachment(true);
     }
 
+    /// The host answers some requests itself, before the snapshot its agent
+    /// is still to give; a late answer to the previous attachment's is no one's.
+    #[test]
+    fn a_request_answered_before_the_snapshot_gets_its_answer() {
+        let temp = TempDir::new("session-early-answer");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        let client = Arc::new(client);
+        let ask = || tab.request(json!({"type":"save_file"}));
+        let reply = |id: &Value, path: &str| {
+            let record = json!({"success":true,"data":{"path":path}});
+            relay::response("s", id.as_str().unwrap(), record)
+        };
+        tab.attach(client.clone());
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        let mut old = std::pin::pin!(ask());
+        let old_id = next(&served)["id"].clone();
+        assert!(poll(old.as_mut()).is_pending());
+        tab.attach(client);
+        assert!(matches!(poll(old.as_mut()), Poll::Ready(Err(_))));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        while rx.try_recv().is_ok() {}
+
+        let mut fresh = std::pin::pin!(ask());
+        let id = next(&served)["id"].clone();
+        tab.deliver(&reply(&old_id, "/old"));
+        assert!(poll(fresh.as_mut()).is_pending());
+        tab.deliver(&reply(&id, "/new"));
+        let Poll::Ready(Ok(answer)) = poll(fresh.as_mut()) else {
+            panic!("its answer was dropped");
+        };
+        assert_eq!(answer.data["path"], "/new");
+        // Its records still wait for the snapshot.
+        tab.deliver(&relay::event("s", json!({"type":"agent_start"})));
+        assert!(rx.try_recv().is_err());
+    }
+
     #[test]
     fn a_detach_before_the_new_snapshot_does_not_end_the_tab() {
         let temp = TempDir::new("session-reattach");

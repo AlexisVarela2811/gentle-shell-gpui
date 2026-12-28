@@ -52,6 +52,7 @@ pub(super) fn restored(saved: &SavedMessage) -> (Message, bool) {
         path: file.path.clone(),
         canonical: file.canonical.clone(),
         bytes: file.bytes,
+        remote: None,
     });
     let attached = Attached {
         images,

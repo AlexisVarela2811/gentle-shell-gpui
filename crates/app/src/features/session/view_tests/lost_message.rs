@@ -161,6 +161,7 @@ fn a_message_lost_in_flight_returns_whole_once_the_conversation_is_back(cx: &mut
         path: path.clone(),
         canonical: path.clone(),
         bytes: 5,
+        remote: None,
     };
     attach(&view, cx, Loaded::File(file.clone()));
     let typed = composer_text(&view, cx);

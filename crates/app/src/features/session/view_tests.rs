@@ -6,6 +6,7 @@ pub(in crate::features) mod command_center;
 mod conversation_only;
 mod lost_message;
 mod profile_switch;
+mod remote_files;
 mod remote_profiles;
 mod remote_resume;
 mod sleep;
@@ -3935,6 +3936,7 @@ fn the_composer_strip_is_one_row_of_equal_tiles(cx: &mut TestAppContext) {
             path: std::path::PathBuf::from(path),
             canonical: std::path::PathBuf::from(path),
             bytes,
+            remote: None,
         }))
     };
     view.update_in(cx, |view, window, cx| {
@@ -3980,6 +3982,7 @@ fn a_composer_file_tile_keeps_its_remove_button(cx: &mut TestAppContext) {
             path: std::path::PathBuf::from(path),
             canonical: std::path::PathBuf::from(path),
             bytes: 12,
+            remote: None,
         }))
     };
     view.update_in(cx, |view, window, cx| {
@@ -4263,6 +4266,7 @@ fn a_prompt_names_its_files_as_the_tabs_backend_reads_them(cx: &mut TestAppConte
         path: std::path::PathBuf::from(path),
         canonical: std::path::PathBuf::from(path),
         bytes: 0,
+        remote: None,
     };
     view.update(cx, |view, _| view.cwd = std::path::PathBuf::from("/work"));
     let files = [
