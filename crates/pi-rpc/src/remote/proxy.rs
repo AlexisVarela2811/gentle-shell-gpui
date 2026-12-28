@@ -32,6 +32,34 @@ pub struct WebProxy {
     pub host: Option<String>,
 }
 
+/// Whom phone access lets in: the login its header must name, or, without
+/// either, this machine's owner as Tailscale says. Two are the same when
+/// they let the same requests in: case and the spaces around don't count.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Identity {
+    header: Option<String>,
+    owner: Option<String>,
+}
+
+impl Identity {
+    pub fn to_json(&self) -> Value {
+        json!({"header": self.header, "owner": self.owner})
+    }
+
+    /// The identity `value` keeps ([`Self::to_json`]); none when it isn't one.
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let text = |field: &str| match value.get(field)? {
+            Value::Null => Some(None),
+            Value::String(text) => Some(Some(text.clone())),
+            _ => None,
+        };
+        Some(Self {
+            header: text("header")?,
+            owner: text("owner")?,
+        })
+    }
+}
+
 /// An IP address range: an address and how many leading bits count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Net {
@@ -108,6 +136,15 @@ impl fmt::Display for Net {
 }
 
 impl WebProxy {
+    /// Whom these settings let in.
+    pub fn identity(&self) -> Identity {
+        let same = |text: &String| text.trim().to_ascii_lowercase();
+        Identity {
+            header: self.identity_header.as_ref().map(same),
+            owner: self.owner.as_ref().map(same),
+        }
+    }
+
     /// Why these settings can't be used together; none when they can.
     pub fn validate(&self) -> Result<(), String> {
         if let Some(bind) = self.bind {

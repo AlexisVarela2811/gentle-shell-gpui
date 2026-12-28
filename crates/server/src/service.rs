@@ -206,9 +206,7 @@ fn save_web_options(
     // for the old one are not the new owner's, and hear no more of its
     // sessions.
     let owner_changed = match (&given, &saved) {
-        (Some(proxy), Ok(saved)) => {
-            saved.identity_header != proxy.identity_header || saved.owner != proxy.owner
-        }
+        (Some(proxy), Ok(saved)) => saved.identity() != proxy.identity(),
         // Settings that can't be used are replaced by the ones given.
         (Some(_), Err(_)) => true,
         (None, _) => false,
@@ -1388,6 +1386,39 @@ mod tests {
             ),
             "{why}"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `install` run again after its second clearing failed finds the owner
+    /// already saved, so it clears nothing: what the stopped server wrote
+    /// back for the old owner still isn't the new one's.
+    #[test]
+    fn install_run_again_never_gives_the_new_owner_the_old_ones_subscriptions() {
+        let dir = std::env::temp_dir().join(format!("gss-svc-rerun-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::in_dir(&dir);
+        paths.create().unwrap();
+        let given = Options::parse(
+            &[
+                "--web=8080",
+                "--web-identity-header=X-Auth-Email",
+                "--web-owner=new@example.com",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        // The old owner's server, running since before.
+        let old_server = crate::push::Store::load(&dir);
+        save_web_options(&paths, &given, || Ok(())).unwrap();
+        old_server
+            .add(crate::push::Subscription {
+                endpoint: "https://push.invalid/send/1".into(),
+                p256dh: vec![4u8; 65],
+                auth: vec![7u8; 16],
+            })
+            .unwrap();
+        save_web_options(&paths, &given, || Ok(())).unwrap();
+        assert_eq!(crate::push::Store::load(&dir).list(), []);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

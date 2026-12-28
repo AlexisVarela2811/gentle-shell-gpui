@@ -105,7 +105,7 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
-use pi_rpc::remote::proxy::WebProxy;
+use pi_rpc::remote::proxy::{Identity, WebProxy};
 use serde_json::{Value, json};
 
 use crate::hub::{Failure, Hub};
@@ -354,6 +354,12 @@ pub fn read_settings(
     (switch, proxy)
 }
 
+/// Whom the settings saved in `state` let in; none when they can't be used.
+pub fn saved_identity(state: &Path) -> Option<Identity> {
+    let (_, proxy) = read_settings(&state.join("web.json"), DEFAULT_PORT);
+    proxy.ok().map(|proxy| proxy.identity())
+}
+
 /// Keep `switch` and `proxy` in `file`, owner only: `{"enabled","port"}`,
 /// and the proxy's fields when it isn't the default.
 pub fn write_settings(file: &Path, switch: crate::tailnet::Switch, proxy: &WebProxy) -> Result<()> {
@@ -366,10 +372,11 @@ pub fn write_settings(file: &Path, switch: crate::tailnet::Switch, proxy: &WebPr
     crate::saved::write_private(file, &text.to_string())
 }
 
-/// Take `port` for the phone, with the prefix kept in `state`: on the one
-/// address `proxy` names, else on loopback (`127.0.0.1` and `::1`).
+/// Take `port` for the phone, with the prefix kept in `state` for whom
+/// `proxy` lets in: on the one address it names, else on loopback
+/// (`127.0.0.1` and `::1`).
 pub fn bind(port: u16, state: &Path, proxy: &WebProxy) -> Result<Bound> {
-    let prefix = prefix(state)?;
+    let prefix = prefix(state, &proxy.identity())?;
     let mut listeners = Vec::new();
     match proxy.bind {
         Some(address) => listeners.push(
@@ -407,7 +414,7 @@ impl Bound {
         // Notifications: a phone that subscribed hears of what needs its
         // owner while phone access serves; one sender per hub, however
         // often serving starts again.
-        let push = notifications(&hub, &self.state);
+        let push = notifications(&hub, &self.state, proxy);
         let auth = Arc::new(Auth {
             local,
             proxy: proxy.clone(),
@@ -548,18 +555,41 @@ impl Auth {
     }
 }
 
+/// Whose `<state>/web-prefix` is ([`Identity::to_json`]). Without this file,
+/// as an older server left it, the default identity's: Tailscale's owner;
+/// anything else in it, nobody's.
+const PREFIX_IDENTITY: &str = "web-prefix-identity.json";
+
 /// The secret path prefix, 64 hex digits, owner-only in `<state>/web-prefix`;
-/// made on first use, and again once that file is deleted.
-fn prefix(state: &Path) -> Result<String> {
+/// made on first use, again once that file is deleted, and again when it
+/// was served to another than `identity`: a route left from then (a
+/// `tailscale serve` that sends any header it gets) reaches nothing.
+fn prefix(state: &Path, identity: &Identity) -> Result<String> {
     let file = state.join("web-prefix");
-    if let Ok(saved) = std::fs::read_to_string(&file) {
+    let whose = state.join(PREFIX_IDENTITY);
+    let same = match std::fs::read_to_string(&whose) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            *identity == Identity::default()
+        }
+        Err(_) => false,
+        Ok(text) => serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|saved| Identity::from_json(&saved))
+            .is_some_and(|saved| saved == *identity),
+    };
+    if same && let Ok(saved) = std::fs::read_to_string(&file) {
         let saved = saved.trim();
         if saved.len() == 64 && saved.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Ok(saved.to_string());
         }
     }
     let prefix = crate::local::token()?;
+    // The prefix first: stopped between the two, it is made again.
     crate::saved::write_private(&file, &prefix).context("could not save the phone prefix")?;
+    if !same {
+        crate::saved::write_private(&whose, &identity.to_json().to_string())
+            .context("could not save whose the phone prefix is")?;
+    }
     Ok(prefix)
 }
 
@@ -1237,7 +1267,8 @@ static STARTED: Mutex<Started> = Mutex::new(None);
 /// old one are not the new owner's, and hear no more of its sessions. The
 /// error says when the clearing could not be persisted: whoever accepts
 /// the change must refuse it then, so a restart can never load the old
-/// owner's subscriptions again.
+/// owner's subscriptions again. Saved settings that can't be used don't say
+/// who that owner was: the prefix is nobody's then either ([`prefix`]).
 pub fn clear_subscriptions(state: &Path) -> Result<()> {
     let sender = {
         let started = STARTED.lock().unwrap();
@@ -1247,6 +1278,20 @@ pub fn clear_subscriptions(state: &Path) -> Result<()> {
         Some(sender) => sender.store.clear(),
         // No sender runs: empty the file, so the first one loads none.
         None => crate::push::Store::load(state).clear(),
+    }?;
+    if saved_identity(state).is_none() {
+        crate::saved::write_private(&state.join(PREFIX_IDENTITY), "null")
+            .context("could not save whose the phone prefix is")?;
+    }
+    Ok(())
+}
+
+/// The settings that let `identity` in are saved: the sender running, if
+/// any, keeps and hears its phones alone from now on
+/// ([`crate::push::Store::hand_over`]).
+pub fn hand_over_subscriptions(identity: Identity) {
+    if let Some((_, sender)) = STARTED.lock().unwrap().as_ref() {
+        sender.store.hand_over(identity);
     }
 }
 
@@ -1261,8 +1306,13 @@ fn session_details(hub: &Hub, request: &Request) -> Answer {
         .or_else(failed)
 }
 
-/// The hub's notification sender, started with it the first time.
-fn notifications(hub: &Arc<Hub>, state: &Path) -> Option<Arc<crate::push::Sender>> {
+/// The hub's notification sender, started with it the first time, for the
+/// phones of whom `proxy` lets in.
+fn notifications(
+    hub: &Arc<Hub>,
+    state: &Path,
+    proxy: &WebProxy,
+) -> Option<Arc<crate::push::Sender>> {
     let mut started = STARTED.lock().unwrap();
     if let Some((watched, sender)) = started.as_ref()
         && watched
@@ -1272,7 +1322,10 @@ fn notifications(hub: &Arc<Hub>, state: &Path) -> Option<Arc<crate::push::Sender
         return Some(sender.clone());
     }
     let sender = crate::push::Sender::new(state)
-        .map(Arc::new)
+        .map(|mut sender| {
+            sender.store = crate::push::Store::of(state, Some(proxy.identity()));
+            Arc::new(sender)
+        })
         .map_err(|error| eprintln!("phone access: no notifications: {error:#}"))
         .ok()?;
     if let Err(error) = crate::push::start(hub.clone(), sender.clone(), state.to_path_buf()) {
@@ -1320,9 +1373,14 @@ fn push_change(auth: &Auth, request: &Request) -> Answer {
     if body["subscribe"].is_object() {
         let subscription = crate::push::Subscription::parse(&body["subscribe"])
             .map_err(|error| (400, format!("{error:#}")))?;
-        push.store
-            .add(subscription)
+        // The owner may have changed since this request was let in.
+        let kept = push
+            .store
+            .add_from(Some(&auth.proxy.identity()), subscription)
             .map_err(|error| (500, format!("{error:#}")))?;
+        if !kept {
+            return Err((403, "phone access lets another owner in now".into()));
+        }
         return Ok(json!({"ok": true}));
     }
     if let Some(endpoint) = body["unsubscribe"].as_str() {

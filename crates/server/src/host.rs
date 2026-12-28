@@ -312,10 +312,7 @@ fn start_web_settings(
     let mut web_switch = saved_switch;
     // The identity the saved settings name, for the options that replace
     // them: the phones enrolled for another owner hear no more.
-    let saved_identity = saved_proxy
-        .as_ref()
-        .ok()
-        .map(|saved| (saved.identity_header.clone(), saved.owner.clone()));
+    let saved_identity = saved_proxy.as_ref().ok().map(WebProxy::identity);
     let (mut web_proxy, mut web_invalid) = match saved_proxy {
         Ok(proxy) => (proxy, None),
         Err(why) => (WebProxy::default(), Some(why)),
@@ -338,13 +335,8 @@ fn start_web_settings(
                 // accepted, so a restart can never load them again; a
                 // clearing that can't be persisted refuses the change and
                 // the saved settings stay.
-                let owner_changed = match &saved_identity {
-                    Some((header, owner)) => {
-                        *header != proxy.identity_header || *owner != proxy.owner
-                    }
-                    // Settings that can't be used are replaced.
-                    None => true,
-                };
+                // Settings that can't be used are replaced.
+                let owner_changed = saved_identity != Some(proxy.identity());
                 let revocation = if owner_changed {
                     web::clear_subscriptions(&paths.dir)
                 } else {
@@ -2260,11 +2252,12 @@ impl Server {
     /// as it is set, while this machine is the host. Its hub runs only while
     /// it serves; failing to (its port taken), it is tried again every
     /// [`WEB_RETRY`]. A new port or proxy settings serve it again, with the
-    /// same prefix. A change is applied only once saved — and, when the
-    /// owner changes, only once the old owner's subscriptions are revoked
-    /// for good: one that can't be leaves everything as it was, says why
-    /// (`error`), and is tried again when asked again. While the saved proxy settings can't be used, only
-    /// new ones are taken; until then it doesn't serve and says why. Every
+    /// same prefix unless they let another owner in. A change is applied
+    /// only once saved — and, when the owner changes, only once the old
+    /// owner's subscriptions are revoked for good: one that can't be leaves
+    /// everything as it was, says why (`error`), and is tried again when
+    /// asked again. While the saved proxy settings can't be used, only new
+    /// ones are taken; until then it doesn't serve and says why. Every
     /// local client is told how it stands.
     fn apply_web(
         self: &Arc<Self>,
@@ -2302,9 +2295,7 @@ impl Server {
                 // be persisted refuses the change, leaving everything as
                 // it was. Settings that can't be used don't say who the
                 // owner was: replacing them counts as a change.
-                if (web.invalid.is_some()
-                    || web.proxy.identity_header != proxy.identity_header
-                    || web.proxy.owner != proxy.owner)
+                if (web.invalid.is_some() || web.proxy.identity() != proxy.identity())
                     && let Err(error) = web::clear_subscriptions(&self.paths.dir)
                 {
                     let why = format!(
@@ -2324,6 +2315,7 @@ impl Server {
                     self.tell_local(&self.hosting_message());
                     return;
                 }
+                web::hand_over_subscriptions(proxy.identity());
                 web.switch = switch;
                 web.proxy = proxy;
                 web.invalid = None;

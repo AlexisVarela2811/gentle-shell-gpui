@@ -7,7 +7,9 @@
 //! made on first use, owner-only in `<state>/web-push-key.json`, whose
 //! public half the phone subscribes with. Subscriptions live owner-only in
 //! `<state>/web-push.json`; one the push service says is gone (404, 410) is
-//! dropped. Each message is encrypted for its phone as RFC 8291 says
+//! dropped. They are of whom phone access let in when they were made
+//! ([`Identity`]), and only that one's are ever loaded or sent to. Each
+//! message is encrypted for its phone as RFC 8291 says
 //! (`aes128gcm`, one record), with `ring`.
 
 use std::path::{Path, PathBuf};
@@ -22,6 +24,7 @@ use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as 
 use ring::{aead, agreement, hkdf};
 use serde_json::{Value, json};
 
+use pi_rpc::remote::proxy::Identity;
 use pi_rpc::remote::relay::NotifyChannel;
 
 use crate::hub::Hub;
@@ -218,14 +221,29 @@ fn origin(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| format!("https://{host}"))
 }
 
-/// The subscriptions kept in `state`.
+/// The subscriptions kept in `state` for one identity. In the file, each
+/// says whose it is (`"identity"`); one that doesn't, as an older server
+/// wrote it, is the default identity's, Tailscale's owner.
 pub struct Store {
     file: PathBuf,
-    list: Mutex<Vec<Subscription>>,
+    kept: Mutex<Kept>,
+}
+
+struct Kept {
+    /// Whose `list` is; none while the saved settings can't be used.
+    identity: Option<Identity>,
+    list: Vec<Subscription>,
 }
 
 impl Store {
+    /// Those of whom the settings saved in `state` let in.
     pub fn load(state: &Path) -> Self {
+        Self::of(state, crate::web::saved_identity(state))
+    }
+
+    /// Those of `identity`; the file's others are left out, and dropped
+    /// from it when this store is next saved.
+    pub fn of(state: &Path, identity: Option<Identity>) -> Self {
         let file = state.join("web-push.json");
         let list = std::fs::read_to_string(&file)
             .ok()
@@ -233,44 +251,82 @@ impl Store {
             .and_then(|value| value.as_array().cloned())
             .unwrap_or_default()
             .iter()
+            .filter(|value| {
+                let whose = match value.get("identity") {
+                    None => Some(Identity::default()),
+                    Some(whose) => Identity::from_json(whose),
+                };
+                whose == identity
+            })
             .filter_map(|value| Subscription::parse(value).ok())
             .collect();
         Self {
             file,
-            list: Mutex::new(list),
+            kept: Mutex::new(Kept { identity, list }),
         }
     }
 
     pub fn list(&self) -> Vec<Subscription> {
-        self.list.lock().unwrap().clone()
+        self.kept.lock().unwrap().list.clone()
     }
 
     pub fn has(&self, endpoint: &str) -> bool {
-        self.list
+        self.kept
             .lock()
             .unwrap()
+            .list
             .iter()
             .any(|s| s.endpoint == endpoint)
     }
 
-    /// Keep `subscription`, newest last; the oldest go past the limit.
-    pub fn add(&self, subscription: Subscription) -> Result<()> {
-        let mut list = self.list.lock().unwrap();
+    /// Keep `subscription`, asked for by a request let in as `from`, newest
+    /// last; the oldest go past the limit. `false`: this store is another
+    /// identity's by now ([`Self::hand_over`]), so it isn't kept.
+    pub fn add_from(&self, from: Option<&Identity>, subscription: Subscription) -> Result<bool> {
+        let mut kept = self.kept.lock().unwrap();
+        if kept.identity.as_ref() != from {
+            return Ok(false);
+        }
+        let list = &mut kept.list;
         list.retain(|s| s.endpoint != subscription.endpoint);
         list.push(subscription);
         let extra = list.len().saturating_sub(MAX_SUBSCRIPTIONS);
         list.drain(..extra);
-        self.save(&list)
+        self.save(&kept)?;
+        Ok(true)
+    }
+
+    /// Keep `subscription` as this store's own identity.
+    #[cfg(test)]
+    pub fn add(&self, subscription: Subscription) -> Result<()> {
+        let own = self.kept.lock().unwrap().identity.clone();
+        self.add_from(own.as_ref(), subscription).map(|_| ())
     }
 
     pub fn remove(&self, endpoint: &str) -> Result<()> {
-        let mut list = self.list.lock().unwrap();
-        let before = list.len();
-        list.retain(|s| s.endpoint != endpoint);
-        if list.len() == before {
+        let mut kept = self.kept.lock().unwrap();
+        let before = kept.list.len();
+        kept.list.retain(|s| s.endpoint != endpoint);
+        if kept.list.len() == before {
             return Ok(());
         }
-        self.save(&list)
+        self.save(&kept)
+    }
+
+    /// Be `identity`'s from now on: what another one subscribed goes, and a
+    /// request let in as another subscribes nothing more. One that can't be
+    /// dropped from the file still says there whose it is, so it is never
+    /// loaded for `identity`.
+    pub fn hand_over(&self, identity: Identity) {
+        let mut kept = self.kept.lock().unwrap();
+        if kept.identity.as_ref() == Some(&identity) {
+            return;
+        }
+        let dropped = !std::mem::take(&mut kept.list).is_empty();
+        kept.identity = Some(identity);
+        if dropped && let Err(error) = self.save(&kept) {
+            eprintln!("could not drop the previous owner's push subscriptions: {error:#}");
+        }
     }
 
     /// Drop every subscription: the list goes empty in memory and in the
@@ -281,18 +337,24 @@ impl Store {
     /// once it is durable, so a restart can never reload what it could not
     /// drop.
     pub fn clear(&self) -> Result<()> {
-        let mut list = self.list.lock().unwrap();
-        let before = list.clone();
-        list.clear();
-        if let Err(error) = self.save(&list) {
-            *list = before;
+        let mut kept = self.kept.lock().unwrap();
+        let before = std::mem::take(&mut kept.list);
+        if let Err(error) = self.save(&kept) {
+            kept.list = before;
             return Err(error);
         }
         Ok(())
     }
 
-    fn save(&self, list: &[Subscription]) -> Result<()> {
-        let value = Value::Array(list.iter().map(Subscription::to_value).collect());
+    fn save(&self, kept: &Kept) -> Result<()> {
+        let entry = |subscription: &Subscription| {
+            let mut value = subscription.to_value();
+            if kept.identity != Some(Identity::default()) {
+                value["identity"] = json!(kept.identity.as_ref().map(Identity::to_json));
+            }
+            value
+        };
+        let value = Value::Array(kept.list.iter().map(entry).collect());
         crate::saved::write_private(&self.file, &value.to_string())
     }
 }
