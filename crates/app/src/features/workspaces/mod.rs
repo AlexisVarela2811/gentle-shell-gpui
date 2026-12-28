@@ -21,7 +21,7 @@ pub use presentation::{LayoutPreset, LayoutProfile, LayoutProfiles, LayoutTool, 
 mod tests;
 
 pub use gentle_core::workspaces::{TabStamps, unique_name};
-pub use store::{load, save};
+pub use store::{load, load_image, remove_image, save, save_image};
 
 /// One pane as saved: enough to build it again.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -135,6 +135,22 @@ pub struct SavedMessage {
     /// Why it came back; none for the one in the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// Its images, by the name each is kept under ([`save_image`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<SavedFile>,
+    /// Its long pastes, whole.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<String>,
+}
+
+/// A file that goes with a [`SavedMessage`], which stays where it is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedFile {
+    pub path: PathBuf,
+    pub canonical: PathBuf,
+    pub bytes: u64,
 }
 
 /// Who a [`SavedMessage`] is for, told by what it is and never by its name.

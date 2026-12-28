@@ -4,7 +4,7 @@ use super::*;
 
 impl Home {
     /// `n`'s tasks: title, status and note.
-    fn tasks(&mut self, n: usize, tasks: &[(&str, &str, Option<&str>)]) {
+    pub(super) fn tasks(&mut self, n: usize, tasks: &[(&str, &str, Option<&str>)]) {
         let task =
             |&(title, status, note): &(&str, &str, Option<&str>)| gentle_core::tools::TodoTask {
                 title: title.into(),

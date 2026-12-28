@@ -2237,16 +2237,19 @@ mod tests {
                 })
                 .collect::<String>()
         };
-        let mut texts = vec![
+        let texts = [
             r"\\host\share\a.rs".to_string(),
             doubles.clone(),
             format!("file:{}", encoded(&doubles)),
         ];
-        if cfg!(windows) {
-            texts.push(format!(r"\\{}\a.rs", slashes.trim_start_matches('/')));
-        }
         for text in &texts {
             assert!(linked(text, &home).is_empty(), "{text:?} is no link");
+        }
+        // On Windows, the same file through this computer's own share. The
+        // scan splits a path at `C$`, so the rule is asked directly.
+        if let Some((drive, rest)) = slashes.split_once(":/") {
+            let share = PathBuf::from(format!(r"\\localhost\{drive}$\{rest}\a.rs"));
+            assert!(on_disk(share, None).is_none(), "the share is not read");
         }
         std::fs::remove_dir_all(&home).unwrap();
     }

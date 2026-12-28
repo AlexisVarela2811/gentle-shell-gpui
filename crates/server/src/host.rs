@@ -37,11 +37,11 @@
 //! (`--web`, or `web` from this machine), serves the phone on loopback
 //! ([`crate::web`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::TcpListener;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
@@ -177,6 +177,9 @@ const FILE_DEADLINE: Duration = Duration::from_secs(5);
 const DEFAULT_IDLE_TIMEOUT: u64 = 30 * 60;
 const IDLE_SWEEP_STEP: Duration = Duration::from_secs(1);
 const IDLE_TIMEOUT_FILE: &str = "idle-timeout.json";
+/// How long a session stays asleep before the sweep closes it, in seconds.
+/// Never, without the file.
+const CLOSE_ASLEEP_FILE: &str = "close-asleep.json";
 const IDLE_SWEEP_FLOOR: u64 = 5 * 60;
 
 fn idle_sweep_floor() -> u64 {
@@ -190,8 +193,9 @@ fn idle_sweep_floor() -> u64 {
     IDLE_SWEEP_FLOOR
 }
 
-fn load_idle_timeout(dir: &Path) -> u64 {
-    let path = dir.join(IDLE_TIMEOUT_FILE);
+/// The seconds saved in `file` of the state folder, or `default`.
+fn load_seconds(dir: &Path, file: &str, default: u64) -> u64 {
+    let path = dir.join(file);
     match std::fs::read_to_string(&path) {
         Ok(text) => match serde_json::from_str::<u64>(&text) {
             Ok(seconds) => return seconds,
@@ -200,7 +204,7 @@ fn load_idle_timeout(dir: &Path) -> u64 {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => eprintln!("could not read {}: {error}", path.display()),
     }
-    DEFAULT_IDLE_TIMEOUT
+    default
 }
 
 /// How quiet a session must be before an explicit `hibernate` takes it:
@@ -297,7 +301,8 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         _ownership: Some(ownership.clone()),
         paths: paths.clone(),
         state: Mutex::new(State {
-            idle_timeout: load_idle_timeout(&paths.dir),
+            idle_timeout: load_seconds(&paths.dir, IDLE_TIMEOUT_FILE, DEFAULT_IDLE_TIMEOUT),
+            close_asleep: load_seconds(&paths.dir, CLOSE_ASLEEP_FILE, 0),
             idle_floor: idle_sweep_floor(),
             ..State::default()
         }),
@@ -448,6 +453,9 @@ pub fn hello(terminals: bool) -> Value {
     hello["intercom"] = json!(true);
     // It says what its desktop app wears (wire::supports_theme).
     hello["theme"] = json!(true);
+    // It takes `hold` from a tab left on a sleeping session
+    // (wire::supports_hold).
+    hello["holdsAsleep"] = json!(true);
     if terminals {
         hello["terminalSessions"] = json!(true);
     }
@@ -652,6 +660,10 @@ struct State {
     parked_bots: Vec<(Saved, Option<&'static str>)>,
     clients: Vec<Client>,
     idle_timeout: u64,
+    /// Seconds asleep before the sweep closes a session; 0 never does.
+    close_asleep: u64,
+    /// The log said once that an older app keeps the sleeping ones open.
+    older_app_told: bool,
     idle_floor: u64,
     idle_worker: Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
     stopping: bool,
@@ -718,6 +730,13 @@ struct Session {
     /// agent alone does not impose the explicit hibernate quiet window.
     awake_since: Instant,
     last_activity: Option<Instant>,
+    /// When it went to sleep (Unix ms: it survives a restart), while it
+    /// sleeps.
+    asleep_since: Option<u64>,
+    /// When the sweep last saw a client on it, or when it was listed: after a
+    /// restart or a cut, its tabs get the sweep's floor to come back before a
+    /// close for sleeping too long.
+    last_followed: Instant,
     work: Work,
     /// Its conversation file, as `get_state` last said: what a restart
     /// resumes.
@@ -1085,6 +1104,12 @@ struct Client {
     number: u64,
     connection: Arc<Connection>,
     attached: Vec<Attachment>,
+    /// The sleeping sessions its tabs are on without being attached (`hold`).
+    held: HashSet<String>,
+    /// It read or set the idle timeout, as the desktop app does on connecting,
+    /// and `close_asleep`, which only an app that sends `hold` knows.
+    asked_idle_timeout: bool,
+    asked_close_asleep: bool,
     /// Only one that came in through the local endpoint may choose how an
     /// agent starts; a paired device may not touch the machine list.
     via: Via,
@@ -1259,6 +1284,44 @@ impl State {
         }
     }
 
+    /// Whether a client is on session `id`: attached to it, or with a tab on
+    /// it left asleep (`hold`).
+    fn followed(&self, id: &str) -> bool {
+        self.clients.iter().any(|client| {
+            client.held.contains(id) || client.attached.iter().any(|a| a.session == id)
+        })
+    }
+
+    /// Whether a desktop app from before `hold` is connected. It doesn't say
+    /// which of its tabs it left asleep, so any session may be one of them.
+    fn older_app(&self) -> bool {
+        self.clients
+            .iter()
+            .any(|client| client.asked_idle_timeout && !client.asked_close_asleep)
+    }
+
+    /// Whether session `id` has been asleep for longer than the machine's
+    /// setting allows and nothing known needs it: no client on it, and nothing
+    /// under way or waiting.
+    fn due_asleep(&mut self, launching: &HashMap<String, String>, id: &str) -> bool {
+        let (after, floor) = (self.close_asleep, self.idle_floor);
+        if self.stopping
+            || after == 0
+            || self.followed(id)
+            || launching.values().any(|session| session == id)
+        {
+            return false;
+        }
+        let limit = after.max(floor).saturating_mul(1000);
+        self.session(id).is_some_and(|session| {
+            !session.awake()
+                && session.hibernate_refusal().is_none()
+                && session
+                    .asleep_since
+                    .is_some_and(|since| now_ms().saturating_sub(since) > limit)
+        })
+    }
+
     /// Whether session `id` is quiet and has no busy work, and during an
     /// automatic sweep whether its idle time exceeds the effective timeout.
     fn may_hibernate(
@@ -1410,6 +1473,7 @@ impl State {
                 launch: s.launch.clone(),
                 bot_id: s.bot_id.clone(),
                 hibernated: !s.awake(),
+                asleep_since: s.asleep_since,
             })
             .chain(self.parked_bots.iter().map(|(saved, _)| saved.clone()))
             .collect();
@@ -1559,6 +1623,21 @@ impl Server {
     /// attaches to it or writes to it ([`Self::wake_locked`]).
     fn restore_hibernated(&self, entry: &Saved, cwd: PathBuf, resume: Option<String>) {
         let mut state = self.state.lock().unwrap();
+        // A list from before `asleepSince`: a session sleeps once it has been
+        // quiet for the idle timeout, so that long after its conversation was
+        // last written. Without a conversation, all that is known is that it
+        // sleeps now.
+        let asleep_since = entry.asleep_since.unwrap_or_else(|| {
+            let written = resume.as_ref().and_then(|file| {
+                let written = std::fs::metadata(file).ok()?.modified().ok()?;
+                written.duration_since(UNIX_EPOCH).ok()
+            });
+            let quiet = Duration::from_secs(state.sweep_timeout().max(DEFAULT_IDLE_TIMEOUT));
+            let now = now_ms();
+            written.map_or(now, |written| {
+                (written.saturating_add(quiet).as_millis() as u64).min(now)
+            })
+        });
         state.sessions.push(Session {
             id: entry.id.clone(),
             title: entry.title.clone(),
@@ -1583,6 +1662,8 @@ impl Server {
             since: now_ms(),
             awake_since: Instant::now(),
             last_activity: None,
+            asleep_since: Some(asleep_since),
+            last_followed: Instant::now(),
             work: Work::default(),
             session_file: resume,
             // Nothing of it was interrupted: it was asleep.
@@ -1878,6 +1959,7 @@ impl Server {
             hello["botDelete"] = json!(true);
             if self.state.lock().unwrap().has_idle_worker() {
                 hello["idleTimeout"] = json!(true);
+                hello["closeAsleep"] = json!(true);
             }
         }
         if connection.send(&hello).is_err() {
@@ -1896,6 +1978,9 @@ impl Server {
             number,
             connection: Arc::new(connection),
             attached: Vec::new(),
+            held: HashSet::new(),
+            asked_idle_timeout: false,
+            asked_close_asleep: false,
             via,
             exec_turn: Arc::default(),
             image_asks: None,
@@ -2396,20 +2481,34 @@ impl Server {
             DeviceMessage::IdleTimeout { id, seconds } => {
                 owner("configure the server's idle timeout")?;
                 let mut state = self.state.lock().unwrap();
-                if seconds.is_some_and(|seconds| seconds != 0) {
-                    self.ensure_idle_worker(&mut state).map_err(|error| {
-                        format!("could not start the idle session sweep: {error}")
-                    })?;
+                if let Some(client) = state.client(number) {
+                    client.asked_idle_timeout = true;
                 }
-                if let Some(seconds) = seconds.filter(|seconds| *seconds != state.idle_timeout) {
-                    saved::write_private(
-                        &self.paths.dir.join(IDLE_TIMEOUT_FILE),
-                        &seconds.to_string(),
-                    )
-                    .map_err(|error| format!("could not save the idle timeout: {error:#}"))?;
-                    state.idle_timeout = seconds;
-                }
+                let (saved, was) = ((IDLE_TIMEOUT_FILE, "the idle timeout"), state.idle_timeout);
+                state.idle_timeout = self.sweep_setting(&mut state, saved, was, seconds)?;
                 Ok(Some(wire::idle_timeout_value(&id, state.idle_timeout)))
+            }
+            DeviceMessage::CloseAsleep { id, seconds } => {
+                owner("configure when the server closes sleeping sessions")?;
+                let mut state = self.state.lock().unwrap();
+                if let Some(client) = state.client(number) {
+                    client.asked_close_asleep = true;
+                }
+                let saved = (CLOSE_ASLEEP_FILE, "when to close sleeping sessions");
+                let was = state.close_asleep;
+                state.close_asleep = self.sweep_setting(&mut state, saved, was, seconds)?;
+                Ok(Some(wire::close_asleep_value(&id, state.close_asleep)))
+            }
+            DeviceMessage::Hold { session } => {
+                let mut state = self.state.lock().unwrap();
+                state.session(&session).ok_or(NO_SESSION)?;
+                // Attached, it is on it already.
+                if let Some(client) = state.client(number)
+                    && !client.attached.iter().any(|a| a.session == session)
+                {
+                    client.held.insert(session);
+                }
+                Ok(None)
             }
             DeviceMessage::BotCreate { id, mut bot } => {
                 owner("create a private bot")?;
@@ -3542,6 +3641,7 @@ impl Server {
         session.since = now_ms();
         session.awake_since = Instant::now();
         session.last_activity = None;
+        session.asleep_since = None;
         let generation = session.generation;
         // Every client that followed it while it slept follows the agent
         // that starts: the same attachment, a forwarder on the new tap.
@@ -3645,6 +3745,30 @@ impl Server {
         }
     }
 
+    /// The sweep's setting saved in `file`, `was` until now, once `seconds`
+    /// (when given) is saved; a nonzero one needs the sweep running. Why it
+    /// wasn't changed, naming it `what`.
+    fn sweep_setting(
+        self: &Arc<Self>,
+        state: &mut State,
+        (file, what): (&str, &str),
+        was: u64,
+        seconds: Option<u64>,
+    ) -> Result<u64, String> {
+        let Some(seconds) = seconds else {
+            return Ok(was);
+        };
+        if seconds != 0 {
+            self.ensure_idle_worker(state)
+                .map_err(|error| format!("could not start the idle session sweep: {error}"))?;
+        }
+        if seconds != was {
+            saved::write_private(&self.paths.dir.join(file), &seconds.to_string())
+                .map_err(|error| format!("could not save {what}: {error:#}"))?;
+        }
+        Ok(seconds)
+    }
+
     /// Called under the state lock so startup and setting retries share one worker.
     fn ensure_idle_worker(self: &Arc<Self>, state: &mut State) -> std::io::Result<()> {
         if state.has_idle_worker() {
@@ -3691,6 +3815,71 @@ impl Server {
         };
         for id in due {
             let _ = self.hibernate(&id, true);
+        }
+        self.sweep_asleep();
+    }
+
+    /// Close the sessions asleep for longer than the machine's setting, as a
+    /// client's `close` of a sleeping one does ([`Self::unlist_locked`]).
+    /// Whether one may close is decided under the locks it is closed under,
+    /// its wake lock included, so one that wakes, or that a client reaches
+    /// first, stays.
+    fn sweep_asleep(&self) {
+        let asleep: Vec<_> = {
+            let mut state = self.state.lock().unwrap();
+            let older_app = state.older_app();
+            let followed: Vec<_> = state
+                .sessions
+                .iter()
+                .map(|s| older_app || state.followed(&s.id))
+                .collect();
+            for (session, followed) in state.sessions.iter_mut().zip(followed) {
+                if followed {
+                    session.last_followed = Instant::now();
+                }
+            }
+            if state.close_asleep == 0 {
+                return;
+            }
+            let asleep = state.sessions.iter().filter(|session| !session.awake());
+            asleep.map(|session| session.id.clone()).collect()
+        };
+        for id in asleep {
+            let Ok(gate) = self.wake_gate(&id) else {
+                continue;
+            };
+            // Held: it is waking, or a client is reaching it.
+            let Ok(_closing) = gate.try_lock() else {
+                continue;
+            };
+            let launching = self.assignment_writes.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            if !state.due_asleep(&launching, &id) {
+                continue;
+            }
+            // Its close would delete them, and nobody asked for it.
+            if crate::uploads::kept(&self.paths.dir, &id) {
+                continue;
+            }
+            drop(launching);
+            if state.older_app() {
+                if !std::mem::replace(&mut state.older_app_told, true) {
+                    eprintln!(
+                        "sessions asleep for too long stay open while an older desktop app is \
+                         connected: it can't say which ones its tabs are on; update it"
+                    );
+                }
+                return;
+            }
+            // A client was on it a moment ago, or the server just started: its
+            // tabs may be coming back.
+            let floor = Duration::from_secs(state.idle_floor);
+            let session = state.session(&id);
+            if session.is_none_or(|session| session.last_followed.elapsed() <= floor) {
+                continue;
+            }
+            eprintln!("session {id}: closed, asleep for too long");
+            self.unlist_locked(state, &id);
         }
     }
 
@@ -3788,6 +3977,7 @@ impl Server {
                 // nor its end: its follower is of a generation it left.
                 session.generation += 1;
                 session.work = Work::default();
+                session.asleep_since = Some(now_ms());
                 // Asleep, it holds no images: a fetch reads them from its file.
                 session.images = Images::default();
             }
@@ -3826,7 +4016,11 @@ impl Server {
     /// Unlist session `id`, which has no agent left to stop, and let go of
     /// every client that follows it, as the exit of a running one does.
     fn unlist(&self, id: &str) {
-        let mut state = self.state.lock().unwrap();
+        self.unlist_locked(self.state.lock().unwrap(), id);
+    }
+
+    /// [`Self::unlist`] under the state lock its caller decided it with.
+    fn unlist_locked(&self, mut state: MutexGuard<'_, State>, id: &str) {
         let stopped = state
             .sessions
             .iter()
@@ -3845,6 +4039,7 @@ impl Server {
             let connection = client.connection.clone();
             let via = client.via;
             let before = client.attached.len();
+            client.held.remove(id);
             client
                 .attached
                 .retain(|attachment| attachment.session != id);
@@ -4052,6 +4247,7 @@ impl Server {
                 launch: None,
                 bot_id: start.bot_id.clone(),
                 hibernated: false,
+                asleep_since: None,
             },
             None,
         ));
@@ -4193,6 +4389,8 @@ impl Server {
                 since: now_ms(),
                 awake_since: Instant::now(),
                 last_activity: None,
+                asleep_since: None,
+                last_followed: Instant::now(),
                 work,
                 session_file: start.resume,
                 restored: start.restored,
@@ -4378,6 +4576,7 @@ impl Server {
                 session.since = now_ms();
                 session.awake_since = Instant::now();
                 session.last_activity = None;
+                session.asleep_since = None;
                 Some(incoming)
             }
             Err(why) => {
@@ -4568,6 +4767,10 @@ impl Server {
     fn detach(&self, number: u64, session: &str) -> Result<Option<Value>, String> {
         let mut state = self.state.lock().unwrap();
         let client = state.client(number).ok_or(NOT_ATTACHED)?;
+        // Its tab was only on it, asleep: nothing was sent that must end.
+        if client.held.remove(session) {
+            return Ok(None);
+        }
         let at = client
             .attached
             .iter()
@@ -4656,6 +4859,10 @@ impl Server {
         // made: a hibernate never slips between the two.
         let gate = self.wake_gate(&session)?;
         let _attaching = gate.lock().unwrap();
+        // Attached, it is no longer only held.
+        if let Some(client) = self.state.lock().unwrap().client(number) {
+            client.held.remove(&session);
+        }
         self.wake_locked(number, &session)?;
         let mut state = self.state.lock().unwrap();
         let via = state.client(number).map(|client| client.via);
@@ -5013,13 +5220,15 @@ impl Forwarder {
     }
 
     /// A woken agent could not be read for a snapshot (`why`): no made-up
-    /// snapshot replaces the conversation the client shows. It follows the
+    /// snapshot replaces the conversation the client shows. It is told another
+    /// agent answers now, which a snapshot says on its own, and follows that
     /// agent from its start: all it said before the `get_messages` answer
     /// (`early`) and after it (`held`), in order, so the request that woke it
     /// is answered once and never sent again. A read's late answer matches no
     /// request of the client's and is not sent.
     fn follow_unread(&self, early: Vec<Value>, held: Vec<Value>, why: &str) -> Result<(), End> {
         eprintln!("session {}: no snapshot for a wake: {why}", self.session);
+        self.deliver(&wire::agent_replaced(&self.session))?;
         for record in early.into_iter().chain(held) {
             self.forward(record)?;
         }
@@ -5310,6 +5519,7 @@ mod tests {
                 launch: None,
                 bot_id: None,
                 hibernated: true,
+                asleep_since: None,
             },
             PathBuf::new(),
             None,
@@ -5830,6 +6040,7 @@ mod tests {
                 launch: None,
                 bot_id: None,
                 hibernated: true,
+                asleep_since: None,
             },
             PathBuf::new(),
             None,
@@ -5856,6 +6067,89 @@ mod tests {
             server.hibernate("work", false),
             Err("that session is running a turn".into())
         );
+    }
+
+    /// Wait until the sweep's floor (none in a test server) has passed since
+    /// session `work` was listed.
+    #[cfg(unix)]
+    fn closes(server: &Server) -> bool {
+        std::thread::sleep(Duration::from_millis(5));
+        server.sweep_asleep();
+        !server.state.lock().unwrap().available("work")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn close_asleep_leaves_a_session_that_wakes_or_has_work_waiting() {
+        let server = test_server("close-asleep-busy", None);
+        work_fixture(&server);
+        {
+            let mut state = server.state.lock().unwrap();
+            state.close_asleep = 60;
+            state.session("work").unwrap().asleep_since = Some(now_ms() - 61_000);
+        }
+        // A wake or an attach under way holds it from its first step.
+        let gate = server.wake_gate("work").unwrap();
+        let waking = gate.lock().unwrap();
+        assert!(!closes(&server), "closed while it wakes");
+        drop(waking);
+        let launching = ("assignment".to_string(), "work".to_string());
+        server.assignment_writes.lock().unwrap().extend([launching]);
+        assert!(!closes(&server), "closed with an assignment starting");
+        server.assignment_writes.lock().unwrap().clear();
+        let background = |on: bool| {
+            let mut state = server.state.lock().unwrap();
+            let session = state.session("work").unwrap();
+            session.background = on.then(|| "job:1".to_string()).into_iter().collect();
+        };
+        background(true);
+        assert!(!closes(&server), "closed with a job");
+        background(false);
+        // A close deletes the files a device sent to it.
+        let sent = json!({"name": "notes.txt", "data": "aGVsbG8="});
+        crate::uploads::save(server.dir(), "work", &sent).unwrap();
+        assert!(!closes(&server), "closed with a file sent to it");
+        crate::uploads::forget(server.dir(), "work");
+        // Its tab was here a moment ago: its app may be coming back.
+        server.state.lock().unwrap().idle_floor = 60;
+        assert!(!closes(&server), "closed before its tabs could come back");
+        server.state.lock().unwrap().idle_floor = 0;
+        server.state.lock().unwrap().close_asleep = 0;
+        assert!(!closes(&server), "closed while off");
+        server.state.lock().unwrap().close_asleep = 60;
+        assert!(closes(&server), "still listed");
+        let _ = std::fs::remove_dir_all(server.dir());
+    }
+
+    /// A list from before `asleepSince`: it slept the idle timeout after its
+    /// conversation was last written, not when it was written.
+    #[cfg(unix)]
+    #[test]
+    fn close_asleep_estimates_when_an_older_list_slept_without_closing_early() {
+        let server = test_server("close-asleep-older", None);
+        std::fs::create_dir_all(server.dir()).unwrap();
+        let file = server.dir().join("conversation.jsonl");
+        std::fs::write(&file, "said").unwrap();
+        let written = SystemTime::now() - Duration::from_secs(DEFAULT_IDLE_TIMEOUT + 600);
+        let opened = std::fs::File::options().write(true).open(&file).unwrap();
+        opened.set_modified(written).unwrap();
+        let entry = Saved {
+            id: "work".into(),
+            title: "work".into(),
+            cwd: String::new(),
+            session_file: None,
+            launch: None,
+            bot_id: None,
+            hibernated: true,
+            asleep_since: None,
+        };
+        let file = file.to_string_lossy().into_owned();
+        server.restore_hibernated(&entry, PathBuf::new(), Some(file));
+        server.state.lock().unwrap().close_asleep = 900;
+        assert!(!closes(&server), "closed early");
+        server.state.lock().unwrap().close_asleep = 300;
+        assert!(closes(&server), "still listed");
+        let _ = std::fs::remove_dir_all(server.dir());
     }
 
     #[cfg(unix)]

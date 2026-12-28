@@ -2456,6 +2456,63 @@ fn a_file_is_kept_for_the_agent_in_the_servers_private_folder() {
     }
 }
 
+/// S3, S8, S10: a small file uploaded through `save_file` answers with an
+/// absolute path on the host whose bytes can be read back, kept under
+/// `<state dir>/uploads/<session>/<id>/`, and closing the session forgets
+/// that folder.
+#[test]
+fn a_saved_file_is_read_at_its_host_path_and_its_folder_goes_when_the_session_closes() {
+    let scratch = Scratch::new("drop");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    attach_for_sweep(&client, &session);
+
+    let bytes = "las notas del telefono\n";
+    let saved = history_request(&client, &session, save_file("notas.txt", bytes.as_bytes()));
+    assert_eq!(saved["success"], true, "{saved}");
+    let path = PathBuf::from(saved["data"]["path"].as_str().expect("a host path"));
+    // The path the prompt names lives on the host, and holds what was sent.
+    assert!(path.is_absolute(), "{}", path.display());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes.as_bytes());
+    // `cat` of that path on the host prints the file's bytes.
+    client
+        .send(&exec(
+            "cat-file",
+            &cwd,
+            &["cat", path.to_str().unwrap()],
+            json!({}),
+        ))
+        .unwrap();
+    assert_eq!(
+        exec_answer(&client),
+        json!({"type": "exec_result", "id": "cat-file", "code": 0,
+            "stdout": bytes, "stderr": "", "truncated": false})
+    );
+
+    // The file is kept in a folder of its own under the session's.
+    let uploads = state_dir(&scratch).join("uploads");
+    let kept = uploads.join(&session);
+    let own = path.parent().expect("a folder for the file");
+    assert_eq!(path.file_name().unwrap(), "notas.txt");
+    assert_eq!(own.parent(), Some(kept.as_path()));
+    assert!(own.is_dir(), "{}", own.display());
+
+    // Closing the session forgets it, and the uploaded folder goes with it.
+    client.send(&relay::close(&session)).unwrap();
+    listed_where(&client, |listed| listed["sessions"] == json!([]));
+    let mut gone = false;
+    for _ in 0..200 {
+        if !kept.exists() {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(gone, "{} was still there", kept.display());
+    assert!(!own.exists(), "{} was still there", own.display());
+}
+
 #[test]
 fn a_file_that_cannot_be_written_whole_leaves_nothing_behind() {
     let scratch = Scratch::new("upload-full");
@@ -5588,8 +5645,7 @@ fn phone_access_lists_the_open_question_and_refuses_an_answer_to_a_closed_one() 
     let idle = asking(None);
     assert_eq!(
         idle["center"],
-        json!({"place": 0, "name": idle["name"], "cards": [],
-            "folded": [{"state": "idle", "sessions": [session]}]})
+        json!({"place": 0, "name": idle["name"], "cards": [session], "folded": []})
     );
 
     for id in ["q1", "q2"] {
@@ -6146,7 +6202,9 @@ fn phone_access_lists_a_sessions_subagents_and_says_what_one_is_about_when_asked
             "result": {"details": {"gentleAgents": {"taskId": "w2", "agent": worker}}}}),
         subagents_say(tasks("running")),
     ]);
-    let listed = told.listed(|session| session["subagents"].is_object());
+    // A list from just before the turn counts as work leaves out the one at work.
+    let listed =
+        told.listed(|session| session["state"] == "working" && session["subagents"].is_object());
     let entry = |id: &str, name: &str, agent: &str, task: &str, state: &str| json!({"id": id, "name": name, "agent": agent, "task": task, "state": state});
     let first = entry(
         "w1",
@@ -8282,6 +8340,7 @@ fn a_device_pairs_with_the_server_and_only_this_machine_manages_pairing() {
     let paired_hello = json!({"type": "hello", "version": 1,
         "server": env!("CARGO_PKG_VERSION"), "closeUndo": true, "exec": true,
         "answerListed": true, "engram": true, "files": true, "login": true, "theme": true,
+        "holdsAsleep": true,
         "terminalSessions": true, "intercom": true, "os": std::env::consts::OS});
     assert_eq!(hello, paired_hello);
     assert!(plain::runs_exec(&hello));
@@ -12084,11 +12143,8 @@ fn the_host_follows_its_machines_over_ssh_and_keeps_the_last_known_when_one_goes
             &json!({"state": "unknown", "project": "project"})
         )
     );
-    assert_eq!(gone["center"]["cards"], json!([]));
-    assert_eq!(
-        gone["center"]["folded"],
-        json!([{"state": "unknown", "sessions": [session]}])
-    );
+    assert_eq!(gone["center"]["cards"], json!([session]));
+    assert_eq!(gone["center"]["folded"], json!([]));
     loop {
         let machines = events.next_of("machines");
         if machines[1]["status"] == "connected" && machines[1]["sessionsKnown"] == true {
@@ -12561,6 +12617,11 @@ fn hibernating_stops_the_agent_keeps_the_session_listed_and_a_prompt_wakes_it() 
         .find(|message| message["type"] == "snapshot")
         .unwrap_or_else(|| panic!("no snapshot after the wake: {before:?}"));
     assert_eq!(snapshot["session"], session.as_str());
+    // The snapshot says so on its own (#1649).
+    assert!(
+        !before.iter().any(|m| m["type"] == "agent_replaced"),
+        "{before:?}"
+    );
     let started = agents_started(&scratch);
     assert_eq!(started.len(), 2, "{started:?}");
     assert_eq!(
@@ -12652,6 +12713,21 @@ fn a_get_messages_that_wakes_a_paged_session_answers_with_its_page() {
     );
 }
 
+/// Of what a client got from a wake without a snapshot, one message says
+/// another agent answers now, before anything that agent said (#1649).
+fn assert_agent_replaced_once(session: &str, messages: &[Value]) {
+    let told = json!({"type": "agent_replaced", "session": session});
+    let first = messages.iter().find(|message| {
+        matches!(
+            message["type"].as_str(),
+            Some("agent_replaced" | "event" | "response")
+        )
+    });
+    assert_eq!(first, Some(&told), "{messages:?}");
+    let times = messages.iter().filter(|m| m["type"] == "agent_replaced");
+    assert_eq!(times.count(), 1, "{messages:?}");
+}
+
 /// A wake whose new agent can't be read for a snapshot (its `get_state`
 /// fails) sends no made-up snapshot: the client keeps following, and the
 /// waking prompt is answered once, as the agent answered it (#1173).
@@ -12704,6 +12780,8 @@ fn a_wake_whose_snapshot_fails_answers_the_waking_request_once() {
         }
     }
     assert!(!after.iter().any(|m| m["id"] == "p2"), "{after:?}");
+    seen.append(&mut after);
+    assert_agent_replaced_once(&session, &seen);
     assert_eq!(agents_started(&scratch).len(), 2);
 }
 
@@ -12760,6 +12838,8 @@ fn a_wake_whose_snapshot_read_stalls_answers_the_waking_request_once() {
         }
     }
     assert!(!after.iter().any(|m| m["id"] == "p2"), "{after:?}");
+    seen.append(&mut after);
+    assert_agent_replaced_once(&session, &seen);
     assert_eq!(agents_started(&scratch).len(), 2);
 }
 
@@ -12800,6 +12880,7 @@ fn a_wake_whose_messages_read_stalls_keeps_what_the_agent_said() {
             match message["type"].as_str() {
                 Some("event") => seen.push(message["record"]["type"].clone()),
                 Some("response") => seen.push(message["id"].clone()),
+                Some("agent_replaced") => seen.push(message["type"].clone()),
                 Some("snapshot" | "detached") => panic!("{message}"),
                 _ => {}
             }
@@ -12810,7 +12891,14 @@ fn a_wake_whose_messages_read_stalls_keeps_what_the_agent_said() {
     }
     assert_eq!(
         seen,
-        ["agent_start", "r2", "extension_ui_request", "q3", "p4"]
+        [
+            "agent_replaced",
+            "agent_start",
+            "r2",
+            "extension_ui_request",
+            "q3",
+            "p4"
+        ]
     );
     assert_eq!(agents_started(&scratch).len(), 2);
 }
@@ -13523,6 +13611,385 @@ fn idle_sweep_does_not_run_below_the_production_floor() {
     awake_for_sweep(&client, &session, "idle");
     assert!(running(&pid));
     assert_idle_timeout(&client, None, 1);
+}
+
+const DAY: u64 = 24 * 60 * 60;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn close_asleep(client: &Connection, seconds: Option<u64>) -> Value {
+    run_request(client, &relay::close_asleep("close", seconds))
+}
+
+fn assert_close_asleep(client: &Connection, set: Option<u64>, expected: u64) {
+    assert_eq!(
+        close_asleep(client, set),
+        json!({"type": "close_asleep", "id": "close", "seconds": expected})
+    );
+}
+
+/// Session `id` as a server saved it asleep, in a folder of its own, with a
+/// conversation last written `ago` seconds ago; `since` is when it went to
+/// sleep, which a server from before `asleepSince` doesn't say.
+fn saved_asleep(scratch: &Scratch, id: &str, ago: u64, since: Option<u64>) -> Value {
+    let folder = scratch.0.join(id);
+    std::fs::create_dir_all(&folder).unwrap();
+    let folder = std::fs::canonicalize(folder).unwrap();
+    let file = folder.join("conversation.jsonl");
+    std::fs::write(&file, format!("{id} said\n")).unwrap();
+    let written = std::time::SystemTime::now() - Duration::from_secs(ago);
+    let opened = std::fs::File::options().write(true).open(&file).unwrap();
+    opened.set_modified(written).unwrap();
+    let mut entry = json!({"id": id, "title": id, "cwd": folder,
+        "sessionFile": file, "launch": null, "hibernated": true});
+    if let Some(since) = since {
+        entry["asleepSince"] = json!(since);
+    }
+    entry
+}
+
+/// What the server finds saved when it starts.
+fn save_sessions(scratch: &Scratch, entries: &[Value]) {
+    std::fs::create_dir_all(state_dir(scratch)).unwrap();
+    std::fs::write(
+        state_dir(scratch).join("sessions.json"),
+        json!(entries).to_string(),
+    )
+    .unwrap();
+}
+
+/// The listed ids now, sorted.
+fn listed_ids(client: &Connection) -> Vec<String> {
+    client.send(&json!({"type": "list"})).unwrap();
+    ids_of(&next(client, "sessions"))
+}
+
+fn ids_of(sessions: &Value) -> Vec<String> {
+    let entries = sessions["sessions"].as_array().unwrap();
+    let mut ids: Vec<_> = entries
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap().to_owned())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Wait for the lists the server sends `client` on its own to name `ids` only.
+fn until_listed(client: &Connection, ids: &[&str]) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut now = listed_ids(client);
+    while now != ids {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "still listed: {now:?}"
+        );
+        now = ids_of(&next(client, "sessions"));
+    }
+}
+
+/// Long enough for several sweeps past the test floor.
+fn sweeps() {
+    std::thread::sleep(Duration::from_millis(3_500));
+}
+
+#[test]
+fn close_asleep_setting_is_off_by_default_and_survives_a_restart() {
+    let scratch = Scratch::new("cas");
+    let mut command = scratch.command("stdio");
+    command.env_remove("GENTLE_SHELL_SERVER_TEST_IDLE_FLOOR_SECS");
+    let (client, hello) = Scratch::greet(command);
+    assert!(relay::supports_close_asleep(&hello), "{hello}");
+    assert!(relay::supports_hold(&hello), "{hello}");
+    assert_close_asleep(&client, None, 0);
+    assert_close_asleep(&client, Some(DAY), DAY);
+    assert_eq!(
+        run_request(
+            &client,
+            &json!({"type": "close_asleep", "id": "invalid", "seconds": -1})
+        ),
+        json!({"type": "error", "id": "invalid", "message": "seconds must be a non-negative integer"})
+    );
+    // The two settings are apart.
+    assert_idle_timeout(&client, None, 1800);
+    stop_server(&scratch, client);
+    let client = client_with_production_idle_floor(&scratch);
+    assert_close_asleep(&client, None, DAY);
+    assert_idle_timeout(&client, None, 1800);
+    assert_close_asleep(&client, Some(0), 0);
+}
+
+/// The sessions a bot left asleep on a machine from before `asleepSince`:
+/// turned on, they close at once for every client; the ones a tab is on, or
+/// that slept for less, stay, and nothing of the closed ones is lost.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
+fn close_asleep_closes_twenty_old_sessions_and_keeps_the_one_with_a_tab() {
+    let scratch = Scratch::new("ca20");
+    let old: Vec<_> = (0..20).map(|n| format!("old{n:02}")).collect();
+    let mut entries: Vec<_> = old
+        .iter()
+        .map(|id| saved_asleep(&scratch, id, 3 * DAY, None))
+        .collect();
+    entries.push(saved_asleep(&scratch, "tab", 3 * DAY, None));
+    // Quiet for days, but put to sleep an hour ago.
+    let hour_ago = now_ms() - 3_600_000;
+    entries.push(saved_asleep(&scratch, "recent", 3 * DAY, Some(hour_ago)));
+    save_sessions(&scratch, &entries);
+    let app = scratch.client();
+    let other = scratch.client();
+    app.send(&relay::hold("tab")).unwrap();
+    // Off, nothing closes.
+    assert_close_asleep(&app, None, 0);
+    sweeps();
+    assert_eq!(listed_ids(&other).len(), 22);
+
+    assert_close_asleep(&app, Some(DAY), DAY);
+    until_listed(&other, &["recent", "tab"]);
+    until_listed(&app, &["recent", "tab"]);
+    sweeps();
+    assert_eq!(listed_ids(&other), ["recent", "tab"]);
+    assert!(agents_started(&scratch).is_empty(), "an agent started");
+
+    // Its conversation is as it was, and opens again.
+    let file = std::fs::canonicalize(scratch.0.join("old07/conversation.jsonl")).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "old07 said\n");
+    let folder = file.parent().unwrap().to_str().unwrap();
+    let open = json!({"type": "open", "id": "again", "cwd": folder, "resume": file});
+    let again = run_request(&other, &open)["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        attach_for_sweep(&other, &again)["messages"][0]["content"],
+        format!("resumed {}", file.display())
+    );
+    other.send(&relay::close(&again)).unwrap();
+    until_listed(&other, &["recent", "tab"]);
+
+    // Its tab closed, nothing keeps it.
+    app.send(&relay::detach("tab")).unwrap();
+    until_listed(&other, &["recent"]);
+    stop_server(&scratch, app);
+    drop(other);
+    assert_eq!(listed_ids(&scratch.client()), ["recent"]);
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
+fn close_asleep_counts_from_the_sleep_across_a_restart_and_a_hold_ends_with_its_connection() {
+    let scratch = Scratch::new("car");
+    let client = scratch.client();
+    let project = scratch.0.join("project");
+    let session = open_for_sweep(&client, &project);
+    waiting_for_its_file(&scratch);
+    hibernated(&client, &session);
+    let since = |scratch: &Scratch| {
+        let saved: Value = serde_json::from_str(&saved_sessions(scratch)).unwrap();
+        saved[0]["asleepSince"].as_u64().expect("when it slept")
+    };
+    let first = since(&scratch);
+    assert!(now_ms() - first < 10_000, "{first}");
+    assert_close_asleep(&client, Some(8), 8);
+    stop_server(&scratch, client);
+    let client = scratch.client();
+    assert_eq!(listed_ids(&client), [session.as_str()]);
+    assert_eq!(since(&scratch), first);
+    until_listed(&client, &[]);
+    let after = now_ms() - first;
+    assert!(after > 8_000, "closed early: {after} ms");
+
+    // A hold lasts as long as the connection that said it.
+    let app = scratch.client();
+    let held = open_for_sweep(&client, &project);
+    hibernated(&client, &held);
+    app.send(&relay::hold(&held)).unwrap();
+    assert_close_asleep(&app, Some(1), 1);
+    sweeps();
+    assert_eq!(listed_ids(&client), [held.as_str()]);
+    drop(app);
+    until_listed(&client, &[]);
+}
+
+/// Two days asleep by what the list says, though its conversation was written
+/// and the server started just now: counted from either, a day would not have
+/// passed.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
+fn close_asleep_does_not_count_anew_from_the_start_or_the_conversation() {
+    let scratch = Scratch::new("can");
+    let two_days_ago = now_ms() - 2 * DAY * 1000;
+    save_sessions(
+        &scratch,
+        &[saved_asleep(&scratch, "past", 0, Some(two_days_ago))],
+    );
+    let client = scratch.client();
+    assert_close_asleep(&client, Some(DAY), DAY);
+    until_listed(&client, &[]);
+}
+
+/// The two settings are apart: sessions are never put to sleep on their own,
+/// and the ones asleep still close, also after a restart.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
+fn close_asleep_works_with_the_idle_timeout_off() {
+    let scratch = Scratch::new("caz");
+    let client = scratch.client();
+    assert_idle_timeout(&client, Some(0), 0);
+    assert_close_asleep(&client, Some(1), 1);
+    let project = scratch.0.join("project");
+    let awake = open_for_sweep(&client, &project);
+    let asleep = open_for_sweep(&client, &project);
+    client.send(&relay::hibernate(&asleep)).unwrap();
+    until_listed(&client, &[&awake]);
+    sweeps();
+    awake_for_sweep(&client, &awake, "idle");
+    stop_server(&scratch, client);
+    let client = scratch.client();
+    let asleep = open_for_sweep(&client, &project);
+    client.send(&relay::hibernate(&asleep)).unwrap();
+    until_listed(&client, &[&awake]);
+}
+
+/// A `hold` from a client attached already adds nothing: one `detach` lets go
+/// of the session.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
+fn a_hold_of_an_attached_session_ends_with_its_detach() {
+    let scratch = Scratch::new("cad");
+    let client = scratch.client();
+    let session = open_for_sweep(&client, &scratch.0.join("project"));
+    attach_for_sweep(&client, &session);
+    client.send(&relay::hold(&session)).unwrap();
+    client.send(&relay::detach(&session)).unwrap();
+    assert_eq!(next(&client, "detached")["session"], session.as_str());
+    assert_eq!(
+        refused(&client, &relay::detach(&session))["message"],
+        "this client is not attached to that session"
+    );
+    quiet();
+    hibernated(&client, &session);
+    assert_close_asleep(&client, Some(1), 1);
+    until_listed(&client, &[]);
+}
+
+/// A list from before `asleepSince`, of a session with no conversation: all
+/// that is known is that it slept when the server started.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
+fn close_asleep_without_evidence_counts_from_the_restart() {
+    let scratch = Scratch::new("cae");
+    let mut entry = saved_asleep(&scratch, "bare", 0, None);
+    entry["sessionFile"] = Value::Null;
+    save_sessions(&scratch, &[entry]);
+    std::fs::write(state_dir(&scratch).join("close-asleep.json"), "6").unwrap();
+    let client = scratch.client();
+    let started = std::time::Instant::now();
+    until_listed(&client, &[]);
+    let after = started.elapsed();
+    assert!(after > Duration::from_secs(4), "closed early: {after:?}");
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
+fn close_asleep_leaves_the_sessions_in_use() {
+    let scratch = Scratch::new("cau");
+    let client = scratch.client();
+    let project = scratch.0.join("project");
+    let working = ["run", "job", "ask"].map(|command| {
+        let session = open_for_sweep(&client, &project);
+        attach_for_sweep(&client, &session);
+        let message = json!({"type": command, "tag": "question"});
+        run_request(&client, &relay::request(&session, command, message));
+        client.send(&relay::detach(&session)).unwrap();
+        next(&client, "detached");
+        session
+    });
+    let idle = open_for_sweep(&client, &project);
+    // Attached when it went to sleep, as an open tab is.
+    let followed = open_for_sweep(&client, &project);
+    attach_for_sweep(&client, &followed);
+    quiet();
+    let left = open_for_sweep(&client, &project);
+    for asleep in [&followed, &left] {
+        client.send(&relay::hibernate(asleep)).unwrap();
+        entry_where(&client, asleep, |entry| entry["hibernated"] == true);
+    }
+    assert_close_asleep(&client, Some(1), 1);
+    let mut kept: Vec<_> = working.iter().chain([&idle, &followed]).collect();
+    kept.sort();
+    let kept: Vec<_> = kept.into_iter().map(String::as_str).collect();
+    until_listed(&client, &kept);
+    sweeps();
+    assert_eq!(listed_ids(&client), kept);
+
+    // A message wakes it on its conversation; awake, it stays when its tab
+    // goes too.
+    let wake = relay::request(&followed, "w", json!({"type": "prompt", "message": "hi"}));
+    assert_eq!(run_request(&client, &wake)["record"]["success"], true);
+    client.send(&relay::detach(&followed)).unwrap();
+    sweeps();
+    assert_eq!(listed_ids(&client), kept);
+}
+
+/// An app from before `hold` reads the idle timeout and nothing else: which
+/// tabs it left asleep can't be told, so nothing closes while it is connected.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
+fn close_asleep_waits_while_an_older_app_is_connected() {
+    let scratch = Scratch::new("cao");
+    save_sessions(&scratch, &[saved_asleep(&scratch, "old", 3 * DAY, None)]);
+    let older = scratch.client();
+    assert_idle_timeout(&older, None, 1800);
+    let client = scratch.client();
+    let told = || {
+        let log = std::fs::read_to_string(scratch.0.join("state/server.log")).unwrap();
+        log.matches("an older desktop app is connected").count()
+    };
+    // Nothing is due yet: nothing is held back.
+    assert_close_asleep(&client, Some(7 * DAY), 7 * DAY);
+    sweeps();
+    assert_eq!(told(), 0);
+    assert_close_asleep(&client, Some(DAY), DAY);
+    sweeps();
+    assert_eq!(listed_ids(&client), ["old"]);
+    assert_eq!(told(), 1);
+    drop(older);
+    until_listed(&client, &[]);
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
+fn close_asleep_closes_a_finished_bot_session_and_keeps_its_conversation() {
+    let scratch = Scratch::new("cab");
+    let (client, bot, assignment) = prepare_bot_run(&scratch);
+    let run = run_request(&client, &bot_run("bot_assignment_start", &bot, &assignment));
+    let session = run["sessionId"].as_str().unwrap().to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    let answer = relay::answer_to(&session, "consent", &pi_rpc::UiAnswer::Confirmed(true));
+    client.send(&answer).unwrap();
+    next(&client, "resolved");
+    client.send(&relay::detach(&session)).unwrap();
+    next(&client, "detached");
+    quiet();
+    let file = hibernated(&client, &session)["sessionFile"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_close_asleep(&client, Some(1), 1);
+    until_listed(&client, &[]);
+    assert!(Path::new(&file).is_file(), "{file} is gone");
+    let status = run_request(
+        &client,
+        &bot_run("bot_assignment_status", &bot, &assignment),
+    );
+    assert_eq!(status["state"], "delivered", "{status}");
+    assert_eq!(status["sessionAvailable"], false, "{status}");
 }
 
 #[test]

@@ -88,7 +88,7 @@ fn the_keyboard_ends_in_the_field(cx: &mut TestAppContext) {
 
     // Send, with the keyboard on it.
     home.target("command-center-target-1");
-    home.keys("tab tab enter");
+    home.keys("tab tab tab enter");
     assert_eq!(home.sent(TWO, 1), [json!("7 to go")]);
     home.types("and more");
     assert_eq!(home.message(), "and more");
@@ -182,7 +182,7 @@ fn a_search_finds_what_a_session_is_about(cx: &mut TestAppContext) {
     home.keys("escape");
     home.redraw();
     assert_eq!(home.talks_to(), "Quiet 2");
-    assert_eq!(home.labels("command-center-card").len(), 3);
+    assert_eq!(home.labels("command-center-card").len(), 6, "all again");
     home.keys("escape");
     home.redraw();
     assert_eq!(home.talks_to(), "New session in A");

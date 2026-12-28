@@ -53,6 +53,7 @@ mod actions;
 mod all_sessions;
 mod badge;
 mod browser_pane;
+mod close_session;
 mod closed;
 mod command_center;
 mod commands;
@@ -82,6 +83,7 @@ mod view;
 mod which_key;
 
 pub(crate) use all_sessions::SessionKey;
+pub(crate) use tab_panel::keyed_menu_item;
 #[cfg(test)]
 pub(crate) use view::tests::isolated as isolate_test_homes;
 #[cfg(all(test, unix))]
@@ -260,16 +262,22 @@ impl Pane {
             let (machine, id) = view.relay_terminal()?;
             return crate::features::remote::terminal_folder(machine, id, cx);
         }
-        let view = (self.item.kind == PaneKind::File)
-            .then(|| {
-                self.item
-                    .view
-                    .clone()
-                    .downcast::<crate::features::files::FileView>()
-                    .ok()
-            })
-            .flatten()?;
-        view.read(cx).machine_folder().cloned()
+        self.file_view()?.read(cx).machine_folder().cloned()
+    }
+
+    fn file_view(&self) -> Option<Entity<crate::features::files::FileView>> {
+        (self.item.kind == PaneKind::File)
+            .then(|| self.item.view.clone().downcast().ok())
+            .flatten()
+    }
+
+    /// Why a file or a terminal pane just opened has nothing to show but that:
+    /// its file can't be shown, or its shell didn't start.
+    fn refused(&self, cx: &App) -> Option<String> {
+        if let Some(view) = self.terminal_view() {
+            return view.read(cx).error().map(ToString::to_string);
+        }
+        self.file_view()?.read(cx).refused()
     }
 
     /// Re-read the title and activity; whether any changed.
@@ -859,7 +867,10 @@ impl Workspace {
                 // on to Pi before the exit closes its stdin (GPUI caps it).
                 let mut signalled = false;
                 for session in this.sessions() {
-                    signalled |= session.read(cx).shutdown_backend();
+                    signalled |= session.update(cx, |session, _| {
+                        session.close_lent_voice();
+                        session.shutdown_backend()
+                    });
                 }
                 let settle =
                     signalled.then(|| cx.background_executor().timer(Duration::from_millis(100)));

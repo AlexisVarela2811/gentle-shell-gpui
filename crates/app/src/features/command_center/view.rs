@@ -2,6 +2,8 @@
 //! beside it, or in one column with the panel first when both don't fit
 //! (`gentle_core::command_center::panel_beside`).
 
+use std::rc::Rc;
+
 use gentle_core::command_center::{
     OWN_WORDS, PANEL_WIDTH, SessionEntry, SessionState, Site, one_line, panel_beside,
     subagents_listed, totals, waited, without_marks,
@@ -10,7 +12,7 @@ use gentle_core::tools::TodoTask;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::component::input::{IndentInline, OutdentInline, Textarea};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -20,18 +22,30 @@ use pi_rpc::desktop_rpc::SessionQuestionContext;
 
 use super::map::{count_words, entry_words, number_badge, state_words, tasks_done, unreached};
 use super::{
-    Chosen, CommandCenter, CommandCenterEvent, KEYS, LINE_MOST, Note, Part, Place, Recipient,
-    Standing, Talk,
+    CONTEXT, Chosen, CommandCenter, CommandCenterEvent, KEYS, LINE_MOST, Note, Part, Place,
+    Recipient, Standing, Talk,
 };
+use crate::features::browser::popover_open;
+use crate::features::files::FileDrag;
 use crate::features::remote;
+use crate::features::session::attach_view::{Remove, attach_strip, attach_token, drop_veil};
 use crate::features::session::command_center::{
-    Did, Needs, QuestionContext, QuestionKind, QuestionOption, SessionQuestion, SessionSubagent,
-    SubagentState, checkbox_box, checkbox_option,
+    Did, Loaded, Needs, QuestionContext, QuestionKind, QuestionOption, SessionQuestion,
+    SessionSubagent, SubagentState, checkbox_box, checkbox_option,
 };
-use crate::features::session::{SessionView, now_ms, prose};
-use crate::features::workspace::SessionKey;
+use crate::features::session::message::Attached;
+use crate::features::session::{SessionView, now_ms, prose, voice_confirm_card};
+use crate::features::workspace::{OpenWorkspaces, SessionKey, keyed_menu_item};
 use crate::shared::button::ActionButton;
 use crate::shared::{language, ui};
+
+/// What the menu of who gets the message is called among the open ones
+/// ([`popover_open`]).
+pub const TARGET_MENU: &str = "command-center-target";
+/// The same, the one of where a new session goes.
+pub const NEW_MENU: &str = "command-center-new";
+/// The same, the picker of the chosen session's profile.
+pub const PROFILE_MENU: &str = "command-center-profile";
 
 /// The lines shown at first of what a session last said, and the most letters
 /// drawn and read out, more than they hold: the rest shows when asked for.
@@ -54,6 +68,10 @@ const PANEL_RIGHT: f32 = 14.;
 
 /// The line under the field, px at 100 %: as high as its buttons.
 const LINE: f32 = 24.;
+
+/// Its width at least, px at 100 %, for the longest count of a state: with less
+/// beside the button that starts a new session, it goes under it.
+const LINE_LEAST: f32 = 140.;
 
 /// The field's width at most while it is alone, px at 100 %. Over the panel
 /// it is as wide as what is under it.
@@ -136,6 +154,11 @@ fn ring(color: Hsla) -> Vec<BoxShadow> {
     }]
 }
 
+/// The tiles of what goes with a message, as over a session's composer.
+fn strip(of: &Attached, remove: Option<Remove>, cx: &App) -> Option<Div> {
+    attach_strip((&of.images, &of.files, &of.pasted), remove, cx)
+}
+
 /// A button Tab reaches, with a line around it that is seen at a glance.
 fn reached(button: ActionButton) -> ActionButton {
     ui::tab_stop(button).focus_visible(focused)
@@ -147,8 +170,16 @@ fn focused(on: StyleRefinement) -> StyleRefinement {
 
 /// The main button of its group, which is `petal` itself.
 fn main_button(id: &'static str, label: String) -> ActionButton {
-    let button = button(id, label).primary();
-    button.focus_visible(|on| on.border_color(ui::fg()).shadow(ring(ui::fg())))
+    dressed(button(id, label).primary(), true)
+}
+
+/// A button reached with Tab, as this screen's are; `main`, its group's.
+fn dressed(button: ActionButton, main: bool) -> ActionButton {
+    let button = reached(button);
+    match main {
+        true => button.focus_visible(|on| on.border_color(ui::fg()).shadow(ring(ui::fg()))),
+        false => button,
+    }
 }
 
 pub(super) fn button(id: &'static str, label: String) -> ActionButton {
@@ -166,6 +197,7 @@ impl Render for CommandCenter {
         self.note_keyboard(window, cx);
         self.follow_time(cx);
         self.follow_motion(window, cx);
+        self.follow_profile(window, cx);
         self.drawn = self.on_screen();
         let available = self.available(window);
         let beside = panel_beside(available.width) && !self.sessions.is_empty();
@@ -173,9 +205,15 @@ impl Render for CommandCenter {
         if *self.in_sight.borrow() != focused {
             self.in_sight.take();
         }
+        // As over a session: only while the drag is live.
+        self.drop_over &= cx.has_active_drag();
+        let veil = self.drop_over.then(|| drop_veil(cx));
+        let first = self.beside.is_none();
+        self.keep_reading(beside);
         let talk = self.render_talk(window, cx);
         let screen = v_flex()
             .id("command-center")
+            .key_context(CONTEXT)
             .debug_selector(|| "command-center".into())
             .role(Role::Group)
             .aria_label(language::text(cx, "command_center.name"))
@@ -188,6 +226,24 @@ impl Render for CommandCenter {
                 cx.listener(|this, event, window, cx| this.on_key_press(event, window, cx)),
             )
             .on_key_down(cx.listener(Self::on_key))
+            .on_action(cx.listener(Self::on_toggle_voice))
+            // The whole screen takes them, as a session's tab does.
+            .on_drag_move::<ExternalPaths>(cx.listener(
+                |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    this.follow_file_drag(event.bounds.contains(&event.event.position), cx);
+                },
+            ))
+            .on_drag_move::<FileDrag>(cx.listener(
+                |this, event: &DragMoveEvent<FileDrag>, _, cx| {
+                    this.follow_file_drag(event.bounds.contains(&event.event.position), cx);
+                },
+            ))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.attach_paths(paths.paths().to_vec(), window, cx);
+            }))
+            .on_drop(cx.listener(|this, drag: &FileDrag, window, cx| {
+                this.attach_paths(vec![drag.path.clone()], window, cx);
+            }))
             // Tab indents in a field of several lines: here it goes on.
             .capture_action(cx.listener(|_, _: &IndentInline, window, cx| {
                 window.focus_next(cx);
@@ -197,12 +253,15 @@ impl Render for CommandCenter {
                 window.focus_prev(cx);
                 cx.stop_propagation();
             }))
-            .child(self.measure(cx));
+            .child(self.measure(first, cx));
         if self.bare() {
             let talk = talk.max_w(rems(TALK_MAX_WIDTH / 16.)).mx_auto();
-            return screen.child(v_flex().size_full().justify_center().p_4().child(talk));
+            return screen
+                .child(v_flex().size_full().justify_center().p_4().child(talk))
+                .children(veil);
         }
         let panel = self.render_panel(cx);
+        let loads = self.follow_load(window, cx);
         let latest = self.render_latest(cx);
         if beside {
             self.map_at.set(None);
@@ -237,12 +296,14 @@ impl Render for CommandCenter {
                         ),
                 )
                 // It has the room over it.
-                .children(latest.map(|latest| div().flex_none().mt(rems(-1.)).child(latest)));
+                .children(latest.map(|latest| div().flex_none().mt(rems(-1.)).child(latest)))
+                .children(veil);
         }
         let width = available.width - 2. * GAP;
         let map = (!self.sessions.is_empty()).then(|| {
             let map = self.render_map(width, Some(available.height), window, cx);
-            map.relative().child(self.hold_map(window, cx))
+            let map = map.relative();
+            map.child(self.hold_map(loads, window, cx))
         });
         screen
             .child(
@@ -269,10 +330,22 @@ impl Render for CommandCenter {
                     .vertical_scrollbar(&self.page),
             )
             .children(latest.map(|latest| div().flex_none().px_4().child(latest)))
+            .children(veil)
     }
 }
 
 impl CommandCenter {
+    /// The panel goes beside the map, or over it in the only column: it is as
+    /// far under the field in both, so what is read of it stays in sight with
+    /// the same scroll.
+    fn keep_reading(&mut self, beside: bool) {
+        match self.beside.replace(beside) {
+            Some(true) if !beside => self.page.set_offset(self.panel_scroll.offset()),
+            Some(false) if beside => self.panel_scroll.set_offset(self.page.offset()),
+            _ => {}
+        }
+    }
+
     /// The screen's size in px at 100 %: as measured last frame, or the
     /// window's on the first one.
     fn available(&self, window: &Window) -> Size<f32> {
@@ -283,8 +356,10 @@ impl CommandCenter {
     }
 
     /// Records the screen's size and redraws when it changes, so a resize,
-    /// the sidebars or the interface size reach the layout.
-    fn measure(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// the sidebars or the interface size reach the layout. The `first` frame
+    /// since the screen shows used the size it had when it was left: nothing
+    /// was read in that layout.
+    fn measure(&self, first: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let size = self.size.clone();
         let view = cx.entity().downgrade();
         canvas(
@@ -293,7 +368,12 @@ impl CommandCenter {
                 let changed = |a: f32, b: f32| (a - b).abs() >= 0.5;
                 if changed(measured.width, was.width) || changed(measured.height, was.height) {
                     size.set(measured);
-                    let _ = view.update(cx, |_, cx| cx.notify());
+                    let _ = view.update(cx, |this, cx| {
+                        if first {
+                            this.beside = None;
+                        }
+                        cx.notify()
+                    });
                 }
             },
             |_, _, _, _| {},
@@ -347,8 +427,9 @@ impl CommandCenter {
     }
 
     /// In the only column, keeps the map under the pointer, or with the
-    /// keyboard, where it is when what is over it takes more room, or less.
-    fn hold_map(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// keyboard, where it is when what is over it takes more room, or less. Not
+    /// while the chosen session `loads`: the user is on what they write.
+    fn hold_map(&self, loads: bool, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (page, was) = (self.page.clone(), self.map_at.clone());
         let focus = self.map.focus.clone();
         let rests = self.map.pointer_rests(window);
@@ -364,7 +445,7 @@ impl CommandCenter {
                 let pointer = window.mouse_position() - point(px(0.), scrolled);
                 let moved = at.top() - was.top();
                 let looked_at = (was.contains(&pointer) && !rests) || focus.is_focused(window);
-                if moved.abs() >= px(0.5) && looked_at {
+                if moved.abs() >= px(0.5) && looked_at && !loads {
                     page.set_offset(point(px(0.), scrolled - moved));
                     let _ = view.update(cx, |_, cx| cx.notify());
                 }
@@ -388,7 +469,8 @@ impl CommandCenter {
 
     /// The field and who gets what is written, under the question of the day
     /// when there is nothing else to look at. The line under them has always
-    /// its room: it says what was sent, else what the sessions do.
+    /// its room, beside the button that starts a new session: it says what was
+    /// sent, else what the sessions do.
     fn render_talk(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let hint = self.message_hint(cx);
         if hint != self.hint {
@@ -398,16 +480,13 @@ impl CommandCenter {
             });
         }
         let question = language::text(cx, "command_center.question");
-        let name = match self.chosen {
-            Some(_) => hint,
-            None => question.clone(),
-        };
         let send = match self.answering() {
             Some(_) => "command_center.answer",
             None => "command_center.send",
         };
         // The panel offers to send the words as a message instead.
         let gone = self.answering().is_some() && matches!(self.standing(cx), Standing::Gone);
+        let weak = cx.entity().downgrade();
         v_flex()
             .debug_selector(|| "command-center-talk".into())
             .flex_none()
@@ -425,6 +504,7 @@ impl CommandCenter {
                     .when(self.message_focused(window, cx), |card| {
                         card.border_color(ui::petal())
                     })
+                    .children(self.render_attached(cx))
                     .child(
                         div()
                             .debug_selector(|| "command-center-message".into())
@@ -432,7 +512,12 @@ impl CommandCenter {
                             .child(
                                 Textarea::new(&self.message)
                                     .appearance(false)
-                                    .aria_label(name),
+                                    .token(|token, _, _| attach_token(token))
+                                    .on_paste(move |item, window, cx| {
+                                        weak.update(cx, |this, cx| this.paste(item, window, cx))
+                                            .unwrap_or(false)
+                                    })
+                                    .aria_label(hint),
                             ),
                     )
                     .child(
@@ -444,8 +529,11 @@ impl CommandCenter {
                                     .flex_1()
                                     .min_w_0()
                                     .overflow_hidden()
-                                    .child(self.render_target(window, cx)),
+                                    // As wide as its name, which yields.
+                                    .child(div().min_w_0().child(self.render_target(window, cx))),
                             )
+                            .child(div().flex_none().child(self.render_attach(cx)))
+                            .child(div().flex_none().child(self.render_voice(cx)))
                             .child(
                                 main_button("command-center-send", language::text(cx, send))
                                     .disabled(gone)
@@ -455,8 +543,76 @@ impl CommandCenter {
                             ),
                     ),
             )
-            .child(self.render_line(window, cx))
+            .children(self.render_install(cx))
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap_x_3()
+                    .gap_y_1()
+                    .child(div().flex_none().child(self.render_new(window, cx)))
+                    .child(
+                        self.render_line(window, cx)
+                            .flex_1()
+                            .min_w(rems(LINE_LEAST / 16.)),
+                    ),
+            )
             .children(self.render_returned(cx))
+    }
+
+    /// The tiles of what goes with the message.
+    fn render_attached(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let weak = cx.entity().downgrade();
+        let remove: Remove = Rc::new(move |tile, window, cx| {
+            let _ = weak.update(cx, |this, cx| this.detach(tile, window, cx));
+        });
+        strip(&self.attached, Some(remove), cx)
+    }
+
+    /// The button that attaches, as a session's composer has it.
+    fn render_attach(&self, cx: &mut Context<Self>) -> ActionButton {
+        reached(ActionButton::new("attach").ghost().small())
+            .icon(Icon::new(IconName::Paperclip))
+            .tooltip(language::text(cx, "session.composer.attach_tooltip"))
+            .debug_selector(|| "command-center-attach".into())
+            .on_click(cx.listener(|this, _, window, cx| this.pick(window, cx)))
+    }
+
+    /// The button that dictates, as a session's composer has it; disabled,
+    /// saying why, while no session can lend its voice.
+    fn render_voice(&self, cx: &mut Context<Self>) -> AnyElement {
+        let weak = cx.entity().downgrade();
+        let toggle = move |window: &mut Window, cx: &mut App| {
+            let _ = weak.update(cx, |this, cx| this.toggle_voice(window, cx));
+        };
+        let lender = self.lender(cx);
+        let why = match lender.map(|agent| agent.read(cx).voice_button(dressed, toggle, cx)) {
+            Ok(Some(button)) => return button,
+            Ok(None) => "command_center.voice.none",
+            Err(why) => why,
+        };
+        ActionButton::new("voice")
+            .ghost()
+            .small()
+            .icon(Icon::new(IconName::Mic))
+            .tooltip(language::text(cx, why))
+            .disabled(true)
+            .debug_selector(|| "voice-button".into())
+            .into_any_element()
+    }
+
+    /// Asks before the voice model is installed, as a session does.
+    fn render_install(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let lender = self.lender(cx).ok()?;
+        if !lender.read(cx).lent_voice_confirms() {
+            return None;
+        }
+        let weak = cx.entity().downgrade();
+        let answer = move |install: bool, window: &mut Window, cx: &mut App| {
+            let _ = weak.update(cx, |this, cx| this.answer_install(install, window, cx));
+        };
+        let card = voice_confirm_card(dressed, Rc::new(answer), cx);
+        Some(div().max_w(rems(TALK_MAX_WIDTH / 16.)).child(card))
     }
 
     /// What was sent and didn't arrive while the user wrote something else.
@@ -467,7 +623,7 @@ impl CommandCenter {
                 None => language::text(cx, "command_center.new_session"),
             };
             let says = format!("{whose}: {}", back.why);
-            let wrote = one_line(&back.text, LINE_MOST);
+            let wrote = one_line(&back.message.summary(), LINE_MOST);
             h_flex()
                 .id(("command-center-returned", ix))
                 .role(Role::Status)
@@ -480,7 +636,8 @@ impl CommandCenter {
                         .flex_1()
                         .min_w_0()
                         .child(div().text_color(ui::warning()).child(says))
-                        .child(div().truncate().child(wrote)),
+                        .child(div().truncate().child(wrote))
+                        .children(strip(&back.message.attached, None, cx).map(|it| it.py_2())),
                 )
                 .children(back.open.clone().map(|key| {
                     let id = "command-center-returned-open";
@@ -499,11 +656,7 @@ impl CommandCenter {
     }
 
     fn render_line(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let line = v_flex()
-            .flex_none()
-            .min_w_0()
-            .min_h(rems(LINE / 16.))
-            .justify_center();
+        let line = v_flex().min_w_0().min_h(rems(LINE / 16.)).justify_center();
         if let Some(note) = &self.note {
             return line.child(self.render_note(note, cx));
         }
@@ -567,7 +720,6 @@ impl CommandCenter {
             (None, Some(site)) => self.new_in_words(site, cx),
             (None, None) => language::text(cx, "command_center.new_session"),
         };
-        let view = cx.entity().downgrade();
         let height = rems(MENU_MAX_HEIGHT / 16.).to_pixels(window.rem_size());
         let who = language::text(cx, "command_center.target");
         reached(ActionButton::new("command-center-target").small())
@@ -578,56 +730,71 @@ impl CommandCenter {
             .overflow_hidden()
             .dropdown_caret(true)
             .label(shown)
-            .dropdown_menu(move |menu, _, cx| {
-                let menu = menu.scrollable(true).max_h(height);
-                let Some(this) = view.upgrade() else {
-                    return menu;
-                };
-                let choices = this.read(cx).choices(cx);
-                choices.into_iter().fold(menu, |menu, choice| {
-                    let Choice {
-                        to,
-                        new_in,
-                        name,
-                        selector,
-                        chosen,
-                    } = choice;
-                    let view = view.clone();
-                    menu.item(
-                        PopupMenuItem::element({
-                            let name = name.clone();
-                            move |_, _| {
-                                let selector = selector.clone();
-                                div().debug_selector(move || selector).child(name.clone())
-                            }
-                        })
-                        .accessibility_label(name)
-                        .checked(chosen)
-                        .on_click(move |_, window, cx| {
-                            let _ = view.update(cx, |this, cx| {
-                                // It was on the menu, not on the map under it.
-                                this.map.left_at = Some(window.mouse_position());
-                                match &new_in {
-                                    Some(id) => this.choose_new_in(id.clone(), window, cx),
-                                    None => this.choose_to(to.clone(), window, cx),
-                                }
-                                this.focus_message(window, cx);
-                            });
-                        }),
-                    )
-                })
-            })
+            .dropdown_menu(menu_of(
+                cx.entity().downgrade(),
+                height,
+                Self::choices,
+                Self::choose_in_menu,
+            ))
+            // A web page beside the screen would draw over it.
+            .on_open_change(|open, window, cx| popover_open(TARGET_MENU, *open, window, cx))
     }
 
-    /// Who can get what is written: a new session in the shown workspace, in
-    /// each of the others and on each machine in reach, and the open ones.
-    fn choices(&self, cx: &App) -> Vec<Choice> {
-        let now = self.recipient();
-        let chosen =
-            |to: Option<&Recipient>| now.as_ref().map(Recipient::id) == to.map(Recipient::id);
+    /// Starts a new session with what is written: it asks where, and its last
+    /// row goes to the workspaces' panel, for a place that isn't there. The
+    /// message creates it.
+    fn render_new(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let height = rems(MENU_MAX_HEIGHT / 16.).to_pixels(window.rem_size());
+        let view = cx.entity().downgrade();
+        let places = menu_of(view.clone(), height, Self::places, Self::start_new);
+        button(NEW_MENU, language::text(cx, "command_center.new_session"))
+            .icon(Icon::new(IconName::Plus))
+            .dropdown_menu(move |menu, window, cx| {
+                let view = view.clone();
+                let another = language::text(cx, "command_center.new_session_elsewhere");
+                places(menu, window, cx).separator().item(
+                    keyed_menu_item(another.clone(), &OpenWorkspaces)
+                        .accessibility_label(another)
+                        .on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |this, cx| this.another_place(window, cx));
+                        }),
+                )
+            })
+            .on_open_change(|open, window, cx| popover_open(NEW_MENU, *open, window, cx))
+    }
+
+    /// The workspaces' panel, over this screen, which stays as it is.
+    fn another_place(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // It was on the menu, not on the map under it.
+        self.map.left_at = Some(window.mouse_position());
+        cx.emit(CommandCenterEvent::Workspaces);
+    }
+
+    /// `choice`, taken from a menu, gets what is written.
+    fn choose_in_menu(&mut self, choice: &Choice, window: &mut Window, cx: &mut Context<Self>) {
+        // It was on the menu, not on the map under it.
+        self.map.left_at = Some(window.mouse_position());
+        match &choice.new_in {
+            Some(id) => self.choose_new_in(id.clone(), window, cx),
+            None => self.choose_to(choice.to.clone(), window, cx),
+        }
+        self.focus_message(window, cx);
+    }
+
+    /// The same for one of [`Self::places`], with the message in sight.
+    fn start_new(&mut self, place: &Choice, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_in_menu(place, window, cx);
+        self.page.set_offset(Point::default());
+        self.map_at.set(None);
+    }
+
+    /// Where a new session can go: the shown workspace, each of the others and
+    /// each machine in reach.
+    fn places(&self, cx: &App) -> Vec<Choice> {
+        let nobody = self.chosen.is_none();
         let into = self.new_in().map(|site| &site.id);
         let new = |shown: bool, ix: usize, site: &Site| Choice {
-            chosen: chosen(None) && into == Some(&site.id),
+            chosen: nobody && into == Some(&site.id),
             to: None,
             new_in: (!shown).then(|| site.id.clone()),
             name: self.new_in_words(site, cx),
@@ -639,7 +806,7 @@ impl CommandCenter {
         let mut choices: Vec<_> = match self.workspaces.get(self.workspace) {
             Some(site) => vec![new(true, self.workspace, site)],
             None => vec![Choice {
-                chosen: chosen(None),
+                chosen: nobody,
                 to: None,
                 new_in: None,
                 name: language::text(cx, "command_center.new_session"),
@@ -655,6 +822,16 @@ impl CommandCenter {
             selector: format!("command-center-target-new-on-{ix}"),
             ..new(false, ix, site)
         }));
+        choices
+    }
+
+    /// Who can get what is written: a new session in each of its places, and
+    /// the open ones.
+    fn choices(&self, cx: &App) -> Vec<Choice> {
+        let now = self.recipient();
+        let chosen =
+            |to: Option<&Recipient>| now.as_ref().map(Recipient::id) == to.map(Recipient::id);
+        let mut choices = self.places(cx);
         for (ix, entry) in self.sessions.iter().enumerate() {
             let to = Recipient {
                 talk: self.talk(&entry.key, cx),
@@ -691,8 +868,7 @@ impl CommandCenter {
 
     /// A new session in the workspace, or on the machine, `site`, in words.
     fn new_in_words(&self, site: &Site, cx: &App) -> String {
-        let machine = self.machines.iter().any(|machine| machine.id == site.id);
-        let says = match machine {
+        let says = match self.is_machine(site) {
             true => "command_center.new_session_on",
             false => "command_center.new_session_in",
         };
@@ -734,13 +910,15 @@ impl CommandCenter {
             .when(asks, |row| {
                 let waits = language::text(cx, "command_center.still_waits");
                 let answer = language::text(cx, "command_center.answer");
-                row.child(status("command-center-sent-waits", waits)).child(
-                    button("command-center-sent-answer", answer)
-                        .xsmall()
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.go_to_question(window, cx)),
-                        ),
-                )
+                let waits = status("command-center-sent-waits", waits);
+                row.child(waits.when(!note.refused, |waits| waits.truncate()))
+                    .child(
+                        button("command-center-sent-answer", answer)
+                            .xsmall()
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.go_to_question(window, cx)),
+                            ),
+                    )
             })
     }
 
@@ -757,6 +935,56 @@ impl CommandCenter {
                     cx.emit(CommandCenterEvent::Open(key.clone()));
                 }
             }))
+    }
+
+    /// Loads the session `key` behind this screen; while it does, it says so.
+    fn load_button(&self, key: SessionKey, loading: bool, cx: &mut Context<Self>) -> ActionButton {
+        let label = match loading {
+            true => "command_center.loading",
+            false => "command_center.load",
+        };
+        button("command-center-load", language::text(cx, label))
+            .icon(Icon::new(IconName::Download))
+            .loading(loading)
+            // Pressed with the mouse, whatever has the keyboard keeps it.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.pressed() {
+                    cx.emit(CommandCenterEvent::OpenBehind(key.clone(), None));
+                }
+            }))
+    }
+
+    /// Closes the session `key`: not one out of reach, nor one that can't
+    /// close alone, nor while one of its subagents is the chosen one.
+    fn close_button(&self, key: &SessionKey, cx: &mut Context<Self>) -> Option<ActionButton> {
+        let shares = match key {
+            SessionKey::Saved { tab, .. } => self.shared_tabs.contains(tab),
+            _ => false,
+        };
+        // Off the list, its machine can't be told.
+        let removed = self.agent(key).is_some_and(|agent| {
+            let machines = remote::get(cx).map_or(&[][..], |state| state.machines());
+            let mut machines = machines.iter();
+            let at = agent.read(cx).remote_session();
+            at.is_some_and(|at| machines.all(|known| known.saved.fingerprint != at.machine))
+        });
+        let subagent = self.recipient().is_some_and(|to| to.subagent.is_some());
+        if subagent || shares || removed || self.unreached(key, cx) {
+            return None;
+        }
+        let (label, key) = ("command_center.close_session", key.clone());
+        let close = button("command-center-close-session", language::text(cx, label))
+            .icon(Icon::new(IconName::X))
+            .ghost()
+            // As with the one that loads it: the message keeps the keyboard.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.may_act() {
+                    cx.emit(CommandCenterEvent::Close(key.clone()));
+                }
+            }));
+        Some(close)
     }
 
     /// What needs the user, or what the chosen session is at.
@@ -974,6 +1202,7 @@ impl CommandCenter {
         let place = entry.as_ref().map(place).unwrap_or_default();
         let failure = entry.as_ref().filter(|_| gone.is_none());
         let failure = failure.and_then(|entry| entry.failure.as_deref());
+        let failure_told = failure.is_some();
         let failure = failure.map(|why| {
             let why = cut(why.trim());
             text("command-center-failure", Role::Paragraph, why)
@@ -981,10 +1210,21 @@ impl CommandCenter {
                 .line_clamp(FAILURE_LINES)
                 .text_ellipsis()
         });
-        // Its question already says that it needs the user.
+        let loaded = agent
+            .as_ref()
+            .map_or(Loaded::No, |agent| agent.read(cx).loaded(cx));
+        // Nothing is known of what it needs until it loads.
+        let unknown = matches!(loaded, Loaded::No | Loaded::Loading);
+        let away = match &agent {
+            Some(agent) => agent.read(cx).cannot_load(cx),
+            None => self.unreached(&key, cx),
+        };
+        // Its question already says that it needs the user, and what it does
+        // isn't known while it loads, or waits to with its machine there.
         let state = entry
             .as_ref()
             .filter(|entry| gone.is_none() && entry.state != SessionState::NeedsYou)
+            .filter(|entry| loaded != Loaded::Loading && (!unknown || away || !unreached(entry)))
             .map(|entry| entry_words(entry, cx));
         let mut position = match number {
             Some(number) => language::text(cx, "command_center.position")
@@ -1045,12 +1285,25 @@ impl CommandCenter {
         if let Some(gone) = gone {
             return panel.child(status("command-center-closed", language::text(cx, gone)));
         }
-        // Nothing is known of what it needs until it opens.
-        if agent.is_none() && reading.is_none() && self.asks(&key, cx).is_none() {
-            let unopened = language::text(cx, "command_center.unopened");
-            return panel
-                .child(status("command-center-unopened", unopened))
-                .child(h_flex().child(self.open_button("command-center-open", key, cx)));
+        if unknown && reading.is_none() && self.asks(&key, cx).is_none() {
+            let loading = loaded == Loaded::Loading;
+            let say = match (away, loading) {
+                (true, _) => Some("command_center.away"),
+                (false, false) => Some("command_center.unopened"),
+                (false, true) => None,
+            };
+            let say = say.map(|say| status("command-center-unopened", language::text(cx, say)));
+            let load = (!away).then(|| self.load_button(key.clone(), loading, cx));
+            let actions = self.part(Part::Actions, h_flex(), cx);
+            let close = self.close_button(&key, cx);
+            return panel.children(say).child(
+                actions
+                    .flex_wrap()
+                    .gap_2()
+                    .children(load)
+                    .child(self.open_button("command-center-open", key, cx))
+                    .children(close),
+            );
         }
         let told = reading.as_ref();
         let told = told.map(|question| self.question_context(&key, question, cx));
@@ -1068,6 +1321,10 @@ impl CommandCenter {
             let label = agent.read(cx).restart_label()?;
             Some((agent.clone(), label))
         });
+        // Its question can be answered, and the rest of it is still to load.
+        let load = (unknown && !away)
+            .then(|| self.load_button(key.clone(), loaded == Loaded::Loading, cx));
+        let close = self.close_button(&key, cx);
         let actions = self.part(Part::Actions, h_flex(), cx);
         let actions = self
             .settles(actions, cx)
@@ -1078,11 +1335,14 @@ impl CommandCenter {
                     .icon(Icon::new(IconName::RotateCw))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.pressed() {
+                            this.loads(window);
                             agent.update(cx, |agent, cx| agent.start_again(window, cx));
                         }
                     }))
             }))
+            .children(load)
             .child(self.open_button("command-center-open", key, cx))
+            .children(self.render_profile(cx))
             .when(number.is_some(), |row| {
                 let later = language::text(cx, "command_center.later");
                 row.child(
@@ -1094,17 +1354,85 @@ impl CommandCenter {
                             }
                         })),
                 )
-            });
+            })
+            .children(close);
         let state = agent.map(|agent| {
             let said = agent.read(cx).last_said().map(str::to_string);
             let said = said.map(|said| self.render_said(&to, &said, &agent, cx));
             self.render_state(&talk, &agent, said, cx)
         });
+        // Its card may not say it failed: another machine only refused it.
+        let failed = match loaded {
+            Loaded::Failed(why) if !failure_told => {
+                let why = cut(why.trim());
+                Some(status("command-center-not-loaded", why))
+            }
+            _ => None,
+        };
         panel
+            .children(failed)
             .children(about)
             .children(answers.map(|answers| self.settles(answers, cx)))
             .child(actions)
             .children(state.map(|state| self.settles(state, cx)))
+    }
+
+    /// The chosen session, while its own composer would offer its profile.
+    fn offers_profile(&self, cx: &App) -> Option<Entity<SessionView>> {
+        let to = self.recipient().filter(|to| to.subagent.is_none())?;
+        if self.place(&to.talk, cx) != Place::Here {
+            return None;
+        }
+        let agent = self.agent(&to.talk.key)?;
+        let session = agent.read(cx);
+        let offers = session.loaded(cx) == Loaded::Yes && session.profile_words(cx).is_some();
+        offers.then_some(agent)
+    }
+
+    /// The profile picker opens for the session `of`, or closes.
+    fn pick_profile(&mut self, of: Option<EntityId>, window: &mut Window, cx: &mut Context<Self>) {
+        self.picks_profile = of;
+        popover_open(PROFILE_MENU, of.is_some(), window, cx);
+        cx.notify();
+    }
+
+    /// The picker goes with the session it is of: the button was all that held
+    /// it.
+    fn follow_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let offered = self.offers_profile(cx).map(|agent| agent.entity_id());
+        if self.picks_profile.is_some() && self.picks_profile != offered {
+            self.pick_profile(None, window, cx);
+        }
+    }
+
+    /// The profile the chosen session uses, and its composer's picker of them.
+    fn render_profile(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let agent = self.offers_profile(cx)?;
+        let id = agent.entity_id();
+        let session = agent.read(cx);
+        let words = session.profile_words(cx)?;
+        let shows = self.picks_profile == Some(id);
+        let trigger = button(PROFILE_MENU, words.name)
+            .icon(Icon::new(IconName::Route))
+            .aria_description(words.tip.clone())
+            // Open, it would be over the picker.
+            .when(!shows, |button| button.tooltip(words.tip))
+            .max_w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .dropdown_caret(true);
+        let (opens, closes) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let open = move |window: &mut Window, cx: &mut App| {
+            let _ = opens.update(cx, |this, cx| this.pick_profile(Some(id), window, cx));
+        };
+        // The keyboard goes back by itself, unless something else took it.
+        let close = move |_: bool, window: &mut Window, cx: &mut App| {
+            let _ = closes.update(cx, |this, cx| this.pick_profile(None, window, cx));
+        };
+        let place = StyleRefinement::default().max_w_full().min_w_0();
+        let session =
+            session.profile_popover(agent.downgrade(), trigger, shows, open, Rc::new(close), cx);
+        Some(session.trigger_style(place))
     }
 
     /// The chosen `subagent` of `to`, whose session is `agent`'s: what it
@@ -1357,6 +1685,14 @@ impl CommandCenter {
         let subagents = agent.read(cx).subagents();
         let subagents = (!subagents.is_empty()).then(|| self.render_agents(talk, subagents, cx));
         let quiet_now = said.is_none() && tasks.is_none() && subagents.is_none();
+        // Until its agent says which session it has, nothing is known of it.
+        // One that stopped has its reason in the place of that.
+        let nothing = match agent.read(cx) {
+            agent if agent.stopped() => None,
+            agent if agent.pi_id().is_none() => Some("command_center.loading"),
+            _ => Some("command_center.nothing_yet"),
+        };
+        let nothing = nothing.filter(|_| quiet_now);
         let section =
             |id: &'static str, title: &'static str| section(id, language::text(cx, title));
         v_flex()
@@ -1368,10 +1704,7 @@ impl CommandCenter {
             }))
             .children(tasks)
             .children(subagents)
-            .when(quiet_now, |state| {
-                let nothing = language::text(cx, "command_center.nothing_yet");
-                state.child(quiet("command-center-nothing", nothing))
-            })
+            .children(nothing.map(|says| quiet("command-center-nothing", language::text(cx, says))))
     }
 
     /// The `subagents` of the session of `talk`: the ones at work or waiting
@@ -1772,7 +2105,7 @@ impl CommandCenter {
                     .on_click(cx.listener(|this, _, window, cx| this.keep_own_words(window, cx)));
                 let mut own_words = self.own_words.iter();
                 let words = own_words.find(|words| words.talk == *talk);
-                let words = words.map(|words| one_line(&words.text, LINE_MOST));
+                let words = words.map(|words| one_line(&words.message.words(), LINE_MOST));
                 area.child(status("command-center-standing", say))
                     .children(words.map(|words| {
                         text("command-center-passing", Role::Paragraph, words)
@@ -1835,6 +2168,38 @@ impl CommandCenter {
             .test_support()
             .a11y_disabled(!live)
             .into_any_element()
+    }
+}
+
+/// A menu of the `choices` there are when it opens, each of which does
+/// `choose`.
+fn menu_of(
+    view: WeakEntity<CommandCenter>,
+    height: Pixels,
+    choices: fn(&CommandCenter, &App) -> Vec<Choice>,
+    choose: fn(&mut CommandCenter, &Choice, &mut Window, &mut Context<CommandCenter>),
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _, cx| {
+        let menu = menu.scrollable(true).max_h(height);
+        let Some(this) = view.upgrade() else {
+            return menu;
+        };
+        let choices = choices(this.read(cx), cx);
+        choices.into_iter().fold(menu, |menu, choice| {
+            let view = view.clone();
+            let (name, selector) = (choice.name.clone(), choice.selector.clone());
+            menu.item(
+                PopupMenuItem::element(move |_, _| {
+                    let selector = selector.clone();
+                    div().debug_selector(move || selector).child(name.clone())
+                })
+                .accessibility_label(choice.name.clone())
+                .checked(choice.chosen)
+                .on_click(move |_, window, cx| {
+                    let _ = view.update(cx, |this, cx| choose(this, &choice, window, cx));
+                }),
+            )
+        })
     }
 }
 

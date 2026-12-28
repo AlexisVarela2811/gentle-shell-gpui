@@ -18,7 +18,8 @@ use pi_rpc::remote::relay::{Question, SessionInfo};
 use serde_json::Value;
 
 use super::events::{content_text, tool_output};
-use super::state::BackendStatus;
+use super::message::Message;
+use super::state::{BackendStatus, Preload};
 use super::submit::shell_command;
 pub(crate) use super::view::{checkbox_box, checkbox_option};
 use super::{SessionEvent, SessionView};
@@ -250,7 +251,7 @@ pub(crate) enum Taken {
 }
 
 /// Why a session didn't take a message: nothing was sent or kept.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NotTaken {
     /// It says nothing: blank, or a `!` with no command.
     Empty,
@@ -262,6 +263,28 @@ pub(crate) enum NotTaken {
     Away,
     /// Its agent stopped or couldn't start.
     Stopped,
+    /// What goes with it can't go to this session, and why.
+    Unfit(String),
+}
+
+/// Why a message a session took didn't go after all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// What its agent said.
+    Agent(String),
+    /// What goes with it can't, as [`NotTaken::Unfit`] says.
+    Unfit(String),
+}
+
+/// What the tab holds of its session's conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Loaded {
+    /// Nothing, and nothing is on its way ([`SessionView::load`]).
+    No,
+    Loading,
+    /// Its agent stopped or couldn't start before it told it, and why.
+    Failed(String),
+    Yes,
 }
 
 impl SubagentState {
@@ -496,6 +519,59 @@ impl SessionView {
         )
     }
 
+    /// Whether its agent was ever asked to start, or its session followed.
+    pub(crate) fn started(&self) -> bool {
+        self.backend.started
+    }
+
+    /// Whether its conversation is still to come: before it does, not even
+    /// whether a turn runs is known.
+    fn conversation_due(&self) -> bool {
+        matches!(self.backend.status, BackendStatus::Starting)
+            || self.awaiting_workspace_snapshot
+            || (self.remote.is_some() && self.remote_shown.is_none())
+    }
+
+    /// What it holds of its session, to be read without its tab. One that
+    /// starts with a message for it says so instead of loading.
+    pub(crate) fn loaded(&self, cx: &App) -> Loaded {
+        if !self.started() {
+            return Loaded::No;
+        }
+        // What the tab says of an exit is no conversation.
+        let mut items = self.transcript.items.iter();
+        let holds = items.any(|item| !matches!(item, Item::Notice { .. }));
+        if self.stopped() {
+            if self.remote_shown.is_some() || (holds && !self.follows_a_server()) {
+                return Loaded::Yes;
+            }
+            let why = self.failure(cx);
+            let why = why.or_else(|| Some(self.stopped_card_text(cx)?.1));
+            return Loaded::Failed(why.unwrap_or_default());
+        }
+        let due = self.conversation_due() || self.backend.preload == Preload::Reading;
+        // What was read stays to be read while its agent starts again.
+        if self.holds_message() || holds || !due {
+            return Loaded::Yes;
+        }
+        // Asleep when its machine came back, awake by now or not: nothing
+        // attached it again, or nothing answered.
+        if self.reconnecting && self.attaches_when_asked(cx) {
+            return Loaded::No;
+        }
+        Loaded::Loading
+    }
+
+    /// Bring its conversation, as showing its tab does: its agent starts
+    /// unless a server runs it already, and one asleep wakes.
+    pub(crate) fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reconnecting {
+            self.attach_deferred(true, cx);
+        } else {
+            self.ensure_started(window, cx);
+        }
+    }
+
     /// Whether a message it took waits for its agent to be up.
     pub(crate) fn message_waits(&self) -> bool {
         self.holds_message() && !self.stopped()
@@ -506,8 +582,14 @@ impl SessionView {
         self.backend.pending_prompt.is_some()
     }
 
+    #[cfg(test)]
+    pub(super) fn waiting_text(&self) -> Option<&str> {
+        let waiting = self.backend.pending_prompt.as_ref();
+        waiting.map(|message| message.text.as_str())
+    }
+
     /// Take back the message that waits for its agent: it gets it no more.
-    pub(crate) fn take_waiting_message(&mut self) -> Option<String> {
+    pub(crate) fn take_waiting_message(&mut self) -> Option<Message> {
         self.backend.pending_prompt.take()
     }
 
@@ -712,19 +794,21 @@ impl SessionView {
         };
     }
 
-    /// Send `text` as typing it in the composer would (a steer while a turn
+    /// Send `message` as typing it in the composer would (a steer while a turn
     /// runs, a `!command`, a native command), leaving the composer as it is.
     /// A session not up yet starts, or attaches again, and gets it then.
-    /// An error says why it can't take it: nothing was sent or kept.
+    /// An error says why it can't take it: nothing was sent or kept. What only
+    /// the disk or its agent can tell comes with [`SessionEvent::Settled`].
     pub(crate) fn send_message(
         &mut self,
-        text: &str,
+        message: impl Into<Message>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Taken, NotTaken> {
-        let text = text.trim();
+        let mut message = message.into();
+        message.text = message.text.trim().to_string();
         let no_command = |command| shell_command(command).is_none();
-        if text.is_empty() || text.strip_prefix('!').is_some_and(no_command) {
+        if message.is_blank() || message.text.strip_prefix('!').is_some_and(no_command) {
             return Err(NotTaken::Empty);
         }
         let switching = self.conversation() != self.conversation_shown();
@@ -734,28 +818,26 @@ impl SessionView {
         if self.backend.pending_prompt.is_some() {
             return Err(NotTaken::OneWaits);
         }
-        if self.reconnecting && !self.attach_deferred(cx) {
+        if let Some(why) = self.unfit(&message, cx) {
+            return Err(NotTaken::Unfit(why));
+        }
+        if self.reconnecting && !self.attach_deferred(false, cx) {
             return Err(NotTaken::Away);
         }
         let waits = self.reconnecting
             || match self.backend.status {
                 _ if !self.backend.started => true,
-                BackendStatus::Starting => true,
-                // Before its first snapshot the tab can't tell whether a turn
-                // runs.
-                BackendStatus::Ready(_) => {
-                    self.awaiting_workspace_snapshot
-                        || (self.remote.is_some() && self.remote_shown.is_none())
-                }
+                BackendStatus::Starting | BackendStatus::Ready(_) => self.conversation_due(),
                 BackendStatus::Failed(_)
                 | BackendStatus::Exited(_)
                 | BackendStatus::FolderMissing => return Err(NotTaken::Stopped),
             };
+        self.backend.pending_prompt = Some(message);
+        self.backend.prompt_for = self.conversation();
         if !waits {
-            self.run_from_outside(text.to_string(), cx);
+            self.run_pending_prompt(cx);
             return Ok(Taken::Now);
         }
-        self.backend.pending_prompt = Some(text.to_string());
         self.ensure_started(window, cx);
         if matches!(
             self.backend.status,

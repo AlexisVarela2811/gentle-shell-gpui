@@ -5,6 +5,7 @@
 use pi_rpc::remote::relay::Activity;
 
 use super::super::super::all_sessions::tests::{listed, serve};
+use super::loading::asleep;
 use super::*;
 
 const HEAD: &str = "command-center-head";
@@ -136,7 +137,7 @@ fn closing_goes_back_to_the_same_place(cx: &mut TestAppContext) {
 /// and the arrows reach it at once.
 #[gpui::test]
 fn what_is_folded_comes_out_of_its_line(cx: &mut TestAppContext) {
-    let mut home = Home::with_quiet(cx, 12);
+    let (mut home, _served) = Home::with_folded(cx, 12);
     home.cx.simulate_resize(size(px(1500.), px(1600.)));
     home.works(ONE);
     home.moving();
@@ -155,7 +156,7 @@ fn what_is_folded_comes_out_of_its_line(cx: &mut TestAppContext) {
     assert!(going > line.top() && grows > tall);
     assert_eq!(home.bounds("command-center-fold-here"), line);
     home.keys("down");
-    assert!(home.active().contains("not opened yet") || home.active().contains("idle"));
+    assert!(home.active().contains("asleep"), "{}", home.active());
     home.after(400);
     assert!(top(&mut home, pill) > going);
     assert_eq!(home.frames(), 0);
@@ -241,7 +242,7 @@ fn the_list_of_subagents_unfolds(cx: &mut TestAppContext) {
 /// asked for.
 #[gpui::test]
 fn with_reduced_motion_it_is_there_at_once(cx: &mut TestAppContext) {
-    let mut home = Home::with_quiet(cx, 12);
+    let (mut home, _served) = Home::with_folded(cx, 12);
     home.ask(ONE, "o", select(&["Here", "There"]));
     home.redraw();
     home.frames();
@@ -273,8 +274,8 @@ fn what_goes_by_under_the_pointer_pushes_nothing(cx: &mut TestAppContext) {
     home.unfold();
     home.moving();
     let first = home.bounds("command-center-card-0");
-    let last = home.labels("command-center-pill").len() + 2;
-    let pill: &'static str = format!("command-center-pill-{last}").leak();
+    // The last of them, which has no room for a card.
+    let pill = "command-center-pill-14";
     home.point_at(pill);
     home.click(pill);
     home.after(500);
@@ -292,19 +293,19 @@ fn what_goes_by_under_the_pointer_pushes_nothing(cx: &mut TestAppContext) {
 /// chosen one stays a pill.
 #[gpui::test]
 fn going_from_pill_to_pill_pushes_nothing(cx: &mut TestAppContext) {
-    let mut home = Home::with_quiet(cx, 6);
-    // Two across: a third card would take another row.
-    home.cx.simulate_resize(size(px(1000.), px(760.)));
+    let (mut home, _served) = Home::with_folded(cx, 6);
+    // Three across, with a card each: a fourth one would take another row.
+    home.cx.simulate_resize(size(px(1500.), px(760.)));
     home.redraw();
     home.unfold();
     home.target("command-center-target-0");
     home.point_at("command-center-message");
     let first = home.bounds("command-center-box-0").origin;
     for pill in [
-        "command-center-pill-1",
         "command-center-pill-2",
         "command-center-pill-3",
         "command-center-pill-4",
+        "command-center-pill-5",
     ] {
         home.moving();
         let under = home.bounds(pill);
@@ -317,10 +318,18 @@ fn going_from_pill_to_pill_pushes_nothing(cx: &mut TestAppContext) {
             assert_eq!(home.bounds(pill), under);
         }
     }
-    // Once the pointer goes, only the chosen one has a card.
+    // Once the pointer goes, only the chosen one of them has a card.
     home.point_at("command-center-message");
     home.after(500);
-    assert_eq!(home.labels("command-center-card").len(), 1);
+    assert_eq!(
+        home.labels("command-center-card"),
+        [
+            "One, idle, A",
+            "Quiet 3, asleep, A",
+            "Three, idle, B",
+            "Two, idle, A"
+        ]
+    );
     assert_eq!(home.bounds("command-center-box-0").origin, first);
 }
 
@@ -329,8 +338,9 @@ fn going_from_pill_to_pill_pushes_nothing(cx: &mut TestAppContext) {
 #[gpui::test]
 fn choosing_from_the_menu_pushes_nothing(cx: &mut TestAppContext) {
     let mut home = Home::with_quiet(cx, 6);
-    let idle = |n: usize| listed(&format!("far {n}"), Activity::Idle, Some("/srv/app"));
-    let _served = serve(Vec::new(), (0..6).map(idle).collect(), &mut home.cx);
+    let here = home.sleeping(6);
+    let far = (0..6).map(|n| asleep(&format!("far {n}"))).collect();
+    let _served = serve(here, far, &mut home.cx);
     home.redraw();
     home.unfold();
     home.click("command-center-fold-box");

@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use pi_rpc::Incoming;
 use pi_rpc::desktop_rpc::{ConfigStore, DesktopMethod, PROMPT_COMMAND, SCHEMA, WIDGET_KEY};
 use pi_rpc::remote::relay::{self as wire, SessionInfo};
@@ -20,7 +20,7 @@ use crate::features::remote::{self, SavedMachine};
 use crate::features::session::{ReadRequest, ReadSupport};
 
 /// The session the tab follows, and the machine whose server it is.
-const SESSION: &str = "s1";
+pub(super) const SESSION: &str = "s1";
 
 /// The attachment number the played host tags the tab's Desktop requests
 /// with.
@@ -33,7 +33,7 @@ const DEADLINE: Duration = Duration::from_secs(10);
 
 /// A session as a server that hibernates lists it: asleep or awake, and idle
 /// either way.
-fn listed(hibernated: bool) -> SessionInfo {
+pub(super) fn listed(hibernated: bool) -> SessionInfo {
     SessionInfo {
         hibernated,
         activity: Some(wire::Activity::Idle),
@@ -42,7 +42,7 @@ fn listed(hibernated: bool) -> SessionInfo {
 }
 
 /// A loopback pair: the app's end, and the other machine's.
-fn pair() -> (Connection, Connection) {
+pub(super) fn pair() -> (Connection, Connection) {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let app = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -54,19 +54,20 @@ fn pair() -> (Connection, Connection) {
 }
 
 /// What the tab sent on its session, in order.
-struct Played {
-    session: Arc<RemoteSession>,
-    items: async_channel::Receiver<Incoming>,
-    host: async_channel::Receiver<Value>,
-    sent: Vec<Value>,
-    _host: Connection,
+pub(super) struct Played {
+    pub(super) session: Arc<RemoteSession>,
+    pub(super) items: async_channel::Receiver<Incoming>,
+    pub(super) host: async_channel::Receiver<Value>,
+    pub(super) sent: Vec<Value>,
+    pub(super) _host: Connection,
     /// The machine's own connection's other end, kept open.
     _machine: Connection,
 }
 
 /// The app paired with a machine whose server lists `sessions`, and a tab
-/// following [`SESSION`] there, attached through a played connection.
-fn tab(
+/// following [`SESSION`] there, attached through a played connection. The
+/// window has the app's root, so the warnings the tab raises show.
+pub(super) fn tab(
     sessions: Vec<SessionInfo>,
     cx: &mut TestAppContext,
 ) -> (Entity<SessionView>, Played, &mut VisualTestContext) {
@@ -94,18 +95,24 @@ fn tab(
     let (app_side, host_side) = pair();
     let (session, items) = RemoteSession::new(SESSION);
     session.attach(Arc::new(app_side));
-    let (view, cx) = cx.add_window_view(|window, cx| {
+    let mut built = None;
+    let (_root, cx) = cx.add_window_view(|window, cx| {
         let at = remote::SessionRef {
             machine: KEY.into(),
             machine_name: MACHINE.into(),
             session: SESSION.into(),
             title: "agent".into(),
         };
-        let mut view = SessionView::new_remote(std::env::temp_dir(), at, window, cx);
-        view.backend.started = true;
-        view.backend.status = BackendStatus::Ready(Link::Remote(session.clone()));
-        view
+        let tab = cx.new(|cx| {
+            let mut view = SessionView::new_remote(std::env::temp_dir(), at, window, cx);
+            view.backend.started = true;
+            view.backend.status = BackendStatus::Ready(Link::Remote(session.clone()));
+            view
+        });
+        built = Some(tab.clone());
+        gpui_kit::base::Root::new(tab, window, cx)
     });
+    let view = built.expect("the tab was built");
     let mut played = Played {
         session,
         items,
@@ -126,7 +133,7 @@ fn tab(
 impl Played {
     /// Hand the tab what its host sent and collect what it sends, until
     /// nothing moves.
-    fn settle(&mut self, view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+    pub(super) fn settle(&mut self, view: &Entity<SessionView>, cx: &mut VisualTestContext) {
         self.settle_answering(view, cx, false);
     }
 
@@ -200,7 +207,7 @@ impl Played {
     }
 
     /// What the tab sent of `kind`.
-    fn sent_of(&self, kind: &str) -> Vec<Value> {
+    pub(super) fn sent_of(&self, kind: &str) -> Vec<Value> {
         self.sent
             .iter()
             .filter(|message| message["type"] == kind)
@@ -645,7 +652,10 @@ fn a_server_that_never_says_leaves_the_tab_as_it_was(cx: &mut TestAppContext) {
 
 /// The attachment the tab follows its session through, to tell a restart of
 /// it from the tab keeping the one it has.
-fn attachment(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Arc<RemoteSession> {
+pub(super) fn attachment(
+    view: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+) -> Arc<RemoteSession> {
     view.read_with(cx, |view, _| match view.link() {
         Some(Link::Remote(session)) => session,
         _ => panic!("the tab is not following its session"),
@@ -782,7 +792,11 @@ fn unstarted(cx: &mut TestAppContext) -> (Entity<SessionView>, Connection, &mut 
     };
     let hello = json!({"version": 1});
     cx.update(|cx| remote::serve_machine(machine, machine_side, &hello, vec![listed(true)], cx));
-    let (_, cx) = cx.add_window_view(|_, _| Blank);
+    // With the app's root, so the warnings the tab raises show.
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let blank = cx.new(|_| Blank);
+        gpui_kit::base::Root::new(blank, window, cx)
+    });
     let view = cx.update(|window, cx| {
         let at = remote::SessionRef {
             machine: KEY.into(),
@@ -878,7 +892,7 @@ fn a_message_waits_for_a_followed_sessions_snapshot(cx: &mut TestAppContext) {
         view.update_in(cx, |view, window, cx| {
             let sent = view.send_message(text, window, cx);
             assert_eq!(sent, Ok(Taken::OnceUp));
-            assert_eq!(view.backend.pending_prompt.as_deref(), Some(text));
+            assert_eq!(view.waiting_text(), Some(text));
         });
         attachment(&view, cx).deliver(&wire::snapshot(
             SESSION,

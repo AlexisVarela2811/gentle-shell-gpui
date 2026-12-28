@@ -306,6 +306,8 @@ impl Intercom {
         let _closing = self.closing.lock().unwrap();
         let daemon = std::mem::take(&mut self.inner.lock().unwrap().daemon);
         if let Daemon::Ours { stop, stopped, .. } = daemon {
+            // Every session's reach ends with it.
+            self.inner.lock().unwrap().ends += 1;
             stop.store(true, Ordering::SeqCst);
             if stopped.recv_timeout(STOP_GRACE * 2).is_ok() {
                 self.inner.lock().unwrap().process = None;
@@ -666,6 +668,11 @@ fn undo(server: &Arc<Server>, address: IpAddr) -> Result<(), Failed> {
                 .machines
                 .retain(|machine| machine.address != address);
         }
+        if forgotten.is_err() {
+            // It may still have access: cut off now, not once the sessions are
+            // off.
+            close_unneeded(server);
+        }
         rest(server);
         changed(server);
         forgotten?;
@@ -731,7 +738,8 @@ fn forget_left_over(server: &Arc<Server>) -> Result<(), Failed> {
 fn rest(server: &Arc<Server>) {
     let reached = {
         let inner = server.intercom.inner.lock().unwrap();
-        !inner.reached.is_empty()
+        // One being asked now isn't in `reached` until it answers.
+        inner.settling || !inner.reached.is_empty()
     };
     if reached {
         settle(server);
@@ -1255,11 +1263,11 @@ fn revive(server: &Arc<Server>) {
 pub(crate) fn settle(server: &Arc<Server>) {
     {
         let mut inner = server.intercom.inner.lock().unwrap();
-        if !inner.machines.iter().any(|machine| machine.on) && inner.reached.is_empty() {
-            return;
-        }
         if inner.settling {
             inner.settle_again = true;
+            return;
+        }
+        if !inner.machines.iter().any(|machine| machine.on) && inner.reached.is_empty() {
             return;
         }
         inner.settling = true;
@@ -1335,12 +1343,23 @@ fn reach(server: &Arc<Server>) -> bool {
                         turn_off(server, session, had).map(|()| None)
                     }
                 };
-                (session, scope.spawn(ask))
+                // `scope.spawn` would panic without a thread for it, and end
+                // the settling for good.
+                (
+                    session,
+                    std::thread::Builder::new().spawn_scoped(scope, ask),
+                )
             })
             .collect();
         asked
             .into_iter()
-            .map(|(session, asked)| (session, asked.join().unwrap_or(Err("panicked".into()))))
+            .map(|(session, asked)| {
+                let answer = match asked {
+                    Ok(asked) => asked.join().unwrap_or(Err("panicked".into())),
+                    Err(error) => Err(error.to_string()),
+                };
+                (session, answer)
+            })
             .collect()
     });
     let (mut settled, mut gone) = (true, false);

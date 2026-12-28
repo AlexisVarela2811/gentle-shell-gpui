@@ -101,6 +101,7 @@ impl SessionView {
                 self.desktop.reset();
                 self.permission.reset(self.desktop.session());
                 self.set_model_default(None, cx);
+                self.give_back_held(cx);
             }
         }
     }
@@ -188,6 +189,14 @@ impl SessionView {
                 self.refresh_stats(cx);
             }
             Some(pi_rpc::remote::SNAPSHOT) => self.apply_snapshot(event, cx),
+            // As a snapshot does for the agent behind it, but what the tab
+            // shows stays. It marks the tab `live`: a question that follows
+            // is one this agent just asked.
+            Some(pi_rpc::remote::AGENT_REPLACED) => {
+                self.reset_desktop_channel();
+                self.permission.reset(self.desktop.session());
+                self.refresh_commands(cx);
+            }
             Some(pi_rpc::remote::RESOLVED) => {
                 let id = event["id"].as_str().unwrap_or_default();
                 if let Some(index) = self.extension.dialogs.iter().position(|d| d.id == id) {
@@ -497,7 +506,13 @@ impl SessionView {
             _ => true,
         };
         let pending = self.desktop.session().pending().map(|(_, method)| method);
-        match route_desktop_widget(&decoded, pending) {
+        // Whoever's request is pending, a late first status is the voice's.
+        let route = if self.desktop.voice().answers_late(&decoded) {
+            DesktopRoute::Voice
+        } else {
+            route_desktop_widget(&decoded, pending)
+        };
+        match route {
             DesktopRoute::Permission => {
                 // Capture the intent before the slice consumes it, so a server
                 // `unsupported_method` can still fall back to the legacy

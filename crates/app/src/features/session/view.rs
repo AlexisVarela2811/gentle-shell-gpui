@@ -29,6 +29,7 @@ use gentle_core::transcript::steps::{self, LiveTitle, StepKind};
 use gentle_core::transcript::{Block, Item, NoticeLevel, ToolStatus, UserImage, assistant_visible};
 
 mod activity;
+pub(crate) mod attach;
 mod cards;
 mod composer;
 mod dialogs;
@@ -52,6 +53,7 @@ mod todo_island;
 pub(super) mod todo_styles;
 mod transcript_list;
 mod voice;
+pub(crate) use voice::voice_confirm_card;
 
 pub(super) use activity::parse_rate_limit;
 pub(super) use cards::{custom_markdown, markdown_custom};
@@ -132,8 +134,8 @@ fn composer_width(pane: f32, rem_size: Pixels, max: Option<Rems>) -> Pixels {
 /// The agent tab as one drop target: files dropped anywhere on it attach
 /// (S10), whoever dragged them.
 pub(super) const DROP_TARGET: &str = "session-drop-target";
-/// The veil the tab wears while files are dragged over it.
-pub(super) const DROP_VEIL: &str = "drop-veil";
+#[cfg(test)]
+pub(super) use attach::DROP_VEIL;
 
 /// Bring the Markdown rendered for `key` up to `shown` (the text as the
 /// conversation shows it, with `drawn` Mermaid diagrams as images),
@@ -220,7 +222,7 @@ pub(super) fn shown_markdown<'a>(
 
 impl SessionView {
     /// A prompt is in flight: Pi is working or has not picked it up yet.
-    pub(super) fn busy(&self) -> bool {
+    pub(crate) fn busy(&self) -> bool {
         self.transcript.running || self.live.pending.is_some()
     }
 
@@ -798,7 +800,7 @@ impl SessionView {
 
     /// Update the turn clock and the prompt in flight; whether live timers
     /// still need ticking.
-    fn refresh_live(&mut self) -> bool {
+    fn refresh_live(&mut self, cx: &mut Context<Self>) -> bool {
         let now = Instant::now();
         let running = self.transcript.running;
         if running {
@@ -850,6 +852,7 @@ impl SessionView {
                 !pending.started && (dialogs || pending.acked.is_some_and(|t| t.elapsed() > grace));
             if answered || (pending.started && !running) || idle_command || !ready {
                 self.live.pending = None;
+                self.sync_chrome(cx);
             }
         }
         ticker_needed(
@@ -862,7 +865,7 @@ impl SessionView {
     /// Keep a ticker running exactly while something is live. Runs on every
     /// state change (not only on render), so hidden tabs stop ticking too.
     fn sync_live(&mut self, cx: &mut Context<Self>) {
-        if !self.refresh_live() {
+        if !self.refresh_live(cx) {
             self.live.ticker = None;
             self.live.ticking = false;
             return;
@@ -888,7 +891,7 @@ impl SessionView {
     /// (or the prompt in flight resolved); false once nothing is live.
     fn tick(&mut self, cx: &mut Context<Self>) -> bool {
         let had_pending = self.live.pending.is_some();
-        let live = self.refresh_live();
+        let live = self.refresh_live(cx);
         self.live.ticks += 1;
         let stamp = label_stamp(
             (self.live.open_spans > 0).then_some(self.live.ticks),
@@ -3256,51 +3259,7 @@ impl SessionView {
     /// The same layer serves a drag from Finder and one from the file tree
     /// (S12).
     fn render_drop_veil(&self, cx: &App) -> AnyElement {
-        // The veil fades in (`ui::veil`: no travel); the icon and the words
-        // pop in over it, and with reduced motion both are just there.
-        let veil = ui::veil(DROP_VEIL).map_element(|veil| veil.debug_selector(|| DROP_VEIL.into()));
-        let words = ui::pop_in(
-            "drop-veil-words",
-            v_flex()
-                .items_center()
-                .child(
-                    Icon::new(IconName::Inbox)
-                        .with_size(px(44.))
-                        .text_color(ui::petal()),
-                )
-                .child(
-                    div()
-                        .mt(rems(14. / 16.))
-                        .text_size(rems(20. / 16.))
-                        .line_height(rems(28. / 16.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ui::fg())
-                        .child(language::text(cx, "session.view.drop_files")),
-                )
-                .child(
-                    div()
-                        .mt(rems(5. / 16.))
-                        .text_size(rems(13. / 16.))
-                        .line_height(rems(19. / 16.))
-                        .text_color(ui::muted())
-                        .child(language::text(cx, "session.view.drop_hint")),
-                ),
-        );
-        div()
-            .absolute()
-            .inset_0()
-            .child(veil)
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .pb(rems(8. / 16.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .child(words),
-            )
+        attach::drop_veil(cx)
             // The composer's orbit and the conversation's indicators draw on
             // their own layer over this view: hidden while the veil is up.
             .child(self.live_slots.cover())

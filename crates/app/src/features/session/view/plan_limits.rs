@@ -41,15 +41,17 @@ pub(super) struct PlanRow {
     /// "resets at 5:30 p.m." today, "resets Sun 6:00 a.m." later, "" unknown
     /// (a 24-hour clock where the language writes one).
     pub(super) reset: String,
-    pub(super) percent: i64,
+    /// `None` for a window without a ceiling: no figure and no meter.
+    pub(super) percent: Option<i64>,
 }
 
 /// What the plan-limits chip shows, as plain values so the decision is
 /// testable without a session.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct PlanChip {
-    /// The most-used window's percent: the trigger's label and tone.
-    pub(super) percent: i64,
+    /// The most-used window's percent: the trigger's label and tone. `None`
+    /// when every window is unlimited.
+    pub(super) percent: Option<i64>,
     /// The provider's plan, when it reports one ("Plan usage limits · plus").
     pub(super) plan: Option<String>,
     /// One row per window, shortest first. Empty when only the legacy
@@ -132,11 +134,15 @@ pub(super) fn plan_chip(
         .map(|provider| rpc_provider_to_core(provider, now))
         .collect();
     let entries = scope_usage(scope, &usages);
-    let percent = |value: f64| value.round().clamp(0.0, 100.0) as i64;
+    let percent = |window: &UsageWindow| {
+        window
+            .percent()
+            .map(|percent| percent.round().clamp(0.0, 100.0) as i64)
+    };
     let row = |window: &UsageWindow| PlanRow {
         label: window_display_label(window, text),
         reset: reset_clock_label(window.reset_at, now, offset_secs, text),
-        percent: percent(window.used_percent),
+        percent: percent(window),
     };
     let status_line = |index: usize| match reported[index].status {
         UsageStatus::Ok => PlanStatus::Updated(updated_ago(usages[index].fetched_at, now, text)),
@@ -150,7 +156,7 @@ pub(super) fn plan_chip(
         [only] => {
             let core = &usages[only.index];
             return Some(PlanChip {
-                percent: percent(only.most_used.used_percent),
+                percent: percent(&only.most_used),
                 plan: core.plan.clone(),
                 status_line: Some(status_line(only.index)),
                 rows: windows_by_length(&core.limits).iter().map(row).collect(),
@@ -160,7 +166,7 @@ pub(super) fn plan_chip(
         }
         [first, ..] => {
             return Some(PlanChip {
-                percent: percent(first.most_used.used_percent),
+                percent: percent(&first.most_used),
                 plan: None,
                 rows: Vec::new(),
                 status_line: None,
@@ -191,7 +197,7 @@ pub(super) fn plan_chip(
     }
     let percent = rate_limits.values().map(|notice| notice.percent).max()?;
     Some(PlanChip {
-        percent: i64::from(percent),
+        percent: Some(i64::from(percent)),
         plan: None,
         rows: Vec::new(),
         status_line: None,
@@ -205,15 +211,17 @@ pub(super) fn plan_chip(
 }
 
 /// A row's meter fill and percent color, from the shared 80/95 thresholds.
-fn row_color(percent: i64) -> Hsla {
-    match limit_tone(percent as f64) {
+/// Without a ceiling nothing is about to run out: calm.
+fn row_color(percent: Option<i64>) -> Hsla {
+    match limit_tone(percent.unwrap_or(0) as f64) {
         LimitTone::Danger => ui::danger(),
         LimitTone::Warning => ui::warning(),
         LimitTone::Calm => ui::muted(),
     }
 }
 
-/// One window row: its label, reset clock and percent over a meter.
+/// One window row: its label, reset clock and percent over a meter, or only
+/// the first two for a window without a ceiling.
 fn plan_row(row: &PlanRow) -> Div {
     let color = row_color(row.percent);
     v_flex()
@@ -240,16 +248,16 @@ fn plan_row(row: &PlanRow) -> Div {
                         .text_color(ui::faint())
                         .child(row.reset.clone()),
                 )
-                .child(
+                .children(row.percent.map(|percent| {
                     div()
                         .flex_shrink_0()
                         .text_size(ui::code_rems(12.))
                         .font_family(ui::mono())
                         .text_color(color)
-                        .child(format!("{}%", row.percent)),
-                ),
+                        .child(format!("{percent}%"))
+                })),
         )
-        .child(
+        .children(row.percent.map(|percent| {
             div()
                 .w_full()
                 .h(px(4.))
@@ -261,11 +269,16 @@ fn plan_row(row: &PlanRow) -> Div {
                 .child(
                     div()
                         .h_full()
-                        .w(relative((row.percent as f32 / 100.0).min(1.0)))
+                        .w(relative((percent as f32 / 100.0).min(1.0)))
                         .rounded_full()
                         .bg(color),
-                ),
-        )
+                )
+        }))
+}
+
+/// What the chip's trigger says: the percent, or "∞" with no ceiling.
+fn trigger_figure(percent: Option<i64>) -> String {
+    percent.map_or_else(|| "∞".into(), |percent| format!("{percent}%"))
 }
 
 impl SessionView {
@@ -321,10 +334,11 @@ impl SessionView {
             .into(),
             None => language::text(cx, "session.plan.title").into(),
         };
+        let figure = trigger_figure(chip.percent);
         let label = if more > 0 && !compact {
-            format!("{}% +{more}", chip.percent)
+            format!("{figure} +{more}")
         } else {
-            format!("{}%", chip.percent)
+            figure
         };
         let rows = chip.rows;
         // The card's body is drawn again on every frame, so its text is read
@@ -468,7 +482,7 @@ mod tests {
     use pi_rpc::desktop_rpc::UsageWindow as RpcUsageWindow;
     use pi_rpc::desktop_rpc::{UsageLimit as RpcUsageLimit, UsageResetAt, UsageStatus};
 
-    use super::{PlanStatus, RpcProviderUsage, plan_chip};
+    use super::{PlanStatus, RpcProviderUsage, plan_chip, trigger_figure};
     use crate::features::session::view::live::RateLimit;
 
     const NOW: i64 = 1_762_400_000_000;
@@ -496,6 +510,7 @@ mod tests {
         RpcUsageWindow {
             label: label.into(),
             used_percent: percent,
+            unlimited: false,
             window_seconds,
             reset_at,
             used: None,
@@ -600,7 +615,11 @@ mod tests {
             &english(),
         )
         .expect("chip shown");
-        assert_eq!(chip.percent, 31, "the trigger shows the most pressing");
+        assert_eq!(
+            chip.percent,
+            Some(31),
+            "the trigger shows the most pressing"
+        );
         assert!(chip.rows.is_empty() && chip.plan.is_none());
         let entries: Vec<_> = chip
             .providers
@@ -617,11 +636,11 @@ mod tests {
         assert_eq!(
             entries,
             [
-                ("OpenCode Go", "month", 31, PlanStatus::Stale),
+                ("OpenCode Go", "month", Some(31), PlanStatus::Stale),
                 (
                     "Anthropic · Claude · max",
                     "5-hour limit",
-                    24,
+                    Some(24),
                     PlanStatus::Updated("updated just now".into())
                 ),
             ]
@@ -643,7 +662,103 @@ mod tests {
         assert!(chip.providers.is_empty());
         assert_eq!(chip.plan.as_deref(), Some("max"));
         assert_eq!(chip.rows.len(), 2);
-        assert_eq!(chip.percent, 24);
+        assert_eq!(chip.percent, Some(24));
+    }
+
+    /// A window without a ceiling, resetting Sunday 06:00 UTC.
+    fn unlimited(label: &str) -> RpcUsageWindow {
+        RpcUsageWindow {
+            unlimited: true,
+            ..window_with(
+                label,
+                0.0,
+                2_592_000.0,
+                UsageResetAt::At(1_762_668_000_000.0),
+            )
+        }
+    }
+
+    #[test]
+    fn unlimited_windows_show_their_reset_but_no_percent() {
+        let chip_of = |windows: Vec<RpcUsageWindow>| {
+            plan_chip(
+                &[provider(
+                    "opencode-go",
+                    UsageStatus::Ok,
+                    None,
+                    None,
+                    vec![limit("go", windows)],
+                )],
+                false,
+                false,
+                &BTreeMap::new(),
+                &scope("opencode-go"),
+                0,
+                NOW,
+                &english(),
+            )
+            .expect("chip shown")
+        };
+
+        // Only unlimited: never a 0% nobody measured.
+        let chip = chip_of(vec![unlimited("month")]);
+        assert_eq!(chip.percent, None);
+        assert_eq!(trigger_figure(chip.percent), "∞");
+        assert_eq!(chip.rows.len(), 1);
+        assert_eq!(chip.rows[0].percent, None);
+        assert_eq!(chip.rows[0].reset, "resets Sun 6:00 a.m.");
+
+        // Mixed: the metered window leads the trigger, both keep their row.
+        let chip = chip_of(vec![
+            unlimited("month"),
+            window("5h", 12.0, UsageResetAt::Null),
+        ]);
+        assert_eq!(trigger_figure(chip.percent), "12%");
+        assert_eq!(chip.rows[0].percent, Some(12));
+        assert_eq!(chip.rows[1].percent, None);
+        assert_eq!(chip.rows[1].reset, "resets Sun 6:00 a.m.");
+
+        // A metered window nobody used yet still says 0%, and still leads.
+        let chip = chip_of(vec![
+            unlimited("month"),
+            window("5h", 0.0, UsageResetAt::Null),
+        ]);
+        assert_eq!(trigger_figure(chip.percent), "0%");
+        assert_eq!(chip.rows[0].percent, Some(0));
+    }
+
+    #[test]
+    fn a_mixed_profile_leads_with_its_metered_provider() {
+        let providers = vec![
+            provider(
+                "opencode-go",
+                UsageStatus::Ok,
+                None,
+                None,
+                vec![limit("go", vec![unlimited("month")])],
+            ),
+            provider(
+                "anthropic",
+                UsageStatus::Ok,
+                None,
+                None,
+                vec![limit("claude", vec![window("5h", 0.0, UsageResetAt::Null)])],
+            ),
+        ];
+        let chip = plan_chip(
+            &providers,
+            false,
+            false,
+            &BTreeMap::new(),
+            &["opencode-go".to_string(), "claude-bridge".to_string()],
+            0,
+            NOW,
+            &english(),
+        )
+        .expect("chip shown");
+        assert_eq!(chip.percent, Some(0));
+        let percents: Vec<_> = chip.providers.iter().map(|p| p.row.percent).collect();
+        assert_eq!(percents, [Some(0), None]);
     }
 
     #[test]
@@ -673,13 +788,17 @@ mod tests {
             &english(),
         )
         .expect("chip shown");
-        assert_eq!(chip.percent, 42, "the trigger shows the most-used window");
+        assert_eq!(
+            chip.percent,
+            Some(42),
+            "the trigger shows the most-used window"
+        );
         assert_eq!(chip.plan.as_deref(), Some("pro"));
         assert_eq!(chip.rows.len(), 2, "most used first");
         assert_eq!(chip.rows[0].label, "5-hour limit");
         assert_eq!(chip.rows[0].reset, "");
         assert_eq!(chip.rows[1].label, "Weekly · all models");
-        assert_eq!(chip.rows[1].percent, 10);
+        assert_eq!(chip.rows[1].percent, Some(10));
         assert_eq!(
             chip.rows[1].reset, "resets Sun 6:00 a.m.",
             "1_762_668_000_000 is Sunday 06:00 UTC"
@@ -909,16 +1028,17 @@ mod tests {
         )
         .expect("chip shown");
         assert_eq!(
-            chip.percent, 90,
+            chip.percent,
+            Some(90),
             "the trigger still shows the most-used window"
         );
         assert_eq!(
             chip.rows[0].label, "5-hour limit",
             "the 5-hour row comes first"
         );
-        assert_eq!(chip.rows[0].percent, 42);
+        assert_eq!(chip.rows[0].percent, Some(42));
         assert_eq!(chip.rows[1].label, "Weekly · all models");
-        assert_eq!(chip.rows[1].percent, 90);
+        assert_eq!(chip.rows[1].percent, Some(90));
     }
 
     #[test]
@@ -936,7 +1056,11 @@ mod tests {
             &english(),
         )
         .unwrap();
-        assert_eq!(chip.percent, 57, "the highest notice drives the label");
+        assert_eq!(
+            chip.percent,
+            Some(57),
+            "the highest notice drives the label"
+        );
         assert!(chip.rows.is_empty(), "notices never become popover rows");
         assert_eq!(chip.status_line, None);
         assert_eq!(chip.fallback_line, Some(super::LEGACY_KEY));
@@ -1013,7 +1137,7 @@ mod tests {
             &english(),
         )
         .expect("structured windows keep the chip");
-        assert_eq!(chip.percent, 42);
+        assert_eq!(chip.percent, Some(42));
         assert_eq!(chip.fallback_line, None);
     }
 }

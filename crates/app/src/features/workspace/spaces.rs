@@ -312,6 +312,34 @@ impl Workspace {
         }
     }
 
+    /// A new empty workspace at `root`, behind what is shown: its place.
+    pub(super) fn add_workspace(
+        &mut self,
+        name: Option<String>,
+        root: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let index = self.push_space(name, root);
+        self.record_workspace_visit(index);
+        // The first one is the shown one, as in `create_workspace`.
+        if self.spaces.len() == 1 {
+            cx.emit(WorkspaceEvent::RootChanged(self.spaces[index].root.clone()));
+        }
+        self.schedule_save(cx);
+        cx.notify();
+        index
+    }
+
+    /// The place of the workspace rooted at `folder`, created empty when
+    /// there's none: [`Self::show_folder`], without showing it.
+    pub(super) fn workspace_at(&mut self, folder: PathBuf, cx: &mut Context<Self>) -> usize {
+        let folder = workspaces::root_key(folder);
+        match workspaces::find_root(self.spaces.iter().map(|s| &s.root), &folder) {
+            Some(index) => index,
+            None => self.add_workspace(None, folder, cx),
+        }
+    }
+
     /// Open a new tab in a specific workspace, using its root rather than
     /// the working directory of a previously focused agent.
     pub(super) fn open_workspace_tab(

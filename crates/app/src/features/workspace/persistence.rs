@@ -404,7 +404,14 @@ impl Workspace {
 
     pub(super) fn persist_snapshot(&mut self, cx: &App) -> std::io::Result<()> {
         let state = self.snapshot(cx);
+        let view = self.command_center.as_ref().map(|(view, _)| view.read(cx));
+        if let Some(view) = view {
+            view.keep_images();
+        }
         workspaces::save(&state)?;
+        if let Some(view) = view {
+            view.drop_images(&state.command_center);
+        }
         self.group_logos.saved(&state.project_groups, cx);
         Ok(())
     }

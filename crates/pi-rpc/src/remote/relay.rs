@@ -10,6 +10,14 @@
 //! - With `"idleTimeout": true` ([`supports_idle_timeout`]), the machine's
 //!   owner may read `{"type":"idle_timeout","id":"…"}` or add `"seconds"`
 //!   to set it. Both answer `idle_timeout` with `id` and `seconds`.
+//! - With `"closeAsleep": true` ([`supports_close_asleep`]), the owner may
+//!   read or set, with `close_asleep` and the same fields, how long a session
+//!   stays asleep before the server closes it (`0`: never).
+//! - To a server whose `hello` says `"holdsAsleep": true`
+//!   ([`supports_hold`]), `{"type":"hold","session":"…"}`: a tab of this
+//!   client is on that session, left asleep instead of attached, so the server
+//!   doesn't close it for sleeping too long. It lasts until the client
+//!   attaches, sends `detach`, or its connection ends.
 //! - To a headless server whose `hello` says `"botDefinitions": true`
 //!   ([`supports_bot_definitions`]), the machine's owner may send
 //!   `{"type":"bot_create","id":"…","bot":{"name":"…","instructions":"…","cwd":"…"}}`
@@ -269,6 +277,9 @@
 //!   oversized session records yield a session error with the request id
 //!   when applicable.
 //! - `{"type":"event","session":"…","record":{…}}`
+//! - `{"type":"agent_replaced","session":"…"}`: a hibernated session woke for
+//!   an attached device and its new agent gave no snapshot. What follows is
+//!   that agent's, from its start: it numbers its Desktop events from 1 again.
 //! - `{"type":"response","session":"…","id":"…","record":{…}}`: the
 //!   backend's response record, its `id` the device's.
 //! - `{"type":"resolved","session":"…","id":"…"}`: a question was answered,
@@ -518,6 +529,14 @@ pub enum DeviceMessage {
     IdleTimeout {
         id: String,
         seconds: Option<u64>,
+    },
+    CloseAsleep {
+        id: String,
+        seconds: Option<u64>,
+    },
+    /// A tab of the client is on this sleeping session, not attached.
+    Hold {
+        session: String,
     },
     BotCreate {
         id: String,
@@ -1958,6 +1977,18 @@ pub struct MachineList {
     pub machines: Vec<Value>,
 }
 
+/// The optional `seconds` of a setting: absent, the message only reads it.
+fn seconds(message: &Value) -> Result<Option<u64>, String> {
+    message
+        .get("seconds")
+        .map(|seconds| {
+            seconds
+                .as_u64()
+                .ok_or_else(|| "seconds must be a non-negative integer".to_string())
+        })
+        .transpose()
+}
+
 impl DeviceMessage {
     /// Validate a message from a client: every field it needs, with its
     /// type; why not, otherwise.
@@ -1971,14 +2002,14 @@ impl DeviceMessage {
             },
             "idle_timeout" => Self::IdleTimeout {
                 id: id(message, "id")?,
-                seconds: message
-                    .get("seconds")
-                    .map(|seconds| {
-                        seconds
-                            .as_u64()
-                            .ok_or("seconds must be a non-negative integer")
-                    })
-                    .transpose()?,
+                seconds: seconds(message)?,
+            },
+            "close_asleep" => Self::CloseAsleep {
+                id: id(message, "id")?,
+                seconds: seconds(message)?,
+            },
+            "hold" => Self::Hold {
+                session: id(message, "session")?,
             },
             "bot_create" => {
                 let id = id(message, "id")?;
@@ -2882,6 +2913,37 @@ pub fn idle_timeout_value(id: &str, seconds: u64) -> Value {
     json!({"type": "idle_timeout", "id": id, "seconds": seconds})
 }
 
+/// Whether an owner connection can read and write how long a session stays
+/// asleep before the server closes it.
+pub fn supports_close_asleep(hello: &Value) -> bool {
+    hello["closeAsleep"] == true
+}
+
+/// Query or set how long a session stays asleep before the server closes it.
+/// Zero never closes one.
+pub fn close_asleep(id: &str, seconds: Option<u64>) -> Value {
+    match seconds {
+        Some(seconds) => close_asleep_value(id, seconds),
+        None => json!({"type": "close_asleep", "id": id}),
+    }
+}
+
+/// A server's configured time asleep before a close, in seconds (before
+/// applying its sweep floor).
+pub fn close_asleep_value(id: &str, seconds: u64) -> Value {
+    json!({"type": "close_asleep", "id": id, "seconds": seconds})
+}
+
+/// Whether the server takes `hold`.
+pub fn supports_hold(hello: &Value) -> bool {
+    hello["holdsAsleep"] == true
+}
+
+/// `hold`, from a client: a tab of it is on session `session`, left asleep.
+pub fn hold(session: &str) -> Value {
+    json!({"type": "hold", "session": session})
+}
+
 /// `host`, to a server: set its pairing host, or with `None` ask how it
 /// stands.
 pub fn host(setting: Option<&HostSetting>) -> Value {
@@ -3454,6 +3516,12 @@ pub fn response(session: &str, id: &str, mut record: Value) -> Value {
 
 pub fn resolved(session: &str, id: &str) -> Value {
     json!({"type": "resolved", "session": session, "id": id})
+}
+
+/// A new agent answers `session` from here on, with no snapshot of it. Older
+/// clients ignore it.
+pub fn agent_replaced(session: &str) -> Value {
+    json!({"type": "agent_replaced", "session": session})
 }
 
 pub fn detached(session: &str, reason: &str) -> Value {
@@ -4531,6 +4599,29 @@ mod tests {
         assert_eq!(undo(Some(Value::Null)), Ok(None));
         assert_eq!(undo(None), Ok(None));
         assert_eq!(undo(Some(json!(600))), Ok(Some(600)));
+    }
+
+    #[test]
+    fn closing_sleeping_sessions_is_read_or_set_and_a_hold_names_its_session() {
+        for seconds in [None, Some(0), Some(86400)] {
+            assert!(matches!(
+                DeviceMessage::parse(&close_asleep("c", seconds)),
+                Ok(DeviceMessage::CloseAsleep { id, seconds: read }) if id == "c" && read == seconds
+            ));
+        }
+        let bad = json!({"type": "close_asleep", "id": "c", "seconds": "1"});
+        assert_eq!(
+            DeviceMessage::parse(&bad).unwrap_err(),
+            "seconds must be a non-negative integer"
+        );
+        assert!(matches!(
+            DeviceMessage::parse(&hold("s")),
+            Ok(DeviceMessage::Hold { session }) if session == "s"
+        ));
+        assert!(DeviceMessage::parse(&json!({"type": "hold"})).is_err());
+        // A server from before either says nothing of them.
+        let older = json!({"type": "hello", "idleTimeout": true});
+        assert!(!supports_close_asleep(&older) && !supports_hold(&older));
     }
 
     #[test]
