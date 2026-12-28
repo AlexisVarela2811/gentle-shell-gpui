@@ -1445,8 +1445,8 @@ fn ssh_destination(words: &[Word]) -> Option<String> {
             match flag {
                 '4' | '6' | 'A' | 'a' | 'C' | 'f' | 'g' | 'K' | 'k' | 'M' | 'N' | 'n' | 'q'
                 | 's' | 'T' | 't' | 'v' | 'X' | 'x' | 'Y' | 'y' => {}
-                'B' | 'b' | 'c' | 'D' | 'E' | 'e' | 'F' | 'I' | 'i' | 'J' | 'L' | 'l' | 'm'
-                | 'o' | 'P' | 'p' | 'R' | 'S' | 'W' | 'w' => {
+                'B' | 'b' | 'c' | 'D' | 'E' | 'e' | 'I' | 'i' | 'J' | 'L' | 'l' | 'm' | 'o'
+                | 'P' | 'p' | 'R' | 'S' | 'W' | 'w' => {
                     let value = match flags.as_str() {
                         "" => &words.next()?.text,
                         rest => rest,
@@ -1768,8 +1768,9 @@ pub struct Traffic<K> {
     /// The ones that go away.
     pub gone: Vec<Tie<K>>,
     known: Vec<String>,
-    /// The messages between two machines that only one end told, by their id.
-    halves: Vec<(String, Message<K>)>,
+    /// The messages between two machines that only one end told, by their id,
+    /// and whether it was lit.
+    halves: Vec<(String, Message<K>, bool)>,
     lights: Vec<Light<K>>,
     waiting: Vec<Light<K>>,
 }
@@ -1896,8 +1897,8 @@ impl<K: Clone + PartialEq> Traffic<K> {
             return;
         }
         let wrote = |end: &Message<K>| !matches!(end.to, Party::Session(_));
-        let Some(ix) = self.halves.iter().position(|(known, _)| *known == id) else {
-            self.halves.push((id, end.clone()));
+        let Some(ix) = self.halves.iter().position(|(known, ..)| *known == id) else {
+            self.halves.push((id, end.clone(), lit));
             let old = self.halves.len().saturating_sub(REMEMBERED);
             self.halves.drain(..old);
             return self.tell(end, None, lit, now);
@@ -1905,8 +1906,8 @@ impl<K: Clone + PartialEq> Traffic<K> {
         if wrote(&self.halves[ix].1) == wrote(&end) {
             return;
         }
-        let (_, before) = self.halves.remove(ix);
-        let seen = seen && !before.with_a_machine();
+        let (_, before, lit) = self.halves.remove(ix);
+        let seen = seen && !lit;
         if let Some(ix) = self.between.iter().position(|tie| tie.message == before) {
             let tie = self.between.remove(ix);
             self.goes_away(tie, now);
@@ -1932,7 +1933,7 @@ impl<K: Clone + PartialEq> Traffic<K> {
         let last = self.between.last();
         let half = last.is_some_and(|last| {
             let mut halves = self.halves.iter();
-            halves.any(|(_, half)| *half == last.message)
+            halves.any(|(_, half, _)| *half == last.message)
         });
         let most = PAIRS + usize::from(half);
         let mut over = self.between.len().saturating_sub(most);
@@ -3706,6 +3707,14 @@ mod tests {
         traffic.step(0, |_| true);
         assert_eq!(traffic.lights()[0].message, message(1, 7, "now"));
 
+        // Nor is it lit yet when the map wasn't seen as the first one came.
+        let [_, got] = ends();
+        let mut traffic = Traffic::default();
+        traffic.tell_end(sent.clone(), id(), false, 0);
+        traffic.tell_end(got, id(), true, 0);
+        traffic.step(0, |_| true);
+        assert_eq!(traffic.lights()[0].message, message(1, 7, "now"));
+
         // Off the map nothing is lit, and one with no id has its light too.
         let mut traffic = Traffic::default();
         traffic.tell_end(sent.clone(), id(), false, 0);
@@ -3757,6 +3766,9 @@ mod tests {
             "ssh -o \"$OPTION\" box",
             "ssh -G box",
             "ssh -O exit box",
+            // Another configuration may call another one that.
+            "ssh -F other box",
+            "ssh -Fother box",
             // Not a command.
             "echo ssh box",
             "echo 'a; ssh box'",

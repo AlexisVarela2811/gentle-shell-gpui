@@ -3,9 +3,9 @@
 //! each other.
 
 use gentle_core::intercom::Link;
-use gentle_core::remote_machines::THIS_MACHINE;
+use gentle_core::remote_machines::{Machine as SavedMachine, SshAddress, THIS_MACHINE};
 use pi_rpc::remote::relay::Activity;
-use pi_rpc::remote::{Connection, SNAPSHOT, Stream, intercom};
+use pi_rpc::remote::{Connection, SNAPSHOT, Stream, intercom, plain};
 
 use super::super::super::SessionKey;
 use super::super::super::all_sessions::tests::{Served, listed, opened, serve};
@@ -463,6 +463,25 @@ fn an_ssh_elsewhere_says_nothing(cx: &mut TestAppContext) {
     home.redraw();
     assert!(!home.shows("command-center-latest"));
     home.quiet_map();
+}
+
+/// Two machines that a destination names are none: it isn't known which.
+#[gpui::test]
+fn an_ssh_that_two_machines_answer_to_says_nothing(cx: &mut TestAppContext) {
+    let (mut home, _served) = Home::linked(cx);
+    let saved = SavedMachine::over_ssh(&SshAddress::parse("ssh://other@box").unwrap());
+    let (app, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+    let there = vec![listed("other", Activity::Idle, Some("/srv/app"))];
+    home.cx.update(|_, cx| {
+        let end = Connection::plain(Stream::Unix(app), "server".into()).unwrap();
+        remote::serve_machine(saved, end, &plain::hello(), there, cx);
+    });
+    home.redraw();
+    assert!(home.shows("command-center-box-2"), "both have their box");
+    home.bash(ONE, "ssh box");
+    assert!(!home.shows("command-center-latest"));
+    home.bash(ONE, "ssh 100.64.0.2");
+    assert_eq!(home.latest(), "One to box (me@box): ssh 100.64.0.2");
 }
 
 /// A machine with no session has no box to go to.
