@@ -78,7 +78,8 @@ function folder(t) {
 const seenIn = (work) => (existsSync(join(work, 'seen')) ? readFileSync(join(work, 'seen'), 'utf8').trim().split('\n').map((line) => JSON.parse(line)) : []);
 
 async function until(is, what) {
-  const late = Date.now() + 20_000;
+  // A busy computer takes long to start a Gentle Shell.
+  const late = Date.now() + 60_000;
   for (;;) {
     const found = await is();
     if (found) return found;
@@ -116,7 +117,7 @@ async function session(t, { env = {}, ui = {}, mode } = {}) {
   return { work, tools, commands, widgets, hooks, tell, call, tasks, seen: () => seenIn(work) };
 }
 
-const alone = { timeout: 60_000 };
+const alone = { timeout: 90_000 };
 
 test('nothing starts before a message, and then one engine with the folders of the tabs', alone, async (t) => {
   const pi = await session(t);
