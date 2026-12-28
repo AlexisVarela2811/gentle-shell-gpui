@@ -1,0 +1,18 @@
+//! The translator (`agent-rpc`) from the outside: Pi's RPC lines in, Pi's
+//! records out, and the session file. This test program plays both processes:
+//! [`role`] runs the translator, and under an agent's name it is that agent
+//! (`stand_in`), following a script.
+
+mod agy;
+mod claude;
+mod harness;
+mod stand_in;
+
+/// Not a test: the translator, when a test starts this program as one.
+#[test]
+fn role() {
+    if std::env::var("GS_ROLE").as_deref() == Ok("translator") {
+        let args = std::env::var("GS_ARGS").unwrap();
+        std::process::exit(pi_rpc::agents::run(serde_json::from_str(&args).unwrap()));
+    }
+}

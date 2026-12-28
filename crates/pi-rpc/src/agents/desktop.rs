@@ -17,8 +17,15 @@ const METHODS: [&str; 6] = [
 ];
 const EVENTS: [&str; 2] = ["agents_update", "permission_mode_changed"];
 
-/// Answers the request in `payload`, now or when the agent has.
-pub(super) fn request(payload: &str, agent: &mut dyn Agent, pi: &mut Pi, link: &mut Link) {
+/// Answers the request in `payload`, now or when the agent, called `name`,
+/// has.
+pub(super) fn request(
+    payload: &str,
+    name: &str,
+    agent: &mut dyn Agent,
+    pi: &mut Pi,
+    link: &mut Link,
+) {
     let request: Value = serde_json::from_str(payload).unwrap_or_default();
     let params = &request["params"];
     let reply = |code| Reply::Desktop {
@@ -42,7 +49,7 @@ pub(super) fn request(payload: &str, agent: &mut dyn Agent, pi: &mut Pi, link: &
         Some("set_permission_mode") => {
             let mode = params["mode"].as_str().unwrap_or_default();
             if mode.parse::<PermissionMode>().is_ok() {
-                agent.set_mode(mode, reply("permission_unavailable"), link);
+                agent.set_mode(mode, reply("permission_unavailable"), pi, link);
                 return;
             }
             invalid("There is no such permission mode")
@@ -51,14 +58,14 @@ pub(super) fn request(payload: &str, agent: &mut dyn Agent, pi: &mut Pi, link: &
         Some("cancel_subagent") => {
             let id = params["id"].as_str().unwrap_or_default();
             if pi.subagents.get(id).is_some() {
-                agent.stop_subagent(id, reply("agents_unavailable"), link);
+                agent.stop_subagent(id, reply("agents_unavailable"), pi, link);
                 return;
             }
             invalid("There is no such subagent")
         }
         method => {
             let method = method.unwrap_or("This");
-            let message = format!("{method} isn't available with {}", agent.name());
+            let message = format!("{method} isn't available with {}", name);
             (reply("unsupported_method"), Err(message))
         }
     };

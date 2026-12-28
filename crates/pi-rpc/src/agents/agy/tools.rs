@@ -1,0 +1,164 @@
+//! agy's tools under Pi's names, arguments and results.
+
+use serde_json::{Value, json};
+
+use crate::agents::tools::{Hunk, diff, text};
+
+/// The lines around a change that a diff shows, as Pi's does.
+const AROUND: usize = 4;
+
+/// Pi's name and arguments for the tool call `call`. agy names it; one we
+/// don't know goes by its kind. `servers` are the MCP servers' names, which
+/// agy puts before their tools'.
+pub(super) fn call<'a>(call: &'a Value, servers: &[String]) -> (&'a str, Value) {
+    let tool = call["name"].as_str().unwrap_or_default();
+    let input = &call["rawInput"];
+    let path = &input["Path"];
+    match tool {
+        "read_file" => {
+            let mut args = json!({"path": path});
+            let line = |key: &str| input[key].as_u64();
+            let first = line("StartLine").unwrap_or(1);
+            if first > 1 {
+                args["offset"] = json!(first);
+            }
+            if let Some(last) = line("EndLine") {
+                args["limit"] = json!((last + 1).saturating_sub(first));
+            }
+            ("read", args)
+        }
+        "write_file" => ("write", json!({"path": path, "content": input["Content"]})),
+        "edit_file" => {
+            let edit = json!({"oldText": input["Target"], "newText": input["Replacement"]});
+            ("edit", json!({"path": path, "edits": [edit]}))
+        }
+        "run_command" => {
+            let mut args = json!({"command": input["CommandLine"]});
+            if input["toolSummary"].is_string() {
+                args["description"] = input["toolSummary"].clone();
+            }
+            ("bash", args)
+        }
+        "search_web" => ("web_search", json!({"query": input["query"]})),
+        "update_steps" => ("todo", json!({"action": "update"})),
+        "invoke_subagent" => (
+            "subagent_run",
+            json!({"agent": input["TypeName"], "prompt": input["Prompt"], "label": input["Role"]}),
+        ),
+        "ask_question" => {
+            let questions = input["questions"].as_array().into_iter().flatten();
+            let questions = questions.map(|question| {
+                let options = question["options"].as_array().into_iter().flatten();
+                let options: Vec<_> = options.map(|label| json!({"label": label})).collect();
+                json!({"question": question["question"],
+                    "multiSelect": question["is_multi_select"], "options": options})
+            });
+            let questions: Vec<_> = questions.collect();
+            ("ask_user_question", json!({"questions": questions}))
+        }
+        "call_mcp_tool" => {
+            let name = input["ToolName"].as_str().unwrap_or(tool);
+            (name, input["Arguments"].clone())
+        }
+        _ => other(tool, call, servers),
+    }
+}
+
+fn other<'a>(tool: &'a str, call: &'a Value, servers: &[String]) -> (&'a str, Value) {
+    let path = &call["locations"][0]["path"];
+    match call["kind"].as_str() {
+        Some("read") if path.is_string() => return ("read", json!({"path": path})),
+        Some("edit") if path.is_string() => return ("edit", json!({"path": path})),
+        Some("execute") => return ("bash", json!({"command": call["title"]})),
+        _ => {}
+    }
+    let mut args = call["rawInput"].clone();
+    if let Some(args) = args.as_object_mut() {
+        // Not the tool's: what agy says about the call.
+        args.shift_remove("toolSummary");
+    }
+    let of_server = |server: &String| {
+        let tool = tool.strip_prefix("mcp_")?;
+        tool.strip_prefix(server.as_str())?.strip_prefix('_')
+    };
+    (servers.iter().find_map(of_server).unwrap_or(tool), args)
+}
+
+/// Whether the call that ended as `end` failed.
+pub(super) fn failed(end: &Value) -> bool {
+    let exit = end["rawOutput"]["exit_code"].as_i64();
+    end["status"] == "failed" || exit.is_some_and(|code| code != 0)
+}
+
+/// The result of the call that ended as `end`, in Pi's blocks.
+pub(super) fn content(end: &Value) -> Value {
+    let blocks = end["content"].as_array().into_iter().flatten();
+    let texts = blocks.filter_map(|block| block["content"]["text"].as_str());
+    let texts: Vec<_> = texts.map(output).collect();
+    text(&texts.join("\n"))
+}
+
+/// A command's output without the frame agy puts around it for the model.
+fn output(text: &str) -> String {
+    let framed = text.starts_with("Created At: ") || text.starts_with("Command exited with code ");
+    let output = text.split_once("\n\nCommand output:\n");
+    match output.filter(|_| framed) {
+        Some((_, output)) => output.replace("\r\n", "\n"),
+        None => text.into(),
+    }
+}
+
+/// What Pi's card of `name` reads in a result's `details`, but a subagent's.
+/// `input` is what agy called the tool with.
+pub(super) fn details(name: &str, input: &Value, end: &Value) -> Value {
+    match name {
+        "edit" => {
+            let blocks = end["content"].as_array().into_iter().flatten();
+            let mut diffs = blocks.filter(|block| block["type"] == "diff");
+            match diffs.next() {
+                Some(change) => {
+                    let text = |key: &str| change[key].as_str().unwrap_or_default();
+                    json!({"diff": changes(text("oldText"), text("newText"))})
+                }
+                None => json!({}),
+            }
+        }
+        "todo" => {
+            let steps = input["steps"].as_array().into_iter().flatten();
+            let steps = steps.map(|s| json!({"title": s["title"], "status": s["status"]}));
+            json!({"gentleTodo": {"tasks": steps.collect::<Vec<_>>()}})
+        }
+        _ => json!({}),
+    }
+}
+
+/// The diff between two versions of a file, which agy gives whole: from the
+/// first line that changed to the last one.
+fn changes(old: &str, new: &str) -> String {
+    let (old, new): (Vec<_>, Vec<_>) = (old.lines().collect(), new.lines().collect());
+    let same = |(a, b): &(&&str, &&str)| a == b;
+    let start = old.iter().zip(&new).take_while(same).count();
+    let ends = old[start..].iter().rev().zip(new[start..].iter().rev());
+    let after = ends.take_while(same).count();
+    let (old_end, new_end) = (old.len() - after, new.len() - after);
+    if start == old_end && start == new_end {
+        return String::new();
+    }
+    let from = start.saturating_sub(AROUND);
+    let to = old.len().min(old_end + AROUND);
+    let signed = |sign: char, lines: &[&str]| -> Vec<String> {
+        lines.iter().map(|line| format!("{sign}{line}")).collect()
+    };
+    let lines = [
+        signed(' ', &old[from..start]),
+        signed('-', &old[start..old_end]),
+        signed('+', &new[start..new_end]),
+        signed(' ', &old[old_end..to]),
+    ]
+    .concat();
+    diff(&[Hunk {
+        old_start: from as u64 + 1,
+        new_start: from as u64 + 1,
+        lines: lines.iter().map(String::as_str).collect(),
+    }])
+}

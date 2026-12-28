@@ -16,6 +16,10 @@ use super::{now_ms, uuid};
 
 /// Where the running cost is kept: an entry Pi's readers skip.
 const COST: &str = "gentle-agent.cost";
+/// The tokens in the context, when the messages don't tell; the same way.
+const CONTEXT: &str = "gentle-agent.context";
+/// The permission mode the user chose, in Gentle Shell's names; the same way.
+const MODE: &str = "gentle-agent.mode";
 
 /// What the messages of a session add up to.
 #[derive(Default)]
@@ -30,7 +34,7 @@ pub(super) struct Totals {
     pub cache_read: u64,
     pub cache_write: u64,
     pub cost: f64,
-    /// Tokens in the context after the last message that counted them.
+    /// Tokens in the context, as last told.
     pub context: Option<u64>,
 }
 
@@ -40,9 +44,10 @@ pub(super) struct Log {
     /// The agent's own id for this conversation.
     pub native: Option<String>,
     pub name: Option<String>,
-    /// The model and effort the user chose here.
+    /// The model, effort and permission mode the user chose here.
     pub chosen_model: Option<String>,
     pub chosen_effort: Option<String>,
+    pub chosen_mode: Option<String>,
     /// The model that last answered.
     pub last_model: Option<String>,
     pub totals: Totals,
@@ -64,6 +69,7 @@ impl Log {
             name: None,
             chosen_model: None,
             chosen_effort: None,
+            chosen_mode: None,
             last_model: None,
             totals: Totals::default(),
             kind,
@@ -135,6 +141,12 @@ impl Log {
             Some("custom") if entry["customType"] == COST => {
                 self.totals.cost = entry["data"]["total"].as_f64().unwrap_or_default();
             }
+            Some("custom") if entry["customType"] == CONTEXT => {
+                self.totals.context = entry["data"]["tokens"].as_u64();
+            }
+            Some("custom") if entry["customType"] == MODE => {
+                self.chosen_mode = text(&entry["data"]["mode"]);
+            }
             _ => {}
         }
     }
@@ -199,10 +211,24 @@ impl Log {
         if total == self.totals.cost {
             return Ok(());
         }
-        self.append(
-            "custom",
-            json!({"customType": COST, "data": {"total": total}}),
-        )
+        self.custom(COST, json!({"total": total}))
+    }
+
+    /// How many tokens the context has.
+    pub fn context(&mut self, tokens: u64) -> Result<()> {
+        if Some(tokens) == self.totals.context {
+            return Ok(());
+        }
+        self.custom(CONTEXT, json!({"tokens": tokens}))
+    }
+
+    /// The user chose the permission mode `mode`.
+    pub fn mode(&mut self, mode: &str) -> Result<()> {
+        self.custom(MODE, json!({"mode": mode}))
+    }
+
+    fn custom(&mut self, kind: &str, data: Value) -> Result<()> {
+        self.append("custom", json!({"customType": kind, "data": data}))
     }
 
     fn write(&self, text: &str) -> Result<()> {

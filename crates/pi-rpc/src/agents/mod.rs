@@ -6,6 +6,7 @@
 //! format; `host` runs the process and answers Pi's commands. What differs
 //! between agents is behind [`Agent`].
 
+mod agy;
 mod claude;
 mod desktop;
 mod host;
@@ -20,29 +21,105 @@ use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command};
 
 use gentle_core::profiles::THINKING_LEVELS;
+use gentle_core::tools::summarize;
 use serde_json::{Map, Value, json};
 
+use crate::harness::Harness;
 use pi::Pi;
 
-const USAGE: &str = "usage: agent-rpc claude --mode rpc (--sessions DIR | --session FILE) \
-[--program FILE] [--mcp-config FILE] [--settings FILE] [--plugin-dir DIR] \
-[--append-system-prompt-file FILE], or agent-rpc claude --version";
+const USAGE: &str = "usage: agent-rpc claude|agy --mode rpc (--sessions DIR | --session FILE) \
+[--harness ROOT] [--program FILE], or agent-rpc claude|agy --version; in place of the harness's: \
+claude [--mcp-config FILE] [--settings FILE] [--plugin-dir DIR] [--append-system-prompt-file FILE], \
+agy [--gemini-dir DIR] [--app-data-dir DIR]";
+
+/// The agents there are.
+const AGENTS: [&Spec; 2] = [&claude::SPEC, &agy::SPEC];
+
+/// What is known of an agent before it runs.
+struct Spec {
+    /// Its word in `agent-rpc` and in the session files.
+    kind: &'static str,
+    /// Its name, for the user.
+    name: &'static str,
+    /// Who its models come through.
+    provider: &'static str,
+    /// Its program, and what to do when there is none.
+    program: &'static str,
+    install: &'static str,
+    new: fn(Options) -> Box<dyn Agent>,
+}
 
 /// What the launcher asked for.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 struct Options {
+    spec: &'static Spec,
     /// The agent's program; found on the PATH when not given.
     program: Option<PathBuf>,
     /// Where new sessions are kept.
     sessions: Option<PathBuf>,
     /// The session to go on with.
     session: Option<PathBuf>,
-    // The contained harness.
+    /// The folder of the contained harness, which gives the paths below that
+    /// aren't here.
+    harness: Option<PathBuf>,
+    // For claude.
     mcp_config: Option<PathBuf>,
     settings: Option<PathBuf>,
     plugin_dir: Option<PathBuf>,
     system_prompt: Option<PathBuf>,
+    // For agy.
+    gemini_dir: Option<PathBuf>,
+    /// Relative to `gemini_dir`.
+    app_data_dir: Option<PathBuf>,
     version: bool,
+}
+
+impl Options {
+    fn new(spec: &'static Spec) -> Self {
+        Self {
+            spec,
+            program: None,
+            sessions: None,
+            session: None,
+            harness: None,
+            mcp_config: None,
+            settings: None,
+            plugin_dir: None,
+            system_prompt: None,
+            gemini_dir: None,
+            app_data_dir: None,
+            version: false,
+        }
+    }
+
+    /// Takes the paths that weren't given from `harness`.
+    fn fill(&mut self, harness: Harness) {
+        self.mcp_config.get_or_insert(harness.claude_mcp);
+        self.settings.get_or_insert(harness.claude_settings);
+        self.plugin_dir.get_or_insert(harness.claude_plugin);
+        self.system_prompt.get_or_insert(harness.claude_prompt);
+        // Its data folder is relative to its own `gemini`, no other.
+        if self.gemini_dir.is_none() {
+            self.gemini_dir = Some(harness.gemini);
+            let data = harness.gemini_app_data.into();
+            self.app_data_dir.get_or_insert(data);
+        }
+    }
+
+    /// The user's own program, or the one given.
+    fn program(&self) -> anyhow::Result<PathBuf> {
+        if let Some(program) = &self.program {
+            return Ok(program.clone());
+        }
+        let Spec {
+            program, install, ..
+        } = self.spec;
+        // Our own PATH is the one the launcher made for its agents.
+        which::which(program)
+            .ok()
+            .or_else(|| crate::find_program(program))
+            .ok_or_else(|| anyhow::anyhow!("{program} was not found on your PATH: {install}"))
+    }
 }
 
 /// Runs `agent-rpc` with the arguments after that word; the exit code.
@@ -69,12 +146,11 @@ pub fn run(args: Vec<String>) -> i32 {
 
 fn parse(args: Vec<String>) -> Result<Options, String> {
     let mut args = args.into_iter();
-    match args.next().as_deref() {
-        Some("claude") => {}
-        Some(other) => return Err(format!("unknown agent {other:?}; {USAGE}")),
-        None => return Err(USAGE.into()),
-    }
-    let mut options = Options::default();
+    let kind = args.next().ok_or(USAGE)?;
+    let spec = AGENTS.into_iter().find(|spec| spec.kind == kind);
+    let spec = spec.ok_or(format!("unknown agent {kind:?}; {USAGE}"))?;
+    let claude = kind == claude::SPEC.kind;
+    let mut options = Options::new(spec);
     while let Some(name) = args.next() {
         let slot = match name.as_str() {
             "--version" => {
@@ -90,25 +166,34 @@ fn parse(args: Vec<String>) -> Result<Options, String> {
             "--program" => &mut options.program,
             "--sessions" => &mut options.sessions,
             "--session" => &mut options.session,
-            "--mcp-config" => &mut options.mcp_config,
-            "--settings" => &mut options.settings,
-            "--plugin-dir" => &mut options.plugin_dir,
-            "--append-system-prompt-file" => &mut options.system_prompt,
+            "--harness" => &mut options.harness,
+            "--mcp-config" if claude => &mut options.mcp_config,
+            "--settings" if claude => &mut options.settings,
+            "--plugin-dir" if claude => &mut options.plugin_dir,
+            "--append-system-prompt-file" if claude => &mut options.system_prompt,
+            "--gemini-dir" if !claude => &mut options.gemini_dir,
+            "--app-data-dir" if !claude => &mut options.app_data_dir,
             _ => return Err(format!("unknown option {name}")),
         };
         let value = args.next().ok_or(format!("{name} needs a value"))?;
         *slot = Some(value.into());
     }
-    if options.version || options.sessions.is_some() || options.session.is_some() {
-        Ok(options)
-    } else {
-        Err("--sessions DIR or --session FILE is needed".into())
+    if options.version {
+        return Ok(options);
     }
+    if options.sessions.is_none() && options.session.is_none() {
+        return Err("--sessions DIR or --session FILE is needed".into());
+    }
+    if !claude && options.harness.is_none() && options.gemini_dir.is_none() {
+        // agy would read and write the user's own ~/.gemini.
+        return Err("--harness ROOT or --gemini-dir DIR is needed".into());
+    }
+    Ok(options)
 }
 
 /// Prints the version of the agent's program.
 fn version(options: &Options) -> anyhow::Result<()> {
-    let program = claude::program(options)?;
+    let program = options.program()?;
     let mut command = crate::command(&program);
     command.arg("--version").stdin(std::process::Stdio::null());
     match crate::output_within(&mut command, std::time::Duration::from_secs(20)) {
@@ -127,9 +212,6 @@ fn version(options: &Options) -> anyhow::Result<()> {
 ///
 /// A call with a [`Reply`] is answered once, now or when the program has.
 trait Agent {
-    /// Its name, for the user.
-    fn name(&self) -> &'static str;
-
     /// How to start it in `cwd` with the conversation of `pi.log`: a new one,
     /// or the one its `native` id names.
     fn command(&mut self, cwd: &Path, pi: &mut Pi) -> anyhow::Result<Command>;
@@ -139,49 +221,59 @@ trait Agent {
     fn started(&mut self, pi: &mut Pi, link: &mut Link);
 
     /// A line it wrote. The next message for it, when a turn ended and one
-    /// was queued.
-    fn received(&mut self, record: &Value, pi: &mut Pi, link: &mut Link) -> Option<Message>;
+    /// was queued. An error ends the session: the agent can't have it.
+    fn received(
+        &mut self,
+        record: &Value,
+        pi: &mut Pi,
+        link: &mut Link,
+    ) -> anyhow::Result<Option<Message>>;
 
     /// Starts a turn. `pi` has shown the message already.
     fn prompt(&mut self, message: &Message, link: &mut Link);
 
     /// Gives it a message while it works, to take in when it can: then it
-    /// calls `pi.delivered`. False when it can't, and the message waits for
-    /// the end of the turn.
+    /// calls `pi.delivered`, or `pi.returned` when it wouldn't. False when it
+    /// can't, and the message waits for the end of the turn.
     fn steer(&mut self, message: &Message, link: &mut Link) -> bool;
 
     /// Asks for the steering message `id` back; ends in `pi.withdrawn`.
-    fn withdraw(&mut self, id: &str, link: &mut Link);
+    fn withdraw(&mut self, id: &str, pi: &mut Pi, link: &mut Link);
 
     /// Stops what it does; ends in `pi.turn_over` or the compaction's end.
     fn interrupt(&mut self, link: &mut Link);
 
-    fn compact(&mut self, instructions: &str, reply: Reply, link: &mut Link);
+    /// `pi.compaction_start` was called already.
+    fn compact(&mut self, instructions: &str, reply: Reply, pi: &mut Pi, link: &mut Link);
 
     fn set_model(&mut self, id: &str, reply: Reply, link: &mut Link);
 
     fn set_effort(&mut self, level: &str, reply: Reply, link: &mut Link);
 
     /// `mode` in Gentle Shell's names (`normal`, `auto`, `yolo`, `super-yolo`).
-    fn set_mode(&mut self, mode: &str, reply: Reply, link: &mut Link);
+    fn set_mode(&mut self, mode: &str, reply: Reply, pi: &mut Pi, link: &mut Link);
 
-    fn stop_subagent(&mut self, id: &str, reply: Reply, link: &mut Link);
+    fn stop_subagent(&mut self, id: &str, reply: Reply, pi: &mut Pi, link: &mut Link);
 
     /// The user answered the dialog `pi.ask` gave the id `dialog`.
     fn answered(&mut self, dialog: &str, answer: Answer, pi: &mut Pi, link: &mut Link);
 
     /// Why it died, when it said so on stdout.
-    fn last_error(&self) -> Option<&str>;
+    fn last_error(&self) -> Option<&str> {
+        None
+    }
 }
 
-/// The way to the agent's stdin.
-struct Link(ChildStdin);
+/// The way to the agent's stdin; none before it starts.
+struct Link(Option<ChildStdin>);
 
 impl Link {
     /// Writes one line. A failure is left alone: the program is gone then,
     /// and the end of its output says so.
     fn send(&mut self, record: &Value) {
-        let _ = writeln!(self.0, "{record}").and_then(|()| self.0.flush());
+        if let Some(stdin) = &mut self.0 {
+            let _ = writeln!(stdin, "{record}").and_then(|()| stdin.flush());
+        }
     }
 }
 
@@ -205,6 +297,23 @@ enum Reply {
     Rpc { id: Value, command: String },
     /// A Desktop RPC request; `code` is its error's.
     Desktop { id: Value, code: &'static str },
+}
+
+/// What the user can answer to a tool that asks for permission.
+const ALLOW: &str = "Allow once";
+const ALLOW_SESSION: &str = "Allow for this session";
+const DENY: &str = "Deny";
+
+/// The title of that dialog, for a tool under Pi's name and arguments;
+/// `about` says what it does when they don't.
+fn permission_title(name: &str, args: &Value, about: Option<&str>) -> String {
+    let shown = summarize(name, args, &Value::Null);
+    let subject = match about {
+        Some(about) if shown.subject.is_empty() => about,
+        _ => &shown.subject,
+    };
+    let title = format!("Allow {}? {subject}", shown.title);
+    title.trim_end().into()
 }
 
 enum Dialog {

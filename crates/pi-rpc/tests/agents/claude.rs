@@ -1,116 +1,40 @@
-//! The translator (`agent-rpc`) from the outside: Pi's RPC lines in, Pi's
-//! records out, and the session file. This test program plays both processes:
-//! [`role`] runs the translator, and a stand-in `claude` that follows a script.
-#![cfg(unix)]
+//! Claude, through a stand-in that speaks its stream-json.
 
-use std::collections::VecDeque;
-use std::io::{BufRead as _, BufReader, Write as _};
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{Receiver, channel};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
-const WAIT: Duration = Duration::from_secs(60);
+use crate::stand_in::{self, *};
 
-/// Not a test: what this program does when a test starts it as a process.
-#[test]
-fn role() {
-    match std::env::var("GS_ROLE").as_deref() {
-        Ok("translator") => {
-            let args = std::env::var("GS_ARGS").unwrap();
-            std::process::exit(pi_rpc::agents::run(serde_json::from_str(&args).unwrap()));
-        }
-        Ok("claude") => stand_in(Path::new(&std::env::var("GS_DIR").unwrap())),
-        _ => {}
-    }
-}
-
-// ── The stand-in claude ───────────────────────────────────────────────────
-
-/// Plays `script-N.json`, N counting the starts. A step is `{"want": part,
-/// "as": name}` (wait for a line that has `part`), `{"say": record}` (with
-/// `$name/pointer` filled in from what was wanted), or `{"exit": code}`. The
-/// questions every start asks are answered by themselves unless the script
-/// opens with `"by hand"`. Then it reads until its input ends.
-fn stand_in(dir: &Path) {
-    let starts = std::fs::read_to_string(dir.join("starts")).unwrap();
-    let script = dir.join(format!("script-{}.json", starts.lines().count()));
-    let script = std::fs::read_to_string(script).unwrap_or("[]".into());
-    let mut steps: VecDeque<Value> = serde_json::from_str(&script).unwrap();
-    let by_hand = steps.pop_front_if(|step| step == "by hand").is_some();
-    let received = std::fs::File::options()
-        .append(true)
-        .create(true)
-        .open(dir.join("received"));
-    let mut received = received.unwrap();
-    let mut lines = std::io::stdin().lock().lines();
+/// Plays claude, with the answers every start needs.
+pub fn play(dir: &Path) {
     let mut model = json!("claude-big-9");
-    let mut next = || -> Option<Value> {
-        loop {
-            let line = lines.next()?.ok()?;
-            writeln!(received, "{line}").unwrap();
-            let line: Value = serde_json::from_str(&line).unwrap();
-            if line["request"]["subtype"] == "set_model" && line["request"]["model"] != "nope" {
-                model = line["request"]["model"].clone();
-            }
-            match (!by_hand).then(|| usual_answer(&line, &model)).flatten() {
-                Some(answer) => say(&answer),
-                None => return Some(line),
-            }
+    stand_in::play(dir, |line| {
+        let request = &line["request"];
+        if request["subtype"] == "set_model" && request["model"] != "nope" {
+            model = request["model"].clone();
         }
-    };
-    let mut known = serde_json::Map::new();
-    for step in steps {
-        if let Some(part) = step.get("want") {
-            let line = loop {
-                match next() {
-                    Some(line) if has(&line, part) => break line,
-                    Some(_) => {}
-                    None => return,
-                }
-            };
-            if let Some(name) = step["as"].as_str() {
-                known.insert(name.into(), line);
-            }
-        } else if let Some(record) = step.get("say") {
-            say(&filled(record, &Value::Object(known.clone())));
-        } else if let Some(code) = step["exit"].as_i64() {
-            eprintln!("{}", step["stderr"].as_str().unwrap_or_default());
-            std::process::exit(code as i32);
-        }
+        usual_answer(line, &model).map(|answer| vec![answer])
+    });
+}
+
+fn with_claude() -> Folder {
+    Folder::of("claude")
+}
+
+impl Folder {
+    fn received_users(&self) -> Vec<Value> {
+        let mut lines = self.received();
+        lines.retain(|line| line["type"] == "user");
+        lines.into_iter().map(|mut l| l["message"].take()).collect()
     }
-    while next().is_some() {}
-}
 
-fn say(record: &Value) {
-    let mut out = std::io::stdout().lock();
-    writeln!(out, "{record}").unwrap();
-    out.flush().unwrap();
-}
-
-/// Whether `value` has everything `part` says.
-fn has(value: &Value, part: &Value) -> bool {
-    match part {
-        Value::Object(part) => part.iter().all(|(key, part)| has(&value[key], part)),
-        _ => value == part,
-    }
-}
-
-fn filled(record: &Value, known: &Value) -> Value {
-    match record {
-        Value::String(text) => match text.strip_prefix('$') {
-            Some(pointer) => known.pointer(&format!("/{pointer}")).unwrap().clone(),
-            None => record.clone(),
-        },
-        Value::Array(items) => items.iter().map(|item| filled(item, known)).collect(),
-        Value::Object(fields) => {
-            let fields = fields.iter();
-            Value::Object(fields.map(|(k, v)| (k.clone(), filled(v, known))).collect())
-        }
-        _ => record.clone(),
+    /// What claude was answered to its request `id`.
+    fn answered(&self, id: &str) -> Value {
+        let mut lines = self.received().into_iter();
+        let answer = lines.find(|line| line["response"]["request_id"] == id);
+        answer.unwrap()["response"]["response"].take()
     }
 }
 
@@ -201,10 +125,6 @@ fn message(id: &str, blocks: &[Value]) -> Vec<Value> {
     steps
 }
 
-fn text(text: &str) -> Value {
-    json!({"type": "text", "text": text})
-}
-
 fn tool(id: &str, name: &str, input: Value) -> Value {
     json!({"type": "tool_use", "id": id, "name": name, "input": input})
 }
@@ -258,294 +178,11 @@ fn answers(answer: &str) -> Vec<Value> {
     steps
 }
 
-// ── The translator under test ─────────────────────────────────────────────
-
-struct Folder(PathBuf);
-
-impl Folder {
-    fn new() -> Self {
-        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("gs-agents-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(dir.join("work")).unwrap();
-        let folder = Self(dunce::canonicalize(dir).unwrap());
-        // The stand-in needs its role and to say what it was started with.
-        let claude = folder.0.join("claude");
-        let program = std::env::current_exe().unwrap();
-        let script = format!(
-            "#!/bin/sh\ncd '{dir}'\nif [ \"$1\" = --version ]; then echo '9.9.9 (Claude Code)'; exit; fi\n\
-             echo $$ >> starts\nprintf '%s\\n' \"$@\" > args\nenv > env\n\
-             GS_ROLE=claude GS_DIR='{dir}' exec '{program}' role --exact --nocapture -q\n",
-            dir = folder.0.display(),
-            program = program.display(),
-        );
-        std::fs::write(&claude, script).unwrap();
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-        folder
-    }
-
-    /// What the stand-in does on its `start`th start.
-    fn script(&self, start: usize, steps: &[Value]) -> &Self {
-        let path = self.0.join(format!("script-{start}.json"));
-        std::fs::write(path, Value::from(steps).to_string()).unwrap();
-        self
-    }
-
-    fn args(&self, more: &[&str]) -> String {
-        let sessions = self.0.join("sessions").display().to_string();
-        let claude = self.0.join("claude").display().to_string();
-        let mut args = vec!["claude", "--mode", "rpc", "--sessions", &sessions];
-        args.extend(["--program", &claude]);
-        args.extend(more);
-        json!(args).to_string()
-    }
-
-    fn start(&self) -> Translator {
-        self.start_with(&[])
-    }
-
-    fn start_with(&self, more: &[&str]) -> Translator {
-        Translator::spawn(self, &self.args(more))
-    }
-
-    /// The lines claude was sent, in all its starts.
-    fn received(&self) -> Vec<Value> {
-        let lines = std::fs::read_to_string(self.0.join("received")).unwrap_or_default();
-        let lines = lines.lines();
-        lines.map(|l| serde_json::from_str(l).unwrap()).collect()
-    }
-
-    fn received_users(&self) -> Vec<Value> {
-        let mut lines = self.received();
-        lines.retain(|line| line["type"] == "user");
-        lines.into_iter().map(|mut l| l["message"].take()).collect()
-    }
-
-    /// What claude was answered to its request `id`.
-    fn answered(&self, id: &str) -> Value {
-        let mut lines = self.received().into_iter();
-        let answer = lines.find(|line| line["response"]["request_id"] == id);
-        answer.unwrap()["response"]["response"].take()
-    }
-
-    fn read(&self, name: &str) -> String {
-        std::fs::read_to_string(self.0.join(name)).unwrap()
-    }
-
-    fn claude_pid(&self) -> String {
-        self.read("starts").lines().last().unwrap().to_string()
-    }
-}
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-struct Translator {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    lines: Receiver<Value>,
-    /// Every record so far, but the responses.
-    seen: Vec<Value>,
-    next: u32,
-}
-
-impl Translator {
-    fn spawn(folder: &Folder, args: &str) -> Self {
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["role", "--exact", "--nocapture", "-q"])
-            .env("GS_ROLE", "translator")
-            .env("GS_ARGS", args)
-            .env("CLAUDE_AGENT_SDK_VERSION", "1.0")
-            .current_dir(folder.0.join("work"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let (sent, lines) = channel();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-        std::thread::spawn(move || {
-            // What isn't JSON is the test runner's own heading.
-            for line in stdout.lines().map_while(Result::ok) {
-                if let Ok(record) = serde_json::from_str::<Value>(&line)
-                    && sent.send(record).is_err()
-                {
-                    return;
-                }
-            }
-        });
-        Self {
-            stdin: child.stdin.take(),
-            child,
-            lines,
-            seen: Vec::new(),
-            next: 0,
-        }
-    }
-
-    fn send(&mut self, record: Value) {
-        writeln!(self.stdin.as_mut().unwrap(), "{record}").unwrap();
-    }
-
-    /// Reads up to the record that has `part`, and gives it.
-    fn until(&mut self, part: Value) -> Value {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let Ok(record) = self.lines.recv_timeout(left) else {
-                panic!("no {part} after {:#?}", self.seen);
-            };
-            if record["type"] != "response" {
-                self.seen.push(record.clone());
-            }
-            if has(&record, &part) {
-                return record;
-            }
-        }
-    }
-
-    /// The whole answer to `command`, which gets an id like the app's.
-    fn ask(&mut self, mut command: Value) -> Value {
-        self.next += 1;
-        let id = format!("gs-{}", self.next);
-        command["id"] = json!(id);
-        self.send(command.clone());
-        let answer = self.until(json!({"type": "response", "id": id}));
-        assert_eq!(answer["command"], command["type"]);
-        answer
-    }
-
-    /// The `data` of a `command` that must work.
-    fn get(&mut self, command: Value) -> Value {
-        let mut answer = self.ask(command);
-        assert_eq!(answer["success"], true, "{answer}");
-        answer["data"].take()
-    }
-
-    fn refused(&mut self, command: Value) -> String {
-        let answer = self.ask(command);
-        assert_eq!(answer["success"], false, "{answer}");
-        answer["error"].as_str().unwrap().to_string()
-    }
-
-    fn prompt(&mut self, text: &str) -> Value {
-        self.get(json!({"type": "prompt", "message": text}))
-    }
-
-    fn settled(&mut self) -> Value {
-        self.until(json!({"type": "agent_settled"}))
-    }
-
-    /// Sends a Desktop RPC request and gives its answer.
-    fn desktop(&mut self, method: &str, params: Value) -> Value {
-        let request = json!({"schema": "gentle-shell.desktop-rpc/v1", "requestId": method,
-            "method": method, "params": params});
-        let taken = self.prompt(&format!("/gentle:desktop {request}"));
-        assert_eq!(taken, json!({"disposition": "handled"}));
-        loop {
-            let part = json!({"method": "setWidget", "widgetKey": "gentle-desktop-rpc"});
-            let answer = desktop_payload(&self.until(part));
-            if answer["requestId"] == method {
-                return answer;
-            }
-        }
-    }
-
-    /// The dialog shown next, answered with `answer`.
-    fn dialog(&mut self, answer: Value) -> Value {
-        let dialog = loop {
-            let record = self.until(json!({"type": "extension_ui_request"}));
-            if record["method"] != "setWidget" {
-                break record;
-            }
-        };
-        let mut response = json!({"type": "extension_ui_response", "id": dialog["id"]});
-        for (key, value) in answer.as_object().unwrap() {
-            response[key] = value.clone();
-        }
-        self.send(response);
-        dialog
-    }
-
-    /// The records of `kind` so far.
-    fn all(&self, kind: &str) -> Vec<&Value> {
-        self.seen.iter().filter(|r| r["type"] == kind).collect()
-    }
-
-    /// The messages of the `role` that ended so far.
-    fn messages(&self, role: &str) -> Vec<&Value> {
-        let ended = self.all("message_end").into_iter();
-        let ended = ended.map(|record| &record["message"]);
-        ended.filter(|message| message["role"] == role).collect()
-    }
-
-    fn file(&mut self) -> PathBuf {
-        let state = self.get(json!({"type": "get_state"}));
-        state["sessionFile"].as_str().unwrap().into()
-    }
-
-    /// Ends its input; the exit code and what it wrote to stderr.
-    fn finish(mut self) -> (Option<i32>, String) {
-        self.stdin = None;
-        self.exit()
-    }
-
-    fn exit(&mut self) -> (Option<i32>, String) {
-        let deadline = Instant::now() + WAIT;
-        while self.child.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "the translator doesn't end");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let mut stderr = String::new();
-        let mut pipe = self.child.stderr.take().unwrap();
-        std::io::Read::read_to_string(&mut pipe, &mut stderr).unwrap();
-        (self.child.wait().unwrap().code(), stderr)
-    }
-}
-
-impl Drop for Translator {
-    fn drop(&mut self) {
-        self.stdin = None;
-        if std::thread::panicking() {
-            let _ = self.child.kill();
-        }
-        let _ = self.child.wait();
-    }
-}
-
-fn desktop_payload(widget: &Value) -> Value {
-    let line = widget["widgetLines"][0].as_str().unwrap();
-    serde_json::from_str(line).unwrap()
-}
-
-fn types(records: &[Value]) -> Vec<&str> {
-    let kind = |r: &Value| r["type"] != "extension_ui_request";
-    let records = records.iter().filter(|r| kind(r));
-    records.map(|r| r["type"].as_str().unwrap()).collect()
-}
-
-fn entries(file: &Path) -> Vec<Value> {
-    let text = std::fs::read_to_string(file).unwrap();
-    let lines = text.lines();
-    lines.map(|l| serde_json::from_str(l).unwrap()).collect()
-}
-
-fn alive(pid: &str) -> bool {
-    let kill = Command::new("kill")
-        .args(["-0", pid])
-        .stderr(Stdio::null())
-        .status();
-    kill.unwrap().success()
-}
-
 // ── Starting and ending ───────────────────────────────────────────────────
 
 #[test]
 fn claude_starts_as_the_users_own_with_the_harness_it_is_given() {
-    let folder = Folder::new();
+    let folder = with_claude();
     let mut pi = folder.start_with(&[
         "--mcp-config",
         "/h/mcp.json",
@@ -564,6 +201,8 @@ fn claude_starts_as_the_users_own_with_the_harness_it_is_given() {
     assert!(pair("--output-format", "stream-json"));
     assert!(pair("--permission-prompt-tool", "stdio"));
     assert!(pair("--setting-sources", "project,local"));
+    // A project's settings can't start it in a freer one.
+    assert!(pair("--permission-mode", "default"));
     assert!(args.contains(&"--strict-mcp-config"));
     assert!(pair("--mcp-config", "/h/mcp.json"));
     assert!(pair("--settings", "/h/settings.json"));
@@ -575,10 +214,34 @@ fn claude_starts_as_the_users_own_with_the_harness_it_is_given() {
     assert!(!env.contains("CLAUDE_AGENT_SDK_VERSION"));
 }
 
+/// As npm installs it on Windows: a script that runs the program.
+#[cfg(windows)]
+#[test]
+fn claude_starts_through_its_cmd() {
+    let folder = with_claude();
+    folder.script(1, &answers("Hi"));
+    let shim = folder.dir.join("shim").join("claude.cmd");
+    std::fs::create_dir_all(shim.parent().unwrap()).unwrap();
+    let script = "@ECHO off\r\n\"%~dp0..\\claude.exe\" %*\r\n";
+    std::fs::write(&shim, script).unwrap();
+    let settings = r"C:\My harness\a & b\settings.json";
+    let shim = shim.display().to_string();
+    let mut pi = folder.start_with(&["--program", &shim, "--settings", settings]);
+    pi.prompt("hi");
+    pi.settled();
+    let args = folder.read("args");
+    assert!(
+        args.contains(&format!("--settings\n{settings}\n")),
+        "{args}"
+    );
+    assert_eq!(pi.finish().0, Some(0));
+    assert!(folder.agent_ends(1));
+}
+
 #[test]
 fn version_answers_and_ends() {
-    let folder = Folder::new();
-    let claude = folder.0.join("claude").display().to_string();
+    let folder = with_claude();
+    let claude = folder.dir.join("claude").display().to_string();
     let args = json!(["claude", "--program", claude, "--version"]).to_string();
     let mut pi = Translator::spawn(&folder, &args);
     let mut out = pi.child.stderr.take().unwrap();
@@ -586,13 +249,13 @@ fn version_answers_and_ends() {
     let mut stderr = String::new();
     std::io::Read::read_to_string(&mut out, &mut stderr).unwrap();
     assert_eq!(stderr, "");
-    assert!(!folder.0.join("starts").exists(), "no session started");
+    assert!(!folder.dir.join("starts").exists(), "no session started");
 }
 
 #[test]
 fn arguments_it_does_not_know_are_refused() {
     for (args, reason) in [
-        (json!([]), "agent-rpc: usage: agent-rpc claude"),
+        (json!([]), "agent-rpc: usage: agent-rpc claude|agy"),
         (json!(["other"]), "agent-rpc: unknown agent \"other\""),
         (
             json!(["claude", "--mode", "text", "--sessions", "/x"]),
@@ -607,7 +270,7 @@ fn arguments_it_does_not_know_are_refused() {
             "agent-rpc: --sessions DIR or --session FILE is needed",
         ),
     ] {
-        let folder = Folder::new();
+        let folder = with_claude();
         let (code, stderr) = Translator::spawn(&folder, &args.to_string()).finish();
         assert_eq!(code, Some(2), "{args}");
         assert!(stderr.starts_with(reason), "{stderr}");
@@ -616,7 +279,7 @@ fn arguments_it_does_not_know_are_refused() {
 
 #[test]
 fn state_and_messages_do_not_wait_for_claude() {
-    let folder = Folder::new();
+    let folder = with_claude();
     folder.script(1, &[json!("by hand")]);
     let mut pi = folder.start();
     let state = pi.get(json!({"type": "get_state"}));
@@ -625,7 +288,7 @@ fn state_and_messages_do_not_wait_for_claude() {
     assert_eq!(state["isStreaming"], false);
     assert_eq!(state["isCompacting"], false);
     let name = state["sessionFile"].as_str().unwrap();
-    assert!(name.starts_with(folder.0.join("sessions").join("--").to_str().unwrap()));
+    assert!(name.starts_with(folder.dir.join("sessions").join("--").to_str().unwrap()));
     assert!(name.ends_with(&format!("_{}.jsonl", state["sessionId"].as_str().unwrap())));
     let messages = pi.get(json!({"type": "get_messages"}));
     assert_eq!(messages, json!({"messages": []}));
@@ -634,28 +297,45 @@ fn state_and_messages_do_not_wait_for_claude() {
 
 #[test]
 fn it_ends_with_its_input_and_claude_with_it() {
-    let folder = Folder::new();
+    let folder = with_claude();
     let mut pi = folder.start();
     pi.get(json!({"type": "get_available_models"}));
     assert_eq!(pi.finish().0, Some(0));
-    assert!(!alive(&folder.claude_pid()));
+    assert!(folder.agent_ends(1));
 }
 
+/// On Windows, where there are no signals, being killed is the only other way
+/// to be stopped.
+#[test]
+fn being_killed_ends_claude_too() {
+    let folder = with_claude();
+    folder.script(1, &[want_user("p"), json!({"want": {"never": 1}})]);
+    let mut pi = folder.start();
+    pi.prompt("work");
+    pi.child.kill().unwrap();
+    pi.exit();
+    assert!(folder.agent_ends(1));
+}
+
+#[cfg(unix)]
 #[test]
 fn a_signal_ends_claude_too() {
-    let folder = Folder::new();
+    let folder = with_claude();
     folder.script(1, &[want_user("p"), json!({"want": {"never": 1}})]);
     let mut pi = folder.start();
     pi.prompt("work");
     let pid = pi.child.id().to_string();
-    Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+    std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .unwrap();
     assert_eq!(pi.exit().0, Some(143));
-    assert!(!alive(&folder.claude_pid()));
+    assert!(folder.agent_ends(1));
 }
 
 #[test]
 fn when_claude_dies_it_fails_with_the_reason() {
-    let folder = Folder::new();
+    let folder = with_claude();
     folder.script(
         1,
         &[
@@ -673,7 +353,7 @@ fn when_claude_dies_it_fails_with_the_reason() {
 
 #[test]
 fn a_missing_claude_is_said() {
-    let folder = Folder::new();
+    let folder = with_claude();
     let args = json!(["claude", "--sessions", "/x", "--program", "/no/claude"]).to_string();
     let (code, stderr) = Translator::spawn(&folder, &args).finish();
     assert_eq!(code, Some(1));
@@ -684,7 +364,7 @@ fn a_missing_claude_is_said() {
 
 #[test]
 fn models_levels_and_commands_are_claudes() {
-    let folder = Folder::new();
+    let folder = with_claude();
     let mut pi = folder.start();
     let data = pi.get(json!({"type": "get_available_models"}));
     let models = data["models"].as_array().unwrap();
@@ -712,7 +392,7 @@ fn models_levels_and_commands_are_claudes() {
 
 #[test]
 fn a_command_it_does_not_know_is_refused() {
-    let folder = Folder::new();
+    let folder = with_claude();
     let mut pi = folder.start();
     for command in ["export_html", "fork", "bash", "made_up"] {
         let error = pi.refused(json!({"type": command}));
@@ -730,7 +410,7 @@ fn a_command_it_does_not_know_is_refused() {
 
 #[test]
 fn desktop_rpc_answers_every_method() {
-    let folder = Folder::new();
+    let folder = with_claude();
     let mut pi = folder.start();
     let answer = pi.desktop("capabilities", json!({}));
     assert_eq!(answer["schema"], "gentle-shell.desktop-rpc/v1");
@@ -760,7 +440,7 @@ fn desktop_rpc_answers_every_method() {
 
 #[test]
 fn a_prompt_streams_and_is_saved() {
-    let folder = Folder::new();
+    let folder = with_claude();
     let mut steps = vec![want_user("p"), replay("p")];
     let thought = json!({"type": "thinking", "thinking": "Easy."});
     steps.extend(message("m", &[thought, text("Hello you")]));
@@ -835,7 +515,7 @@ fn a_prompt_streams_and_is_saved() {
     assert_eq!(entries[0]["type"], "session");
     assert_eq!(entries[0]["version"], 3);
     assert_eq!(entries[0]["id"], state["sessionId"]);
-    let work = folder.0.join("work");
+    let work = folder.dir.join("work");
     assert_eq!(entries[0]["cwd"], work.to_str().unwrap());
     assert_eq!(entries[0]["gentleAgent"]["kind"], "claude");
     let args = folder.read("args");
@@ -844,8 +524,13 @@ fn a_prompt_streams_and_is_saved() {
     let text = std::fs::read_to_string(&file).unwrap();
     let read = gentle_core::sessions::branch::messages(&text).unwrap();
     assert_eq!(read, [user, said], "as Pi reads it");
-    let mode = std::fs::metadata(&file).unwrap().permissions().mode();
-    assert_eq!(mode & 0o077, 0, "only its owner reads it");
+    // On Windows the user's own folders already keep others out.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "only its owner reads it");
+    }
 
     let data = pi.get(json!({"type": "get_last_assistant_text"}));
     assert_eq!(data, json!({"text": "Hello you"}));
@@ -866,7 +551,7 @@ fn a_prompt_streams_and_is_saved() {
 
 #[test]
 fn images_go_to_claude_and_show() {
-    let folder = Folder::new();
+    let folder = with_claude();
     folder.script(1, &answers("A cat"));
     let mut pi = folder.start();
     pi.get(json!({"type": "prompt", "message": "what is it",
@@ -888,7 +573,7 @@ fn images_go_to_claude_and_show() {
 
 #[test]
 fn what_claude_says_to_itself_is_not_the_user() {
-    let folder = Folder::new();
+    let folder = with_claude();
     let command = |content: &str| {
         json!({"say": {"type": "user", "isReplay": true, "uuid": "other",
             "message": {"role": "user", "content": content}}})
@@ -921,7 +606,7 @@ fn what_claude_says_to_itself_is_not_the_user() {
 
 #[test]
 fn a_turn_claude_starts_by_itself_shows() {
-    let folder = Folder::new();
+    let folder = with_claude();
     let mut steps = answers("Started.");
     steps.extend(message("m2", &[text("It finished.")]));
     steps.push(done(0.5));
@@ -936,7 +621,7 @@ fn a_turn_claude_starts_by_itself_shows() {
 
 #[test]
 fn not_being_logged_in_says_what_to_run() {
-    let folder = Folder::new();
+    let folder = with_claude();
     let error = "Not logged in · Please run /login";
     folder.script(
         1,
@@ -963,7 +648,7 @@ fn not_being_logged_in_says_what_to_run() {
 
 #[test]
 fn a_turn_that_fails_says_why() {
-    let folder = Folder::new();
+    let folder = with_claude();
     folder.script(
         1,
         &[
@@ -994,7 +679,7 @@ fn a_turn_that_fails_says_why() {
 
 #[test]
 fn tools_show_as_pis_cards() {
-    let folder = Folder::new();
+    let folder = with_claude();
     let path = "/w/a.txt";
     let mut steps = vec![want_user("p"), replay("p")];
     steps.extend(message(
@@ -1115,7 +800,7 @@ fn tools_show_as_pis_cards() {
 
 #[test]
 fn a_todo_list_is_pis_todo() {
-    let folder = Folder::new();
+    let folder = with_claude();
     let todos = json!({"todos": [
         {"content": "One", "status": "completed", "activeForm": "Doing one"},
         {"content": "Two", "status": "in_progress", "activeForm": "Doing two"}]});
@@ -1178,7 +863,7 @@ fn a_permission_is_a_dialog() {
             json!({"behavior": "deny", "message": "The user denied this."}),
         ),
     ] {
-        let folder = Folder::new();
+        let folder = with_claude();
         folder.script(
             1,
             &asks_permission("Bash", input.clone(), suggestions.clone()),
@@ -1206,7 +891,7 @@ fn a_permission_is_a_dialog() {
 fn a_permission_without_rules_offers_what_claude_suggests() {
     let input = json!({"file_path": "/w/a.txt", "old_string": "a", "new_string": "b"});
     let mode = json!({"type": "setMode", "mode": "acceptEdits", "destination": "session"});
-    let folder = Folder::new();
+    let folder = with_claude();
     folder.script(1, &asks_permission("Edit", input, json!([mode])));
     let mut pi = folder.start();
     pi.prompt("go");
@@ -1215,7 +900,7 @@ fn a_permission_without_rules_offers_what_claude_suggests() {
     pi.settled();
     assert_eq!(folder.answered("r1")["updatedPermissions"], json!([mode]));
 
-    let folder = Folder::new();
+    let folder = with_claude();
     folder.script(
         1,
         &asks_permission("Skill", json!({"skill": "x"}), Value::Null),
@@ -1229,7 +914,7 @@ fn a_permission_without_rules_offers_what_claude_suggests() {
 
 #[test]
 fn a_request_it_does_not_know_is_refused_to_claude() {
-    let folder = Folder::new();
+    let folder = with_claude();
     let mut steps = vec![
         want_user("p"),
         json!({"say": {"type": "control_request", "request_id": "r9",
@@ -1262,7 +947,7 @@ fn questions() -> Value {
 
 #[test]
 fn questions_are_pis_dialogs() {
-    let folder = Folder::new();
+    let folder = with_claude();
     folder.script(
         1,
         &asks_permission("AskUserQuestion", questions(), Value::Null),
@@ -1326,7 +1011,7 @@ fn questions_are_pis_dialogs() {
 
 #[test]
 fn own_words_keep_what_was_chosen_and_a_cancel_answers_nothing() {
-    let folder = Folder::new();
+    let folder = with_claude();
     let mut input = questions();
     input["questions"].as_array_mut().unwrap().remove(0);
     input["questions"].as_array_mut().unwrap().pop();
@@ -1343,7 +1028,7 @@ fn own_words_keep_what_was_chosen_and_a_cancel_answers_nothing() {
         json!({"With what?": "Milk, and ice"})
     );
 
-    let folder = Folder::new();
+    let folder = with_claude();
     folder.script(
         1,
         &asks_permission("AskUserQuestion", questions(), Value::Null),
@@ -1363,7 +1048,7 @@ fn own_words_keep_what_was_chosen_and_a_cancel_answers_nothing() {
 
 #[test]
 fn the_model_and_effort_change_live() {
-    let folder = Folder::new();
+    let folder = with_claude();
     folder.script(
         1,
         &[
@@ -1411,7 +1096,7 @@ fn the_model_and_effort_change_live() {
 
 #[test]
 fn the_permission_mode_changes_live() {
-    let folder = Folder::new();
+    let folder = with_claude();
     let status = json!({"say": {"type": "system", "subtype": "status", "status": null,
         "permissionMode": "bypassPermissions"}});
     folder.script(
@@ -1468,7 +1153,7 @@ fn the_permission_mode_changes_live() {
 
 #[test]
 fn the_session_has_a_name() {
-    let folder = Folder::new();
+    let folder = with_claude();
     folder.script(1, &answers("Hi"));
     let mut pi = folder.start();
     pi.get(json!({"type": "set_session_name", "name": " Tea time "}));
@@ -1497,7 +1182,7 @@ fn the_session_has_a_name() {
 
 #[test]
 fn stopping_settles_before_it_answers() {
-    let folder = Folder::new();
+    let folder = with_claude();
     let mut said = message("m", &[text("One, two")]);
     said.truncate(3);
     let mut steps = vec![want_user("p"), replay("p")];
@@ -1532,7 +1217,7 @@ fn stopping_settles_before_it_answers() {
 /// prompt still queued, and would run it.
 #[test]
 fn stopping_before_claude_starts_takes_the_prompt_back() {
-    let folder = Folder::new();
+    let folder = with_claude();
     folder.script(
         1,
         &[
@@ -1557,7 +1242,7 @@ fn stopping_before_claude_starts_takes_the_prompt_back() {
 
 #[test]
 fn a_stop_closes_the_open_dialog() {
-    let folder = Folder::new();
+    let folder = with_claude();
     let input = json!({"command": "touch b"});
     let mut steps = vec![want_user("p")];
     steps.extend(message("m", &[tool("t1", "Bash", input.clone())]));
@@ -1580,7 +1265,7 @@ fn a_stop_closes_the_open_dialog() {
 
 #[test]
 fn messages_sent_while_it_works_queue() {
-    let folder = Folder::new();
+    let folder = with_claude();
     let mut steps = vec![want_user("p"), replay("p")];
     steps.extend(message(
         "m",
@@ -1642,7 +1327,7 @@ fn messages_sent_while_it_works_queue() {
 
 #[test]
 fn the_queue_can_be_taken_back() {
-    let folder = Folder::new();
+    let folder = with_claude();
     let cancel = json!({"want": {"request": {"subtype": "cancel_async_message"}}, "as": "c"});
     let mut steps = vec![want_user("p"), replay("p")];
     steps.extend(message(
@@ -1681,7 +1366,7 @@ fn the_queue_can_be_taken_back() {
 
 #[test]
 fn it_compacts() {
-    let folder = Folder::new();
+    let folder = with_claude();
     let status = |status: Value| {
         json!({"say": {"type": "system", "subtype": "status",
         "status": status}})
@@ -1730,7 +1415,7 @@ fn it_compacts() {
 
 #[test]
 fn a_saved_session_goes_on_where_it_was() {
-    let folder = Folder::new();
+    let folder = with_claude();
     folder.script(1, &{
         let mut steps = vec![
             want_control("set_model", "m"),
@@ -1780,9 +1465,35 @@ fn a_saved_session_goes_on_where_it_was() {
 }
 
 #[test]
+fn a_saved_session_keeps_the_permission_mode_the_user_chose() {
+    let folder = with_claude();
+    let mut steps = vec![
+        want_control("set_permission_mode", "m"),
+        say_ok("m", json!({"mode": "acceptEdits"})),
+        want_user("p"),
+        // One claude changes by itself is not the user's.
+        json!({"say": {"type": "system", "subtype": "status", "status": null,
+            "permissionMode": "bypassPermissions"}}),
+    ];
+    steps.extend(message("m", &[text("Hi")]));
+    steps.push(done(0.0));
+    folder.script(1, &steps);
+    let mut pi = folder.start();
+    let file = pi.file();
+    pi.desktop("set_permission_mode", json!({"mode": "yolo"}));
+    pi.prompt("hi");
+    pi.settled();
+    pi.finish();
+    let mut pi = folder.start_with(&["--session", file.to_str().unwrap()]);
+    pi.get(json!({"type": "get_available_models"}));
+    let args = folder.read("args");
+    assert!(args.contains("--permission-mode\nacceptEdits\n"), "{args}");
+}
+
+#[test]
 fn another_agents_session_is_refused() {
-    let folder = Folder::new();
-    let pis = folder.0.join("pi.jsonl");
+    let folder = with_claude();
+    let pis = folder.dir.join("pi.jsonl");
     let header = json!({"type": "session", "version": 3, "id": "s", "cwd": "/"});
     std::fs::write(&pis, format!("{header}\n")).unwrap();
     let pis = pis.to_str().unwrap();
@@ -1800,7 +1511,7 @@ fn another_agents_session_is_refused() {
 
 #[test]
 fn it_starts_and_switches_sessions() {
-    let folder = Folder::new();
+    let folder = with_claude();
     folder.script(1, &answers("First"));
     folder.script(2, &answers("Second"));
     folder.script(3, &answers("First again"));
@@ -1808,7 +1519,6 @@ fn it_starts_and_switches_sessions() {
     let first = pi.file();
     pi.prompt("one");
     pi.settled();
-    let old = folder.claude_pid();
     let done = pi.get(json!({"type": "new_session"}));
     assert_eq!(done, json!({"cancelled": false}));
     let second = pi.file();
@@ -1830,18 +1540,14 @@ fn it_starts_and_switches_sessions() {
     let native = entries(&first)[0]["gentleAgent"]["session"].clone();
     let args = folder.read("args");
     assert!(args.contains(&format!("--resume\n{}\n", native.as_str().unwrap())));
-    let deadline = Instant::now() + WAIT;
-    while alive(&old) {
-        assert!(Instant::now() < deadline, "the first claude goes on");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    assert!(folder.agent_ends(1) && folder.agent_ends(2));
 }
 
 // ── Claude's own subagents ────────────────────────────────────────────────
 
 #[test]
 fn subagents_show_apart_and_can_be_stopped() {
-    let folder = Folder::new();
+    let folder = with_claude();
     let child = |kind: &str, content: Value| {
         json!({"say": {"type": kind, "parent_tool_use_id": "t1", "agent_id": "a1",
             "message": {"id": "c", "role": kind, "model": "claude-small-9", "content": content}}})
@@ -1957,7 +1663,7 @@ fn subagents_show_apart_and_can_be_stopped() {
 #[test]
 fn the_apps_process_runs_it() {
     use pi_rpc::{Incoming, LaunchSpec, PiProcess, UiAnswer, UiMethod};
-    let folder = Folder::new();
+    let folder = with_claude();
     folder.script(
         1,
         &asks_permission("Bash", json!({"command": "ls"}), Value::Null),
@@ -1968,7 +1674,7 @@ fn the_apps_process_runs_it() {
         launcher: program.clone(),
         program,
         args: args.into(),
-        cwd: folder.0.join("work"),
+        cwd: folder.dir.join("work"),
         env: vec![
             ("GS_ROLE".into(), "translator".into()),
             ("GS_ARGS".into(), folder.args(&[]).into()),
@@ -1997,9 +1703,10 @@ fn the_apps_process_runs_it() {
     process.shutdown(Duration::from_secs(10));
     loop {
         if let Incoming::Exited(code) = pollster::block_on(incoming.recv()).unwrap() {
-            assert_eq!(code, Some(143));
+            // Asked with a signal, but on Windows by closing its input.
+            assert_eq!(code, Some(if cfg!(windows) { 0 } else { 143 }));
             break;
         }
     }
-    assert!(!alive(&folder.claude_pid()));
+    assert!(folder.agent_ends(1));
 }

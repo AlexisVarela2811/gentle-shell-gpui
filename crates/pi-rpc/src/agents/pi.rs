@@ -205,7 +205,7 @@ impl Pi {
     }
 
     /// Something the user should know that is no part of the talk.
-    fn warn(&mut self, message: &str) {
+    pub fn warn(&mut self, message: &str) {
         let id = self.ui_id();
         self.emit(
             &json!({"type": "extension_ui_request", "id": id, "method": "notify",
@@ -221,6 +221,12 @@ impl Pi {
 
     pub fn cost(&mut self, total: f64) {
         let saved = self.log.cost(total);
+        self.saved(saved);
+    }
+
+    /// How many tokens the context has, for an agent whose messages don't tell.
+    pub fn context(&mut self, tokens: u64) {
+        let saved = self.log.context(tokens);
         self.saved(saved);
     }
 
@@ -270,6 +276,44 @@ impl Pi {
         let data = json!({"mode": mode, "previous_mode": previous,
             "default_mode": self.default_mode, "persisted": false, "source": source});
         self.desktop_event("permission_mode_changed", data);
+    }
+
+    /// The model is now the one the user chose with `reply`.
+    pub fn model_chosen(&mut self, reply: Reply) {
+        let info = self.model_info();
+        let change = json!({"provider": self.provider, "modelId": info["id"]});
+        self.save("model_change", change);
+        self.reply(reply, Ok(info));
+    }
+
+    /// The effort is now the one the user chose with `reply`.
+    pub fn effort_chosen(&mut self, level: &str, reply: Reply) {
+        self.effort_is(Some(level));
+        self.save("thinking_level_change", json!({"thinkingLevel": level}));
+        self.reply(reply, Ok(Value::Null));
+    }
+
+    /// The permission mode is now the one the user chose with `reply`.
+    pub fn mode_chosen(&mut self, mode: &str, reply: Reply) {
+        let changed = self.mode != mode;
+        let saved = self.log.mode(mode);
+        self.saved(saved);
+        let data = json!({"mode": mode, "default_mode": self.default_mode,
+            "persisted": false, "changed": changed});
+        self.reply(reply, Ok(data));
+        self.mode_is(mode, "desktop");
+    }
+
+    /// The permission mode to start with: the one chosen in this session, else
+    /// the one that asks.
+    pub fn starting_mode(&self) -> &str {
+        self.log.chosen_mode.as_deref().unwrap_or("normal")
+    }
+
+    /// The permission mode it started with.
+    pub fn started_in(&mut self, mode: &str) {
+        self.mode = mode.into();
+        self.default_mode = mode.into();
     }
 
     /// Tells what the subagents do.
@@ -669,6 +713,15 @@ impl Pi {
         if let Some(queued) = self.steering.remove(at) {
             self.queue_changed();
             self.user(&queued.message);
+        }
+    }
+
+    /// The agent wouldn't take the steering message `id`: it waits for the end
+    /// of the turn.
+    pub fn returned(&mut self, id: &str) {
+        let queued = self.steering.iter_mut().find(|q| q.message.id == id);
+        if let Some(queued) = queued {
+            queued.sent = false;
         }
     }
 

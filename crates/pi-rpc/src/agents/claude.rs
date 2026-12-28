@@ -6,38 +6,27 @@
 mod tools;
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
-use gentle_core::tools::summarize;
 use serde_json::{Value, json};
 
 use super::pi::{End, Pi, Usage};
 use super::questions::{Next, Questions};
 use super::subagents::Task;
-use super::{Agent, Answer, Dialog, Link, Message, Model, Options, Reply, uuid};
+use super::{
+    ALLOW, ALLOW_SESSION, Agent, Answer, DENY, Dialog, Link, Message, Model, Options, Reply, Spec,
+    permission_title, uuid,
+};
 
-const ALLOW: &str = "Allow once";
-const ALLOW_SESSION: &str = "Allow for this session";
-const DENY: &str = "Deny";
-
-pub(super) const KIND: &str = "claude";
-pub(super) const NAME: &str = "Claude";
-pub(super) const PROVIDER: &str = "anthropic";
-
-/// The user's `claude`, or the one given.
-pub(super) fn program(options: &Options) -> anyhow::Result<PathBuf> {
-    if let Some(program) = &options.program {
-        return Ok(program.clone());
-    }
-    // Our own PATH is the one the launcher made for its agents.
-    which::which("claude")
-        .ok()
-        .or_else(|| crate::find_program("claude"))
-        .ok_or_else(|| {
-            anyhow::anyhow!("claude was not found on your PATH: install Claude Code first")
-        })
-}
+pub(super) const SPEC: Spec = Spec {
+    kind: "claude",
+    name: "Claude",
+    provider: "anthropic",
+    program: "claude",
+    install: "install Claude Code first",
+    new: |options| Box::new(Claude::new(options)),
+};
 
 /// What we asked claude and it hasn't answered.
 enum Asked {
@@ -124,10 +113,6 @@ impl Claude {
         }
     }
 
-    pub fn options(&self) -> &Options {
-        &self.options
-    }
-
     fn ask(&mut self, link: &mut Link, request: Value, asked: Asked) {
         self.next_ask += 1;
         let id = format!("gs-{}", self.next_ask);
@@ -181,29 +166,17 @@ impl Claude {
                     if info["reasoning"] != true {
                         pi.effort_is(None);
                     }
-                    let change = json!({"provider": PROVIDER, "modelId": info["id"]});
-                    pi.save("model_change", change);
-                    pi.reply(reply, Ok(info));
+                    pi.model_chosen(reply);
                     self.refresh(link);
                 }
                 Err(error) => pi.reply(reply, Err(error)),
             },
-            Asked::Effort { level, reply } => {
-                let result = result.map(|_| {
-                    pi.effort_is(Some(&level));
-                    pi.save("thinking_level_change", json!({"thinkingLevel": level}));
-                    Value::Null
-                });
-                pi.reply(reply, result);
-            }
+            Asked::Effort { level, reply } => match result {
+                Ok(_) => pi.effort_chosen(&level, reply),
+                Err(error) => pi.reply(reply, Err(error)),
+            },
             Asked::Mode { mode, reply } => match result {
-                Ok(_) => {
-                    let changed = pi.mode != mode;
-                    let data = json!({"mode": mode, "default_mode": pi.default_mode,
-                        "persisted": false, "changed": changed});
-                    pi.reply(reply, Ok(data));
-                    pi.mode_is(&mode, "desktop");
-                }
+                Ok(_) => pi.mode_chosen(&mode, reply),
                 Err(error) => pi.reply(reply, Err(error)),
             },
             Asked::Interrupt => {
@@ -264,18 +237,13 @@ impl Claude {
             self.go_through(id.into(), waiting, next, pi, link);
             return;
         }
-        let shown = summarize(tools::name(tool), &tools::args(tool, &input), &Value::Null);
-        let subject = match request["description"].as_str() {
-            Some(description) if shown.subject.is_empty() => description,
-            _ => &shown.subject,
-        };
-        let title = format!("Allow {}? {subject}", shown.title);
+        let about = request["description"].as_str();
+        let title = permission_title(tools::name(tool), &tools::args(tool, &input), about);
         let always = for_session(&request["permission_suggestions"]);
         let mut options = vec![ALLOW.to_string(), DENY.to_string()];
         if !always.is_empty() {
             options.insert(1, ALLOW_SESSION.into());
         }
-        let title = title.trim_end().to_string();
         let dialog = pi.ask(Dialog::Select { title, options });
         let waiting = Waiting::Permission { input, always };
         self.requests.insert(
@@ -304,7 +272,13 @@ impl Claude {
             Next::Answered(answers) => {
                 let (Waiting::Questions { mut input, .. } | Waiting::Permission { mut input, .. }) =
                     waiting;
-                input["answers"] = answers;
+                // Each question's text with its answer.
+                let answers = answers.into_iter().map(|given| {
+                    let said = given.chosen.into_iter().chain(given.own_words);
+                    let said: Vec<_> = said.collect();
+                    (given.question, json!(said.join(", ")))
+                });
+                input["answers"] = Value::Object(answers.collect());
                 allow(link, &id, &input, &[]);
             }
             Next::Cancelled => deny(link, &id, "The user cancelled the questions."),
@@ -616,12 +590,8 @@ impl Claude {
 }
 
 impl Agent for Claude {
-    fn name(&self) -> &'static str {
-        NAME
-    }
-
     fn command(&mut self, cwd: &Path, pi: &mut Pi) -> anyhow::Result<Command> {
-        let mut command = crate::command(program(&self.options)?);
+        let mut command = crate::command(self.options.program()?);
         command.current_dir(cwd);
         command.args(["-p", "--verbose"]);
         command.args(["--input-format", "stream-json"]);
@@ -634,6 +604,9 @@ impl Agent for Claude {
         command.args(["--permission-prompt-tool", "stdio"]);
         // Only makes the mode available: the user picks it, or not.
         command.arg("--allow-dangerously-skip-permissions");
+        // Always told: a project's settings could start it in a freer one, and
+        // `-p` asks nobody whether to trust them.
+        command.args(["--permission-mode", claude_mode(pi.starting_mode())]);
         command.args(["--setting-sources", "project,local"]);
         command.arg("--strict-mcp-config");
         for (name, value) in [
@@ -673,11 +646,16 @@ impl Agent for Claude {
         self.refresh(link);
     }
 
-    fn received(&mut self, record: &Value, pi: &mut Pi, link: &mut Link) -> Option<Message> {
+    fn received(
+        &mut self,
+        record: &Value,
+        pi: &mut Pi,
+        link: &mut Link,
+    ) -> anyhow::Result<Option<Message>> {
         self.close_compaction(record, pi);
         if let Some(call) = record["parent_tool_use_id"].as_str() {
             self.subagent_says(call, record, pi);
-            return None;
+            return Ok(None);
         }
         match record["type"].as_str() {
             Some("control_response") => self.control_response(&record["response"], pi, link),
@@ -697,10 +675,10 @@ impl Agent for Claude {
             Some("assistant") => self.assistant(record, pi),
             Some("user") => self.user(record, pi),
             Some("system") => self.system(record, pi, link),
-            Some("result") => return self.result(record, pi),
+            Some("result") => return Ok(self.result(record, pi)),
             _ => {}
         }
-        None
+        Ok(None)
     }
 
     fn prompt(&mut self, message: &Message, link: &mut Link) {
@@ -713,7 +691,7 @@ impl Agent for Claude {
         true
     }
 
-    fn withdraw(&mut self, id: &str, link: &mut Link) {
+    fn withdraw(&mut self, id: &str, _: &mut Pi, link: &mut Link) {
         let request = json!({"subtype": "cancel_async_message", "message_uuid": id});
         self.ask(link, request, Asked::Withdraw(id.into()));
     }
@@ -722,7 +700,7 @@ impl Agent for Claude {
         self.ask(link, json!({"subtype": "interrupt"}), Asked::Interrupt);
     }
 
-    fn compact(&mut self, instructions: &str, reply: Reply, link: &mut Link) {
+    fn compact(&mut self, instructions: &str, reply: Reply, _: &mut Pi, link: &mut Link) {
         let text = format!("/compact {instructions}");
         let content = text.trim_end();
         link.send(&json!({"type": "user", "uuid": uuid(),
@@ -742,21 +720,13 @@ impl Agent for Claude {
         self.ask(link, request, Asked::Effort { level, reply });
     }
 
-    fn set_mode(&mut self, mode: &str, reply: Reply, link: &mut Link) {
-        let theirs = match mode {
-            "auto" => "auto",
-            // Edits go by themselves and the rest still asks: the nearest it
-            // has to ordinary work running freely.
-            "yolo" => "acceptEdits",
-            "super-yolo" => "bypassPermissions",
-            _ => "default",
-        };
+    fn set_mode(&mut self, mode: &str, reply: Reply, _: &mut Pi, link: &mut Link) {
+        let request = json!({"subtype": "set_permission_mode", "mode": claude_mode(mode)});
         let mode = mode.into();
-        let request = json!({"subtype": "set_permission_mode", "mode": theirs});
         self.ask(link, request, Asked::Mode { mode, reply });
     }
 
-    fn stop_subagent(&mut self, id: &str, reply: Reply, link: &mut Link) {
+    fn stop_subagent(&mut self, id: &str, reply: Reply, _: &mut Pi, link: &mut Link) {
         let request = json!({"subtype": "stop_task", "task_id": id});
         let id = id.into();
         self.ask(link, request, Asked::StopTask { id, reply });
@@ -817,8 +787,19 @@ fn initialized(data: &Value, pi: &mut Pi) {
         })
         .collect();
     if let Some(mode) = data["current_permission_mode"].as_str() {
-        pi.mode = pi_mode(mode).into();
-        pi.default_mode = pi.mode.clone();
+        pi.started_in(pi_mode(mode));
+    }
+}
+
+/// Claude's permission mode for one of Gentle Shell's.
+fn claude_mode(mode: &str) -> &'static str {
+    match mode {
+        "auto" => "auto",
+        // Edits go by themselves and the rest still asks: the nearest it has
+        // to ordinary work running freely.
+        "yolo" => "acceptEdits",
+        "super-yolo" => "bypassPermissions",
+        _ => "default",
     }
 }
 

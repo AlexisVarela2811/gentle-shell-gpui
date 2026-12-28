@@ -12,11 +12,11 @@ use gentle_core::profiles::thinking_levels;
 use gentle_core::sessions::manage::clean_name;
 use serde_json::{Value, json};
 
-use super::claude::{self, Claude};
 use super::log::Log;
 use super::pi::Pi;
 use super::{Agent, Image, Link, Message, Options, Reply, desktop, uuid};
 use crate::StderrTail;
+use crate::harness::{self, Harness};
 
 /// How long the agent has to end by itself. Whoever started us waits 3 s
 /// before it kills everything.
@@ -30,22 +30,21 @@ enum Input {
     /// A signal asked us to end.
     #[cfg(unix)]
     Signal(i32),
+    /// The harness to start the agent with.
+    Harness(Result<Harness>),
     /// A line from the agent process started `start`th.
     Agent { start: u32, record: Value },
     /// That process ended, with what it wrote to stderr last.
     Ended { start: u32, stderr: String },
 }
 
-/// The agent's process.
-struct Process {
-    child: Child,
-    link: Link,
-}
-
 struct Host {
-    agent: Claude,
+    options: Options,
+    agent: Box<dyn Agent>,
     pi: Pi,
-    process: Process,
+    /// The agent's process, once it runs.
+    child: Option<Child>,
+    link: Link,
     /// Counts the processes, to tell a line of one we already left.
     start: u32,
     cwd: PathBuf,
@@ -62,30 +61,42 @@ pub(super) fn run(options: Options) -> Result<i32> {
     let beside = || options.session.as_ref()?.parent().map(Path::to_path_buf);
     let sessions = options.sessions.clone().or_else(beside);
     let sessions = sessions.ok_or_else(|| anyhow!("There is nowhere to keep sessions"))?;
+    let spec = options.spec;
     let log = match &options.session {
-        Some(file) => Log::open(file, claude::KIND, claude::NAME, &cwd)?,
-        None => Log::create(&sessions, claude::KIND, &cwd),
+        Some(file) => Log::open(file, spec.kind, spec.name, &cwd)?,
+        None => Log::create(&sessions, spec.kind, &cwd),
     };
     let (input, inputs) = channel();
     #[cfg(unix)]
     on_signal(input.clone())?;
-    let mut pi = Pi::new(log, claude::PROVIDER);
-    let mut agent = Claude::new(options);
-    let process = start(&mut agent, &mut pi, &cwd, 1, &input)?;
-    read_commands(input.clone())?;
     let mut host = Host {
-        agent,
-        pi,
-        process,
-        start: 1,
+        agent: (spec.new)(options.clone()),
+        options,
+        pi: Pi::new(log, spec.provider),
+        child: None,
+        link: Link(None),
+        start: 0,
         cwd,
         sessions,
         input,
         early: Vec::new(),
     };
-    host.agent.started(&mut host.pi, &mut host.process.link);
+    match host.options.harness.clone() {
+        // It can take seconds, and the session has to show meanwhile.
+        Some(root) => {
+            let (input, cwd) = (host.input.clone(), host.cwd.clone());
+            let thread = std::thread::Builder::new().name("agent-harness".into());
+            thread.spawn(move || {
+                let _ = input.send(Input::Harness(harness::ready(&root, &cwd)));
+            })?;
+        }
+        None => host.start_agent()?,
+    }
+    read_commands(host.input.clone())?;
     let ended = host.serve(&inputs);
-    stop(host.process);
+    if let Some(child) = host.child {
+        stop(child, host.link);
+    }
     ended
 }
 
@@ -96,7 +107,7 @@ fn start(
     cwd: &Path,
     start: u32,
     input: &Sender<Input>,
-) -> Result<Process> {
+) -> Result<(Child, Link)> {
     let mut command = agent.command(cwd, pi)?;
     let program = Path::new(command.get_program()).display().to_string();
     // It stays in our process group, which is what gets killed if we don't
@@ -109,7 +120,7 @@ fn start(
         .with_context(|| format!("Couldn't start {program}"))?;
     crate::contain(&child);
     let pipe = || anyhow!("{program} has no pipes");
-    let link = Link(child.stdin.take().ok_or_else(pipe)?);
+    let link = Link(Some(child.stdin.take().ok_or_else(pipe)?));
     let stdout = child.stdout.take().ok_or_else(pipe)?;
     let stderr = child.stderr.take().ok_or_else(pipe)?;
     let errors = std::thread::Builder::new()
@@ -140,12 +151,11 @@ fn start(
             let stderr = errors.join().unwrap_or_default();
             let _ = input.send(Input::Ended { start, stderr });
         })?;
-    Ok(Process { child, link })
+    Ok((child, link))
 }
 
 /// Ends the agent: asked first, so that it stops what it runs, then killed.
-fn stop(process: Process) {
-    let Process { mut child, link } = process;
+fn stop(mut child: Child, link: Link) {
     drop(link);
     #[cfg(unix)]
     if matches!(child.try_wait(), Ok(None))
@@ -230,12 +240,26 @@ impl Host {
                 Input::Closed => return Ok(0),
                 #[cfg(unix)]
                 Input::Signal(signal) => return Ok(128 + signal),
-                Input::Agent { start, record } if start == self.start => self.agent_says(&record),
+                Input::Harness(harness) => {
+                    let mut harness = harness?;
+                    if let Some(error) = harness.update_error.take() {
+                        self.pi.warn(&format!(
+                            "The harness couldn't be updated, so this session uses the version \
+                             from before: {error}"
+                        ));
+                    }
+                    self.options.fill(harness);
+                    self.agent = (self.options.spec.new)(self.options.clone());
+                    self.start_agent()?;
+                }
+                Input::Agent { start, record } if start == self.start => {
+                    self.agent_says(&record)?;
+                }
                 Input::Ended { start, stderr } if start == self.start => {
                     let said = self.agent.last_error().unwrap_or("no reason given");
                     let why = if stderr.is_empty() { said } else { &stderr };
                     self.pi.cut(false);
-                    bail!("{} ended: {why}", self.agent.name());
+                    bail!("{} ended: {why}", self.options.spec.name);
                 }
                 Input::Agent { .. } | Input::Ended { .. } => {}
             }
@@ -247,9 +271,17 @@ impl Host {
         Ok(0)
     }
 
-    fn agent_says(&mut self, record: &Value) {
-        let link = &mut self.process.link;
-        let next = self.agent.received(record, &mut self.pi, link);
+    fn start_agent(&mut self) -> Result<()> {
+        self.start += 1;
+        let agent = &mut *self.agent;
+        let (child, link) = start(agent, &mut self.pi, &self.cwd, self.start, &self.input)?;
+        (self.child, self.link) = (Some(child), link);
+        agent.started(&mut self.pi, &mut self.link);
+        Ok(())
+    }
+
+    fn agent_says(&mut self, record: &Value) -> Result<()> {
+        let next = self.agent.received(record, &mut self.pi, &mut self.link)?;
         if let Some(message) = next {
             self.begin(&message);
         }
@@ -258,19 +290,20 @@ impl Host {
                 self.command(command);
             }
         }
+        Ok(())
     }
 
     /// Shows `message` and gives it to the agent.
     fn begin(&mut self, message: &Message) {
         self.pi.user(message);
-        self.agent.prompt(message, &mut self.process.link);
+        self.agent.prompt(message, &mut self.link);
     }
 
     fn command(&mut self, mut command: Value) {
         let kind = command["type"].as_str().unwrap_or_default().to_string();
         if kind == "extension_ui_response" {
             if let Some((dialog, answer)) = self.pi.answered(&command) {
-                let link = &mut self.process.link;
+                let link = &mut self.link;
                 self.agent.answered(&dialog, answer, &mut self.pi, link);
             }
             return;
@@ -298,7 +331,7 @@ impl Host {
         command: &Value,
         reply: Reply,
     ) -> Option<(Reply, Result<Value, String>)> {
-        let link = &mut self.process.link;
+        let link = &mut self.link;
         let text = |key: &str| command[key].as_str().unwrap_or_default();
         let result = match kind {
             "get_state" => Ok(self.state()),
@@ -330,7 +363,7 @@ impl Host {
             }
             "clear_queue" => {
                 for id in self.pi.clear_queue(reply) {
-                    self.agent.withdraw(&id, link);
+                    self.agent.withdraw(&id, &mut self.pi, link);
                 }
                 return None;
             }
@@ -347,7 +380,8 @@ impl Host {
                     Err("Stop the current turn before compacting".into())
                 } else {
                     self.pi.compaction_start("manual");
-                    self.agent.compact(text("customInstructions"), reply, link);
+                    let instructions = text("customInstructions");
+                    self.agent.compact(instructions, reply, &mut self.pi, link);
                     return None;
                 }
             }
@@ -374,17 +408,21 @@ impl Host {
                 None => Err("A session name can't be empty".into()),
             },
             "new_session" => {
-                let log = Log::create(&self.sessions, claude::KIND, &self.cwd);
+                let log = Log::create(&self.sessions, self.options.spec.kind, &self.cwd);
                 self.change_session(log)
             }
             "switch_session" => {
                 let path = Path::new(text("sessionPath"));
-                match Log::open(path, claude::KIND, claude::NAME, &self.cwd) {
+                let spec = self.options.spec;
+                match Log::open(path, spec.kind, spec.name, &self.cwd) {
                     Ok(log) => self.change_session(log),
                     Err(error) => Err(format!("{error:#}")),
                 }
             }
-            _ => Err(format!("{kind} isn't available with {}", self.agent.name())),
+            _ => Err(format!(
+                "{kind} isn't available with {}",
+                self.options.spec.name
+            )),
         };
         Some((reply, result))
     }
@@ -399,8 +437,8 @@ impl Host {
         match word {
             "/gentle:desktop" => {
                 self.pi.reply(reply, Ok(json!({"disposition": "handled"})));
-                let link = &mut self.process.link;
-                desktop::request(rest, &mut self.agent, &mut self.pi, link);
+                let name = self.options.spec.name;
+                desktop::request(rest, name, &mut *self.agent, &mut self.pi, &mut self.link);
                 return None;
             }
             "/gentle-ui:event" => return Some((reply, Ok(json!({"disposition": "handled"})))),
@@ -410,7 +448,7 @@ impl Host {
                 return Some((reply, Err(error.into())));
             }
             _ if word.starts_with("/gentle:") => {
-                let error = format!("{word} isn't available with {}", self.agent.name());
+                let error = format!("{word} isn't available with {}", self.options.spec.name);
                 return Some((reply, Err(error)));
             }
             _ => {}
@@ -442,7 +480,7 @@ impl Host {
         }
         if steer {
             // Not while it compacts: there is no turn to steer.
-            let sent = self.pi.running && self.agent.steer(&message, &mut self.process.link);
+            let sent = self.pi.running && self.agent.steer(&message, &mut self.link);
             self.pi.queue_steering(message, sent);
         } else {
             self.pi.queue_follow_up(message);
@@ -455,18 +493,21 @@ impl Host {
         let mut pi_log = std::mem::replace(&mut self.pi.log, log);
         let next = self.start + 1;
         let input = self.input.clone();
-        let mut agent = Claude::new(self.agent.options().clone());
-        let started = start(&mut agent, &mut self.pi, &self.cwd, next, &input);
+        let mut agent = (self.options.spec.new)(self.options.clone());
+        let started = start(&mut *agent, &mut self.pi, &self.cwd, next, &input);
         std::mem::swap(&mut self.pi.log, &mut pi_log);
-        let process = started.map_err(|error| format!("{error:#}"))?;
+        let (child, link) = started.map_err(|error| format!("{error:#}"))?;
         // From here on the old one only ends, away from the user's sight.
         self.pi.cut(true);
         self.start = next;
         self.agent = agent;
         self.pi.replace_log(pi_log);
-        let old = std::mem::replace(&mut self.process, process);
-        std::thread::spawn(move || stop(old));
-        self.agent.started(&mut self.pi, &mut self.process.link);
+        let old = self.child.replace(child);
+        let old_link = std::mem::replace(&mut self.link, link);
+        if let Some(old) = old {
+            std::thread::spawn(move || stop(old, old_link));
+        }
+        self.agent.started(&mut self.pi, &mut self.link);
         Ok(json!({"cancelled": false}))
     }
 

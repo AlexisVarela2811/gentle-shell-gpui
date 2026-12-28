@@ -126,13 +126,18 @@ impl Subagents {
         self.tasks.iter_mut().find(|task| task.id == id)
     }
 
+    /// The ids of those at work, in the order they started.
+    pub fn running(&self) -> Vec<String> {
+        let running = self.tasks.iter().filter(|t| is_active_status(t.status));
+        running.map(|task| task.id.clone()).collect()
+    }
+
     pub fn list(&self) -> Value {
         json!({"agents": self.tasks.iter().map(Task::listed).collect::<Vec<_>>()})
     }
 
     pub fn activity(&self) -> Value {
-        let running = self.tasks.iter().filter(|t| is_active_status(t.status));
-        let running = running.count();
+        let running = self.running().len();
         let tasks: Vec<_> = self
             .tasks
             .iter()

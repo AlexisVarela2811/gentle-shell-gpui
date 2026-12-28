@@ -1,7 +1,7 @@
 //! Questions with options as Pi's dialogs, one after another, with the words
 //! and rounds of Gentle Shell's `ask_user_question`.
 
-use serde_json::{Map, Value, json};
+use serde_json::Value;
 
 use super::{Answer, Dialog};
 
@@ -12,16 +12,24 @@ const DONE: &str = "Done";
 pub(super) struct Questions {
     questions: Vec<Value>,
     at: usize,
-    answers: Map<String, Value>,
+    answers: Vec<Given>,
     /// Which options of the current question are chosen, when it takes many.
     chosen: Vec<bool>,
     typing: bool,
 }
 
+/// The answer to one question.
+pub(super) struct Given {
+    pub question: String,
+    /// The labels of the options chosen.
+    pub chosen: Vec<String>,
+    pub own_words: Option<String>,
+}
+
 pub(super) enum Next {
     Ask(Dialog),
-    /// Each question's text with its answer.
-    Answered(Value),
+    /// Every answer, in the order of the questions.
+    Answered(Vec<Given>),
     Cancelled,
 }
 
@@ -31,7 +39,7 @@ impl Questions {
         Self {
             questions: questions.as_array().cloned().unwrap_or_default(),
             at: 0,
-            answers: Map::new(),
+            answers: Vec::new(),
             chosen: Vec::new(),
             typing: false,
         }
@@ -40,7 +48,7 @@ impl Questions {
     /// The dialog to show now.
     pub fn next(&mut self) -> Next {
         let Some(question) = self.questions.get(self.at) else {
-            return Next::Answered(Value::Object(std::mem::take(&mut self.answers)));
+            return Next::Answered(std::mem::take(&mut self.answers));
         };
         let text = question["question"].as_str().unwrap_or_default();
         let title = match question["header"].as_str() {
@@ -81,11 +89,12 @@ impl Questions {
             .filter(|(_, chosen)| **chosen)
             .map(|(label, _)| label.clone())
             .collect();
+        let mut own_words = None;
         if self.typing {
             if answer.trim().is_empty() {
                 return Next::Cancelled;
             }
-            chosen.push(answer);
+            own_words = Some(answer);
         } else if answer == OWN_WORDS {
             self.typing = true;
             return self.next();
@@ -101,7 +110,11 @@ impl Questions {
             return self.next();
         }
         let text = question["question"].as_str().unwrap_or_default();
-        self.answers.insert(text.into(), json!(chosen.join(", ")));
+        self.answers.push(Given {
+            question: text.into(),
+            chosen,
+            own_words,
+        });
         self.at += 1;
         self.chosen.clear();
         self.typing = false;
