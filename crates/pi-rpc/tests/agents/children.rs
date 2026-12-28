@@ -860,6 +860,33 @@ fn antigravity_starts_in_the_nearest_mode_that_asks() {
     );
 }
 
+/// Seen in agy 1.5.17: after a no it ends its turn without a word.
+#[test]
+fn one_that_is_silent_after_a_tool_failed_says_which_no_it_was() {
+    let child = with_agy();
+    let input = json!({"TargetFile": "made.txt"});
+    let denied = json!([{"type": "content", "content": text("user denied write_file")}]);
+    child.script(
+        0,
+        &[
+            agy::want_prompt("p"),
+            agy::tool("t1", "write_to_file", &input, &json!({})),
+            agy::tool_ends("t1", &json!({"status": "failed", "content": denied})),
+            agy::done("p", "end_turn"),
+        ],
+    );
+    let folder = session("claude", &[&child]);
+    let (root, _) = harness(&folder);
+    let mut pi = folder.start_with(&["--wait-ms", LONG, "--harness", &root]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    let ask = json!({"role": "explorer", "task": "x", "provider": "antigravity"});
+    let (said, failed) = mcp.run("run_agent", ask);
+    assert!(failed, "{said}");
+    let why =
+        "it ended without an answer after its tool write_to_file failed: user denied write_file";
+    assert!(said.ends_with(why), "{said}");
+}
+
 // ── The definitions ───────────────────────────────────────────────────────
 
 /// As in Gentle Shell: a later folder wins, and the tools the user takes away

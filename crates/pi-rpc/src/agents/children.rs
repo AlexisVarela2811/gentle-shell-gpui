@@ -125,6 +125,8 @@ struct Child {
     error: Option<String>,
     /// Whether its last message was an answer, and not a step cut short.
     answered: bool,
+    /// Its last tool, when that one failed, and what it said.
+    refused: Option<String>,
     stderr: StderrTail,
 }
 
@@ -320,6 +322,7 @@ impl Children {
             cut: false,
             error: None,
             answered: false,
+            refused: None,
             stderr: StderrTail::new(),
         });
         pi.publish_subagents();
@@ -631,10 +634,13 @@ impl Children {
 
     /// It ended, and what it said last is why.
     fn died(&mut self, at: usize, pi: &mut Pi, server: &mut Server) {
-        let lines = self.list[at].stderr.lines();
-        let why = match lines.is_empty() {
-            true => "it ended without an answer, and didn't say why".into(),
-            false => lines.join("\n"),
+        let child = &self.list[at];
+        let lines = child.stderr.lines();
+        let why = match (&child.refused, lines.is_empty()) {
+            (_, false) => lines.join("\n"),
+            // agy says nothing after a no.
+            (Some(tool), true) => format!("it ended without an answer after its tool {tool}"),
+            (None, true) => "it ended without an answer, and didn't say why".into(),
         };
         self.finish(at, Outcome::Failed(why), pi, server);
     }
@@ -750,8 +756,11 @@ impl Children {
                 let output = record["result"]["content"].as_array();
                 let output = output.into_iter().flatten();
                 let output: Vec<_> = output.filter_map(|block| block["text"].as_str()).collect();
+                let output = output.join("\n");
                 let is_error = record["isError"] == true;
-                task.tool_end(&word(&record["toolCallId"]), &output.join("\n"), is_error);
+                let name = word(&record["toolName"]);
+                child.refused = is_error.then(|| format!("{name} failed: {output}"));
+                task.tool_end(&word(&record["toolCallId"]), &output, is_error);
             }
             Some("agent_settled") => {
                 let outcome = match child.error.take() {
