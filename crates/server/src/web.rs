@@ -323,11 +323,21 @@ impl Running {
     }
 }
 
+/// A socket listening for the phone. Its port closes with it, even while a
+/// child being started still holds a copy ([`pi_rpc::remote::close_port`]).
+struct Listener(TcpListener);
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        pi_rpc::remote::close_port(&self.0);
+    }
+}
+
 /// Phone access bound to its port, not serving yet.
 pub struct Bound {
     port: u16,
     prefix: String,
-    listeners: Vec<TcpListener>,
+    listeners: Vec<Listener>,
     state: std::path::PathBuf,
 }
 
@@ -379,24 +389,24 @@ pub fn bind(port: u16, state: &Path, proxy: &WebProxy) -> Result<Bound> {
     let prefix = prefix(state, &proxy.identity())?;
     let mut listeners = Vec::new();
     match proxy.bind {
-        Some(address) => listeners.push(
-            TcpListener::bind((address, port))
-                .with_context(|| format!("could not listen on {address} port {port}"))?,
-        ),
+        Some(address) => listeners
+            .push(Listener(TcpListener::bind((address, port)).with_context(
+                || format!("could not listen on {address} port {port}"),
+            )?)),
         None => {
-            listeners.push(
+            listeners.push(Listener(
                 TcpListener::bind((Ipv4Addr::LOCALHOST, port))
                     .with_context(|| format!("could not listen on 127.0.0.1 port {port}"))?,
-            );
+            ));
             match TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
-                Ok(listener) => listeners.push(listener),
+                Ok(listener) => listeners.push(Listener(listener)),
                 Err(error) => eprintln!("phone access: not on [::1]:{port}: {error}"),
             }
         }
     }
     for listener in &listeners {
         // Polled, so a stop needs no caller to wake it.
-        listener.set_nonblocking(true)?;
+        listener.0.set_nonblocking(true)?;
     }
     Ok(Bound {
         port,
@@ -433,7 +443,7 @@ impl Bound {
         let addresses: Vec<String> = self
             .listeners
             .iter()
-            .filter_map(|listener| listener.local_addr().ok())
+            .filter_map(|listener| listener.0.local_addr().ok())
             .map(|address| address.ip().to_string())
             .collect();
         for listener in self.listeners {
@@ -473,14 +483,14 @@ impl Drop for Slot {
 }
 
 fn accept(
-    listener: &TcpListener,
+    listener: &Listener,
     hub: &Arc<Hub>,
     auth: &Arc<Auth>,
     stop: &Arc<AtomicBool>,
     open: &Arc<AtomicUsize>,
 ) {
     while !stop.load(Ordering::SeqCst) {
-        let Ok((socket, peer)) = listener.accept() else {
+        let Ok((socket, peer)) = listener.0.accept() else {
             std::thread::sleep(ACCEPT_PAUSE);
             continue;
         };
@@ -583,12 +593,19 @@ fn prefix(state: &Path, identity: &Identity) -> Result<String> {
             return Ok(saved.to_string());
         }
     }
+    let changed = !same && file.exists();
     let prefix = crate::local::token()?;
     // The prefix first: stopped between the two, it is made again.
     crate::saved::write_private(&file, &prefix).context("could not save the phone prefix")?;
     if !same {
         crate::saved::write_private(&whose, &identity.to_json().to_string())
             .context("could not save whose the phone prefix is")?;
+    }
+    if changed {
+        eprintln!(
+            "phone access: its address changed with who is let in; \
+             run `gentle-shell-server phone-url` for the new one"
+        );
     }
     Ok(prefix)
 }
@@ -970,6 +987,12 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         Ok(body) => request.body = body,
         Err(error) => return failed(&mut stream, error),
     }
+    // Phone access may have been switched off, or serve others, while the
+    // body arrived.
+    if request.method == "POST" && stop.load(Ordering::SeqCst) {
+        let why = "phone access stopped or changed since this request was let in".to_string();
+        return failed(&mut stream, (403, why));
+    }
     // `/<prefix>` alone: the client's relative URLs need the trailing slash.
     if request.path.len() == auth.prefix.len() + 1 {
         let _ = stream.write_all(
@@ -1270,6 +1293,11 @@ static STARTED: Mutex<Started> = Mutex::new(None);
 /// owner's subscriptions again. Saved settings that can't be used don't say
 /// who that owner was: the prefix is nobody's then either ([`prefix`]).
 pub fn clear_subscriptions(state: &Path) -> Result<()> {
+    // First: stopped between the two, the prefix is made again.
+    if saved_identity(state).is_none() {
+        crate::saved::write_private(&state.join(PREFIX_IDENTITY), "null")
+            .context("could not save whose the phone prefix is")?;
+    }
     let sender = {
         let started = STARTED.lock().unwrap();
         started.as_ref().map(|(_, sender)| sender.clone())
@@ -1278,12 +1306,7 @@ pub fn clear_subscriptions(state: &Path) -> Result<()> {
         Some(sender) => sender.store.clear(),
         // No sender runs: empty the file, so the first one loads none.
         None => crate::push::Store::load(state).clear(),
-    }?;
-    if saved_identity(state).is_none() {
-        crate::saved::write_private(&state.join(PREFIX_IDENTITY), "null")
-            .context("could not save whose the phone prefix is")?;
     }
-    Ok(())
 }
 
 /// The settings that let `identity` in are saved: the sender running, if
@@ -2221,6 +2244,20 @@ mod tests {
     }
 
     #[test]
+    fn the_prefix_is_nobodys_before_the_subscriptions_are_dropped() {
+        let dir = scratch("nobodys");
+        std::fs::write(dir.join("web.json"), "not json").unwrap();
+        // A directory where the subscriptions are saved: they can't be.
+        std::fs::create_dir_all(dir.join("web-push.json")).unwrap();
+        assert!(clear_subscriptions(&dir).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join(PREFIX_IDENTITY)).unwrap(),
+            "null"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn it_listens_on_the_one_address_the_proxy_names_or_on_loopback() {
         let dir = scratch("bind");
         // A port free a moment ago may be taken by a test running alongside
@@ -2252,7 +2289,7 @@ mod tests {
         let addresses: Vec<_> = bound
             .listeners
             .iter()
-            .map(|listener| listener.local_addr().unwrap().ip())
+            .map(|listener| listener.0.local_addr().unwrap().ip())
             .collect();
         assert_eq!(addresses, ["127.0.0.1".parse::<IpAddr>().unwrap()]);
         drop(bound);
@@ -2273,12 +2310,88 @@ mod tests {
         let bound = bind_free(&WebProxy::default()).unwrap();
         assert!(
             bound.listeners.iter().all(|listener| listener
+                .0
                 .local_addr()
                 .unwrap()
                 .ip()
                 .is_loopback())
         );
         drop(bound);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A child of this process holds a copy of every listener until it
+    /// execs: stopping, or never serving, frees the port all the same, and
+    /// a connection already taken is still answered.
+    #[cfg(unix)]
+    #[test]
+    fn its_port_is_free_at_once_while_a_forked_child_waits_to_exec() {
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt as _;
+        let dir = scratch("forked");
+        let named = WebProxy::default();
+        // Out of the ports the system hands out, so no one takes it between.
+        let port = (0..1000)
+            .map(|step| 30_000 + ((std::process::id() + step) % 2_000) as u16)
+            .find(|port| bind(*port, &dir, &named).is_ok_and(|bound| bound.listeners.len() == 2))
+            .expect("a free port");
+        // Runs `free` between the child's fork and its exec.
+        let while_forked = |free: &mut dyn FnMut()| {
+            let (forked, mut forked_seen) = UnixStream::pair().unwrap();
+            let (mut go, go_seen) = UnixStream::pair().unwrap();
+            let mut command = std::process::Command::new("true");
+            // SAFETY: between fork and exec the closure only writes and
+            // reads its own sockets, which allocates nothing.
+            unsafe {
+                command.pre_exec(move || {
+                    (&forked).write_all(b"f")?;
+                    (&go_seen).read_exact(&mut [0])
+                });
+            }
+            let child = std::thread::spawn(move || command.status());
+            forked_seen.read_exact(&mut [0]).unwrap();
+            free();
+            let again = bind(port, &dir, &named).map(|bound| bound.listeners.len());
+            go.write_all(b"g").unwrap();
+            assert!(child.join().unwrap().unwrap().success());
+            assert_eq!(again.map_err(|error| format!("{error:#}")), Ok(2));
+        };
+
+        let mut bound = Some(bind(port, &dir, &named).unwrap());
+        while_forked(&mut || drop(bound.take()));
+
+        let hub = Hub::start(crate::paths::Paths::in_dir(&dir), "test".into(), &[]);
+        let auth = Arc::new(Auth {
+            local: true,
+            proxy: named.clone(),
+            prefix: "secret".into(),
+            machine: Mutex::default(),
+            push: None,
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let open = Arc::new(AtomicUsize::new(0));
+        let bound = bind(port, &dir, &named).unwrap();
+        let threads = bound.listeners.into_iter().map(|listener| {
+            let (hub, auth, stop, open) = (hub.clone(), auth.clone(), stop.clone(), open.clone());
+            std::thread::spawn(move || accept(&listener, &hub, &auth, &stop, &open))
+        });
+        let mut running = Some(Running {
+            port,
+            prefix: bound.prefix,
+            proxy: named.clone(),
+            threads: threads.collect(),
+            stop,
+        });
+        let mut taken = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        while open.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(ACCEPT_PAUSE);
+        }
+        while_forked(&mut || running.take().unwrap().stop());
+        taken.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        let mut answer = String::new();
+        taken.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 404"), "{answer}");
+        hub.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

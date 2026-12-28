@@ -8861,6 +8861,34 @@ fn raw(port: u16, request: &str) -> String {
     String::from_utf8_lossy(&answer).into_owned()
 }
 
+/// The head of a JSON `POST` to phone access on loopback `port`, taken by
+/// it and waiting for its body. It takes connections in order, so one made
+/// later being answered says this one was taken.
+fn held_post((port, prefix): (u16, &str), target: &str, body: &Value) -> std::net::TcpStream {
+    use std::io::Write as _;
+    let mut held = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    held.set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    write!(
+        held,
+        "POST /{prefix}{target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.to_string().len()
+    )
+    .unwrap();
+    assert_eq!(http((port, prefix), "GET", "/", None, None).0, 200);
+    held
+}
+
+/// The answer to a [`held_post`] once its `body` arrives.
+fn send_held(mut held: std::net::TcpStream, body: &Value) -> String {
+    use std::io::{Read as _, Write as _};
+    held.write_all(body.to_string().as_bytes()).unwrap();
+    let mut answer = String::new();
+    held.read_to_string(&mut answer).unwrap();
+    answer
+}
+
 /// A Server-Sent Events stream of phone access.
 struct Events(std::io::BufReader<std::net::TcpStream>);
 
@@ -12264,6 +12292,25 @@ fn the_secret_path_changes_with_who_is_let_in_and_with_nothing_else() {
         ("404".into(), "200".into())
     );
     stop(client);
+
+    // The log says each time that the address changed, never which it is,
+    // and nothing of a first one, whoever is let in.
+    let changes = || {
+        let log = std::fs::read_to_string(state.join("server.log")).unwrap();
+        for secret in [&old, &proxied, &tailscale, &after] {
+            assert!(!log.contains(secret.as_str()), "{log}");
+        }
+        let told = "phone access: its address changed with who is let in; \
+                    run `gentle-shell-server phone-url` for the new one\n";
+        log.matches(told).count()
+    };
+    assert_eq!(changes(), 3);
+    std::fs::remove_file(state.join("web-prefix")).unwrap();
+    std::fs::write(&file, behind.to_string()).unwrap();
+    let client = start();
+    serving(&client);
+    stop(client);
+    assert_eq!(changes(), 3);
 }
 
 /// The push subscriptions of `web-push.json` are of whom phone access let in
@@ -12327,7 +12374,6 @@ fn push_subscriptions_stay_with_whom_they_were_made_for() {
 #[test]
 fn a_subscription_let_in_before_the_owner_changed_is_refused_after() {
     use pi_rpc::remote::proxy::WebProxy;
-    use std::io::{Read as _, Write as _};
     let scratch = Scratch::new("webpushlate");
     let port = free_port();
     let started = scratch
@@ -12342,20 +12388,8 @@ fn a_subscription_let_in_before_the_owner_changed_is_refused_after() {
     let prefix = web_of(&client).prefix;
     let key = http((port, &prefix), "GET", "/api/push", None, None).1["key"].clone();
     let body = json!({"subscribe": {"endpoint": "https://push.invalid/send/1", "keys": {
-        "p256dh": key, "auth": "BTBZMqHH6r4Tts7J_aSIgg"}}})
-    .to_string();
-    // The head alone, given time to be let in; the body waits.
-    let mut late = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    late.set_read_timeout(Some(Duration::from_secs(20)))
-        .unwrap();
-    write!(
-        late,
-        "POST /{prefix}/api/push HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-        body.len()
-    )
-    .unwrap();
-    std::thread::sleep(Duration::from_millis(500));
+        "p256dh": key, "auth": "BTBZMqHH6r4Tts7J_aSIgg"}}});
+    let late = held_post((port, &prefix), "/api/push", &body);
     let proxy = WebProxy {
         identity_header: Some("X-Auth-Email".into()),
         owner: Some("new@example.com".into()),
@@ -12363,18 +12397,112 @@ fn a_subscription_let_in_before_the_owner_changed_is_refused_after() {
     };
     client.send(&relay::web_proxy(&proxy)).unwrap();
     assert_eq!(web_of(&client).proxy, proxy);
-    late.write_all(body.as_bytes()).unwrap();
-    let mut answer = String::new();
-    late.read_to_string(&mut answer).unwrap();
+    let answer = send_held(late, &body);
     assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
-    assert!(
-        answer.contains("phone access lets another owner in now"),
-        "{answer}"
-    );
     assert_eq!(
         std::fs::read_to_string(scratch.0.join("state/web-push.json")).unwrap(),
         "[]"
     );
+    drop(client);
+    assert!(scratch.command("stop").output().unwrap().status.success());
+}
+
+/// A command let in before the owner changed, whose body arrives after, is
+/// refused before it reaches the session's agent.
+#[test]
+fn a_command_let_in_before_the_owner_changed_does_not_run_after() {
+    use pi_rpc::remote::proxy::WebProxy;
+    let scratch = Scratch::new("webcommandlate");
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let prefix = web_of(&client).prefix;
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"].clone();
+    // The agent leaves the file `no-state` when this command reaches it.
+    let body = json!({"machine": "this", "session": session, "command": {"type": "no-state"}});
+    let late = held_post((port, &prefix), "/api/command", &body);
+    let proxy = WebProxy {
+        identity_header: Some("X-Auth-Email".into()),
+        owner: Some("new@example.com".into()),
+        ..WebProxy::default()
+    };
+    client.send(&relay::web_proxy(&proxy)).unwrap();
+    assert_eq!(web_of(&client).proxy, proxy);
+    let answer = send_held(late, &body);
+    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    assert!(
+        answer.contains("phone access stopped or changed since this request was let in"),
+        "{answer}"
+    );
+    assert!(!scratch.0.join("state/no-state").exists());
+    drop(client);
+    assert!(scratch.command("stop").output().unwrap().status.success());
+}
+
+/// A subscription let in before phone access was switched off and on, whose
+/// body arrives once another owner subscribed, leaves that owner's alone.
+#[test]
+fn a_subscription_let_in_before_a_restart_leaves_the_next_owners_alone() {
+    use pi_rpc::remote::proxy::WebProxy;
+    let scratch = Scratch::new("webpushrestart");
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let prefix = web_of(&client).prefix;
+    let key = http((port, &prefix), "GET", "/api/push", None, None).1["key"].clone();
+    let phone = |name: &str| {
+        json!({"subscribe": {"endpoint": format!("https://push.invalid/send/{name}"),
+            "keys": {"p256dh": key, "auth": "BTBZMqHH6r4Tts7J_aSIgg"}}})
+    };
+    let late = held_post((port, &prefix), "/api/push", &phone("a"));
+    client.send(&relay::web(Some(false))).unwrap();
+    assert_eq!(web_of(&client).prefix, "");
+    client.send(&relay::web(Some(true))).unwrap();
+    assert_eq!(web_of(&client).prefix, prefix);
+    let proxy = WebProxy {
+        identity_header: Some("X-Auth-Email".into()),
+        owner: Some("b@example.com".into()),
+        ..WebProxy::default()
+    };
+    client.send(&relay::web_proxy(&proxy)).unwrap();
+    let web = web_of(&client);
+    assert_eq!(web.error, None);
+    let prefix = web.prefix;
+    let body = phone("b").to_string();
+    let answer = raw(
+        port,
+        &format!(
+            "POST /{prefix}/api/push HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             X-Auth-Email: b@example.com\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let file = scratch.0.join("state/web-push.json");
+    let kept = std::fs::read_to_string(&file).unwrap();
+    assert!(kept.contains("https://push.invalid/send/b"), "{kept}");
+    let answer = send_held(late, &phone("a"));
+    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), kept);
     drop(client);
     assert!(scratch.command("stop").output().unwrap().status.success());
 }

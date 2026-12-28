@@ -138,7 +138,7 @@ impl fmt::Display for Net {
 /// Headers HTTP or this server already give a meaning, and what the names of
 /// more of them start with: the browser or the proxy sends them for that, so
 /// they can't say who is behind the proxy. Lowercase.
-const TAKEN_HEADERS: [&str; 26] = [
+const TAKEN_HEADERS: [&str; 33] = [
     "authorization",
     "cache-control",
     "connection",
@@ -158,6 +158,7 @@ const TAKEN_HEADERS: [&str; 26] = [
     "range",
     "referer",
     "set-cookie",
+    "tailscale-headers-info",
     "te",
     "trailer",
     "transfer-encoding",
@@ -165,6 +166,12 @@ const TAKEN_HEADERS: [&str; 26] = [
     "upgrade-insecure-requests",
     "user-agent",
     "via",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-port",
+    "x-forwarded-proto",
+    "x-forwarded-server",
+    "x-real-ip",
 ];
 const TAKEN_PREFIXES: [&str; 5] = ["accept", "access-control-", "content-", "if-", "sec-"];
 
@@ -480,6 +487,13 @@ mod tests {
             "Accept-Language",
             "If-Match",
             "User-Agent",
+            "X-Forwarded-For",
+            "X-Forwarded-Host",
+            "X-Forwarded-Port",
+            "X-Forwarded-Proto",
+            "X-Forwarded-Server",
+            "X-Real-Ip",
+            "Tailscale-Headers-Info",
         ] {
             let why = format!("the identity header can't be {header}: it already has a meaning");
             assert_eq!(named(header).validate(), Err(why.clone()));
@@ -490,6 +504,7 @@ mod tests {
             "X-Auth-Request-Email",
             "Cf-Access-Authenticated-User-Email",
             "X-Forwarded-User",
+            "X-Forwarded-Email",
             "Remote-User",
         ] {
             assert_eq!(named(header).validate(), Ok(()), "{header}");

@@ -694,6 +694,32 @@ mod tests {
     }
 
     #[test]
+    fn handing_over_drops_what_the_previous_owner_subscribed_and_refuses_more() {
+        let dir = std::env::temp_dir().join(format!("gss-push-over-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let phone = |n: u8| Subscription {
+            endpoint: format!("https://push.invalid/send/{n}"),
+            p256dh: vec![4u8; 65],
+            auth: vec![7u8; 16],
+        };
+        let old = Identity::default();
+        let new = Identity::from_json(&json!({"header": "x-auth-email", "owner": "b@x"})).unwrap();
+        let store = Store::of(&dir, Some(old.clone()));
+        store.add(phone(1)).unwrap();
+        // The same owner's stay.
+        store.hand_over(old.clone());
+        assert_eq!(store.list(), [phone(1)]);
+        store.hand_over(new.clone());
+        assert_eq!(store.list(), []);
+        assert_eq!(Store::of(&dir, Some(old.clone())).list(), []);
+        assert!(!store.add_from(Some(&old), phone(2)).unwrap());
+        assert!(store.add_from(Some(&new), phone(3)).unwrap());
+        assert_eq!(Store::of(&dir, Some(new)).list(), [phone(3)]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_clearing_that_cannot_be_persisted_leaves_the_store_as_it_was() {
         let dir = std::env::temp_dir().join(format!("gss-push-clear-fail-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
