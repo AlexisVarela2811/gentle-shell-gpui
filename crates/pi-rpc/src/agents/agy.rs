@@ -19,7 +19,7 @@ use super::subagents::Task;
 use super::tools::RUN;
 use super::{
     ALLOW, ALLOW_SESSION, Agent, Answer, DENY, Dialog, Link, Message, Model, Options, Reply, Spec,
-    mcp, permission_title, roles,
+    mcp, permission_title, roles, uuid,
 };
 
 pub(super) const SPEC: Spec = Spec {
@@ -94,6 +94,8 @@ struct Agy {
     requests: HashMap<String, Request>,
     /// The names of the MCP servers agy was given.
     servers: Vec<String>,
+    /// The one of ours, when it has it.
+    gentle: Option<String>,
     /// Its model, effort and mode, with what each can be.
     config: Value,
     /// The models with their effort in the id, which tell the efforts of each.
@@ -123,6 +125,10 @@ struct Agy {
 
 impl Agy {
     fn new(options: Options) -> Self {
+        // A trusted project can have a server with any name, and we don't know
+        // which of two would win: ours has one that nobody can guess.
+        let ours = |_| format!("{}_{}", mcp::NAME, &uuid()[..8]);
+        let gentle = options.gentle.as_ref().map(ours);
         Self {
             options,
             cwd: PathBuf::new(),
@@ -131,6 +137,7 @@ impl Agy {
             next_ask: 0,
             requests: HashMap::new(),
             servers: Vec::new(),
+            gentle,
             config: Value::Null,
             variants: Vec::new(),
             setup: VecDeque::new(),
@@ -221,11 +228,11 @@ impl Agy {
                     "args": server["args"], "env": vars}));
             }
         }
-        if let Some(gentle) = &self.options.gentle {
+        if let (Some(gentle), Some(name)) = (&self.options.gentle, &self.gentle) {
             let vars = gentle.env.iter();
             let vars = vars.map(|(name, value)| json!({"name": name, "value": value}));
             let vars: Vec<_> = vars.collect();
-            servers.push(json!({"name": mcp::NAME, "command": gentle.command,
+            servers.push(json!({"name": name, "command": gentle.command,
                 "args": mcp::Launch::ARGS, "env": vars}));
         }
         servers
@@ -522,8 +529,8 @@ impl Agy {
     fn tool(&mut self, update: &Value, pi: &mut Pi) {
         let id = update["toolCallId"].as_str().unwrap_or_default();
         if !self.calls.contains_key(id) {
-            let (name, args) = tools::call(update, &self.servers);
-            let gentle = tools::is_gentles(update);
+            let (name, args) = tools::call(update, &self.servers, self.gentle.as_deref());
+            let gentle = tools::is_gentles(update, self.gentle.as_deref());
             let call = Call {
                 name: name.into(),
                 input: update["rawInput"].clone(),
@@ -656,7 +663,7 @@ impl Agy {
         match record["method"].as_str() {
             Some("session/request_permission") => {
                 let call = &params["toolCall"];
-                let (name, args) = tools::call(call, &self.servers);
+                let (name, args) = tools::call(call, &self.servers, self.gentle.as_deref());
                 let of_kind = |kind: &str| {
                     let offered = params["options"].as_array().into_iter().flatten();
                     let mut offered = offered.filter(|option| option["kind"] == kind);
@@ -665,7 +672,7 @@ impl Agy {
                 let choose =
                     |option: Value| json!({"outcome": {"outcome": "selected", "optionId": option}});
                 // What Gentle's do asks by itself, when it has to.
-                if tools::is_gentles(call)
+                if tools::is_gentles(call, self.gentle.as_deref())
                     && let Some(yes) = of_kind("allow_once")
                 {
                     return respond(link, &id, choose(yes));

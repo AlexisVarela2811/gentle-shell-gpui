@@ -2,40 +2,50 @@
 
 use serde_json::{Value, json};
 
-use crate::agents::mcp;
 use crate::agents::tools::{Hunk, diff, gentle, gentle_args, text};
 
 /// The lines around a change that a diff shows, as Pi's does.
 const AROUND: usize = 4;
 
-/// The name in Gentle's server of the tool that `call` calls, when it is there.
-fn of_gentle(call: &Value) -> Option<&str> {
-    let tool = call["name"].as_str()?;
+/// The tool of Gentle's that `call` calls, if it does. `server` is the name
+/// our server has in this session, when it has one.
+fn of_gentle<'a>(call: &'a Value, server: Option<&str>) -> Option<&'a str> {
+    let (tool, server) = (call["name"].as_str()?, server?);
     let input = &call["rawInput"];
-    if tool == "call_mcp_tool" && input["ServerName"] == mcp::NAME {
-        return input["ToolName"].as_str();
-    }
-    let tool = tool.strip_prefix("mcp_")?.strip_prefix(mcp::NAME)?;
-    tool.strip_prefix('_')
+    let tool = if tool == "call_mcp_tool" {
+        input["ToolName"]
+            .as_str()
+            .filter(|_| input["ServerName"] == server)?
+    } else {
+        let tool = tool.strip_prefix("mcp_")?.strip_prefix(server)?;
+        tool.strip_prefix('_')?
+    };
+    gentle(tool).map(|_| tool)
 }
 
-pub(super) fn is_gentles(call: &Value) -> bool {
-    of_gentle(call).is_some()
+pub(super) fn is_gentles(call: &Value, server: Option<&str>) -> bool {
+    of_gentle(call, server).is_some()
 }
 
 /// Pi's name and arguments for the tool call `call`. agy names it; one we
 /// don't know goes by its kind. `servers` are the MCP servers' names, which
-/// agy puts before their tools'.
-pub(super) fn call<'a>(call: &'a Value, servers: &[String]) -> (&'a str, Value) {
+/// agy puts before their tools', and `ours` the one of Gentle's.
+pub(super) fn call<'a>(
+    call: &'a Value,
+    servers: &[String],
+    ours: Option<&str>,
+) -> (&'a str, Value) {
     let tool = call["name"].as_str().unwrap_or_default();
     let input = &call["rawInput"];
     let path = &input["Path"];
-    if let Some(name) = of_gentle(call) {
+    if let Some(name) = of_gentle(call, ours)
+        && let Some(shown) = gentle(name)
+    {
         let input = match tool {
             "call_mcp_tool" => &input["Arguments"],
             _ => input,
         };
-        return (gentle(name), gentle_args(name, input));
+        return (shown, gentle_args(name, input));
     }
     match tool {
         "read_file" => {

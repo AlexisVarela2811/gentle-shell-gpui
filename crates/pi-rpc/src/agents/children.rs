@@ -23,12 +23,17 @@ use super::mcp::{Call, Request, Server};
 use super::pi::Pi;
 use super::roles::{self, Choice, Places, Role, Runner};
 use super::subagents::Task;
-use super::tools::text;
+use super::tools::{CANCEL_AGENT, RUN_AGENT, WAIT_AGENT, text};
 use super::{Options, agy, claude, trust, uuid};
 use crate::remote::write_private;
 use crate::{Incoming, LaunchSpec, PiProcess, StderrTail, UiAnswer, UiMethod, UiRequest};
 
 const AT_ONCE: usize = 4;
+/// The extension that asks the user in a Gentle Shell.
+const ASKS: &str = include_str!("asks.mjs");
+/// How long the last words of an agent that ended have to come: something it
+/// left running can keep its stderr open.
+const LAST_WORDS: Duration = Duration::from_millis(500);
 /// How long an agent has to end once told to: longer than it gives its own.
 const TO_END: Duration = Duration::from_secs(3);
 
@@ -73,7 +78,9 @@ pub(super) enum Event {
     },
 }
 
-/// The turn to write in the folder.
+/// The turn to write in the folder. The system gives it to the next one when
+/// we end: when we are killed, that is up to a moment before our agent, which
+/// notices by itself, so for about a second there can be two that write.
 enum Turn {
     None,
     Asked,
@@ -99,6 +106,9 @@ struct Child {
     turn: Turn,
     /// From its start until it has ended.
     process: Option<Arc<PiProcess>>,
+    /// Once it has ended, until when its last words can come. It never starts
+    /// again: what it did can't be done twice.
+    ended: Option<Instant>,
     outcome: Option<Outcome>,
     waiters: Vec<Waiter>,
     /// The questions it waits for: the dialog here, and the one there with
@@ -112,6 +122,28 @@ struct Child {
     /// Whether its last message was an answer, and not a step cut short.
     answered: bool,
     stderr: StderrTail,
+}
+
+impl Child {
+    /// What it is started with: its role's instructions, and what asks the
+    /// user in a Gentle Shell.
+    fn files(&self) -> [(String, &str); 2] {
+        let id = &self.id;
+        [
+            (format!("{id}.md"), &self.role.prompt),
+            (format!("{id}.mjs"), ASKS),
+        ]
+    }
+
+    fn remove_files(&self, folder: &Path) {
+        for (name, _) in self.files() {
+            let _ = std::fs::remove_file(roles_in(folder).join(name));
+        }
+    }
+}
+
+fn roles_in(folder: &Path) -> PathBuf {
+    folder.join("roles")
 }
 
 pub(super) struct Children {
@@ -143,9 +175,9 @@ impl Children {
             Request::Call { call, tool, args } => {
                 let now = Instant::now();
                 match &*tool {
-                    "run_agent" => self.run(call, &args, now, pi, server),
-                    "wait_agent" => self.wait_for(call, &args, now, server),
-                    "cancel_agent" => self.cancel_asked(&call, &args, pi, server),
+                    RUN_AGENT => self.run(call, &args, now, pi, server),
+                    WAIT_AGENT => self.wait_for(call, &args, now, server),
+                    CANCEL_AGENT => self.cancel_asked(&call, &args, pi, server),
                     _ => server.no_such_tool(&call, &tool),
                 }
             }
@@ -165,7 +197,7 @@ impl Children {
         let id = json!({"type": "object", "properties": {"id": {"type": "string",
             "description": "The id run_agent gave."}}, "required": ["id"]});
         json!([
-            {"name": "run_agent",
+            {"name": RUN_AGENT,
                 "description": format!("Gives a task to another agent, which can be of another \
                     provider, and works in this same folder. It knows nothing of this \
                     conversation: the task must say everything it needs. Answers with its result \
@@ -179,12 +211,12 @@ impl Children {
                         Shell's providers. The role's own when not given."},
                     "model": {"type": "string", "description": "The provider's id of the model."}},
                     "required": ["role", "task"]}},
-            {"name": "wait_agent",
+            {"name": WAIT_AGENT,
                 "description": "Waits for an agent of run_agent and gives its result. When it takes \
                     long it says so: call it again to go on waiting.",
                 "annotations": {"readOnlyHint": true},
                 "inputSchema": id},
-            {"name": "cancel_agent",
+            {"name": CANCEL_AGENT,
                 "description": "Stops an agent of run_agent.",
                 "inputSchema": id},
         ])
@@ -201,6 +233,9 @@ impl Children {
         }
     }
 
+    /// `run_agent`. The agent takes the session's permission mode as it starts,
+    /// and keeps it: lowering the session's later doesn't lower that of the
+    /// ones at work.
     fn run(&mut self, call: Call, args: &Value, now: Instant, pi: &mut Pi, server: &mut Server) {
         let given = |key: &str| {
             let value = args[key].as_str().map(str::trim);
@@ -231,6 +266,7 @@ impl Children {
             task,
             turn: Turn::None,
             process: None,
+            ended: None,
             outcome: None,
             waiters: vec![Waiter {
                 call,
@@ -325,7 +361,7 @@ impl Children {
             None => {
                 let doing = if let Some((_, asked)) = child.dialogs.values().next() {
                     format!("hasn't finished: it waits for the user to answer {asked:?}")
-                } else if child.process.is_some() {
+                } else if child.process.is_some() || child.ended.is_some() {
                     "is still running".into()
                 } else if self.at_work() >= AT_ONCE {
                     format!("hasn't started: {AT_ONCE} agents work already, and it waits its turn")
@@ -353,7 +389,7 @@ impl Children {
     fn start_next(&mut self, pi: &mut Pi, server: &mut Server) {
         for at in 0..self.list.len() {
             let child = &self.list[at];
-            if child.process.is_some() || child.outcome.is_some() {
+            if child.process.is_some() || child.ended.is_some() || child.outcome.is_some() {
                 continue;
             }
             match child.turn {
@@ -397,12 +433,13 @@ impl Children {
 
     fn start(&mut self, at: usize, pi: &mut Pi) -> Result<()> {
         let child = &self.list[at];
-        let prompt = self.prompt_file(&child.id);
-        if let (Some(dir), Some(name)) = (prompt.parent(), prompt.file_name()) {
-            write_private(dir, &name.to_string_lossy(), child.role.prompt.as_bytes())
-                .with_context(|| format!("Couldn't write {}", prompt.display()))?;
+        let dir = roles_in(&self.folder());
+        for (name, text) in child.files() {
+            write_private(&dir, &name, text.as_bytes())
+                .with_context(|| format!("Couldn't write {}", dir.join(&name).display()))?;
         }
-        let spec = self.spec(&child.role, &prompt, &pi.mode)?;
+        let [prompt, asks] = child.files().map(|(name, _)| dir.join(name));
+        let spec = self.spec(&child.role, &prompt, &asks, &pi.mode)?;
         let (process, said) = PiProcess::spawn(&spec)?;
         let (id, input) = (child.id.clone(), self.input.clone());
         std::thread::spawn(move || {
@@ -441,12 +478,9 @@ impl Children {
         self.sessions.with_file_name("child-sessions")
     }
 
-    fn prompt_file(&self, id: &str) -> PathBuf {
-        self.folder().join("roles").join(format!("{id}.md"))
-    }
-
     /// How to start `role` when the session's permission mode is `mode`.
-    fn spec(&self, role: &Role, prompt: &Path, mode: &str) -> Result<LaunchSpec> {
+    /// `prompt` and `asks` are its files.
+    fn spec(&self, role: &Role, prompt: &Path, asks: &Path, mode: &str) -> Result<LaunchSpec> {
         let mode = starting_mode(role, mode);
         let path = |path: &Path| path.to_string_lossy().into_owned();
         let sessions = path(&self.folder());
@@ -456,6 +490,10 @@ impl Children {
             spec.args.extend(["--session-dir".into(), sessions]);
             spec.args.extend(["--append-system-prompt".into(), prompt]);
             spec.args.extend(gentle_shell_args(role));
+            if mode != "super-yolo" {
+                // Gentle Shell ends when an extension given to it doesn't load.
+                spec.args.extend(["--extension".into(), path(asks)]);
+            }
             let yes = |yes: bool| if yes { "1" } else { "0" };
             for (name, value) in [
                 // Its own agents and dialogs of its own are for a session of
@@ -464,6 +502,7 @@ impl Children {
                 ("GENTLE_SHELL_INTERACTIVE_HOST", "0"),
                 // Its questions reach the user, through us.
                 ("GENTLE_PI_PATH_CONSENT_PARENT_ASKS", "1"),
+                ("GENTLE_SHELL_CHILD_MODE", mode),
                 // The only mode it takes from who starts it.
                 ("GENTLE_PI_PARENT_SUPER_YOLO", yes(mode == "super-yolo")),
             ] {
@@ -533,14 +572,7 @@ impl Children {
             Event::Refused { error, .. } => {
                 self.finish(at, Outcome::Failed(error), pi, server);
             }
-            Event::Closed { .. } => {
-                let lines = self.list[at].stderr.lines();
-                let why = match lines.is_empty() {
-                    true => "it ended without an answer, and didn't say why".into(),
-                    false => lines.join("\n"),
-                };
-                self.finish(at, Outcome::Failed(why), pi, server);
-            }
+            Event::Closed { .. } => self.died(at, pi, server),
             // One that is over leaves the folder here.
             Event::Folder { .. } if self.list[at].outcome.is_some() => {}
             Event::Folder { lock: Ok(lock), .. } => self.list[at].turn = Turn::Held(lock),
@@ -554,14 +586,25 @@ impl Children {
         self.start_next(pi, server);
     }
 
+    /// It ended, and what it said last is why.
+    fn died(&mut self, at: usize, pi: &mut Pi, server: &mut Server) {
+        let lines = self.list[at].stderr.lines();
+        let why = match lines.is_empty() {
+            true => "it ended without an answer, and didn't say why".into(),
+            false => lines.join("\n"),
+        };
+        self.finish(at, Outcome::Failed(why), pi, server);
+    }
+
     fn said(&mut self, at: usize, said: Incoming, pi: &mut Pi, server: &mut Server) {
         let child = &mut self.list[at];
         match said {
             Incoming::Stderr(line) => child.stderr.push(&line),
             Incoming::Exited(_) => {
                 child.process = None;
+                child.ended = Some(Instant::now() + LAST_WORDS);
                 child.turn = Turn::None;
-                let _ = std::fs::remove_file(self.prompt_file(&self.list[at].id));
+                self.list[at].remove_files(&self.folder());
             }
             _ if child.outcome.is_some() => {}
             Incoming::Ui(request) => self.asks(at, request, pi),
@@ -723,15 +766,22 @@ impl Children {
 
     // ── Time ─────────────────────────────────────────────────────────────
 
-    /// When the next call has waited enough.
+    /// When the next call, or an agent that ended, has waited enough.
     pub fn deadline(&self) -> Option<Instant> {
-        let waiters = self.list.iter().flat_map(|child| &child.waiters);
-        waiters.map(|waiter| waiter.until).min()
+        let open = self.list.iter().filter(|child| child.outcome.is_none());
+        let waits = open.flat_map(|child| {
+            let waiters = child.waiters.iter().map(|waiter| waiter.until);
+            waiters.chain(child.ended)
+        });
+        waits.min()
     }
 
     /// Answers the calls that waited enough that their agent isn't done.
-    pub fn answer_waiting(&mut self, now: Instant, server: &mut Server) {
+    pub fn answer_waiting(&mut self, now: Instant, pi: &mut Pi, server: &mut Server) {
         for at in 0..self.list.len() {
+            if self.list[at].ended.is_some_and(|until| until <= now) {
+                self.died(at, pi, server);
+            }
             let (said, failed) = self.tell(at);
             let due = |waiter: &mut Waiter| waiter.until <= now;
             for waiter in self.list[at].waiters.extract_if(.., due) {
@@ -852,7 +902,7 @@ impl Children {
 impl Drop for Children {
     fn drop(&mut self) {
         for child in &self.list {
-            let _ = std::fs::remove_file(self.prompt_file(&child.id));
+            child.remove_files(&self.folder());
         }
     }
 }
@@ -868,6 +918,9 @@ fn starting_mode<'a>(role: &Role, mode: &'a str) -> &'a str {
     match mode {
         // It has none: the nearest that still asks.
         "super-yolo" if is_agy => "yolo",
+        // Its control doesn't work in one that another program started, so the
+        // extension asks for all but the changes in the folder.
+        "auto" if matches!(role.runner, Runner::GentleShell) => "yolo",
         // It would run commands without asking us, who refuse them.
         "auto" if is_agy && !role.runs_commands() => "yolo",
         mode => mode,

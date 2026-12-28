@@ -6,21 +6,29 @@ use serde_json::{Value, json};
 /// the hub and the phone know a subagent's start by.
 pub(super) const RUN: &str = "subagent_run";
 
-/// The name one of Gentle's own tools shows under.
-pub(super) fn gentle(tool: &str) -> &str {
-    match tool {
-        "run_agent" => RUN,
-        "wait_agent" => "subagent_result",
-        "cancel_agent" => "subagent_cancel",
-        _ => tool,
-    }
+pub(super) const RUN_AGENT: &str = "run_agent";
+pub(super) const WAIT_AGENT: &str = "wait_agent";
+pub(super) const CANCEL_AGENT: &str = "cancel_agent";
+
+/// Gentle's own tools, each with the name it shows under. These are the only
+/// ones that need no permission.
+const GENTLE: [(&str, &str); 3] = [
+    (RUN_AGENT, RUN),
+    (WAIT_AGENT, "subagent_result"),
+    (CANCEL_AGENT, "subagent_cancel"),
+];
+
+/// The name `tool` of Gentle's server shows under, when it is one of its own.
+pub(super) fn gentle(tool: &str) -> Option<&'static str> {
+    let known = GENTLE.iter().find(|(name, _)| *name == tool);
+    known.map(|(_, shown)| *shown)
 }
 
 /// The arguments of one of them as Gentle Shell's.
 pub(super) fn gentle_args(tool: &str, input: &Value) -> Value {
     match tool {
-        "run_agent" => json!({"agent": input["role"], "prompt": input["task"]}),
-        "wait_agent" | "cancel_agent" => json!({"task_id": input["id"]}),
+        RUN_AGENT => json!({"agent": input["role"], "prompt": input["task"]}),
+        WAIT_AGENT | CANCEL_AGENT => json!({"task_id": input["id"]}),
         _ => input.clone(),
     }
 }

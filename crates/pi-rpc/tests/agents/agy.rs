@@ -21,6 +21,10 @@ pub fn play(dir: &Path) {
             "initialize" => json!({"protocolVersion": 1, "agentInfo": {"version": "1.5.17"}}),
             "session/new" | "session/resume" => {
                 more = Some(commands());
+                let servers = params["mcpServers"].as_array();
+                if let Some(name) = servers.and_then(|all| all.last()?["name"].as_str()) {
+                    let _ = stand_in::GENTLE.set(name.into());
+                }
                 let variants = ["gemini-big-low", "gemini-big-high", "gemini-big-xhigh"];
                 let variants = variants.into_iter().chain(["claude-small-low", "solo"]);
                 let variants: Vec<_> = variants.map(|id| json!({"modelId": id})).collect();
@@ -241,7 +245,6 @@ fn agy_starts_contained_and_hears_who_we_are() {
             "args": ["mcp"], "env": [{"name": "A", "value": "b"}]}]})
         ]
     );
-    assert_eq!(gentle["name"], "gentle");
     assert_eq!(gentle["args"], json!(["agent-rpc", "mcp"]));
     assert!(folder.sent("session/set_config_option").is_empty());
 }

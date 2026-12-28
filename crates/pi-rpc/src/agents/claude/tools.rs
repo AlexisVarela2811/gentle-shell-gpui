@@ -8,9 +8,13 @@ use crate::agents::tools::{Hunk, diff, gentle, gentle_args, text};
 /// The name in Gentle's server of claude's tool `tool`, when it is there.
 fn of_gentle(tool: &str) -> Option<&str> {
     let tool = tool.strip_prefix("mcp__")?.strip_prefix(mcp::NAME)?;
-    tool.strip_prefix("__")
+    let tool = tool.strip_prefix("__")?;
+    gentle(tool).map(|_| tool)
 }
 
+/// Whether `tool` is one of Gentle's. Only true of a session that has our
+/// server, where no other can take its name: `--strict-mcp-config` leaves out
+/// the project's.
 pub(super) fn is_gentles(tool: &str) -> bool {
     of_gentle(tool).is_some()
 }
@@ -41,8 +45,8 @@ pub(super) fn built_in(tools: &[String]) -> String {
 
 /// Pi's name for claude's tool `name`; an MCP tool loses its server's prefix.
 pub(super) fn name(name: &str) -> &str {
-    if let Some(tool) = of_gentle(name) {
-        return gentle(tool);
+    if let Some(shown) = of_gentle(name).and_then(gentle) {
+        return shown;
     }
     match name {
         "Bash" => "bash",

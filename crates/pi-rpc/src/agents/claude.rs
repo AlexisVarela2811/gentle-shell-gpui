@@ -242,7 +242,7 @@ impl Claude {
             return;
         }
         let name = tools::name(tool);
-        if tools::is_gentles(tool) {
+        if self.options.gentle.is_some() && tools::is_gentles(tool) {
             // What it does asks by itself, when it has to.
             allow(link, id, &input, &[]);
             return;
@@ -449,7 +449,7 @@ impl Claude {
             self.close_unstreamed(pi);
             let result = &record["tool_use_result"];
             let content = tools::content(&call.tool, &block["content"], result);
-            let details = if tools::is_gentles(&call.tool) {
+            let details = if self.options.gentle.is_some() && tools::is_gentles(&call.tool) {
                 let args = tools::args(&call.tool, &call.input);
                 let task = pi.subagents.of_call(tools::name(&call.tool), &args);
                 task.map_or(json!({}), |task| task.details())
@@ -659,8 +659,8 @@ impl Agent for Claude {
             }
         }
         if options.role_prompt.is_some() {
-            // It is the only agent there: it starts no other.
-            command.args(["--disallowedTools", "Agent,Task"]);
+            // It starts no other agent.
+            command.args(["--disallowedTools", "Agent,Task,Workflow"]);
         }
         if let Some(tools) = &options.role_tools {
             command.args(["--tools", &tools::built_in(tools)]);

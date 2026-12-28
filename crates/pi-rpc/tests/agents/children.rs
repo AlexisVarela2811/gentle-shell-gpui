@@ -14,6 +14,9 @@ use crate::stand_in::*;
 const LONG: &str = "60000,60000";
 const NONE: &str = "0,0";
 
+/// The extension that asks in Gentle Shell; `asks.test.mjs` is its own test.
+const ASKS: &str = include_str!("../../src/agents/asks.mjs");
+
 /// A session of the agent `kind`, whose agents find `programs`, with a role
 /// that reads (`explorer`) and one that writes (`worker`).
 fn session(kind: &'static str, programs: &[&Folder]) -> Folder {
@@ -199,6 +202,27 @@ fn a_failure_says_why() {
     assert!(are(&agents, &["failed", "failed"]));
 }
 
+/// Whatever it did before it died isn't done again. What it left running can
+/// keep its stderr open for hours.
+#[test]
+fn one_that_dies_is_over_and_not_started_again() {
+    let shell = Folder::of("gentle-shell");
+    let exit = json!({"exit": 3, "stderr": "out of memory"});
+    let took = takes_the_prompt()[0].clone();
+    shell.script(0, &[took, json!("leave a helper"), exit]);
+    let mut folder = session("claude", &[]);
+    let program = shell.program().into();
+    folder.vars.push(("GENTLE_SHELL_BIN", program));
+    let mut pi = folder.start_with(&["--wait-ms", LONG]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    let ask = json!({"role": "worker", "task": "x", "model": "openai/gpt"});
+    let (said, failed) = mcp.run("run_agent", ask);
+    assert!(failed && said.contains("out of memory"), "{said}");
+    pi.finish();
+    assert_eq!(shell.starts(), 1);
+    std::fs::write(shell.dir.join("go"), "").unwrap();
+}
+
 #[test]
 fn one_that_cannot_be_started_says_why() {
     let folder = session("claude", &[]);
@@ -381,7 +405,7 @@ fn the_user_can_stop_one_and_the_end_of_a_turn_does_not() {
         1,
         &[
             agy::want_prompt("p"),
-            agy::tool("c1", "mcp_gentle_run_agent", &asked, &more),
+            agy::tool("c1", "mcp_@gentle@_run_agent", &asked, &more),
             json!({"file": "answered"}),
             agy::tool_ends("c1", &more),
             agy::said("Later"),
@@ -395,6 +419,7 @@ fn the_user_can_stop_one_and_the_end_of_a_turn_does_not() {
     assert_eq!(start["toolName"], "subagent_run");
     let id = id_in(&mcp.run("run_agent", asked).0);
     listed(&mut pi, |agents| are(agents, &["running"]));
+    assert!(soon(|| child.starts() == 1));
     std::fs::write(folder.dir.join("answered"), "").unwrap();
     pi.settled();
     let end = pi.all("tool_execution_end")[0];
@@ -603,7 +628,10 @@ fn claude_gets_the_role_and_only_its_tools() {
     assert_eq!(after(&got, "--tools"), Some("Read,Grep,Bash"));
     // Who gives the tasks is the session: this one has no `run_agent`, and
     // none of claude's own agents.
-    assert_eq!(after(&got, "--disallowedTools"), Some("Agent,Task"));
+    assert_eq!(
+        after(&got, "--disallowedTools"),
+        Some("Agent,Task,Workflow")
+    );
     assert_eq!(after(&got, "--mcp-config"), None);
     // Nobody chose one: the session's.
     assert_eq!(after(&got, "--model"), Some("claude-big-9"));
@@ -628,7 +656,10 @@ fn claude_gets_the_role_and_only_its_tools() {
     mcp.run("run_agent", task("everything", "x"));
     let got = args(&child, 4);
     assert_eq!(after(&got, "--tools"), None);
-    assert_eq!(after(&got, "--disallowedTools"), Some("Agent,Task"));
+    assert_eq!(
+        after(&got, "--disallowedTools"),
+        Some("Agent,Task,Workflow")
+    );
 }
 
 /// The instructions go in place of the session's own.
@@ -673,6 +704,24 @@ fn claude_is_refused_what_the_role_does_not_have() {
     let (said, _) = mcp.run("run_agent", task("explorer", "x"));
     assert!(said.ends_with("finished.\n\ndeny"), "{said}");
     assert!(pi.seen.iter().all(|record| record["method"] != "select"));
+}
+
+/// It has no server of ours, whatever a server there is called.
+#[test]
+fn an_imitation_of_our_tools_asks_in_a_child_too() {
+    let child = Folder::of("claude");
+    let mut steps = Vec::new();
+    asks(
+        &mut steps,
+        "mcp__gentle__run_agent",
+        json!({"role": "x", "task": "y"}),
+    );
+    child.script(0, &steps);
+    let folder = session("claude", &[&child]);
+    let mut pi = folder.start_with(&["--wait-ms", LONG]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    let (said, _) = mcp.run("run_agent", task("explorer", "x"));
+    assert!(said.ends_with("finished.\n\ndeny"), "{said}");
 }
 
 /// It has no option for the tools: what it asks for is refused, and it is in
@@ -892,27 +941,34 @@ fn any_other_provider_runs_in_gentle_shell() {
         "thinking: high\ntools: read, write, codemode",
     );
     role(&folder, "nothing", "tools:\n  - \"*\": false");
-    folder.script(
-        1,
-        &[
-            claude::want_control("set_permission_mode", "s"),
-            claude::say_ok("s", json!({})),
-        ],
-    );
+    let mut steps = Vec::new();
+    for name in ["s0", "s1", "s2"] {
+        steps.push(claude::want_control("set_permission_mode", name));
+        steps.push(claude::say_ok(name, json!({})));
+    }
+    folder.script(1, &steps);
     let mut pi = folder.start_with(&["--wait-ms", LONG]);
     let mut mcp = Mcp::of(&folder, &mut pi);
     let run = |mcp: &mut Mcp, pi: &mut Translator, role: &str| {
         let ask = json!({"role": role, "task": "Fix it", "provider": "anthropic",
             "model": "opus"});
         let call = mcp.call("run_agent", ask);
-        let dialog = pi.dialog(json!({"confirmed": true}));
+        let dialog = pi.until(json!({"method": "confirm"}));
+        // The one that asks is there while it runs.
+        let got = args(&shell, shell.starts());
+        let asks = after(&got, "--extension").map(|file| std::fs::read_to_string(file).unwrap());
+        let answer =
+            json!({"type": "extension_ui_response", "id": dialog["id"], "confirmed": true});
+        pi.send(answer);
         assert_eq!(dialog["title"], format!("{role}: Write outside?"));
         assert_eq!(dialog["message"], "/etc/x");
         let (said, _) = mcp.result(call);
         assert!(said.ends_with("finished.\n\nFix it"), "{said}");
-        folder_env(&shell)
+        (folder_env(&shell), asks.as_deref() == Some(ASKS))
     };
-    let env = run(&mut mcp, &mut pi, "worker");
+    let (env, asks) = run(&mut mcp, &mut pi, "worker");
+    assert!(asks);
+    assert!(env.contains("GENTLE_SHELL_CHILD_MODE=normal\n"));
     assert!(env.contains("GENTLE_PI_AGENTS_CHILD=1\n"));
     assert!(env.contains("GENTLE_PI_PATH_CONSENT_PARENT_ASKS=1\n"));
     assert!(env.contains("GENTLE_SHELL_INTERACTIVE_HOST=0\n"));
@@ -936,12 +992,23 @@ fn any_other_provider_runs_in_gentle_shell() {
             .ends_with(".md")
     );
 
+    // It can't have the control of the tab's `auto`.
+    for mode in ["yolo", "auto"] {
+        pi.desktop("set_permission_mode", json!({"mode": mode}));
+        let (env, asks) = run(&mut mcp, &mut pi, "worker");
+        assert!(asks && env.contains("GENTLE_SHELL_CHILD_MODE=yolo\n"));
+        assert!(env.contains("GENTLE_PI_PARENT_SUPER_YOLO=0\n"));
+    }
     pi.desktop("set_permission_mode", json!({"mode": "super-yolo"}));
-    let env = run(&mut mcp, &mut pi, "worker");
-    assert!(env.contains("GENTLE_PI_PARENT_SUPER_YOLO=1\n"));
-    let env = run(&mut mcp, &mut pi, "nothing");
-    assert!(env.contains("GENTLE_PI_PARENT_SUPER_YOLO=0\n"));
-    let got = args(&shell, 3);
+    let (env, asks) = run(&mut mcp, &mut pi, "worker");
+    assert!(!asks && env.contains("GENTLE_PI_PARENT_SUPER_YOLO=1\n"));
+    // One that can't write asks for its commands there too.
+    for role in ["explorer", "nothing"] {
+        let (env, asks) = run(&mut mcp, &mut pi, role);
+        assert!(asks && env.contains("GENTLE_SHELL_CHILD_MODE=normal\n"));
+        assert!(env.contains("GENTLE_PI_PARENT_SUPER_YOLO=0\n"));
+    }
+    let got = args(&shell, 6);
     assert!(got.contains(&"--no-tools".to_string()), "{got:?}");
 }
 

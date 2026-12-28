@@ -313,7 +313,7 @@ impl Host {
                 Ok(input) => input,
                 Err(RecvTimeoutError::Timeout) => {
                     if let Some(Gentle { server, children }) = &mut self.gentle {
-                        children.answer_waiting(Instant::now(), server);
+                        children.answer_waiting(Instant::now(), &mut self.pi, server);
                     }
                     continue;
                 }

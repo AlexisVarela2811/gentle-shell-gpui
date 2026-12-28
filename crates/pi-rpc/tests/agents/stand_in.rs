@@ -47,6 +47,13 @@ extern "C" fn before_main() {
         Some("gentle-shell") => |dir: &Path| play(dir, |_| None),
         _ => return,
     };
+    if args == ["helper"] {
+        let dir = program.parent().unwrap();
+        while dir.exists() && !dir.join("go").exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::process::exit(0);
+    }
     if args == ["--version"] {
         println!("9.9.9");
         std::process::exit(0);
@@ -101,7 +108,7 @@ fn running(dir: &Path, start: usize) -> PathBuf {
 /// Plays `script-N.json`, N counting the starts. A step is `{"want": part,
 /// "as": name}` (wait for a line that has `part`), `{"say": record}` (with
 /// `$name/pointer` filled in from what was wanted), `{"file": name}` (wait
-/// until the test makes it), or `{"exit": code}`. What
+/// until the test makes it), `"leave a helper"`, or `{"exit": code}`. What
 /// `usual_answer` answers is answered by itself unless the script opens with
 /// `"by hand"`. Then it reads until its input ends.
 pub fn play(dir: &Path, mut usual_answer: impl FnMut(&Value) -> Option<Vec<Value>>) {
@@ -148,6 +155,13 @@ pub fn play(dir: &Path, mut usual_answer: impl FnMut(&Value) -> Option<Vec<Value
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
+        } else if step == "leave a helper" {
+            // With our stderr, until the test makes `go`.
+            let program = std::env::current_exe().unwrap();
+            let mut helper = Command::new(program);
+            helper.arg("helper").stdin(Stdio::null());
+            #[expect(clippy::zombie_processes, reason = "it is left on purpose")]
+            helper.stdout(Stdio::null()).spawn().unwrap();
         } else if let Some(code) = step["exit"].as_i64() {
             eprintln!("{}", step["stderr"].as_str().unwrap_or_default());
             std::process::exit(code as i32);
@@ -156,7 +170,13 @@ pub fn play(dir: &Path, mut usual_answer: impl FnMut(&Value) -> Option<Vec<Value
     while next().is_some() {}
 }
 
+/// The name agy got for the server of Gentle's tools, which is another every
+/// time: a script says it as `@gentle@`.
+pub static GENTLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 fn say(record: &Value) {
+    let record = record.to_string();
+    let record = record.replace("@gentle@", GENTLE.get().map_or("gentle", |name| name));
     let mut out = std::io::stdout().lock();
     writeln!(out, "{record}").unwrap();
     out.flush().unwrap();

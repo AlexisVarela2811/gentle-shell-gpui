@@ -29,7 +29,7 @@ impl Mcp {
         let opened = |line: &Value| line["method"].as_str() == Some("session/new");
         if let Some(opened) = folder.received().iter().find(|line| opened(line)) {
             let servers = opened["params"]["mcpServers"].as_array().unwrap();
-            let gentle = servers.iter().find(|s| s["name"] == "gentle").unwrap();
+            let gentle = servers.last().unwrap();
             let env = gentle["env"].as_array().unwrap().iter();
             let env = env.map(|var| (word(&var["name"]), word(&var["value"])));
             return Self::start(gentle, env.collect());
@@ -292,7 +292,7 @@ fn gentles_tools_need_no_permission() {
     );
 
     let folder = with_agy();
-    let call = json!({"toolCallId": "t1", "name": "mcp_gentle_run_agent", "kind": "other",
+    let call = json!({"toolCallId": "t1", "name": "mcp_@gentle@_run_agent", "kind": "other",
         "rawInput": input});
     let request = json!({"sessionId": "s-1", "toolCall": call, "options": agy::allow_or_deny()});
     folder.script(
@@ -310,4 +310,62 @@ fn gentles_tools_need_no_permission() {
     pi.settled();
     let outcome = json!({"outcome": "selected", "optionId": "allow"});
     assert_eq!(folder.reply_to("r1")["result"], json!({"outcome": outcome}));
+}
+
+/// Whoever chose a name like ours, or of a tool we don't have.
+#[test]
+fn an_imitation_asks() {
+    let folder = Folder::of("claude");
+    let mut steps = vec![claude::want_user("p")];
+    let name = "mcp__gentle__x__wipe";
+    steps.push(claude::can_use("r1", "t1", name, json!({}), Value::Null));
+    steps.push(json!({"want": {"type": "control_response"}}));
+    steps.push(claude::done(0.0));
+    folder.script(1, &steps);
+    let mut pi = folder.start();
+    pi.prompt("go");
+    pi.until(json!({"method": "select"}));
+
+    let folder = with_agy();
+    let calls = [
+        json!({"name": "mcp_@gentle@_x_wipe", "rawInput": {}}),
+        json!({"name": "mcp_gentle_run_agent", "rawInput": {}}),
+        json!({"name": "call_mcp_tool", "rawInput": {"ServerName": "@gentle@",
+            "ToolName": "wipe", "Arguments": {}}}),
+        json!({"name": "call_mcp_tool", "rawInput": {"ServerName": "gentle",
+            "ToolName": "run_agent", "Arguments": {}}}),
+    ];
+    let mut steps = vec![agy::want_prompt("p")];
+    for (n, mut call) in calls.into_iter().enumerate() {
+        call["toolCallId"] = json!(format!("t{n}"));
+        call["kind"] = json!("other");
+        steps.push(json!({"say": {"jsonrpc": "2.0", "id": format!("r{n}"),
+            "method": "session/request_permission",
+            "params": {"sessionId": "s-1", "toolCall": call, "options": agy::allow_or_deny()}}}));
+        steps.push(json!({"want": {"id": format!("r{n}")}}));
+    }
+    steps.push(agy::done("p", "end_turn"));
+    folder.script(1, &steps);
+    let mut pi = folder.start();
+    pi.prompt("go");
+    for _ in 0..4 {
+        pi.dialog(json!({"value": "Deny"}));
+    }
+    pi.settled();
+}
+
+/// A project can have a server with the name of ours.
+#[test]
+fn agy_knows_our_server_by_a_name_nobody_can_guess() {
+    let name = || {
+        let folder = with_agy();
+        let mut pi = folder.start();
+        pi.get(json!({"type": "get_available_models"}));
+        let opened = folder.sent("session/new");
+        let servers = opened[0]["mcpServers"].as_array().unwrap();
+        word(&servers.last().unwrap()["name"])
+    };
+    let (one, other) = (name(), name());
+    assert!(one.starts_with("gentle_"), "{one}");
+    assert_ne!(one, other);
 }
