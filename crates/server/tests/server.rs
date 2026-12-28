@@ -15431,6 +15431,34 @@ fn a_claude_session_stays_claude_through_restart_sleep_and_a_new_server() {
     );
 }
 
+/// An update puts another program in the running server's place, as
+/// `install.sh` does: the agents it opens from then on run that one.
+#[test]
+fn an_agent_opens_after_the_servers_program_was_replaced() {
+    let scratch = Scratch::new("agent-new");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let program = std::fs::canonicalize(&scratch.0).unwrap().join("server");
+    std::fs::copy(SERVER, &program).unwrap();
+    let usual = scratch.command("stdio");
+    let mut command = Command::new(&program);
+    command.arg("stdio");
+    for (key, value) in usual.get_envs() {
+        match value {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
+    }
+    command.env_remove("GENTLE_SHELL_SERVER_TEST_TRANSLATOR");
+    let (client, _) = Scratch::greet(command);
+    std::fs::rename(scratch.0.join("translator"), &program).unwrap();
+    let session = open_agent(&client, &project, "claude");
+    attach_for_sweep(&client, &session);
+    assert_eq!(
+        agents_started(&scratch),
+        [translator_args(&scratch, "claude", "")]
+    );
+}
+
 #[test]
 #[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
 fn a_restart_changes_the_agent_only_when_it_says_so() {

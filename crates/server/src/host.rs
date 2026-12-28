@@ -199,7 +199,17 @@ fn translator() -> Result<PathBuf> {
     if let Some(program) = std::env::var_os("GENTLE_SHELL_SERVER_TEST_TRANSLATOR") {
         return Ok(program.into());
     }
-    std::env::current_exe().context("could not find this server's own program")
+    let program = std::env::current_exe().context("could not find this server's own program")?;
+    // Once an update replaced it, Linux says `<path> (deleted)`: the new one
+    // is in that path.
+    #[cfg(target_os = "linux")]
+    if !program.exists() {
+        use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+        if let Some(path) = program.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+            return Ok(std::ffi::OsString::from_vec(path.to_vec()).into());
+        }
+    }
+    Ok(program)
 }
 
 /// The seconds saved in `file` of the state folder, or `default`.
