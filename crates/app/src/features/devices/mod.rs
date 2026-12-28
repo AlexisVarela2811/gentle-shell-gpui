@@ -159,6 +159,14 @@ impl Hub {
         self.last_error.as_deref()
     }
 
+    /// The running hub boots Android devices without the picture camera,
+    /// because the SDK's emulator is older than 36.
+    pub fn camera_off(&self) -> bool {
+        self.process
+            .as_ref()
+            .is_some_and(hub::HubProcess::camera_off)
+    }
+
     pub fn is_booting(&self, device: &Device) -> bool {
         self.booting.contains(&device.key())
     }

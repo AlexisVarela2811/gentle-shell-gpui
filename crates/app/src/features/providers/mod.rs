@@ -72,7 +72,7 @@ pub struct ProvidersView {
     focus: FocusHandle,
     /// Where the folder's agents run, when not on this computer: they sign in
     /// there (`/login` in a terminal), not with this computer's helper.
-    remote: Option<(PathBuf, String)>,
+    remote: Option<(PathBuf, Backend)>,
     /// The other machine it signs in on, when the tab follows one of its
     /// sessions; with why it can't, when its server is from before that or
     /// it isn't connected.
@@ -86,6 +86,17 @@ impl EventEmitter<ProvidersEvent> for ProvidersView {}
 impl ProvidersView {
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let backend = crate::features::backend::for_tab(&cwd);
+        Self::for_agent(cwd, backend, window, cx)
+    }
+
+    /// The screen for an agent, on the backend it runs on, even if the
+    /// saved backend for newly opened agents has since changed.
+    pub(crate) fn for_agent(
+        cwd: PathBuf,
+        backend: Backend,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self::with_backend(cwd, backend, Mode::Manage, window, cx)
     }
 
@@ -127,6 +138,22 @@ impl ProvidersView {
         self.machine.as_ref().map(|(m, _)| m.fingerprint.as_str())
     }
 
+    /// The backend its agent runs on, when that isn't this computer.
+    #[cfg(test)]
+    pub(crate) fn remote_backend(&self) -> Option<&Backend> {
+        self.remote.as_ref().map(|(_, backend)| backend)
+    }
+
+    /// Whether a new terminal opens where the agent runs: it uses the
+    /// folder's current backend, and the agent may run on an older one.
+    pub(crate) fn offers_terminal(&self) -> bool {
+        self.mode == Mode::Manage
+            && self
+                .remote
+                .as_ref()
+                .is_some_and(|(cwd, backend)| crate::features::backend::for_tab(cwd) == *backend)
+    }
+
     fn with_backend(
         cwd: PathBuf,
         backend: Backend,
@@ -137,7 +164,7 @@ impl ProvidersView {
         let mut this = Self::blank(mode, window, cx);
         match backend {
             Backend::Local => this.start(cwd, window, cx),
-            choice => this.remote = Some((cwd, choice.label())),
+            choice => this.remote = Some((cwd, choice)),
         }
         this
     }

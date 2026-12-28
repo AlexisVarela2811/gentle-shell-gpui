@@ -492,7 +492,7 @@ impl SessionView {
         if self.todo.drawing() {
             self.repaint_for(super::super::state::TODO_FRESH, cx);
         }
-        if changes.is_empty() || !todo_style::toasts(cx) {
+        if changes.is_empty() || !todo_style::toasts(cx) || self.told_by_command_center(cx) {
             return;
         }
         let progress = Progress::of(&self.todo.tasks);
@@ -961,9 +961,15 @@ impl SessionView {
                 .with_animation(
                     "todo-panel-in",
                     Animation::new(Duration::from_millis(280)),
-                    |panel, t| {
+                    move |panel, t| {
                         let s = ui::spring(t);
-                        panel.opacity(s.min(1.)).ml(px(24. * (1. - s)))
+                        // The column only fades in: a margin would change
+                        // the room it takes beside the conversation, which
+                        // `todo_pane_width` counts as `PANEL_W`, and flip
+                        // the panel and the island every frame (#681).
+                        panel
+                            .opacity(s.min(1.))
+                            .when(floats, |panel| panel.ml(px(24. * (1. - s))))
                     },
                 )
                 .into_any_element(),

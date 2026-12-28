@@ -8,7 +8,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::credentials::CardState;
-use super::{StatsSource, StatsState, Tab, UsageEvent, UsageState, UsageView};
+use super::{StatsSource, StatsState, Tab, UsageEvent, UsageMode, UsageState, UsageView};
 use crate::shared::ui::ScrollArea as _;
 use crate::shared::{language, ui};
 
@@ -36,7 +36,8 @@ impl Render for UsageView {
         };
         let busy = match self.tab {
             Tab::Usage => {
-                matches!(self.usage, UsageState::Loading)
+                (self.mode == UsageMode::Rpc && self.rpc_pending)
+                    || matches!(self.usage, UsageState::Loading)
                     || matches!(&self.usage, UsageState::Loaded { cards, .. } if cards.iter().any(|c| c.state == CardState::Loading))
             }
             Tab::Stats => matches!(self.stats, StatsState::Loading),
@@ -45,6 +46,14 @@ impl Render for UsageView {
             Tab::Usage => (
                 language::text(cx, "usage.subtitle.subscription"),
                 match &self.usage {
+                    // A failed refresh keeps the last good cards; say so.
+                    UsageState::Loaded { cards, .. }
+                        if !cards.is_empty()
+                            && self.mode == UsageMode::Rpc
+                            && self.rpc_error.is_some() =>
+                    {
+                        self.rpc_error.clone().unwrap_or_default()
+                    }
                     UsageState::Loaded { cards, .. } => format!(
                         "{} {}",
                         cards.len(),

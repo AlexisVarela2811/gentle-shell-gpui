@@ -1,0 +1,27 @@
+{
+  "name": "Hanami",
+  "bg": "#fdf3f2",
+  "text": "#3a2730",
+  "accent": "#b8386b",
+  "background": {
+    "sky": ["#7fb0e6", "#b4cdf0", "#f6d3dc", "#ffe6cf"],
+    "veil": 0.55,
+    "layers": [
+      { "type": "shader", "shader": "clouds", "ground": true, "opacity": 0.9, "depth": 0.15,
+        "params": { "light": "#fffaf4", "shade": "#a99fca", "cover": 0.52, "sun": [0.84, 0.16], "bottom": 0.75 } },
+      { "type": "shader", "shader": "rays", "blend": "screen",
+        "params": { "color": "#fff0d2", "source": [0.86, -0.06], "strength": 0.6 } },
+      { "type": "shader", "shader": "ridges", "area": [0, 0.45, 1, 0.55],
+        "params": { "near": "#5b3d6c", "far": "#eac5cf", "light": "#fff0dc", "count": 5, "top": 0.36, "bottom": 0.8, "mist": 0.6, "pines": 1.7, "rough": 0.8, "seed": 7 } },
+      { "type": "shader", "shader": "fog",
+        "params": { "color": "#ffe9ea", "density": 0.22, "top": 0.55, "full": 1.1 } },
+      { "type": "particles", "shape": "petal", "count": 120, "size": [8, 34], "speed": [22, 74],
+        "direction": [0.55, 1], "spread": 24, "sway": 40, "spin": 0.12, "alpha": [0.55, 0.95],
+        "colors": ["#f7a8c4", "#f285ae", "#ffc9da"], "depth": 0.6 },
+      { "type": "particles", "shape": "petal", "count": 9, "size": [70, 130], "speed": [95, 150],
+        "direction": [0.6, 1], "spread": 16, "sway": 60, "spin": 0.08, "softness": 0.4, "alpha": [0.45, 0.7],
+        "colors": ["#f59dbd", "#ffb9cf"], "depth": 1, "seed": 9 }
+    ],
+    "post": { "bloom": 0.2, "threshold": 0.95, "saturation": 1.08 }
+  }
+}

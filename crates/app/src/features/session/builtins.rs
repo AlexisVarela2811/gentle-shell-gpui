@@ -38,6 +38,9 @@ pub(super) const BUILTINS: &[(&str, &str)] = &[
     ("reload", "session.builtins.reload"),
     ("web", "session.builtins.web"),
     ("ui-template", "session.builtins.ui_template"),
+    // The two names that end the session; both draw the same sentence.
+    ("exit", "session.builtins.exit"),
+    ("quit", "session.builtins.exit"),
 ];
 
 /// The key `name`'s description is drawn from, when it is one of the app's own
@@ -67,6 +70,9 @@ pub(super) enum Builtin {
     Web(String),
     /// `/ui-template [name]`; no name opens the templates manager.
     UiTemplate(String),
+    /// `/exit` or `/quit`: close this agent's pane and end its session, as
+    /// the pane's × does.
+    Exit,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +102,8 @@ pub(super) fn parse_builtin(text: &str) -> Option<Builtin> {
         "reload" => Builtin::Reload,
         "web" => Builtin::Web(args.to_string()),
         "ui-template" => Builtin::UiTemplate(args.to_string()),
+        // With arguments it is not the bare command: it goes to the agent.
+        "exit" | "quit" if args.is_empty() => Builtin::Exit,
         _ => return None,
     })
 }
@@ -194,11 +202,26 @@ mod tests {
             Some(Builtin::Export(Some("~/a.html".into())))
         );
         assert_eq!(parse_builtin("/reload"), Some(Builtin::Reload));
+        // The two names that end the session.
+        assert_eq!(parse_builtin("/exit"), Some(Builtin::Exit));
+        assert_eq!(parse_builtin("/quit"), Some(Builtin::Exit));
         // Not built-ins: other names, prefixes of them, plain text.
         assert_eq!(parse_builtin("/compacting"), None);
         assert_eq!(parse_builtin("/gentle:doctor"), None);
         assert_eq!(parse_builtin("compact"), None);
         assert_eq!(parse_builtin("/"), None);
+        // Plain `exit` is a prompt, and a command with arguments is not the
+        // bare command: both go to the agent.
+        assert_eq!(parse_builtin("exit"), None);
+        assert_eq!(parse_builtin("quit"), None);
+        assert_eq!(parse_builtin("/exit now"), None);
+        assert_eq!(parse_builtin("/quit now"), None);
+    }
+
+    #[test]
+    fn exit_and_quit_are_listed_with_a_description() {
+        assert_eq!(description_key("exit"), Some("session.builtins.exit"));
+        assert_eq!(description_key("quit"), Some("session.builtins.exit"));
     }
 
     #[test]
@@ -228,6 +251,11 @@ mod tests {
         assert_eq!(classify("/gentle:doctor"), Submit::Prompt);
         assert_eq!(classify("/unknown-thing"), Submit::Prompt);
         assert_eq!(classify("hello /compact"), Submit::Prompt);
+        // The commands that end the session run here, never as a prompt.
+        assert_eq!(classify("/exit"), Submit::Builtin(Builtin::Exit));
+        assert_eq!(classify("/quit"), Submit::Builtin(Builtin::Exit));
+        assert_eq!(classify("exit"), Submit::Prompt);
+        assert_eq!(classify("quit"), Submit::Prompt);
     }
 
     #[test]

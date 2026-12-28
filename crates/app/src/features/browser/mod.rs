@@ -13,9 +13,9 @@
 //! ([`CardLayout`]). The canvas reloads itself as artboards change, so the
 //! card shows the design in real time.
 //!
-//! The web view is a native view above everything GPUI draws, so it hides
-//! while a screen covers the window. It stays up while the card is dragged:
-//! AppKit keeps sending the drag to the view the mouse went down in.
+//! The web view is a native view: above everything GPUI draws on Windows and
+//! Linux, under it on macOS. It hides while a screen covers the window, and
+//! stays up while the card is dragged.
 
 use crate::shared::button::ActionButton;
 use std::cell::Cell;
@@ -41,6 +41,8 @@ pub mod cli;
 pub mod external;
 mod surface;
 pub use surface::WebSurface;
+#[cfg(any(test, not(target_os = "macos")))]
+mod toasts;
 
 /// The `browser` tool every agent loads (`gentle-browser.ts`), written into
 /// the app's extensions folder with this executable's path in it.
@@ -263,15 +265,15 @@ fn isolate<'a>(builder: wry::WebViewBuilder<'a>, sandbox: &Sandbox) -> wry::WebV
         .with_devtools(cfg!(debug_assertions))
 }
 
-/// A mouse-down reached GPUI rather than a page: give GPUI the keyboard
-/// back if a page had taken it (see `macos::give_keyboard_to`).
-pub fn reclaim_keyboard(window: &Window) {
-    native::reclaim_keyboard(window);
+/// A mouse-down reached GPUI rather than a page: give the app the keyboard
+/// back if a page had taken it.
+pub fn reclaim_keyboard(window: &mut Window, cx: &mut App) {
+    native::reclaim_keyboard(window, cx);
 }
 
 /// The window's own popovers and menus that are open (the bell, the music
-/// player, the instance tray, title-bar menus), by id. Native web views draw
-/// above everything GPUI draws, so they step aside while any is open.
+/// player, the instance tray, title-bar menus), by id. Native web views step
+/// aside while any is open.
 #[derive(Default)]
 struct OpenPopovers(std::collections::HashSet<&'static str>);
 
@@ -299,7 +301,8 @@ pub fn popovers_open(cx: &App) -> bool {
 // The native web view, one module per system with the same interface:
 // `host` (the window to build in, taken during a frame), `NativeView::{new,
 // place, load_url, reload}`, plus `pump` for a toolkit loop GPUI doesn't run
-// (`NEEDS_PUMP`) and `page_focused` for how often it runs.
+// (`NEEDS_PUMP`) and `page_focused` for how often it runs. On macOS GPUI
+// places the view: it has `attach` and `page` instead of `place`.
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 mod native;
@@ -324,23 +327,6 @@ fn pump_interval(app_active: bool, page_focused: bool) -> Duration {
         PUMP_EVERY
     } else {
         PUMP_IDLE
-    }
-}
-
-/// `bounds` (window coordinates) as `wry` takes them.
-#[cfg(target_os = "macos")]
-fn logical_rect(bounds: Bounds<Pixels>) -> wry::Rect {
-    wry::Rect {
-        position: wry::dpi::LogicalPosition::new(
-            bounds.origin.x.as_f32() as f64,
-            bounds.origin.y.as_f32() as f64,
-        )
-        .into(),
-        size: wry::dpi::LogicalSize::new(
-            bounds.size.width.as_f32().max(1.) as f64,
-            bounds.size.height.as_f32().max(1.) as f64,
-        )
-        .into(),
     }
 }
 
@@ -554,6 +540,8 @@ impl Global for NamedProfiles {}
 /// the app open.
 pub fn init(cx: &mut App) {
     external::init(cx);
+    #[cfg(any(test, not(target_os = "macos")))]
+    toasts::init(cx);
     let layout = crate::shared::themes::store_path()
         .and_then(|path| crate::shared::themes::read_key(&path, LAYOUT_KEY))
         .map(|value| CardLayout::from_json(&value))
@@ -907,7 +895,7 @@ impl BrowserPanel {
     }
 
     /// Dock the card or float it; later cards open the same way.
-    fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+    pub(crate) fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.mode = mode;
         self.responsive_floating = false;
         self.responsive_suspended = false;
@@ -982,11 +970,9 @@ impl BrowserPanel {
             state.set_value(url, window, cx);
             state
         });
-        // After the click that asked for it, which focuses the card; the
-        // page's native view holds the keyboard until it is taken back.
+        // After the click that asked for it, which focuses the card.
         let field = input.clone();
         window.defer(cx, move |window, cx| {
-            reclaim_keyboard(window);
             field.update(cx, |state, cx| {
                 state.focus(window, cx);
                 state.select_all(window, cx);
@@ -1634,6 +1620,14 @@ impl BrowserPanel {
     }
 
     fn body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let docked = self.pane.is_some() || (self.mode() == Mode::Docked && !self.card.maximized());
+        let card = if docked {
+            ui::panel()
+        } else {
+            ui::popover_bg()
+        };
+        self.surface
+            .update(cx, |surface, _| surface.set_card(vec![card]));
         div()
             .flex_1()
             .min_h_0()

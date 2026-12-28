@@ -6,6 +6,40 @@ use gpui_kit::*;
 
 use super::{CATEGORIES, Line, PaletteAction, PaletteEvent, PaletteView};
 
+/// The keys that forget the selected recent folder: ⌘⇧⌫ on macOS,
+/// Ctrl+Shift+Backspace elsewhere. Shift keeps them clear of the search
+/// field's own ⌘⌫ / Ctrl+⌫ (delete to the line or word start).
+const FORGET_FOLDER: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-backspace"
+} else {
+    "ctrl-shift-backspace"
+};
+
+fn forget_folder_keystroke() -> Keystroke {
+    Keystroke::parse(FORGET_FOLDER).expect("a valid keystroke")
+}
+
+/// [`FORGET_FOLDER`] as one text (`⇧⌘⌫`, `Ctrl+Shift+Backspace`), for the
+/// tooltip of the row's X.
+pub(super) fn forget_folder_keys() -> String {
+    gpui_kit::component::kbd::Kbd::format(&forget_folder_keystroke())
+}
+
+/// [`FORGET_FOLDER`] as footer key caps, one per key: ⇧ ⌘ ⌫ on a Mac,
+/// Ctrl Shift Backspace elsewhere.
+pub(super) fn forget_folder_caps() -> Vec<SharedString> {
+    let keys = forget_folder_keys();
+    if cfg!(target_os = "macos") {
+        keys.chars()
+            .map(|c| SharedString::from(c.to_string()))
+            .collect()
+    } else {
+        keys.split('+')
+            .map(|cap| SharedString::from(cap.to_owned()))
+            .collect()
+    }
+}
+
 impl PaletteView {
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         if self.rows.is_empty() {
@@ -29,6 +63,22 @@ impl PaletteView {
         if let Some(row) = self.rows.get(self.selected.min(last)) {
             Self::run(&row.action, row.pending, cx);
         }
+    }
+
+    /// What ⌘⇧⌫ (Ctrl+Shift+Backspace elsewhere) does: forget the selected
+    /// recent folder, as its X does, and keep the switcher open. False when
+    /// the selected row is no recent folder, so the key goes on to the query.
+    fn forget_selected_folder(&mut self, cx: &mut Context<Self>) -> bool {
+        let last = self.rows.len().saturating_sub(1);
+        let Some(PaletteAction::OpenFolder(folder)) = self
+            .rows
+            .get(self.selected.min(last))
+            .map(|row| row.action.clone())
+        else {
+            return false;
+        };
+        self.forget_folder(folder, cx);
+        true
     }
 
     fn cycle_category(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -122,6 +172,11 @@ impl PaletteView {
             "p" if modifiers.control && !renaming => self.move_selection(-1, cx),
             "n" if modifiers.control && !renaming => self.move_selection(1, cx),
             "tab" if !renaming => self.cycle_category(!modifiers.shift, window, cx),
+            // Plain Backspace and Delete keep editing the query.
+            "backspace"
+                if !renaming
+                    && modifiers == forget_folder_keystroke().modifiers
+                    && self.forget_selected_folder(cx) => {}
             // With a query typed, ←/→ keep moving the caret; Tab still switches.
             "left" | "right"
                 if !renaming && !modifiers.modified() && self.query.read(cx).value().is_empty() =>

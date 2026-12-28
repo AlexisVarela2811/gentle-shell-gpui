@@ -52,6 +52,9 @@ tar = "0.4"
 fontdb = "0.24"
 lzma-rs = "0.3"
 rquickjs = "0.15.0"
+# Theme layers (`shared/backdrop/gpu`): the version GPUI already locks for Linux.
+# Per system below, only its own graphics API.
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "naga-ir"] }
 # Theme scene previews for agents: a frame's shapes as SVG, rasterized to PNG
 # (the same resvg GPUI draws icons with).
 resvg = { version = "0.49", default-features = false, features = ["text", "raster-images"] }
@@ -77,6 +80,7 @@ gpui = { version = "=0.3.0", features = ["test-support"] }
 # loop is pumped while it is open; Wayland has no child windows, so under a
 # Wayland session the window runs on XWayland, see `platform/display.rs`).
 [target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "31.0.1", default-features = false, features = ["vulkan", "gles"] }
 wry = { version = "0.57", default-features = false, features = ["os-webview", "x11"] }
 gtk = "0.18"
 raw-window-handle = "0.6"
@@ -94,13 +98,16 @@ gstreamer-app = "0.24"
 gstreamer-video = "0.24"
 
 # A bounded git read checks how its leader ended before reaping it
-# (`waitid` with `WNOWAIT`, `features/git/bounded.rs`).
+# (`waitid` with `WNOWAIT`, `features/git/bounded.rs`). A named pipe is
+# opened without waiting for its writer: the file viewer refuses, on the
+# handle, what is no regular file (`features/files/viewer.rs`).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 # The in-app browser on Windows: WebView2 in a popup owned by the window (GPUI
 # composites above child windows), rounded by DWM on Windows 11.
 [target.'cfg(windows)'.dependencies]
+wgpu = { version = "31.0.1", default-features = false, features = ["dx12"] }
 wry = { version = "0.57", default-features = false }
 raw-window-handle = "0.6"
 # Pictures of a page an agent drives: WebView2's CapturePreview and its
@@ -135,6 +142,7 @@ windows = { version = "0.62", features = [
 
 # The Dock icon when the binary runs outside its `.app` (`cargo run`).
 [target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "31.0.1", default-features = false, features = ["metal"] }
 core-foundation = "0.10"
 core-text = "21"
 objc2 = "0.6"
@@ -146,7 +154,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 # and its layer, rounded to the card's corners.
 wry = { version = "0.57", default-features = false }
 raw-window-handle = "0.6"
-objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer"] }
+# `CAMetalLayer`: theme layers under the window's contents (`platform/underlay.rs`).
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CAMetalLayer"] }
 # Pictures of a page an agent drives: WKWebView's snapshot takes a block. The
 # version wry already locks.
 block2 = "0.6"

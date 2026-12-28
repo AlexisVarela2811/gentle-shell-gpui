@@ -1,10 +1,15 @@
-//! Runs of finished steps: consecutive tool steps that finished quietly
-//! fold into one summary line ("Read 2 files · Ran 1 command") until a
-//! click shows them.
+//! Runs of steps: the tools an agent calls and the short notes it writes
+//! between them fold into one line until a click shows them. While the turn
+//! works on a run its line says what is going on ([`live_title`]); after, it
+//! sums the run up ("Read 2 files · Ran 1 command").
 
 use std::ops::Range;
 
-use super::{Item, ToolStatus, assistant_visible};
+use super::{Block, Item, ToolStatus, assistant_visible};
+
+/// Past this many characters, what the agent wrote before calling a tool is
+/// an answer to read, not a note on what it does next: it stays in view.
+const NOTE_MAX: usize = 300;
 
 /// What a tool step did, for a run's summary line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,52 +53,176 @@ impl StepKind {
         };
         if count == 1 { one } else { other }
     }
+
+    /// The catalog key saying a step of this kind is at work, with a place
+    /// for what it works on ("Reading {}").
+    pub fn now_key(self) -> &'static str {
+        match self {
+            Self::Read => "session.steps.now.read",
+            Self::Search => "session.steps.now.search",
+            Self::Edit => "session.steps.now.edit",
+            Self::Command => "session.steps.now.command",
+            Self::Delegate => "session.steps.now.delegate",
+            Self::Web => "session.steps.now.web",
+            Self::Other => "session.steps.now.tool",
+        }
+    }
 }
 
-/// Whether `item` can hide in a run's summary: a tool step that finished
-/// and folds to its quiet line (no pictures to show, not the generative-UI
-/// tool, which is a live card of its own).
-pub fn groupable(item: &Item) -> bool {
+/// Whether `item` is a step that can hide in a run: a tool that runs or
+/// finished well (a failed one stays in view), with no pictures to show,
+/// and not the generative-UI tool, which is a live card of its own.
+fn groupable(item: &Item) -> bool {
     match item {
         Item::Tool {
             name,
             status,
             images,
             ..
-        } => *status == ToolStatus::Done && images.is_empty() && name != crate::genui::TOOL,
+        } => *status != ToolStatus::Failed && images.is_empty() && name != crate::genui::TOOL,
         _ => false,
     }
 }
 
-/// Whether `item` can sit inside a run: a groupable step, or an item that
-/// shows nothing (a finished assistant message that only called tools, or
-/// only thought while `thinking` is hidden).
-fn in_run(item: &Item, thinking: bool) -> bool {
-    groupable(item) || !assistant_visible(item, thinking)
+/// Whether `item` is a message on the way to a tool: one still being
+/// written, or one that called a tool and said little ([`NOTE_MAX`]).
+fn note(item: &Item) -> bool {
+    let Item::Assistant {
+        blocks,
+        streaming,
+        error: None,
+    } = item
+    else {
+        return false;
+    };
+    let written = |block: &Block| match block {
+        Block::Text(text) => text.trim().chars().take(NOTE_MAX + 1).count(),
+        _ => 0,
+    };
+    *streaming
+        || (blocks.contains(&Block::ToolCall)
+            && blocks.iter().map(written).sum::<usize>() <= NOTE_MAX)
 }
 
-/// The run of groupable steps around item `ix`: from its first groupable
-/// item to just past its last, flowing across items that show nothing
-/// (with `thinking` as shown or hidden). Anything else visible ends it.
-/// `None` unless `ix` lies inside a run of at least two steps (one step
-/// shows its own line).
-pub fn step_run(items: &[Item], ix: usize, thinking: bool) -> Option<Range<usize>> {
+/// Whether `item` can sit inside a run: a groupable step, a note on the way
+/// to one, or an item that shows nothing.
+fn in_run(item: &Item, thinking: bool) -> bool {
+    groupable(item) || note(item) || !assistant_visible(item, thinking)
+}
+
+/// The first item of the stretch around `ix` a run could cover: what to
+/// look at again when item `ix` changes.
+pub fn run_floor(items: &[Item], ix: usize, thinking: bool) -> usize {
+    items[..ix.min(items.len())]
+        .iter()
+        .rposition(|item| !in_run(item, thinking))
+        .map_or(0, |i| i + 1)
+}
+
+/// Whether the turn, still `running`, is working on the run that ends
+/// before item `end`: nothing came after it.
+pub fn run_is_live(items: &[Item], end: usize, running: bool) -> bool {
+    running && end == items.len()
+}
+
+/// The run around item `ix`, up to the first items around it that stay in
+/// view (with `thinking` as shown or hidden). It starts at the message that
+/// led to its first step, so its place holds from the moment the agent
+/// starts writing. A live run ([`run_is_live`]) folds from its first
+/// visible item; a finished one needs two steps, or a step with a note: one
+/// step alone shows its own line, and notes alone show themselves.
+pub fn step_run(items: &[Item], ix: usize, thinking: bool, running: bool) -> Option<Range<usize>> {
     if !in_run(items.get(ix)?, thinking) {
         return None;
     }
-    let lo = items[..ix]
-        .iter()
-        .rposition(|item| !in_run(item, thinking))
-        .map_or(0, |i| i + 1);
-    let hi = items[ix..]
+    let start = run_floor(items, ix, thinking);
+    let end = items[ix..]
         .iter()
         .position(|item| !in_run(item, thinking))
         .map_or(items.len(), |i| ix + i);
-    let members = &items[lo..hi];
-    let start = lo + members.iter().position(groupable)?;
-    let end = lo + members.iter().rposition(groupable)? + 1;
-    let count = items[start..end].iter().filter(|i| groupable(i)).count();
-    (count >= 2 && (start..end).contains(&ix)).then_some(start..end)
+    let members = &items[start..end];
+    let steps = members.iter().filter(|item| groupable(item)).count();
+    let shown = (members.iter())
+        .filter(|item| assistant_visible(item, thinking))
+        .count();
+    let folds = if run_is_live(items, end, running) {
+        shown > 0
+    } else {
+        steps > 0 && shown > 1
+    };
+    folds.then_some(start..end)
+}
+
+/// What a live run's line says is going on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveTitle {
+    /// The agent's own words.
+    Said(String),
+    /// The step at this index.
+    Step(usize),
+}
+
+/// The title of the live run `run`: the opening sentence of the agent's
+/// latest note; without one, the heading of its latest thought (while
+/// `thinking` shows); without either, its latest step. `None` while there
+/// is nothing to name yet.
+pub fn live_title(items: &[Item], run: Range<usize>, thinking: bool) -> Option<LiveTitle> {
+    let said = |of: fn(&Block, bool) -> Option<String>| {
+        items[run.clone()].iter().rev().find_map(|item| match item {
+            Item::Assistant {
+                blocks, streaming, ..
+            } => blocks.iter().rev().find_map(|block| of(block, *streaming)),
+            _ => None,
+        })
+    };
+    said(|block, streaming| match block {
+        Block::Text(text) => opening(text, streaming),
+        _ => None,
+    })
+    .or_else(|| {
+        let heading = |block: &Block, _| match block {
+            Block::Thinking(text) => heading(text),
+            _ => None,
+        };
+        thinking.then(|| said(heading)).flatten()
+    })
+    .map(LiveTitle::Said)
+    .or_else(|| {
+        let step = items[run.clone()].iter().rposition(groupable)?;
+        Some(LiveTitle::Step(run.start + step))
+    })
+}
+
+/// The first sentence of `text` as a title: no Markdown marks around it, no
+/// closing stop. While the text is still `streaming`, only once the
+/// sentence is over, so the title doesn't change letter by letter.
+fn opening(text: &str, streaming: bool) -> Option<String> {
+    let line_end = text.trim_start().split_once('\n');
+    let line = line_end.map_or(text, |(line, _)| line).trim_start();
+    let line = line.trim_start_matches(['#', '>', '-', '*', ' ']);
+    let stop = line
+        .char_indices()
+        .find(|&(at, c)| {
+            matches!(c, '.' | '!' | '?' | ':' | '…')
+                && line[at + c.len_utf8()..].starts_with(char::is_whitespace)
+        })
+        .map(|(at, c)| at + c.len_utf8());
+    if streaming && stop.is_none() && line_end.is_none() {
+        return None;
+    }
+    let sentence = &line[..stop.unwrap_or(line.len())];
+    let sentence = sentence.replace("**", "").replace('`', "");
+    let sentence = sentence.trim().trim_end_matches(['.', ':', '…']).trim_end();
+    (!sentence.is_empty()).then(|| sentence.to_string())
+}
+
+/// The last line of `text` that is only a bold heading, as reasoning
+/// summaries write them ("**Checking the scroll**").
+fn heading(text: &str) -> Option<String> {
+    text.lines().rev().find_map(|line| {
+        let inner = line.trim().strip_prefix("**")?.strip_suffix("**")?.trim();
+        (!inner.is_empty() && !inner.contains("**")).then(|| inner.to_string())
+    })
 }
 
 /// What the steps in `run` did, counted by kind in first-seen order.
@@ -152,58 +281,82 @@ mod tests {
         }
     }
 
+    /// A finished message that said `text` and called a tool.
+    fn noted(text: &str) -> Item {
+        Item::Assistant {
+            blocks: vec![Block::Text(text.into()), Block::ToolCall],
+            streaming: false,
+            error: None,
+        }
+    }
+
+    fn writing(blocks: Vec<Block>) -> Item {
+        Item::Assistant {
+            blocks,
+            streaming: true,
+            error: None,
+        }
+    }
+
+    fn thought(text: &str) -> Item {
+        Item::Assistant {
+            blocks: vec![Block::Thinking(text.into()), Block::ToolCall],
+            streaming: false,
+            error: None,
+        }
+    }
+
+    fn said(text: &str) -> Option<LiveTitle> {
+        Some(LiveTitle::Said(text.into()))
+    }
+
     #[test]
-    fn a_run_flows_across_messages_that_show_nothing() {
+    fn a_run_covers_the_steps_and_the_notes_between_them() {
         let items = [
             answer("looking"),
             calls(),
             done("read"),
-            calls(),
+            noted("Now the tests."),
             done("read"),
+            thought("which file next?"),
             done("bash"),
-            calls(),
             answer("done"),
         ];
-        // Every item inside the run finds it; its edges are steps.
-        for ix in 2..6 {
-            assert_eq!(step_run(&items, ix, true), Some(2..6));
+        for thinking in [true, false] {
+            for ix in 1..7 {
+                assert_eq!(step_run(&items, ix, thinking, false), Some(1..7));
+            }
+            assert_eq!(step_run(&items, 0, thinking, false), None);
+            assert_eq!(step_run(&items, 7, thinking, false), None);
+            assert_eq!(step_run(&items, 8, thinking, false), None);
         }
-        // What shows nothing around the run is outside it.
-        assert_eq!(step_run(&items, 1, true), None);
-        assert_eq!(step_run(&items, 6, true), None);
-        assert_eq!(step_run(&items, 0, true), None);
-        assert_eq!(step_run(&items, 7, true), None);
-        assert_eq!(step_run(&items, 8, true), None);
     }
 
     #[test]
-    fn with_thinking_hidden_a_run_flows_across_a_message_that_only_thought() {
-        let thought = Item::Assistant {
-            blocks: vec![Block::Thinking("which file next?".into()), Block::ToolCall],
-            streaming: false,
-            error: None,
-        };
-        let items = [done("read"), thought, done("read")];
-        assert_eq!(
-            step_run(&items, 0, true),
-            None,
-            "shown, the thought splits them"
-        );
-        assert_eq!(step_run(&items, 0, false), Some(0..3));
-        assert_eq!(step_run(&items, 1, false), Some(0..3));
-    }
-
-    #[test]
-    fn a_visible_item_or_an_unfinished_step_breaks_a_run() {
+    fn what_stays_in_view_breaks_a_run() {
         let user = Item::User {
             text: "hi".into(),
             images: vec![],
         };
+        let mut shot = done("browser");
+        if let Item::Tool { images, .. } = &mut shot {
+            images.push(crate::transcript::UserImage::new(
+                "image/png",
+                "AA==".into(),
+            ));
+        }
+        let mut broken = noted("Trying.");
+        if let Item::Assistant { error, .. } = &mut broken {
+            *error = Some("overloaded".into());
+        }
         for breaker in [
             answer("so far so good"),
+            noted(&"a long answer ".repeat(30)),
+            broken,
             user,
+            shot,
+            done(crate::genui::TOOL),
             tool("bash", ToolStatus::Failed),
-            tool("bash", ToolStatus::Running),
         ] {
             let items = [
                 done("read"),
@@ -212,34 +365,78 @@ mod tests {
                 done("edit"),
                 done("ls"),
             ];
-            assert_eq!(step_run(&items, 0, true), Some(0..2));
-            assert_eq!(step_run(&items, 1, true), Some(0..2));
-            assert_eq!(step_run(&items, 2, true), None);
-            assert_eq!(step_run(&items, 3, true), Some(3..5));
+            assert_eq!(step_run(&items, 0, true, false), Some(0..2));
+            assert_eq!(step_run(&items, 1, true, false), Some(0..2));
+            assert_eq!(step_run(&items, 2, true, false), None);
+            assert_eq!(step_run(&items, 3, true, false), Some(3..5));
+            assert_eq!(run_floor(&items, 4, true), 3);
         }
     }
 
     #[test]
-    fn steps_that_show_more_than_a_line_never_group() {
-        let mut shot = done("browser");
-        if let Item::Tool { images, .. } = &mut shot {
-            images.push(crate::transcript::UserImage::new(
-                "image/png",
-                "AA==".into(),
-            ));
-        }
-        for item in [shot, done(crate::genui::TOOL)] {
-            assert!(!groupable(&item));
-            let items = [done("read"), item, done("read")];
-            assert_eq!(step_run(&items, 0, true), None);
-        }
+    fn a_finished_run_needs_more_than_one_row_and_a_step() {
+        let alone = [answer("a"), calls(), done("read"), calls(), answer("b")];
+        assert_eq!(step_run(&alone, 2, true, false), None);
+        let with_note = [noted("Reading it."), done("read"), answer("b")];
+        assert_eq!(step_run(&with_note, 1, true, false), Some(0..2));
+        // The step it announced failed: the note is all there is to say.
+        let note_only = [
+            noted("Reading it."),
+            tool("read", ToolStatus::Failed),
+            answer("b"),
+        ];
+        assert_eq!(step_run(&note_only, 0, true, false), None);
     }
 
     #[test]
-    fn a_single_step_is_not_grouped() {
-        let items = [answer("a"), done("read"), calls(), answer("b")];
-        assert_eq!(step_run(&items, 1, true), None);
-        assert_eq!(step_run(&items, 2, true), None);
+    fn the_turn_works_on_the_last_run_from_its_first_row() {
+        let start = [answer("a"), writing(vec![])];
+        assert_eq!(step_run(&start, 1, true, true), Some(1..2));
+        let step = [answer("a"), calls(), tool("read", ToolStatus::Running)];
+        assert_eq!(step_run(&step, 2, true, true), Some(1..3));
+        assert!(run_is_live(&step, 3, true));
+        // Only what shows nothing: no line yet.
+        assert_eq!(step_run(&step[..2], 1, true, true), None);
+        // Settled, a step alone goes back to its own line.
+        let settled = [answer("a"), calls(), done("read")];
+        assert_eq!(step_run(&settled, 2, true, true), Some(1..3));
+        assert_eq!(step_run(&settled, 2, true, false), None);
+        // An answer after it ends the work on a run.
+        let answered = [done("read"), done("read"), answer("b")];
+        assert!(!run_is_live(&answered, 2, true));
+    }
+
+    #[test]
+    fn a_live_title_is_the_latest_note_then_a_thought_then_the_step() {
+        let mut items = vec![calls(), done("read"), tool("bash", ToolStatus::Running)];
+        let title = |items: &[Item], thinking| live_title(items, 0..items.len(), thinking);
+        assert_eq!(title(&items, true), Some(LiveTitle::Step(2)));
+        items.push(thought(
+            "**Reading**\n\nhmm\n\n**Checking the scroll**\n\nso",
+        ));
+        assert_eq!(title(&items, true), said("Checking the scroll"));
+        assert_eq!(title(&items, false), Some(LiveTitle::Step(2)));
+        items.push(noted("Voy a mirar `view.rs`. Después sigo."));
+        items.push(done("read"));
+        items.push(thought("**Something else**"));
+        assert_eq!(title(&items, true), said("Voy a mirar view.rs"));
+        // The next note takes over once its first sentence is written.
+        items.push(writing(vec![Block::Text("Ahora los te".into())]));
+        assert_eq!(title(&items, true), said("Voy a mirar view.rs"));
+        items.push(writing(vec![Block::Text("Ahora los tests: ".into())]));
+        assert_eq!(title(&items, true), said("Ahora los tests"));
+        assert_eq!(live_title(&[writing(vec![])], 0..1, true), None);
+    }
+
+    #[test]
+    fn a_title_reads_plain() {
+        let title = |text| opening(text, false);
+        assert_eq!(
+            title("**Fix** the wheel\nThen"),
+            Some("Fix the wheel".into())
+        );
+        assert_eq!(title("\n## Bump to 1.2.3!"), Some("Bump to 1.2.3!".into()));
+        assert_eq!(title(" \n "), None);
     }
 
     #[test]
@@ -315,8 +512,7 @@ mod tests {
         let catalog = crate::locale::Catalog::builtin();
         for language in crate::locale::LANGUAGES {
             for kind in KINDS {
-                for count in [1, 2] {
-                    let key = kind.label_key(count);
+                for key in [kind.label_key(1), kind.label_key(2), kind.now_key()] {
                     assert_ne!(
                         catalog.text(language.code(), key),
                         key,

@@ -628,6 +628,7 @@ impl CanvasView {
                             self.agent_shown(),
                             language::text(cx, "canvas.agent.tip"),
                         )
+                        .debug_selector(|| "canvas-agent".into())
                         .role(Role::Switch)
                         .aria_label(language::text(cx, "canvas.agent.title"))
                         .aria_toggled(toggled(self.agent_shown()))

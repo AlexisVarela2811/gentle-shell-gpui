@@ -46,7 +46,7 @@ impl ProvidersView {
                 .background_executor()
                 .spawn(async move {
                     pi_rpc::resolve_backend(&cwd)
-                        .and_then(|spec| LoginHelper::spawn(&spec, &pi_rpc::resolve_homes()))
+                        .and_then(|spec| LoginHelper::spawn(&spec, &pi_rpc::this_computer_homes()))
                 })
                 .await
                 .map(|(helper, rx)| (Helper::Here(helper), rx));

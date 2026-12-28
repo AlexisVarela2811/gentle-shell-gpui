@@ -8,17 +8,31 @@ restart. The person picks one in Configuration › Theme › Animated background
 Never put these files in Pi's own `themes` folder: Pi's theme schema rejects
 the `background` and `solid` keys.
 
+## Choose how to draw it
+
+| The request | Draw it with |
+|---|---|
+| Skies, light, water, weather, space, landscapes, abstract motion, anything atmospheric | **`layers`**, on the GPU ([below](#layers)): the richest look at the least cost. Start here. |
+| A photo, a painting, a film still, a real place, a scene with buildings or people | the user's picture with `"effects": "auto"` and a `camera` ("Realistic themes start from a picture"), and `layers` over it for rain, light or mist. Ask for a picture: a landscape drawn in code looks basic beside it. |
+| Characters, pixel art, ASCII, text, something that acts out the conversation | a JavaScript `scene` ([Scenes](#scenes)), over `layers` if it needs a sky |
+
+They stack, bottom to top: `sky`, `image` or `video` with its `effects`,
+`layers`, `scene`, then the `veil`.
+
 ## Workflow
 
-1. Read two shipped examples close to the request in `examples/` (the theme
-   `<name>.json` and its scene `<name>.js`). They are references only: the
-   app doesn't load themes from that folder.
+1. Read two shipped examples close to the request in `examples/`: the theme
+   `<name>.json` with the shaders (`<shader>.wgsl`) or the scene
+   (`<name>.js`) it names. `boreal`, `deep-field`, `rainy-window` and
+   `hanami` (a light theme) are made of layers. They are references only:
+   the app doesn't load themes from that folder.
 2. Sketch the idea in words before writing code: one subject (koi, lanterns,
    an aurora), two or three supporting elements (lily pads, ripples, stars),
    where each one sits, how it moves, and a palette of 3–5 colors.
-3. Write `<stem>.json` and `<stem>.js` here.
+3. Write `<stem>.json` here, with its `<shader>.wgsl` or `<stem>.js`.
 4. Wait a few seconds and look at `previews/<stem>.png`; read
-   `previews/<stem>.txt`. Check it against "Common failures" below.
+   `previews/<stem>.txt`: every `Fix:` line names the exact value that is
+   wrong. Check the picture against "Common failures" below.
 5. Fix and look again. Iterate at least once, even when the first preview
    seems fine; stop when it looks good and runs at full rate.
 
@@ -28,6 +42,7 @@ the `background` and `solid` keys.
 ## Files
 
 - `<stem>.json`: the theme.
+- `<name>.wgsl`: a shader of its own for a layer (optional).
 - `<stem>.js`: its scene, if it has its own (optional).
 - An image beside it, if it uses one (optional: png, jpg, gif, webp).
 - `previews/<stem>.png`: written by the app a few seconds after the theme or
@@ -37,14 +52,16 @@ the `background` and `solid` keys.
   reading tool; it shows images.
 - `previews/<stem>.txt`: the theme, when it was rendered, the frame cost
   (average and worst ms), commands and points per frame, the frame rate it
-  will run at, the cost and frame rate on a 3840 × 2160 window, and the
-  error with its line if the scene failed.
+  will run at, the cost and frame rate on a 3840 × 2160 window, the layers'
+  GPU time, a `Fix:` line for each mistake in the layers, and the error with
+  its line if the scene failed.
 - `previews/<stem>.grid.png` (a theme with a picture): the picture with a
   labeled 0.1 grid and its effect regions outlined and numbered.
 - `previews/<stem>.effects.png` (a picture with effects): each effect's
   region at four moments a quarter cycle apart, one row per effect.
-- `scene-error.txt` appears here when the active theme's scene fails, with
-  the error and the line; it goes away once the scene draws.
+- `scene-error.txt` appears here when the active theme's scene fails or a
+  layer can't be drawn, with the error and the line; it goes away once it
+  draws.
 
 ## The theme file
 
@@ -108,10 +125,174 @@ the `background` and `solid` keys.
   - `sky`: colors of a vertical gradient under everything, top to bottom.
   - `speed`: seconds of scene time per second (0 holds it still; up to 16).
   - `cell`: the ASCII cell size in pixels for cell scenes (default 22).
+  - `layers`, `post`: drawn on the GPU, see [Layers](#layers).
   - `veil`: how much the middle of the window, where the conversation is,
     is calmed toward `bg` (0–1, default 0.5). The sides stay lively.
 
 Built-in scenes: BUILTIN_SCENES.
+
+## Layers
+
+```json
+"background": {
+  "sky": ["#040814", "#10293a", "#1c4048"],
+  "layers": [
+    { "type": "shader", "shader": "stars", "depth": 0.1 },
+    { "type": "shader", "shader": "aurora", "blend": "add", "params": { "low": "#5cffb0", "high": "#8a48ff" } },
+    { "type": "shader", "shader": "ridges", "area": [0, 0.4, 1, 0.6], "params": { "near": "#04080f", "far": "#1d3f4c" } },
+    { "type": "shader", "shader": "water", "params": { "horizon": 0.74 } },
+    { "type": "particles", "shape": "flake", "count": 110, "size": [2, 9], "speed": [12, 42], "depth": 0.8 }
+  ],
+  "post": { "bloom": 0.5, "threshold": 0.6, "vignette": 0.35, "grain": 0.12 }
+}
+```
+
+`"layers": "auto"`, or an `"auto"` in the list, adds under yours what the
+theme's picture calls for. Up to 12 layers, drawn in order, the first at the
+bottom. Every layer takes:
+
+- `type`: `shader`, `particles`, `image` or `gradient`.
+- `blend`: `normal` (default), `add` (light: auroras, sparks, lamps),
+  `screen` (light that never burns out; the choice on light themes) or
+  `multiply` (shadow, tint).
+- `opacity`: 0–1.
+- `area`: `[x, y, w, h]` in shares of the window, default all of it. Only
+  the area is drawn, so a tight one is cheaper. `feather` (0–0.5, a share of
+  the window's height) softens its edge.
+- `depth`: 0–1, how far it moves against the pointer. Give far layers
+  0.1–0.2 and near ones 0.6–1 and the scene gains real depth, for free.
+- `pinned`: `true` puts `area` on the theme's `image` (0–1 across it) and
+  makes it follow the camera: a light or steam that stays on its spot.
+- `ground`: `true` marks a layer the user's own background replaces. The
+  first layer already is when it fills the window.
+
+### `particles`
+
+Rain, snow, petals, leaves, dust, embers, fireflies, bubbles, stars. The GPU
+places them: 4000 cost about what 40 do, unless they are large.
+
+- `shape`: `dot`, `glow` (soft light), `streak` (rain; lies along its way),
+  `petal`, `leaf` (both tumble), `flake`, `star` (with rays), `ring`.
+- `count`: 1–4000, default 120.
+- `size`, `speed`, `alpha`: `[far, near]`. Each particle has its own distance
+  and most are far, so depth comes by itself; a wide range (`[4, 40]`) looks
+  deep, a single number looks flat. Sizes are thousandths of the window's
+  height across (a streak's length), speeds the same per second. Snow
+  12–42, petals 22–74, rain 900–1600, embers 10–40, still things 0.
+- `direction`: `[x, y]`, y is down: `[0, 1]` falls, `[0.3, -1]` rises.
+  `spread` strays each one by up to that many degrees.
+- `sway` (how far they swing across their way, in the same units), `spin`
+  (turns per second), `twinkle` (0–1), `softness` (0–1; 0.5–0.8 looks out of
+  focus).
+- `colors`: up to 6, default the theme's accent. `seed`: another scatter.
+
+Use two or three: a few large, soft, fast ones in front (`count` 6–12) make
+the many small ones behind them read as far.
+
+### `gradient`
+
+`colors` (1–6), `stops` (0–1 each), `kind` `linear` with `angle` (180 is
+top to bottom) or `radial` with `center` and `radius`. Mixed as the eye
+sees color, without bands. A radial one ending in `#000000` with `blend`
+`add` or `screen` is a pool of light.
+
+### `image`
+
+`image` (a png, jpg or webp beside the theme, see-through if it is),
+`fit` (`cover` or `contain`, in `area`) and `sway` (0–0.1: its top swings as
+in wind, its foot stays). Cutouts on layers of growing `depth` turn a
+painting into a stage.
+
+### `shader`
+
+`shader` names a built-in one or a `.wgsl` file beside the theme; `params`
+sets its values. `detail` (0.25–1) draws it at that share of the window's
+size: soft things look the same at 0.5 and cost a quarter. A shader that
+says `// @still` never changes: it is drawn once and kept, so it can be as
+detailed as you like (it can't read `scene.time`, `pointer` or `below`).
+Neither helps a shader that calls `below` (`water`, `rain-glass`) or is
+blended `multiply`: those are drawn in full on every frame. A `pinned` one
+isn't kept either, as it moves with the picture.
+
+Built-in shaders and their params:
+
+SHADER_REFERENCE
+Set at least their colors: a theme that leaves every default looks like
+everyone else's.
+
+#### Writing a shader
+
+A shader is WGSL with one function, called for every pixel:
+
+```wgsl
+// Embers glowing in the dark.
+// @param hot #ff7a2e Their color
+// @param speed 0.4 How fast they breathe
+// @detail 0.5
+fn paint(uv: vec2f) -> vec4f {
+  let p = vec2f(uv.x * scene.aspect, uv.y);
+  let t = scene.time * params.speed;
+  let heat = smoothstep(0.1, 0.7, fbm3(vec3f(p * 3.0, t * 0.3), 5) + uv.y * 0.5);
+  let cracks = pow(1.0 - abs(noise3(vec3f(p * 6.0, t * 0.2))), 9.0);
+  return vec4f(params.hot * (0.4 + 1.8 * cracks), heat * (0.3 + 0.7 * cracks));
+}
+```
+
+- `uv` is 0–1 across the layer's area, y down. Return color and alpha, not
+  premultiplied. Colors are as on the screen (`#808080` is 0.5); light may go
+  past 1, and what does blooms.
+- `// @param name default What it is` declares a value the theme can set: a
+  number, `#rrggbb`, `[x, y]`, or a theme color (`accent`, `bg`, `text`…).
+  Read it as `params.name`. `// @detail 0.5` is the default `detail`.
+- `scene`: `time` (seconds), `size` (pixels), `aspect`, `pointer` (-1 to 1),
+  `picture` (x, y, w, h), `context` (0–1 of the agent's context in use) and
+  `compacting` (1 while it is). `theme`: `bg`, `text`, `muted`, `accent`,
+  `info`, `success`, `warning`, `danger`.
+- `below(uv)`: the color of everything drawn under this layer. Mirror it for
+  water, bend it for glass, heat or lenses, blur it for mist.
+- Helpers: `hash(vec2f)`, `hash2(vec2f)` (random 0–1); `noise(vec2f)`,
+  `noise3(vec3f)` (smooth, -1 to 1; give time as z); `fbm(p, octaves)`,
+  `fbm3(p, octaves)`; `cells(vec2f)` (distance to the nearest and second
+  point, and the cell's random number); `turn(p, angle)`; `smin(a, b, k)`,
+  `segment(p, a, b)`, `box(p, half)` (distances); `luma(c)`;
+  `blend(a, b, k)`, `ramp(k, a, b, c)` (colors, without a gray middle);
+  `over(under, top)`; `on_picture(uv)`; `TAU`. Your own function of the same
+  name wins.
+- There are no textures, buffers or entry points to declare. `from`, `target`,
+  `filter`, `active`, `common` and `mod` are among WGSL's reserved words.
+
+What makes a shader look made and not generated:
+
+- Structure at three scales: one large shape that composes the frame, a
+  middle one that moves, a fine one that holds up close. A bare `fbm` is fog.
+- Warp the domain: `noise(p + 0.8 * vec2f(noise(p + 3.0), noise(p + 9.0)))`.
+  Past about 1.2 it turns to marble.
+- Ridges (`1.0 - abs(noise(p))`, raised to a power) for filaments, folds
+  and lightning; billows (`abs(noise(p))`) for clouds and foam.
+- Light it: sample the density again a step toward the sun, and darken by it.
+- Fade with distance toward the sky's own color, and give the scene one
+  light source that everything answers to.
+- Loop over cells for repeated things and look at the neighbors too, or
+  they are cut at the cell's edge.
+- Speeds of 0.02–0.1 for the sky, 0.2–0.6 for water and cloth.
+
+### `post`
+
+Applied to the finished picture, all optional: `bloom` (0–2; 0.3–0.7) from
+what is brighter than `threshold` (0–1.5, default 0.7; 0.95 on light
+themes), `vignette` (0–1), `grain` (0–1; 0.1–0.2 feels filmed), `exposure`
+(-2–2 stops), `contrast` (0.5–1.5), `saturation` (0–2), `temperature` (-1 cold
+to 1 warm), `aberration` (0–1). Dark gradients are always dithered.
+
+### What layers cost
+
+They are drawn off the window's thread, at most 1.4 million pixels a frame
+whatever the screen, and smaller when the GPU can't keep up. Aim for under
+4 ms in `previews/<stem>.txt`. What costs, most first: octaves × loop turns ×
+area. So: `@detail 0.5` for anything soft, a tight `area`, `continue` before
+the expensive part of a loop, and no more than 5–6 octaves. A pixel may take
+8192 loop turns in all; a layer far too heavy is left out, and the report
+says which.
 
 ## Scenes
 
@@ -238,7 +419,8 @@ Helpers for both kinds of scene:
   reverse, `mix(a, b, k)` blends two such arrays, `shade(color, k)` moves a
   color toward white (k > 0) or black (k < 0).
 
-There are no blend modes (no additive light); use `glow` for light.
+There are no blend modes (no additive light) in a scene; use `glow` for
+light, or put the light in a `layers` entry.
 
 ### Reacting to the conversation
 
@@ -357,10 +539,21 @@ drawn scenes.
 1. Ask the user for an image (png, jpg or webp; wide, at least 1920 px).
    Copy it beside the theme and write a first theme with just `image`,
    `"veil": 0.1` and `"dim": 0`: the picture is the hero, don't bury it.
-2. A few seconds later, open `previews/<stem>.grid.png`: the picture with a
+   Add `"effects": "auto"`, `"layers": "auto"` and a `camera`. It works on
+   any picture, a landscape or a person in a room: the effects find its
+   falling water, leaves and blossom, sky, lamps and flames and move only
+   those pixels; the layers add the air it calls for (shafts from its own
+   light, more of the snow already falling, leaves off its trees, mist over
+   its falls, or dust in the light). What is doubtful stays still, so faces
+   and walls do. Often that is all it takes.
+2. A few seconds later, open `previews/<stem>.grid.png`: what was found is
+   tinted (cyan water, green leaves, violet sky) on the picture with a
    labeled 0.1 grid. Read every coordinate off it (0–1 across, 0–1 down):
    each waterfall, river, cloud bank, tree crown, window, chimney.
-3. Add `effects` on the picture's own pixels (below): `flow` for anything
+3. Where it missed something, or found too much, replace `"auto"` with a
+   list: the keyed effects you keep (`{ "type": "flow", "key": "falls" }`),
+   given a `region` if only part of what they find is right, and effects of
+   your own on the picture's pixels (below): `flow` for anything
    that runs (falling water, rivers, clouds, fog banks), `sway` for anything
    the wind moves (tree crowns, grass, flags), `light` for every lamp, lit
    window, torch or fire. This is what makes it alive.
@@ -370,7 +563,10 @@ drawn scenes.
    regions that spill onto rock, buildings or sky.
 5. Add a subtle `camera`, take `bg`, `text` and `accent` from the picture's
    own colors, and only then a scene for what the picture lacks (below).
-6. Check `previews/<stem>.txt`: effects cost frame time; keep it at 20 fps.
+6. Finish it with `post` (a little `bloom`, `vignette`) and one or two
+   layers that belong there: `fog` over the falls' feet, falling leaves in
+   three sizes, `rays`. Tie them to a spot with `pinned`. Check
+   `previews/<stem>.txt`.
 
 ### Effects on the picture
 
@@ -383,6 +579,15 @@ drawn scenes.
 ]
 ```
 
+- `key`: moves only what is found of a kind, within `region` (all of the
+  picture without one): `falls` or `sky` for a `flow`, `leaves` for a
+  `sway`, `lamps` for a `light`. A flow on `falls` follows each fall's own
+  way, so it needs no `direction`; far, small falls run slower. An `"auto"`
+  in the list stands for all four.
+- A person or an animal is yours to bring to life, as only you can tell hair
+  from cloth: add to the `"auto"` a `sway` on loose hair, ribbons, a skirt's
+  hem or a tail (`strength` 0.0015–0.0025, `speed` 0.2–0.3, `scale` 3), each
+  a tight polygon that stays off faces, hands and hard things.
 - `region`: a polygon in picture coordinates, 3 to 64 points. Keep it tight
   around what moves: everything inside moves with it, so a flow region that
   takes in rock or a building smears them. Several thin regions (one per
@@ -410,8 +615,8 @@ drawn scenes.
   (0 steady, 0.3 a lamp, 0.6 a fire), `speed` how fast (0.3 a lamp, 1.5 a
   torch), `color` a hex for the halo (default the lights' own color), and
   `"key": "bright"` for cold lights (moon, neon) that aren't warm.
-- Cost: each region renders up to about 120,000 pixels per frame, no finer
-  than the window shows the picture. Big regions cost the most.
+- Cost: next to nothing. The GPU draws them, all of a picture's effects in
+  about a millisecond.
 
 ### A scene on a picture
 
@@ -553,5 +758,5 @@ lanterns small, dim and slow and near ones large, bright and faster.
 ## Sharing
 
 The share button on a theme's card saves it as one `<name>.gentletheme` file
-with its scene, image and video inside. Anyone imports it in Configuration › Theme
+with its scene, shaders, images and video inside. Anyone imports it in Configuration › Theme
 (Import…, a link, or dropping the file).

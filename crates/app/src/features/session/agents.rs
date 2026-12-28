@@ -27,8 +27,9 @@ use crate::shared::ui;
 use crate::shared::ui::ScrollArea as _;
 use gentle_core::activity::{
     AgentTally, AgentTask, Progress, ProjectedProgress, Thread, ThreadItem, format_cost,
-    helper_progress, is_active_status,
+    helper_progress, is_active_status, known_cost,
 };
+use gentle_core::command_center::AgentNumbers;
 use gentle_core::gentle_state::{Job, JobOutcome, JobTally};
 use gentle_core::header_layout::label_width;
 use gentle_core::transcript::format_tokens;
@@ -177,21 +178,36 @@ impl<'a> Helper<'a> {
     }
 
     /// The widget's entry for this helper, whichever source leads.
-    fn live(&self) -> Option<&'a AgentTask> {
+    pub(super) fn live(&self) -> Option<&'a AgentTask> {
         match *self {
             Self::Structured(_, live) => live,
             Self::Legacy(task) => Some(task),
         }
     }
 
+    pub(super) fn launched_at(&self) -> Option<u64> {
+        self.live()?.summary.created_at
+    }
+
+    /// Why it failed, when that is known.
+    pub(super) fn error(&self) -> Option<&str> {
+        self.live()?.summary.error.as_deref()
+    }
+
+    /// The start of what it was asked to do: a long one is cut.
+    pub(super) fn prompt(&self) -> Option<&str> {
+        self.live()?.summary.prompt.as_deref()
+    }
+
     pub(super) fn label(&self) -> Option<&str> {
         self.live()?.summary.label.as_deref()
     }
 
-    /// What it spent, where the structured channel carries it.
+    /// What it spent, where the structured channel carries it and the
+    /// figure is known ([`known_cost`]).
     pub(super) fn cost(&self) -> Option<f64> {
         match self {
-            Self::Structured(agent, _) => Some(agent.usage.cost),
+            Self::Structured(agent, _) => known_cost(&agent.status, agent.usage.cost),
             Self::Legacy(_) => None,
         }
     }
@@ -308,6 +324,15 @@ fn count(value: Option<u64>) -> String {
     value.map_or_else(|| "–".into(), |value| value.to_string())
 }
 
+/// The card's cost: the reported amount, or the honest placeholder while an
+/// in-flight helper has none yet.
+fn cost_value(cost: Option<f64>, cx: &App) -> String {
+    cost.map_or_else(
+        || language::text(cx, "session.agents.unavailable"),
+        format_cost,
+    )
+}
+
 /// Panel state kept on the session.
 #[derive(Default)]
 pub struct AgentsPanel {
@@ -315,11 +340,17 @@ pub struct AgentsPanel {
     pub tab: AgentsTab,
     pub filter: AgentsFilter,
     pub selected: Option<String>,
+    /// The helper read from outside its tab ([`SessionView::read_subagent`]).
+    pub(super) read_outside: Option<String>,
+    /// What tells apart the helpers of the conversation it is of.
+    pub(super) numbers: RefCell<(u64, AgentNumbers)>,
     pub expanded_tools: std::collections::HashSet<(String, usize)>,
     /// The Markdown of the thread on screen (drawn from `&self`).
     pub(super) thread_markdown: RefCell<ThreadMarkdown>,
     /// The thread's auto-follow scroll (drawn from `&self`).
     pub(crate) follow: Follow,
+    /// The detail pane's scroll.
+    pub(crate) detail_scroll: ScrollHandle,
 }
 
 /// The rendered Markdown of the thread the Activity tab shows: one state
@@ -709,11 +740,9 @@ impl SessionView {
                 .iter()
                 .map(|helper| {
                     let (model, cost, tokens) = match helper {
-                        Helper::Structured(agent, _) => (
-                            agent.model.clone(),
-                            Some(agent.usage.cost),
-                            Some(agent.usage.total),
-                        ),
+                        Helper::Structured(agent, _) => {
+                            (agent.model.clone(), helper.cost(), Some(agent.usage.total))
+                        }
                         Helper::Legacy(_) => (None, None, None),
                     };
                     json!({
@@ -918,7 +947,7 @@ pub(super) fn empty_state(icon: IconName, text: impl Into<SharedString>) -> AnyE
 }
 
 /// Wall-clock milliseconds, the unit of the activity document's timestamps.
-pub(super) fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -926,15 +955,29 @@ pub(super) fn now_ms() -> u64 {
 }
 
 impl SessionView {
-    pub(super) fn open_agents(&mut self, select: Option<String>, cx: &mut Context<Self>) {
+    /// Open the Agents window, on the subagent `select` if any.
+    pub(crate) fn open_agents(&mut self, select: Option<String>, cx: &mut Context<Self>) {
         self.agents_panel.open = true;
         if select.is_some() {
             self.agents_panel.selected = select;
+            // Its jobs show no subagent.
+            if self.agents_panel.tab == AgentsTab::Jobs {
+                self.agents_panel.tab = AgentsTab::Agents;
+            }
         }
         self.run_agents_ticker(cx);
         self.sync_subagent_thread(cx);
         cx.emit(super::SessionEvent::AgentsPanelChanged);
         cx.notify();
+    }
+
+    /// The subagent the Agents window is on, while it shows.
+    #[cfg(all(test, unix))]
+    pub(crate) fn agents_window_shows(&self) -> Option<String> {
+        let on_jobs = self.agents_panel.tab == AgentsTab::Jobs;
+        let shows = self.agents_panel.open && !on_jobs;
+        let helper = self.selected_helper().filter(|_| shows)?;
+        Some(helper.id().to_string())
     }
 
     /// Whether the Agents window or the docked panel shows this session.
@@ -1055,10 +1098,12 @@ impl SessionView {
         self.helpers().into_iter().find(|helper| helper.id() == id)
     }
 
-    /// The helper whose activity is on screen: the Agents window's on its
-    /// Activity tab, else the docked panel's.
+    /// The helper whose activity is on screen: the one read from outside, the
+    /// Agents window's on its Activity tab, else the docked panel's.
     fn shown_thread_helper(&self) -> Option<Helper<'_>> {
-        if self.agents_window_on_activity() {
+        if let Some(id) = &self.agents_panel.read_outside {
+            self.helpers().into_iter().find(|helper| helper.id() == id)
+        } else if self.agents_window_on_activity() {
             self.selected_helper()
         } else if self.agents_dock.open {
             self.dock_helper()
@@ -1100,7 +1145,8 @@ impl SessionView {
         cx.notify();
     }
 
-    /// The docked panel's header: how many helpers work, ended and spent.
+    /// The docked panel's header: how many helpers work, ended and spent
+    /// (only costs that are known: an in-flight helper's 0.0 is not one).
     pub fn agents_tally(&self) -> AgentTally {
         AgentTally::of(
             self.helpers()
@@ -1397,6 +1443,7 @@ impl SessionView {
 
         let right = v_flex()
             .id("agents-detail")
+            .debug_selector(|| "agents-detail".into())
             .w(relative(0.36))
             .min_w(rems(240. / 16.))
             .max_w(rems(420. / 16.))
@@ -1406,7 +1453,12 @@ impl SessionView {
             .gap_3()
             .border_l_1()
             .border_color(ui::border())
-            .scroll_y()
+            // The pane scrolls itself: `scroll_y` would wrap it in an area
+            // whose content shrinks to its own width, leaving the cards in a
+            // strip of the pane (issue #1485).
+            .overflow_y_scroll()
+            .track_scroll(&self.agents_panel.detail_scroll)
+            .vertical_scrollbar(&self.agents_panel.detail_scroll)
             .children(selected.map(|helper| self.render_agent_detail(&helper, now, cx)));
 
         let stop_text = language::text(cx, "session.agents.stop");
@@ -1518,7 +1570,10 @@ impl SessionView {
                     panel
                         .child(header)
                         .child(
+                            // The row takes the panel's width: the pane sizes
+                            // itself as a share of it (issue #1485).
                             h_flex()
+                                .w_full()
                                 .flex_1()
                                 .min_h_0()
                                 .child(left)
@@ -1828,6 +1883,7 @@ impl SessionView {
                 let color = status_color(&agent.status);
                 v_flex()
                     .debug_selector(|| "agent-detail-card".into())
+                    .w_full()
                     .gap_4()
                     .child(
                         v_flex().gap_1().child(
@@ -1855,7 +1911,7 @@ impl SessionView {
                     ))
                     .child(stats().child(stat(
                         language::text(cx, "session.agents.detail.cost"),
-                        format_cost(agent.usage.cost),
+                        cost_value(helper.cost(), cx),
                     )))
                     .when(helper.live().is_some() || agent.turns.is_some(), |d| {
                         d.child(
@@ -1909,6 +1965,7 @@ impl SessionView {
                 let s = &task.summary;
                 let color = status_color(&s.status);
                 v_flex()
+                    .w_full()
                     .gap_4()
                     .child(
                         v_flex()
@@ -2296,5 +2353,44 @@ mod tests {
         assert_eq!(lines[2].1, "unavailable");
         assert_eq!(lines[3].1, "unavailable");
         assert_eq!(lines[4].1, "unavailable");
+    }
+
+    #[test]
+    fn an_in_flight_helper_with_zero_cost_is_unknown_not_free() {
+        use super::Helper;
+        let usage = |cost| DesktopAgentUsage {
+            total: 188_000,
+            cost,
+            input: None,
+            output: None,
+            cache: None,
+            reasoning: None,
+        };
+
+        let mut in_flight = agent(None, usage(0.0));
+        let helper = Helper::Structured(&in_flight, None);
+        assert_eq!(helper.cost(), None);
+        assert_eq!(helper.figures(0), "188k");
+
+        // A settled helper's $0.0000 is a real cost (a free or local model).
+        in_flight.status = "completed".into();
+        let settled = Helper::Structured(&in_flight, None);
+        assert_eq!(settled.cost(), Some(0.0));
+        assert_eq!(settled.figures(0), "188k · $0.0000");
+
+        // A cost already reported while it runs is shown.
+        in_flight.status = "running".into();
+        in_flight.usage.cost = 0.0421;
+        let priced = Helper::Structured(&in_flight, None);
+        assert_eq!(priced.cost(), Some(0.0421));
+        assert_eq!(priced.figures(0), "188k · $0.0421");
+    }
+
+    #[gpui::test]
+    fn the_detail_card_shows_unavailable_while_the_cost_is_unknown(cx: &mut TestAppContext) {
+        use super::cost_value;
+        assert_eq!(cx.read(|cx| cost_value(None, cx)), "unavailable");
+        assert_eq!(cx.read(|cx| cost_value(Some(0.0), cx)), "$0.0000");
+        assert_eq!(cx.read(|cx| cost_value(Some(0.0421), cx)), "$0.0421");
     }
 }

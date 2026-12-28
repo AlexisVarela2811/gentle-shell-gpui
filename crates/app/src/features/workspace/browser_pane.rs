@@ -56,7 +56,8 @@ impl Workspace {
         let Some((space, index)) = self.pane_location(pane) else {
             return;
         };
-        let shown = self.current == space && self.spaces[space].active == index;
+        let shown =
+            self.home.is_none() && self.current == space && self.spaces[space].active == index;
         let emptied = !self.spaces[space].tabs[index].state.remove_pane(&pane);
         if emptied {
             self.spaces[space].tabs.remove(index);

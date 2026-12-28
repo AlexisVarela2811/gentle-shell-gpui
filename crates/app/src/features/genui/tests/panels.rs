@@ -703,6 +703,45 @@ fn kanban_drag_between_columns_and_keyboard_move(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn kanban_card_keeps_long_content_inside_the_card(cx: &mut TestAppContext) {
+    let (_host, cx) = open(
+        cx,
+        "kanban",
+        json!({
+            "columns": [{"id": "todo", "label": "To do"}],
+            "cards": [{
+                "id": "a",
+                "title": "A long card title that has to stay inside the card",
+                "column": "todo",
+                "description": "A description long enough to need truncation inside the card",
+                "tags": [
+                    "frontend-component-library",
+                    "backend-api-integration",
+                    "infrastructure-deployment"
+                ],
+                "assignee": "Alexandra Montgomery",
+                "ref": "crates/app/src/features/genui/kanban.rs:1108",
+                "agent": {"name": "really-long-subagent-name-that-does-not-fit-in-the-row"}
+            }]
+        }),
+    );
+    let card = bounds(cx, "genui-card-a");
+    for selector in [
+        "genui-card-ref-a",
+        "genui-card-tag-a-0",
+        "genui-card-tag-a-1",
+        "genui-card-tag-a-2",
+        "genui-card-agent-name-a",
+    ] {
+        let child = bounds(cx, selector);
+        assert!(
+            child.left() >= card.left() && child.right() <= card.right(),
+            "{selector} overflows the card: {child:?} (card {card:?})"
+        );
+    }
+}
+
+#[gpui::test]
 fn chart_hover_select_and_ask(cx: &mut TestAppContext) {
     let (host, cx) = open(
         cx,

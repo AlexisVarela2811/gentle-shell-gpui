@@ -21,7 +21,7 @@ pub use presentation::{LayoutPreset, LayoutProfile, LayoutProfiles, LayoutTool, 
 mod tests;
 
 pub use gentle_core::workspaces::{TabStamps, unique_name};
-pub use store::{load, save};
+pub use store::{load, load_image, remove_image, save, save_image};
 
 /// One pane as saved: enough to build it again.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -77,6 +77,113 @@ pub struct SavedWorkspace {
     pub sidebar_expanded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_group: Option<String>,
+}
+
+/// A workspace on another machine, added by hand under it in the sidebar's
+/// Machines: a folder there that lists that machine's sessions running in
+/// it and starts new ones there. It has no tabs of its own.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedMachineWorkspace {
+    /// The machine's key (its fingerprint) in the machine list.
+    pub machine: String,
+    pub name: String,
+    /// The folder as that machine spells it: absolute, forward slashes.
+    pub root: String,
+    #[serde(default = "shown")]
+    pub sidebar_expanded: bool,
+    /// Its badge as the person chose it, like a local workspace's.
+    #[serde(default, skip_serializing_if = "Badge::is_default")]
+    pub badge: Badge,
+}
+
+/// One of another machine's sessions or shells the person dragged onto one
+/// of its machine workspaces, or back onto the machine: where it lists,
+/// whatever folder it runs in. It never changes where it runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedMachinePin {
+    /// The machine's key (its fingerprint) in the machine list.
+    pub machine: String,
+    #[serde(flatten)]
+    pub item: MachineItem,
+    /// The root of the machine workspace it lists under; none: the
+    /// machine's own list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+}
+
+/// A row of another machine, by the id that machine gives it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineItem {
+    /// A session, by its id.
+    Session(String),
+    /// A relay shell, by its terminal id.
+    Terminal(String),
+}
+
+/// A message written in the Command center and not sent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedMessage {
+    pub text: String,
+    pub to: SavedRecipient,
+    /// What its session was called, to say it while it can't be read.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// The subagent of that session it is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<SavedSubagent>,
+    /// Why it came back; none for the one in the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// Its images, by the name each is kept under ([`save_image`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<SavedFile>,
+    /// Its long pastes, whole.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<String>,
+}
+
+/// A file that goes with a [`SavedMessage`], which stays where it is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedFile {
+    pub path: PathBuf,
+    pub canonical: PathBuf,
+    pub bytes: u64,
+}
+
+/// Who a [`SavedMessage`] is for, told by what it is and never by its name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedRecipient {
+    /// A new session, in the shown workspace.
+    New,
+    /// The same in another one, by its index in `workspaces`.
+    NewIn { workspace: usize },
+    /// The same on the machine with that key.
+    NewOn { machine: String },
+    /// The session of a pane, by where it is in `workspaces`. When what is
+    /// there isn't `pane`, it is gone.
+    Tab {
+        workspace: usize,
+        tab: usize,
+        leaf: usize,
+        pane: SavedPane,
+    },
+    /// A session its machine keeps.
+    Session { machine: String, session: String },
+    /// It closed, or its tab went on to another conversation.
+    Gone,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedSubagent {
+    pub id: String,
+    pub name: String,
+    pub real_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// How a workspace's badge looks: an icon in place of its initials, and a
@@ -306,6 +413,21 @@ where
     Ok(Option::<serde_json::Value>::deserialize(d)?.and_then(|v| T::deserialize(v).ok()))
 }
 
+/// The entries of a list this build can read; one it can't (a kind a newer
+/// build saved) is skipped, keeping the rest of the file.
+fn known_entries<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    // A null (a hand edit) reads as none, like a missing list.
+    Ok(Option::<Vec<serde_json::Value>>::deserialize(d)?
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| T::deserialize(v).ok())
+        .collect())
+}
+
 /// Which presentation the workspace uses for its tabs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -359,6 +481,18 @@ pub struct SavedState {
     pub collapsed_project_groups: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_groups: Vec<ProjectGroupStyle>,
+    /// Workspaces added by hand on other machines, in their sidebar order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machine_workspaces: Vec<SavedMachineWorkspace>,
+    /// Where other machines' sessions and shells were dragged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machine_pins: Vec<SavedMachinePin>,
+    /// The other machines folded in the sidebar, by fingerprint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folded_machines: Vec<String>,
+    /// What is written in the Command center and wasn't sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command_center: Vec<SavedMessage>,
 }
 
 // Read both spellings independently so a mixed-version file is not rejected
@@ -391,6 +525,14 @@ struct SavedStateOnDisk {
     collapsed_project_groups: Vec<String>,
     #[serde(default)]
     project_groups: Vec<ProjectGroupStyle>,
+    #[serde(default)]
+    machine_workspaces: Vec<SavedMachineWorkspace>,
+    #[serde(default, deserialize_with = "known_entries")]
+    machine_pins: Vec<SavedMachinePin>,
+    #[serde(default)]
+    folded_machines: Vec<String>,
+    #[serde(default, deserialize_with = "known_or_none")]
+    command_center: Option<Vec<serde_json::Value>>,
 }
 
 impl From<SavedStateOnDisk> for SavedState {
@@ -412,6 +554,15 @@ impl From<SavedStateOnDisk> for SavedState {
             recent_folders: state.recent_folders,
             collapsed_project_groups: state.collapsed_project_groups,
             project_groups: state.project_groups,
+            machine_workspaces: state.machine_workspaces,
+            machine_pins: state.machine_pins,
+            folded_machines: state.folded_machines,
+            command_center: state
+                .command_center
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|message| serde_json::from_value(message).ok())
+                .collect(),
         }
     }
 }
@@ -441,6 +592,10 @@ impl Default for SavedState {
             recent_folders: Vec::new(),
             collapsed_project_groups: Vec::new(),
             project_groups: Vec::new(),
+            machine_workspaces: Vec::new(),
+            machine_pins: Vec::new(),
+            folded_machines: Vec::new(),
+            command_center: Vec::new(),
         }
     }
 }

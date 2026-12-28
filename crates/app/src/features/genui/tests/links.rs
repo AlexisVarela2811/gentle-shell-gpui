@@ -150,6 +150,29 @@ fn clicking_a_code_ref_asks_to_open_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_code_ref_keeps_a_usable_width_beside_a_long_checklist_label(cx: &mut TestAppContext) {
+    let root = temp("ref-shrink");
+    let label = "a very long checklist item label that fills the whole row ".repeat(4);
+    let (_host, cx) = open(
+        cx,
+        "checklist",
+        json!({"items": [
+            {"id": "a", "label": label, "ref": {"path": "src/a.rs", "line": 3}}
+        ]}),
+        &root,
+    );
+    cx.run_until_parked();
+    let chip = cx
+        .debug_bounds("genui-item-ref-a")
+        .expect("the code-ref chip is drawn");
+    assert!(
+        chip.size.width >= px(60.),
+        "the code-ref chip collapsed to {chip:?}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[gpui::test]
 fn an_erd_tables_ref_opens_from_its_header(cx: &mut TestAppContext) {
     let root = temp("erd-ref");
     let (host, cx) = open(

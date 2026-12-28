@@ -14,6 +14,8 @@ use serde_json::{Map, Value, json};
 
 use super::parse_iso_ms;
 
+pub mod earlier;
+
 /// The session format read here. Pi migrates older files when it loads
 /// them (and rewrites them), so they are left to it.
 const VERSION: u64 = 3;
@@ -27,15 +29,14 @@ pub fn messages(text: &str) -> Option<Vec<Value>> {
         .lines()
         .filter(|line| !line.trim().is_empty())
         .filter_map(|line| serde_json::from_str::<Value>(line).ok());
-    let header = lines.next()?;
-    if header["type"] != "session"
-        || !header["id"].is_string()
-        || header["version"].as_u64().unwrap_or(1) < VERSION
-    {
+    if !is_header(&lines.next()?) {
         return None;
     }
     let entries: Vec<Value> = lines.filter(|entry| entry["type"] != "session").collect();
-    let context = context_entries(active_path(&entries)?);
+    let path = active_path(&entries, |entry| {
+        (entry["id"].as_str(), entry["parentId"].as_str())
+    });
+    let context = context_entries(path?);
     let mut edits = HashMap::new();
     for entry in &context {
         if entry["type"] == "context_edit"
@@ -59,12 +60,23 @@ pub fn messages(text: &str) -> Option<Vec<Value>> {
     )
 }
 
+/// Whether a file's first line says it is a session in the current format.
+fn is_header(line: &Value) -> bool {
+    line["type"] == "session"
+        && line["id"].is_string()
+        && line["version"].as_u64().unwrap_or(1) >= VERSION
+}
+
 /// The entries from the root to the file's last entry, Pi's leaf after a
-/// load (`_buildIndex`). `None` when the parents loop.
-fn active_path(entries: &[Value]) -> Option<Vec<&Value>> {
-    let by_id: HashMap<&str, &Value> = entries
+/// load (`_buildIndex`). `link` gives an entry's id and its parent's. `None`
+/// when the parents loop.
+fn active_path<E>(
+    entries: &[E],
+    link: impl Fn(&E) -> (Option<&str>, Option<&str>),
+) -> Option<Vec<&E>> {
+    let by_id: HashMap<&str, &E> = entries
         .iter()
-        .filter_map(|entry| Some((entry["id"].as_str()?, entry)))
+        .filter_map(|entry| Some((link(entry).0?, entry)))
         .collect();
     let mut path = Vec::new();
     let mut current = entries.last();
@@ -73,8 +85,8 @@ fn active_path(entries: &[Value]) -> Option<Vec<&Value>> {
             return None;
         }
         path.push(entry);
-        current = entry["parentId"]
-            .as_str()
+        current = link(entry)
+            .1
             .filter(|id| !id.is_empty())
             .and_then(|id| by_id.get(id).copied());
     }
@@ -200,17 +212,20 @@ fn copy(entry: &Value, key: &str, message: &mut Map<String, Value>) {
     }
 }
 
-/// The entry's time in milliseconds, as `new Date(timestamp).getTime()`
-/// gives it (`null` for one it can't read).
 fn stamped(mut message: Map<String, Value>, entry: &Value) -> Value {
-    let at = match entry.get("timestamp") {
+    message.insert("timestamp".into(), stamp(entry.get("timestamp")));
+    Value::Object(message)
+}
+
+/// An entry's time in milliseconds, as `new Date(timestamp).getTime()`
+/// gives it (`null` for one it can't read).
+fn stamp(timestamp: Option<&Value>) -> Value {
+    match timestamp {
         Some(Value::String(iso)) => parse_iso_ms(iso).map_or(Value::Null, Value::from),
         Some(Value::Number(ms)) => Value::Number(ms.clone()),
         Some(Value::Null) => json!(0),
         _ => Value::Null,
-    };
-    message.insert("timestamp".into(), at);
-    Value::Object(message)
+    }
 }
 
 /// JavaScript's truthiness.

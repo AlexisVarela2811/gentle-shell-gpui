@@ -256,7 +256,7 @@ impl EdgePath {
             })
             .find_map(|v| {
                 let len = v.x.hypot(v.y);
-                (len > 1e-3).then(|| Point {
+                (len > 1e-3).then_some(Point {
                     x: v.x / len,
                     y: v.y / len,
                 })

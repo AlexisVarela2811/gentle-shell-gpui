@@ -2,15 +2,19 @@
 //! Flow and Foliage Sway: a region of the picture keeps flowing (water,
 //! clouds) or ripples in place (leaves), so the painting's own pixels move.
 //!
-//! GPUI has no custom shaders, so this runs on the CPU in the scene thread:
-//! each effect's region is prepared once (its pixels, soft-edged mask and
-//! per-pixel phase), and each frame renders it into a small patch the window
-//! paints over the picture where the camera puts it. A heavy effect slows
-//! the scene's frame rate, like a heavy scene, instead of costing more.
+//! The GPU draws them (`gpu/effects.wgsl`) from what is prepared here once:
+//! each region's soft-edged mask, and its lights lit ([`Effects::maps`]).
+//! Where it can't (no GPU to use, an animated GIF), the same runs on the CPU
+//! in the scene thread: each frame renders every region into a small patch
+//! the window paints over the picture where the camera puts it. A heavy
+//! effect then slows the scene's frame rate, like a heavy scene, instead of
+//! costing more.
 
 use std::sync::Arc;
 
-use super::model::{Effect, EffectKind};
+use gentle_core::picture_motion::{self, Found};
+
+use super::model::{Effect, EffectKind, Key, MAX_EFFECTS};
 
 /// The most pixels one effect's patch renders per frame; a larger region is
 /// rendered at a lower resolution (and drawn scaled up).
@@ -20,6 +24,14 @@ const PATCH_BUDGET: f32 = 120_000.;
 /// many regions costs about what one with four does (every patch is also
 /// uploaded to the GPU each frame).
 const TOTAL_BUDGET: f32 = 480_000.;
+
+/// The most pixels of the mask of an effect that looks for its own pixels:
+/// what it finds may be a few pixels wide in a whole picture.
+const FOUND_BUDGET: f32 = 900_000.;
+
+/// An effect that finds less than this share of the picture isn't worth
+/// drawing.
+const TOO_LITTLE: f32 = 2e-4;
 
 /// The theme's picture, decoded once.
 pub struct Picture {
@@ -38,6 +50,12 @@ impl Picture {
             height: image.height() as usize,
             rgba: image.into_raw(),
         })
+    }
+
+    /// The picture as it was decoded.
+    pub fn into_image(self) -> image::RgbaImage {
+        image::RgbaImage::from_raw(self.width as u32, self.height as u32, self.rgba)
+            .unwrap_or_default()
     }
 
     /// Bilinear sample at image pixel coordinates, clamped to the picture.
@@ -76,6 +94,22 @@ pub struct Patch {
     pub bgra: Arc<Vec<u8>>,
 }
 
+/// An effect as the GPU takes it: the region's mask in the alpha of a small
+/// picture over `area` of the theme's (`[x, y, w, h]`, 0–1), with a light's
+/// lit pixels in its colors.
+pub struct Map {
+    pub effect: Effect,
+    pub area: [f32; 4],
+    /// The region's height over its width, in picture pixels.
+    pub tall: f32,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    /// Red and green hold which way the picture runs there, and how far (a
+    /// length of 1 is all of the effect's strength), from -1 to 1.
+    pub led: bool,
+}
+
 /// An effect ready to render: where its patch sits in the picture, at what
 /// resolution, and what doesn't change from frame to frame.
 struct Prepared {
@@ -92,11 +126,15 @@ struct Prepared {
     phase: Vec<f32>,
     /// A light's region fully lit, per patch pixel; empty for the others.
     lit: Vec<[u8; 3]>,
+    /// Which way a found fall runs, per patch pixel; empty for the others.
+    run: Vec<[f32; 2]>,
 }
 
 /// The picture's effects, prepared for the scale they're shown at.
 pub struct Effects {
     picture: Picture,
+    /// What some of them look for in it.
+    found: Option<Found>,
     effects: Vec<Effect>,
     prepared: Vec<Prepared>,
     /// The (rounded) scale `prepared` was made for: window pixels per
@@ -106,9 +144,68 @@ pub struct Effects {
 
 impl Effects {
     pub fn new(picture: Picture, effects: &[Effect]) -> Self {
+        let look = effects.iter().any(|e| e.key.is_some());
+        Self::looking(picture, effects, look)
+    }
+
+    /// [`Self::new`], looking for what could move in the picture when `look`
+    /// even if no effect asks ([`Self::found`]).
+    pub fn looking(picture: Picture, effects: &[Effect], look: bool) -> Self {
+        let found = look.then(|| find(&picture)).flatten();
+        // A light on each lamp found, within its region.
+        let lamps = found.iter().flat_map(|f| &f.lamps);
+        let mut expanded: Vec<Effect> = Vec::with_capacity(effects.len());
+        for effect in effects {
+            if effect.key != Some(Key::Lamps) {
+                expanded.push(effect.clone());
+                continue;
+            }
+            for lamp in lamps.clone() {
+                let [x0, y0, x1, y1] = lamp.region;
+                if !contains(&effect.region, (x0 + x1) / 2., (y0 + y1) / 2.) {
+                    continue;
+                }
+                expanded.push(Effect {
+                    region: within(&effect.region, lamp.region),
+                    key: None,
+                    // As wide as the room around it: its halo ends in
+                    // nothing, not at a box.
+                    feather: picture_motion::LAMP_ROOM,
+                    ..effect.clone()
+                });
+                if lamp.flame {
+                    // It also leans and stretches, more than its foot does.
+                    let [x0, y0, x1, y1] = lamp.lit;
+                    let (w, h) = (x1 - x0, y1 - y0);
+                    expanded.push(Effect {
+                        kind: EffectKind::Sway {
+                            scale: 1.6,
+                            ratio: 1.4,
+                        },
+                        region: within(
+                            &effect.region,
+                            [
+                                (x0 - w * 0.6).max(0.),
+                                (y0 - h * 0.35).max(0.),
+                                (x1 + w * 0.6).min(1.),
+                                y1 - h * 0.12,
+                            ],
+                        ),
+                        key: None,
+                        feather: (w * 0.5).min(0.012),
+                        speed: 0.9,
+                        strength: (w * 0.13).min(0.0035),
+                    });
+                }
+            }
+        }
+        // Cut to its region, a flame can be left with nothing.
+        expanded.retain(|effect| effect.region.len() >= 3);
+        expanded.truncate(MAX_EFFECTS);
         Self {
             picture,
-            effects: effects.to_vec(),
+            found,
+            effects: expanded,
             prepared: Vec::new(),
             shown: 0.,
         }
@@ -123,6 +220,48 @@ impl Effects {
             .iter()
             .map(|p| render(&self.picture, p, t))
             .collect()
+    }
+
+    /// Every effect ready for the GPU.
+    pub fn maps(&self) -> Vec<Map> {
+        let (pw, ph) = (self.picture.width as f32, self.picture.height as f32);
+        self.prepare_at(1., FOUND_BUDGET)
+            .iter()
+            .map(|p| {
+                let (w, h) = (p.width as f32 * p.step, p.height as f32 * p.step);
+                let rgba = (0..p.mask.len())
+                    .flat_map(|i| {
+                        let [r, g, b] = match p.run.get(i) {
+                            Some([x, y]) => {
+                                let byte = |n: f32| ((n * 0.5 + 0.5) * 255.).round() as u8;
+                                [byte(*x), byte(*y), 0]
+                            }
+                            None => p.lit.get(i).copied().unwrap_or_default(),
+                        };
+                        [r, g, b, (p.mask[i] * 255.).round() as u8]
+                    })
+                    .collect();
+                Map {
+                    effect: p.effect.clone(),
+                    area: [p.left / pw, p.top / ph, w / pw, h / ph],
+                    tall: h / w,
+                    width: p.width as u32,
+                    height: p.height as u32,
+                    rgba,
+                    led: !p.run.is_empty(),
+                }
+            })
+            .collect()
+    }
+
+    /// What was looked for in the picture and found, if anything was.
+    pub fn found(&self) -> Option<&Found> {
+        self.found.as_ref()
+    }
+
+    /// The picture, given back once the effects are prepared.
+    pub fn into_picture(self) -> Picture {
+        self.picture
     }
 
     /// The `index`th rendered effect at scene time `t`, at full resolution,
@@ -158,19 +297,67 @@ impl Effects {
             .min(1.);
         if shown != self.shown {
             self.shown = shown;
-            let budget = PATCH_BUDGET.min(TOTAL_BUDGET / self.effects.len().max(1) as f32);
-            self.prepared = self
-                .effects
-                .iter()
-                .filter_map(|effect| prepare(&self.picture, effect, 1. / shown, budget))
-                .collect();
+            self.prepared = self.prepare_at(shown, 0.);
         }
     }
+
+    /// Every effect prepared for a picture shown at `shown`, those that look
+    /// for their pixels in at least `found` of them.
+    fn prepare_at(&self, shown: f32, found: f32) -> Vec<Prepared> {
+        let budget = PATCH_BUDGET.min(TOTAL_BUDGET / self.effects.len().max(1) as f32);
+        self.effects
+            .iter()
+            .filter_map(|effect| {
+                let budget = match effect.key {
+                    Some(_) => budget.max(found),
+                    None => budget,
+                };
+                let (picture, seen) = (&self.picture, self.found.as_ref());
+                prepare(picture, seen, effect, 1. / shown, budget)
+            })
+            .collect()
+    }
+}
+
+/// What could move in `picture`, read at a size that says enough.
+fn find(picture: &Picture) -> Option<Found> {
+    let (width, height) = picture_motion::reading_size(picture.width as u32, picture.height as u32);
+    let whole = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
+        picture.width as u32,
+        picture.height as u32,
+        &picture.rgba,
+    )?;
+    let small = image::imageops::thumbnail(&whole, width, height);
+    picture_motion::find(small.as_raw(), width as usize, height as usize)
+}
+
+/// `values` of what was found at (u, v) of the picture, between its pixels.
+fn found_at(found: &Found, values: &[f32], u: f32, v: f32) -> f32 {
+    let x = (u * found.width as f32 - 0.5).clamp(0., (found.width - 1) as f32);
+    let y = (v * found.height as f32 - 0.5).clamp(0., (found.height - 1) as f32);
+    let (x0, y0) = (x as usize, y as usize);
+    let (x1, y1) = (
+        (x0 + 1).min(found.width - 1),
+        (y0 + 1).min(found.height - 1),
+    );
+    let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+    let at = |x: usize, y: usize| values[y * found.width + x];
+    let top = at(x0, y0) + (at(x1, y0) - at(x0, y0)) * fx;
+    let bottom = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * fx;
+    top + (bottom - top) * fy
 }
 
 /// `effect` ready to render in at most `budget` pixels, never finer than
 /// `finest` picture pixels per patch pixel.
-fn prepare(picture: &Picture, effect: &Effect, finest: f32, budget: f32) -> Option<Prepared> {
+/// An effect that looks for its pixels keeps to those `found`; one that
+/// finds next to nothing isn't drawn.
+fn prepare(
+    picture: &Picture,
+    found: Option<&Found>,
+    effect: &Effect,
+    finest: f32,
+    budget: f32,
+) -> Option<Prepared> {
     let (w, h) = (picture.width as f32, picture.height as f32);
     let points: Vec<(f32, f32)> = effect.region.iter().map(|(u, v)| (u * w, v * h)).collect();
     let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0f32, 0f32);
@@ -189,15 +376,37 @@ fn prepare(picture: &Picture, effect: &Effect, finest: f32, budget: f32) -> Opti
     let feather = (effect.feather * w).max(0.5);
     let mut mask = Vec::with_capacity(width * height);
     let mut phase = Vec::with_capacity(width * height);
+    let looked = match effect.key {
+        None => None,
+        Some(key) => {
+            let found = found?;
+            Some(match key {
+                Key::Falls => (found, &found.falls),
+                Key::Leaves => (found, &found.leaves),
+                Key::Sky => (found, &found.sky),
+                Key::Lamps => return None,
+            })
+        }
+    };
+    let falls = effect.key == Some(Key::Falls) && matches!(effect.kind, EffectKind::Flow { .. });
+    let mut run = Vec::new();
     for py in 0..height {
         for px in 0..width {
             let (x, y) = (x0 + (px as f32 + 0.5) * step, y0 + (py as f32 + 0.5) * step);
-            let inside = contains(&points, x, y);
-            mask.push(if inside {
-                smoothstep(edge_distance(&points, x, y) / feather)
+            let seen = looked.map_or(1., |(found, values)| found_at(found, values, x / w, y / h));
+            mask.push(if seen > 0. && contains(&points, x, y) {
+                seen * smoothstep(edge_distance(&points, x, y) / feather)
             } else {
                 0.
             });
+            if let Some((found, _)) = looked.filter(|_| falls) {
+                // A fall far away is small and seems to run slowly.
+                let i = ((y / h * found.height as f32) as usize).min(found.height - 1)
+                    * found.width
+                    + ((x / w * found.width as f32) as usize).min(found.width - 1);
+                let near = 0.3 + 0.7 * found.near[i];
+                run.push(found.run[i].map(|n| n * near));
+            }
             // Low-frequency noise across the region, in region units, so
             // neighbors move together and distant parts don't move in unison.
             let (u, v) = ((x - x0) / bw, (y - y0) / bh);
@@ -207,6 +416,10 @@ fn prepare(picture: &Picture, effect: &Effect, finest: f32, budget: f32) -> Opti
                 EffectKind::Light { .. } => value_noise(u * 2.3, v * 2.3 * bh / bw),
             });
         }
+    }
+    let share = mask.iter().sum::<f32>() * step * step / (w * h);
+    if looked.is_some() && share < TOO_LITTLE {
+        return None;
     }
     let lit = match effect.kind {
         EffectKind::Light { .. } => {
@@ -231,6 +444,7 @@ fn prepare(picture: &Picture, effect: &Effect, finest: f32, budget: f32) -> Opti
         mask,
         phase,
         lit,
+        run,
     })
 }
 
@@ -265,8 +479,8 @@ fn light(picture: &Picture, grid: &Grid, effect: &Effect) -> Vec<[u8; 3]> {
     for py in 0..grid.height {
         for px in 0..grid.width {
             let c = picture.sample(
-                grid.left + (px as f32 + 0.5) * grid.step,
-                grid.top + (py as f32 + 0.5) * grid.step,
+                grid.left + (px as f32 + 0.5) * grid.step - 0.5,
+                grid.top + (py as f32 + 0.5) * grid.step - 0.5,
             );
             luma.push((0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255.);
             base.push([c[0], c[1], c[2], 0.]);
@@ -395,14 +609,15 @@ fn render(picture: &Picture, p: &Prepared, t: f64) -> Patch {
                 continue;
             }
             let (x, y) = (
-                p.left + (px as f32 + 0.5) * p.step,
-                p.top + (py as f32 + 0.5) * p.step,
+                p.left + (px as f32 + 0.5) * p.step - 0.5,
+                p.top + (py as f32 + 0.5) * p.step - 0.5,
             );
             let color = match p.effect.kind {
                 // Flow map: two copies sliding along the direction half a
                 // cycle apart, each faded out as it jumps back, so the loop
                 // never shows a seam.
                 EffectKind::Flow { direction } => {
+                    let direction = p.run.get(i).map_or(direction, |[x, y]| (*x, *y));
                     let travel = p.effect.strength * ph;
                     let time = cycles + f64::from(p.phase[i]) * 0.8;
                     let a = time.fract() as f32;
@@ -478,6 +693,36 @@ fn contains(points: &[(f32, f32)], x: f32, y: f32) -> bool {
     inside
 }
 
+/// The part of a polygon inside `[x0, y0, x1, y1]`: cut along each side in
+/// turn. Empty when they don't meet.
+fn within(points: &[(f32, f32)], [x0, y0, x1, y1]: [f32; 4]) -> Vec<(f32, f32)> {
+    type Point = (f32, f32);
+    // How far inside each side a point is.
+    let sides: [&dyn Fn(Point) -> f32; 4] = [
+        &|(x, _)| x - x0,
+        &|(x, _)| x1 - x,
+        &|(_, y)| y - y0,
+        &|(_, y)| y1 - y,
+    ];
+    let mut left = points.to_vec();
+    for inside in sides {
+        let mut cut = Vec::with_capacity(left.len() + 4);
+        for (i, &a) in left.iter().enumerate() {
+            let b = left[(i + 1) % left.len()];
+            let (at_a, at_b) = (inside(a), inside(b));
+            if at_a >= 0. {
+                cut.push(a);
+            }
+            if (at_a >= 0.) != (at_b >= 0.) {
+                let k = at_a / (at_a - at_b);
+                cut.push((a.0 + (b.0 - a.0) * k, a.1 + (b.1 - a.1) * k));
+            }
+        }
+        left = cut;
+    }
+    left
+}
+
 /// The distance from (x, y) to the polygon's nearest edge.
 fn edge_distance(points: &[(f32, f32)], x: f32, y: f32) -> f32 {
     let mut best = f32::MAX;
@@ -534,10 +779,27 @@ mod tests {
         Effect {
             kind,
             region: vec![(0.25, 0.25), (0.75, 0.25), (0.75, 0.75), (0.25, 0.75)],
+            key: None,
             feather: 0.,
             speed: 1.,
             strength,
         }
+    }
+
+    #[test]
+    fn a_found_lamp_keeps_to_the_region_it_was_asked_in() {
+        // A triangle that only takes in one corner of the box.
+        let asked = [(0., 0.), (0.5, 0.), (0., 0.5)];
+        let cut = within(&asked, [0.1, 0.1, 0.6, 0.6]);
+        assert!(cut.len() >= 3);
+        for (x, y) in cut {
+            assert!(x >= 0.099 && y >= 0.099 && x + y <= 0.501, "({x}, {y})");
+        }
+        // One that holds the whole box leaves it as it is.
+        let whole = [(0., 0.), (1., 0.), (1., 1.), (0., 1.)];
+        let mut kept = within(&whole, [0.2, 0.3, 0.4, 0.6]);
+        kept.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(kept, [(0.2, 0.3), (0.2, 0.6), (0.4, 0.3), (0.4, 0.6)]);
     }
 
     #[test]

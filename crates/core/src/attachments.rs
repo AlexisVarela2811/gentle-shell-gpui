@@ -8,12 +8,16 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::ops::Range;
+use std::ops::{Range, RangeBounds};
 use std::path::{Path, PathBuf};
 
 use crate::backend::Backend;
 
 // ── Files ──────────────────────────────────────────────────────────────────
+
+/// The largest file the session host keeps for an upload, matching
+/// `gentle-shell-server`'s `save_file` limit (15 MiB).
+pub const MAX_HOST_FILE_BYTES: u64 = 15 * 1024 * 1024;
 
 /// A regular file waiting in the composer, sent to the agent by path: the
 /// agent reads it with its own tools, nothing of it is inlined.
@@ -22,7 +26,8 @@ pub struct AttachedFile {
     /// The file's name, as its card and the sent prompt name it.
     pub name: String,
     /// The file as it was dropped or picked: what its card, its tooltip and
-    /// the prompt name it by.
+    /// the prompt name it by. When `remote` is set this is the absolute host
+    /// path the other machine returned, not a path on this computer.
     pub path: PathBuf,
     /// [`AttachedFile::path`] with symlinks and `.`/`..` resolved, as far as
     /// the disk could (the path itself when it could not): two spellings of one
@@ -31,6 +36,15 @@ pub struct AttachedFile {
     pub canonical: PathBuf,
     /// Its size in bytes, as its card shows it.
     pub bytes: u64,
+    /// The machine the file lives on when it was uploaded from a remote tab:
+    /// `None` for a file on this computer.
+    pub remote: Option<String>,
+}
+
+/// The `save_file` request that gives the session host `name` with bytes
+/// encoded as base64 `data`; the host answers with `{"path": …}`.
+pub fn save_file_command(name: &str, data: &str) -> serde_json::Value {
+    serde_json::json!({"type": "save_file", "name": name, "data": data})
 }
 
 /// Why a file was not attached.
@@ -209,7 +223,9 @@ fn relative(path: &Path, cwd: &Path) -> String {
 }
 
 /// `text` followed by the block naming `files`, one path per line; the block
-/// alone when `text` is blank. Contents stay out: the agent reads them.
+/// alone when `text` is blank. Contents stay out: the agent reads them. A
+/// file uploaded to another machine is named by its absolute host path,
+/// marked with the machine it lives on.
 pub fn with_files(
     text: &str,
     files: &[AttachedFile],
@@ -221,7 +237,10 @@ pub fn with_files(
     }
     let block = files
         .iter()
-        .map(|file| format!("- {}", message_path(&file.path, cwd, backend)))
+        .map(|file| match &file.remote {
+            Some(machine) => format!("- {} (on {machine})", file.path.to_string_lossy()),
+            None => format!("- {}", message_path(&file.path, cwd, backend)),
+        })
         .collect::<Vec<_>>()
         .join("\n");
     if text.trim().is_empty() {
@@ -239,7 +258,8 @@ const FILES_HEADER: &str = "Attached files:";
 /// [`with_files`] wrote comes out (the message's last lines, a `- ` path per
 /// line, after a blank line or at its very start). Anything else — a text
 /// that mentions the header, a block that is not last, a line without `- ` —
-/// stays in the body. The body has no trailing blank lines.
+/// stays in the body. The body has no trailing blank lines. A path comes
+/// without the machine it was marked with ([`without_machine`]).
 pub fn split_files(message: &str) -> (&str, Vec<&str>) {
     let trimmed = message.trim_end();
     // Line starts, so the block's lines and the body stay slices of `trimmed`.
@@ -258,7 +278,7 @@ pub fn split_files(message: &str) -> (&str, Vec<&str>) {
     while ix > 0 {
         let text = line(ix - 1);
         match text.strip_prefix("- ").filter(|path| !path.is_empty()) {
-            Some(path) => files.push(path),
+            Some(path) => files.push(without_machine(path)),
             None => break,
         }
         ix -= 1;
@@ -280,21 +300,64 @@ pub fn split_files(message: &str) -> (&str, Vec<&str>) {
     (body, files)
 }
 
-/// Transcript display text; never used to build the outbound prompt.
-pub fn mixed_attachment_text(message: &str, images: usize) -> &str {
+/// A `path` of the block without the ` (on machine)` [`with_files`] marks an
+/// uploaded file's with. Those are absolute, on a machine of any system, so a
+/// relative path is whole.
+fn without_machine(path: &str) -> &str {
+    let absolute = path.starts_with(['/', '\\']) || path.get(1..3) == Some(":\\");
+    match path.rsplit_once(" (on ") {
+        Some((file, machine)) if absolute && machine.ends_with(')') => file,
+        _ => path,
+    }
+}
+
+/// The note Pi ends a message with for an image it made smaller.
+fn is_shrunk_note(line: &str) -> bool {
     static NOTE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^\[Image: original [1-9][0-9]*x[1-9][0-9]*, displayed at [1-9][0-9]*x[1-9][0-9]*\. Multiply coordinates by [0-9]+\.[0-9]{2} to map to original image\.\]$").expect("valid image resize note")
     });
+    NOTE.is_match(line)
+}
+
+/// The same for one it couldn't make small enough, and left out.
+fn is_left_out_note(line: &str) -> bool {
+    line == "[Image omitted: could not be resized below the inline image size limit.]"
+}
+
+/// `message` without the last lines that are a `note`, one for each of its
+/// `images` at most.
+fn without_notes(message: &str, images: usize, note: impl Fn(&str) -> bool) -> &str {
     let mut prefix = message;
     for _ in 0..images {
-        let Some((rest, last)) = prefix.trim_end().rsplit_once('\n') else {
-            break;
-        };
-        if !NOTE.is_match(last) {
+        let left = prefix.trim_end();
+        let (rest, last) = left.rsplit_once('\n').unwrap_or(("", left));
+        if !note(last) {
             break;
         }
         prefix = rest.trim_end();
     }
+    prefix
+}
+
+/// Whether a message that the conversation shows, with `shown_images`, is
+/// `sent`, which had `images`: Pi adds a note under it for each one it made
+/// smaller or left out. In one without images those words are the user's.
+pub fn is_sent(shown: &str, shown_images: usize, sent: &str, images: usize) -> bool {
+    let sent = sent.trim();
+    if shown.trim() == sent && shown_images == images {
+        return true;
+    }
+    let words = without_notes(shown, images, |line| {
+        is_shrunk_note(line) || is_left_out_note(line)
+    });
+    let notes = shown[words.len()..].lines();
+    let left_out = notes.filter(|line| is_left_out_note(line)).count();
+    words.trim() == sent && shown_images + left_out == images
+}
+
+/// Transcript display text; never used to build the outbound prompt.
+pub fn mixed_attachment_text(message: &str, images: usize) -> &str {
+    let prefix = without_notes(message, images, is_shrunk_note);
     if prefix.len() < message.len() && !split_files(prefix).1.is_empty() {
         prefix
     } else {
@@ -373,11 +436,12 @@ pub fn summary(message: &str) -> String {
 
 /// The warning for the `files` `exists` says are gone from disk, naming each
 /// on its own line: nothing is sent until they are removed from the
-/// composer. `None` when they are all there.
+/// composer. `None` when they are all there. A remote file lives on its
+/// host, so it is not checked here.
 pub fn missing_files(files: &[AttachedFile], exists: impl Fn(&Path) -> bool) -> Option<String> {
     let gone = files
         .iter()
-        .filter(|file| !exists(&file.path))
+        .filter(|file| file.remote.is_none() && !exists(&file.path))
         .map(|file| {
             format!(
                 "{} is no longer there; remove it from the attachments to send.",
@@ -570,6 +634,22 @@ pub fn renumber(text: &str, kind: Kind, kept: &[usize]) -> String {
     out
 }
 
+/// `text` after `by` other attachments of `kind`: its tokens with one of
+/// `numbers` move up by as many. Any other number stays as typed.
+pub fn shift(text: &str, kind: Kind, numbers: impl RangeBounds<usize>, by: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (range, number) in find_tokens(text, kind) {
+        if by > 0 && numbers.contains(&number) {
+            out.push_str(&text[last..range.start]);
+            out.push_str(&token(kind, number.saturating_add(by)));
+            last = range.end;
+        }
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 // ── Pasted text ────────────────────────────────────────────────────────────
 
 /// A paste of at least this many lines, or this many characters, is kept
@@ -664,6 +744,7 @@ mod tests {
             path: PathBuf::from(path),
             canonical: PathBuf::from(path),
             bytes: 0,
+            remote: None,
         }
     }
 
@@ -674,7 +755,138 @@ mod tests {
             path: PathBuf::from(path),
             canonical: PathBuf::from(path),
             bytes: 0,
+            remote: None,
         }
+    }
+
+    /// A file uploaded to the machine `machine`, at `path` there.
+    fn remote_file(name: &str, path: &str, machine: &str) -> AttachedFile {
+        AttachedFile {
+            name: name.to_string(),
+            path: PathBuf::from(path),
+            canonical: PathBuf::from(path),
+            bytes: 0,
+            remote: Some(machine.to_string()),
+        }
+    }
+
+    /// S9: the host request that keeps a file's bytes under `name`.
+    #[test]
+    fn save_file_command_carries_the_name_and_base64_data() {
+        assert_eq!(
+            save_file_command("report.pdf", "aGVsbG8="),
+            serde_json::json!({"type": "save_file", "name": "report.pdf", "data": "aGVsbG8="})
+        );
+    }
+
+    /// S6: a remote file's absolute host path is named as the host returned
+    /// it, marked with the machine it lives on, whatever this computer's
+    /// folder or backend is; local files keep their old block byte for byte.
+    #[test]
+    fn remote_files_are_named_by_their_host_path_and_machine() {
+        let cwd = Path::new("/work");
+        let wsl = Backend::Wsl {
+            distro: "Ubuntu".to_string(),
+        };
+        let files = [
+            named("main.rs", "/work/src/main.rs"),
+            remote_file(
+                "report.pdf",
+                "/srv/gentle/uploads/s1/abc/report.pdf",
+                "studio",
+            ),
+        ];
+        assert_eq!(
+            with_files("look", &files, cwd, Some(&wsl)),
+            "look\n\nAttached files:\n- src/main.rs\n- /srv/gentle/uploads/s1/abc/report.pdf (on studio)"
+        );
+        // A host path under the local folder is still the host's absolute path.
+        let remote = [remote_file("report.pdf", "/work/report.pdf", "studio")];
+        assert_eq!(
+            with_files("", &remote, cwd, None),
+            "Attached files:\n- /work/report.pdf (on studio)"
+        );
+        let message = with_files("look", &files, cwd, Some(&wsl));
+        assert_eq!(split_files(&message).0, "look");
+        assert_eq!(
+            split_files(&message).1,
+            vec!["src/main.rs", "/srv/gentle/uploads/s1/abc/report.pdf"]
+        );
+        assert_eq!(typed(&message), "look");
+    }
+
+    /// What shows a sent file (its tile, a preview) gets its path, without
+    /// the machine the agent is told of; a relative path is never a remote
+    /// file's, so its name stays whole.
+    #[test]
+    fn a_sent_remote_file_reads_without_its_machine() {
+        for (path, shown) in [
+            ("/up/1/report.pdf (on studio)", "/up/1/report.pdf"),
+            (r"C:\up\1\report.pdf (on the pc)", r"C:\up\1\report.pdf"),
+            ("/up/a (on b)/c.pdf (on studio)", "/up/a (on b)/c.pdf"),
+            (
+                "/Users/me/plan (on hold).pdf",
+                "/Users/me/plan (on hold).pdf",
+            ),
+            ("docs/plan (on hold)", "docs/plan (on hold)"),
+        ] {
+            let message = format!("look\n\nAttached files:\n- {path}");
+            assert_eq!(split_files(&message), ("look", vec![shown]));
+        }
+        let only = "Attached files:\n- /up/1/report.pdf (on studio)";
+        assert_eq!(summary(only), "report.pdf");
+    }
+
+    /// A remote file lives on its host: it is never checked against this
+    /// computer's disk, while local files still are.
+    #[test]
+    fn remote_files_are_not_checked_against_this_computers_disk() {
+        let files = [
+            named("local.txt", "/definitely/missing/local.txt"),
+            remote_file("report.pdf", "/srv/uploads/report.pdf", "studio"),
+        ];
+        assert_eq!(
+            missing_files(&files, |path| {
+                path != Path::new("/definitely/missing/local.txt")
+                    && path != Path::new("/srv/uploads/report.pdf")
+            })
+            .as_deref(),
+            Some("local.txt is no longer there; remove it from the attachments to send.")
+        );
+        assert_eq!(missing_files(&files[1..], |_| false), None);
+    }
+
+    /// Probe S2/S6: local blocks are unchanged, remote ones carry the host
+    /// path and machine, and this disk is never asked about a host path.
+    #[test]
+    fn probe_prompt_block_and_disk_check_for_local_and_remote_files() {
+        let cwd = Path::new("/work");
+        assert_eq!(with_files("just text", &[], cwd, None), "just text");
+        assert_eq!(with_files("", &[], cwd, None), "");
+        let local = [named("notes.txt", "/work/dir/notes.txt")];
+        assert_eq!(
+            with_files("hi", &local, cwd, None),
+            "hi\n\nAttached files:\n- dir/notes.txt"
+        );
+        let remote = [remote_file(
+            "my notes.txt",
+            "/var/tmp/x/my notes.txt",
+            "studio",
+        )];
+        assert_eq!(
+            with_files("hi", &remote, cwd, None),
+            "hi\n\nAttached files:\n- /var/tmp/x/my notes.txt (on studio)"
+        );
+        let hit = std::cell::Cell::new(false);
+        assert_eq!(
+            missing_files(&remote, |_| {
+                hit.set(true);
+                false
+            }),
+            None
+        );
+        assert!(!hit.get(), "the host path was never asked of this disk");
+        assert!(missing_files(&local, |_| false).is_some());
     }
 
     /// S4: files are sent as paths in a short block after the text, relative
@@ -1293,6 +1505,38 @@ mod tests {
         );
         assert!(present("all gone", Kind::Pasted, 2).is_empty());
         assert!(present("[Pasted text #1]", Kind::Pasted, 0).is_empty());
+    }
+
+    /// Only as many notes as images it had are Pi's; the rest are its words.
+    #[test]
+    fn a_message_is_the_one_sent_without_the_notes_of_its_images() {
+        let note = "[Image: original 3000x2000, displayed at 2000x1333. Multiply coordinates by 1.50 to map to original image.]";
+        let left_out = "[Image omitted: could not be resized below the inline image size limit.]";
+        let noted = format!("look\n\n{note}");
+        assert!(is_sent("look", 1, "look ", 1));
+        assert!(is_sent(&noted, 1, "look", 1));
+        assert!(is_sent(&format!("{noted}\n{left_out}"), 1, "look", 2));
+        assert!(is_sent(&format!("{noted}\n{note}"), 1, &noted, 1));
+        assert!(is_sent(&noted, 0, &noted, 0));
+        assert!(is_sent(note, 1, "", 1), "images alone");
+        assert!(!is_sent(&noted, 0, "look", 0));
+        assert!(!is_sent(&format!("{noted}\n{note}"), 1, "look", 1));
+        assert!(!is_sent(&format!("look\n\n{left_out}"), 1, "look", 1));
+        assert!(!is_sent("look", 1, "look", 2));
+    }
+
+    /// Two messages put together keep each attachment with its own token.
+    #[test]
+    fn a_message_put_after_another_is_numbered_after_it() {
+        assert_eq!(
+            shift(
+                "[Image #1] [Image#2] [Image #3] [Pasted text #1]",
+                Kind::Image,
+                1..=2,
+                3
+            ),
+            "[Image #4] [Image #5] [Image #3] [Pasted text #1]"
+        );
     }
 
     /// S4: an image's `[Image #N]` token follows the same rules as a paste's,

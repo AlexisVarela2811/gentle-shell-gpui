@@ -45,12 +45,55 @@ const SSH_SESSION_ENV: [&str; 4] = [
     "SSH_ORIGINAL_COMMAND",
 ];
 
+/// The agent an SSH session forwards (`ForwardAgent`): another machine's
+/// keys, and a socket that is gone once that session ends. A server started
+/// from inside an SSH session never keeps it, so its sessions don't sign with
+/// the client's keys and then fail on a dead socket (issue #1081); one started
+/// locally keeps the user's own agent. `start` leaves it out of the server it
+/// starts; `run` drops it itself ([`drop_forwarded_agent`]).
+const FORWARDED_AGENT: &str = "SSH_AUTH_SOCK";
+
+/// Drop the forwarded agent from this process's environment when it runs
+/// inside an SSH session, so nothing it starts inherits it: what `run` does
+/// before serving, as `start` does for the server it starts.
+///
+/// Call it while this process has a single thread: changing the environment
+/// is only sound when no other thread reads it.
+pub fn drop_forwarded_agent() {
+    if inside_ssh(|name| std::env::var_os(name)) {
+        // SAFETY: only `run` calls it, from `main`, before `host::serve`
+        // (or anything else) starts a thread.
+        unsafe { std::env::remove_var(FORWARDED_AGENT) };
+    }
+}
+
+/// The launch agent's variable for the PATH `install` read ([`plist_text`]).
+/// Not `PATH`: `run` searches it only while the login shell can't be read
+/// ([`use_installed_path`]), so the login shell doesn't inherit it, a
+/// folder removed from the login shell isn't searched once it answers, and
+/// the Tailscale CLI that names tailnet callers is never taken from it.
+const INSTALLED_PATH: &str = "GENTLE_SHELL_SERVER_PATH";
+
+/// Search the PATH `install` kept in the launch agent, if any, while the
+/// login shell can't be read (right after login it can time out, #1440):
+/// what `run` does before serving.
+pub fn use_installed_path() {
+    pi_rpc::set_path_fallback(std::env::var_os(INSTALLED_PATH));
+}
+
+/// Whether the process starting the server runs inside an SSH session.
+fn inside_ssh(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    ["SSH_CONNECTION", "SSH_CLIENT"]
+        .into_iter()
+        .any(|name| var(name).is_some_and(|value| !value.is_empty()))
+}
+
 /// Start a server with `options` in the background unless one answers at
 /// the endpoint (whatever its options). `true` when this started one; it
 /// listens once this returns.
 pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
     paths.create()?;
-    if local::connect(paths).is_ok() {
+    if local::lock_held(paths) || local::answers(paths) {
         return Ok(false);
     }
     let log = std::fs::OpenOptions::new()
@@ -66,16 +109,38 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
+    if inside_ssh(|name| std::env::var_os(name)) {
+        command.env_remove(FORWARDED_AGENT);
+    }
     for name in SSH_SESSION_ENV {
         command.env_remove(name);
     }
     let mut child = spawn_detached(&mut command).context("could not start the server")?;
-    let until = Instant::now() + ANSWER_DEADLINE;
+    wait_for_started(
+        paths,
+        || Ok(child.try_wait()?.map(|status| status.to_string())),
+        ANSWER_DEADLINE,
+    )
+}
+
+fn wait_for_started(
+    paths: &Paths,
+    mut poll_exit: impl FnMut() -> std::io::Result<Option<String>>,
+    deadline: Duration,
+) -> Result<bool> {
+    let mut exited = None;
+    let until = Instant::now() + deadline;
     while Instant::now() < until {
-        if local::connect(paths).is_ok() {
-            return Ok(true);
+        if local::lock_held(paths) && local::connect(paths).is_ok() {
+            return Ok(exited.is_none());
         }
-        if let Some(status) = child.try_wait()? {
+        if exited.is_none() {
+            exited = poll_exit()?;
+        }
+        if let Some(status) = &exited
+            && !local::lock_held(paths)
+            && !local::bind_in_progress(paths)
+        {
             bail!(
                 "the server stopped at once ({status}); see {}",
                 paths.log.display()
@@ -83,7 +148,16 @@ pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    bridge::wait_for(paths, Duration::ZERO).map(|_| true)
+    match bridge::wait_for(paths, Duration::from_millis(250)) {
+        Ok(_) => Ok(exited.is_none()),
+        Err(error) => match exited {
+            Some(status) => bail!(
+                "the server stopped at once ({status}); see {}",
+                paths.log.display()
+            ),
+            None => Err(error),
+        },
+    }
 }
 
 /// Start `command` so that it outlives what started it: an SSH session or a
@@ -152,7 +226,7 @@ pub fn stop(paths: &Paths) -> Result<()> {
     };
     connection.send(&json!({"type": "stop_server"}))?;
     let until = Instant::now() + ANSWER_DEADLINE;
-    while local::connect(paths).is_ok() {
+    while local::connect(paths).is_ok() || local::lock_held(paths) {
         if Instant::now() >= until {
             bail!("the server did not stop within {ANSWER_DEADLINE:?}");
         }
@@ -497,13 +571,7 @@ fn unit_text(exe: &Path, args: &[String], log: &Path, path: Option<&str>) -> Str
 /// `\` and `"` are escaped, and `%` (systemd's specifiers) doubled.
 fn unit_path(dirs: impl IntoIterator<Item = PathBuf>) -> Option<String> {
     let mut value = String::new();
-    for dir in dirs {
-        let Some(text) = dir.to_str() else {
-            continue;
-        };
-        if !text.starts_with('/') || text.chars().any(char::is_control) {
-            continue;
-        }
+    for text in service_dirs(dirs) {
         if !value.is_empty() {
             value.push(':');
         }
@@ -518,6 +586,21 @@ fn unit_path(dirs: impl IntoIterator<Item = PathBuf>) -> Option<String> {
             }
         }
     }
+    (!value.is_empty()).then_some(value)
+}
+
+/// The folders of `dirs` a service's PATH keeps ([`unit_path`]): absolute,
+/// UTF-8 and without control characters.
+fn service_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> impl Iterator<Item = String> {
+    dirs.into_iter()
+        .filter_map(|dir| dir.to_str().map(str::to_string))
+        .filter(|text| text.starts_with('/') && !text.chars().any(char::is_control))
+}
+
+/// `dirs` as the launch agent's `PATH` ([`plist_text`] escapes it), or
+/// `None` when none is left; the same folders as [`unit_path`] keeps.
+fn launchd_path(dirs: impl IntoIterator<Item = PathBuf>) -> Option<String> {
+    let value = service_dirs(dirs).collect::<Vec<_>>().join(":");
     (!value.is_empty()).then_some(value)
 }
 
@@ -545,7 +628,12 @@ fn install_launchd(paths: &Paths, exe: &Path, options: &Options) -> Result<()> {
     }
     let mut args = vec![exe.display().to_string(), "run".into()];
     args.extend(options.args());
-    std::fs::write(&plist, plist_text(&args, &paths.log))
+    // launchd's PATH lacks the login shell's folders, and reading them when
+    // the agent starts at login can time out (#1440): `run` searches this
+    // one meanwhile (`use_installed_path`).
+    let path =
+        launchd_path(std::env::split_paths(&pi_rpc::child_path()).filter(|dir| dir.is_dir()));
+    std::fs::write(&plist, plist_text(&args, &paths.log, path.as_deref()))
         .with_context(|| format!("could not write {}", plist.display()))?;
     let domain = launchd_domain()?;
     // A previous install is replaced.
@@ -573,8 +661,9 @@ fn uninstall_launchd() -> Result<Option<String>> {
 }
 
 /// The launchd agent running `args`, restarted when it fails, its output
-/// in `log`.
-fn plist_text(args: &[String], log: &Path) -> String {
+/// in `log`, with `path` ([`launchd_path`]) as [`INSTALLED_PATH`] when
+/// there is one.
+fn plist_text(args: &[String], log: &Path, path: Option<&str>) -> String {
     let escape = |text: &str| {
         text.replace('&', "&amp;")
             .replace('<', "&lt;")
@@ -585,6 +674,13 @@ fn plist_text(args: &[String], log: &Path) -> String {
         .map(|arg| format!("    <string>{}</string>\n", escape(arg)))
         .collect();
     let log = escape(&log.display().to_string());
+    let environment = path.map_or_else(String::new, |path| {
+        format!(
+            "  <key>EnvironmentVariables</key>\n  <dict>\n    <key>{INSTALLED_PATH}</key>\n    \
+             <string>{}</string>\n  </dict>\n",
+            escape(path)
+        )
+    });
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -605,6 +701,7 @@ fn plist_text(args: &[String], log: &Path) -> String {
          \x20 </dict>\n\
          \x20 <key>ThrottleInterval</key>\n\
          \x20 <integer>5</integer>\n\
+         {environment}\
          \x20 <key>StandardOutPath</key>\n\
          \x20 <string>{log}</string>\n\
          \x20 <key>StandardErrorPath</key>\n\
@@ -667,6 +764,29 @@ fn run(program: &str, args: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #1081: SSH_CONNECTION or SSH_CLIENT, non-empty, marks the
+    /// starting process as inside an SSH session; an empty one, SSH_TTY alone
+    /// or none at all doesn't.
+    #[test]
+    fn an_ssh_session_is_told_by_ssh_connection_or_ssh_client() {
+        let with = |vars: &'static [(&'static str, &'static str)]| {
+            inside_ssh(move |name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| std::ffi::OsString::from(value))
+            })
+        };
+        assert!(with(&[(
+            "SSH_CONNECTION",
+            "203.0.113.7 51234 198.51.100.2 22"
+        )]));
+        assert!(with(&[("SSH_CLIENT", "203.0.113.7 51234 22")]));
+        assert!(!with(&[("SSH_CONNECTION", ""), ("SSH_CLIENT", "")]));
+        assert!(!with(&[("SSH_TTY", "/dev/pts/9")]));
+        assert!(!with(&[("SSH_AUTH_SOCK", "/tmp/own-agent.sock")]));
+        assert!(!with(&[]));
+    }
 
     fn options() -> Options {
         Options {
@@ -746,11 +866,46 @@ mod tests {
         .into_iter()
         .chain(options().args())
         .collect::<Vec<_>>();
-        let text = plist_text(&args, Path::new("/Users/me/Library/A & B/server.log"));
+        let text = plist_text(&args, Path::new("/Users/me/Library/A & B/server.log"), None);
         assert!(text.contains("<string>dev.gentle-shell.server</string>"));
         assert!(text.contains("<string>--tailnet=47471</string>"));
         assert!(text.contains("<string>/Users/me/Library/A &amp; B/server.log</string>"));
         assert!(text.contains("<key>SuccessfulExit</key>"));
+    }
+
+    #[test]
+    fn the_launch_agent_carries_the_path_the_install_read_so_it_finds_the_launcher() {
+        let args = ["/Users/me/.local/bin/gentle-shell-server".to_string()];
+        let log = Path::new("/Users/me/Library/server.log");
+        // launchd starts agents with /usr/bin:/bin:/usr/sbin:/sbin, without
+        // ~/.local/bin or nvm's folder; reading the login shell at boot can
+        // time out (#1440), so `install` writes the PATH it read.
+        let path = launchd_path(
+            [
+                "/Users/me/.local/bin",
+                "relative",
+                "/x\ny",
+                "/Users/A&B/bin",
+                "/usr/bin",
+            ]
+            .map(PathBuf::from),
+        );
+        assert_eq!(
+            path.as_deref(),
+            Some("/Users/me/.local/bin:/Users/A&B/bin:/usr/bin")
+        );
+        let text = plist_text(&args, log, path.as_deref());
+        // Not as its PATH: the server searches it only while the login
+        // shell can't be read, never for the Tailscale CLI, and the login
+        // shell doesn't inherit it.
+        assert!(text.contains(
+            "  <key>EnvironmentVariables</key>\n  <dict>\n    <key>GENTLE_SHELL_SERVER_PATH</key>\n    \
+             <string>/Users/me/.local/bin:/Users/A&amp;B/bin:/usr/bin</string>\n  </dict>\n"
+        ));
+        assert!(!text.contains("<key>PATH</key>"));
+        // Nothing an agent can carry: no key, launchd's default PATH.
+        assert!(!plist_text(&args, log, None).contains("EnvironmentVariables"));
+        assert_eq!(launchd_path(["relative"].map(PathBuf::from)), None);
     }
 
     #[test]
@@ -766,5 +921,165 @@ mod tests {
             strip_verbatim(Path::new(r"\\?\C:\Tools\gss.exe")),
             PathBuf::from(r"C:\Tools\gss.exe")
         );
+    }
+
+    #[test]
+    fn concurrent_start_waits_for_winner_paused_before_bind_lock_and_both_clients_reach_it() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        let dir =
+            std::env::temp_dir().join(format!("gss-concurrent-start-pause-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::in_dir(&dir);
+
+        // An unrelated silent listener occupies the stale endpoint before the
+        // two concurrent starters race.
+        #[cfg(unix)]
+        let _unrelated = std::os::unix::net::UnixListener::bind(&paths.endpoint).unwrap();
+        #[cfg(not(unix))]
+        let _unrelated = {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let stale_port = listener.local_addr().unwrap().port();
+            let record = serde_json::json!({"port": stale_port, "token": "stale"});
+            std::fs::write(&paths.endpoint, record.to_string()).unwrap();
+            listener
+        };
+
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let done = Arc::new(AtomicBool::new(false));
+        let winner_done = Arc::clone(&done);
+        let winner_paths = paths.clone();
+        let winner = std::thread::spawn(move || {
+            // Mirrors `host::serve`: acquire `server.lock` first, then pause
+            // before reaching `Listener::bind_checked` (`server.bind.lock`).
+            let _ownership =
+                local::acquire_state_lock(&winner_paths).expect("winner acquires state lock");
+            paused_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+
+            let listener =
+                local::Listener::bind_checked(&winner_paths).expect("winner binds endpoint");
+            let mut accepted = Vec::new();
+            loop {
+                let Ok(mut stream) = listener.accept() else {
+                    break;
+                };
+                if winner_done.load(Ordering::SeqCst) {
+                    break;
+                }
+                let _ = stream.write_all(b"winner\n");
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                accepted.push(stream);
+            }
+            drop(accepted);
+            drop(listener);
+        });
+
+        paused_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            local::bind_in_progress(&paths),
+            "winner holding server.lock before bind.lock must signal startup in progress"
+        );
+        assert!(
+            !local::lock_held(&paths),
+            "endpoint lifetime lock must not be held before endpoint publication"
+        );
+
+        let (loser_polled_tx, loser_polled_rx) = mpsc::channel();
+        let loser_paths = paths.clone();
+        let loser_starter = std::thread::spawn(move || {
+            let mut signalled = false;
+            wait_for_started(
+                &loser_paths,
+                || {
+                    if !signalled {
+                        let _ = loser_polled_tx.send(());
+                        signalled = true;
+                    }
+                    Ok(Some("exit status: 1".into()))
+                },
+                Duration::from_secs(5),
+            )
+        });
+
+        let winner_starter_paths = paths.clone();
+        let winner_starter = std::thread::spawn(move || {
+            wait_for_started(&winner_starter_paths, || Ok(None), Duration::from_secs(5))
+        });
+
+        // Confirm the losing caller observed its child exit and kept waiting
+        // across multiple poll ticks while the winner was still paused.
+        loser_polled_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            !loser_starter.is_finished(),
+            "losing starter must keep waiting while winner holds server.lock"
+        );
+
+        resume_tx.send(()).unwrap();
+        assert!(
+            winner_starter
+                .join()
+                .unwrap()
+                .expect("winning starter succeeds"),
+            "winning starter reports it started the server"
+        );
+        assert!(
+            !loser_starter
+                .join()
+                .unwrap()
+                .expect("losing starter succeeds once winner publishes"),
+            "losing starter reports the server was already started by the winner"
+        );
+
+        let mut client_a =
+            bridge::wait_for(&paths, Duration::from_secs(2)).expect("first client connects");
+        let mut client_b = bridge::reach(&paths).expect("second client connects");
+        let mut reply_a = String::new();
+        let mut reply_b = String::new();
+        client_a.read_to_string(&mut reply_a).unwrap();
+        client_b.read_to_string(&mut reply_b).unwrap();
+        assert_eq!(reply_a, "winner\n");
+        assert_eq!(reply_b, "winner\n");
+
+        done.store(true, Ordering::SeqCst);
+        let _ = local::connect(&paths);
+        winner.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn genuine_startup_failure_surfaces_promptly() {
+        let dir =
+            std::env::temp_dir().join(format!("gss-genuine-start-failure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::in_dir(&dir);
+
+        let started = Instant::now();
+        let error = wait_for_started(
+            &paths,
+            || Ok(Some("exit status: 1".into())),
+            Duration::from_secs(5),
+        )
+        .expect_err("genuine startup failure with no lock held must fail");
+        assert!(
+            error.to_string().contains("the server stopped at once"),
+            "unexpected error: {error:#}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "genuine startup failure should surface promptly, took {:?}",
+            started.elapsed()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

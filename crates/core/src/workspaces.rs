@@ -398,6 +398,13 @@ pub fn remember_folder(recent: &mut Vec<PathBuf>, folder: PathBuf) {
     recent.truncate(RECENT_FOLDERS);
 }
 
+/// `recent` without `folder`, which the user removed from the list; the
+/// others keep their order. Folders compare as given, like
+/// [`remember_folder`].
+pub fn forget_folder(recent: &mut Vec<PathBuf>, folder: &std::path::Path) {
+    recent.retain(|known| known != folder);
+}
+
 /// How many workspaces the title bar's workspace chip lists.
 pub const CHIP_WORKSPACES: usize = 8;
 
@@ -1070,6 +1077,22 @@ mod tests {
         }
         assert_eq!(RECENT_FOLDERS, 10);
         assert_eq!(recent, (3..=12).rev().map(folder).collect::<Vec<_>>());
+    }
+
+    /// Issue #1075: a recent folder the user removes leaves the list; the
+    /// others keep their order, and an unknown folder changes nothing.
+    #[test]
+    fn a_forgotten_folder_leaves_the_recent_folders() {
+        use std::path::PathBuf;
+        let folder = |n: usize| PathBuf::from(format!("/f{n}"));
+        let mut recent = vec![folder(3), folder(2), folder(1)];
+        forget_folder(&mut recent, &folder(2));
+        assert_eq!(recent, [folder(3), folder(1)]);
+        forget_folder(&mut recent, &folder(9));
+        assert_eq!(recent, [folder(3), folder(1)]);
+        // Opened again later, it is remembered again.
+        remember_folder(&mut recent, folder(2));
+        assert_eq!(recent, [folder(2), folder(3), folder(1)]);
     }
 
     #[test]

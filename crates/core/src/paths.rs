@@ -151,6 +151,32 @@ pub fn within(path: &str, folder: &str, ignore_case: bool) -> bool {
     same(&path, &folder, ignore_case) || strip_dir(&path, &folder, ignore_case).is_some()
 }
 
+/// A folder picked on another machine, as a workspace root there: spelled
+/// as [`normalize`] does (a Windows path with forward slashes, no trailing
+/// slash), the root kept whole (`/`, `C:/`). `None` when it isn't absolute
+/// (`~`, a relative path, a blank one): that machine would read it from
+/// wherever a session starts. Spaces are part of a picked path, never
+/// trimmed: `/srv/app ` is not `/srv/app`.
+pub fn absolute_folder(path: &str) -> Option<String> {
+    let folder = normalize(path);
+    match folder.as_bytes() {
+        [] if path.starts_with('/') => Some("/".into()),
+        [b'/', ..] => Some(folder),
+        [drive, b':'] if drive.is_ascii_alphabetic() => Some(format!("{folder}/")),
+        [drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => Some(folder),
+        _ => None,
+    }
+}
+
+/// The name of a workspace on `folder` (as [`absolute_folder`] spells it):
+/// its last folder, else the root's own spelling (`/`, `C:`).
+pub fn folder_name(folder: &str) -> &str {
+    folder
+        .rsplit('/')
+        .find(|part| !part.is_empty())
+        .unwrap_or(folder)
+}
+
 /// Forward slashes, no `\\?\` prefix, no trailing slash (`/` becomes empty).
 pub(crate) fn normalize(path: &str) -> String {
     // A backslash separates folders only in a Windows path (a drive letter or
@@ -213,7 +239,10 @@ pub(crate) fn read_ansi_c(word: &str) -> String {
 }
 #[cfg(test)]
 mod tests {
-    use super::{ShellKind, encode_control_characters, read_ansi_c, shell_path, within};
+    use super::{
+        ShellKind, absolute_folder, encode_control_characters, folder_name, read_ansi_c,
+        shell_path, within,
+    };
     use ShellKind::{Cmd, Posix, PowerShell};
 
     /// A path a shell reads as one word is typed as it is, by either shell.
@@ -459,5 +488,52 @@ mod tests {
         assert!(!within("/tmp/installer", "/tmp/install", false));
         assert!(!within("/tmp/Install/home", "/tmp/install", false));
         assert!(!within(r"/tmp/install\home", "/tmp/install/home", false));
+    }
+
+    /// A folder picked on another machine keeps that machine's spelling with
+    /// forward slashes and no trailing slash, a Windows one included; the
+    /// root stays whole, and a folder that isn't absolute is refused. Spaces
+    /// are part of a picked folder's name: kept as named, never trimmed (one
+    /// before the root makes it not absolute), and a blank one is refused.
+    #[test]
+    fn a_machine_folder_is_absolute_and_spelled_one_way() {
+        for (picked, kept) in [
+            ("/home/me/app/", Some("/home/me/app")),
+            ("/srv/app ", Some("/srv/app ")),
+            ("/srv/app /", Some("/srv/app ")),
+            ("/srv/ app", Some("/srv/ app")),
+            (r"C:\work\app ", Some("C:/work/app ")),
+            ("  /srv/app  ", None),
+            ("   ", None),
+            ("/", Some("/")),
+            ("//", Some("/")),
+            (r"C:\work\app", Some("C:/work/app")),
+            (r"C:\work\app\", Some("C:/work/app")),
+            (r"C:\", Some("C:/")),
+            ("C:", Some("C:/")),
+            (r"\\?\C:\work", Some("C:/work")),
+            (r"\\server\share\app", Some("//server/share/app")),
+            (r"/tmp/a\b", Some(r"/tmp/a\b")),
+            ("~", None),
+            ("~/app", None),
+            ("app", None),
+            ("C:work", None),
+            ("", None),
+        ] {
+            assert_eq!(absolute_folder(picked).as_deref(), kept, "{picked}");
+        }
+    }
+
+    /// A workspace on a folder is named after its last folder; the root
+    /// and a drive keep their own spelling as a name.
+    #[test]
+    fn a_folder_is_named_after_its_last_folder() {
+        assert_eq!(folder_name("/home/me/app"), "app");
+        assert_eq!(folder_name("C:/work/app"), "app");
+        assert_eq!(folder_name("/"), "/");
+        assert_eq!(folder_name("C:/"), "C:");
+        // Its spaces are part of its name.
+        assert_eq!(folder_name("/srv/app "), "app ");
+        assert_eq!(folder_name("/srv/ app"), " app");
     }
 }

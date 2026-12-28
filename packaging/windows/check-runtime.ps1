@@ -1,12 +1,24 @@
 # Verify the executable before packaging: the installer and updater both
 # distribute a single EXE, without a separate Visual C++ Redistributable.
+# Code signing also requires every program to carry the product's name and
+# version.
 param(
     [Parameter(Mandatory = $true)]
-    [string]$Exe
+    [string]$Exe,
+    [Parameter(Mandatory = $true)]
+    [string]$Version
 )
 
 $ErrorActionPreference = 'Stop'
 $exePath = (Resolve-Path -LiteralPath $Exe).Path
+$info = (Get-Item -LiteralPath $exePath).VersionInfo
+$product = "$($info.ProductName)".Trim()
+$productVersion = "$($info.ProductVersion)".Trim()
+if ($product -ne 'Gentle Shell' -or $productVersion -ne $Version) {
+    throw "Unexpected version info in ${exePath}: '$product' '$productVersion', expected 'Gentle Shell' '$Version'"
+}
+Write-Output "Version info: $product $productVersion"
+
 $tool = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
 if ($tool) {
     $dumpbin = $tool.Source

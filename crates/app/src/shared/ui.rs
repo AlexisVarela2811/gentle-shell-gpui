@@ -1472,6 +1472,15 @@ fn segmented_options(
         }))
 }
 
+/// A control Tab reaches, with the app's keyboard focus: its 1 px border in
+/// [`petal`] while the keyboard is what brought it there. The element draws
+/// a border of its own (an [`ActionButton`] or [`segmented`] does).
+pub fn tab_stop<E: gpui_kit::InteractiveElement>(element: E) -> E {
+    element
+        .tab_index(0)
+        .focus_visible(|style| style.border_color(petal()))
+}
+
 /// A fixed group of header actions. Flexible text and optional metadata
 /// belong outside this group, so they cannot clip its buttons.
 pub fn header_actions() -> Div {
@@ -1985,6 +1994,54 @@ pub fn shimmer(text: impl Into<SharedString>, base: Hsla, highlight: Hsla) -> Di
         .text_color(base)
         .child(gpui_kit::StyledText::new(text).with_highlights(runs))
         .child(frames_every(SLOW_FRAME))
+}
+
+/// A live one-line title that changes in place: for a moment after `before`
+/// gave way to `title`, the old one leaves upward (160 ms) while the new one
+/// rises into its place (240 ms). Both [`shimmer`]; what doesn't fit ends in
+/// an ellipsis. Pass no `before` with reduced motion.
+#[track_caller]
+pub fn relay(
+    title: SharedString,
+    before: Option<(SharedString, std::time::Instant)>,
+    base: Hsla,
+    highlight: Hsla,
+) -> Div {
+    const LEAVE: f32 = 0.16;
+    const ENTER: f32 = 0.24;
+    const FRAME: Duration = Duration::from_millis(16);
+    let line = |text| {
+        shimmer(text, base, highlight)
+            .w_full()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+    };
+    let box_ = div().relative().min_w_0().overflow_hidden();
+    let Some((before, since)) = before
+        .map(|(before, at)| (before, at.elapsed().as_secs_f32()))
+        .filter(|(_, since)| *since < ENTER)
+    else {
+        return box_.child(line(title));
+    };
+    let entered = ease_out_quint()(since / ENTER);
+    box_.child(
+        line(title)
+            .relative()
+            .top(px((1. - entered) * 12.))
+            .opacity(entered),
+    )
+    .when(since < LEAVE, |d| {
+        let left = ease_out_quint()(since / LEAVE);
+        d.child(
+            line(before)
+                .absolute()
+                .left_0()
+                .top(px(left * -10.))
+                .opacity(1. - left),
+        )
+    })
+    .child(frames_every(FRAME))
 }
 
 /// A short bright streak orbiting a rounded box clockwise, its tail fading

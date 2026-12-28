@@ -13,7 +13,8 @@
 //!   "position": [0.5, 0.5],               // where the picture anchors, 0 to 1 each
 //!   "parallax": 0.02,                     // how far it drifts with the pointer, 0 to 0.08
 //!   "sky": ["#1a2a5e", "#0d1530"],         // a vertical gradient under everything
-//!   "speed": 1, "cell": 22, "dim": 0.3, "veil": 0.5
+//!   "speed": 1, "cell": 22, "dim": 0.3, "veil": 0.5,
+//!   "layers": […], "post": {…}            // drawn on the GPU: `gentle_core::backdrop_layers`
 //! }
 //! ```
 //!
@@ -33,11 +34,14 @@ use base64::Engine as _;
 use gpui_kit::{Image, ImageFormat};
 use serde_json::{Map, Value, json};
 
+use gentle_core::backdrop_layers::{self, Kind, ShaderSource, Stage};
 pub use gentle_core::backdrop_layout::Fit;
 use gentle_core::backdrop_layout::MAX_PARALLAX;
 
-/// The extension of a shared theme: one JSON file with its scene and image inside.
-pub const SHARE_EXTENSION: &str = "gentletheme";
+/// The extension of a shared theme: one JSON file with its scene and image
+/// inside. The constant lives in `gentle_core::theme`.
+pub use gentle_core::theme::SHARE_EXTENSION;
+use gentle_core::theme::hex_colors;
 
 /// Larger scene files are refused.
 const MAX_SCENE: u64 = 1 << 20;
@@ -48,6 +52,8 @@ pub const MAX_VIDEO: u64 = 64 << 20;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Backdrop {
+    /// What the GPU draws over the sky and the image, under the scene.
+    pub layers: Option<Arc<LayerSource>>,
     pub scene: Option<SceneCode>,
     pub image: Option<Arc<Image>>,
     /// The image's size in pixels, when it could be read.
@@ -83,6 +89,7 @@ impl Backdrop {
     /// that doesn't set them reads as.
     pub fn empty() -> Self {
         Self {
+            layers: None,
             scene: None,
             image: None,
             image_size: None,
@@ -100,10 +107,57 @@ impl Backdrop {
         }
     }
 
-    /// Whether it animates: a scene, a video, or a picture that a camera or
-    /// effects move (those run on an empty scene's clock).
+    /// Whether it animates: a scene, layers, a video, or a picture that a
+    /// camera or effects move (those run on an empty scene's clock).
     pub fn moves(&self) -> bool {
-        self.scene.is_some() || self.video.is_some() || self.picture_moves()
+        self.scene.is_some()
+            || self.layers.is_some()
+            || self.video.is_some()
+            || self.picture_moves()
+    }
+
+    /// Whether the layers draw the sky and the picture too, instead of lying
+    /// see-through over what the window draws. `placed`: the scene places
+    /// the picture (`cover`, centered or moved by the camera). An animated
+    /// GIF keeps playing in the window.
+    pub fn layers_cover(&self, placed: bool) -> bool {
+        match &self.image {
+            Some(image) => placed && image.format != ImageFormat::Gif,
+            None => true,
+        }
+    }
+
+    /// What the GPU needs to draw the layers and the picture's effects over
+    /// `theme`'s ground, the picture blurred at `blur` (0–1); `None` when it
+    /// has nothing to draw that the window can't as well.
+    pub fn stage(
+        &self,
+        theme: &crate::shared::themes::Theme,
+        covers: bool,
+        blur: f32,
+    ) -> Option<super::gpu::StageSetup> {
+        let moves = covers && self.picture_moves();
+        // A camera alone only moves a picture: worth the GPU's memory where
+        // it saves drawing the window for each step.
+        let worth = !self.effects.is_empty() || cfg!(target_os = "macos");
+        let layers = match &self.layers {
+            Some(layers) => layers.clone(),
+            None if moves && worth => Arc::default(),
+            None => return None,
+        };
+        Some(super::gpu::StageSetup {
+            layers,
+            effects: if moves {
+                self.effects.clone()
+            } else {
+                Vec::new()
+            },
+            covers,
+            sky: self.sky.clone(),
+            picture: self.image.clone().map(|image| (image, blur)),
+            dim: self.dim,
+            tones: tones(theme),
+        })
     }
 
     /// Whether a camera or effects move the picture itself.
@@ -112,6 +166,84 @@ impl Backdrop {
             && self.image_size.is_some()
             && (self.camera.is_some() || !self.effects.is_empty())
     }
+}
+
+/// A theme's layers with the files they name read in, and what is wrong in
+/// them, for the agent that wrote them.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LayerSource {
+    pub stage: Stage,
+    /// One per layer.
+    pub art: Vec<Art>,
+    pub notes: Vec<String>,
+}
+
+/// What a layer draws with besides its values.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Art {
+    None,
+    Shader { name: String, code: Arc<str> },
+    Picture(Arc<Image>),
+}
+
+/// The layers of a theme's `background`; one whose file can't be read is
+/// left out.
+fn layers(
+    background: &Value,
+    dir: Option<&Path>,
+    resolve: &dyn Fn(&Value) -> Option<u32>,
+) -> Option<LayerSource> {
+    let (mut stage, mut notes) = backdrop_layers::parse(background, resolve)?;
+    let mut art = Vec::with_capacity(stage.layers.len());
+    for layer in std::mem::take(&mut stage.layers) {
+        let read: Result<Art, String> = match &layer.kind {
+            Kind::Shader { source, .. } => match source {
+                ShaderSource::Inline(code) => Ok(Art::Shader {
+                    name: format!("{}.shaderCode", layer.at),
+                    code: code.as_str().into(),
+                }),
+                ShaderSource::Named(name) => named_shader(name, dir),
+            },
+            Kind::Image { file, .. } => if file.starts_with("data:") {
+                data_image(file)
+            } else {
+                beside(dir, file).and_then(|path| file_image(&path))
+            }
+            .map(|image| Art::Picture(Arc::new(image)))
+            .ok_or_else(|| "there's no such picture beside the theme (png, jpg, webp)".into()),
+            Kind::Particles(_) | Kind::Gradient(_) => Ok(Art::None),
+        };
+        match read {
+            Ok(read) => {
+                art.push(read);
+                stage.layers.push(layer);
+            }
+            Err(why) => notes.push(format!("{}: {why}; not drawn", layer.at)),
+        }
+    }
+    Some(LayerSource { stage, art, notes })
+}
+
+/// A shader by name: a `.wgsl` file beside the theme, else a built-in one.
+fn named_shader(name: &str, dir: Option<&Path>) -> Result<Art, String> {
+    let stem = name.trim_end_matches(".wgsl");
+    let file = format!("{stem}.wgsl");
+    let code: Arc<str> = match beside(dir, &file) {
+        Some(path) => read_limited(&path, super::gpu::MAX_SHADER)
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .ok_or_else(|| format!("{file} is too big or isn't text"))?
+            .into(),
+        None => super::gpu::builtin_shader(stem)
+            .ok_or_else(|| {
+                let names: Vec<&str> = super::gpu::SHADERS.iter().map(|(n, _)| *n).collect();
+                format!(
+                    "there's no {file} beside the theme, and the built-in shaders are {}",
+                    names.join(", ")
+                )
+            })?
+            .into(),
+    };
+    Ok(Art::Shader { name: file, code })
 }
 
 /// A video file to play behind the panes, and how.
@@ -141,9 +273,64 @@ pub struct Effect {
     /// Cycles (flow), sways (sway) or flickers (light) per second of scene
     /// time.
     pub speed: f32,
+    /// It moves only these pixels of the region, found in the picture.
+    pub key: Option<Key>,
     /// How strong it is: flow's travel per cycle as a share of the image
     /// height, sway's reach as a share of the image width, light's glow.
     pub strength: f32,
+}
+
+/// What an effect looks for in the picture (`gentle_core::picture_motion`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    /// Falling water; a flow then runs the way each fall's streaks do.
+    Falls,
+    Leaves,
+    Sky,
+    /// The brightest lamps: a light on each.
+    Lamps,
+}
+
+impl Key {
+    fn from_id(id: &str) -> Option<Self> {
+        Some(match id {
+            "falls" => Self::Falls,
+            "leaves" => Self::Leaves,
+            "sky" => Self::Sky,
+            "lamps" => Self::Lamps,
+            _ => return None,
+        })
+    }
+}
+
+/// A theme's `effects`: `"auto"`, or a list of effects and `"auto"`s.
+fn effects(value: &Value) -> Vec<Effect> {
+    let one = |value: &Value| match value.as_str() {
+        Some("auto") => auto_effects(),
+        _ => effect(value).into_iter().collect(),
+    };
+    match value {
+        Value::Array(list) => list.iter().flat_map(one).take(MAX_EFFECTS).collect(),
+        value => one(value),
+    }
+}
+
+/// The effects that bring any picture to life, each on what it finds of its
+/// own in it (`"effects": "auto"`, and Animate on the person's own picture).
+pub fn auto_effects() -> Vec<Effect> {
+    ["falls", "sky", "leaves", "lamps"]
+        .into_iter()
+        .filter_map(|key| effect(&json!({ "type": auto_type(key), "key": key })))
+        .collect()
+}
+
+/// The type of effect that suits a key.
+fn auto_type(key: &str) -> &'static str {
+    match key {
+        "leaves" => "sway",
+        "lamps" => "light",
+        _ => "flow",
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -170,7 +357,7 @@ pub enum EffectKind {
 }
 
 /// At most this many effects, and points per region.
-const MAX_EFFECTS: usize = 16;
+pub(super) const MAX_EFFECTS: usize = 16;
 const MAX_POINTS: usize = 64;
 
 fn effect(value: &Value) -> Option<Effect> {
@@ -179,8 +366,14 @@ fn effect(value: &Value) -> Option<Effect> {
         let a = value.as_array()?;
         Some((a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32))
     };
-    let region: Vec<(f32, f32)> = value
-        .get("region")?
+    let key = value
+        .get("key")
+        .and_then(Value::as_str)
+        .and_then(Key::from_id);
+    // What it looks for may be anywhere, unless told where.
+    let whole = json!([[0, 0], [1, 0], [1, 1], [0, 1]]);
+    let region = value.get("region").or(key.map(|_| &whole));
+    let region: Vec<(f32, f32)> = region?
         .as_array()?
         .iter()
         .take(MAX_POINTS)
@@ -192,7 +385,15 @@ fn effect(value: &Value) -> Option<Effect> {
     }
     let (kind, speed, strength) = match value.get("type").and_then(Value::as_str)? {
         "flow" => {
-            let (x, y) = value.get("direction").and_then(pair).unwrap_or((0., 1.));
+            // The sky drifts across, slowly and far; water falls.
+            let sky = key == Some(Key::Sky);
+            let down = if sky { (1., 0.) } else { (0., 1.) };
+            let (x, y) = value.get("direction").and_then(pair).unwrap_or(down);
+            let (often, far) = match key {
+                Some(Key::Sky) => (0.025, 0.05),
+                Some(_) => (0.75, 0.03),
+                None => (0.6, 0.02),
+            };
             let length = x.hypot(y);
             if length < 1e-3 {
                 return None;
@@ -201,17 +402,21 @@ fn effect(value: &Value) -> Option<Effect> {
                 EffectKind::Flow {
                     direction: (x / length, y / length),
                 },
-                get("speed").unwrap_or(0.6).clamp(0.02, 4.),
-                get("strength").unwrap_or(0.02).clamp(0.001, 0.15),
+                get("speed").unwrap_or(often).clamp(0.02, 4.),
+                get("strength").unwrap_or(far).clamp(0.001, 0.15),
             )
         }
         "sway" => (
             EffectKind::Sway {
-                scale: get("scale").unwrap_or(12.).clamp(1., 80.),
+                scale: get("scale")
+                    .unwrap_or(if key.is_some() { 40. } else { 12. })
+                    .clamp(1., 80.),
                 ratio: get("ratio").unwrap_or(0.3).clamp(0., 2.),
             },
             get("speed").unwrap_or(0.35).clamp(0.02, 3.),
-            get("strength").unwrap_or(0.003).clamp(0.0002, 0.03),
+            get("strength")
+                .unwrap_or(if key.is_some() { 0.0016 } else { 0.003 })
+                .clamp(0.0002, 0.03),
         ),
         "light" => (
             EffectKind::Light {
@@ -232,7 +437,15 @@ fn effect(value: &Value) -> Option<Effect> {
     Some(Effect {
         kind,
         region,
-        feather: get("feather").unwrap_or(0.008).clamp(0., 0.06),
+        key,
+        // All of the picture has no edge to soften.
+        feather: get("feather")
+            .unwrap_or(if value.get("region").is_some() {
+                0.008
+            } else {
+                0.
+            })
+            .clamp(0., 0.06),
         speed,
         strength,
     })
@@ -251,6 +464,9 @@ pub struct Camera {
     pub period: f32,
     /// The point of the image it moves toward, 0 to 1 on each axis.
     pub focus: (f32, f32),
+    /// Where the picture anchors under it (or which part stays when it is
+    /// cropped), 0 to 1 each.
+    pub at: (f32, f32),
 }
 
 /// Where the image sits in a `window`-sized area at scene time `t`, as
@@ -278,7 +494,10 @@ pub fn image_rect(
     // The focus point stays where cover put it while the image grows round it.
     let (fx, fy) = camera.focus;
     let (bw, bh) = (image.0 * cover, image.1 * cover);
-    let anchor = ((w - bw) / 2. + fx * bw, (h - bh) / 2. + fy * bh);
+    let anchor = (
+        (w - bw) * camera.at.0 + fx * bw,
+        (h - bh) * camera.at.1 + fy * bh,
+    );
     let x = anchor.0 - fx * iw + sway * camera.pan * w;
     let y = anchor.1 - fy * ih;
     // (`max` then `min`, not `clamp`: rounding may leave `w - iw` a hair above 0.)
@@ -290,26 +509,6 @@ pub struct SceneCode {
     /// The built-in scene's name or the file's stem.
     pub name: String,
     pub code: Arc<str>,
-}
-
-/// Every `#rrggbb` in `text`, in order (a CSS gradient's stops, say).
-fn hex_colors(text: &str) -> Vec<u32> {
-    let bytes = text.as_bytes();
-    let mut colors = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'#'
-            && bytes.len() >= i + 7
-            && bytes[i + 1..i + 7].iter().all(u8::is_ascii_hexdigit)
-            && !bytes.get(i + 7).is_some_and(u8::is_ascii_hexdigit)
-        {
-            colors.extend(u32::from_str_radix(&text[i + 1..i + 7], 16).ok());
-            i += 7;
-        } else {
-            i += 1;
-        }
-    }
-    colors
 }
 
 /// A plain file name beside the theme (no folders, nothing hidden): a
@@ -521,6 +720,7 @@ fn parse_with(
             }
         }
     });
+    let layers = layers(background, dir, &resolve).map(Arc::new);
     let sky = match background.get("sky") {
         Some(Value::Array(colors)) => colors.iter().filter_map(&resolve).collect(),
         Some(Value::String(css)) => hex_colors(css),
@@ -549,7 +749,7 @@ fn parse_with(
                 .unwrap_or(true),
         })
     });
-    if scene.is_none() && image.is_none() && video.is_none() && sky.is_empty() {
+    if scene.is_none() && image.is_none() && video.is_none() && sky.is_empty() && layers.is_none() {
         return None;
     }
     let number = |key: &str| field(key).and_then(Value::as_f64).map(|n| n as f32);
@@ -575,15 +775,16 @@ fn parse_with(
                 pan: get("pan").unwrap_or(0.02).clamp(0., 0.15),
                 period: get("period").unwrap_or(90.).clamp(10., 900.),
                 focus: (at(0), at(1)),
+                at: (0.5, 0.5),
             }
         });
     let effects = background
         .get("effects")
         .filter(|_| movable.is_some())
-        .and_then(Value::as_array)
-        .map(|list| list.iter().filter_map(effect).take(MAX_EFFECTS).collect())
+        .map(effects)
         .unwrap_or_default();
     Some(Backdrop {
+        layers,
         scene,
         image: image.map(Arc::new),
         image_size,
@@ -658,11 +859,7 @@ pub fn bundle(text: &str, dir: &Path) -> Result<String, String> {
         let image = beside(Some(dir), &name)
             .and_then(|path| file_image(&path))
             .ok_or_else(|| format!("the image {name} isn't beside the theme"))?;
-        let data = base64::engine::general_purpose::STANDARD.encode(&image.bytes);
-        background.insert(
-            "image".into(),
-            Value::String(format!("data:{};base64,{data}", image.format.mime_type())),
-        );
+        background.insert("image".into(), Value::String(image_uri(&image)));
     }
     if let Some(Value::String(name)) = background.get("video").cloned()
         && !name.starts_with("data:")
@@ -671,10 +868,53 @@ pub fn bundle(text: &str, dir: &Path) -> Result<String, String> {
             .ok_or_else(|| format!("the video {name} isn't beside the theme"))?;
         background.insert("video".into(), Value::String(video_uri(&path)?));
     }
+    if let Some(Value::Array(layers)) = background.get_mut("layers") {
+        for layer in layers.iter_mut().filter_map(Value::as_object_mut) {
+            bundle_layer(layer, dir)?;
+        }
+    }
     if !background.is_empty() {
         object.insert("background".into(), Value::Object(background));
     }
     serde_json::to_string_pretty(&theme).map_err(|e| e.to_string())
+}
+
+/// Put the shader or picture a layer names inside it.
+fn bundle_layer(layer: &mut Map<String, Value>, dir: &Path) -> Result<(), String> {
+    let named = |layer: &Map<String, Value>, key: &str| {
+        layer
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|name| !name.starts_with("data:"))
+            .map(str::to_string)
+    };
+    // Its own code wins over a name, as when it is read.
+    if let Some(name) = named(layer, "shader").filter(|_| named(layer, "shaderCode").is_none()) {
+        // A file beside the theme goes inside; a built-in name stays a name.
+        let stem = name.trim_end_matches(".wgsl");
+        if beside(Some(dir), &format!("{stem}.wgsl")).is_some() {
+            let Art::Shader { code, .. } = named_shader(&name, Some(dir))? else {
+                return Err(format!("the shader {name} can't be read"));
+            };
+            layer.remove("shader");
+            layer.insert("shaderCode".into(), Value::String(code.to_string()));
+        } else if super::gpu::builtin_shader(stem).is_none() {
+            return Err(format!("the shader {name} isn't beside the theme"));
+        }
+    }
+    if let Some(name) = named(layer, "image") {
+        let image = beside(Some(dir), &name)
+            .and_then(|path| file_image(&path))
+            .ok_or_else(|| format!("the image {name} isn't beside the theme"))?;
+        layer.insert("image".into(), Value::String(image_uri(&image)));
+    }
+    Ok(())
+}
+
+/// `image` as a `data:` URI.
+fn image_uri(image: &Image) -> String {
+    let data = base64::engine::general_purpose::STANDARD.encode(&image.bytes);
+    format!("data:{};base64,{data}", image.format.mime_type())
 }
 
 /// A file name for a theme called `name`: lowercase, dashes for the rest.
@@ -693,6 +933,21 @@ pub fn file_stem(name: &str) -> String {
     } else {
         stem
     }
+}
+
+/// The theme's colors as the layers read them, in
+/// [`backdrop_layers::TONES`]' order.
+pub fn tones(theme: &crate::shared::themes::Theme) -> [u32; 8] {
+    [
+        theme.bg,
+        theme.fg,
+        theme.muted,
+        theme.accent,
+        theme.info,
+        theme.success,
+        theme.warning,
+        theme.danger,
+    ]
 }
 
 /// The colors a scene sees as `g.theme`.
@@ -783,6 +1038,22 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_layer_keeps_its_own_code_whatever_file_it_also_names() {
+        let dir = temp();
+        std::fs::write(dir.join("mine.wgsl"), "// the file's").unwrap();
+        for name in ["missing", "mine"] {
+            let theme = json!({"background": {"layers": [
+                {"type": "shader", "shader": name, "shaderCode": "// its own"}
+            ]}});
+            let shared = bundle(&theme.to_string(), &dir).unwrap();
+            let shared: Value = serde_json::from_str(&shared).unwrap();
+            let layer = &shared["background"]["layers"][0];
+            assert_eq!(layer["shaderCode"], "// its own", "{name}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_shared_file_carries_its_scene_and_image_and_reads_back() {
         let dir = temp();
         std::fs::write(dir.join("koi.js"), "SCENES.koi = { draw() {} }").unwrap();
@@ -814,6 +1085,40 @@ mod tests {
             bundle(r#"{"name": "x", "background": {"scene": "moonlit"}}"#, &dir).unwrap();
         assert!(built_in.contains(r#""scene": "moonlit""#));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn layers_read_their_files_and_say_which_are_missing() {
+        let dir = temp();
+        let code = "fn paint(uv: vec2f) -> vec4f { return vec4f(1.0); }";
+        std::fs::write(dir.join("mine.wgsl"), code).unwrap();
+        let theme = json!({"background": {"layers": [
+            {"type": "shader", "shader": "gone"},
+            {"type": "shader", "shader": "mine.wgsl"},
+            {"type": "image", "image": "../art.png"},
+            {"type": "shader", "shader": "stars"}
+        ]}});
+        let layers = parse(&theme, Some(&dir), resolve).unwrap().layers.unwrap();
+        // Each kept layer still goes with its own file.
+        let kept: Vec<&str> = layers.stage.layers.iter().map(|l| l.at.as_str()).collect();
+        assert_eq!(kept, ["layers[1]", "layers[3]"]);
+        let [Art::Shader { code: mine, .. }, Art::Shader { name, .. }] = layers.art.as_slice()
+        else {
+            panic!("{:?}", layers.art)
+        };
+        assert_eq!((&**mine, name.as_str()), (code, "stars.wgsl"));
+        assert_eq!(layers.notes.len(), 2, "{:?}", layers.notes);
+
+        // Shared, the theme carries its shader; a missing one can't be.
+        assert!(bundle(&theme.to_string(), &dir).is_err());
+        let whole = json!({"background": {"layers": [
+            {"type": "shader", "shader": "mine"}, {"type": "shader", "shader": "stars"}
+        ]}});
+        let shared = bundle(&whole.to_string(), &dir).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        let shared: Value = serde_json::from_str(&shared).unwrap();
+        let layers = parse(&shared, None, resolve).unwrap().layers.unwrap();
+        assert_eq!((layers.art.len(), layers.notes.len()), (2, 0));
     }
 
     #[test]
@@ -952,6 +1257,7 @@ mod tests {
             pan: 0.15,
             period: 30.,
             focus: (0.9, 0.1),
+            at: (0.2, 1.),
         };
         // A wide image in a tall window and a tall image in a wide one, at
         // many moments: never an edge inside the window.

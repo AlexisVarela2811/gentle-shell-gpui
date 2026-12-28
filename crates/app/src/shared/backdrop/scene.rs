@@ -294,6 +294,10 @@ pub struct Setup {
     /// The Blur slider (0–1): the effects work on the picture blurred as
     /// the window shows it.
     pub blur: f32,
+    /// The time of the picture under the scene, when the GPU draws it
+    /// ([`super::runner`]): the scene goes by it, so what it draws on the
+    /// picture stays on it.
+    pub clock: Option<Arc<super::runner::Clock>>,
 }
 
 impl Scene {
@@ -321,13 +325,13 @@ impl Scene {
             .spawn(move || {
                 let theme = setup.theme.clone();
                 if let Err(err) = run(&worker, setup, &tell) {
-                    super::report(&theme, Some(err));
+                    super::report(&theme, super::Part::Scene, Some(err));
                 }
             });
         let thread = match spawned {
             Ok(handle) => Some(handle.thread().clone()),
             Err(err) => {
-                super::report(&theme, Some(err.to_string()));
+                super::report(&theme, super::Part::Scene, Some(err.to_string()));
                 None
             }
         };
@@ -628,6 +632,8 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
     let mut last = Instant::now();
     let mut failures = 0;
     let mut drawn: Option<(f32, f32)> = None;
+    // The last frame was drawn for a moment yet to come.
+    let mut ahead = false;
     // A running average of what a frame costs.
     let mut cost = Duration::ZERO;
     while !shared.stop.load(Ordering::Relaxed) {
@@ -645,8 +651,10 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
         }
         // Held still: draw once per size, then rest until the window changes
         // the size, the motion or the conversation, or stops the scene (each
-        // wakes this thread; the check runs again after any wake).
-        if size.0 < 1. || size.1 < 1. || (!moving && !app_changed && drawn == Some(size)) {
+        // wakes this thread; the check runs again after any wake). A frame
+        // drawn ahead of the picture is drawn again where it stopped.
+        let done = !moving && !app_changed && !ahead && drawn == Some(size);
+        if size.0 < 1. || size.1 < 1. || done {
             std::thread::park();
             // Scene time doesn't run while it rests.
             last = Instant::now();
@@ -658,6 +666,20 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
             // A still scene shows a moment into it, not its empty start.
             time = 20.;
         }
+        let mut early = false;
+        if let Some(clock) = &setup.clock {
+            // The window shows the picture as it is, and this a frame and a
+            // half behind when it moves between frames ([`Scene::tweened`]):
+            // it is drawn for when it will be seen.
+            let tween = shared.tween.lock().unwrap().is_some();
+            early = moving && shared.latest.lock().unwrap().ticking(tween);
+            let behind = if early {
+                previous * 3 / 2
+            } else {
+                Duration::ZERO
+            };
+            time = clock.now() + behind.as_secs_f64() * f64::from(setup.speed);
+        }
         let image = setup.image.map(|(natural, camera)| {
             super::model::image_rect(size, natural, camera.as_ref(), time)
         });
@@ -665,9 +687,10 @@ fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Resu
             Ok((commands, points)) => {
                 failures = 0;
                 if drawn.is_none() {
-                    super::report(&setup.theme, None);
+                    super::report(&setup.theme, super::Part::Scene, None);
                 }
                 drawn = Some(size);
+                ahead = early;
                 // Effects render no finer than the window shows the picture.
                 let shown = match (image, setup.image) {
                     (Some(rect), Some(((natural, _), _))) => rect[2] / natural,
@@ -1331,6 +1354,7 @@ mod tests {
                 image: None,
                 effects: None,
                 blur: 0.,
+                clock: None,
             },
             limit,
         )
