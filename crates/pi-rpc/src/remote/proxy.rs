@@ -135,6 +135,47 @@ impl fmt::Display for Net {
     }
 }
 
+/// Headers HTTP or this server already give a meaning, and what the names of
+/// more of them start with: the browser or the proxy sends them for that, so
+/// they can't say who is behind the proxy. Lowercase.
+const TAKEN_HEADERS: [&str; 26] = [
+    "authorization",
+    "cache-control",
+    "connection",
+    "cookie",
+    "date",
+    "expect",
+    "forwarded",
+    "from",
+    "host",
+    "keep-alive",
+    "max-forwards",
+    "origin",
+    "pragma",
+    "priority",
+    "proxy-authorization",
+    "proxy-connection",
+    "range",
+    "referer",
+    "set-cookie",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "upgrade-insecure-requests",
+    "user-agent",
+    "via",
+];
+const TAKEN_PREFIXES: [&str; 5] = ["accept", "access-control-", "content-", "if-", "sec-"];
+
+fn is_taken(header: &str) -> bool {
+    let header = header.to_ascii_lowercase();
+    TAKEN_HEADERS.contains(&header.as_str())
+        || TAKEN_PREFIXES
+            .iter()
+            .any(|prefix| header.starts_with(prefix))
+}
+
 impl WebProxy {
     /// Whom these settings let in.
     pub fn identity(&self) -> Identity {
@@ -166,6 +207,13 @@ impl WebProxy {
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
         {
             return Err("the identity header must be a header name (letters, digits and -)".into());
+        }
+        if let Some(header) = &self.identity_header
+            && is_taken(header)
+        {
+            return Err(format!(
+                "the identity header can't be {header}: it already has a meaning"
+            ));
         }
         if self
             .owner
@@ -409,6 +457,43 @@ mod tests {
             ..WebProxy::default()
         };
         assert_eq!(loopback.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_header_that_already_means_something_names_nobody() {
+        let named = |header: &str| WebProxy {
+            identity_header: Some(header.into()),
+            owner: Some("me@example.com".into()),
+            ..WebProxy::default()
+        };
+        for header in [
+            "Host",
+            "host",
+            "Origin",
+            "Cookie",
+            "Authorization",
+            "Connection",
+            "Transfer-Encoding",
+            "Content-Type",
+            "content-length",
+            "Sec-Fetch-Site",
+            "Accept-Language",
+            "If-Match",
+            "User-Agent",
+        ] {
+            let why = format!("the identity header can't be {header}: it already has a meaning");
+            assert_eq!(named(header).validate(), Err(why.clone()));
+            assert_eq!(WebProxy::from_json(&named(header).to_json()), Err(why));
+        }
+        for header in [
+            "Tailscale-User-Login",
+            "X-Auth-Request-Email",
+            "Cf-Access-Authenticated-User-Email",
+            "X-Forwarded-User",
+            "Remote-User",
+        ] {
+            assert_eq!(named(header).validate(), Ok(()), "{header}");
+        }
     }
 
     #[test]
