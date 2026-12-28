@@ -1,0 +1,148 @@
+//! A small base like the one gentle-ai generates, for the harness's tests.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+pub struct TempDir(pub PathBuf);
+
+impl TempDir {
+    /// A folder of its own, by its real path (macOS's /var is a link). The
+    /// name has a space, as the app's data folder has on macOS.
+    pub fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "gs harness-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dunce::canonicalize(dir).unwrap())
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `path`, written with `/`, inside `dir`.
+pub fn at(dir: &Path, path: &str) -> PathBuf {
+    path.split('/').fold(dir.to_owned(), |dir, p| dir.join(p))
+}
+
+pub fn write(dir: &Path, path: &str, text: &str) {
+    let path = at(dir, path);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+pub fn read(dir: &Path, path: &str) -> String {
+    std::fs::read_to_string(at(dir, path)).unwrap()
+}
+
+pub fn block(name: &str, body: &str) -> String {
+    format!("<!-- gentle-ai:{name} -->\n{body}\n<!-- /gentle-ai:{name} -->\n")
+}
+
+/// Writes what gentle-ai 5.1.0 generates in `base`, with the references both
+/// versions have.
+pub fn base_5_1_0(base: &Path) {
+    let prompt = [
+        block("persona", "The active output style."),
+        block("engram-protocol", "Save to memory."),
+        block(
+            "orchestrator",
+            "Search `./skills`, `~/.config/opencode/skills`, `~/.claude/skills`.",
+        ),
+        block("agent-routing", "Organic Driven Development."),
+    ]
+    .join("\n");
+    write(base, ".claude/CLAUDE.md", &prompt);
+    write(
+        base,
+        ".claude/settings.json",
+        r#"{
+  "hooks": {
+    "Stop": [
+      {"hooks": [{"command": "gentle-ai review stop-hook --agent claude-code", "timeout": 60, "type": "command"}], "matcher": ""},
+      {"hooks": [{"command": "gentle-ai telemetry runtime claude --json", "type": "command"}], "matcher": ""}
+    ],
+    "UserPromptSubmit": [
+      {"hooks": [{"command": "gentle-ai skill-registry refresh --cwd \"${CLAUDE_PROJECT_DIR:-$PWD}\" || true", "type": "command"}, {"command": "echo hi", "type": "command"}], "matcher": ""}
+    ]
+  },
+  "enabledPlugins": {"other": true},
+  "permissions": {"allow": ["Bash"]},
+  "outputStyle": "Gentleman"
+}"#,
+    );
+    write(
+        base,
+        ".claude/output-styles/gentleman.md",
+        "---\nname: Gentleman\n---\n\n# Gentleman Output Style\n\nBe helpful first.\n",
+    );
+    write(base, ".claude/agents/review-risk.md", "R1");
+    write(base, ".claude/skills/_shared/verify.md", "Verify.");
+    write(base, ".claude/skills/go-testing/SKILL.md", "Go.");
+    write(
+        base,
+        ".claude.json",
+        r#"{"mcpServers": {"engram": {"args": ["mcp"], "command": "/opt/engram"}}, "userID": "x"}"#,
+    );
+
+    let config = at(base, ".gemini/config");
+    for (rule, body) in [
+        ("01-persona", "Be helpful first."),
+        ("02-engram-protocol", "Save to memory."),
+        ("03-orchestrator-part1", "Coordinate."),
+        (
+            "03-orchestrator-part2",
+            "Search `~/.claude/skills` and `~/.gemini/config/skills/_shared/`.",
+        ),
+        ("04-agent-routing-part1", "Route."),
+        ("04-agent-routing-part2", "Organic Driven Development."),
+    ] {
+        write(
+            &config,
+            &format!("rules/gentle-ai-{rule}.md"),
+            &format!("---\ntrigger: always_on\n---\n\n{body}\n"),
+        );
+    }
+    write(
+        &config,
+        "gentle-ai/guidance.md",
+        "Search `~/.claude/skills` and `~/.gemini/config/skills/_shared/`.",
+    );
+    write(&config, "agents/jd-fix-agent.md", "Fix.");
+    write(&config, "skills/_shared/verify.md", "Verify.");
+    write(&config, "plugins/gentle-ai-engram/plugin.json", "{}");
+    write(base, ".gemini/antigravity-cli/settings.json", "{}\n");
+    write(base, ".gentle-ai/state.json", "{}");
+}
+
+/// What 5.4.0 adds: a file for reviews, and its absolute path in `CLAUDE.md`.
+pub fn base_5_4_0(base: &Path) {
+    base_5_1_0(base);
+    let path = ".claude/gentle-ai/orchestrator/orchestrator-verification.md";
+    write(base, path, "Review lifecycle.");
+    let prompt = read(base, ".claude/CLAUDE.md").replace(
+        "Search `./skills`",
+        &format!("Read `{}`.\nSearch `./skills`", at(base, path).display()),
+    );
+    write(base, ".claude/CLAUDE.md", &prompt);
+}
+
+/// Every file below `dir` with its bytes and whether it can be written or run.
+pub fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>, std::fs::Permissions)> {
+    let mut files: Vec<_> = super::build::files(dir)
+        .unwrap()
+        .into_iter()
+        .map(|path| {
+            let permissions = std::fs::metadata(&path).unwrap().permissions();
+            (path.clone(), std::fs::read(&path).unwrap(), permissions)
+        })
+        .collect();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
