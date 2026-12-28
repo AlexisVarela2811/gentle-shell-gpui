@@ -296,6 +296,8 @@ h1:focus { outline: none }
 .center-pick { min-width: 0; padding: 0 var(--gutter); gap: 4px; font-size: var(--tab-size) }
 .center-pick > span, .center-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .center-pick > svg { flex: none }
+/* The agent, whole beside the workspace, which yields. */
+.center-pick + .center-pick { flex: none; padding-left: 0 }
 .center-name { padding-left: var(--gap); font-weight: 650 }
 .center-note { margin: var(--gutter) 0; font-size: var(--tab-size); overflow-wrap: anywhere }
 .center-note:not(.err) { color: var(--muted) }

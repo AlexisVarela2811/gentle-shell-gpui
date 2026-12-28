@@ -1617,6 +1617,11 @@ const machinesForBots = [
   { id: 'legacy', name: 'Legacy', status: 'connected' },
 ];
 const answer = (data, status = 200) => ({ ok: status === 200, status, json: async () => data });
+// What Gentle Shell announces of what the phone asks it (gentle-pi,
+// docs/desktop-rpc.md).
+const gentleShellSays = () => answer({ ok: true, data: { methods: ['capabilities', 'get_subscription_usage', 'refresh_subscription_usage', 'get_usage_stats',
+  'list_subagents', 'cancel_subagent', 'list_jobs', 'get_job_output', 'cancel_job', 'get_changes', 'get_change_diff', 'get_config', 'list_agent_definitions',
+  'get_profile_binding', 'save_profile', 'apply_profile', 'get_status', 'list_sessions', 'switch_session'], events: [] } });
 
 // The bot screen: one bot of one machine, its assignments as session cards.
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -3367,7 +3372,7 @@ test('Spaces keeps sessions while the saved catalog is pending or incomplete and
   let finish;
   const pending = new Promise((resolve) => { finish = resolve; });
   const responses = [pending, answer({ error: 'private detail' }, 503), answer({ workspaces: 'private detail' })];
-  const { root, sources, go } = await phoneViews(t, 'es-ES', () => responses.shift());
+  const { root, sources, go } = await phoneViews(t, 'es-ES', (path) => (path === 'api/workspaces' ? responses.shift() : answer({ agents: [] })));
   sources[0].fire('machines', sessionMachines());
   go('#/spaces');
   assert.ok(byTag(root, 'P').some((p) => textOf(p) === 'Cargando los espacios guardados…'));
@@ -4030,6 +4035,7 @@ test('each workspace row has actions; renaming an agent is local to its machine 
   const writes = [];
   const { root, appEl, sources, go, follow } = await phoneViews(t, 'en-NZ-x-tab-label', (path, options) => {
     if (path === 'api/workspaces' && !options.method) return answer({ workspaces: [] });
+    if (path.startsWith('api/agents?')) return answer({ agents: [] });
     writes.push([path, options.method]);
     return answer({ ok: true });
   });
@@ -6032,6 +6038,7 @@ async function profilesPage(t, { profiles, active = 'work', workflow, binding = 
     }
     if (path !== 'api/desktop') return answer({ ok: true, data: {} });
     const { method, params } = JSON.parse(request.body);
+    if (method === 'capabilities') return gentleShellSays();
     asked.push([method, params]);
     const other = await on[method]?.(params, shell);
     if (other) return other;
@@ -6719,6 +6726,7 @@ test('an apply that ends after its session was left and entered again reaches th
       const phone = await phoneViews(t, lang, async (path, request) => {
         if (path === 'api/command') return answer({ success: true, data: { models: [] } });
         const { method, params, session } = JSON.parse(request?.body || '{}');
+        if (method === 'capabilities') return gentleShellSays();
         if (method === 'get_config') return answer({ ok: true, data: { status: 'ok', value: { active: 'fable', profiles: { fable: {}, work: {} } } } });
         if (method === 'get_profile_binding') return answer({ ok: true, data: { profile: bound[session] } });
         if (method === 'apply_profile') {
@@ -6761,6 +6769,7 @@ test('a profile read older than an apply doesn’t put the previous profile back
   const phone = await phoneViews(t, 'en-x-old-binding', async (path, request) => {
     if (path === 'api/command') return answer({ success: true, data: { models: [] } });
     const { method, params } = JSON.parse(request?.body || '{}');
+    if (method === 'capabilities') return gentleShellSays();
     if (method === 'get_config') return answer({ ok: true, data: { status: 'ok', value: { active: 'fable', profiles: { fable: {}, work: {} } } } });
     if (method === 'get_profile_binding') {
       const profile = uses;
@@ -6796,6 +6805,7 @@ test('a save that ends in another session of the machine clears its unsaved mark
   const phone = await phoneViews(t, 'en-x-save-other', async (path, request) => {
     if (path === 'api/command') return answer({ success: true, data: { models: [] } });
     const { method, params } = JSON.parse(request?.body || '{}');
+    if (method === 'capabilities') return gentleShellSays();
     if (method === 'get_config') return answer({ ok: true, data: { status: 'ok', value: { active: 'fable', profiles: { fable: {} } } } });
     if (method === 'get_profile_binding') return answer({ ok: true, data: { profile: 'fable' } });
     if (method === 'list_agent_definitions') return answer({ ok: true, data: { agents: [] } });
@@ -6853,6 +6863,7 @@ async function slashOf(t, { desktop = () => ({ ok: true, data: {} }), restart = 
   const sent = [];
   const env = page(t, [studio([{ id: 's1', state: 'idle', title: 'Work', cwd: '/work/x', ...entry }])], async (path, req) => {
     const body = JSON.parse(req.body);
+    if (body.method === 'capabilities') return gentleShellSays();
     if (path === 'api/desktop' && !['list_sessions', 'switch_session'].includes(body.method)) return answer({ ok: true, data: {} });
     if (path === 'api/command' && /^get_/.test(body.command.type)) return answer({ success: true, data: {} });
     sent.push([path, body]);
@@ -8555,12 +8566,13 @@ const boxed = (sessions, extra = {}) => studio(sessions, { sessionsKnown: true, 
   folded: ['idle', 'asleep', 'unknown'].map((state) => ({ state, sessions: sessions.filter((x) => x.center.state === state).map((x) => x.id) }))
     .filter((group) => group.sessions.length), ...extra.center } });
 
-function centerOf(t, machines, route) {
+function centerOf(t, machines, route, agents = []) {
   const posts = [];
   const reads = []; // the sessions whose details were asked for
   const details = {};
   const env = page(t, machines, async (path, options) => {
     if (path === 'api/workspaces') return answer({ workspaces: [] });
+    if (path.startsWith('api/agents?')) return answer({ agents });
     if (path.startsWith('api/session-details?')) {
       const { searchParams } = new URL(path, 'https://phone.invalid/');
       const asked = [searchParams.get('session'), searchParams.get('subagent')].filter(Boolean).join('/');
@@ -9318,6 +9330,7 @@ for (const [what, subagents, tasks] of [
     const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
     t.mock.method(globalThis, 'fetch', async (path, options) => {
       if (path.startsWith('api/session-details?')) return answer(subagents ? { subagents } : { error: 'unknown request' });
+      if (JSON.parse(options.body).method === 'capabilities') return gentleShellSays();
       const agents = ['running', 'completed', 'completed'].map((status, n) => ({ id: `a${n}`, agent: 'worker', status, lastStep: status, ...(!n && { activeTool: 'bash' }) }));
       return answer({ ok: true, success: true, data: JSON.parse(options.body).method === 'list_subagents' ? { agents } : {} });
     });
@@ -9337,7 +9350,8 @@ test('a conversation’s subagents are listed, and can be stopped, before their 
   let tell;
   t.mock.method(globalThis, 'fetch', async (path, options) => (path.startsWith('api/session-details?')
     ? new Promise((resolve) => { tell = () => resolve(answer({ subagents: [helper('a0', 'Worker 1', 'running', { task: 'Write the tests' })] })); })
-    : answer({ ok: true, success: true, data: JSON.parse(options.body).method === 'list_subagents' ? { agents: [{ id: 'a0', agent: 'worker', status: 'running' }] } : {} })));
+    : JSON.parse(options.body).method === 'capabilities' ? gentleShellSays()
+      : answer({ ok: true, success: true, data: JSON.parse(options.body).method === 'list_subagents' ? { agents: [{ id: 'a0', agent: 'worker', status: 'running' }] } : {} })));
   env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
   await settled();
   await all(env.root).find((n) => n.getAttribute?.('aria-label')?.startsWith('Subagents:')).click();
@@ -9986,4 +10000,166 @@ test('Command center: what was written for a new session waits, unsent, in the o
   assert.deepEqual(posts, ['api/open'], 'nothing was sent');
   v.go('#/');
   assert.equal(byTag(classed(root, 'thumbs')[0], 'LI').length, 0, 'and is for no other');
+});
+
+// Sessions on other agents than Gentle Shell: `api/agents` says which a
+// machine has, and what one offers is what it announces.
+const withAgents = (agents, route) => (path, options) => (path.startsWith('api/agents?')
+  ? (Array.isArray(agents) ? answer({ agents }) : answer({ error: 'too old' }, 501)) : route(path, options));
+const radioNamed = (root, name) => byTag(root, 'BUTTON').find((b) => b.getAttribute('role') === 'radio' && textOf(byTag(b, 'B')[0]) === name);
+
+for (const [agents, offered, body] of [
+  [['claude', 'antigravity', 'newer'], ['Gentle Shell', 'Claude', 'Antigravity'], { agent: 'claude' }],
+  [[], [], {}],
+  [null, [], {}],
+]) {
+  test(`a new session offers ${offered.length ? 'the agents its machine has' : `no agent (${agents ? 'only Gentle Shell there' : 'an older server'})`}`, async (t) => {
+    const opened = [];
+    const { root, sources, go } = await phoneViews(t, `en-x-new-${agents?.length}`, withAgents(agents, (path, options) => {
+      if (path.startsWith('api/browse?')) return answer({ path: '/work', entries: [] });
+      if (path === 'api/workspaces') return answer({ workspaces: [] });
+      assert.equal(path, 'api/open');
+      opened.push(JSON.parse(options.body));
+      return answer({ session: 'n1' });
+    }));
+    sources[0].fire('machines', [studio([])]);
+    go('#/machines');
+    await settled();
+    const group = byTag(root, 'UL').find((ul) => ul.getAttribute('aria-labelledby') === 'start-agent');
+    assert.deepEqual(group ? byTag(group, 'B').map(textOf) : [], offered);
+    if (group) {
+      assert.equal(radioNamed(group, 'Gentle Shell').getAttribute('aria-checked'), 'true');
+      await radioNamed(group, 'Claude').click();
+      assert.equal(radioNamed(root, 'Claude').getAttribute('aria-checked'), 'true');
+    }
+    await buttonNamed(root, 'Start in work').click();
+    await settled();
+    assert.deepEqual(opened, [{ machine: 'm', cwd: '/work', ...body }]);
+  });
+}
+
+test('a workspace adds the agent chosen and says which one each of its sessions runs', async (t) => {
+  const opened = [];
+  const saved = [{ name: 'Web', root: '/web', color: 'teal' }];
+  const { root, sources, go, follow } = await phoneViews(t, 'en-x-add', withAgents(['claude'], (path, options) => {
+    if (path === 'api/workspaces') return answer({ workspaces: saved });
+    opened.push(JSON.parse(options.body));
+    return answer({ session: 'n1' });
+  }));
+  const at = (id, extra) => ({ id, cwd: '/web', title: `Talk ${id}`, state: 'idle', ...extra });
+  sources[0].fire('machines', [studio([at('gs'), at('agy', { agent: 'antigravity' })], { sessionsKnown: true })]);
+  go('#/spaces');
+  await nextTurn();
+  await follow(workspaceLink(root, 'Web'));
+  await settled();
+  assert.match(textOf(linkByHref(root, '#/s/m/agy')), /Antigravity/);
+  assert.doesNotMatch(textOf(linkByHref(root, '#/s/m/gs')), /Gentle Shell/);
+  await buttonNamed(root, 'Add agent').click();
+  const choices = all(root).filter((n) => n.getAttribute?.('role') === 'menuitem');
+  assert.deepEqual(choices.slice(0, 2).map(textOf), ['Gentle Shell', 'Claude']);
+  await choices[1].click();
+  await settled();
+  assert.deepEqual(opened, [{ machine: 'm', cwd: '/web', agent: 'claude' }]);
+  assert.match(textOf(linkByHref(root, '#/s/m/n1')), /Claude/, 'before the machine lists it');
+});
+
+test('Command center: a new session starts on the agent chosen, and a row says which one it runs', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working', { agent: 'claude' }), doing('i', 'working')])], null, ['claude']);
+  await settled();
+  assert.match(textOf(c.row('w')), /Claude/);
+  assert.doesNotMatch(textOf(c.row('i')), /Gentle Shell|Claude/);
+  // Where it starts may be another test's choice: this one's own.
+  await c.tap(classed(c.root, 'center-pick')[0]);
+  await byTag(sheetBodyOf(c), 'BUTTON').find((b) => textOf(b).startsWith('w')).click();
+  await settled();
+  await c.tap('Gentle Shell');
+  await byTag(sheetBodyOf(c), 'BUTTON').find((b) => textOf(b) === 'Claude').click();
+  await settled();
+  assert.ok(buttonNamed(c.root, 'Claude'), 'the one it starts');
+  await c.write('build it');
+  await c.tap('Send');
+  assert.deepEqual(c.posts[0], ['api/open', { machine: 'm', cwd: '/w/w', agent: 'claude' }]);
+});
+
+// A session's screen whose agent announces `methods` and answers a command
+// with what `on` says of it.
+async function agentScreen(t, { methods, on = {}, entry = {} }) {
+  const asked = [];
+  const env = page(t, [studio([{ id: 's1', state: 'idle', title: 'Work', cwd: '/work/x', ...entry }])], async (path, req) => {
+    const body = JSON.parse(req.body);
+    if (path === 'api/desktop') {
+      asked.push(body.method);
+      return body.method === 'capabilities' ? (typeof methods === 'function' ? methods() : answer({ ok: true, data: { methods } })) : answer({ ok: true, data: {} });
+    }
+    const type = body.command?.type;
+    if (type) asked.push(type === 'prompt' ? body.command.message : type);
+    return on[type] ? answer({ type: 'response', success: false, error: on[type] }) : answer({ success: true, data: {}, session: 'n1', _path: path, _body: body });
+  });
+  const view = app.conversation('m', 's1');
+  env.leaves.push(() => view.leave());
+  const says = async () => {
+    env.sources.at(-1).fire('snapshot', { messages: [], state: { isStreaming: false, model: { id: 'opus', name: 'Opus' }, thinkingLevel: 'high' }, questions: [] });
+    await settled();
+  };
+  await says();
+  const chips = () => ofClass(env.root, 'cbar')[0].childNodes.map((b) => b.getAttribute('aria-label').split(/[: ]/)[0]);
+  return { ...env, asked, says, chips, chip: (name) => ofClass(env.root, 'cbar')[0].childNodes.find((b) => b.getAttribute('aria-label').startsWith(name)) };
+}
+
+test('a session shows only what its agent announces, and is never asked for the rest', async (t) => {
+  const env = await agentScreen(t, { methods: ['capabilities', 'get_snapshot', 'list_subagents', 'cancel_subagent'], entry: { agent: 'claude' } });
+  assert.match(textOf(ofClass(env.root, 'convhead')[0]), /Claude/);
+  assert.deepEqual(env.chips(), ['Model', 'Effort', 'Context', 'Subagents']);
+  assert.deepEqual(env.asked.filter((name) => !name.startsWith('get_s')), ['capabilities', 'list_subagents']);
+  // Without past conversations to list, `/resume` is a message like any other.
+  const field = byTag(env.root, 'TEXTAREA').find((n) => n.getAttribute('id') === 'composer');
+  field.value = '/resume';
+  await classed(env.root, 'composer')[0].fire('submit');
+  await settled();
+  assert.equal(env.asked.at(-1), '/resume');
+  assert.equal(ofClass(env.appEl, 'sheet-back').length, 0);
+});
+
+test('Gentle Shell keeps every control, unnamed, and a lost announcement is asked for again', async (t) => {
+  let lost = true;
+  const methods = ['list_subagents', 'list_jobs', 'get_changes', 'get_profile_binding', 'get_config'];
+  const env = await agentScreen(t, { methods: () => (lost ? answer({ error: 'no answer' }, 502) : answer({ ok: true, data: { methods } })) });
+  const every = ['Model', 'Effort', 'Context', 'Profiles', 'Subagents', 'Background', 'Changes'];
+  assert.doesNotMatch(textOf(ofClass(env.root, 'convhead')[0]), /Gentle Shell/);
+  assert.deepEqual(env.chips(), every);
+  assert.ok(!env.asked.includes('list_jobs'), 'nothing it has not announced');
+  lost = false;
+  await env.says();
+  assert.deepEqual(env.chips(), every);
+  for (const method of methods.slice(0, 4)) assert.ok(env.asked.includes(method), method);
+});
+
+test('a control goes once its session says it doesn’t know the command, and stays after any other failure', async (t) => {
+  const env = await agentScreen(t, { methods: [], on: { get_session_stats: 'Unknown command: get_session_stats', set_thinking_level: 'Unknown command: set_thinking_level', get_available_models: 'no network' } });
+  assert.deepEqual(env.chips(), ['Model', 'Effort']);
+  await env.chip('Effort').click();
+  await settled();
+  await byTag(sheetBodyOf(env), 'BUTTON')[0].click();
+  await settled();
+  await env.chip('Model').click();
+  await settled();
+  assert.deepEqual(env.chips(), ['Model']);
+});
+
+test('Stats asks a session that announces the usage, and none that doesn’t', async (t) => {
+  const asked = [];
+  const { root, sources, go } = await phoneViews(t, 'en-x-stats', (path, options) => {
+    if (path === 'api/workspaces') return answer({ workspaces: [] });
+    const { session, method } = JSON.parse(options.body);
+    asked.push([session, method]);
+    if (method === 'capabilities') return answer({ ok: true, data: { methods: session === 'gs' ? ['get_subscription_usage'] : ['capabilities'] } });
+    return answer({ ok: true, data: { providers: [{ provider: 'openai', limits: [] }] } });
+  });
+  sources[0].fire('machines', [studio([{ id: 'cc', state: 'working' }, { id: 'gs', state: 'idle' }]),
+    studio([{ id: 'only', state: 'idle' }], { id: 'far', host: false })]);
+  go('#/stats');
+  await settled();
+  assert.deepEqual(asked.toSorted(), [['cc', 'capabilities'], ['gs', 'capabilities'], ['gs', 'get_subscription_usage'], ['only', 'capabilities']]);
+  assert.match(textOf(root), /OpenAI/);
+  assert.match(textOf(root), /No subscription usage reported/);
 });

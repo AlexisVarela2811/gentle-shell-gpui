@@ -57,6 +57,35 @@ function sizeText(bytes) {
   return kb < 1024 ? `${kb} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
+// The agents a session can run besides Gentle Shell, by the server's names.
+const AGENT_NAMES = { claude: 'Claude', antigravity: 'Antigravity' };
+const agentName = (agent) => (agent ? AGENT_NAMES[agent] : 'Gentle Shell');
+// A session's agent, said only when it isn't Gentle Shell.
+const otherAgent = (session) => AGENT_NAMES[session?.agent] || '';
+// What `api/open` takes: `agent` only when it isn't Gentle Shell, whose
+// sessions open on any server.
+const openBody = (machine, cwd, agent) => ({ machine, cwd, ...(agent && { agent }) });
+
+// The agents a new session on a machine can choose from (`null` is Gentle
+// Shell), asked of it once per screen; none while there is only one. `changed`
+// is called when there are more.
+function agentChoices(changed) {
+  const known = new Map();
+  return (machine) => {
+    if (machine?.status !== 'connected') return [];
+    if (!known.has(machine.id)) {
+      known.set(machine.id, []);
+      request(`api/agents?machine=${encodeURIComponent(machine.id)}`).then((data) => {
+        const others = (data?.agents || []).filter((agent) => AGENT_NAMES[agent]);
+        if (!others.length) return;
+        known.set(machine.id, [null, ...others]);
+        changed();
+      }).catch(() => { /* a server too old, or out of reach: Gentle Shell */ });
+    }
+    return known.get(machine.id);
+  };
+}
+
 function plural(n, one, many = `${one}s`) {
   return `${n.toLocaleString()} ${n === 1 ? one : many}`;
 }
@@ -370,6 +399,12 @@ async function desktop(machine, session, method, params = {}) {
   const answer = await request('api/desktop', { machine, session, method, params });
   if (answer?.ok === false) throw new Error(answer.error?.message || answer.error?.code || `${method} failed`);
   return answer?.data ?? null;
+}
+// What a session announces it answers to `desktop`: nothing else is asked of
+// it, whichever agent it runs.
+async function announcedBy(machine, session) {
+  const data = await desktop(machine, session, 'capabilities');
+  return new Set(Array.isArray(data?.methods) ? data.methods : []);
 }
 // Whether a request that failed was answered, by the extension or the host: a
 // lost answer doesn't say whether what it asked for happened.
@@ -1727,7 +1762,7 @@ const workspaceAgentKey = (machine, session) => JSON.stringify([machine, session
 // Keep the last row opened in a conversation for restorative Back. A complete
 // feed can invalidate it even while the workspace is unmounted.
 let workspaceReturnAgent = null;
-const workspaceAgentSummary = ({ id, title, cwd, state, since }) => ({ id, title, cwd, state, since });
+const workspaceAgentSummary = ({ id, title, cwd, state, since, agent }) => ({ id, title, cwd, state, since, agent });
 
 function refreshWorkspaceReturnAgent() {
   const agent = workspaceReturnAgent;
@@ -1768,6 +1803,7 @@ function workspaceDetail(kind, id, root, requested, acknowledgedWorkspace) {
   let menu = null;
   let closing = null;
   const stopRequested = new Set();
+  const choices = agentChoices(() => { if (!left) draw(); });
   const sections = sessionMenu('#/spaces');
   const title = h('h1', { tabindex: '-1' });
   const note = h('p', { class: 'session-summary workspace-notice', role: 'status', hidden: true });
@@ -1859,6 +1895,7 @@ function workspaceDetail(kind, id, root, requested, acknowledgedWorkspace) {
     options.disabled = !canRename();
     add.hidden = !available || !root;
     add.disabled = opening || !canAdd(machine);
+    if (!add.disabled) choices(machine);
 
     const notice = saved || machine?.host === true ? catalog?.notice : null;
     note.hidden = !notice || !available;
@@ -1884,7 +1921,7 @@ function workspaceDetail(kind, id, root, requested, acknowledgedWorkspace) {
     for (const session of [...agents.values()].sort((a, b) => sinceOf(b) - sinceOf(a))) {
       const key = workspaceAgentKey(machine.id, session.id);
       const group = stale ? 'offline' : sessionGroup({ machine, session });
-      const row = { name: label(machine.id, session), group, pending: pendingWorkspaceAgents.has(key), stopping: stopRequested.has(key) };
+      const row = { name: label(machine.id, session), group, pending: pendingWorkspaceAgents.has(key), stopping: stopRequested.has(key), agent: otherAgent(session) };
       const signature = JSON.stringify([requested === session.id, row]);
       const previous = renderedRows.get(key);
       rows.set(key, previous?.signature === signature ? previous : { signature, node: agentRow(machine.id, { session, ...row }) });
@@ -1915,7 +1952,7 @@ function workspaceDetail(kind, id, root, requested, acknowledgedWorkspace) {
     }
   }
 
-  function agentRow(machine, { session, name, group, pending, stopping }) {
+  function agentRow(machine, { session, name, group, pending, stopping, agent }) {
     const target = { machine, session };
     const conversationUrl = sessionHref(machine, session.id);
     const descriptionId = `agent-status-${encodeURIComponent(session.id)}`;
@@ -1936,6 +1973,7 @@ function workspaceDetail(kind, id, root, requested, acknowledgedWorkspace) {
       h('span', { class: 'session-copy' }, h('strong', { class: 'agent-name' }, name),
         h('span', { class: 'agent-status', id: descriptionId },
           pending ? h('small', {}, ui('workspace_agent_pending')) : stateTag(group),
+          agent && h('small', {}, agent),
           stopping && h('small', { role: 'status' }, ui('workspace_stop_requested')))),
       icon('chev', 'm agent-open')),
       menuButton('workspace_agent_actions', 'more', (opener) => showAgentMenu(opener, target), 'iconbtn', false, { name, key: session.id }));
@@ -2034,25 +2072,27 @@ function workspaceDetail(kind, id, root, requested, acknowledgedWorkspace) {
   }
 
   function showPicker(opener) {
+    const agents = choices(findMachine());
     showMenu(opener, () => !opening && canAdd(findMachine()), [
-      { text: ui('workspace_picker_agent'), glyph: 'bot', action: addAgent },
+      ...(agents.length ? agents.map((agent) => ({ text: agentName(agent), glyph: 'bot', action: () => addAgent(agent) }))
+        : [{ text: ui('workspace_picker_agent'), glyph: 'bot', action: () => addAgent(null) }]),
       { text: ui('workspace_picker_terminal'), glyph: 'square-terminal', note: ui('workspace_terminal_unavailable') },
     ]);
   }
 
-  async function addAgent() {
+  async function addAgent(chosen) {
     const machine = findMachine();
     if (left || opening || !canAdd(machine)) return;
     opening = true;
     error.textContent = '';
     draw();
     try {
-      const data = await request('api/open', { machine: machine.id, cwd: root });
+      const data = await request('api/open', openBody(machine.id, root, chosen));
       if (typeof data?.session !== 'string' || !data.session) throw new Error();
       // The feed can beat this response too; don't shadow its row, nor bring back one it removed.
       const agent = workspaceAgentKey(machine.id, data.session);
       if (!listedAgents.has(agent)) pendingWorkspaceAgents.set(agent,
-        { machine: machine.id, root, session: { id: data.session, title: ui('workspace_new_agent'), cwd: root } });
+        { machine: machine.id, root, session: { id: data.session, title: ui('workspace_new_agent'), cwd: root, agent: chosen } });
       if (left || findMachine()?.id !== machine.id) return;
       history.pushState(null, '', href(data.session));
       route();
@@ -2329,6 +2369,7 @@ const centerImages = new Map(); // and the images that go with it
 let centerScreen = null; // the one on screen: what is under way ends there, whichever began it
 let centerSending = false; // a text on its way, so it goes once however often the screen is left
 let centerPlace = null; // where the user chose to start sessions: {machine, root}
+let centerAgent = null; // and on which agent, where the machine has it
 
 // What goes between the sessions, their subagents and you, over the rows and
 // out of a finger's way: a light by the line that joins a session and its
@@ -2790,6 +2831,20 @@ export function center(was) {
     return last ? { machine: last.machine, root: last.session.cwd } : null;
   }
 
+  const choices = agentChoices(() => { if (!left) draw(); });
+  const startsOn = (at) => (choices(at?.machine).includes(centerAgent) ? centerAgent : null);
+
+  function pickAgent() {
+    const at = place();
+    const now = startsOn(at);
+    const sheet = openSheet(ui('workspace_picker_agent'), h('ul', { class: 'opts' }, choices(at?.machine).map((agent) => h('li', {}, h('button', {
+      class: `opt compact${agent === now ? ' on' : ''}`, type: 'button', 'aria-current': agent === now ? 'true' : null, onclick: () => {
+        centerAgent = agent;
+        sheet.close();
+        draw();
+      } }, h('span', { class: 'ol' }, h('b', {}, agentName(agent))), agent === now ? icon('check', 'go') : null)))), { closeLabel: ui('center_close'), lang: botLang });
+  }
+
   async function pickPlace() {
     const list = h('div', { class: 'workspace-browser' }, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('loading_spaces')));
     const sheet = openSheet(ui('center_where'), list, { closeLabel: ui('center_close'), lang: botLang });
@@ -2893,7 +2948,7 @@ export function center(was) {
     let outcome;
     try {
       if (what === 'start') {
-        const data = await request('api/open', { machine: at.machine.id, cwd: at.root });
+        const data = await request('api/open', openBody(at.machine.id, at.root, startsOn(at)));
         if (!data?.session) throw new Error(ui('center_unconfirmed'));
         // From here the text is that session's: sent again, it starts no other.
         target = { machine: at.machine.id, session: data.session };
@@ -3072,11 +3127,14 @@ export function center(was) {
       })));
       thumbs.hidden = !images.length;
     }
-    show(to, [chosen, name, at?.root, machineName(at?.machine)], () => (chosen
+    const agents = choices(at?.machine);
+    show(to, [chosen, name, at?.root, machineName(at?.machine), agents, startsOn(at)], () => (chosen
       ? [h('span', { class: 'center-name' }, name),
         h('button', { class: 'iconbtn', type: 'button', 'data-key': 'close', 'aria-label': ui('center_close'), onclick: () => choose(null) }, icon('x'))]
-      : h('button', { class: 'ghost center-pick', type: 'button', 'data-key': 'pick', 'aria-haspopup': 'dialog', onclick: pickPlace },
-        icon('plus', 'm'), h('span', {}, at ? ui('center_new_in', { folder: basename(at.root), machine: machineName(at.machine) }) : ui('center_pick')), icon('down', 'm'))));
+      : [h('button', { class: 'ghost center-pick', type: 'button', 'data-key': 'pick', 'aria-haspopup': 'dialog', onclick: pickPlace },
+        icon('plus', 'm'), h('span', {}, at ? ui('center_new_in', { folder: basename(at.root), machine: machineName(at.machine) }) : ui('center_pick')), icon('down', 'm')),
+        agents.length > 0 && h('button', { class: 'ghost center-pick', type: 'button', 'data-key': 'agent', 'aria-haspopup': 'dialog', onclick: pickAgent },
+          h('span', {}, agentName(startsOn(at))), icon('down', 'm'))]));
   }
 
   const reason = (session) => session.failed || (session.error ? firstLine(session.error, 200) : '');
@@ -3293,7 +3351,7 @@ export function center(was) {
     const todo = kind === 'row' && todoOf(session);
     // What it did last, or how it stopped, unless its reason is said above.
     const line = kind === 'row' && !todo && stateOf(session) !== 'failed' && actionLine(machine, session);
-    const facts = [project(session), kind !== 'row' && machineName(machine)].filter(Boolean).join(' · ');
+    const facts = [otherAgent(session), project(session), kind !== 'row' && machineName(machine)].filter(Boolean).join(' · ');
     // On the line of the facts, so no row grows for it.
     const words = kind === 'row' && wroteOf(machine, session);
     return h('button', { class: `card session-row center-${kind}`, type: 'button', 'aria-pressed': String(k === draftKey()),
@@ -3317,7 +3375,7 @@ export function center(was) {
     const crew = !options && crewOf(x.session);
     return h('li', {}, sessionButton(x, options), crew && crewList(x, crew.shown, crew.more));
   }));
-  const rowSays = ({ machine, session }) => [machine.id, session.id, stateOf(session), sessionTitle(session), project(session), session.cwd, sinceText({ machine, session }),
+  const rowSays = ({ machine, session }) => [machine.id, session.id, stateOf(session), sessionTitle(session), session.agent, project(session), session.cwd, sinceText({ machine, session }),
     todoOf(session), crewOf(session), wroteOf(machine, session), session.error, session.restored, state.latest.get(key(machine.id, session.id))];
 
   function drawForYou() {
@@ -4479,11 +4537,44 @@ export function conversation(machineId, sessionId) {
       expand: (title, build) => openSheet(title, build(), { full: true }),
     }),
   };
-  const command = (cmd) => request('api/command', { machine: machineId, session: sessionId, command: cmd });
-  const ask = (method, params) => desktop(machineId, sessionId, method, params);
+  // The commands this session said it doesn't know: their controls go.
+  const unknown = new Set();
+  const command = async (cmd) => {
+    try {
+      return await request('api/command', { machine: machineId, session: sessionId, command: cmd });
+    } catch (error) {
+      if (/^Unknown command\b/i.test(error.message)) {
+        unknown.add(cmd.type);
+        drawBar();
+      }
+      throw error;
+    }
+  };
+  // What its agent announces (`announcedBy`): `methods` once it said so. Asked
+  // again when that fails, and of the agent a new snapshot is of.
+  let methods = null;
+  let announcing = null;
+  function announced() {
+    if (!announcing) {
+      const now = announcing = announcedBy(machineId, sessionId);
+      now.then((said) => {
+        if (announcing !== now) return;
+        methods = said;
+        drawBar();
+      }, () => { if (announcing === now) announcing = null; });
+    }
+    return announcing;
+  }
+  // Until it says so its controls stay, as they were.
+  const offers = (method) => !methods || methods.has(method);
+  const ask = async (method, params) => {
+    if (!(await announced()).has(method)) throw new Error(`${method} is not offered by this session`);
+    return desktop(machineId, sessionId, method, params);
+  };
 
   const title = h('h1', { tabindex: '-1' });
   const machineChip = h('span', { class: 'chip mac' });
+  const agentChip = h('span', { class: 'chip', hidden: true });
   const tx = h('div', { class: 'tx', role: 'log', 'aria-label': 'Transcript' });
   // Above the first item while the host has earlier ones: that they load, or
   // why they didn't.
@@ -4533,7 +4624,7 @@ export function conversation(machineId, sessionId) {
 
   const detailsButton = h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('details_label'), onclick: showDetails }, icon('more'));
   mount.replaceChildren(
-    h('header', { class: 'convhead' }, backLink(), h('div', { class: 'tw' }, title, machineChip), detailsButton),
+    h('header', { class: 'convhead' }, backLink(), h('div', { class: 'tw' }, title, agentChip, machineChip), detailsButton),
     strip,
     h('main', {},
       tx, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
@@ -4897,6 +4988,8 @@ export function conversation(machineId, sessionId) {
     title.textContent = name;
     title.title = name;
     document.title = `${name} · Gentle Shell`;
+    agentChip.textContent = otherAgent(session);
+    agentChip.hidden = !agentChip.textContent;
     machineChip.hidden = !machine;
     machineChip.replaceChildren(icon(osIcon(machine?.os), 'm'), machine?.name || '');
   }
@@ -4908,7 +5001,7 @@ export function conversation(machineId, sessionId) {
     button.disabled = true;
     error.textContent = '';
     try {
-      const data = await request('api/open', { machine: machine.id, cwd: session.cwd });
+      const data = await request('api/open', openBody(machine.id, session.cwd, session.agent));
       if (!data?.session) throw new Error(`${machine.name} didn't say which session it started.`);
       location.hash = sessionHref(machine.id, data.session);
     } catch (err) {
@@ -5063,7 +5156,7 @@ export function conversation(machineId, sessionId) {
     const attached = images.length > 0 || files.length > 0;
     if ((!text && !attached) || c.sending || c.switching || c.replaced || c.editing || c.stopping || input.disabled) return;
     // Alone, as on the desktop; with anything more it is a message.
-    if (!attached && text === '/resume') return showResume();
+    if (!attached && text === '/resume' && offers('list_sessions')) return showResume();
     if (!attached && text === '/reload') return reload();
     // Those of a send that failed and those added meanwhile.
     if (tooMuch(files)) {
@@ -5473,17 +5566,24 @@ export function conversation(machineId, sessionId) {
     const model = bar.model || c.state?.model;
     const thinking = bar.thinking ?? c.state?.thinkingLevel;
     const items = [];
-    if (model) items.push(chip('brain', model.name || model.id, `Model: ${model.name || model.id}. Change it`, showModels));
-    if (thinking) items.push(chip('gauge', thinking, `Effort: ${thinking}. Change it`, showLevels));
-    items.push(chip('gauge', percentText(bar.percent), `Context used: ${percentText(bar.percent)}. Session stats`, showStats, bar.percent >= 80 ? 'warn' : ''));
-    {
+    if (model && !unknown.has('get_available_models') && !unknown.has('set_model')) items.push(chip('brain', model.name || model.id, `Model: ${model.name || model.id}. Change it`, showModels));
+    if (thinking && !unknown.has('set_thinking_level')) items.push(chip('gauge', thinking, `Effort: ${thinking}. Change it`, showLevels));
+    if (!unknown.has('get_session_stats')) items.push(chip('gauge', percentText(bar.percent), `Context used: ${percentText(bar.percent)}. Session stats`, showStats, bar.percent >= 80 ? 'warn' : ''));
+    profileChip = null;
+    if (offers('get_config')) {
       const unsaved = unsavedProfiles(machineId).length > 0;
       profileChip = chip('profile', bar.profile || ui('profiles_chip'), ui(unsaved ? 'profiles_chip_unsaved' : 'profiles_title'), showProfiles, unsaved ? 'warn' : '');
       items.push(profileChip);
+    }
+    if (offers('list_subagents')) {
       const running = (bar.agents || []).filter(isLiveAgent).length;
       items.push(chip('agents', bar.agents ? `${running || bar.agents.length}` : '…', `Subagents: ${bar.agents ? bar.agents.length : 'loading'}`, showAgents, running ? 'live' : ''));
+    }
+    if (offers('list_jobs')) {
       const jobsRunning = (bar.jobs || []).filter(isLiveJob).length;
       items.push(chip('jobs', bar.jobs ? `${jobsRunning || bar.jobs.length}` : '…', `Background processes: ${bar.jobs ? bar.jobs.length : 'loading'}`, showJobs, jobsRunning ? 'live' : ''));
+    }
+    if (offers('get_changes')) {
       const files = bar.changes?.files || [];
       const added = files.reduce((a, f) => a + (Number(f.added) || 0), 0);
       const deleted = files.reduce((a, f) => a + (Number(f.deleted) || 0), 0);
@@ -5623,7 +5723,7 @@ export function conversation(machineId, sessionId) {
         row('Cost', money(st.cost)),
         row('Messages', st.totalMessages != null ? count(st.totalMessages) : ''),
         row('Tool calls', st.toolCalls != null ? count(st.toolCalls) : '')),
-      h('button', { class: 'btn sec', type: 'button', onclick: async (e) => {
+      unknown.has('compact') ? null : h('button', { class: 'btn sec', type: 'button', onclick: async (e) => {
         e.currentTarget.disabled = true;
         e.currentTarget.textContent = 'Compacting…';
         try {
@@ -5678,7 +5778,7 @@ export function conversation(machineId, sessionId) {
             h('div', { class: 'rh' }, h('b', {}, a.agent || a.id), h('span', { class: `st ${live ? 'working' : a.status === 'failed' ? 'error' : 'on'}` }, a.status)),
             does.get(a.id),
             h('p', { class: 'meta' }, [a.model, a.thinking, a.turns != null ? `${a.turns} turns` : '', a.toolCalls != null ? `${a.toolCalls} tools` : '', money(a.usage?.cost)].filter(Boolean).join(' · ')),
-            live ? h('button', { class: 'btn sec small warn', type: 'button', onclick: async (e) => {
+            live && offers('cancel_subagent') ? h('button', { class: 'btn sec small warn', type: 'button', onclick: async (e) => {
               e.currentTarget.disabled = true;
               try {
                 await ask('cancel_subagent', { id: a.id });
@@ -5793,6 +5893,8 @@ export function conversation(machineId, sessionId) {
         if (c.replaced) c.replaced = 'loaded';
         loadSnapshot(snap);
         schedule();
+        announcing = null;
+        unknown.clear();
         refreshAll();
       },
       record(r) {
@@ -5934,10 +6036,11 @@ function sessionCounts(machine) {
 }
 
 function machinesScreen() {
-  const pick = { machine: null, path: null, entries: null, loading: false, error: '', opening: false, openError: '', seq: 0 };
+  const pick = { machine: null, agent: null, path: null, entries: null, loading: false, error: '', opening: false, openError: '', seq: 0 };
   let left = false; // the screen was left: ignore what still comes back
   const machineList = h('div', {});
   const folders = h('div', {});
+  const choices = agentChoices(() => { if (!left) drawMachines(); });
   const startButton = h('button', { class: 'btn primary', type: 'button', onclick: start });
   const openError = h('p', { class: 'err', role: 'alert' });
   screen.replaceChildren(
@@ -5950,6 +6053,7 @@ function machinesScreen() {
   function choose(machine) {
     if (machine.status !== 'connected' || machine.id === pick.machine) return;
     pick.machine = machine.id;
+    pick.agent = null;
     pick.path = null;
     pick.entries = null;
     browse('');
@@ -5983,7 +6087,7 @@ function machinesScreen() {
     openError.textContent = '';
     drawFoot();
     try {
-      const data = await request('api/open', { machine: machine.id, cwd: pick.path });
+      const data = await request('api/open', openBody(machine.id, pick.path, pick.agent));
       if (left) return;
       if (!data?.session) throw new Error(`${machine.name} didn't say which session it started.`);
       // Opened to choose a folder for what the Command center has written: it
@@ -6015,11 +6119,13 @@ function machinesScreen() {
       const first = [...state.machines].sort((a, b) => Number(b.host) - Number(a.host)).find((m) => m.status === 'connected');
       if (first && first.id !== pick.machine) {
         pick.machine = first.id;
+        pick.agent = null;
         pick.path = null;
         pick.entries = null;
         browse('');
       }
     }
+    const agents = choices(selected());
     const items = state.machines.map((machine) => {
       const status = machineStatus(machine);
       const descId = `m-${machine.id}-d`;
@@ -6044,6 +6150,14 @@ function machinesScreen() {
       state.machines.length && !state.machines.some((m) => m.status === 'connected')
         ? h('p', { class: 'hint' }, 'No machine is connected right now. Sessions can start once one is back.')
         : null,
+      agents.length ? [h('h2', { class: 'label eyebrow', id: 'start-agent' }, ui('workspace_picker_agent')),
+        h('ul', { class: 'opts', role: 'radiogroup', 'aria-labelledby': 'start-agent', onkeydown: radioKeys }, agents.map((agent) => h('li', {}, h('button', {
+          class: 'opt', type: 'button', role: 'radio', 'aria-checked': String(agent === pick.agent), tabindex: agent === pick.agent ? '0' : '-1',
+          'data-key': `agent-${agent || ''}`, onclick: () => {
+            pick.agent = agent;
+            drawMachines();
+          } },
+        h('span', { class: 'oi' }, icon('bot')), h('span', { class: 'ol' }, h('b', {}, agentName(agent))), h('span', { class: 'radio' })))))] : null,
     ]);
   }
 
@@ -7122,15 +7236,26 @@ function statsScreen() {
   screen.replaceChildren(navbar('Stats'), h('main', {}, body));
 
   async function load(machine, refresh = false) {
-    const session = (machine.sessions || []).find((x) => x.state === 'working') || (machine.sessions || [])[0];
-    if (!session) return;
-    const entry = { loading: true, error: '', usage: asked.get(machine.id)?.usage || null, stats: asked.get(machine.id)?.stats || null, session: session.id };
+    const working = (machine.sessions || []).find((x) => x.state === 'working');
+    const sessions = [...new Set([working, ...(machine.sessions || [])])].filter(Boolean);
+    if (!sessions.length) return;
+    const entry = { loading: true, error: '', usage: asked.get(machine.id)?.usage || null, stats: asked.get(machine.id)?.stats || null, session: null };
     asked.set(machine.id, entry);
     draw();
     try {
-      if (refresh) await desktop(machine.id, session.id, 'refresh_subscription_usage', {});
-      entry.usage = usageRows(await desktop(machine.id, session.id, 'get_subscription_usage', {}));
-      entry.stats = await desktop(machine.id, session.id, 'get_usage_stats', {}).catch(() => null);
+      // The first whose agent says it.
+      let offered = null;
+      for (const { id } of sessions) {
+        const methods = await announcedBy(machine.id, id);
+        if (!methods.has('get_subscription_usage')) continue;
+        entry.session = id;
+        offered = methods;
+        break;
+      }
+      const read = (method) => desktop(machine.id, entry.session, method, {});
+      if (refresh && offered?.has('refresh_subscription_usage')) await read('refresh_subscription_usage');
+      entry.usage = offered ? usageRows(await read('get_subscription_usage')) : [];
+      entry.stats = offered?.has('get_usage_stats') ? await read('get_usage_stats').catch(() => null) : null;
     } catch (error) {
       entry.error = error.message;
     }

@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
-use pi_rpc::remote::relay::{self as wire, Activity, SessionInfo};
+use pi_rpc::remote::relay::{self as wire, Activity, Agent, SessionInfo};
 use pi_rpc::remote::{Connection, plain};
 use serde_json::{Value, json};
 
@@ -220,6 +220,9 @@ impl Seen {
                 if session.hibernated {
                     entry["hibernated"] = json!(true);
                 }
+                if let Some(agent) = session.agent {
+                    entry["agent"] = json!(agent.as_str());
+                }
                 if self.sessions_known
                     && let Some(question) = &session.question
                 {
@@ -264,7 +267,7 @@ pub enum Failure {
     Unreachable(String),
     /// The machine's server refused, and said why.
     Refused(String),
-    /// The connection does not advertise the API it needs (private bots, themes).
+    /// The connection does not advertise the API it needs (private bots, themes, agents).
     Unsupported(String),
 }
 
@@ -277,6 +280,7 @@ struct Peer {
     bot_activations: bool,
     bot_delete: bool,
     theme: bool,
+    agents: bool,
     answers_listed: bool,
 }
 
@@ -370,6 +374,13 @@ impl Link {
                     self.pending.lock().unwrap().remove(id);
                     return Err(Failure::Unsupported(
                         "the machine's server is too old to say its theme".into(),
+                    ));
+                }
+                // One too old would open Gentle Shell instead.
+                if (message["type"] == "agents" || message["agent"].is_string()) && !peer.agents {
+                    self.pending.lock().unwrap().remove(id);
+                    return Err(Failure::Unsupported(
+                        "that machine's server is too old to run other agents; update it".into(),
                     ));
                 }
                 let allowed = match message["type"].as_str() {
@@ -826,11 +837,24 @@ impl Hub {
         Ok(reply)
     }
 
-    /// Start a session in `cwd` on `machine`: its id.
-    pub fn open(&self, machine: &str, cwd: &str) -> Result<String, Failure> {
+    /// The agents `machine` has besides Gentle Shell.
+    pub fn agents(&self, machine: &str) -> Result<Vec<Agent>, Failure> {
+        let link = self.link(machine)?;
+        let id = self.next("agents");
+        let reply = link.ask(&id, &wire::agents(&id))?;
+        wire::parse_agents(&reply).ok_or_else(|| refusal(&reply))
+    }
+
+    /// Start a session in `cwd` on `machine`, on `agent` when it isn't
+    /// Gentle Shell: its id.
+    pub fn open(&self, machine: &str, cwd: &str, agent: Option<Agent>) -> Result<String, Failure> {
         let link = self.link(machine)?;
         let id = self.next("open");
-        let reply = link.ask(&id, &wire::open(&id, cwd))?;
+        let mut message = wire::open(&id, cwd);
+        if let Some(agent) = agent {
+            message = wire::with_agent(message, agent);
+        }
+        let reply = link.ask(&id, &message)?;
         match reply["type"].as_str() {
             Some("opened") => Ok(reply["session"].as_str().unwrap_or_default().to_string()),
             _ => Err(refusal(&reply)),
@@ -1397,6 +1421,7 @@ fn keep(hub: &Weak<Hub>, link: &Arc<Link>, woken: &mpsc::Receiver<()>) {
                     bot_activations: hello["botActivations"] == true,
                     bot_delete: wire::supports_bot_delete(&hello),
                     theme: wire::supports_theme(&hello),
+                    agents: wire::supports_agents(&hello),
                     answers_listed: plain::answers_listed(&hello),
                 });
                 if link.stopped.load(Ordering::SeqCst) {

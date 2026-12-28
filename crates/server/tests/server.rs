@@ -280,6 +280,8 @@ impl Scratch {
         std::fs::write(&agent, STAND_IN).unwrap();
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The program that runs Claude and Antigravity, in a debug build.
+        std::fs::copy(&agent, dir.join("translator")).unwrap();
         Self(dir)
     }
 
@@ -289,6 +291,10 @@ impl Scratch {
             .arg(arg)
             .env("GENTLE_SHELL_SERVER_DIR", self.0.join("state"))
             .env("GENTLE_SHELL_BIN", self.0.join("gentle-shell"))
+            .env(
+                "GENTLE_SHELL_SERVER_TEST_TRANSLATOR",
+                self.0.join("translator"),
+            )
             .env("GENTLE_SHELL_SERVER_TEST_IDLE_FLOOR_SECS", "1");
         if self.0.join("no-tmp").exists() {
             command.env("TMPDIR", self.0.join("no-tmp"));
@@ -8340,7 +8346,7 @@ fn a_device_pairs_with_the_server_and_only_this_machine_manages_pairing() {
     let paired_hello = json!({"type": "hello", "version": 1,
         "server": env!("CARGO_PKG_VERSION"), "closeUndo": true, "exec": true,
         "answerListed": true, "engram": true, "files": true, "login": true, "theme": true,
-        "holdsAsleep": true,
+        "holdsAsleep": true, "agents": true,
         "terminalSessions": true, "intercom": true, "os": std::env::consts::OS});
     assert_eq!(hello, paired_hello);
     assert!(plain::runs_exec(&hello));
@@ -15340,4 +15346,319 @@ fn phone_private_bot_create_is_owner_only_and_forwards_to_the_relay() {
     assert_eq!(listed.len(), unchanged.len() + 1, "{listed:?}");
     assert!(listed.contains(&json!(id)), "{listed:?}");
     assert!(listed.contains(&existing), "{listed:?}");
+}
+
+/// A session on Claude or Antigravity: `open` names it.
+fn open_agent(client: &Connection, project: &Path, agent: &str) -> String {
+    client
+        .send(&json!({"type": "open", "id": "o1", "cwd": project, "agent": agent}))
+        .unwrap();
+    next(client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// How the server starts `agent` (`claude` or `agy`), with `resume` after it.
+fn translator_args(scratch: &Scratch, agent: &str, resume: &str) -> String {
+    let state = state_dir(scratch);
+    format!(
+        "agent-rpc {agent} --mode rpc --sessions {} --harness {}{resume}",
+        state.join("agent-sessions").display(),
+        state.join("harness").display()
+    )
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_claude_session_stays_claude_through_restart_sleep_and_a_new_server() {
+    let scratch = Scratch::new("agent");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let (client, hello) = scratch.client_greeted();
+    assert_eq!(hello["agents"], true, "{hello}");
+    let session = open_agent(&client, &project, "claude");
+    let fresh = translator_args(&scratch, "claude", "");
+    let resumed = translator_args(
+        &scratch,
+        "claude",
+        &format!(
+            " --session {}",
+            project.join("conversation.jsonl").display()
+        ),
+    );
+    client.send(&json!({"type": "list"})).unwrap();
+    entry_where(&client, &session, |entry| entry["agent"] == "claude");
+    attach_for_sweep(&client, &session);
+    waiting_for_its_file(&scratch);
+    assert_eq!(agents_started(&scratch).last(), Some(&fresh));
+
+    // A client that doesn't say the agent restarts the one it has.
+    client
+        .send(&relay::restart(
+            &session,
+            project.to_str().unwrap(),
+            None,
+            Some(project.join("conversation.jsonl").to_str().unwrap()),
+        ))
+        .unwrap();
+    next(&client, "detached");
+    attach_for_sweep(&client, &session);
+    assert_eq!(agents_started(&scratch).last(), Some(&resumed));
+
+    quiet();
+    assert_eq!(hibernated(&client, &session)["agent"], "claude");
+    attach_for_sweep(&client, &session);
+    assert_eq!(agents_started(&scratch).last(), Some(&resumed));
+
+    // Brought back awake, then asleep.
+    let (client, _) = restart_activation_server(&scratch, client);
+    client.send(&json!({"type": "list"})).unwrap();
+    entry_where(&client, &session, |entry| entry["agent"] == "claude");
+    assert_eq!(agents_started(&scratch).last(), Some(&resumed));
+    attach_for_sweep(&client, &session);
+    quiet();
+    hibernated(&client, &session);
+    let (client, _) = restart_activation_server(&scratch, client);
+    client.send(&json!({"type": "list"})).unwrap();
+    entry_where(&client, &session, |entry| {
+        entry["agent"] == "claude" && entry["hibernated"] == true
+    });
+    attach_for_sweep(&client, &session);
+    let again = || resumed.clone();
+    assert_eq!(
+        agents_started(&scratch),
+        [fresh, again(), again(), again(), again()]
+    );
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_restart_changes_the_agent_only_when_it_says_so() {
+    let scratch = Scratch::new("agent-to");
+    let client = scratch.client();
+    let (session, project) = open_attached(&scratch, &client);
+    // Gentle Shell runs as before, and nothing says another agent.
+    assert_eq!(agents_started(&scratch), ["--mode rpc"]);
+    assert!(!saved_sessions(&scratch).contains("\"agent\""));
+    client.send(&json!({"type": "list"})).unwrap();
+    assert_eq!(next(&client, "sessions")["sessions"][0].get("agent"), None);
+    waiting_for_its_file(&scratch);
+    quiet();
+
+    // As it is, or not at all.
+    let conversation = project.join("conversation.jsonl");
+    let mut idle = relay::restart_if_idle(
+        &session,
+        project.to_str().unwrap(),
+        conversation.to_str().unwrap(),
+    );
+    idle["agent"] = json!("antigravity");
+    assert_eq!(
+        refused(&client, &idle)["message"],
+        "the session's folder or conversation changed; it was not restarted"
+    );
+    assert_eq!(agents_started(&scratch).len(), 1);
+
+    let mut restart = relay::restart(&session, project.to_str().unwrap(), None, None);
+    restart["agent"] = json!("antigravity");
+    client.send(&restart).unwrap();
+    entry_where(&client, &session, |entry| entry["agent"] == "antigravity");
+    attach_for_sweep(&client, &session);
+    assert_eq!(
+        agents_started(&scratch)[1..],
+        [translator_args(&scratch, "agy", "")]
+    );
+}
+
+#[test]
+fn an_agent_the_server_does_not_know_is_refused_and_nothing_starts() {
+    let scratch = Scratch::new("agent-no");
+    let project = scratch.project().join("project");
+    let client = scratch.client();
+    for agent in [json!("gemini"), json!(""), json!("Claude"), json!(7)] {
+        let open = json!({"type": "open", "id": "o1", "cwd": project, "agent": agent});
+        assert_eq!(
+            refused(&client, &open)["message"],
+            "this server does not know that agent"
+        );
+    }
+    client.send(&json!({"type": "list"})).unwrap();
+    assert_eq!(next(&client, "sessions")["sessions"], json!([]));
+    assert!(agents_started(&scratch).is_empty());
+
+    let (session, _) = open_attached(&scratch, &client);
+    let mut restart = relay::restart(&session, project.to_str().unwrap(), None, None);
+    restart["agent"] = json!("gemini");
+    assert_eq!(
+        refused(&client, &restart)["message"],
+        "this server does not know that agent"
+    );
+    assert_eq!(running_agents(&scratch), 1);
+}
+
+#[test]
+fn a_bot_session_refuses_another_agent() {
+    let scratch = Scratch::new("agent-bot");
+    let project = scratch.0.join("project");
+    let (client, bot, assignment) = prepare_bot_run(&scratch);
+    let started = run_request(&client, &bot_run("bot_assignment_start", &bot, &assignment));
+    let session = started["sessionId"].as_str().unwrap();
+    let mut restart = relay::restart(session, project.to_str().unwrap(), None, None);
+    restart["agent"] = json!("claude");
+    assert_eq!(
+        refused(&client, &restart)["message"],
+        "a bot session runs only on Gentle Shell"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join("bot-launches")).unwrap(),
+        "launch\n"
+    );
+}
+
+/// The phone scrolls back through an agent's conversation, kept in the
+/// server's folder and not in Gentle Shell's.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn an_agents_conversation_is_read_back_from_the_servers_own_folder() {
+    let scratch = Scratch::new("agent-back");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let kept = state_dir(&scratch).join("agent-sessions");
+    std::fs::create_dir_all(&kept).unwrap();
+    compacted_conversation(&project, 60, |n| json!(n.to_string()));
+    std::fs::rename(project.join("conversation.jsonl"), kept.join("c.jsonl")).unwrap();
+    std::fs::write(project.join("file-name"), "../state/agent-sessions/c").unwrap();
+    let client = scratch.client();
+    let session = open_agent(&client, &project, "claude");
+    let snapshot = attach_for_sweep(&client, &session);
+    assert_eq!(snapshot["historyBefore"], "m59");
+    let page = earlier_page(&client, &session, &json!("m59"));
+    assert_eq!(
+        page["messages"].as_array().unwrap().last().unwrap()["content"],
+        "58"
+    );
+}
+
+/// Programs `claude` and `agy` for the server to find, in a folder of its
+/// own search PATH, and the login shell that says it.
+fn agent_programs(scratch: &Scratch, programs: &[&str]) -> (String, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let bin = scratch.0.join("agents-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let shell = bin.join("login-shell");
+    std::fs::write(
+        &shell,
+        format!("#!/bin/sh\nprintf '__GENTLE_PATH_START__%s__GENTLE_PATH_END__' '{path}'\n"),
+    )
+    .unwrap();
+    for program in programs {
+        std::fs::write(bin.join(program), "#!/bin/sh\n").unwrap();
+    }
+    for file in std::fs::read_dir(&bin).unwrap() {
+        let file = file.unwrap().path();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    (path, shell)
+}
+
+#[test]
+fn the_server_says_which_agents_its_machine_has_now() {
+    let scratch = Scratch::new("agent-has");
+    let (path, shell) = agent_programs(&scratch, &["agy"]);
+    let mut command = scratch.command("stdio");
+    command.env("PATH", &path).env("SHELL", &shell);
+    let (client, _) = Scratch::greet(command);
+    let asked = json!({"type": "agents", "id": "a1"});
+    client.send(&asked).unwrap();
+    assert_eq!(
+        next(&client, "agents"),
+        json!({"type": "agents", "id": "a1", "agents": ["antigravity"]})
+    );
+    // Installed meanwhile.
+    agent_programs(&scratch, &["agy", "claude"]);
+    client.send(&asked).unwrap();
+    assert_eq!(
+        next(&client, "agents")["agents"],
+        json!(["claude", "antigravity"])
+    );
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn the_phone_opens_a_session_on_an_agent_its_machine_has() {
+    let scratch = Scratch::new("agent-web");
+    let (path, shell) = agent_programs(&scratch, &["claude"]);
+    let (_client, port, prefix) = phone_host(&scratch, &[], |start| {
+        start.env("PATH", &path).env("SHELL", &shell);
+    });
+    let port = (port, prefix.as_str());
+    let mut events = Events::open(port, "/api/events");
+    while events.next_of("machines")[0]["status"] != "connected" {}
+    assert_eq!(
+        http(port, "GET", "/api/agents?machine=this", None, None),
+        (200, json!({"agents": ["claude"]}))
+    );
+    let project = scratch.project().join("project");
+    let open = |agent: Value| {
+        let mut body = json!({"machine": "this", "cwd": project});
+        body["agent"] = agent;
+        http(port, "POST", "/api/open", None, Some(&body))
+    };
+    for unknown in [json!("gemini"), json!(3)] {
+        assert_eq!(
+            open(unknown),
+            (
+                400,
+                json!({"error": "this server does not know that agent"})
+            )
+        );
+    }
+    let (status, opened) = open(json!("claude"));
+    assert_eq!(status, 200, "{opened}");
+    while events.next_of("machines")[0]["sessions"][0]["agent"] != "claude" {}
+    // An agent notes its start a moment after its session opened.
+    let started = |count: usize| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while agents_started(&scratch).len() < count && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        agents_started(&scratch)
+    };
+    assert_eq!(started(1), [translator_args(&scratch, "claude", "")]);
+    // One that names none is Gentle Shell's, as before.
+    assert_eq!(open(Value::Null).0, 200);
+    assert_eq!(started(2)[1..], ["--mode rpc"]);
+}
+
+/// A server too old to know agents would open Gentle Shell instead: it is
+/// never asked.
+#[test]
+fn the_phone_never_asks_an_older_server_for_another_agent() {
+    let scratch = Scratch::new("agent-old");
+    let log = scratch.0.join("opens.log");
+    let does = format!(
+        r#"*'"type":"open"'*|*'"type":"agents"'*) echo "$line" >> '{}'; printf '{{"type":"opened","id":"%s","session":"s2"}}\n' "$id" ;;"#,
+        log.display()
+    );
+    let (_client, port, prefix) =
+        host_over_ssh(&scratch, r#""closeUndo":true"#, r#""state":"idle""#, &does);
+    let port = (port, prefix.as_str());
+    listed_idle(port, 1);
+    let old = json!({"error": "that machine's server is too old to run other agents; update it"});
+    assert_eq!(
+        http(port, "GET", "/api/agents?machine=ssh://me@old", None, None),
+        (501, old.clone())
+    );
+    let mut body = json!({"machine": "ssh://me@old", "cwd": "/work", "agent": "claude"});
+    assert_eq!(
+        http(port, "POST", "/api/open", None, Some(&body)),
+        (501, old)
+    );
+    assert!(!log.exists(), "it was asked");
+    // Gentle Shell opens there as before.
+    body.as_object_mut().unwrap().remove("agent");
+    assert_eq!(
+        http(port, "POST", "/api/open", None, Some(&body)),
+        (200, json!({"session": "s2"}))
+    );
 }

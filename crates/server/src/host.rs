@@ -46,7 +46,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
 use pi_rpc::desktop_rpc::{DesktopRecord, decode_widget};
-use pi_rpc::remote::relay::{self as wire, Activity, DeviceMessage, Launch, SessionInfo};
+use pi_rpc::remote::relay::{self as wire, Activity, Agent, DeviceMessage, Launch, SessionInfo};
 use pi_rpc::remote::{Connection, Stream, plain};
 use pi_rpc::{Incoming, LaunchSpec, PiProcess, StderrTail, UiAnswer, UiMethod, UiRequest};
 use serde_json::{Map, Value, json};
@@ -191,6 +191,15 @@ fn idle_sweep_floor() -> u64 {
         return seconds;
     }
     IDLE_SWEEP_FLOOR
+}
+
+/// The program whose `agent-rpc` runs the other agents: this one.
+fn translator() -> Result<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Some(program) = std::env::var_os("GENTLE_SHELL_SERVER_TEST_TRANSLATOR") {
+        return Ok(program.into());
+    }
+    std::env::current_exe().context("could not find this server's own program")
 }
 
 /// The seconds saved in `file` of the state folder, or `default`.
@@ -456,6 +465,8 @@ pub fn hello(terminals: bool) -> Value {
     // It takes `hold` from a tab left on a sleeping session
     // (wire::supports_hold).
     hello["holdsAsleep"] = json!(true);
+    // It runs sessions on other agents (wire::supports_agents).
+    hello["agents"] = json!(true);
     if terminals {
         hello["terminalSessions"] = json!(true);
     }
@@ -691,6 +702,8 @@ struct Session {
     /// How its agent was started, when a client on this machine chose
     /// (`open` with `launch`): a restart starts it the same way.
     launch: Option<Launch>,
+    /// The agent it runs, whatever starts it again; `None` is Gentle Shell.
+    agent: Option<Agent>,
     /// Selects the dedicated launch profile on restart, not session access.
     bot_id: Option<String>,
     /// The dialogs the agent waits on, oldest first, each with when it
@@ -1145,6 +1158,7 @@ struct Start {
     title: String,
     cwd: PathBuf,
     launch: Option<Launch>,
+    agent: Option<Agent>,
     bot_id: Option<String>,
     resume: Option<String>,
     restored: bool,
@@ -1395,6 +1409,7 @@ impl State {
                 session_file: s.session_file.clone(),
                 // Its extras say it.
                 question: None,
+                agent: s.agent,
             })
             .collect();
         let mut message = wire::sessions(&list);
@@ -1471,6 +1486,7 @@ impl State {
                 cwd: s.cwd.display().to_string(),
                 session_file: s.session_file.clone(),
                 launch: s.launch.clone(),
+                agent: s.agent,
                 bot_id: s.bot_id.clone(),
                 hibernated: !s.awake(),
                 asleep_since: s.asleep_since,
@@ -1578,6 +1594,7 @@ impl Server {
                     title: entry.title.clone(),
                     cwd,
                     launch: entry.launch.clone(),
+                    agent: entry.agent,
                     bot_id: entry.bot_id.clone(),
                     resume,
                     restored: true,
@@ -1646,6 +1663,7 @@ impl Server {
             generation: 0,
             wake: Arc::default(),
             launch: entry.launch.clone(),
+            agent: entry.agent,
             bot_id: entry.bot_id.clone(),
             questions: Vec::new(),
             told: Told::default(),
@@ -2767,9 +2785,10 @@ impl Server {
                 cwd,
                 launch,
                 resume,
+                agent,
             } => {
                 choose(&launch, &resume)?;
-                let session = self.open(&cwd, launch, resume)?;
+                let session = self.open(&cwd, launch, resume, agent)?;
                 Ok(Some(wire::opened(&id, &session)))
             }
             DeviceMessage::Restart {
@@ -2777,6 +2796,7 @@ impl Server {
                 cwd,
                 launch,
                 resume,
+                agent,
                 if_idle,
             } => {
                 // A client elsewhere may name a conversation only to start
@@ -2790,7 +2810,7 @@ impl Server {
                 } else {
                     None
                 };
-                self.restart(&session, &cwd, launch, resume, as_it_is)
+                self.restart(&session, &cwd, launch, resume, agent, as_it_is)
                     .map(|()| None)
                     .map_err(Refusal::from)
             }
@@ -2806,6 +2826,16 @@ impl Server {
                 })
                 .map(|()| None)
                 .map_err(|error| Refusal::from(format!("could not read the theme: {error}"))),
+            // Not on the client's own thread: it may wait for a login shell
+            // to say the search PATH.
+            DeviceMessage::Agents { id } => self
+                .answer_apart(number, "agents", move |_| {
+                    let mut agents = Agent::ALL.to_vec();
+                    agents.retain(|agent| pi_rpc::find_program(agent.program()).is_some());
+                    wire::agents_answer(&id, &agents)
+                })
+                .map(|()| None)
+                .map_err(|error| Refusal::from(format!("could not look for agents: {error}"))),
             DeviceMessage::Close { session, undo } => {
                 let mut state = self.state.lock().unwrap();
                 // Another client still follows it: a close it could undo
@@ -3571,7 +3601,7 @@ impl Server {
     /// ([`Self::wake_gate`]), so however many clients wake it at once, one
     /// agent starts, and no hibernate meets the start halfway.
     fn wake_locked(self: &Arc<Self>, number: u64, id: &str) -> Result<(), Refusal> {
-        let (cwd, launch, bot, resume) = {
+        let (cwd, launch, agent, bot, resume) = {
             let mut state = self.state.lock().unwrap();
             let via = state.client(number).map(|client| client.via);
             let awake = state
@@ -3594,6 +3624,7 @@ impl Server {
             (
                 session.cwd.clone(),
                 session.launch.clone(),
+                session.agent,
                 session.bot_id.clone(),
                 session.session_file.clone(),
             )
@@ -3611,7 +3642,8 @@ impl Server {
                 self.spawn_bot(&spec, &bot_id, resume.as_deref())
                     .map(|(process, incoming, file)| (process, incoming, Some(file)))
             }),
-            None => Self::spawn_agent(&cwd, launch.as_ref(), resume.as_deref())
+            None => self
+                .spawn_agent(&cwd, launch.as_ref(), agent, resume.as_deref())
                 .map(|(process, incoming)| (process, incoming, resume)),
         };
         let (process, incoming, resume) =
@@ -4070,6 +4102,7 @@ impl Server {
         cwd: &str,
         launch: Option<Launch>,
         resume: Option<String>,
+        agent: Option<Agent>,
     ) -> Result<String, String> {
         let cwd = folder(cwd)?;
         let title = folder_title(&cwd);
@@ -4080,6 +4113,7 @@ impl Server {
             title,
             cwd,
             launch,
+            agent,
             bot_id: None,
             resume,
             restored: false,
@@ -4165,6 +4199,7 @@ impl Server {
                 title: bot.spec.name,
                 cwd,
                 launch: None,
+                agent: None,
                 bot_id: Some(bot_id.to_owned()),
                 resume: Some(file),
                 restored: false,
@@ -4245,6 +4280,7 @@ impl Server {
                 cwd: start.cwd.display().to_string(),
                 session_file: start.resume.clone(),
                 launch: None,
+                agent: None,
                 bot_id: start.bot_id.clone(),
                 hibernated: false,
                 asleep_since: None,
@@ -4316,15 +4352,29 @@ impl Server {
     /// Start an agent in `cwd` as the server resolves `gentle-shell`, with
     /// what a local tab's `launch` adds (its allowed variables, the app's
     /// instructions, extensions and toolchain folders), resuming the
-    /// conversation in `resume`.
+    /// conversation in `resume`. With `agent`, that one instead, through this
+    /// program's own `agent-rpc`.
     fn spawn_agent(
+        &self,
         cwd: &std::path::Path,
         launch: Option<&Launch>,
+        agent: Option<Agent>,
         resume: Option<&str>,
     ) -> Result<(Arc<PiProcess>, async_channel::Receiver<Incoming>), String> {
-        let mut spec = match launch {
-            Some(launch) => pi_rpc::resolve_backend_with(cwd, &launch.options()),
-            None => pi_rpc::resolve_backend(cwd),
+        let mut spec = match (agent, launch) {
+            (Some(agent), launch) => translator().map(|translator| {
+                let options = launch.map_or_else(pi_rpc::LaunchOptions::current, Launch::options);
+                pi_rpc::LaunchSpec::of_agent(
+                    translator,
+                    agent,
+                    cwd,
+                    &options,
+                    &self.paths.dir.join("agent-sessions"),
+                    &self.paths.dir.join("harness"),
+                )
+            }),
+            (None, Some(launch)) => pi_rpc::resolve_backend_with(cwd, &launch.options()),
+            (None, None) => pi_rpc::resolve_backend(cwd),
         }
         .map_err(|err| format!("{err:#}"))?;
         Self::apply_agent_env(&mut spec.env, launch);
@@ -4345,7 +4395,12 @@ impl Server {
             start.resume = Some(file);
             (process, incoming)
         } else {
-            Self::spawn_agent(&start.cwd, start.launch.as_ref(), start.resume.as_deref())?
+            self.spawn_agent(
+                &start.cwd,
+                start.launch.as_ref(),
+                start.agent,
+                start.resume.as_deref(),
+            )?
         };
         let work = Work::track(&process);
         self.register(start, process, incoming, work)
@@ -4373,6 +4428,7 @@ impl Server {
                 generation: 0,
                 wake: Arc::default(),
                 launch: start.launch,
+                agent: start.agent,
                 bot_id: start.bot_id,
                 questions: Vec::new(),
                 told: Told::default(),
@@ -4425,7 +4481,8 @@ impl Server {
     }
 
     /// Stop session `id`'s agent and start it again in `cwd`, by `launch`
-    /// (else as it was started), resuming `resume`, under the same id.
+    /// (else as it was started) and on `agent` (else the one it has),
+    /// resuming `resume`, under the same id.
     /// Every client attached is told `detached` once the new agent runs, so
     /// it attaches again to it; one that failed to start leaves the session
     /// listed as `error`, with why, which their `detached` says too.
@@ -4440,6 +4497,7 @@ impl Server {
         cwd: &str,
         launch: Option<Launch>,
         resume: Option<String>,
+        agent: Option<Agent>,
         as_it_is: Option<&str>,
     ) -> Result<(), String> {
         let cwd = folder(cwd)?;
@@ -4467,7 +4525,7 @@ impl Server {
         };
         // Out of the way first: the attachments end quietly, and the old
         // agent's exit is no failure.
-        let (old, launch, bot, resume, attached) = {
+        let (old, launch, agent, bot, resume, attached) = {
             let launching = as_it_is.map(|_| self.assignment_writes.lock().unwrap());
             let mut state = self.state.lock().unwrap();
             if let (Some(changed), Some(launching)) = (as_it_is, launching) {
@@ -4477,7 +4535,8 @@ impl Server {
                 }
                 let session = state.session(id).ok_or(NO_SESSION)?;
                 let file = now.map_or_else(|| session.session_file.clone(), |now| now.file);
-                if cwd != session.cwd || resume.is_none() || resume != file {
+                let changes = agent.is_some() && agent != session.agent;
+                if cwd != session.cwd || resume.is_none() || resume != file || changes {
                     return Err(changed.into());
                 }
             }
@@ -4485,6 +4544,9 @@ impl Server {
             let (bot, resume) = if let Some(bot_id) = session.bot_id.clone() {
                 if launch.is_some() {
                     return Err("a bot session does not accept a launch override".into());
+                }
+                if agent.is_some() {
+                    return Err("a bot session runs only on Gentle Shell".into());
                 }
                 let file = session
                     .session_file
@@ -4515,6 +4577,7 @@ impl Server {
             } else {
                 launch.or_else(|| session.launch.clone())
             };
+            let agent = agent.or(session.agent);
             let old = session.process.clone();
             let mut attached = Vec::new();
             for client in &mut state.clients {
@@ -4529,7 +4592,7 @@ impl Server {
                     false
                 });
             }
-            (old, launch, bot, resume, attached)
+            (old, launch, agent, bot, resume, attached)
         };
         // The conversation file is written by one agent at a time.
         if let Some(old) = &old {
@@ -4545,7 +4608,7 @@ impl Server {
             Some((spec, bot_id)) => self
                 .spawn_bot(&spec, &bot_id, resume.as_deref())
                 .map(|(process, incoming, _)| (process, incoming)),
-            None => Self::spawn_agent(&cwd, launch.as_ref(), resume.as_deref()),
+            None => self.spawn_agent(&cwd, launch.as_ref(), agent, resume.as_deref()),
         };
         let mut state = self.state.lock().unwrap();
         let Some(session) = state.session(id) else {
@@ -4566,6 +4629,7 @@ impl Server {
         session.exit_code = None;
         session.cwd = cwd;
         session.launch = launch;
+        session.agent = agent;
         let generation = session.generation;
         let started = match spawned {
             Ok((process, incoming)) => {
@@ -5517,6 +5581,7 @@ mod tests {
                 cwd: String::new(),
                 session_file: None,
                 launch: None,
+                agent: None,
                 bot_id: None,
                 hibernated: true,
                 asleep_since: None,
@@ -6038,6 +6103,7 @@ mod tests {
                 cwd: String::new(),
                 session_file: None,
                 launch: None,
+                agent: None,
                 bot_id: None,
                 hibernated: true,
                 asleep_since: None,
@@ -6139,6 +6205,7 @@ mod tests {
             cwd: String::new(),
             session_file: None,
             launch: None,
+            agent: None,
             bot_id: None,
             hibernated: true,
             asleep_since: None,

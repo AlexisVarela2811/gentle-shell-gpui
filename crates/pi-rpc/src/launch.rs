@@ -91,6 +91,38 @@ pub struct LaunchSpec {
 }
 
 impl LaunchSpec {
+    /// The RPC launch of `agent` in `cwd` through `translator`, the app's or the
+    /// server's own program, which speaks Pi's RPC for it (`agent-rpc`): its
+    /// conversations go in `sessions` and what the agent runs with in `harness`.
+    /// Of `options`, only the folders on the PATH: the rest is Gentle Shell's.
+    pub fn of_agent(
+        translator: PathBuf,
+        agent: crate::remote::relay::Agent,
+        cwd: &Path,
+        options: &LaunchOptions,
+        sessions: &Path,
+        harness: &Path,
+    ) -> Self {
+        let folder = |path: &Path| path.to_string_lossy().into_owned();
+        Self {
+            args: vec![
+                "agent-rpc".into(),
+                agent.program().into(),
+                "--mode".into(),
+                "rpc".into(),
+                "--sessions".into(),
+                folder(sessions),
+                "--harness".into(),
+                folder(harness),
+            ],
+            cwd: cwd.to_path_buf(),
+            env: vec![("PATH".into(), search_path_with(&options.extra_path))],
+            launcher: translator.clone(),
+            program: translator,
+            bundled: None,
+        }
+    }
+
     /// `gentle-shell <sub…>` as this install runs it: the same program and
     /// the arguments that precede Pi's (launcher options from
     /// `GENTLE_SHELL_ARGS`, or a managed install's entry script), in `cwd`

@@ -42,7 +42,10 @@
 //!   connected machines that have the desktop app.
 //! - `GET /api/themes`: `{themes,animated}`, the ones a phone can choose
 //!   instead, alike; the animated ones have a scene behind the page.
-//! - `POST /api/open` `{machine,cwd}`: `{session}`.
+//! - `GET /api/agents?machine=<id>`: `{agents}`, those that machine has
+//!   besides Gentle Shell (`claude`, `antigravity`); 501 when its server is
+//!   too old to run them.
+//! - `POST /api/open` `{machine,cwd}`: `{session}`, on `agent` when given.
 //! - `POST /api/restart` `{machine,session}`: start that idle session's agent
 //!   again, with its conversation, folder and launch settings; `{ok:true}`,
 //!   or `{error}`.
@@ -126,12 +129,14 @@ const COMMAND_DEADLINE: Duration = Duration::from_secs(120);
 const LARGE_BODIES: usize = 2;
 static LARGE_READING: AtomicUsize = AtomicUsize::new(0);
 
-/// The Desktop requests the phone may make of a session: what it reads, and
+/// The Desktop requests the phone may make of a session: what it answers
+/// (`capabilities`), so it is asked for nothing else, what it reads, and
 /// the few changes the composer offers (cancel a subagent or a job, refresh
 /// the subscription usage, save a profile's edits, apply one to the session,
 /// resume a conversation of its project). Settings, telemetry, other
 /// projects' conversations and credentials stay with the computer.
-const DESKTOP_METHODS: [&str; 18] = [
+const DESKTOP_METHODS: [&str; 19] = [
+    "capabilities",
     "get_subscription_usage",
     "refresh_subscription_usage",
     "get_usage_stats",
@@ -883,6 +888,7 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
         ("GET", "/api/theme") => theme(hub, &request),
         ("GET", "/api/machine-themes") => Ok(json!({"machines": hub.themes()})),
         ("GET", "/api/themes") => Ok(crate::theme::presets()),
+        ("GET", "/api/agents") => agents(hub, &request),
         ("POST", "/api/open") => open(hub, &request),
         ("POST", "/api/desktop") => desktop(hub, &request),
         ("POST", "/api/approve") => approve(hub, &request),
@@ -903,7 +909,8 @@ fn serve(mut stream: TcpStream, peer: SocketAddr, hub: &Hub, auth: &Auth, stop: 
             | "/api/bot-create"
             | "/api/theme"
             | "/api/machine-themes"
-            | "/api/themes",
+            | "/api/themes"
+            | "/api/agents",
         )
         | (_, "/api/command" | "/api/answer" | "/api/open" | "/api/desktop")
         | (_, "/api/session-details")
@@ -1265,7 +1272,7 @@ fn desktop_allowed(method: &str, params: &Value) -> Result<(), (u16, String)> {
         // With a `draft`, applying to a session may write profiles.json.
         "apply_profile" => &["profile", "mode"],
         "save_profile" => &["profile", "draft", "base"],
-        "list_agent_definitions" | "get_profile_binding" => &[],
+        "capabilities" | "list_agent_definitions" | "get_profile_binding" => &[],
         "list_sessions" => &["scope", "limit", "cursor"],
         "switch_session" => &["scope", "id"],
         _ => return Ok(()),
@@ -1335,9 +1342,24 @@ fn theme(hub: &Hub, request: &Request) -> Answer {
     }
 }
 
+/// The agents `machine` has besides Gentle Shell.
+fn agents(hub: &Hub, request: &Request) -> Answer {
+    let machine = request
+        .query("machine")
+        .ok_or((400, "machine is required".into()))?;
+    match hub.agents(machine) {
+        Ok(agents) => {
+            let agents: Vec<_> = agents.iter().map(|agent| agent.as_str()).collect();
+            Ok(json!({"agents": agents}))
+        }
+        Err(failure) => failed(failure),
+    }
+}
+
 fn open(hub: &Hub, request: &Request) -> Answer {
     let body = body(request)?;
-    match hub.open(text(&body, "machine")?, text(&body, "cwd")?) {
+    let agent = wire::agent(&body).map_err(|why| (400, why))?;
+    match hub.open(text(&body, "machine")?, text(&body, "cwd")?, agent) {
         Ok(session) => Ok(json!({"session": session})),
         Err(failure) => failed(failure),
     }
@@ -1733,6 +1755,7 @@ mod tests {
     #[test]
     fn the_phone_makes_only_the_desktop_requests_offered_to_it() {
         for method in [
+            "capabilities",
             "list_subagents",
             "list_jobs",
             "get_changes",
@@ -1771,7 +1794,6 @@ mod tests {
                 json!({"profile": "deep", "draft": {"config": {}}, "base": {"config": {}}, "confirmation": "9b07"}),
             ),
             ("clear_profile_binding", json!({})),
-            ("capabilities", json!({})),
         ] {
             assert_eq!(
                 desktop_allowed(method, &params).map_err(|(status, _)| status),

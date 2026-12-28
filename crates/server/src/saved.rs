@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
-use pi_rpc::remote::relay::Launch;
+use pi_rpc::remote::relay::{self, Agent, Launch};
 use serde_json::{Value, json};
 
 /// One session to bring back.
@@ -22,6 +22,8 @@ pub struct Saved {
     pub session_file: Option<String>,
     /// How its agent was started, when a client on this machine chose.
     pub launch: Option<Launch>,
+    /// The agent it runs; `None` is Gentle Shell.
+    pub agent: Option<Agent>,
     /// A bot session resumes only its own conversation, including after a restart.
     pub bot_id: Option<String>,
     /// It was asleep when the server stopped, so it comes back listed and
@@ -42,6 +44,9 @@ impl Saved {
             "sessionFile": self.session_file,
             "launch": self.launch.as_ref().map(Launch::to_json),
         });
+        if let Some(agent) = self.agent {
+            value["agent"] = json!(agent.as_str());
+        }
         if let Some(bot_id) = &self.bot_id {
             value["botId"] = json!(bot_id);
         }
@@ -75,6 +80,8 @@ impl Saved {
             cwd: text("cwd")?,
             session_file: text("sessionFile"),
             launch,
+            // One this server doesn't know is never brought back as another.
+            agent: relay::agent(value).ok()?,
             bot_id,
             hibernated: value["hibernated"] == true,
             asleep_since: value["asleepSince"].as_u64(),
@@ -190,6 +197,7 @@ mod tests {
                     extensions: vec!["/app/extensions/gentle-ui.ts".into()],
                     path: vec!["/app/toolchain/bin".into()],
                 }),
+                agent: Some(Agent::Claude),
                 bot_id: None,
                 hibernated: true,
                 asleep_since: Some(1_700_000_000_000),
@@ -200,6 +208,7 @@ mod tests {
                 cwd: "/home/me/api".into(),
                 session_file: None,
                 launch: None,
+                agent: None,
                 bot_id: Some("0123456789abcdef".into()),
                 hibernated: false,
                 asleep_since: None,
@@ -222,7 +231,7 @@ mod tests {
         let path = dir.join("sessions.json");
         std::fs::write(
             &path,
-            r#"[{"id":"a","title":"t","cwd":"/x"},{"id":"","title":"t","cwd":"/x"},{"title":"no id"}]"#,
+            r#"[{"id":"a","title":"t","cwd":"/x"},{"id":"","title":"t","cwd":"/x"},{"title":"no id"},{"id":"n","title":"t","cwd":"/x","agent":"newer"}]"#,
         )
         .unwrap();
         let read_back = read(&path).unwrap();
@@ -245,6 +254,7 @@ mod tests {
         let loaded = read(&path).unwrap();
         assert_eq!(loaded.len(), 1);
         assert!(!loaded[0].hibernated, "an old entry is not asleep");
+        assert_eq!(loaded[0].agent, None);
         assert_eq!(
             loaded[0].session_file.as_deref(),
             Some("/home/me/.pi/s.jsonl")
