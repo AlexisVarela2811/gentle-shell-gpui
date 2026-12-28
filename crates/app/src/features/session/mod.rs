@@ -109,6 +109,8 @@ pub enum SessionEvent {
     /// It wrote to one of its helpers or to another session, or got something
     /// from them, now: nothing its history has says it.
     Wrote(gentle_core::command_center::Letter),
+    /// Its agent runs an `ssh` now, to this destination as written there.
+    RanSsh(String),
     /// It is done with the `message` that the Command center gave it
     /// ([`SessionView::send_message`]), or that it started with. `refused` is
     /// why it didn't go, and then it goes back to where it was written;
