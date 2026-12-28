@@ -257,6 +257,7 @@ impl Workspace {
     ) {
         match event {
             CommandCenterEvent::Unsent => self.schedule_save(cx),
+            CommandCenterEvent::Workspaces => self.open_workspace_switcher(window, cx),
             CommandCenterEvent::NewSession(message, space) => {
                 let sites = self.spaces.iter().map(all_sessions::space_site);
                 let place = |id: &String| sites.clone().position(|site| site.id == *id);

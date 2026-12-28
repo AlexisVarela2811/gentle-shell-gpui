@@ -5,23 +5,23 @@ use super::there::ON_BOX;
 use super::*;
 use crate::shared::language;
 
-const NEW: &str = "command-center-new";
-const HERE: &str = "command-center-target-new";
-const IN_B: &str = "command-center-target-new-1";
+pub(super) const NEW: &str = "command-center-new";
+pub(super) const HERE: &str = "command-center-target-new";
+pub(super) const IN_B: &str = "command-center-target-new-1";
 
 impl Home {
     /// Open the button's menu.
-    fn new_session(&mut self) {
+    pub(super) fn new_session(&mut self) {
         self.click(NEW);
         self.redraw();
     }
 }
 
-/// With a single place it is chosen at once: the session talked to is left,
-/// what was written stays, and the keyboard is after it. Nothing is created
-/// until the message is sent.
+/// With a single place it asks too, for another one can be opened from there.
+/// Until it is chosen the session talked to stays; then what was written stays,
+/// and the keyboard is after it. Nothing is created until the message is sent.
 #[gpui::test]
-fn a_single_place_is_chosen_at_once(cx: &mut TestAppContext) {
+fn a_single_place_is_asked_too(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
     act(&home.workspace, &mut home.cx, |ws, _, cx| {
         ws.spaces.truncate(1);
@@ -31,7 +31,10 @@ fn a_single_place_is_chosen_at_once(cx: &mut TestAppContext) {
     home.types("fix");
     home.says("Write to “One”");
     home.new_session();
-    assert!(!home.shows(HERE), "no menu");
+    assert!(home.shows(HERE) && !home.shows(IN_B));
+    assert_eq!(home.talks_to(), "One");
+    home.click(HERE);
+    home.redraw();
     assert_eq!(home.talks_to(), "New session in A");
     home.says("New session in A: write its first message");
     home.types(" the build");

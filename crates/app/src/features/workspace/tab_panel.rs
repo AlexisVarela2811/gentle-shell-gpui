@@ -950,15 +950,17 @@ pub(super) fn after_removal(space: &mut Space, index: usize) {
 
 /// A menu entry with the keys bound to `action` on its right, read when the
 /// menu opens (`ui::action_keys`).
-pub(super) fn keyed_menu_item(label: String, action: &'static dyn Action) -> PopupMenuItem {
+pub(crate) fn keyed_menu_item(label: String, action: &'static dyn Action) -> PopupMenuItem {
     PopupMenuItem::element(move |_, cx| {
         h_flex()
+            .debug_selector(|| format!("menu-{}", action.name()))
             .w_full()
             .gap_3()
             .justify_between()
             .child(label.clone())
             .when_some(ui::action_keys(action, None, cx), |d, keys| {
-                d.child(div().text_xs().text_color(ui::muted()).child(keys))
+                let keys = div().text_xs().text_color(ui::muted()).child(keys);
+                d.child(keys.debug_selector(|| format!("menu-{}-keys", action.name())))
             })
     })
 }

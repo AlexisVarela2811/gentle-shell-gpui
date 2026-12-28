@@ -35,7 +35,7 @@ use crate::features::session::command_center::{
 };
 use crate::features::session::message::Attached;
 use crate::features::session::{SessionView, now_ms, prose, voice_confirm_card};
-use crate::features::workspace::SessionKey;
+use crate::features::workspace::{OpenWorkspaces, SessionKey, keyed_menu_item};
 use crate::shared::button::ActionButton;
 use crate::shared::{language, ui};
 
@@ -737,25 +737,34 @@ impl CommandCenter {
             .on_open_change(|open, window, cx| popover_open(TARGET_MENU, *open, window, cx))
     }
 
-    /// Starts a new session with what is written: it asks where, unless there
-    /// is a single place. The message creates it.
-    fn render_new(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let id = NEW_MENU;
+    /// Starts a new session with what is written: it asks where, and its last
+    /// row goes to the workspaces' panel, for a place that isn't there. The
+    /// message creates it.
+    fn render_new(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let height = rems(MENU_MAX_HEIGHT / 16.).to_pixels(window.rem_size());
-        let new = button(id, language::text(cx, "command_center.new_session"))
-            .icon(Icon::new(IconName::Plus));
-        let mut places = self.places(cx);
-        if places.len() > 1 {
-            let view = cx.entity().downgrade();
-            let menu = menu_of(view, height, Self::places, Self::start_new);
-            return new
-                .dropdown_menu(menu)
-                .on_open_change(|open, window, cx| popover_open(NEW_MENU, *open, window, cx))
-                .into_any_element();
-        }
-        let place = places.remove(0);
-        new.on_click(cx.listener(move |this, _, window, cx| this.start_new(&place, window, cx)))
-            .into_any_element()
+        let view = cx.entity().downgrade();
+        let places = menu_of(view.clone(), height, Self::places, Self::start_new);
+        button(NEW_MENU, language::text(cx, "command_center.new_session"))
+            .icon(Icon::new(IconName::Plus))
+            .dropdown_menu(move |menu, window, cx| {
+                let view = view.clone();
+                let another = language::text(cx, "command_center.new_session_elsewhere");
+                places(menu, window, cx).separator().item(
+                    keyed_menu_item(another.clone(), &OpenWorkspaces)
+                        .accessibility_label(another)
+                        .on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |this, cx| this.another_place(window, cx));
+                        }),
+                )
+            })
+            .on_open_change(|open, window, cx| popover_open(NEW_MENU, *open, window, cx))
+    }
+
+    /// The workspaces' panel, over this screen, which stays as it is.
+    fn another_place(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // It was on the menu, not on the map under it.
+        self.map.left_at = Some(window.mouse_position());
+        cx.emit(CommandCenterEvent::Workspaces);
     }
 
     /// `choice`, taken from a menu, gets what is written.

@@ -77,6 +77,8 @@ pub enum CommandCenterEvent {
     /// message, which [`CommandCenter::send_opened`] sends. With none, it is
     /// only loaded ([`CommandCenter::load_opened`]).
     OpenBehind(SessionKey, Option<Message>),
+    /// Open the panel of the workspaces over this screen.
+    Workspaces,
     /// What is written and not sent, or who it is for, changed: it is to be
     /// saved ([`CommandCenter::unsent`]).
     Unsent,

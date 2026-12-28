@@ -2963,6 +2963,7 @@
   "command_center.new_session": "New session",
   "command_center.new_session_in": "New session in {}",
   "command_center.new_session_on": "New session on {}, in a folder you choose",
+  "command_center.new_session_elsewhere": "Another folder or machine…",
   "command_center.send": "Send",
   "command_center.open": "Open session",
   "command_center.load": "Load session",

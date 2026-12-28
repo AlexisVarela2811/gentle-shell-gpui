@@ -2963,6 +2963,7 @@
   "command_center.new_session": "Sesión nueva",
   "command_center.new_session_in": "Sesión nueva en {}",
   "command_center.new_session_on": "Sesión nueva en la máquina {}, en la carpeta que elijas",
+  "command_center.new_session_elsewhere": "Otra carpeta o máquina…",
   "command_center.send": "Enviar",
   "command_center.open": "Abrir la sesión",
   "command_center.load": "Cargar sesión",
