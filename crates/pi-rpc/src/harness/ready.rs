@@ -108,16 +108,13 @@ fn lock(root: &Path) -> Result<(File, PathBuf)> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
     use super::super::fixture::{StandIn, at, read, write};
     use super::*;
 
-    #[cfg(unix)]
     fn ready(stand_in: &StandIn) -> Result<Harness> {
         ready_with(&stand_in.root, || Ok(stand_in.binaries.clone()), None, &[])
     }
 
-    #[cfg(unix)]
     #[test]
     fn it_is_generated_again_only_when_something_it_is_made_with_changes() {
         let mut stand_in = StandIn::new();
@@ -165,7 +162,6 @@ mod tests {
     }
 
     /// Changes, or removes, what the active version says it was made with.
-    #[cfg(unix)]
     fn edit_record(stand_in: &StandIn, edit: fn(String) -> Option<String>) {
         let id = read(&stand_in.root, "active");
         let path = at(&stand_in.root, &format!("versions/{id}/made-with.json"));
@@ -175,7 +171,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn two_that_start_together_generate_once() {
         let stand_in = StandIn::new();
@@ -193,7 +188,6 @@ mod tests {
         assert_eq!(stand_in.versions().len(), 1);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_restore_waits_for_its_turn() {
         let stand_in = StandIn::new();
@@ -212,7 +206,6 @@ mod tests {
         assert_ne!(read(&stand_in.root, "active"), active);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_failure_gives_the_active_version_and_says_why() {
         let mut stand_in = StandIn::new();
@@ -237,7 +230,6 @@ mod tests {
         assert_eq!(stand_in.versions().len(), 1);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_restored_version_stays_until_something_else_changes() {
         let mut stand_in = StandIn::new();
@@ -259,7 +251,6 @@ mod tests {
         assert_eq!(stand_in.runs(), 3);
     }
 
-    #[cfg(unix)]
     #[test]
     fn agys_state_is_outside_the_versions_and_outlives_them() {
         let mut stand_in = StandIn::new();

@@ -74,16 +74,19 @@ fn claude(base: &Path, out: &Path, gentle_ai: &Path, overlay: &[(&str, &str)]) -
         .get("hooks")
         .cloned()
         .with_context(|| format!("{} has no hooks.", path.display()))?;
-    run_hooks_with(&mut hooks, gentle_ai);
+    run_hooks_with(&mut hooks, gentle_ai, cfg!(windows));
     write_json(&out.join("settings.json"), &json!({ "hooks": hooks }))
 }
 
 /// Gives the hooks the path of gentle-ai, which may not be on the PATH.
-/// Claude runs them with a POSIX shell (Git Bash on Windows), where nothing
-/// inside single quotes is special, Windows' `\` included. The skill registry
-/// goes: it lists the user's own skills, and the clients load ours without it.
-fn run_hooks_with(hooks: &mut Value, gentle_ai: &Path) {
-    let quoted = format!("'{}'", gentle_ai.to_string_lossy().replace('\'', r"'\''"));
+/// Claude runs them with `sh`, where nothing inside single quotes is special.
+/// On Windows it is Git Bash, or PowerShell when there is none, and no quoting
+/// works in both: with `args`, Claude starts the program without a shell. The
+/// skill registry goes: it lists the user's own skills, and the clients load
+/// ours without it. Windows' hook names it inside a PowerShell command.
+fn run_hooks_with(hooks: &mut Value, gentle_ai: &Path, windows: bool) {
+    let path = gentle_ai.to_string_lossy();
+    let quoted = format!("'{}'", path.replace('\'', r"'\''"));
     let groups = hooks.as_object_mut().into_iter().flat_map(|events| {
         events
             .values_mut()
@@ -94,13 +97,19 @@ fn run_hooks_with(hooks: &mut Value, gentle_ai: &Path) {
         group.retain(|hook| {
             !hook["command"]
                 .as_str()
-                .is_some_and(|command| command.starts_with("gentle-ai skill-registry "))
+                .is_some_and(|command| command.contains("gentle-ai skill-registry "))
         });
         for hook in group {
-            if let Some(Value::String(command)) = hook.get_mut("command")
-                && let Some(args) = command.strip_prefix("gentle-ai ")
-            {
-                *command = format!("{quoted} {args}");
+            let command = hook["command"].as_str();
+            let Some(args) = command.and_then(|command| command.strip_prefix("gentle-ai ")) else {
+                continue;
+            };
+            if windows {
+                let args: Value = args.split_whitespace().collect();
+                hook["command"] = json!(path);
+                hook["args"] = args;
+            } else {
+                hook["command"] = json!(format!("{quoted} {args}"));
             }
         }
     }
@@ -418,13 +427,24 @@ mod tests {
         let (_dir, base, out) = generated(base_5_1_0);
         let gentle_ai = r"C:\Program Files\it's\gentle-ai.exe";
         build(&base, &out, Path::new(gentle_ai), &[]).unwrap();
-        let quoted = r"'C:\Program Files\it'\''s\gentle-ai.exe'";
+        let (stop, telemetry) = if cfg!(windows) {
+            (
+                json!({"command": gentle_ai, "args": ["review", "stop-hook", "--agent", "claude-code"], "timeout": 60, "type": "command"}),
+                json!({"command": gentle_ai, "args": ["telemetry", "runtime", "claude", "--json"], "type": "command"}),
+            )
+        } else {
+            let quoted = r"'C:\Program Files\it'\''s\gentle-ai.exe'";
+            (
+                json!({"command": format!("{quoted} review stop-hook --agent claude-code"), "timeout": 60, "type": "command"}),
+                json!({"command": format!("{quoted} telemetry runtime claude --json"), "type": "command"}),
+            )
+        };
         assert_eq!(
             json(&out.join("claude").join("settings.json")).unwrap(),
             json!({"hooks": {
                 "Stop": [
-                    {"hooks": [{"command": format!("{quoted} review stop-hook --agent claude-code"), "timeout": 60, "type": "command"}], "matcher": ""},
-                    {"hooks": [{"command": format!("{quoted} telemetry runtime claude --json"), "type": "command"}], "matcher": ""},
+                    {"hooks": [stop], "matcher": ""},
+                    {"hooks": [telemetry], "matcher": ""},
                 ],
                 "UserPromptSubmit": [
                     {"hooks": [
@@ -432,6 +452,25 @@ mod tests {
                     ], "matcher": ""},
                 ],
             }})
+        );
+    }
+
+    #[test]
+    fn on_windows_the_hooks_need_no_shell_and_the_skill_registry_goes_too() {
+        // As gentle-ai 5.1.0 and 5.4.0 write it there.
+        let registry = r#"powershell -NoProfile -Command 'if (Test-Path env:CLAUDE_PROJECT_DIR) { $dir = $env:CLAUDE_PROJECT_DIR } else { $dir = $PWD }; gentle-ai skill-registry refresh --quiet --no-gitignore --cwd "$dir"; exit 0'"#;
+        let mut hooks = json!({
+            "Stop": [{"hooks": [{"command": "gentle-ai review stop-hook --agent claude-code", "timeout": 60, "type": "command"}], "matcher": ""}],
+            "UserPromptSubmit": [{"hooks": [{"command": registry, "type": "command"}, {"command": "echo hi", "type": "command"}], "matcher": ""}],
+        });
+        let gentle_ai = r"C:\Program Files\it's\gentle-ai.exe";
+        run_hooks_with(&mut hooks, Path::new(gentle_ai), true);
+        assert_eq!(
+            hooks,
+            json!({
+                "Stop": [{"hooks": [{"command": gentle_ai, "args": ["review", "stop-hook", "--agent", "claude-code"], "timeout": 60, "type": "command"}], "matcher": ""}],
+                "UserPromptSubmit": [{"hooks": [{"command": "echo hi", "type": "command"}], "matcher": ""}],
+            })
         );
     }
 
@@ -503,6 +542,7 @@ mod tests {
         );
     }
 
+    // Windows has no such permission.
     #[cfg(unix)]
     #[test]
     fn executable_files_stay_executable() {

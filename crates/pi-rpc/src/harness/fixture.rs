@@ -1,5 +1,7 @@
-//! A small base like the one gentle-ai generates, for the harness's tests.
+//! A small base like the one gentle-ai generates, and stand-ins for gentle-ai,
+//! for the harness's tests.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -147,29 +149,105 @@ pub fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>, std::fs::Permissions)> {
     files
 }
 
-/// The harness folder, and a stand-in for gentle-ai that copies the
-/// fixture beside it into its home, slowly enough to overlap another run.
-#[cfg(unix)]
+/// Puts in `dir` a program that stands in for gentle-ai: this test program
+/// under the name of what it does, one of those in `before_main`. So it is a
+/// real program on every system, not a script of one of them.
+pub fn stand_in_program(dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let program = std::env::current_exe().unwrap();
+    // Windows may not delete another name of a program that runs, as this one
+    // does.
+    let linked = !cfg!(windows) && std::fs::hard_link(&program, &path).is_ok();
+    if !linked {
+        std::fs::copy(&program, &path).unwrap();
+    }
+    path
+}
+
+/// Runs before this program's `main`, because the test runner would refuse
+/// gentle-ai's arguments. The same as in `tests/agents/stand_in.rs`.
+#[used]
+#[cfg_attr(
+    target_os = "macos",
+    unsafe(link_section = "__DATA,__mod_init_func,mod_init_funcs")
+)]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+#[cfg_attr(windows, unsafe(link_section = ".CRT$XCU"))]
+static BEFORE_MAIN: extern "C" fn() = before_main;
+
+extern "C" fn before_main() {
+    let Ok(program) = std::env::current_exe() else {
+        return;
+    };
+    let here = program.parent().unwrap_or(Path::new(""));
+    match program.file_stem().and_then(|name| name.to_str()) {
+        Some("generates") => generates(here),
+        Some("records") => records(here),
+        Some("fails") => {
+            records(here);
+            for n in 1..=30 {
+                println!("{n}");
+            }
+            eprintln!("Error: the state is locked");
+            std::process::exit(3);
+        }
+        _ => return,
+    }
+    std::process::exit(0);
+}
+
+/// Copies the `fixture` beside it into its home, slowly enough to overlap
+/// another run.
+fn generates(here: &Path) {
+    let runs = std::fs::File::options()
+        .append(true)
+        .create(true)
+        .open(here.join("runs"));
+    writeln!(runs.unwrap(), "run").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let (fixture, home) = (here.join("fixture"), std::env::home_dir().unwrap());
+    let Ok(files) = super::build::files(&fixture) else {
+        eprintln!("There is no fixture.");
+        std::process::exit(1);
+    };
+    for path in files {
+        let to = home.join(path.strip_prefix(&fixture).unwrap());
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(&path, to).unwrap();
+    }
+}
+
+/// Writes what it was given beside itself, and a file in its home.
+fn records(here: &Path) {
+    let save = |name: &str, text: String| std::fs::write(here.join(name), text).unwrap();
+    let args = std::env::args().skip(1);
+    save("args", args.map(|arg| format!("{arg}\n")).collect());
+    let variables = std::env::vars_os().map(|(name, value)| {
+        let (name, value) = (name.to_string_lossy(), value.to_string_lossy());
+        format!("{name}={value}\n")
+    });
+    save("variables", variables.collect());
+    let cwd = std::env::current_dir().unwrap();
+    save("cwd", cwd.to_str().unwrap().to_owned());
+    let stdin = std::io::read_to_string(std::io::stdin()).unwrap();
+    save("stdin", stdin);
+    let home = std::env::home_dir().unwrap();
+    std::fs::write(home.join("made"), "made\n").unwrap();
+}
+
+/// The harness folder, and a stand-in for gentle-ai that generates the
+/// fixture.
 pub struct StandIn {
     pub dir: TempDir,
     pub root: PathBuf,
     pub binaries: super::binaries::Binaries,
 }
 
-#[cfg(unix)]
 impl StandIn {
     pub fn new() -> Self {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = TempDir::new();
         base_5_1_0(&dir.0.join("fixture"));
-        let path = dir.0.join("gentle-ai");
-        std::fs::write(
-            &path,
-            "#!/bin/sh\nhere=$(dirname \"$0\")\necho run >>\"$here/runs\"\nsleep 0.2\n\
-             cp -R \"$here/fixture/.\" \"$HOME\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = stand_in_program(&dir.0, "generates");
         Self {
             root: dir.0.join("harness"),
             binaries: super::binaries::Binaries {

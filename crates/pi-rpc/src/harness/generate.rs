@@ -105,17 +105,19 @@ fn install(gentle_ai: &GentleAi, engram: &Path, home: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::fixture::stand_in_program;
     use super::*;
+    use std::env::consts::EXE_SUFFIX;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     /// Set in the copy of the test binary that runs a test with the user's
     /// own Gentle AI variables in its environment.
-    #[cfg(unix)]
     const CHILD: &str = "GENTLE_TEST_HARNESS_CHILD";
 
-    /// A temporary folder with an empty `base` to generate in, and a stand-in
-    /// for gentle-ai that writes what it was given beside itself.
+    /// A temporary folder with an empty `base` to generate in, and the stand-in
+    /// for gentle-ai of that `name`, which writes what it was given beside
+    /// itself.
     struct StandIn {
         dir: PathBuf,
         gentle_ai: GentleAi,
@@ -123,7 +125,7 @@ mod tests {
     }
 
     impl StandIn {
-        fn new(then: &str) -> Self {
+        fn new(name: &str) -> Self {
             static NEXT: AtomicU32 = AtomicU32::new(0);
             let dir = std::env::temp_dir().join(format!(
                 "gs-harness-generate-{}-{}",
@@ -132,18 +134,7 @@ mod tests {
             ));
             let base = dir.join("base");
             std::fs::create_dir_all(&base).unwrap();
-            let path = dir.join("gentle-ai");
-            let script = format!(
-                "#!/bin/sh\nhere=$(dirname \"$0\")\nprintf '%s\\n' \"$@\" >\"$here/args\"\n\
-                 env >\"$here/variables\"\npwd -P >\"$here/cwd\"\ncat >\"$here/stdin\"\n\
-                 echo made >\"$HOME/made\"\n{then}\n"
-            );
-            std::fs::write(&path, script).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
+            let path = stand_in_program(&dir, name);
             Self {
                 dir,
                 gentle_ai: GentleAi {
@@ -159,7 +150,6 @@ mod tests {
             base(&self.gentle_ai, Some(Path::new("/opt/engram")), &self.base)
         }
 
-        #[cfg(unix)]
         fn recorded(&self, name: &str) -> String {
             std::fs::read_to_string(self.dir.join(name)).unwrap()
         }
@@ -180,7 +170,23 @@ mod tests {
         names
     }
 
+    /// Makes `link` lead to the folder `to`, with what any user may make.
     #[cfg(unix)]
+    fn link_folder(to: &Path, link: &Path) {
+        std::os::unix::fs::symlink(to, link).unwrap();
+    }
+
+    /// Windows asks for a privilege to make a symbolic link, not a junction.
+    #[cfg(windows)]
+    fn link_folder(to: &Path, link: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([link, to])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
     #[test]
     fn gentle_ai_runs_once_in_a_home_of_its_own() {
         if std::env::var_os(CHILD).is_none() {
@@ -202,11 +208,11 @@ mod tests {
             return;
         }
 
-        let mut stand_in = StandIn::new("");
+        let mut stand_in = StandIn::new("records");
         // The destination is given through a link, as macOS's /var is.
         let home = dunce::canonicalize(&stand_in.base).unwrap();
         let link = stand_in.dir.join("link");
-        std::os::unix::fs::symlink(&stand_in.base, &link).unwrap();
+        link_folder(&stand_in.base, &link);
         stand_in.base = link;
         stand_in.generate().unwrap();
 
@@ -217,9 +223,12 @@ mod tests {
         );
         let variables = stand_in.recorded("variables");
         let value = |name: &str| {
-            variables
-                .lines()
-                .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+            variables.lines().find_map(|line| {
+                let (known, value) = line.split_once('=')?;
+                // Windows' own name for PATH is Path.
+                let same = known == name || cfg!(windows) && known.eq_ignore_ascii_case(name);
+                same.then_some(value)
+            })
         };
         let home_text = home.to_str().unwrap();
         for (name, expected) in [
@@ -242,19 +251,15 @@ mod tests {
         ] {
             assert_eq!(value(name), None, "{name}");
         }
-        assert_eq!(
-            stand_in.recorded("cwd").trim_end(),
-            home.join("run").to_str().unwrap()
-        );
+        assert_eq!(stand_in.recorded("cwd"), home.join("run").to_str().unwrap());
         assert_eq!(stand_in.recorded("stdin"), "");
         // Only gentle-ai's own files stay in the base.
         assert_eq!(names(&home), ["made"]);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_failure_shows_the_end_of_the_output_and_removes_the_destination() {
-        let stand_in = StandIn::new("seq 1 30\necho 'Error: the state is locked' >&2\nexit 3");
+        let stand_in = StandIn::new("fails");
         let lines: Vec<String> = (12..=30).map(|n| n.to_string()).collect();
         assert_eq!(
             stand_in.generate().unwrap_err().to_string(),
@@ -265,36 +270,45 @@ mod tests {
         );
         assert_eq!(
             names(&stand_in.dir),
-            ["args", "cwd", "gentle-ai", "stdin", "variables"]
+            [
+                "args",
+                "cwd",
+                &format!("fails{EXE_SUFFIX}"),
+                "stdin",
+                "variables"
+            ]
         );
     }
 
     #[test]
     fn a_gentle_ai_that_cant_start_removes_the_destination() {
-        let mut stand_in = StandIn::new("");
+        let mut stand_in = StandIn::new("records");
         stand_in.gentle_ai.path = stand_in.dir.join("missing");
         assert_eq!(
             stand_in.generate().unwrap_err().to_string(),
             "gentle-ai 5.1.0 couldn't start, or didn't finish in 5 minutes."
         );
-        assert_eq!(names(&stand_in.dir), ["gentle-ai"]);
+        assert_eq!(names(&stand_in.dir), [format!("records{EXE_SUFFIX}")]);
     }
 
     #[test]
     fn a_missing_engram_is_an_error() {
-        let stand_in = StandIn::new("");
+        let stand_in = StandIn::new("records");
         assert_eq!(
             base(&stand_in.gentle_ai, None, &stand_in.base)
                 .unwrap_err()
                 .to_string(),
             "The harness needs Engram, and none was found. Install Engram and try again."
         );
-        assert_eq!(names(&stand_in.dir), ["base", "gentle-ai"]);
+        assert_eq!(
+            names(&stand_in.dir),
+            ["base", &format!("records{EXE_SUFFIX}")]
+        );
     }
 
     #[test]
     fn a_destination_with_files_is_left_as_it_was() {
-        let stand_in = StandIn::new("");
+        let stand_in = StandIn::new("records");
         std::fs::write(stand_in.base.join("notes"), "mine").unwrap();
         assert_eq!(
             stand_in.generate().unwrap_err().to_string(),
@@ -303,7 +317,10 @@ mod tests {
                 dunce::canonicalize(&stand_in.base).unwrap().display()
             )
         );
-        assert_eq!(names(&stand_in.dir), ["base", "gentle-ai"]);
+        assert_eq!(
+            names(&stand_in.dir),
+            ["base", &format!("records{EXE_SUFFIX}")]
+        );
         assert_eq!(names(&stand_in.base), ["notes"]);
     }
 

@@ -193,12 +193,9 @@ fn remove_old(root: &Path, versions: &Path, active: &str) {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    use super::super::fixture::StandIn;
-    use super::super::fixture::{TempDir, at, read, write};
+    use super::super::fixture::{StandIn, TempDir, at, read, write};
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn an_update_becomes_active_and_only_the_one_before_is_kept() {
         let stand_in = StandIn::new();
@@ -221,7 +218,6 @@ mod tests {
         assert!(outs[1].is_dir());
     }
 
-    #[cfg(unix)]
     #[test]
     fn hooks_use_the_users_gentle_ai_and_the_bundled_one_stands_in() {
         let stand_in = StandIn::new();
@@ -232,14 +228,18 @@ mod tests {
         ] {
             let out = update(&stand_in.root, &stand_in.binaries, user, &[]).unwrap();
             let settings = read(&out, "claude/settings.json");
-            assert!(
-                settings.contains(&format!("'{}' review", expected.display())),
-                "{settings}"
-            );
+            let settings: serde_json::Value = serde_json::from_str(&settings).unwrap();
+            let command = &settings["hooks"]["Stop"][0]["hooks"][0]["command"];
+            let expected = expected.display();
+            let expected = if cfg!(windows) {
+                expected.to_string()
+            } else {
+                format!("'{expected}' review stop-hook --agent claude-code")
+            };
+            assert_eq!(*command, expected);
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_failure_at_any_step_leaves_the_active_version_as_it_was() {
         let stand_in = StandIn::new();
@@ -274,7 +274,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn the_previous_version_can_be_restored() {
         let stand_in = StandIn::new();
@@ -326,7 +325,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_update_replaces_a_damaged_pointer() {
         let stand_in = StandIn::new();
@@ -336,7 +334,6 @@ mod tests {
         assert!(!stand_in.root.join("previous").exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_failed_switch_leaves_the_active_version_as_it_was() {
         let stand_in = StandIn::new();
