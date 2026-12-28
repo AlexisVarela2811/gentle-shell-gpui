@@ -19,7 +19,8 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// what `session_intercom` asked them to `asked` and keep their alias in
 /// `alias-<pid>`; `by-hand` makes an agent start already reachable. Files
 /// named `old`, `slow-help`, `fail-serve`, `dies`, `theirs`, `stuck`, `check`,
-/// `slow-on`, `fail-off` and `old-agent` change how it answers.
+/// `slow-on`, `hold-on`, `fail-off` and `old-agent` change how it answers. An
+/// agent asked to turn on empties `hold-on` and answers once it is gone.
 const STAND_IN: &str = r#"#!/bin/sh
 folder=${PWD%/project}; folder=${folder##*/}
 cd "$GS_HOME"
@@ -94,6 +95,7 @@ while IFS= read -r line; do
       case "$line" in
         *'\"action\":\"on\"'*)
           if [ -s slow-on ]; then wait=$(cat slow-on); : > slow-on; sleep "$wait"; fi
+          if [ -s hold-on ]; then : > hold-on; while [ -f hold-on ]; do sleep .1; done; fi
           if [ -s "alias-$$" ] && [ "$(cat "alias-$$")" != "$alias" ]; then
             ok=false; error=session_intercom_refused
           else
@@ -839,11 +841,12 @@ fn a_session_the_system_gave_no_thread_is_asked_again() {
     let (a, b) = two("thread");
     let (on_a, on_b) = (a.client(), b.client());
     a.open(&on_a);
-    a.put("slow-on", "10");
+    a.put("hold-on", "yes");
     turn_on((&a, &on_a), (&b, &on_b));
-    until("asking", || a.read("slow-on").is_empty());
+    until("asking", || a.read("hold-on").is_empty());
     done(&on_a, Ask::Stop { address: b.address });
     let limit = NoThreads::for_server(&a);
+    a.take("hold-on");
     let log = a.dir.join("state/server.log");
     until("got no thread", || {
         std::fs::read_to_string(&log).is_ok_and(|log| log.contains("intercom: session"))
