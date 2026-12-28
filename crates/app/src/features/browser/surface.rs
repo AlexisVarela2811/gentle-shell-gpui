@@ -1,11 +1,12 @@
 //! A web page drawn by the system's web view where GPUI lays this element
 //! out. The browser card puts one in its body, the device panel one per
 //! device tab and generative UI one per expanded HTML surface (sandboxed).
-//! The native view sits above everything GPUI draws on Windows and Linux; on
-//! macOS GPUI draws over it. It hides while a screen or a dialog covers the
-//! window, and it only exists while the surface is shown: a hidden page
-//! costs no web process. A page an agent drives keeps running out of sight,
-//! until the agent leaves it alone for [`PARKED_PAGE_IDLE`].
+//! The native view sits above everything GPUI draws on Windows and Linux,
+//! where it gives way to a toast over it (see `toasts.rs`); on macOS GPUI
+//! draws over it. It hides while a screen or a dialog covers the window, and
+//! it only exists while the surface is shown: a hidden page costs no web
+//! process. A page an agent drives keeps running out of sight, until the
+//! agent leaves it alone for [`PARKED_PAGE_IDLE`].
 
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
@@ -78,6 +79,9 @@ pub struct WebSurface {
     /// calls at that boundary instead, including their visibility argument.
     #[cfg(test)]
     pub(crate) placements: Option<Rc<std::cell::Cell<(usize, bool)>>>,
+    /// The toasts over the page at its last recorded placement.
+    #[cfg(test)]
+    pub(crate) under_toasts: Vec<Bounds<Pixels>>,
     /// The view is being built (see `place`).
     creating: bool,
     failed: Option<String>,
@@ -129,6 +133,8 @@ impl WebSurface {
             window: None,
             #[cfg(test)]
             placements: None,
+            #[cfg(test)]
+            under_toasts: Vec::new(),
             creating: false,
             failed: None,
             _pump: None,
@@ -454,9 +460,16 @@ impl WebSurface {
         if self.failed.is_some() || self.creating || self.hidden {
             return;
         }
+        // A page under a toast is clipped around it where the system can
+        // (Linux), and hidden on Windows. On macOS the toast floats over it.
+        #[cfg(any(test, not(target_os = "macos")))]
+        let toasts = super::toasts::toasts_over(bounds, window, cx);
+        #[cfg(any(test, not(target_os = "macos")))]
+        let visible = !self.covered && (!cfg!(target_os = "windows") || toasts.is_empty());
         #[cfg(test)]
         if let Some(placements) = &self.placements {
-            placements.set((placements.get().0 + 1, !self.covered));
+            placements.set((placements.get().0 + 1, visible));
+            self.under_toasts = toasts;
             return;
         }
         // GPUI places it where it is drawn.
@@ -466,7 +479,11 @@ impl WebSurface {
         }
         #[cfg(not(target_os = "macos"))]
         if let Some(view) = &mut self.view {
-            view.place(window, bounds, !self.covered);
+            #[cfg(target_os = "linux")]
+            let visible = visible && (toasts.is_empty() || native::can_clip());
+            view.place(window, bounds, visible);
+            #[cfg(target_os = "linux")]
+            view.clip(window.scale_factor(), bounds, &toasts);
             return;
         }
         self.build(bounds, true, window, cx);

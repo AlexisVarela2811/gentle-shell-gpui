@@ -2056,47 +2056,6 @@ mod tests {
         Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
     }
 
-    /// On macOS GPUI draws over the page, so a toast floats on it and the
-    /// page stays; elsewhere the native view would hide the toast, so it
-    /// hides while one is up. A dialog hides the page everywhere.
-    #[gpui::test]
-    fn a_toast_leaves_the_page_only_where_it_can_float_over_it(cx: &mut TestAppContext) {
-        use super::super::view::tests::workspace_window;
-        use gpui_kit::VisualTestContext;
-        use gpui_kit::component::{WindowExt as _, notification::Notification};
-
-        let (workspace, mut cx) = workspace_window(cx);
-        let page = cx.update(|window, cx| {
-            workspace.update(cx, |ws, cx| {
-                ws.open_web("about:blank#toast".into(), None, true, window, cx);
-                ws.stage_for("about:blank#toast", cx).unwrap().1
-            })
-        });
-        let covered = |cx: &mut VisualTestContext| {
-            cx.run_until_parked();
-            page.read_with(cx, |p, cx| p.surface().read(cx).is_covered())
-        };
-        assert!(!covered(&mut cx), "nothing is over the page yet");
-        cx.update(|window, cx| {
-            window.push_notification(Notification::warning("Blocked: T12").autohide(false), cx)
-        });
-        assert_eq!(
-            covered(&mut cx),
-            !cfg!(target_os = "macos"),
-            "the page shows under the toast on macOS and hides elsewhere"
-        );
-        cx.update(|window, cx| {
-            window.open_alert_dialog(cx, |alert, _, _| alert.title("Cover the page"))
-        });
-        assert!(covered(&mut cx), "a dialog hides the page, toast or not");
-        cx.update(|window, cx| window.close_dialog(cx));
-        cx.update(|window, cx| window.clear_notifications(cx));
-        // It still draws while it slides out.
-        cx.executor()
-            .advance_clock(std::time::Duration::from_secs(2));
-        assert!(!covered(&mut cx), "the page comes back with the toast gone");
-    }
-
     /// A page with the keyboard gives it back to where it was in the app when
     /// the app is clicked, something covers the page, it hides or it goes;
     /// covering a page without the keyboard moves nothing.
@@ -2329,6 +2288,98 @@ mod tests {
             placed,
             "an idle page must not keep requesting frames"
         );
+    }
+
+    /// A toast is readable over a page it touches: it floats over it on
+    /// macOS, the page is clipped around it on Linux and hides on Windows.
+    /// The page is whole again when the toast leaves, and then idles.
+    #[gpui::test]
+    fn a_toast_hides_only_the_page_it_touches_and_only_on_windows(cx: &mut TestAppContext) {
+        use gpui_kit::component::{WindowExt as _, button::Button, notification::Notification};
+        use gpui_kit::{InteractiveElement as _, Modifiers, point, px};
+
+        let (mut cx, panel, placements) = idle_page(cx);
+        let under = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            panel.read_with(cx, |p, cx| p.surface().read(cx).under_toasts.clone())
+        };
+        let count = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| window.notifications(cx).len())
+        };
+        let shows = !cfg!(target_os = "windows");
+        let mode = |cx: &mut gpui_kit::VisualTestContext, mode| {
+            cx.update(|_, cx| panel.update(cx, |p, cx| p.set_mode(mode, cx)));
+            cx.run_until_parked();
+        };
+        mode(&mut cx, crate::shared::floating::Mode::Docked);
+        assert!(under(&mut cx).is_empty() && placements.get().1);
+
+        let pressed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let press = pressed.clone();
+        cx.update(|window, cx| {
+            window.push_notification(
+                Notification::warning("Blocked: T12")
+                    .title("Build")
+                    .action(move |_, _, _| {
+                        let press = press.clone();
+                        Button::new("toast-action")
+                            .label("Open")
+                            .debug_selector(|| "toast-action".into())
+                            .on_click(move |_, _, _| press.set(true))
+                    }),
+                cx,
+            )
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        let toasts = under(&mut cx);
+        assert_eq!(toasts.len(), 1, "the docked page is under the toast");
+        assert_eq!(placements.get().1, shows, "hidden only on Windows");
+        assert!(!panel.read_with(&cx, |p, cx| p.surface().read(cx).is_covered()));
+        let card = toasts[0];
+        let action = cx
+            .debug_bounds("toast-action")
+            .expect("the action is drawn");
+        assert!(
+            card.contains(&action.origin) && card.contains(&action.bottom_right()),
+            "the hole holds the action: {card:?} {action:?}"
+        );
+        cx.simulate_click(action.center(), Modifiers::none());
+        assert!(pressed.get(), "the toast keeps its action");
+
+        // The close button sits at the card's top right, inside the hole.
+        let close = point(card.right() - px(22.), card.top() + px(22.));
+        cx.simulate_mouse_move(close, None, Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_click(close, Modifiers::none());
+        // It still draws while it slides out.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        assert!(under(&mut cx).is_empty(), "the page is whole again");
+        assert_eq!(count(&mut cx), 0, "the close button closes the toast");
+        let before = placements.get().0;
+        assert!(placements.get().1);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(
+            placements.get().0,
+            before,
+            "an idle page requests no frames"
+        );
+
+        // A floating card at the bottom right is clear of the toast.
+        mode(&mut cx, crate::shared::floating::Mode::Floating);
+        cx.update(|window, cx| {
+            window.push_notification(Notification::info("Copied").autohide(false), cx)
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        assert!(
+            under(&mut cx).is_empty(),
+            "nothing touches the floating page"
+        );
+        assert!(placements.get().1, "and it stays visible on every system");
     }
 
     #[gpui::test]

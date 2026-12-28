@@ -12,7 +12,10 @@ use std::ffi::c_ulong;
 use gentle_core::browser::Profile;
 use std::sync::LazyLock;
 
-use x11rb::protocol::xproto::{ConnectionExt as _, Window as XWindow};
+use x11rb::connection::Connection as _;
+// Unified in by GPUI's Linux platform (x11rb's `xfixes` needs `shape`).
+use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
+use x11rb::protocol::xproto::{ClipOrdering, ConnectionExt as _, Rectangle, Window as XWindow};
 use x11rb::rust_connection::RustConnection;
 
 use gpui_kit::{Bounds, Pixels, Window};
@@ -36,12 +39,22 @@ pub(super) fn pump() {
 thread_local! {
     /// The app windows web views were built in, by X id (see [`page_focused`]).
     static HOSTS: RefCell<Vec<XWindow>> = const { RefCell::new(Vec::new()) };
-    /// A connection of its own to ask X where the keyboard is, opened on first
-    /// use (nothing if X can't be reached).
+    /// A connection of its own, to ask X where the keyboard is and to shape a
+    /// page's window; opened on first use (nothing if X can't be reached).
     static X: OnceCell<Option<RustConnection>> = const { OnceCell::new() };
     /// The window that last had the keyboard and whether it was the app's: the
     /// keyboard rarely moves between pump ticks.
     static LAST_FOCUS: Cell<Option<(XWindow, bool)>> = const { Cell::new(None) };
+}
+
+fn connect() -> Option<RustConnection> {
+    x11rb::connect(None).ok().map(|(conn, _)| conn)
+}
+
+/// Whether X can be asked to cut toasts out of a page. The app doesn't
+/// outlive the X server, so an open connection stays good.
+pub(super) fn can_clip() -> bool {
+    X.with(|x| x.get_or_init(connect).is_some())
 }
 
 /// How deep under an app window the keyboard is looked for: a web view's own
@@ -55,7 +68,7 @@ const FOCUS_DEPTH: usize = 8;
 /// built in. Only called on the main thread, while no GPUI window is active.
 pub(super) fn page_focused() -> bool {
     X.with(|x| {
-        let Some(conn) = x.get_or_init(|| x11rb::connect(None).ok().map(|(conn, _)| conn)) else {
+        let Some(conn) = x.get_or_init(connect) else {
             return false;
         };
         let Some(focus) = conn
@@ -163,6 +176,11 @@ pub(super) struct NativeView {
     _context: Option<wry::WebContext>,
     /// Where it was last placed, and whether it showed.
     placed: Option<(Bounds<Pixels>, u32, bool)>,
+    /// What is left of its window around the toasts over it; `None` while
+    /// none is.
+    clipped: Option<Vec<[i32; 4]>>,
+    /// It moved or showed since it was clipped.
+    reclip: bool,
 }
 
 impl NativeView {
@@ -208,6 +226,8 @@ impl NativeView {
             _flush_display: FlushDisplay(display),
             _context: context,
             placed: None,
+            clipped: None,
+            reclip: false,
         })
     }
 
@@ -220,6 +240,32 @@ impl NativeView {
         let _ = self.webview.set_visible(visible);
         let _ = self.webview.set_bounds(x11_rect(bounds, scale));
         self.placed = Some((bounds, scale.to_bits(), visible));
+        self.reclip = true;
+    }
+
+    /// Cut the toasts (window coordinates) out of the view's X window, so
+    /// they show and take clicks there; the whole window again without any.
+    pub(super) fn clip(&mut self, scale: f32, bounds: Bounds<Pixels>, toasts: &[Bounds<Pixels>]) {
+        let rect = x11_rect(bounds, scale);
+        let position = rect.position.to_physical::<i32>(1.);
+        let size = rect.size.to_physical::<i32>(1.);
+        let toasts: Vec<_> = toasts
+            .iter()
+            .map(|t| [t.left(), t.top(), t.right(), t.bottom()].map(f32::from))
+            .collect();
+        let holes = gentle_core::browser::toast_holes(
+            [position.x, position.y, size.width, size.height],
+            &toasts,
+            scale,
+        );
+        let kept = (!holes.is_empty()).then(|| around([size.width, size.height], &holes));
+        let reclip = std::mem::take(&mut self.reclip);
+        if (kept != self.clipped || (reclip && kept.is_some()))
+            && let Some(window) = x_window(&self.webview)
+        {
+            shape(window, kept.as_deref());
+            self.clipped = kept;
+        }
     }
 
     pub(super) fn load_url(&self, url: &str) {
@@ -273,6 +319,78 @@ impl NativeView {
         let _ = self.webview.set_visible(false);
         self.placed = None;
     }
+}
+
+/// A view of `size` minus `holes`, as rectangles (`[x, y, width, height]`).
+fn around(size: [i32; 2], holes: &[[i32; 4]]) -> Vec<[i32; 4]> {
+    use gtk::cairo::{RectangleInt, Region};
+    let region = Region::create_rectangle(&RectangleInt::new(0, 0, size[0], size[1]));
+    for &[x, y, width, height] in holes {
+        // Fails only when cairo is out of memory; the hole then stays shut.
+        let _ = region.subtract_rectangle(&RectangleInt::new(x, y, width, height));
+    }
+    (0..region.num_rectangles())
+        .map(|i| {
+            let r = region.rectangle(i);
+            [r.x(), r.y(), r.width(), r.height()]
+        })
+        .collect()
+}
+
+/// The X window `wry` put the view in: its GTK toplevel's.
+fn x_window(webview: &wry::WebView) -> Option<XWindow> {
+    use gtk::glib::translate::ToGlibPtr as _;
+    use gtk::prelude::WidgetExt as _;
+    use wry::WebViewExtUnix as _;
+    unsafe extern "C" {
+        // In libgdk-3, which GTK links; the `gdkx11` crate isn't ours.
+        fn gdk_x11_window_get_xid(window: *mut gtk::gdk::ffi::GdkWindow) -> c_ulong;
+    }
+    let window = webview.webview().toplevel()?.window()?;
+    // SAFETY: a live GDK window, on X11 (the only backend GTK may use here).
+    let id = unsafe { gdk_x11_window_get_xid(window.to_glib_none().0) };
+    Some(id as XWindow)
+}
+
+/// Limit what `window` shows and where it takes the pointer to `kept`, or
+/// lift the limit. Asked of X itself: GDK's `shape_combine_region` does
+/// nothing on the foreign window `wry` wraps.
+fn shape(window: XWindow, kept: Option<&[[i32; 4]]>) {
+    X.with(|x| {
+        let Some(conn) = x.get_or_init(connect) else {
+            return;
+        };
+        let rectangles: Vec<Rectangle> = kept
+            .unwrap_or_default()
+            .iter()
+            .map(|&[x, y, width, height]| Rectangle {
+                x: x as i16,
+                y: y as i16,
+                width: width as u16,
+                height: height as u16,
+            })
+            .collect();
+        for kind in [SK::BOUNDING, SK::INPUT] {
+            // A window already gone leaves nothing to shape.
+            let _ = match kept {
+                Some(_) => conn
+                    .shape_rectangles(
+                        SO::SET,
+                        kind,
+                        ClipOrdering::UNSORTED,
+                        window,
+                        0,
+                        0,
+                        &rectangles,
+                    )
+                    .map(|_| ()),
+                None => conn
+                    .shape_mask(SO::SET, kind, window, 0, 0, x11rb::NONE)
+                    .map(|_| ()),
+            };
+        }
+        let _ = conn.flush();
+    });
 }
 
 /// Where a view starts, until the first `place`. It must be in physical
@@ -355,6 +473,16 @@ mod tests {
             rect.size.to_physical::<u32>(scale),
             wry::dpi::PhysicalSize::new(1, 1)
         );
+    }
+
+    #[test]
+    fn a_view_keeps_everything_but_the_holes() {
+        assert_eq!(around([100, 80], &[]), vec![[0, 0, 100, 80]]);
+        assert_eq!(
+            around([100, 80], &[[60, 10, 40, 20]]),
+            vec![[0, 0, 100, 10], [0, 10, 60, 20], [0, 30, 100, 50]]
+        );
+        assert!(around([100, 80], &[[0, 0, 100, 80]]).is_empty());
     }
 
     #[test]
