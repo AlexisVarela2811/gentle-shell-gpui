@@ -14,9 +14,24 @@ const APP = __GENTLE_APP__;
 
 // __HOST_PATH__
 
-const OPS = ["launch", "windows", "screenshot", "click", "type", "key", "scroll", "quit"];
+const OPS = ["launch", "windows", "screenshot", "click", "type", "key", "scroll", "plan", "quit"];
 
 type Json = Record<string, unknown>;
+
+// What click, type, key and scroll take, alone or as a plan's step.
+const INPUT = {
+	x: Type.Optional(Type.Number()),
+	y: Type.Optional(Type.Number()),
+	button: Type.Optional(StringEnum(["left", "right", "middle"])),
+	count: Type.Optional(Type.Number({ description: "click: 2 for a double click" })),
+	text: Type.Optional(Type.String()),
+	keys: Type.Optional(Type.String()),
+	dy: Type.Optional(Type.Number({ description: "scroll: pixels, positive is down" })),
+	foreground: Type.Optional(
+		Type.Boolean({ description: "click, type, key, scroll: bring the app to the front (moves the pointer) instead of trying the background first" }),
+	),
+	per_key: Type.Optional(Type.Boolean({ description: "type: one key event per character (slower)" })),
+};
 
 /** Runs one operation; its `{ok}` or `{error}` answer. */
 async function run(op: Json, signal?: AbortSignal): Promise<Json> {
@@ -44,6 +59,9 @@ export default function gentleScreen(pi: ExtensionAPI) {
 			"windows {app?, pid?} lists windows (frontmost first). screenshot {window | app | pid} shows you a window (or the whole screen with none). " +
 			"click {window, x, y, button?, count?}, type {window, text, per_key?}, key {window, keys: 'enter', 'cmd+s', 'ctrl+shift+tab'}, scroll {window, dy, x?, y?}: x and y are pixels of that window's screenshot. " +
 			"Pass screenshot: true on click, type, key or scroll to get the window's screenshot after the input in the same answer: use it instead of a separate screenshot call. " +
+			"plan {window, steps} does several of them in one call and answers one screenshot at the end: prefer it whenever you already know the next steps. " +
+			"Its steps are click, type, key and scroll as above, and wait {until, timeout?}: 'stable' (the window stopped changing), 'opened' (a new window, by title? if given; the next steps go to it) or 'closed' (it went away; the next steps go back to the plan's window). " +
+			"Add a wait after a step that loads, opens or closes something. It stops at the first step that fails and says which: the steps before it did happen, so go on from the screenshot instead of repeating them. " +
 			"type sends text in chunks; per_key: true sends one key event per character, for an app that only takes the first character of what you type. " +
 			"quit {pid} stops an app you launched. Input only reaches apps launched with this tool, never the user's own. " +
 			"On macOS input reaches the app in the background when it can (a control pressed or a text field focused through Accessibility, keys without cmd sent to the app, a scroll bar moved): the user's pointer and front app stay. Otherwise (cmd shortcuts, right or double clicks, a canvas or editor, no scroll bar) it brings the app to the front and moves the pointer. " +
@@ -56,26 +74,32 @@ export default function gentleScreen(pi: ExtensionAPI) {
 			wait: Type.Optional(Type.Number({ description: "launch: seconds to wait for a window (20)" })),
 			pid: Type.Optional(Type.Number()),
 			window: Type.Optional(Type.Number({ description: "A window id from windows or launch" })),
-			x: Type.Optional(Type.Number()),
-			y: Type.Optional(Type.Number()),
-			button: Type.Optional(StringEnum(["left", "right", "middle"])),
-			count: Type.Optional(Type.Number({ description: "click: 2 for a double click" })),
-			text: Type.Optional(Type.String()),
-			keys: Type.Optional(Type.String()),
-			dy: Type.Optional(Type.Number({ description: "scroll: pixels, positive is down" })),
-			foreground: Type.Optional(
-				Type.Boolean({ description: "click, type, key, scroll: bring the app to the front (moves the pointer) instead of trying the background first" }),
-			),
+			...INPUT,
 			screenshot: Type.Optional(
 				Type.Boolean({ description: "click, type, key, scroll: also answer the window's screenshot after the input" }),
 			),
-			per_key: Type.Optional(Type.Boolean({ description: "type: one key event per character (slower)" })),
+			steps: Type.Optional(
+				Type.Array(
+					Type.Object({
+						op: StringEnum(["click", "type", "key", "scroll", "wait"]),
+						window: Type.Optional(Type.Number({ description: "Another window than the plan's current one" })),
+						...INPUT,
+						until: Type.Optional(StringEnum(["stable", "opened", "closed"], { description: "wait: for what" })),
+						title: Type.Optional(Type.String({ description: "wait opened: part of the new window's title" })),
+						timeout: Type.Optional(Type.Number({ description: "wait: seconds before it fails (5, at most 60)" })),
+					}),
+					{ description: "plan: what to do, in order" },
+				),
+			),
 		}),
+		// Clicks and keys of one message must not overlap.
+		executionMode: "sequential",
 		async execute(_id, p, signal) {
 			const answer = await run({ ...p }, signal);
 			if (answer.error) throw new Error(JSON.stringify(answer.error));
 			const ok = (answer.ok ?? {}) as Json;
-			// A screenshot, or an input's (`screenshot: true`) beside `done`.
+			const { screenshot: _shot, ...rest } = ok;
+			// A screenshot, or an input's (`screenshot: true`) or a plan's beside `done`.
 			const shot = (p.op === "screenshot" ? ok : ok.screenshot) as Json | undefined;
 			if (shot && typeof shot.path === "string") {
 				let data: string;
@@ -88,13 +112,14 @@ export default function gentleScreen(pi: ExtensionAPI) {
 				} catch (error) {
 					if (p.op === "screenshot") throw error;
 					// The input already happened: say so, never as a failure to retry.
-					const answer = { done: true, mode: ok.mode, screenshot_error: `the screenshot could not be read: ${(error as Error).message}` };
+					const answer = { done: true, ...rest, screenshot_error: `the screenshot could not be read: ${(error as Error).message}` };
 					return { content: [{ type: "text", text: JSON.stringify(answer, null, 1) }], details: undefined };
 				} finally {
 					if (path) await fs.rm(path, { force: true }).catch(() => {});
 				}
 				const what = shot.window ? `window ${shot.window}` : "the screen";
-				const done = p.op === "screenshot" ? "" : `${p.op} done (mode ${ok.mode}). `;
+				const done =
+					p.op === "screenshot" ? "" : p.op === "plan" ? `${JSON.stringify(rest)}\n` : `${p.op} done (mode ${ok.mode}). `;
 				return {
 					content: [
 						{ type: "text", text: `${done}Screenshot of ${what} (${shot.width}×${shot.height}; click in these pixels)` },
