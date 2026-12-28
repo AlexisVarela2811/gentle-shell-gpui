@@ -535,6 +535,7 @@ impl Workspace {
         window.open_alert_dialog(cx, move |alert, _, cx| {
             let this = this.clone();
             alert
+                .bg(ui::popover_bg())
                 .title(title.clone())
                 .description(description.clone())
                 .ok_text(language::text(cx, "workspace.menu.delete"))
