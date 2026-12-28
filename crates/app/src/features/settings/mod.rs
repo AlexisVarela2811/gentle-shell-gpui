@@ -484,7 +484,7 @@ impl SettingsView {
             self.page = page;
             self.body_scroll.scroll_to_item(0);
             if page == SettingsPage::RemoteAccess {
-                crate::features::remote::refresh_idle_timeouts(cx);
+                crate::features::remote::refresh_sweep_settings(cx);
             }
         }
         if page == SettingsPage::UpdatesNews && self.changelog.needs_load() {

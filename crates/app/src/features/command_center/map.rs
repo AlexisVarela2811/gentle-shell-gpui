@@ -1,7 +1,7 @@
 //! The map: a box per machine, joined to the message field by a line, with
 //! its open sessions as cards side by side and the smaller cards of their
-//! subagents hanging from each one. The quiet ones, idle or not opened yet, and the ones that don't fit fold in a
-//! line per machine that opens in pills. Choosing a card, a pill or a subagent
+//! subagents hanging from each one. The ones asleep and the ones that don't
+//! fit fold in a line per machine that opens in pills. Choosing a card, a pill or a subagent
 //! is choosing who gets what is written ([`CommandCenter::choose_or_leave`]);
 //! the map itself sends nothing.
 //!
@@ -603,7 +603,7 @@ impl CommandCenter {
 
         let mut folds = std::mem::take(&mut self.map.folds);
         folds.tie(self.tied());
-        let boxes = folds.boxes(&self.sessions, &query, across, chosen.as_ref(), &held);
+        let boxes = folds.boxes(&self.sessions, &query, chosen.as_ref(), &held);
         let cards = boxes
             .iter()
             .flat_map(|within| within.cards.iter().flatten());

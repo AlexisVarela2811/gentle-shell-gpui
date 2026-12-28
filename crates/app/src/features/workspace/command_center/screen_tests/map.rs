@@ -3,21 +3,60 @@
 
 use gpui_kit::{Bounds, Pixels, ScrollDelta, ScrollEvent, point};
 
+use pi_rpc::remote::relay::{Activity, SessionInfo};
+
+use super::super::super::all_sessions::tests::{Served, listed, serve};
 use super::super::tests::{change_saved, saved_agent};
+use super::loading::asleep;
 use super::*;
 
 impl Home {
     /// Workspace A with `count` more tabs, not built, called "Quiet 0" on.
     pub(super) fn with_quiet(cx: &mut TestAppContext, count: usize) -> Self {
         let mut home = Self::new(cx);
-        act(&home.workspace, &mut home.cx, |ws, _, cx| {
+        home.quiet(count);
+        home
+    }
+
+    pub(super) fn quiet(&mut self, count: usize) {
+        act(&self.workspace, &mut self.cx, |ws, _, cx| {
             for n in 0..count {
                 ws.spaces[0].tabs.push(saved_agent(100 + n));
                 change_saved(ws, 100 + n, |pane| pane.title = Some(format!("Quiet {n}")));
             }
             cx.notify();
         });
-        home
+    }
+
+    /// The first `count` "Quiet" ones are asleep, so they fold, once this
+    /// computer's server lists what this gives.
+    pub(super) fn sleeping(&mut self, count: usize) -> Vec<SessionInfo> {
+        let id = |n: usize| format!("quiet-{n}");
+        act(&self.workspace, &mut self.cx, |ws, _, _| {
+            for n in 0..count {
+                change_saved(ws, 100 + n, |pane| pane.served = Some(id(n)));
+            }
+        });
+        (0..count).map(|n| asleep(&id(n))).collect()
+    }
+
+    /// [`Self::with_quiet`], all of them asleep: only One, Two and Three have
+    /// a card.
+    pub(super) fn with_folded(cx: &mut TestAppContext, count: usize) -> (Self, Served) {
+        let mut home = Self::with_quiet(cx, count);
+        let here = home.sleeping(count);
+        let served = serve(here, Vec::new(), &mut home.cx);
+        home.redraw();
+        (home, served)
+    }
+
+    /// Twelve more sessions of this computer, with no tab, work: they take all
+    /// the room for cards, so whichever has nothing going on folds.
+    pub(super) fn no_room(&mut self) -> Served {
+        let busy = |n: usize| listed(&format!("busy {n}"), Activity::Working, Some("/srv/app"));
+        let served = serve((0..12).map(busy).collect(), Vec::new(), &mut self.cx);
+        self.redraw();
+        served
     }
 
     /// `n`'s subagents, as its agent reports them: id, label and status.
@@ -204,7 +243,8 @@ fn a_box_has_its_sessions_side_by_side(cx: &mut TestAppContext) {
         home.cx.simulate_resize(size(px(width), px(2000.)));
         home.redraw();
         home.redraw();
-        // In the order they came: one row, or one column in a narrow window.
+        // In the order the app has them, whoever asked first: one row, or one
+        // column in a narrow window.
         let two = home.bounds("command-center-card-1");
         let one = home.bounds("command-center-card-0");
         let three = home.bounds("command-center-card-2");
@@ -212,12 +252,12 @@ fn a_box_has_its_sessions_side_by_side(cx: &mut TestAppContext) {
         if width > 1000. {
             assert_eq!((two.top(), one.top()), (one.top(), three.top()));
             assert_eq!(two.size, three.size, "as tall as the tallest one");
-            assert!(two.right() < one.left() && one.right() < three.left());
+            assert!(one.right() < two.left() && two.right() < three.left());
             let spine = home.bounds("command-center-spine-0");
             assert!((spine.right() - machine.left()).abs() <= px(1.));
         } else {
             assert_eq!((two.left(), one.left()), (one.left(), three.left()));
-            assert!(two.bottom() < one.top() && one.bottom() < three.top());
+            assert!(one.bottom() < two.top() && two.bottom() < three.top());
             assert!(!home.shows("command-center-spine-0"));
         }
         for card in [one, two, three] {
@@ -237,28 +277,31 @@ fn a_box_has_its_sessions_side_by_side(cx: &mut TestAppContext) {
     assert!(!home.shows("command-center-line-agent-0-0"), "it has none");
 }
 
-/// S24: what is quiet folds in one line of its machine, which says how many
-/// there are of each. It opens in pills and folds again by mouse, and stays
-/// so while the screen lives.
+/// S24: what is asleep, and the quiet ones past twelve cards, fold in one line
+/// of their machine, which says how many there are of each. It opens in pills
+/// and folds again by mouse, and stays so while the screen lives.
 #[gpui::test]
 fn what_is_quiet_folds_and_unfolds(cx: &mut TestAppContext) {
-    let mut home = Home::with_quiet(cx, 5);
+    let mut home = Home::with_quiet(cx, 14);
+    let _served = serve(vec![asleep("nap")], Vec::new(), &mut home.cx);
     home.ask(ONE, "o", confirm());
     home.works(TWO);
-    let cards = ["1. One, needs you, A", "Two, working, A"];
+    let mut cards = vec!["1. One, needs you, A".to_string()];
+    cards.extend((0..9).map(|n| format!("Quiet {n}, not opened yet, A")));
+    cards.extend(["Three, idle, B".into(), "Two, working, A".into()]);
     assert_eq!(home.labels("command-center-card"), cards);
     assert!(home.labels("command-center-pill").is_empty());
     let fold = home.labels("command-center-fold");
-    assert_eq!(fold, ["Show 1 idle, 5 not opened yet"]);
+    assert_eq!(fold, ["Show 5 not opened yet, 1 asleep"]);
     home.point_at("command-center-fold-here");
     let line = home.bounds("command-center-fold-here").top();
     home.unfold();
     let pills = home.labels("command-center-pill");
     assert_eq!(pills.len(), 6);
-    assert_eq!(pills[0], "Quiet 0, not opened yet, A");
+    assert_eq!(pills[0], "Quiet 10, not opened yet, A");
     assert_eq!(home.bounds("command-center-fold-here").top(), line);
     let fold = home.labels("command-center-fold");
-    assert_eq!(fold, ["Fold 1 idle, 5 not opened yet"]);
+    assert_eq!(fold, ["Fold 5 not opened yet, 1 asleep"]);
     home.at_tab(11);
     home.back_home();
     assert_eq!(home.labels("command-center-pill").len(), 6, "it stays");
@@ -276,15 +319,17 @@ fn what_is_quiet_folds_and_unfolds(cx: &mut TestAppContext) {
 /// and offers all of them again.
 #[gpui::test]
 fn a_session_is_found_by_its_name(cx: &mut TestAppContext) {
-    let mut home = Home::with_quiet(cx, 5);
+    let mut home = Home::with_quiet(cx, 15);
     home.types("for the message");
     assert_eq!(home.message(), "for the message");
-    assert!(home.labels("command-center-card").is_empty(), "all folded");
+    let mut all = home.labels("command-center-card");
+    let folded = !all.iter().any(|card| card.starts_with("Quiet 13"));
+    assert!(all.len() == 12 && folded, "{all:?}");
     home.click("command-center-find");
-    home.types("quiet 3");
+    home.types("quiet 13");
     home.redraw();
     let cards = home.heard_of("command-center-card");
-    assert_eq!(cards, [("Quiet 3, not opened yet, A".to_string(), false)]);
+    assert_eq!(cards, [("Quiet 13, not opened yet, A".to_string(), false)]);
     assert!(home.heard_of("command-center-fold").is_empty());
     // A digit is text there too.
     home.ask(ONE, "o", confirm());
@@ -292,12 +337,14 @@ fn a_session_is_found_by_its_name(cx: &mut TestAppContext) {
     assert!(home.shows("command-center-row-1"), "still the list");
     home.redraw();
     assert!(home.heard_of("command-center-card").is_empty());
-    home.says("Nothing matches “quiet 31”");
+    home.says("Nothing matches “quiet 131”");
     home.click("command-center-find-clear");
     home.redraw();
     home.quiet_about("Nothing matches");
-    let cards = home.labels("command-center-card");
-    assert_eq!(cards, ["1. One, needs you, A"]);
+    let one = all.iter_mut().find(|card| *card == "One, idle, A");
+    *one.unwrap() = "1. One, needs you, A".into();
+    all.sort();
+    assert_eq!(home.labels("command-center-card"), all);
     assert_eq!(home.message(), "for the message");
     // The keyboard stays in the search, to look for another one.
     home.types("two");
@@ -351,8 +398,9 @@ fn the_keyboard_goes_through_the_map(cx: &mut TestAppContext) {
         .map(|id| (id.as_str(), "Look", "running"))
         .collect();
     home.subagents(THREE, &agents);
-    // From the message: who it goes to, Send, the search and the map.
-    home.keys("tab tab tab tab");
+    // From the message: who it goes to, Attach, Send, a new session, the search and
+    // the map.
+    home.keys("tab tab tab tab tab tab");
     let on = |home: &mut Home, keys: &'static str, name: &str| {
         home.keys(keys);
         home.redraw();
@@ -374,11 +422,13 @@ fn the_keyboard_goes_through_the_map(cx: &mut TestAppContext) {
     assert_eq!(count(&mut home), 3);
     assert_eq!(home.talks_to(), "New session in A", "nothing was chosen");
     // Down to the next row, and up to the nearest one over it.
-    on(&mut home, "left down", "Show 40 not opened yet");
-    on(&mut home, "right down", "Quiet 0, ");
-    on(&mut home, "right", "Quiet 1, ");
-    on(&mut home, "up", "Fold 40");
-    on(&mut home, "up", "1. One");
+    on(&mut home, "left down", "Quiet 1, ");
+    on(&mut home, "down down down", "Show 31 not opened yet");
+    on(&mut home, "right down", "Quiet 9, ");
+    on(&mut home, "right", "Quiet 10, ");
+    on(&mut home, "up", "Fold 31");
+    on(&mut home, "up", "Quiet 6, ");
+    on(&mut home, "up up up", "1. One");
     on(&mut home, "end", "Quiet 39, ");
     assert!(home.in_sight("command-center-pill-41"));
     on(&mut home, "left", "Quiet 38, ");
@@ -396,6 +446,7 @@ fn the_keyboard_goes_through_the_map(cx: &mut TestAppContext) {
 #[gpui::test]
 fn nothing_moves_under_the_pointer(cx: &mut TestAppContext) {
     let mut home = Home::with_quiet(cx, 30);
+    let _served = home.no_room();
     home.works(THREE);
     home.works(ONE);
     home.point_at("command-center-message");
@@ -474,10 +525,10 @@ fn many_sessions_draw_only_what_is_in_sight(cx: &mut TestAppContext) {
     let pills = home.heard_of("command-center-pill").len();
     assert!((5..150).contains(&pills), "{pills} pills drawn");
     let talk = home.bounds("command-center-talk");
-    let before = home.bounds("command-center-pill-0").top();
+    let before = home.bounds("command-center-pill-11").top();
     home.wheel("command-center-map-rows", -100.);
     assert_eq!(
-        before - home.bounds("command-center-pill-0").top(),
+        before - home.bounds("command-center-pill-11").top(),
         px(100.)
     );
     for _ in 0..40 {
@@ -493,7 +544,7 @@ fn many_sessions_draw_only_what_is_in_sight(cx: &mut TestAppContext) {
 /// is never wider than the screen. Choosing goes up to the answers.
 #[gpui::test]
 fn a_narrow_map_comes_after_the_answers(cx: &mut TestAppContext) {
-    let mut home = Home::with_quiet(cx, 30);
+    let (mut home, _served) = Home::with_folded(cx, 30);
     home.ask(ONE, "o", select(&["Here", "There"]));
     home.subagents(THREE, &[("a", &"a long name ".repeat(9), "running")]);
     for (width, scale) in [
@@ -632,7 +683,7 @@ fn a_session_is_found_with_or_without_accents(cx: &mut TestAppContext) {
         home.keys(SELECT_ALL);
         home.keys("backspace");
         home.redraw();
-        assert!(home.heard_of("command-center-card").is_empty());
+        assert_eq!(home.heard_of("command-center-card").len(), 3, "all again");
     }
     assert!(missed.is_empty(), "{missed:?}");
 }
@@ -644,7 +695,7 @@ fn coming_back_to_the_map_shows_where_the_arrows_are(cx: &mut TestAppContext) {
     let mut home = Home::with_quiet(cx, 60);
     home.unfold();
     home.click("command-center-message");
-    home.keys("tab tab tab tab end");
+    home.keys("tab tab tab tab tab tab end");
     home.redraw();
     for width in [1500., 700.] {
         home.cx.simulate_resize(size(px(width), px(600.)));
@@ -656,7 +707,7 @@ fn coming_back_to_the_map_shows_where_the_arrows_are(cx: &mut TestAppContext) {
         }
         home.click("command-center-message");
         assert!(!home.in_sight("command-center-pill-61"), "{width}");
-        home.keys("tab tab tab tab");
+        home.keys("tab tab tab tab tab tab");
         home.redraw();
         assert!(home.in_sight("command-center-pill-61"), "{width}");
         let (screen, card) = (
@@ -693,9 +744,10 @@ fn a_long_text_is_cut(cx: &mut TestAppContext) {
 #[gpui::test]
 fn no_blank_room_stays_over_the_map(cx: &mut TestAppContext) {
     let mut home = Home::with_quiet(cx, 10);
+    let _served = home.no_room();
     home.unfold();
-    let map = home.bounds("command-center-map-rows");
-    let top = |home: &mut Home| home.bounds("command-center-fold-here").top() - map.top();
+    let top = |home: &mut Home| home.bounds("command-center-fold-here").top();
+    let rests = top(&mut home);
     let ask = |home: &mut Home, id: &str| {
         home.ask(ONE, id, write("Name it"));
         home.ask(TWO, id, write("Name it"));
@@ -713,13 +765,13 @@ fn no_blank_room_stays_over_the_map(cx: &mut TestAppContext) {
     answered(&mut home, "a");
     assert_eq!(home.bounds("command-center-pill-5").origin, under);
     home.wheel("command-center-map-rows", 100.);
-    assert!(top(&mut home) < px(80.), "after the wheel");
+    assert_eq!(top(&mut home), rests, "after the wheel");
     // The pointer is somewhere else.
     home.click("command-center-see-all");
     home.point_at("command-center-message");
     ask(&mut home, "b");
     answered(&mut home, "b");
-    assert!(top(&mut home) < px(80.), "with the pointer away");
+    assert_eq!(top(&mut home), rests, "with the pointer away");
     // Over what is no session's, it goes as soon as the pointer does.
     ask(&mut home, "c");
     home.point_at("command-center-fold-here");
@@ -730,7 +782,7 @@ fn no_blank_room_stays_over_the_map(cx: &mut TestAppContext) {
     home.cx
         .simulate_mouse_move(edge, None::<gpui_kit::MouseButton>, Modifiers::none());
     home.cx.run_until_parked();
-    assert!(top(&mut home) < px(80.), "once the pointer left");
+    assert_eq!(top(&mut home), rests, "once the pointer left");
 }
 
 /// The card the arrows are on neither folds nor unfolds, so Enter chooses the
@@ -740,7 +792,8 @@ fn the_row_of_the_arrows_does_not_fold(cx: &mut TestAppContext) {
     let mut home = Home::with_quiet(cx, 10);
     home.ask(ONE, "o", write("Name it"));
     home.ask(TWO, "t", write("Name it"));
-    home.keys("tab tab tab tab right");
+    let _served = home.no_room();
+    home.keys("tab tab tab tab tab tab right");
     home.answered_there(TWO, "t", "x");
     assert!(home.active().starts_with("Two, idle"), "{}", home.active());
     home.keys("enter");
@@ -763,7 +816,7 @@ fn the_arrows_reach_every_subagent(cx: &mut TestAppContext) {
         home.cx.simulate_resize(size(px(width), px(700.)));
         home.redraw();
         home.redraw();
-        home.keys("tab tab tab tab down down down down enter");
+        home.keys("tab tab tab tab tab tab right right down down down down enter");
         home.redraw();
         for id in &ids {
             home.keys("down");
@@ -800,7 +853,7 @@ fn the_arrows_go_to_what_takes_the_place(cx: &mut TestAppContext) {
     let mut home = Home::with_quiet(cx, 60);
     home.unfold();
     home.click("command-center-message");
-    home.keys("tab tab tab tab end left left");
+    home.keys("tab tab tab tab tab tab end left left");
     home.redraw();
     assert_eq!(home.active(), "Quiet 57, not opened yet, A");
     let close = |home: &mut Home, tab: usize| {
@@ -827,16 +880,17 @@ fn the_arrows_go_to_what_takes_the_place(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_arrows_stay_on_their_subagent(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
+    let _served = serve(vec![asleep("nap")], Vec::new(), &mut home.cx);
     let list = |home: &mut Home, ids: std::ops::Range<usize>, status: &str| {
         let ids: Vec<String> = ids.map(|n| format!("s{n}")).collect();
         let agents: Vec<_> = ids
             .iter()
             .map(|id| (id.as_str(), id.as_str(), status))
             .collect();
-        home.subagents(THREE, &agents);
+        home.subagents(ONE, &agents);
     };
     list(&mut home, 0..60, "running");
-    home.keys("tab tab tab tab down down down down enter end up up up");
+    home.keys("tab tab tab tab tab tab down down down down enter end up up up");
     assert!(home.active().contains(", s58, "), "{}", home.active());
     // The ones left out go to the end.
     list(&mut home, 5..60, "running");
@@ -844,7 +898,7 @@ fn the_arrows_stay_on_their_subagent(cx: &mut TestAppContext) {
     // Of the finished ones a session keeps 50.
     list(&mut home, 0..60, "completed");
     assert!(home.active().contains(", s49, "), "{}", home.active());
-    assert!(home.in_sight("command-center-agent-2-49"));
+    assert!(home.in_sight("command-center-agent-0-49"));
     list(&mut home, 0..60, "running");
     assert!(home.active().contains(", s49, "), "{}", home.active());
     home.keys("end up");
@@ -852,21 +906,22 @@ fn the_arrows_stay_on_their_subagent(cx: &mut TestAppContext) {
     list(&mut home, 0..60, "completed");
     assert_eq!(home.active(), "Show fewer");
     // Another conversation has none: the card.
-    home.attached(THREE, "other", "Three", false);
-    assert!(home.active().starts_with("Three"), "{}", home.active());
+    home.attached(ONE, "other", "One", false);
+    assert!(home.active().starts_with("One"), "{}", home.active());
 }
 
 /// Enter on "Show fewer" folds them, however long it is held.
 #[gpui::test]
 fn a_held_enter_only_folds_the_subagents(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
+    let _served = serve(vec![asleep("nap")], Vec::new(), &mut home.cx);
     let ids: Vec<String> = (0..9).map(|n| format!("s{n}")).collect();
     let agents: Vec<_> = ids
         .iter()
         .map(|id| (id.as_str(), "Look", "running"))
         .collect();
-    home.subagents(THREE, &agents);
-    home.keys("tab tab tab tab down down down down enter end up");
+    home.subagents(ONE, &agents);
+    home.keys("tab tab tab tab tab tab down down down down enter end up");
     assert_eq!(home.active(), "Show fewer");
     home.cx.simulate_keystrokes("enter");
     home.redraw();
@@ -941,7 +996,7 @@ fn the_map_gets_the_keyboard_back(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
     home.all_ask(confirm);
     home.redraw();
-    home.keys("tab tab tab tab right");
+    home.keys("tab tab tab tab tab tab right");
     assert_eq!(home.active(), "2. Two, needs you, A");
     act(&home.workspace, &mut home.cx, |ws, window, cx| {
         ws.open_explorer(window, cx)
@@ -958,6 +1013,7 @@ fn the_map_gets_the_keyboard_back(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_row_is_free_once_the_pointer_leaves(cx: &mut TestAppContext) {
     let mut home = Home::with_quiet(cx, 10);
+    let _served = home.no_room();
     let held = |home: &mut Home, id: &str| {
         home.ask(ONE, id, write("Name it"));
         home.redraw();
@@ -987,18 +1043,18 @@ fn a_row_is_free_once_the_pointer_leaves(cx: &mut TestAppContext) {
 /// the first one brought under it.
 #[gpui::test]
 fn a_double_click_on_a_card_chooses_once(cx: &mut TestAppContext) {
-    let mut home = Home::with_quiet(cx, 30);
+    let (mut home, _served) = Home::with_folded(cx, 30);
     home.unfold();
     home.cx.simulate_resize(size(px(700.), px(700.)));
     for _ in 0..3 {
         home.redraw();
     }
     home.wheel("command-center-panel", -100.);
-    let at = home.bounds("command-center-pill-9").center();
-    home.double_click("command-center-pill-9");
+    let at = home.bounds("command-center-pill-13").center();
+    home.double_click("command-center-pill-13");
     home.redraw();
-    assert_eq!(home.talks_to(), "Quiet 7");
-    let others = (0..32).filter(|ix| *ix != 9).map(|ix| {
+    assert_eq!(home.talks_to(), "Quiet 11");
+    let others = (0..32).filter(|ix| *ix != 13).map(|ix| {
         let pill: &'static str = format!("command-center-pill-{ix}").leak();
         home.cx.debug_bounds(pill)
     });

@@ -142,7 +142,7 @@ export const state = {
   machines: null, // null until the first `machines` event
   linked: false, // the events stream is open
   tried: false, // a connection attempt finished, either way
-  unfolded: new Set(), // the machines whose quiet sessions the Command center shows
+  unfolded: new Set(), // the machines whose folded sessions the Command center shows
   filter: null, // the machine the session views show, or all
   unsent: new Map(), // `${machine}\n${session}` -> texts not sent when its screen was left
   unsentImages: new Map(), // the same, of the images pasted for a session before it was there
@@ -3851,11 +3851,15 @@ function imageStrip(images, fetchImage, held = false) {
   }));
 }
 
+// The name of a sent file, without the ` (on machine)` the desktop marks one it
+// copied to another machine with: those paths are absolute.
+const sentName = (path) => basename(/^([\\/]|.:\\)/.test(path) ? path.replace(/ \(on (?:(?! \(on ).)*\)$/, '') : path);
+
 // The names of the files a message was sent with; a tap shows one's whole path.
 function sentFiles(paths) {
   return paths.length ? h('ul', { class: 'sent-files', 'aria-label': ui('sent_files') }, paths.map((path) => h('li', {},
-    h('button', { class: 'sent-file', type: 'button', title: path, onclick: () => openSheet(basename(path), h('p', { class: 'file-path' }, path)) },
-      icon('file'), h('span', {}, basename(path)))))) : null;
+    h('button', { class: 'sent-file', type: 'button', title: path, onclick: () => openSheet(sentName(path), h('p', { class: 'file-path' }, path)) },
+      icon('file'), h('span', {}, sentName(path)))))) : null;
 }
 
 // How the desktop shows an extension's message (`customType`, `details`):
@@ -5005,7 +5009,7 @@ export function conversation(machineId, sessionId) {
       can && c.queuedPhotos ? h('p', { class: 'hint' }, ui('queue_photos')) : null,
       h('ul', {}, shown.map(({ text }, at) => {
         const sent = splitFiles(text);
-        const says = firstLine(sent.text || sent.files.map(basename).join(', '), 120);
+        const says = firstLine(sent.text || sent.files.map(sentName).join(', '), 120);
         const line = h('span', { class: 'qt' }, says);
         return h('li', {}, can
           ? h('button', { type: 'button', 'data-key': `queue-${at}`, 'aria-label': ui('queue_edit_label', { text: says }), onclick: () => editQueued(shown, at) }, line, h('span', { class: 'qe' }, ui('queue_edit')))

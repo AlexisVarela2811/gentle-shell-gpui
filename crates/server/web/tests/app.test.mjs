@@ -8524,6 +8524,9 @@ test('a sent message shows its text and the names of its files, each with its wh
   const names = ['a b.pdf', 'c.txt', 'main.rs'];
   assert.deepEqual(await shown(`look\n\n${block}`), ['look', names]);
   assert.deepEqual(await shown(block), ['', names]);
+  // The desktop marks a file it copied to this machine: that isn't in its name.
+  const marked = 'Attached files:\n- /up/s1/a b.pdf (on studio)\n- C:\\up\\s1\\c.txt (on the pc)\n- docs/plan (on hold)';
+  assert.deepEqual(await shown(marked), ['', ['a b.pdf', 'c.txt', 'plan (on hold)']]);
   assert.deepEqual(await shown([{ type: 'text', text: `look\n\n${block}\n${note}` }, pic()]), ['look', names]);
   // Only a block of its own, at the end, is one.
   for (const text of ['look\nAttached files:\n- a', 'Attached files:\n- a\n\nand then', 'Attached files:', `look\n${note}`]) {

@@ -128,7 +128,7 @@ impl Workspace {
 
     /// The folder and the conversation file of session `at`, as this
     /// computer's server lists it; none for another machine's.
-    fn listed_place(
+    pub(super) fn listed_place(
         &self,
         at: &crate::features::remote::SessionRef,
         cx: &App,

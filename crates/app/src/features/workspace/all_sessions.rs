@@ -48,7 +48,8 @@ impl Workspace {
     /// built or not, in every workspace, then those the servers of this
     /// computer and of the other machines list and no tab has. A machine that
     /// is this computer under another address is this computer. A built
-    /// one's state is its session's, and any other's what its server listed.
+    /// one's state is its session's, unless its tab doesn't follow it
+    /// ([`listed_works`]), and any other's what its server listed.
     /// Those of a machine out of reach stay, [`SessionState::Unopened`]: what
     /// they do isn't known. One that closed on its machine is none, though its
     /// tab is still open here.
@@ -269,7 +270,9 @@ impl Workspace {
         let away = far.filter(|_| !machine.is_some_and(remote::Machine::is_this_computer));
         let unreached = session.out_of_reach(cx);
         let question = session.question().filter(|_| !unreached);
-        let failure = session.failure(cx);
+        let listed_works = listed_works(session, cx);
+        let works = listed_works.unwrap_or_else(|| session.busy());
+        let failure = session.failure(cx).filter(|_| !works);
         let subagents = session.subagents();
         let running = subagents
             .iter()
@@ -306,12 +309,12 @@ impl Workspace {
                     space_site(listed.map_or(space, |index| &self.spaces[index]))
                 }
             },
-            state: if unreached && far.is_some() {
+            state: if unreached && far.is_some() && listed_works != Some(true) {
                 SessionState::Unopened
             } else {
                 session_state(
                     question.is_some(),
-                    session.is_running(),
+                    works,
                     failure.is_some(),
                     pane.done_unseen,
                     session.listed_asleep(cx),
@@ -386,7 +389,7 @@ impl Workspace {
 
 /// The key of the sessions of `machine`: this computer has one, by whichever
 /// of its addresses it is reached.
-fn machine_key(machine: &remote::Machine) -> &str {
+pub(super) fn machine_key(machine: &remote::Machine) -> &str {
     if machine.is_this_computer() {
         THIS_MACHINE
     } else {
@@ -396,7 +399,7 @@ fn machine_key(machine: &remote::Machine) -> &str {
 
 /// The machine that lists the sessions of the one whose key is `machine`:
 /// this computer's have one list, by whichever of its addresses.
-fn lists<'a>(machine: &str, cx: &'a App) -> Option<&'a remote::Machine> {
+pub(super) fn lists<'a>(machine: &str, cx: &'a App) -> Option<&'a remote::Machine> {
     let mut machines = remote::get(cx)?.machines().iter();
     let machine = machines.find(|m| m.saved.fingerprint == machine)?;
     if machine.is_this_computer() {
@@ -470,6 +473,21 @@ fn listed_here<'a>(
     let machine = remote::this_computer(cx)?;
     let info = machine.sessions.iter().find(|info| info.id == id)?;
     Some((machine, info))
+}
+
+/// Whether `session` works as its server lists it, while its tab doesn't
+/// follow it: never started, or left out when its machine came back. None
+/// when the tab follows it, or its server says nothing of it now.
+fn listed_works(session: &SessionView, cx: &App) -> Option<bool> {
+    if session.started() && !session.reconnecting() {
+        return None;
+    }
+    let far = session.remote_session();
+    let far = far.map(|at| (at.machine.as_str(), at.session.as_str()));
+    let (machine, id) = session.served().map(|id| (THIS_MACHINE, id)).or(far)?;
+    let machine = lists(machine, cx).filter(|machine| machine.sessions_known())?;
+    let info = machine.sessions.iter().find(|info| info.id == id)?;
+    Some(listed_state(machine, info).0 == SessionState::Working)
 }
 
 /// Whether the session of `pane`, in a tab not built yet, failed.
@@ -913,14 +931,13 @@ pub(super) mod tests {
         let here = format!("This computer, {system}, 4 sessions");
         assert_eq!(machines, [here.as_str(), "box, 5 sessions"]);
         let cards = heard_of("command-center-card", &mut cx);
-        assert_eq!(cards.len(), 2, "{cards:?}");
+        assert_eq!(cards.len(), 8, "{cards:?}");
         assert!(cards[0].starts_with("1. far, needs you · "), "{cards:?}");
         assert!(cards[0].ends_with(", Other folders"), "{cards:?}");
-        assert_eq!(cards[1], "loose, working, A");
-        assert_eq!(
-            heard_of("command-center-fold", &mut cx),
-            ["Show 3 idle, 1 asleep", "Show 3 not opened yet"]
-        );
+        for card in ["loose, working, A", "first, idle, Other folders"] {
+            assert!(cards.contains(&card.into()), "{cards:?}");
+        }
+        assert_eq!(heard_of("command-center-fold", &mut cx), ["Show 1 asleep"]);
         click("command-center-fold-box", &mut cx);
         let pills = heard_of("command-center-pill", &mut cx);
         assert!(
@@ -936,7 +953,7 @@ pub(super) mod tests {
         // How many there are is of all of them, not of the ones found.
         assert!(heard(&mut cx).contains("9 sessions · 2 machines"));
         click("command-center-card-5", &mut cx);
-        assert!(heard(&mut cx).contains("Open it to read it and answer"));
+        assert!(heard(&mut cx).contains("Load it to read it here"));
         assert!(at_home(&workspace, &mut cx));
         assert_eq!(started.get(), 0);
         for server in &servers {

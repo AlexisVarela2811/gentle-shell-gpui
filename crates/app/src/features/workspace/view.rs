@@ -2086,7 +2086,7 @@ done
         /// It answers `get_state` with `state` and a switch with `switch`
         /// (refused without that file) once `go` is there, or `once` for one
         /// switch, and the switch after that with `then`, if any. It stops waiting when
-        /// the test's folder goes.
+        /// the test's folder goes, or the test itself: a killed one leaves it.
         const BACKEND: &str = r#"PATH=/usr/bin:/bin
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
@@ -2095,7 +2095,7 @@ while IFS= read -r line; do
     *'"get_state"'*) data=$(cat "$1/state") ;;
     *'"get_fork_messages"'*) data='{"messages":[{"entryId":"e","text":"hello"}]}' ;;
     *'"new_session"'*|*'"switch_session"'*|*'"fork"'*)
-      while [ -d "$1" ] && [ ! -e "$1/go" ] && ! mv "$1/once" "$1/used" 2>/dev/null; do sleep 0.01; done
+      while kill -0 $PPID 2>/dev/null && [ -d "$1" ] && [ ! -e "$1/go" ] && ! mv "$1/once" "$1/used" 2>/dev/null; do sleep 0.01; done
       data=$(cat "$1/switch" 2>/dev/null) || { ok=false; data='{}'; }
       [ ! -e "$1/then" ] || mv "$1/then" "$1/switch" ;;
   esac
@@ -3810,12 +3810,15 @@ exec /bin/cat >/dev/null
             }
         }
 
-        fn request(cx: &mut VisualTestContext, relay: &Connection) -> Value {
+        fn request_of(cx: &mut VisualTestContext, relay: &Connection, kind: &str) -> Value {
             let incoming = relay.incoming();
-            until(cx, "idle_timeout request", |_| {
-                std::iter::from_fn(|| incoming.try_recv().ok())
-                    .find(|msg| msg["type"] == "idle_timeout")
+            until(cx, kind, |_| {
+                std::iter::from_fn(|| incoming.try_recv().ok()).find(|msg| msg["type"] == kind)
             })
+        }
+
+        fn request(cx: &mut VisualTestContext, relay: &Connection) -> Value {
+            request_of(cx, relay, "idle_timeout")
         }
 
         let (settings, mut cx) = settings_capture_window(cx);
@@ -3825,13 +3828,15 @@ exec /bin/cat >/dev/null
         let (remote, remote_relay) = relay_pair();
         let (old_remote, old_relay) = relay_pair();
         let old_hello = json!({"type":"hello", "version":1});
+        // This computer's server is from before the second setting.
         let hello = json!({"type":"hello", "version":1,"idleTimeout":true});
+        let newer = json!({"type":"hello", "version":1,"idleTimeout":true,"closeAsleep":true});
         cx.update(|_, cx| {
             remote::load(None, None, false, cx);
             remote::set_this_machine(remote::MachineState::Connecting, cx);
             remote::reconnect(THIS_MACHINE, Some(local), &hello, cx);
             for (saved, desktop, hello) in
-                [(&old, old_remote, &old_hello), (&owner, remote, &hello)]
+                [(&old, old_remote, &old_hello), (&owner, remote, &newer)]
             {
                 let (placeholder, _peer) = relay_pair();
                 remote::serve_machine(saved.clone(), placeholder, &old_hello, Vec::new(), cx);
@@ -3854,6 +3859,19 @@ exec /bin/cat >/dev/null
             cx.debug_bounds("idle-timeout:ssh://me@old").is_none(),
             "a relay that doesn't advertise the owner capability has no control"
         );
+        assert!(
+            cx.debug_bounds("close-asleep:ssh://me@studio").is_some(),
+            "a server that closes sleeping sessions offers when"
+        );
+        for older in [
+            "close-asleep:local://this-machine",
+            "close-asleep:ssh://me@old",
+        ] {
+            assert!(
+                cx.debug_bounds(older).is_none(),
+                "an older server offers {older}"
+            );
+        }
 
         for (relay, seconds) in [(&local_relay, 61), (&remote_relay, 1800)] {
             let get = request(&mut cx, relay);
@@ -3862,6 +3880,50 @@ exec /bin/cat >/dev/null
                 .send(&json!({"type":"idle_timeout", "id":get["id"], "seconds":seconds}))
                 .unwrap();
         }
+        // Off until the server says otherwise; a choice shows once it is saved.
+        let get = request_of(&mut cx, &remote_relay, "close_asleep");
+        assert_eq!(get, json!({"type":"close_asleep", "id":get["id"]}));
+        remote_relay
+            .send(&json!({"type":"close_asleep", "id":get["id"], "seconds":0}))
+            .unwrap();
+        let off = "close-asleep:ssh://me@studio:Never";
+        let picker = until(&mut cx, off, |cx| cx.debug_bounds(off));
+        let body = cx.debug_bounds("settings-body").expect("settings body");
+        cx.simulate_event(ScrollEvent {
+            position: body.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), body.center().y - picker.center().y)),
+            ..Default::default()
+        });
+        draw(&mut cx);
+        let picker = cx.debug_bounds(off).unwrap();
+        assert!(body.contains(&picker.center()), "the picker is in view");
+        cx.simulate_click(picker.center(), Modifiers::none());
+        draw(&mut cx);
+        for preset in [
+            "close-asleep-choice:0",
+            "close-asleep-choice:3600",
+            "close-asleep-choice:14400",
+            "close-asleep-choice:28800",
+            "close-asleep-choice:86400",
+            "close-asleep-choice:259200",
+            "close-asleep-choice:604800",
+        ] {
+            assert!(cx.debug_bounds(preset).is_some(), "missing preset {preset}");
+        }
+        let day = cx.debug_bounds("close-asleep-choice:86400").unwrap();
+        cx.simulate_click(day.center(), Modifiers::none());
+        let set = request_of(&mut cx, &remote_relay, "close_asleep");
+        assert_eq!(
+            set,
+            json!({"type":"close_asleep", "id":set["id"], "seconds":86400})
+        );
+        assert!(cx.debug_bounds(off).is_some(), "shown before it was saved");
+        remote_relay
+            .send(&json!({"type":"close_asleep", "id":set["id"], "seconds":86400}))
+            .unwrap();
+        let day = "close-asleep:ssh://me@studio:After 24 hours";
+        until(&mut cx, day, |cx| cx.debug_bounds(day));
+
         let custom = "idle-timeout:local://this-machine:After 61 seconds";
         until(&mut cx, custom, |cx| cx.debug_bounds(custom));
         let previous = "idle-timeout:ssh://me@studio:After 30 minutes";

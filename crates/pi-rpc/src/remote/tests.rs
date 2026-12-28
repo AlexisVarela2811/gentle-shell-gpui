@@ -1529,6 +1529,38 @@ mod remote_session {
         future.poll(&mut Context::from_waker(Waker::noop()))
     }
 
+    /// The limit is the line's as sent, envelope and escapes included.
+    #[test]
+    fn a_request_over_the_line_limit_is_refused_and_the_connection_goes_on() {
+        let temp = TempDir::new("session-too-large");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, _rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        snapshot(&tab);
+        let prompt = |message: String| json!({"type": "prompt", "message": message});
+        // Both ids below have one digit, so their envelopes are as long.
+        let envelope = relay::request("s", "d-1", prompt(String::new()));
+        let room = LINE_LIMIT - serde_json::to_vec(&envelope).unwrap().len();
+
+        // One byte over, by an escape: `\n` is two bytes on the line.
+        let over = prompt(format!("{}\n", "x".repeat(room - 1)));
+        let mut refused = std::pin::pin!(tab.request(over));
+        let Poll::Ready(Err(error)) = poll(refused.as_mut()) else {
+            panic!("a request over the limit was sent");
+        };
+        assert!(error.is::<RequestTooLarge>(), "{error:#}");
+
+        // Exactly the limit goes out, as the peer's first line since.
+        let mut fits = std::pin::pin!(tab.request(prompt("x".repeat(room))));
+        assert!(poll(fits.as_mut()).is_pending());
+        let line = first_within(served.incoming(), Duration::from_secs(30)).expect("the line");
+        assert_eq!(line["id"], "d-2");
+        assert_eq!(serde_json::to_vec(&line).unwrap().len(), LINE_LIMIT);
+        tab.deliver(&relay::response("s", "d-2", json!({"success": true})));
+        assert!(matches!(poll(fits.as_mut()), Poll::Ready(Ok(_))));
+    }
+
     // Both ways to move a live tab to a new attachment, without lost() intervening.
     fn changes_attachment(replace: bool) {
         let temp = TempDir::new("session-change");
@@ -1568,6 +1600,43 @@ mod remote_session {
     #[test]
     fn replacing_connection_releases_waiters() {
         changes_attachment(true);
+    }
+
+    /// The host answers some requests itself, before the snapshot its agent
+    /// is still to give; a late answer to the previous attachment's is no one's.
+    #[test]
+    fn a_request_answered_before_the_snapshot_gets_its_answer() {
+        let temp = TempDir::new("session-early-answer");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        let client = Arc::new(client);
+        let ask = || tab.request(json!({"type":"save_file"}));
+        let reply = |id: &Value, path: &str| {
+            let record = json!({"success":true,"data":{"path":path}});
+            relay::response("s", id.as_str().unwrap(), record)
+        };
+        tab.attach(client.clone());
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        let mut old = std::pin::pin!(ask());
+        let old_id = next(&served)["id"].clone();
+        assert!(poll(old.as_mut()).is_pending());
+        tab.attach(client);
+        assert!(matches!(poll(old.as_mut()), Poll::Ready(Err(_))));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        while rx.try_recv().is_ok() {}
+
+        let mut fresh = std::pin::pin!(ask());
+        let id = next(&served)["id"].clone();
+        tab.deliver(&reply(&old_id, "/old"));
+        assert!(poll(fresh.as_mut()).is_pending());
+        tab.deliver(&reply(&id, "/new"));
+        let Poll::Ready(Ok(answer)) = poll(fresh.as_mut()) else {
+            panic!("its answer was dropped");
+        };
+        assert_eq!(answer.data["path"], "/new");
+        // Its records still wait for the snapshot.
+        tab.deliver(&relay::event("s", json!({"type":"agent_start"})));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -1723,6 +1792,38 @@ mod remote_session {
             );
         }
         assert!(rx.try_recv().is_err());
+        assert!(tab.following());
+        // Nothing went to the host: no detach, no reattach.
+        assert!(first_within(served.incoming(), Duration::from_millis(200)).is_none());
+    }
+
+    /// A wake without a snapshot tells the tab where the new agent's records
+    /// start, and nothing else changes: the request that woke it is still
+    /// answered. A message this version doesn't know is ignored.
+    #[test]
+    fn a_replaced_agent_reaches_the_tab_in_order_and_keeps_its_requests() {
+        let temp = TempDir::new("session-agent-replaced");
+        let (_host, _listener, client, served) = both_with(&temp, LIMITS);
+        let (tab, rx) = RemoteSession::new("s");
+        tab.attach(Arc::new(client));
+        assert_eq!(next(&served), relay::paged_attach("s"));
+        snapshot(&tab);
+        assert!(matches!(rx.try_recv(), Ok(Incoming::Event(v)) if v["type"] == SNAPSHOT));
+        let mut waking = std::pin::pin!(tab.request(json!({"type":"prompt","message":"hi"})));
+        let id = next(&served)["id"].as_str().unwrap().to_string();
+        let record = |n: u64| json!({"type":"tool_execution_update", "n":n});
+        tab.deliver(&relay::event("s", record(1)));
+        tab.deliver(&json!({"type":"not_known_yet","session":"s"}));
+        tab.deliver(&relay::agent_replaced("s"));
+        tab.deliver(&relay::event("s", record(2)));
+        assert!(poll(waking.as_mut()).is_pending());
+        tab.deliver(&relay::response("s", &id, json!({"success":true})));
+        assert!(matches!(poll(waking.as_mut()), Poll::Ready(Ok(_))));
+        let mut seen = Vec::new();
+        while let Ok(Incoming::Event(event)) = rx.try_recv() {
+            seen.push(event);
+        }
+        assert_eq!(seen, [record(1), json!({"type":AGENT_REPLACED}), record(2)]);
         assert!(tab.following());
         // Nothing went to the host: no detach, no reattach.
         assert!(first_within(served.incoming(), Duration::from_millis(200)).is_none());

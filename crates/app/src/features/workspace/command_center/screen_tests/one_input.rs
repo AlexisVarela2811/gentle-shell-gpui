@@ -21,7 +21,7 @@ impl Home {
 /// Close go back to a new session.
 #[gpui::test]
 fn what_is_written_stays_whoever_gets_it(cx: &mut TestAppContext) {
-    let mut home = Home::with_quiet(cx, 3);
+    let (mut home, _served) = Home::with_folded(cx, 3);
     home.ask(ONE, "o", select(&["Here", "There"]));
     home.works(TWO);
     home.types("run the tests");
@@ -34,7 +34,12 @@ fn what_is_written_stays_whoever_gets_it(cx: &mut TestAppContext) {
     written(&mut home, "One");
     home.click("command-center-card-1");
     written(&mut home, "Two");
-    assert!(home.heard_of("command-center-card")[1].1, "in the map too");
+    let cards = home.heard_of("command-center-card");
+    let chosen: Vec<_> = cards.iter().filter(|(_, chosen)| *chosen).collect();
+    assert!(
+        chosen.len() == 1 && chosen[0].0.starts_with("Two"),
+        "in the map too: {cards:?}"
+    );
     home.target("command-center-target-0");
     written(&mut home, "One");
     home.unfold();
@@ -68,7 +73,7 @@ fn the_keyboard_goes_where_it_is_wanted(cx: &mut TestAppContext) {
     home.types("typed");
     assert_eq!(home.message(), "typed");
     home.keys(SELECT_ALL);
-    home.keys("backspace tab tab tab tab left enter");
+    home.keys("backspace tab tab tab tab tab tab left enter");
     home.redraw();
     assert_eq!(home.talks_to(), "One");
     assert!(home.active().starts_with("1. One"), "{}", home.active());
@@ -80,7 +85,7 @@ fn the_keyboard_goes_where_it_is_wanted(cx: &mut TestAppContext) {
     assert_eq!(home.message(), "hi you");
     assert_eq!(home.talks_to(), "One");
     // Back in the map, the chosen one again leaves it there too.
-    home.keys("tab tab tab tab left enter");
+    home.keys("tab tab tab tab tab tab left enter");
     assert_eq!(home.talks_to(), "New session in A");
     assert!(home.active().starts_with("1. One"), "{}", home.active());
     assert_eq!(home.message(), "hi you");

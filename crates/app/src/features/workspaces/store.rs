@@ -104,6 +104,57 @@ pub fn save(state: &SavedState) -> std::io::Result<()> {
     }
 }
 
+/// Where the images of the messages in `SavedState::command_center` are, apart
+/// from the list: it is written often, and they can be large.
+fn images_dir() -> Option<PathBuf> {
+    crate::shared::data_dir::app().map(|dir| dir.join("command-center"))
+}
+
+/// Keep an image's `bytes` as `name`, which says what they are, for its owner
+/// alone to read: one already kept, whole, isn't written again. Whether there
+/// was none by that name.
+pub fn save_image(name: &str, bytes: &[u8]) -> std::io::Result<bool> {
+    use std::io::Write as _;
+    let Some(dir) = images_dir() else {
+        return Ok(false);
+    };
+    let path = dir.join(name);
+    let there = std::fs::read(&path).ok();
+    if there.as_deref() == Some(bytes) {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(&dir)?;
+    let tmp = path.with_extension("tmp");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let written = options
+        .open(&tmp)
+        .and_then(|mut file| file.write_all(bytes))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.map(|()| there.is_none())
+}
+
+/// The bytes kept as `name`, if they are there.
+pub fn load_image(name: &str) -> Option<Vec<u8>> {
+    std::fs::read(images_dir()?.join(name)).ok()
+}
+
+/// Drop the image kept as `name`. Whether it is gone, also when it already was.
+pub fn remove_image(name: &str) -> bool {
+    let Some(dir) = images_dir() else {
+        return true;
+    };
+    match std::fs::remove_file(dir.join(name)) {
+        Ok(()) => true,
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 /// Written to a sibling and renamed over, so a crash mid-write keeps the old list.
 pub(super) fn save_to(path: &Path, state: &SavedState) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {

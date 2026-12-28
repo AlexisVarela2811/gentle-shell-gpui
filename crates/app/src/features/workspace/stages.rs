@@ -122,6 +122,16 @@ impl Workspace {
             .map(|stage| (stage.id, stage.panel.clone()))
     }
 
+    /// The card that shows `url` to the user. One in the split of a tab isn't
+    /// on the Command center, which stays: the page gets a card beside it.
+    fn stage_in_sight(&self, url: &str, cx: &App) -> Option<(u64, Entity<BrowserPanel>)> {
+        self.stages
+            .iter()
+            .filter(|stage| self.home.is_none() || stage.panel.read(cx).pane().is_none())
+            .find(|stage| same_page(stage.panel.read(cx).url(), url))
+            .map(|stage| (stage.id, stage.panel.clone()))
+    }
+
     /// Show a page in its own card. `reveal` is false for pages an agent
     /// opened (a dev server's URL, `gentle-open`): those wait in the tray. A
     /// page that is already open (the design canvas too) reuses its card;
@@ -134,7 +144,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((id, entity)) = self.stage_for(&url, cx) {
+        let found = if reveal {
+            self.stage_in_sight(&url, cx)
+        } else {
+            self.stage_for(&url, cx)
+        };
+        if let Some((id, entity)) = found {
             if !entity.read(cx).is_design() {
                 entity.update(cx, |panel, cx| panel.navigate(url, None, cx));
             }
@@ -279,7 +294,7 @@ impl Workspace {
                 window,
                 move |this, panel: &Entity<BrowserPanel>, event: &BrowserEvent, window, cx| {
                     match event {
-                        BrowserEvent::OpenAddress(url) => match this.stage_for(url, cx) {
+                        BrowserEvent::OpenAddress(url) => match this.stage_in_sight(url, cx) {
                             // Another card shows it: a blank card gives way,
                             // a page keeps its own.
                             Some((existing, _)) if existing != id => {
@@ -392,11 +407,13 @@ impl Workspace {
         }
     }
 
-    pub(super) fn maximized_browser(&self, cx: &mut App) -> Option<Entity<BrowserPanel>> {
+    pub(super) fn maximized_browser(&mut self, cx: &mut App) -> Option<Entity<BrowserPanel>> {
         let location = (self.current, self.tab().map(|t| t.id));
-        for stage in &self.stages {
+        for stage in &mut self.stages {
             if stage.shown && stage.panel.read(cx).is_maximized() {
                 if stage.maximized_in.is_some_and(|origin| origin != location) {
+                    // While the window draws, nobody is told that it changed.
+                    stage.maximized_in = None;
                     stage.panel.update(cx, |panel, cx| panel.restore(cx));
                 } else {
                     return Some(stage.panel.clone());
@@ -497,18 +514,6 @@ impl Workspace {
             title: panel.title(cx),
             maximized: panel.is_maximized(),
             docked: panel.pane().is_some() || stage.docked(cx),
-        })
-    }
-
-    /// Whether a shown card fills the window, over the panes. A card docked
-    /// again keeps its maximized flag but draws in its column.
-    pub(super) fn card_maximized(&self, cx: &App) -> bool {
-        self.stages.iter().any(|stage| {
-            let panel = stage.panel.read(cx);
-            stage.shown
-                && !panel.responsive_suspended()
-                && panel.mode() == floating::Mode::Floating
-                && panel.is_maximized()
         })
     }
 
@@ -646,7 +651,9 @@ impl Workspace {
                         (id, panel)
                     }
                 };
-                if show {
+                // One in the split of a tab stays there: an agent doesn't take
+                // the user out of the Command center.
+                if show && (self.home.is_none() || panel.read(cx).pane().is_none()) {
                     self.set_stage_shown(id, true, window, cx);
                 }
                 let tab = self.tab_label(id, cx);
@@ -686,10 +693,15 @@ impl Workspace {
                         if op.drives() {
                             panel.update(cx, |panel, cx| panel.set_driven(true, cx));
                         }
-                        // The user picks on a page they can see: the Command
-                        // center would hide it.
+                        // The user picks on a page they can see: one in the
+                        // split of a tab goes to it, and another one that
+                        // covers it goes back to its place.
                         if matches!(op, Op::Pick { .. }) {
-                            self.leave_command_center(window, cx);
+                            if let Some(over) = self.maximized_browser(cx)
+                                && over != panel
+                            {
+                                over.update(cx, |over, cx| over.restore(cx));
+                            }
                             self.set_stage_shown(id, true, window, cx);
                         }
                         let surface = panel.read(cx).surface().clone();
@@ -1448,12 +1460,9 @@ fn tray_panel(
               window: &mut Window,
               cx: &mut Context<PopoverState>| {
             state.dismiss(window, cx);
-            let _ = workspace.update(cx, |this, cx| {
-                this.leave_command_center(window, cx);
-                match id {
-                    Some(id) => this.set_stage_shown(id, true, window, cx),
-                    None => this.new_page(window, cx),
-                }
+            let _ = workspace.update(cx, |this, cx| match id {
+                Some(id) => this.set_stage_shown(id, true, window, cx),
+                None => this.new_page(window, cx),
             });
         }
     };
@@ -1559,9 +1568,6 @@ fn tray_panel(
                             })
                             .on_click(move |_, window, cx| {
                                 let _ = toggle.update(cx, |this, cx| {
-                                    if !shown {
-                                        this.leave_command_center(window, cx);
-                                    }
                                     this.set_stage_shown(id, !shown, window, cx)
                                 });
                             }),
