@@ -15,6 +15,7 @@ mod pi;
 mod questions;
 mod subagents;
 mod tools;
+mod trust;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -46,6 +47,9 @@ struct Spec {
     /// Its program, and what to do when there is none.
     program: &'static str,
     install: &'static str,
+    /// Whether a folder has settings of its own that this agent would load.
+    /// None for an agent that can't be started without them.
+    has_project_settings: Option<fn(&Path) -> bool>,
     new: fn(Options) -> Box<dyn Agent>,
 }
 
@@ -62,6 +66,8 @@ struct Options {
     /// The folder of the contained harness, which gives the paths below that
     /// aren't here.
     harness: Option<PathBuf>,
+    /// The project's own settings load: the user trusts its folder.
+    project_settings: bool,
     // For claude.
     mcp_config: Option<PathBuf>,
     settings: Option<PathBuf>,
@@ -82,6 +88,7 @@ impl Options {
             sessions: None,
             session: None,
             harness: None,
+            project_settings: false,
             mcp_config: None,
             settings: None,
             plugin_dir: None,

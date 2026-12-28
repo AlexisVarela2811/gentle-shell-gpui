@@ -7,6 +7,7 @@ mod agy;
 mod claude;
 mod harness;
 mod stand_in;
+mod trust;
 
 /// Not a test: the translator, when a test starts this program as one.
 #[test]

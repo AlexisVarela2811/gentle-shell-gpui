@@ -161,6 +161,8 @@ pub struct Folder {
     agent: &'static str,
     /// The options every start gets.
     pub base: Vec<String>,
+    /// The folder of the project, where it starts.
+    pub work: PathBuf,
 }
 
 impl Folder {
@@ -171,8 +173,10 @@ impl Folder {
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("gs agents-{}-{n}", std::process::id()));
         std::fs::create_dir_all(dir.join("work")).unwrap();
+        let dir = dunce::canonicalize(dir).unwrap();
         let folder = Self {
-            dir: dunce::canonicalize(dir).unwrap(),
+            work: dir.join("work"),
+            dir,
             agent,
             base: Vec::new(),
         };
@@ -190,6 +194,26 @@ impl Folder {
     pub fn program(&self) -> PathBuf {
         let name = format!("{}{}", self.agent, std::env::consts::EXE_SUFFIX);
         self.dir.join(name)
+    }
+
+    /// What a translator is started with, so that nothing of the user's own
+    /// Gentle Shell is read: neither its programs nor what it trusts.
+    pub fn env(&self) -> [(&'static str, PathBuf); 4] {
+        [
+            // No Gentle Shell to generate a harness with: each test has its own.
+            ("GENTLE_SHELL_BIN", self.dir.join("none")),
+            ("GENTLE_SHELL_CONFIG", self.dir.join("none.json")),
+            ("GENTLE_SHELL_ARGS", PathBuf::new()),
+            ("GENTLE_SHELL_HOME", self.dir.join("gentle-shell")),
+        ]
+    }
+
+    /// Writes the `name` file of Gentle Shell's agent folder.
+    pub fn gentle_shell(&self, name: &str, text: &str) -> PathBuf {
+        let dir = self.dir.join("gentle-shell");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), text).unwrap();
+        dir.join(name)
     }
 
     /// What the stand-in does on its `start`th start.
@@ -265,9 +289,8 @@ impl Translator {
             .env("GS_ROLE", "translator")
             .env("GS_ARGS", args)
             .env("CLAUDE_AGENT_SDK_VERSION", "1.0")
-            // No Gentle Shell to generate a harness with: each test has its own.
-            .env("GENTLE_SHELL_BIN", folder.dir.join("none"))
-            .current_dir(folder.dir.join("work"))
+            .envs(folder.env())
+            .current_dir(&folder.work)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

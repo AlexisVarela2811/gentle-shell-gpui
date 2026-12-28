@@ -183,6 +183,8 @@ fn answers(answer: &str) -> Vec<Value> {
 #[test]
 fn claude_starts_as_the_users_own_with_the_harness_it_is_given() {
     let folder = with_claude();
+    let trusted = json!({folder.work.to_str().unwrap(): true});
+    folder.gentle_shell("trust.json", &trusted.to_string());
     let mut pi = folder.start_with(&[
         "--mcp-config",
         "/h/mcp.json",
@@ -234,6 +236,8 @@ fn claude_starts_through_its_cmd() {
         args.contains(&format!("--settings\n{settings}\n")),
         "{args}"
     );
+    // The empty one gets through the script too.
+    assert!(args.contains("--setting-sources\n\n--add-dir\n"), "{args}");
     assert_eq!(pi.finish().0, Some(0));
     assert!(folder.agent_ends(1));
 }
@@ -1674,11 +1678,18 @@ fn the_apps_process_runs_it() {
         launcher: program.clone(),
         program,
         args: args.into(),
-        cwd: folder.dir.join("work"),
-        env: vec![
+        cwd: folder.work.clone(),
+        env: [
             ("GS_ROLE".into(), "translator".into()),
             ("GS_ARGS".into(), folder.args(&[]).into()),
-        ],
+        ]
+        .into_iter()
+        .chain(
+            folder
+                .env()
+                .map(|(name, value)| (name.into(), value.into())),
+        )
+        .collect(),
         bundled: None,
     };
     let (process, incoming) = PiProcess::spawn(&spec).unwrap();

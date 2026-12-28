@@ -3,6 +3,7 @@
 //! (`initialize`, `set_model`, `interrupt`, ...). Its login is its own: it is
 //! never read here, and claude says itself when there is none.
 
+mod project;
 mod tools;
 
 use std::collections::HashMap;
@@ -25,6 +26,7 @@ pub(super) const SPEC: Spec = Spec {
     provider: "anthropic",
     program: "claude",
     install: "install Claude Code first",
+    has_project_settings: Some(project::has_settings),
     new: |options| Box::new(Claude::new(options)),
 };
 
@@ -604,10 +606,18 @@ impl Agent for Claude {
         command.args(["--permission-prompt-tool", "stdio"]);
         // Only makes the mode available: the user picks it, or not.
         command.arg("--allow-dangerously-skip-permissions");
-        // Always told: a project's settings could start it in a freer one, and
-        // `-p` asks nobody whether to trust them.
+        // Always told: a project's settings could start it in a freer one.
         command.args(["--permission-mode", claude_mode(pi.starting_mode())]);
-        command.args(["--setting-sources", "project,local"]);
+        // `-p` asks nobody whether to trust the project: we did.
+        if self.options.project_settings {
+            command.args(["--setting-sources", "project,local"]);
+        } else {
+            command.args(["--setting-sources", ""]);
+            // That leaves out its CLAUDE.md too, which is only text for the
+            // model. This brings it back, and nothing that runs.
+            command.arg("--add-dir").arg(cwd);
+            command.env("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1");
+        }
         command.arg("--strict-mcp-config");
         for (name, value) in [
             ("--mcp-config", &self.options.mcp_config),

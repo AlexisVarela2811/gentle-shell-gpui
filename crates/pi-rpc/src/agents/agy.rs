@@ -26,6 +26,9 @@ pub(super) const SPEC: Spec = Spec {
     provider: "antigravity",
     program: "agy",
     install: "install Antigravity first",
+    // It has them (`.agents` and `.agent`: hooks, MCP servers, plugins), and
+    // runs them without asking. 1.5.17 has no option to leave them out.
+    has_project_settings: None,
     new: |options| Box::new(Agy::new(options)),
 };
 

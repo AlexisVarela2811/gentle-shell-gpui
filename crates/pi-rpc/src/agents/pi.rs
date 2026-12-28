@@ -206,10 +206,19 @@ impl Pi {
 
     /// Something the user should know that is no part of the talk.
     pub fn warn(&mut self, message: &str) {
+        self.notify(message, "warning");
+    }
+
+    /// The same, when nothing is wrong.
+    pub fn inform(&mut self, message: &str) {
+        self.notify(message, "info");
+    }
+
+    fn notify(&mut self, message: &str, kind: &str) {
         let id = self.ui_id();
         self.emit(
             &json!({"type": "extension_ui_request", "id": id, "method": "notify",
-            "message": message, "notifyType": "warning"}),
+            "message": message, "notifyType": kind}),
         );
     }
 

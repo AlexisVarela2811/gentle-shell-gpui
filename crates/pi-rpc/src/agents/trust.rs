@@ -1,0 +1,198 @@
+//! Whether a project's own settings load in its agent. They can run commands
+//! on this computer, and an agent driven from here asks nobody, so they load
+//! only in a folder the user trusts: by what Gentle Shell (Pi) has saved, or
+//! else by their answer to our question. When in doubt, they don't.
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result, anyhow, ensure};
+use serde_json::{Map, Value};
+
+use super::{Answer, Dialog, Spec};
+use crate::remote::write_private;
+
+/// Our answers, beside the folder of the sessions: `{"FOLDER": true|false}`
+/// with canonical folders, as Pi's own `trust.json`.
+const ANSWERS: &str = "trusted-folders.json";
+const TRUST: &str = "Trust";
+const DO_NOT_TRUST: &str = "Don't trust";
+
+pub(super) enum Trust {
+    /// The project's settings load, or there is no way to leave them out.
+    Load,
+    /// They don't, with what to tell the user when there were any.
+    LeaveOut(Option<String>),
+    /// Only the user can say.
+    Ask,
+}
+
+/// Whether the settings of the project in `cwd` load in the agent of `spec`.
+pub(super) fn decide(spec: &Spec, cwd: &Path, sessions: &Path) -> Trust {
+    let Some(has_settings) = spec.has_project_settings else {
+        return Trust::Load;
+    };
+    match known(cwd, &sessions.with_file_name(ANSWERS)) {
+        Ok(Some(true)) => Trust::Load,
+        _ if !has_settings(cwd) => Trust::LeaveOut(None),
+        Ok(Some(false)) => Trust::LeaveOut(Some(left_out(spec))),
+        Ok(None) => Trust::Ask,
+        Err(error) => Trust::LeaveOut(Some(format!("{} {error:#}", left_out(spec)))),
+    }
+}
+
+pub(super) fn left_out(spec: &Spec) -> String {
+    let name = spec.name;
+    format!("This project's own {name} settings were left out: the folder isn't trusted.")
+}
+
+pub(super) fn question(spec: &Spec, cwd: &Path) -> Dialog {
+    Dialog::Select {
+        title: format!(
+            "Trust this folder? It has its own {} settings, which can run commands on this \
+             computer.\n{}",
+            spec.name,
+            cwd.display()
+        ),
+        options: vec![TRUST.into(), DO_NOT_TRUST.into()],
+    }
+}
+
+/// What the user said; none when they dismissed the question.
+pub(super) fn answer(answer: &Answer) -> Option<bool> {
+    match answer {
+        Answer::Value(value) if value == TRUST => Some(true),
+        Answer::Value(value) if value == DO_NOT_TRUST => Some(false),
+        _ => None,
+    }
+}
+
+/// Keeps the user's answer for `cwd`. Other sessions can be keeping theirs.
+pub(super) fn remember(cwd: &Path, sessions: &Path, trusted: bool) -> Result<()> {
+    let folder = canonical(cwd)?;
+    let folder = folder
+        .to_str()
+        .ok_or_else(|| anyhow!("The folder's name isn't text"))?;
+    let dir = sessions
+        .parent()
+        .ok_or_else(|| anyhow!("There is nowhere to keep it"))?;
+    std::fs::create_dir_all(dir).with_context(|| format!("Couldn't create {}", dir.display()))?;
+    // The system lets go of it when the file is dropped, or this process ends.
+    let _held = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("trusted-folders.lock"))
+        .and_then(|file| file.lock().map(|()| file))
+        .context("Couldn't lock the trusted folders")?;
+    let mut answers = read(&dir.join(ANSWERS))?;
+    answers.retain(|known, _| key(known, cfg!(windows)) != key(folder, cfg!(windows)));
+    answers.insert(folder.into(), trusted.into());
+    let text = format!("{:#}\n", Value::Object(answers));
+    write_private(dir, ANSWERS, text.as_bytes())
+        .with_context(|| format!("Couldn't write {}", dir.join(ANSWERS).display()))
+}
+
+/// What is decided for `cwd`, if anything. An error when a file that could
+/// say no can't be read.
+fn known(cwd: &Path, answers: &Path) -> Result<Option<bool>> {
+    let folder = canonical(cwd)?;
+    let agent = crate::resolve_homes().agent;
+    let pis = read(&agent.join("trust.json"))?;
+    // As in Pi, the closest folder it knows.
+    if let Some(trusted) = folder.ancestors().find_map(|dir| said_of(&pis, dir)) {
+        return Ok(Some(trusted));
+    }
+    let default = default_trust(&agent);
+    if default.as_deref() == Some("always") {
+        return Ok(Some(true));
+    }
+    let ours = said_of(&read(answers)?, &folder);
+    // Pi asks nobody then.
+    Ok(ours.or((default.as_deref() == Some("never")).then_some(false)))
+}
+
+/// Pi's `defaultProjectTrust`. A file that can't be read says nothing.
+fn default_trust(agent: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(agent.join("settings.json")).ok()?;
+    let settings: Value = serde_json::from_str(without_bom(&text)).ok()?;
+    settings["defaultProjectTrust"].as_str().map(Into::into)
+}
+
+/// The folders in `file`, whole or not at all; none when there is no file.
+fn read(file: &Path) -> Result<Map<String, Value>> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Couldn't read {}", file.display()));
+        }
+    };
+    let damaged = || format!("{} is damaged", file.display());
+    let folders: Map<String, Value> =
+        serde_json::from_str(without_bom(&text)).with_context(damaged)?;
+    let whole = folders.values().all(|v| v.is_boolean() || v.is_null());
+    ensure!(whole, damaged());
+    Ok(folders)
+}
+
+fn without_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
+/// What `folders` says of `dir`. Windows can have it twice, in other cases:
+/// then a no wins.
+fn said_of(folders: &Map<String, Value>, dir: &Path) -> Option<bool> {
+    let dir = key(dir.to_str()?, cfg!(windows));
+    let said = folders
+        .iter()
+        .filter(|(folder, _)| key(folder, cfg!(windows)) == dir);
+    said.filter_map(|(_, trusted)| trusted.as_bool()).min()
+}
+
+fn canonical(cwd: &Path) -> Result<PathBuf> {
+    dunce::canonicalize(cwd).with_context(|| format!("Couldn't open {}", cwd.display()))
+}
+
+/// `path` to compare with others: Windows ignores the case, takes both
+/// slashes, and has a longer form (`\\?\`) of each path.
+fn key(path: &str, windows: bool) -> String {
+    let (path, slash) = if windows {
+        let path = path.replace('/', "\\").to_lowercase();
+        let path = match path.strip_prefix(r"\\?\unc\") {
+            Some(share) => format!(r"\\{share}"),
+            None => path.strip_prefix(r"\\?\").unwrap_or(&path).into(),
+        };
+        (path, '\\')
+    } else {
+        (path.into(), '/')
+    };
+    match path.trim_end_matches(slash) {
+        // The root of the system, not a name that is empty.
+        "" => path,
+        trimmed => trimmed.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::key;
+
+    #[test]
+    fn a_folder_has_one_key_however_it_is_written() {
+        for (path, windows, expected) in [
+            (r"C:\Users\Ana\Code", true, r"c:\users\ana\code"),
+            (r"\\?\C:\Users\Ana\Code", true, r"c:\users\ana\code"),
+            ("c:/users/ana/code/", true, r"c:\users\ana\code"),
+            (r"\\?\UNC\Server\Share\x", true, r"\\server\share\x"),
+            (r"\\server\share\x", true, r"\\server\share\x"),
+            (r"C:\", true, "c:"),
+            ("/home/Ana/", false, "/home/Ana"),
+            (r"/home/a\b", false, r"/home/a\b"),
+            ("/", false, "/"),
+            ("", false, ""),
+        ] {
+            assert_eq!(key(path, windows), expected, "{path}");
+        }
+    }
+}

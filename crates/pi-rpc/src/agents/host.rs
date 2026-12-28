@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 
 use super::log::Log;
 use super::pi::Pi;
-use super::{Agent, Image, Link, Message, Options, Reply, desktop, uuid};
+use super::trust::{self, Trust};
+use super::{Agent, Answer, Image, Link, Message, Options, Reply, desktop, uuid};
 use crate::StderrTail;
 use crate::harness::{self, Harness};
 
@@ -53,6 +54,9 @@ struct Host {
     input: Sender<Input>,
     /// Commands that wait for the agent's first answers.
     early: Vec<Value>,
+    /// The dialog that asks whether to trust the folder. The agent starts
+    /// with its answer.
+    asking: Option<String>,
 }
 
 /// Runs a session until its input or its agent ends; the exit code.
@@ -80,6 +84,7 @@ pub(super) fn run(options: Options) -> Result<i32> {
         sessions,
         input,
         early: Vec::new(),
+        asking: None,
     };
     match host.options.harness.clone() {
         // It can take seconds, and the session has to show meanwhile.
@@ -90,7 +95,7 @@ pub(super) fn run(options: Options) -> Result<i32> {
                 let _ = input.send(Input::Harness(harness::ready(&root, &cwd)));
             })?;
         }
-        None => host.start_agent()?,
+        None => host.open()?,
     }
     read_commands(host.input.clone())?;
     let ended = host.serve(&inputs);
@@ -236,7 +241,7 @@ impl Host {
     fn serve(&mut self, inputs: &Receiver<Input>) -> Result<i32> {
         while let Ok(input) = inputs.recv() {
             match input {
-                Input::Command(command) => self.command(command),
+                Input::Command(command) => self.command(command)?,
                 Input::Closed => return Ok(0),
                 #[cfg(unix)]
                 Input::Signal(signal) => return Ok(128 + signal),
@@ -249,8 +254,7 @@ impl Host {
                         ));
                     }
                     self.options.fill(harness);
-                    self.agent = (self.options.spec.new)(self.options.clone());
-                    self.start_agent()?;
+                    self.open()?;
                 }
                 Input::Agent { start, record } if start == self.start => {
                     self.agent_says(&record)?;
@@ -271,7 +275,44 @@ impl Host {
         Ok(0)
     }
 
-    fn start_agent(&mut self) -> Result<()> {
+    /// Starts the agent, now or once the user says whether they trust the
+    /// folder: never first with settings that nobody trusted.
+    fn open(&mut self) -> Result<()> {
+        match trust::decide(self.options.spec, &self.cwd, &self.sessions) {
+            Trust::Load => self.start_agent(true, None),
+            Trust::LeaveOut(notice) => self.start_agent(false, notice),
+            Trust::Ask => {
+                self.ask_trust();
+                Ok(())
+            }
+        }
+    }
+
+    fn ask_trust(&mut self) {
+        let question = trust::question(self.options.spec, &self.cwd);
+        self.asking = Some(self.pi.ask(question));
+    }
+
+    fn trust_answered(&mut self, answer: &Answer) -> Result<()> {
+        let trusted = trust::answer(answer);
+        if let Some(trusted) = trusted
+            && let Err(error) = trust::remember(&self.cwd, &self.sessions, trusted)
+        {
+            self.pi.warn(&format!(
+                "Your answer couldn't be saved, so you will be asked again: {error:#}"
+            ));
+        }
+        let load = trusted == Some(true);
+        let notice = (!load).then(|| trust::left_out(self.options.spec));
+        self.start_agent(load, notice)
+    }
+
+    fn start_agent(&mut self, project_settings: bool, notice: Option<String>) -> Result<()> {
+        if let Some(notice) = notice {
+            self.pi.inform(&notice);
+        }
+        self.options.project_settings = project_settings;
+        self.agent = (self.options.spec.new)(self.options.clone());
         self.start += 1;
         let agent = &mut *self.agent;
         let (child, link) = start(agent, &mut self.pi, &self.cwd, self.start, &self.input)?;
@@ -287,7 +328,7 @@ impl Host {
         }
         if self.pi.ready {
             for command in std::mem::take(&mut self.early) {
-                self.command(command);
+                self.command(command)?;
             }
         }
         Ok(())
@@ -299,21 +340,24 @@ impl Host {
         self.agent.prompt(message, &mut self.link);
     }
 
-    fn command(&mut self, mut command: Value) {
+    fn command(&mut self, mut command: Value) -> Result<()> {
         let kind = command["type"].as_str().unwrap_or_default().to_string();
         if kind == "extension_ui_response" {
             if let Some((dialog, answer)) = self.pi.answered(&command) {
+                if self.asking.take_if(|asking| *asking == dialog).is_some() {
+                    return self.trust_answered(&answer);
+                }
                 let link = &mut self.link;
                 self.agent.answered(&dialog, answer, &mut self.pi, link);
             }
-            return;
+            return Ok(());
         }
         // What can be told without the agent is told at once: a tab and the
         // server wait for these to show the session.
         let at_once = ["get_state", "get_messages"].contains(&&*kind);
         if !self.pi.ready && !at_once {
             self.early.push(command);
-            return;
+            return Ok(());
         }
         let reply = Reply::Rpc {
             id: command["id"].take(),
@@ -322,6 +366,7 @@ impl Host {
         if let Some((reply, result)) = self.run(&kind, &command, reply) {
             self.pi.reply(reply, result);
         }
+        Ok(())
     }
 
     /// Runs a command. Its answer, unless it was given or comes later.
@@ -409,13 +454,13 @@ impl Host {
             },
             "new_session" => {
                 let log = Log::create(&self.sessions, self.options.spec.kind, &self.cwd);
-                self.change_session(log)
+                return self.change_session(log, reply);
             }
             "switch_session" => {
                 let path = Path::new(text("sessionPath"));
                 let spec = self.options.spec;
                 match Log::open(path, spec.kind, spec.name, &self.cwd) {
-                    Ok(log) => self.change_session(log),
+                    Ok(log) => return self.change_session(log, reply),
                     Err(error) => Err(format!("{error:#}")),
                 }
             }
@@ -488,27 +533,58 @@ impl Host {
         json!({"disposition": "queued"})
     }
 
-    /// Goes on with the conversation of `log`, in an agent of its own.
-    fn change_session(&mut self, log: Log) -> Result<Value, String> {
+    /// Goes on with the conversation of `log`, in an agent of its own, which
+    /// follows the same rule for the project's settings.
+    fn change_session(&mut self, log: Log, reply: Reply) -> Option<(Reply, Result<Value, String>)> {
+        let done = Ok(json!({"cancelled": false}));
+        let notice = match trust::decide(self.options.spec, &self.cwd, &self.sessions) {
+            Trust::Load => {
+                self.options.project_settings = true;
+                None
+            }
+            Trust::LeaveOut(notice) => {
+                self.options.project_settings = false;
+                notice
+            }
+            Trust::Ask => {
+                // The new one shows at once, and waits for the answer.
+                self.leave(log);
+                self.pi.reply(reply, done);
+                self.ask_trust();
+                return None;
+            }
+        };
         let mut pi_log = std::mem::replace(&mut self.pi.log, log);
         let next = self.start + 1;
         let input = self.input.clone();
         let mut agent = (self.options.spec.new)(self.options.clone());
         let started = start(&mut *agent, &mut self.pi, &self.cwd, next, &input);
         std::mem::swap(&mut self.pi.log, &mut pi_log);
-        let (child, link) = started.map_err(|error| format!("{error:#}"))?;
-        // From here on the old one only ends, away from the user's sight.
-        self.pi.cut(true);
-        self.start = next;
+        let (child, link) = match started {
+            Ok(started) => started,
+            Err(error) => return Some((reply, Err(format!("{error:#}")))),
+        };
+        self.leave(pi_log);
+        (self.child, self.link) = (Some(child), link);
         self.agent = agent;
-        self.pi.replace_log(pi_log);
-        let old = self.child.replace(child);
-        let old_link = std::mem::replace(&mut self.link, link);
-        if let Some(old) = old {
-            std::thread::spawn(move || stop(old, old_link));
-        }
         self.agent.started(&mut self.pi, &mut self.link);
-        Ok(json!({"cancelled": false}))
+        self.pi.reply(reply, done);
+        if let Some(notice) = notice {
+            self.pi.inform(&notice);
+        }
+        None
+    }
+
+    /// Shows the conversation of `log` instead. From here on the agent there
+    /// was only ends, away from the user's sight.
+    fn leave(&mut self, log: Log) {
+        self.pi.cut(true);
+        self.start += 1;
+        self.pi.replace_log(log);
+        let link = std::mem::replace(&mut self.link, Link(None));
+        if let Some(child) = self.child.take() {
+            std::thread::spawn(move || stop(child, link));
+        }
     }
 
     fn state(&self) -> Value {
