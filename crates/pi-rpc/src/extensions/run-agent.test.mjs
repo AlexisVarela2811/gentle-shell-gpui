@@ -320,6 +320,9 @@ test('the engine is told the profile of this session, and says who runs each rol
   await pi.call('run_agent', { role: 'fast', task: 'x' });
   assert.deepEqual(told(), [{ name: 'a', agents: started }, { name: 'b', agents: chosen }]);
   assert.deepEqual(pi.seen().at(-1).params.arguments, { role: 'fast', task: 'x' });
+  // Told for a call, but who runs each role with it wasn't asked yet.
+  writeFileSync(join(pi.work, 'by'), 'claude-code/b');
+  assert.equal(await blocked('reviewer'), true);
 
   delete globalThis[bindings];
   delete globalThis[freeze];

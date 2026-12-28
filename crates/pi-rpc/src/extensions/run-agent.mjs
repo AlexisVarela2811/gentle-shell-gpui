@@ -137,6 +137,7 @@ export default function runAgent(pi) {
   let engine;
   let listed; // the tools as they were registered
   let roles = new Map(); // by whom each runs, as the engine said
+  let rolesOf = 'null'; // with this profile
   let shown; // the last tasks told
   let modes; // who knows the permission mode
   let telling = Promise.resolve();
@@ -277,8 +278,10 @@ export default function runAgent(pi) {
     try {
       const asked = running();
       tellProfile();
+      const own = asked.profile;
       ({ tools } = await asked.request('tools/list', {}, { signal: AbortSignal.timeout(LIST_MS) }));
       roles = new Map([...tools[0].description.matchAll(RUNS)].map(([, role, provider, model]) => [role, { provider, model }]));
+      rolesOf = own;
     } catch {
       if (listed) return;
       tools = [UNAVAILABLE];
@@ -304,7 +307,7 @@ export default function runAgent(pi) {
   pi.on('tool_call', async ({ toolName, input }) => {
     if (toolName !== 'subagent_run') return;
     // Another profile was chosen since the engine said who runs each role.
-    if (engine && engine.profile !== profile()) await offer();
+    if (engine && rolesOf !== profile()) await offer();
     const by = roles.get(input.agent);
     if (!OTHERS.includes(by?.provider)) return;
     const model = by.model ? ` and model ${JSON.stringify(by.model)}` : '';
