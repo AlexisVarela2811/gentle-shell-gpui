@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::features::browser::popover_open;
-use crate::features::command_center::{NEW_MENU, TARGET_MENU};
+use crate::features::command_center::{NEW_MENU, PROFILE_MENU, TARGET_MENU};
 use crate::shared::button::ActionButton;
 use crate::shared::language;
 
@@ -380,7 +380,7 @@ impl Render for Workspace {
         // device cards stop capturing while covered.
         if !at_home || self.selected_machine.is_some() {
             // Left open, it went with the Command center.
-            for menu in [TARGET_MENU, NEW_MENU] {
+            for menu in [TARGET_MENU, NEW_MENU, PROFILE_MENU] {
                 popover_open(menu, false, window, cx);
             }
         }

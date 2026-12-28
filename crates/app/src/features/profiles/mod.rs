@@ -83,7 +83,7 @@ use files::{
 };
 use library::Library;
 use parked::ParkedDraft;
-pub(crate) use switch::ProfileSwitch;
+pub(crate) use switch::{CloseSwitch, ProfileSwitch};
 
 /// How long the screen waits for the tab's Shell to report whether it serves
 /// the config stores before saying so instead of spinning.

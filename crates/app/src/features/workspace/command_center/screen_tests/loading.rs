@@ -72,7 +72,7 @@ impl Home {
     }
 
     /// The element that has the keyboard, by its id.
-    fn focused(&mut self) -> String {
+    pub(super) fn focused(&mut self) -> String {
         let tree: Value = serde_json::from_str(&self.heard()).unwrap();
         let at = tree["gpui_focus"].as_str().unwrap_or_default();
         let id = tree["nodes"][at]["element_id"].as_str();

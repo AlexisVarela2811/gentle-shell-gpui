@@ -5,9 +5,9 @@
 pub(in crate::features) mod command_center;
 mod conversation_only;
 mod lost_message;
-mod profile_switch;
+pub(in crate::features) mod profile_switch;
 mod remote_files;
-mod remote_profiles;
+pub(in crate::features) mod remote_profiles;
 mod remote_resume;
 mod sleep;
 mod todo_panel_layout;

@@ -44,6 +44,8 @@ use crate::shared::{language, ui};
 pub const TARGET_MENU: &str = "command-center-target";
 /// The same, the one of where a new session goes.
 pub const NEW_MENU: &str = "command-center-new";
+/// The same, the picker of the chosen session's profile.
+pub const PROFILE_MENU: &str = "command-center-profile";
 
 /// The lines shown at first of what a session last said, and the most letters
 /// drawn and read out, more than they hold: the rest shows when asked for.
@@ -195,6 +197,7 @@ impl Render for CommandCenter {
         self.note_keyboard(window, cx);
         self.follow_time(cx);
         self.follow_motion(window, cx);
+        self.follow_profile(window, cx);
         self.drawn = self.on_screen();
         let available = self.available(window);
         let beside = panel_beside(available.width) && !self.sessions.is_empty();
@@ -1339,6 +1342,7 @@ impl CommandCenter {
             }))
             .children(load)
             .child(self.open_button("command-center-open", key, cx))
+            .children(self.render_profile(cx))
             .when(number.is_some(), |row| {
                 let later = language::text(cx, "command_center.later");
                 row.child(
@@ -1371,6 +1375,64 @@ impl CommandCenter {
             .children(answers.map(|answers| self.settles(answers, cx)))
             .child(actions)
             .children(state.map(|state| self.settles(state, cx)))
+    }
+
+    /// The chosen session, while its own composer would offer its profile.
+    fn offers_profile(&self, cx: &App) -> Option<Entity<SessionView>> {
+        let to = self.recipient().filter(|to| to.subagent.is_none())?;
+        if self.place(&to.talk, cx) != Place::Here {
+            return None;
+        }
+        let agent = self.agent(&to.talk.key)?;
+        let session = agent.read(cx);
+        let offers = session.loaded(cx) == Loaded::Yes && session.profile_words(cx).is_some();
+        offers.then_some(agent)
+    }
+
+    /// The profile picker opens for the session `of`, or closes.
+    fn pick_profile(&mut self, of: Option<EntityId>, window: &mut Window, cx: &mut Context<Self>) {
+        self.picks_profile = of;
+        popover_open(PROFILE_MENU, of.is_some(), window, cx);
+        cx.notify();
+    }
+
+    /// The picker goes with the session it is of: the button was all that held
+    /// it.
+    fn follow_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let offered = self.offers_profile(cx).map(|agent| agent.entity_id());
+        if self.picks_profile.is_some() && self.picks_profile != offered {
+            self.pick_profile(None, window, cx);
+        }
+    }
+
+    /// The profile the chosen session uses, and its composer's picker of them.
+    fn render_profile(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let agent = self.offers_profile(cx)?;
+        let id = agent.entity_id();
+        let session = agent.read(cx);
+        let words = session.profile_words(cx)?;
+        let shows = self.picks_profile == Some(id);
+        let trigger = button(PROFILE_MENU, words.name)
+            .icon(Icon::new(IconName::Route))
+            .aria_description(words.tip.clone())
+            // Open, it would be over the picker.
+            .when(!shows, |button| button.tooltip(words.tip))
+            .max_w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .dropdown_caret(true);
+        let (opens, closes) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let open = move |window: &mut Window, cx: &mut App| {
+            let _ = opens.update(cx, |this, cx| this.pick_profile(Some(id), window, cx));
+        };
+        // The keyboard goes back by itself, unless something else took it.
+        let close = move |_: bool, window: &mut Window, cx: &mut App| {
+            let _ = closes.update(cx, |this, cx| this.pick_profile(None, window, cx));
+        };
+        let place = StyleRefinement::default().max_w_full().min_w_0();
+        let session =
+            session.profile_popover(agent.downgrade(), trigger, shows, open, Rc::new(close), cx);
+        Some(session.trigger_style(place))
     }
 
     /// The chosen `subagent` of `to`, whose session is `agent`'s: what it

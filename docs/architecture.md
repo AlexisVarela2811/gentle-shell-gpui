@@ -163,7 +163,7 @@ session/
     ├── activity.rs           # activity line and status chips (jobs, widgets, usage, helpers, limits)
     ├── slash_menu.rs         # `/` command menu and its keyboard handling
     ├── model_picker.rs       # model picker, search and keyboard handling
-    ├── profile_picker.rs     # the session's profile chip, and when its quick switch is open
+    ├── profile_picker.rs     # the session's profile chip, when its quick switch is open, and that switch for the Command center
     ├── effort.rs             # effort control (thinking level) and its slider
     ├── permissions.rs        # permission mode chip and picker
     ├── dialogs.rs            # extension dialogs and their keyboard handling
@@ -211,7 +211,7 @@ profiles/
 ├── library.rs      # the list's own state: maker, folds, focus and keyboard
 ├── draft.rs        # draft edits (model, effort, Fast) of an agent, a job or all
 ├── parked.rs       # unsaved edits kept when the screen goes without asking
-├── switch.rs       # the composer's quick switch: a ProfilesView that isn't drawn, its list and keyboard
+├── switch.rs       # the quick switch of the composer and the Command center: a ProfilesView that isn't drawn, its list and keyboard
 ├── actions.rs      # store actions and exit, name and delete flows
 ├── tests.rs        # file effect tests
 ├── view_tests.rs   # layout, keyboard and unsaved edits, drawn

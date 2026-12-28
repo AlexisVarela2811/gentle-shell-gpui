@@ -46,7 +46,7 @@ use map::Map;
 use motion::{Turn, Unfolding};
 use voice::{Destination, Dictation};
 
-pub use view::{NEW_MENU, TARGET_MENU, needs_you_text};
+pub use view::{NEW_MENU, PROFILE_MENU, TARGET_MENU, needs_you_text};
 
 /// Its key context.
 pub const CONTEXT: &str = "GentleCommandCenter";
@@ -220,6 +220,8 @@ pub struct CommandCenter {
     map_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The user had the chosen session loaded, and did nothing since but write.
     load: Option<Load>,
+    /// The session whose profile picker is open.
+    picks_profile: Option<EntityId>,
     /// The tab the user came from, by its id, and what had the keyboard there:
     /// the window goes back to them.
     pub came_from: Option<(usize, Option<WeakFocusHandle>)>,
@@ -524,6 +526,7 @@ impl CommandCenter {
             back: None,
             map_at: Rc::default(),
             load: None,
+            picks_profile: None,
         }
     }
 
@@ -969,6 +972,7 @@ impl CommandCenter {
         if std::mem::take(&mut self.shows) {
             self.leave_dictation(cx);
         }
+        self.picks_profile = None;
         self.lighting = None;
         self.traffic.unseen();
         self.read_agent(false, cx);
@@ -1436,6 +1440,10 @@ impl CommandCenter {
     /// list; off the fields they go to that option of the question, and any
     /// other letter starts a message.
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // They are the picker's, which is drawn from the panel.
+        if self.picks_profile.is_some() {
+            return;
+        }
         let keystroke = &event.keystroke;
         let modifiers = &keystroke.modifiers;
         if keystroke.key == "escape" && !modifiers.modified() {
