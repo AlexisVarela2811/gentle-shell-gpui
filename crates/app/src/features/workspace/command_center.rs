@@ -17,6 +17,18 @@ use crate::features::session::message::Message;
 /// the icon and the count leave the room to the tabs.
 pub(super) const TITLE_NAME_MIN_WIDTH: f32 = 1000.;
 
+/// That the machine whose key is `machine` isn't connected, unless it is.
+fn not_connected(machine: &str, cx: &App) -> Option<String> {
+    let mut machines = remote::get(cx).into_iter().flat_map(|it| it.machines());
+    let found = machines.find(|it| it.saved.fingerprint == machine);
+    if found.is_some_and(|it| it.state == remote::MachineState::Connected) {
+        return None;
+    }
+    let name = found.map_or(machine, |it| it.saved.name.as_str());
+    let says = language::text(cx, "workspace.machines.not_connected");
+    Some(says.replace("{}", name))
+}
+
 /// Where an entry is drawn.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Entry {
@@ -257,7 +269,10 @@ impl Workspace {
     ) {
         match event {
             CommandCenterEvent::Unsent => self.schedule_save(cx),
-            CommandCenterEvent::Workspaces => self.open_workspace_switcher(window, cx),
+            CommandCenterEvent::Workspaces => {
+                self.open_workspace_switcher(window, cx);
+                self.wait_for_pick(cx);
+            }
             CommandCenterEvent::NewSession(message, space) => {
                 let sites = self.spaces.iter().map(all_sessions::space_site);
                 let place = |id: &String| sites.clone().position(|site| site.id == *id);
@@ -308,7 +323,265 @@ impl Workspace {
         view.update(cx, |view, _| view.take_first_message())
     }
 
-    /// The explorer goes: the message that waited for its folder stays.
+    /// What is picked in the panel or the explorer that just opened is for the
+    /// Command center, until it closes ([`Self::no_folder_chosen`]).
+    fn wait_for_pick(&self, cx: &mut Context<Self>) {
+        if let Some((view, _)) = &self.command_center {
+            view.update(cx, |view, _| view.wait_for_pick());
+        }
+    }
+
+    /// Whether what was just picked is for the Command center.
+    pub(super) fn takes_pick(&self, cx: &mut Context<Self>) -> bool {
+        let view = self.command_center.as_ref();
+        view.is_some_and(|(view, _)| view.update(cx, |view, _| view.take_pick()))
+    }
+
+    /// Do what a row of the panel does without leaving the Command center,
+    /// which talks to what it opens, or to a new session there. False for what
+    /// it does as from anywhere.
+    pub(super) fn pick(
+        &mut self,
+        action: &PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match action {
+            PaletteAction::SwitchWorkspace(space) => self.pick_space(*space, window, cx),
+            PaletteAction::CreateWorkspace { name } => {
+                let root = self.active_cwd(cx);
+                let space = self.add_workspace(Some(name.clone()), root, cx);
+                self.pick_space(space, window, cx);
+            }
+            PaletteAction::OpenFolder(folder) => {
+                let space = self.workspace_at(folder.clone(), cx);
+                self.pick_space(space, window, cx);
+            }
+            PaletteAction::OpenExplorer => {
+                self.open_explorer(window, cx);
+                self.wait_for_pick(cx);
+            }
+            PaletteAction::SelectMachine(machine) => match not_connected(machine, cx) {
+                Some(why) => self.not_picked(why, cx),
+                None => self.pick_place(Some(machine.clone()), window, cx),
+            },
+            PaletteAction::OpenRemoteSession(at) => {
+                match self.session_behind(&at.machine, &at.session, window, cx) {
+                    Ok(pane) => self.pick_pane(pane, window, cx),
+                    Err(why) => self.not_picked(why, cx),
+                }
+            }
+            PaletteAction::NewRemoteSession(machine) => {
+                let why = not_connected(machine, cx).or_else(|| {
+                    let none = self.spaces.is_empty();
+                    none.then(|| language::text(cx, "command_center.not_loaded.no_workspace"))
+                });
+                if let Some(why) = why {
+                    self.not_picked(why, cx);
+                } else {
+                    self.open_remote_explorer(machine.clone(), None, window, cx);
+                    self.wait_for_pick(cx);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The same of what the explorer that the panel led to opens here.
+    pub(super) fn pick_in_explorer(
+        &mut self,
+        event: &ExplorerEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (kind, target) = match event {
+            ExplorerEvent::OpenAgent(folder) => return self.pick_folder(folder, window, cx),
+            ExplorerEvent::OpenTerminal(folder) => (PaneKind::Terminal, folder),
+            ExplorerEvent::OpenFile(path) => (PaneKind::File, path),
+            ExplorerEvent::ShowInTab(_) | ExplorerEvent::Pick(_) | ExplorerEvent::Close => return,
+        };
+        let Some(pane) = self.new_pane(kind, target.clone(), None, None, window, cx) else {
+            return;
+        };
+        if let Some(why) = self.panes[&pane].refused(cx) {
+            self.drop_pane(pane, cx);
+            self.not_picked(why, cx);
+            return;
+        }
+        let space = match kind {
+            // A file goes in the shown workspace.
+            PaneKind::File if !self.spaces.is_empty() => self.current,
+            _ => self.workspace_at(self.panes[&pane].cwd.clone(), cx),
+        };
+        self.push_tab_in(space, pane);
+        self.schedule_save(cx);
+        if kind == PaneKind::Terminal {
+            self.pick_space(space, window, cx);
+        }
+        if let Some((view, _)) = &self.command_center {
+            view.update(cx, |view, cx| {
+                view.opened_behind(SessionKey::Pane(pane), cx)
+            });
+        }
+        cx.notify();
+    }
+
+    /// "Open Gentle Shell in this folder", as the explorer does it: a
+    /// workspace that has no agent yet gets one.
+    fn pick_folder(&mut self, folder: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let root = workspaces::root_key(folder.to_path_buf());
+        let space = workspaces::find_root(self.spaces.iter().map(|s| &s.root), &root);
+        if let Some(space) = space
+            && self.agent_tabs_in(&self.spaces[space]).contains(&true)
+        {
+            self.pick_space(space, window, cx);
+            return;
+        }
+        let pane = self.new_agent_pane(folder.to_path_buf(), None, None, true, window, cx);
+        if self
+            .pane_agent(pane, cx)
+            .is_some_and(|agent| agent.read(cx).stopped())
+        {
+            self.drop_pane(pane, cx);
+            let why = language::text(cx, "command_center.not_opened.folder");
+            self.not_picked(why, cx);
+            return;
+        }
+        let space = self.workspace_at(root, cx);
+        self.push_tab_in(space, pane);
+        self.schedule_save(cx);
+        self.pick_pane(pane, window, cx);
+    }
+
+    /// Start a session in `folder` on the machine whose key is `machine`, in a
+    /// tab behind the Command center, which talks to it once it started unless
+    /// the user chose somebody else meanwhile.
+    pub(super) fn pick_folder_there(
+        &mut self,
+        machine: &str,
+        folder: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((view, _)) = &self.command_center else {
+            return;
+        };
+        let view = view.clone();
+        let answer = match remote::start_there(machine, folder, cx) {
+            Ok(answer) => answer,
+            Err(why) => {
+                // It may have dropped while the user chose the folder.
+                match not_connected(machine, cx) {
+                    Some(why) => self.not_picked(why, cx),
+                    None => {
+                        view.update(cx, |view, cx| view.not_opened_there(machine, Some(why), cx))
+                    }
+                }
+                return;
+            }
+        };
+        view.update(cx, |view, cx| view.opens_there(machine, cx));
+        let wrote_to = view.read(cx).writes_to();
+        let machine = machine.to_owned();
+        cx.spawn_in(window, async move |this, cx| {
+            let started = answer.recv().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let session = match started {
+                    Ok(Ok(session)) => session,
+                    not => {
+                        // With none the connection ended first.
+                        let why = not.ok().and_then(Result::err);
+                        view.update(cx, |view, cx| view.not_opened_there(&machine, why, cx));
+                        return;
+                    }
+                };
+                match this.session_behind(&machine, &session, window, cx) {
+                    Ok(pane) if view.read(cx).writes_to() == wrote_to => {
+                        this.pick_pane(pane, window, cx)
+                    }
+                    Ok(pane) => view.update(cx, |view, cx| {
+                        view.opened_behind(SessionKey::Pane(pane), cx)
+                    }),
+                    Err(why) => {
+                        view.update(cx, |view, cx| view.started_without_tab(&machine, &why, cx))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The pane of `session` of `machine`: the tab that has it, or a new one
+    /// behind what is shown. Else why not.
+    fn session_behind(
+        &mut self,
+        machine: &str,
+        session: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<PaneId, String> {
+        let Some(at) = all_sessions::session_ref(machine, session, cx) else {
+            return Err(language::text(cx, "command_center.closed"));
+        };
+        if let Some(pane) = self.remote_session_pane(&at.machine, &at.session, cx) {
+            return Ok(pane);
+        }
+        if let Some(why) = not_connected(&at.machine, cx) {
+            return Err(why);
+        }
+        if !self.open_relay_session_behind(at.clone(), window, cx) {
+            return Err(language::text(cx, "command_center.not_loaded.no_workspace"));
+        }
+        self.remote_session_pane(&at.machine, &at.session, cx)
+            .ok_or_else(|| language::text(cx, "command_center.not_loaded.no_tab"))
+    }
+
+    /// The Command center talks to the agent of `pane`.
+    fn pick_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_command_center(cx);
+        if let Some((view, _)) = &self.command_center {
+            view.update(cx, |view, cx| {
+                view.picked(&SessionKey::Pane(pane), window, cx)
+            });
+        }
+        self.focus_picked(window, cx);
+    }
+
+    /// A new session of the Command center goes to the workspace `space`,
+    /// which isn't shown for it.
+    fn pick_space(&mut self, space: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let site = self.spaces.get(space).map(all_sessions::space_site);
+        let site = site.filter(|_| space != self.current);
+        self.pick_place(site.map(|site| site.id), window, cx);
+    }
+
+    fn pick_place(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_command_center(cx);
+        if let Some((view, _)) = &self.command_center {
+            view.update(cx, |view, cx| view.picked_place(id, cx));
+        }
+        self.focus_picked(window, cx);
+    }
+
+    /// The keyboard goes to the message, unless the user left meanwhile.
+    fn focus_picked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.home.is_some() {
+            self.focus_active(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Nothing was opened, and `why`: the Command center says so, as it was.
+    fn not_picked(&self, why: String, cx: &mut Context<Self>) {
+        if let Some((view, _)) = &self.command_center {
+            view.update(cx, |view, cx| view.refused(why, cx));
+        }
+    }
+
+    /// The panel or the explorer goes: nothing more is picked in it, and the
+    /// message that waited for its folder stays.
     pub(super) fn no_folder_chosen(&self, cx: &mut Context<Self>) {
         if let Some((view, _)) = &self.command_center {
             view.update(cx, |view, cx| view.no_folder(cx));

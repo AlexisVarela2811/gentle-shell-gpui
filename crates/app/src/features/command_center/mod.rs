@@ -153,6 +153,9 @@ pub struct CommandCenter {
     own_words: Vec<OwnWords>,
     /// A first message, while the user chooses the folder it goes to.
     first: Option<Message>,
+    /// The panel it asked for ([`CommandCenterEvent::Workspaces`]), or the
+    /// explorer that one leads to, is open: what is picked there is for it.
+    picks: bool,
     /// The messages taken by sessions whose agent didn't say yet whether it
     /// takes them.
     on_the_way: Vec<OnTheWay>,
@@ -490,6 +493,7 @@ impl CommandCenter {
             titles: HashMap::new(),
             own_words: Vec::new(),
             first: None,
+            picks: false,
             on_the_way: Vec::new(),
             note: None,
             fading: None,
@@ -2023,8 +2027,88 @@ impl CommandCenter {
         self.first.take()
     }
 
-    /// No folder was chosen: a message that waited for one stays.
+    /// What is picked in the panel that just opened is for this screen.
+    pub fn wait_for_pick(&mut self) {
+        self.picks = true;
+    }
+
+    /// Whether what was just picked is for this screen. The next one isn't.
+    pub fn take_pick(&mut self) -> bool {
+        std::mem::take(&mut self.picks)
+    }
+
+    /// The session `key`, which has its tab, was picked: it is the one talked
+    /// to, as if its tab showed. What is written stays, and the keyboard is to
+    /// go after it ([`Self::take_keyboard`]).
+    pub fn picked(&mut self, key: &SessionKey, window: &mut Window, cx: &mut Context<Self>) {
+        let talk = self.talk(key, cx);
+        let subagent = None;
+        self.set_chosen(Some(Recipient { talk, subagent }), cx);
+        self.had_keyboard = None;
+        self.load_opened(window, cx);
+    }
+
+    /// The same of where a new session goes, by its [`Site`]'s id; with none,
+    /// the workspace shown.
+    pub fn picked_place(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        self.set_chosen(None, cx);
+        self.new_in = id;
+        self.had_keyboard = None;
+    }
+
+    /// Who gets what is written, to tell whether the user chose another: a
+    /// conversation or one of its subagents, or a new session in a place.
+    pub fn writes_to(&self) -> impl PartialEq + use<> {
+        let to = self.recipient();
+        let to = to.map(|to| (to.talk, to.subagent.map(|subagent| subagent.id)));
+        (to, self.new_in.clone())
+    }
+
+    /// What was picked opened behind this screen, in the tab of `key`.
+    pub fn opened_behind(&mut self, key: SessionKey, cx: &mut Context<Self>) {
+        let says = language::text(cx, "command_center.opened_behind");
+        self.fading = None;
+        self.note = Some(Note {
+            open: Some(key),
+            ..Note::said(says)
+        });
+        cx.notify();
+    }
+
+    /// `machine` starts a session that was picked.
+    pub fn opens_there(&mut self, machine: &str, cx: &mut Context<Self>) {
+        let says = language::text(cx, "command_center.opening_on");
+        self.fading = None;
+        self.note = Some(Note::said(says.replace("{}", self.name_there(machine))));
+        cx.notify();
+    }
+
+    /// `machine` started no session, and `why`: it isn't known when its
+    /// connection ended first. Nothing was to be sent to it.
+    pub fn not_opened_there(&mut self, machine: &str, why: Option<String>, cx: &mut Context<Self>) {
+        let says = match &why {
+            Some(_) => "command_center.not_opened.there",
+            None => "command_center.not_opened.unknown",
+        };
+        let says = language::text(cx, says)
+            .replacen("{machine}", self.name_there(machine), 1)
+            .replacen("{why}", &why.unwrap_or_default(), 1);
+        self.refused(says, cx);
+    }
+
+    /// `machine` started a session that was picked, whose tab couldn't open
+    /// here, and `why`.
+    pub fn started_without_tab(&mut self, machine: &str, why: &str, cx: &mut Context<Self>) {
+        let says = language::text(cx, "command_center.not_opened.started")
+            .replacen("{machine}", self.name_there(machine), 1)
+            .replacen("{why}", why, 1);
+        self.refused(says, cx);
+    }
+
+    /// The panel closed: nothing was picked in it, and a message that waited
+    /// for a folder stays.
     pub fn no_folder(&mut self, cx: &mut Context<Self>) {
+        self.picks = false;
         if self.first.take().is_some() {
             let why = language::text(cx, "command_center.refused.no_folder");
             self.note = Some(Note::refused(why));

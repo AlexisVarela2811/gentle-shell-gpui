@@ -15,6 +15,7 @@ mod motion;
 mod new_session;
 mod one_input;
 mod pages;
+mod picked;
 mod profile;
 mod question;
 mod refused;

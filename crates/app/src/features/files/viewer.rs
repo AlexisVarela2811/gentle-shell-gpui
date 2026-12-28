@@ -299,6 +299,20 @@ impl FileView {
         this
     }
 
+    /// Why it shows none of its file, as its notice says it; `None` while it
+    /// shows it, reads it or offers to load it anyway.
+    pub fn refused(&self) -> Option<String> {
+        match &self.body {
+            Body::Notice {
+                title,
+                detail,
+                load_anyway: false,
+                ..
+            } => Some(format!("{title}: {detail}")),
+            _ => None,
+        }
+    }
+
     /// Another machine's file read there off the UI thread, then shown.
     fn load_there(&mut self, asked: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.remote.as_ref().map(|remote| remote.root.clone()) else {

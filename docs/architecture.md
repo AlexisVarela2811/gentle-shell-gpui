@@ -191,7 +191,7 @@ workspace/
 ├── close_session.rs # "Close session" of the Command center: one session, with or without a tab, asking first when it isn't quiet
 ├── closed.rs       # reopening closed panes and tabs where they were
 ├── spaces.rs       # named workspaces
-├── command_center.rs # when the Command center shows in place of the tab, its entry in the navigators, what leaves it, the sessions its screen lists, and the ones a message starts or opens behind it (the screen itself: `features/command_center/`)
+├── command_center.rs # when the Command center shows in place of the tab, its entry in the navigators, what leaves it, the sessions its screen lists, and the ones that a message, or a pick in the panel it opened, starts or opens behind it (the screen itself: `features/command_center/`)
 ├── all_sessions.rs # every session the app knows, each once (tabs built or not, and what the servers list without a tab), and opening one by its key
 ├── menu.rs         # right-click menus (workspace, tab, empty area) and inline workspace rename
 ├── tabs.rs         # tabs and renaming
