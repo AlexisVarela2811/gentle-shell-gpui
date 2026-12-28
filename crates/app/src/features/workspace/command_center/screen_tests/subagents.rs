@@ -312,7 +312,7 @@ fn a_long_list_of_subagents_shows_five(cx: &mut TestAppContext) {
     assert_eq!(home.listed_agents(), few);
     // By the keys, which stay on the button.
     home.click("command-center-message");
-    home.keys("tab tab tab tab tab tab tab tab tab tab tab tab tab tab enter");
+    home.keys("tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab enter");
     home.redraw();
     assert_eq!(home.listed_agents().len(), 12);
     home.keys("space");
@@ -360,8 +360,8 @@ fn a_row_of_the_list_shows_its_subagent(cx: &mut TestAppContext) {
             }
             Some(press) => {
                 // From the field: its menu, Attach, Send, a new session, the search, the
-                // map, then the panel's way back and Open session.
-                home.keys("tab tab tab tab tab tab tab tab tab");
+                // map, then the panel's way back, Open session and Close session.
+                home.keys("tab tab tab tab tab tab tab tab tab tab");
                 home.redraw();
                 let screen = home.bounds("command-center");
                 let row = home.bounds("command-center-subagent-0");

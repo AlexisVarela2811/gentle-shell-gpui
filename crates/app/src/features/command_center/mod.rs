@@ -71,6 +71,8 @@ pub enum CommandCenterEvent {
     NewSession(Message, Option<String>),
     /// Show a session in its tab.
     Open(SessionKey),
+    /// Close a session, once the user agrees when it isn't quiet.
+    Close(SessionKey),
     /// Show a session in its tab, with its Agents window on that subagent.
     OpenAgents(SessionKey, String),
     /// Give a session with no tab open its own, behind this screen, and this
@@ -221,6 +223,9 @@ pub struct CommandCenter {
     /// The tab the user came from, by its id, and what had the keyboard there:
     /// the window goes back to them.
     pub came_from: Option<(usize, Option<WeakFocusHandle>)>,
+    /// The tabs not built yet that have more than one pane, by their id: none
+    /// of their sessions can close alone.
+    pub shared_tabs: HashSet<usize>,
 }
 
 /// A conversation to write to: the one the session `key` showed when it was
@@ -504,6 +509,7 @@ impl CommandCenter {
             panel_scroll: ScrollHandle::new(),
             beside: None,
             came_from: None,
+            shared_tabs: HashSet::new(),
             had_keyboard: None,
             press: None,
             drawn: (None, None, None),

@@ -188,6 +188,7 @@ workspace/mod.rs     # Workspace, types (Pane, Tab, Space, Overlay) and public A
 workspace/
 ├── layout.rs       # pane split calculations, tiling direction, drop zones
 ├── panes.rs        # create, split, focus and close panes
+├── close_session.rs # "Close session" of the Command center: one session, with or without a tab, asking first when it isn't quiet
 ├── closed.rs       # reopening closed panes and tabs where they were
 ├── spaces.rs       # named workspaces
 ├── command_center.rs # when the Command center shows in place of the tab, its entry in the navigators, what leaves it, the sessions its screen lists, and the ones a message starts or opens behind it (the screen itself: `features/command_center/`)

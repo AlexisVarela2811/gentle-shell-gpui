@@ -389,7 +389,7 @@ impl Workspace {
 
 /// The key of the sessions of `machine`: this computer has one, by whichever
 /// of its addresses it is reached.
-fn machine_key(machine: &remote::Machine) -> &str {
+pub(super) fn machine_key(machine: &remote::Machine) -> &str {
     if machine.is_this_computer() {
         THIS_MACHINE
     } else {
@@ -399,7 +399,7 @@ fn machine_key(machine: &remote::Machine) -> &str {
 
 /// The machine that lists the sessions of the one whose key is `machine`:
 /// this computer's have one list, by whichever of its addresses.
-fn lists<'a>(machine: &str, cx: &'a App) -> Option<&'a remote::Machine> {
+pub(super) fn lists<'a>(machine: &str, cx: &'a App) -> Option<&'a remote::Machine> {
     let mut machines = remote::get(cx)?.machines().iter();
     let machine = machines.find(|m| m.saved.fingerprint == machine)?;
     if machine.is_this_computer() {

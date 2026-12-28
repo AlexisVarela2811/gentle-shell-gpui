@@ -278,6 +278,7 @@ impl Workspace {
                 }
             }
             CommandCenterEvent::Open(key) => self.open_by_key(key, window, cx),
+            CommandCenterEvent::Close(key) => self.close_session(key, window, cx),
             CommandCenterEvent::OpenAgents(key, id) => {
                 // The window shows over its tab only.
                 self.open_by_key(key, window, cx);
@@ -500,6 +501,8 @@ impl Workspace {
             TabState::Unbuilt(saved) => Some((tab.id, saved.layout.leaves())),
             TabState::Built { .. } => None,
         });
+        let shared_tabs = unbuilt.clone().filter(|(_, panes)| panes.len() > 1);
+        let shared_tabs = shared_tabs.map(|(tab, _)| tab).collect();
         let served = unbuilt.flat_map(|(tab, panes)| {
             let panes = panes.into_iter().enumerate();
             panes.filter_map(move |(leaf, pane)| {
@@ -560,6 +563,7 @@ impl Workspace {
                     view.rekey(&by(name), by(&machine), cx);
                 }
             }
+            view.shared_tabs = shared_tabs;
             let spaces = (spaces, self.current);
             view.sync(sessions, agents, served, spaces, others, cx)
         });

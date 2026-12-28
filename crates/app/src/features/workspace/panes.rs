@@ -1933,7 +1933,7 @@ impl Workspace {
         }
     }
 
-    fn close_panes_now_in_tab(
+    pub(super) fn close_panes_now_in_tab(
         &mut self,
         space: usize,
         index: usize,
@@ -2108,6 +2108,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let tab = self.spaces.get(space).and_then(|s| s.tabs.get(index));
+        let Some(saved) = tab.and_then(|t| t.state.unbuilt()).cloned() else {
+            return;
+        };
+        close_unbuilt_agents(&saved, cx);
+        self.remove_unbuilt_tab(space, index, cx);
+        self.finish_tab_close(space, index, window, cx);
+    }
+
+    /// Take tab `index`, not built yet, out of workspace `space`, to come back
+    /// with [`Self::reopen_closed`]. Its agents were told already.
+    pub(super) fn remove_unbuilt_tab(&mut self, space: usize, index: usize, cx: &App) {
         let (saved, tab_id, pinned) = {
             let tab = self.spaces.get(space).and_then(|s| s.tabs.get(index));
             let saved = tab.and_then(|t| t.state.unbuilt()).cloned();
@@ -2116,7 +2128,6 @@ impl Workspace {
             (saved, id, pinned)
         };
         let Some(saved) = saved else { return };
-        close_unbuilt_agents(&saved, cx);
         let title = saved
             .layout
             .leaves()
@@ -2128,13 +2139,9 @@ impl Workspace {
             .map(|pane| super::sidebars::saved_title(pane, cx))
             .unwrap_or_default();
         if let Some(closed) = closed::Closed::unbuilt(space, tab_id, index, pinned, saved, title) {
-            if self.closed.len() == closed::KEEP {
-                self.closed.remove(0);
-            }
-            self.closed.push(closed);
+            self.keep_closed(closed);
         }
         self.spaces[space].tabs.remove(index);
-        self.finish_tab_close(space, index, window, cx);
     }
 
     pub(super) fn close_tab_now(
@@ -2156,16 +2163,37 @@ impl Workspace {
         if index >= self.spaces[space].tabs.len() {
             return;
         }
+        self.remove_built_tab(space, index, cx);
+        self.finish_tab_close(space, index, window, cx);
+    }
+
+    /// Take tab `index` out of workspace `space` with its panes, to come back
+    /// with [`Self::reopen_closed`].
+    pub(super) fn remove_built_tab(&mut self, space: usize, index: usize, cx: &mut App) {
         let leaves = self.spaces[space].tabs[index].leaves();
         self.remember_close(space, index, &leaves, cx);
         let tab = self.spaces[space].tabs.remove(index);
         for pane in tab.leaves() {
             self.drop_pane(pane, cx);
         }
-        self.finish_tab_close(space, index, window, cx);
     }
 
     fn finish_tab_close(
+        &mut self,
+        space: usize,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab_closed(space, index, window, cx);
+        if self.spaces[space].tabs.is_empty() {
+            self.after_last_tab(space, window, cx, |_, _, _, _| {});
+        }
+    }
+
+    /// Tab `index` of workspace `space` was taken out: show what comes next
+    /// and say so. A workspace left empty stays.
+    pub(super) fn tab_closed(
         &mut self,
         space: usize,
         index: usize,
@@ -2187,9 +2215,6 @@ impl Workspace {
             }
             self.schedule_save(cx);
             cx.notify();
-            if self.spaces[space].tabs.is_empty() {
-                self.after_last_tab(space, window, cx, |_, _, _, _| {});
-            }
         }
     }
 

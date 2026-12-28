@@ -53,6 +53,7 @@ mod actions;
 mod all_sessions;
 mod badge;
 mod browser_pane;
+mod close_session;
 mod closed;
 mod command_center;
 mod commands;
