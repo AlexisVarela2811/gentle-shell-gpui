@@ -37,6 +37,8 @@ const UNAVAILABLE = {
 };
 
 class Engine {
+  /** The profile it was told, as JSON. */
+  profile = 'null';
   #waiting = new Map();
   #next = 0;
   #stderr = '';
@@ -227,28 +229,23 @@ export default function runAgent(pi) {
     return started;
   }
 
-  /** The roles this session's profile gives a model, as Gentle Shell keeps it:
-   * the one chosen here, else the one it started with. None when it isn't
-   * there: then the engine reads the files. */
+  /** This session's profile, as Gentle Shell keeps it: the one chosen here, else
+   * the one it started with. None when it isn't there: then the engine reads the
+   * files. */
   function profile() {
     const id = session.sessionManager.getSessionId();
     const bound = globalThis[Symbol.for('gentle-pi:session-profile-bindings')]?.get(id);
-    if (bound?.origin === 'user') return bound.modelProfiles;
-    if (process.env.GENTLE_PI_PROFILE_FOLLOW === '1') return undefined;
-    return (bound ?? globalThis[Symbol.for('gentle-pi:session-profile-freeze')]?.frozen?.get(id)?.profile)?.modelProfiles;
+    const follows = process.env.GENTLE_PI_PROFILE_FOLLOW === '1';
+    const own = bound?.origin === 'user' ? bound
+      : follows ? undefined : bound ?? globalThis[Symbol.for('gentle-pi:session-profile-freeze')]?.frozen?.get(id)?.profile;
+    return JSON.stringify(own?.modelProfiles ? { name: own.name, agents: own.modelProfiles } : null);
   }
 
-  function split(model) {
-    const at = typeof model === 'string' ? model.indexOf('/') : -1;
-    return at > 0 ? { provider: model.slice(0, at), model: model.slice(at + 1) } : undefined;
-  }
-
-  /** Who runs `role`, and with which model. */
-  function runs(role) {
+  function tellProfile() {
     const own = profile();
-    if (!own) return roles.get(role);
-    const entry = Object.hasOwn(own, role) ? own[role] : undefined;
-    return split(typeof entry === 'string' ? entry : entry?.model);
+    if (engine.profile === own) return;
+    engine.profile = own;
+    engine.command({ type: 'set_profile', profile: JSON.parse(own) });
   }
 
   const register = ({ name, description, inputSchema }) => pi.registerTool({
@@ -258,13 +255,11 @@ export default function runAgent(pi) {
     parameters: inputSchema,
     async execute(_id, args, signal, onUpdate, context) {
       const asked = running();
-      let given = args;
       if (name === 'run_agent') {
         await tellMode();
-        // The engine reads the profile's files; this session can have another.
-        if (!args.provider && !args.model) given = { ...args, ...(profile() && runs(args.role)) };
+        if (engine) tellProfile();
       }
-      const result = await asked.request('tools/call', { name, arguments: given }, {
+      const result = await asked.request('tools/call', { name, arguments: args }, {
         signal,
         progress: (text) => onUpdate?.({ content: [{ type: 'text', text }], details: {} }),
         // The user stopped the turn, or only this call isn't waited for.
@@ -280,7 +275,9 @@ export default function runAgent(pi) {
   async function offer() {
     let tools;
     try {
-      ({ tools } = await running().request('tools/list', {}, { signal: AbortSignal.timeout(LIST_MS) }));
+      const asked = running();
+      tellProfile();
+      ({ tools } = await asked.request('tools/list', {}, { signal: AbortSignal.timeout(LIST_MS) }));
       roles = new Map([...tools[0].description.matchAll(RUNS)].map(([, role, provider, model]) => [role, { provider, model }]));
     } catch {
       if (listed) return;
@@ -304,12 +301,14 @@ export default function runAgent(pi) {
   });
   pi.on('model_select', ({ model }) => tellModel(model));
   // Gentle Shell would look for a provider it doesn't have.
-  pi.on('tool_call', ({ toolName, input }) => {
+  pi.on('tool_call', async ({ toolName, input }) => {
     if (toolName !== 'subagent_run') return;
-    const by = runs(input.agent);
+    // Another profile was chosen since the engine said who runs each role.
+    if (engine && engine.profile !== profile()) await offer();
+    const by = roles.get(input.agent);
     if (!OTHERS.includes(by?.provider)) return;
     const model = by.model ? ` and model ${JSON.stringify(by.model)}` : '';
-    return { block: true, reason: `The user's profile gives ${JSON.stringify(input.agent)} to ${by.provider}, which subagent_run can't start. Call run_agent instead, with role ${JSON.stringify(input.agent)}, provider ${JSON.stringify(by.provider)}${model}, and a task that says everything it needs.` };
+    return { block: true, reason: `${JSON.stringify(input.agent)} runs in ${by.provider}, which subagent_run can't start. Call run_agent instead, with role ${JSON.stringify(input.agent)}, provider ${JSON.stringify(by.provider)}${model}, and a task that says everything it needs.` };
   });
   // Also the questions of agents nobody waits for: the app closes them all.
   pi.on('agent_settled', ({ aborted }) => { if (aborted) engine?.command({ type: 'abort' }); });

@@ -289,33 +289,41 @@ test('subagent_run is refused only for a role of the user\'s own Claude or Antig
   const pi = await session(t);
   await pi.tell('before_agent_start');
   const run = (agent, toolName = 'subagent_run') => pi.tell('tool_call', { toolName, input: { agent } });
-  const refused = run('reviewer');
+  const refused = await run('reviewer');
   assert.equal(refused.block, true);
   assert.match(refused.reason, /run_agent instead, with role "reviewer", provider "claude-code" and model "opus"/);
   for (const [agent, tool] of [['fast'], ['writer'], ['nobody'], [undefined], ['reviewer', 'subagent_continue']])
-    assert.equal(run(agent, tool), undefined, `${agent}`);
+    assert.equal(await run(agent, tool), undefined, `${agent}`);
 });
 
-test('the profile of this session counts before the files', alone, async (t) => {
+test('the engine is told the profile of this session, and says who runs each role', alone, async (t) => {
   const pi = await session(t);
   await pi.tell('before_agent_start');
   const [bindings, freeze] = ['gentle-pi:session-profile-bindings', 'gentle-pi:session-profile-freeze'].map(Symbol.for);
   t.after(() => { delete globalThis[bindings]; delete globalThis[freeze]; });
-  const run = (agent) => pi.tell('tool_call', { toolName: 'subagent_run', input: { agent } })?.reason.match(/provider "(.+?)"/)?.[1];
-  const given = async (args) => {
-    await pi.call('run_agent', { task: 'x', ...args });
-    const { role, provider, model } = pi.seen().at(-1).params.arguments;
-    return [role, provider, model];
-  };
-  assert.deepEqual(await given({ role: 'reviewer' }), ['reviewer', undefined, undefined]);
-  globalThis[freeze] = { frozen: new Map([['here', { profile: { modelProfiles: { writer: { model: 'antigravity/gemini-3', thinking: 'high' }, reviewer: 'openai/a/b' } } }]]) };
-  assert.deepEqual([run('writer'), run('reviewer'), run('fast')], ['antigravity', undefined, undefined]);
-  assert.deepEqual(await given({ role: 'reviewer' }), ['reviewer', 'openai', 'a/b']);
-  globalThis[bindings] = new Map([['here', { origin: 'user', modelProfiles: { fast: { model: 'claude-code/haiku' } } }]]);
-  assert.deepEqual([run('writer'), run('fast')], [undefined, 'claude-code']);
-  assert.deepEqual(await given({ role: 'fast' }), ['fast', 'claude-code', 'haiku']);
-  assert.deepEqual(await given({ role: 'fast', model: 'mine' }), ['fast', undefined, 'mine']);
-  assert.deepEqual(await given({ role: 'writer' }), ['writer', undefined, undefined]);
+  const told = () => pi.seen().filter(({ type }) => type === 'set_profile').map(({ profile }) => profile);
+  const blocked = async (agent) => (await pi.tell('tool_call', { toolName: 'subagent_run', input: { agent } }))?.block;
+  assert.deepEqual(told(), []); // it reads the files
+  assert.equal(await blocked('reviewer'), true);
+
+  const started = { writer: { model: 'antigravity/gemini-3', thinking: 'high' } };
+  globalThis[freeze] = { frozen: new Map([['here', { profile: { name: 'a', modelProfiles: started } }]]) };
+  // What the engine says with it, whatever this side would guess from it.
+  writeFileSync(join(pi.work, 'by'), 'openai/a');
+  assert.equal(await blocked('reviewer'), undefined);
+  assert.deepEqual(told(), [{ name: 'a', agents: started }]);
+
+  const chosen = { fast: 'claude-code/haiku' };
+  globalThis[bindings] = new Map([['here', { origin: 'user', name: 'b', modelProfiles: chosen }]]);
+  await pi.call('run_agent', { role: 'fast', task: 'x' });
+  await pi.call('run_agent', { role: 'fast', task: 'x' });
+  assert.deepEqual(told(), [{ name: 'a', agents: started }, { name: 'b', agents: chosen }]);
+  assert.deepEqual(pi.seen().at(-1).params.arguments, { role: 'fast', task: 'x' });
+
+  delete globalThis[bindings];
+  delete globalThis[freeze];
+  await pi.tell('before_agent_start');
+  assert.equal(told().at(-1), null);
 });
 
 // ── The real Gentle Shell ─────────────────────────────────────────────────
@@ -458,6 +466,8 @@ test('with the real engine a role of Claude answers in Gentle Shell', { ...real,
   const pi = await shell(t, { program: ENGINE, before: ({ dir, work }) => {
     // It asks git which profile the project has.
     execFileSync('git', ['init', '-q', work]);
+    // Only its own definition says who runs this one.
+    writeFileSync(join(dir, 'home', 'agent', 'agents', 'own.md'), '---\nname: own\ndescription: Reads.\ntools: read\nmodel: claude-code/haiku\n---\nYou read.');
     mkdirSync(join(dir, 'bin'));
     const claude = join(dir, 'bin', 'claude');
     writeFileSync(claude, `#!${process.execPath}
@@ -488,4 +498,7 @@ process.stdin.on('end', () => process.exit(0));
   assert.match(result.content[0].text, /^Agent agent-\w+ \(reviewer\) finished\.\n\nIt looks good\.$/);
   const last = pi.seen.filter(({ widgetKey }) => widgetKey === 'gentle-run-agents').at(-1);
   assert.equal(JSON.parse(last.widgetLines[1]).data.agents[0].status, 'completed');
+  await pi.settled();
+  const refused = await pi.run('subagent_run', { agent: 'own', task: 'x' });
+  assert.match(refused.result.content[0].text, /run_agent instead, with role "own", provider "claude-code" and model "haiku"/);
 });
