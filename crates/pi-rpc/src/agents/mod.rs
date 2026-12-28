@@ -48,8 +48,10 @@ struct Spec {
     program: &'static str,
     install: &'static str,
     /// Whether a folder has settings of its own that this agent would load.
-    /// None for an agent that can't be started without them.
-    has_project_settings: Option<fn(&Path) -> bool>,
+    has_project_settings: fn(&Path) -> bool,
+    /// It can start without them. One that can't doesn't start in a folder
+    /// that has them and isn't trusted.
+    leaves_settings_out: bool,
     new: fn(Options) -> Box<dyn Agent>,
 }
 

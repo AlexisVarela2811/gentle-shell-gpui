@@ -163,6 +163,8 @@ pub struct Folder {
     pub base: Vec<String>,
     /// The folder of the project, where it starts.
     pub work: PathBuf,
+    /// The user's home, when it isn't the real one.
+    pub home: Option<PathBuf>,
 }
 
 impl Folder {
@@ -179,6 +181,7 @@ impl Folder {
             dir,
             agent,
             base: Vec::new(),
+            home: None,
         };
         let stand_in = folder.program();
         let program = std::env::current_exe().unwrap();
@@ -290,6 +293,8 @@ impl Translator {
             .env("GS_ARGS", args)
             .env("CLAUDE_AGENT_SDK_VERSION", "1.0")
             .envs(folder.env())
+            .envs(folder.home.iter().map(|home| ("HOME", home)))
+            .envs(folder.home.iter().map(|home| ("USERPROFILE", home)))
             .current_dir(&folder.work)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -2,6 +2,7 @@
 //! JSON-RPC in lines). Its login is its own: it is never read here, and when
 //! there is none we say what to run.
 
+mod project;
 mod tools;
 
 use std::collections::{HashMap, VecDeque};
@@ -26,9 +27,8 @@ pub(super) const SPEC: Spec = Spec {
     provider: "antigravity",
     program: "agy",
     install: "install Antigravity first",
-    // It has them (`.agents` and `.agent`: hooks, MCP servers, plugins), and
-    // runs them without asking. 1.5.17 has no option to leave them out.
-    has_project_settings: None,
+    has_project_settings: project::has_settings,
+    leaves_settings_out: false,
     new: |options| Box::new(Agy::new(options)),
 };
 

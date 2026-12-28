@@ -1,6 +1,7 @@
 //! Antigravity, through a stand-in that speaks ACP as `agy acp` 1.5.17 does.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -91,12 +92,12 @@ fn used(used: u64) -> Value {
     update(json!({"sessionUpdate": "usage_update", "used": used, "size": 1000}))
 }
 
-fn want_prompt(name: &str) -> Value {
+pub fn want_prompt(name: &str) -> Value {
     json!({"want": {"method": "session/prompt"}, "as": name})
 }
 
 /// Ends the turn of the prompt wanted as `name`.
-fn done(name: &str, reason: &str) -> Value {
+pub fn done(name: &str, reason: &str) -> Value {
     json!({"say": {"jsonrpc": "2.0", "id": format!("${name}/id"),
         "result": {"stopReason": reason, "usage": {"inputTokens": 10, "outputTokens": 5,
             "cachedReadTokens": 70, "cachedWriteTokens": 0, "totalTokens": 85}}}})
@@ -150,7 +151,7 @@ fn allow_or_deny() -> Value {
 }
 
 /// A turn that answers one prompt with `answer`.
-fn answers(answer: &str) -> Vec<Value> {
+pub fn answers(answer: &str) -> Vec<Value> {
     vec![
         want_prompt("p"),
         said(answer),
@@ -160,7 +161,7 @@ fn answers(answer: &str) -> Vec<Value> {
 }
 
 /// A stand-in agy with a harness's gemini folder.
-fn with_agy() -> Folder {
+pub fn with_agy() -> Folder {
     let mut folder = Folder::of("agy");
     let gemini = folder.dir.join("gemini");
     let plugin = gemini.join("config").join("plugins").join("engram-plugin");
@@ -183,7 +184,7 @@ impl Folder {
     }
 
     /// The text of each prompt agy was sent.
-    fn prompts(&self) -> Vec<String> {
+    pub fn prompts(&self) -> Vec<String> {
         let prompts = self.sent("session/prompt").into_iter();
         let text = |p: Value| p["prompt"][0]["text"].as_str().unwrap().to_string();
         prompts.map(text).collect()
@@ -798,6 +799,9 @@ fn stopping_settles_before_it_answers() {
         done("p", "cancelled"),
         // What was still on its way belongs to no turn.
         said(" two"),
+        // Once this is answered, that has been read.
+        json!({"say": {"jsonrpc": "2.0", "id": "late", "method": "fs/read_text_file", "params": {"path": "/x"}}}),
+        json!({"want": {"id": "late"}}),
     ];
     steps.extend(answers("Still here"));
     folder.script(1, &steps);
@@ -808,6 +812,11 @@ fn stopping_settles_before_it_answers() {
     let last = pi.seen.last().unwrap();
     assert_eq!(last, &json!({"type": "agent_settled", "aborted": true}));
     assert_eq!(pi.messages("assistant")[0]["stopReason"], "aborted");
+    let deadline = Instant::now() + WAIT;
+    while !folder.received().iter().any(|line| line["id"] == "late") {
+        assert!(Instant::now() < deadline, "the late text wasn't read");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     pi.prompt("there?");
     assert_eq!(pi.settled()["aborted"], false);
     assert_eq!(

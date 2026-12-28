@@ -684,7 +684,22 @@ impl Pi {
         self.steering.iter().any(|queued| queued.sent)
     }
 
-    fn take_queued(&mut self) -> Option<Message> {
+    /// Puts back `message`, the one taken from the queue last, as it can't go
+    /// yet. The run it would have gone on with ends.
+    pub fn keep_queued(&mut self, message: Message) {
+        self.steering.push_front(Queued {
+            message,
+            sent: false,
+        });
+        if self.running {
+            self.settle(false);
+        }
+        // Last: a run that ends clears the queue shown.
+        self.queue_changed();
+    }
+
+    /// The message that goes next, out of the queue.
+    pub fn take_queued(&mut self) -> Option<Message> {
         if self.agent_has_queued() {
             return None;
         }
@@ -854,6 +869,11 @@ impl Pi {
             None => Answer::Cancelled,
         };
         self.dialogs.remove(id).then(|| (id.into(), answer))
+    }
+
+    /// The dialog `id` still waits for its answer: a stop closes them all.
+    pub fn asks(&self, id: &str) -> bool {
+        self.dialogs.contains(id)
     }
 
     /// The dialog `id` needs no answer any more.

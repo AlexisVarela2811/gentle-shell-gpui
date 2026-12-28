@@ -26,7 +26,8 @@ pub(super) const SPEC: Spec = Spec {
     provider: "anthropic",
     program: "claude",
     install: "install Claude Code first",
-    has_project_settings: Some(project::has_settings),
+    has_project_settings: project::has_settings,
+    leaves_settings_out: true,
     new: |options| Box::new(Claude::new(options)),
 };
 

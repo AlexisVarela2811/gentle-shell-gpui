@@ -17,9 +17,12 @@ use crate::remote::write_private;
 const ANSWERS: &str = "trusted-folders.json";
 const TRUST: &str = "Trust";
 const DO_NOT_TRUST: &str = "Don't trust";
+/// The same, for an agent that can't start without the settings.
+const OPEN: &str = "Trust and open";
+const DO_NOT_OPEN: &str = "Don't open";
 
 pub(super) enum Trust {
-    /// The project's settings load, or there is no way to leave them out.
+    /// The project's settings load.
     Load,
     /// They don't, with what to tell the user when there were any.
     LeaveOut(Option<String>),
@@ -29,12 +32,11 @@ pub(super) enum Trust {
 
 /// Whether the settings of the project in `cwd` load in the agent of `spec`.
 pub(super) fn decide(spec: &Spec, cwd: &Path, sessions: &Path) -> Trust {
-    let Some(has_settings) = spec.has_project_settings else {
-        return Trust::Load;
-    };
     match known(cwd, &sessions.with_file_name(ANSWERS)) {
         Ok(Some(true)) => Trust::Load,
-        _ if !has_settings(cwd) => Trust::LeaveOut(None),
+        _ if !(spec.has_project_settings)(cwd) => Trust::LeaveOut(None),
+        // Without a yes it can't open at all, so a no is never the last word.
+        _ if !spec.leaves_settings_out => Trust::Ask,
         Ok(Some(false)) => Trust::LeaveOut(Some(left_out(spec))),
         Ok(None) => Trust::Ask,
         Err(error) => Trust::LeaveOut(Some(format!("{} {error:#}", left_out(spec)))),
@@ -46,23 +48,46 @@ pub(super) fn left_out(spec: &Spec) -> String {
     format!("This project's own {name} settings were left out: the folder isn't trusted.")
 }
 
+/// Why an agent that can't leave the settings out didn't start.
+pub(super) fn not_opened(spec: &Spec) -> String {
+    let name = spec.name;
+    format!(
+        "{name} wasn't opened: this folder isn't trusted, and {name} can't leave its settings out."
+    )
+}
+
+/// Why a message didn't go to an agent that was open already.
+pub(super) fn not_sent(spec: &Spec) -> String {
+    let name = spec.name;
+    format!(
+        "Nothing was sent to {name}: this folder now has its own {name} settings, which can run \
+         commands on this computer, and it isn't trusted."
+    )
+}
+
 pub(super) fn question(spec: &Spec, cwd: &Path) -> Dialog {
+    let name = spec.name;
+    let mut title = format!(
+        "Trust this folder? It has its own {name} settings, which can run commands on this \
+         computer."
+    );
+    let mut options = [TRUST, DO_NOT_TRUST];
+    if !spec.leaves_settings_out {
+        title +=
+            &format!(" {name} can't leave them out, so it only opens if you trust the folder.");
+        options = [OPEN, DO_NOT_OPEN];
+    }
     Dialog::Select {
-        title: format!(
-            "Trust this folder? It has its own {} settings, which can run commands on this \
-             computer.\n{}",
-            spec.name,
-            cwd.display()
-        ),
-        options: vec![TRUST.into(), DO_NOT_TRUST.into()],
+        title: format!("{title}\n{}", cwd.display()),
+        options: options.map(String::from).into(),
     }
 }
 
 /// What the user said; none when they dismissed the question.
 pub(super) fn answer(answer: &Answer) -> Option<bool> {
     match answer {
-        Answer::Value(value) if value == TRUST => Some(true),
-        Answer::Value(value) if value == DO_NOT_TRUST => Some(false),
+        Answer::Value(value) if value == TRUST || value == OPEN => Some(true),
+        Answer::Value(value) if value == DO_NOT_TRUST || value == DO_NOT_OPEN => Some(false),
         _ => None,
     }
 }

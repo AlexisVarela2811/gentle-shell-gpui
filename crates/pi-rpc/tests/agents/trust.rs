@@ -1,9 +1,11 @@
-//! A project's own Claude settings load only in a folder the user trusts.
+//! A project's own settings load only in a folder the user trusts. Claude
+//! starts without them otherwise; Antigravity can't, so it doesn't start.
 
 use std::path::Path;
 
 use serde_json::{Value, json};
 
+use crate::agy::{answers, want_prompt, with_agy};
 use crate::stand_in::*;
 
 const TRUST: &str = "Trust";
@@ -376,4 +378,510 @@ fn answers_given_at_once_are_all_kept() {
         pi.until(json!({"method": "notify"}));
     }
     assert_eq!(folder.remembered(), Some(Value::Object(expected)));
+}
+
+#[test]
+fn the_users_own_folder_is_no_projects() {
+    let mut folder = Folder::of("claude");
+    let home = folder.dir.join("home");
+    folder.home = Some(home.clone());
+    folder.work = home.join("work");
+    std::fs::create_dir_all(&folder.work).unwrap();
+    put(&home.join(".claude").join("agents").join("a.md"));
+    put(&home.join(".git").join("HEAD"));
+    assert_eq!(outcome(&folder), (false, false));
+
+    let mut folder = with_agy();
+    let home = folder.dir.join("home");
+    folder.home = Some(home.clone());
+    folder.work = home.join("work");
+    std::fs::create_dir_all(&folder.work).unwrap();
+    put(&home.join(".agents").join("hooks.json"));
+    put(&home.join(".git").join("HEAD"));
+    assert!(!agy_asks(&folder));
+}
+
+// ── Antigravity ───────────────────────────────────────────────────────────
+
+const OPEN: &str = "Trust and open";
+const DO_NOT_OPEN: &str = "Don't open";
+const NOT_OPENED: &str = "agent-rpc: Antigravity wasn't opened: this folder isn't trusted, \
+    and Antigravity can't leave its settings out.";
+
+const NOT_SENT: &str = "Nothing was sent to Antigravity: this folder now has its own \
+    Antigravity settings, which can run commands on this computer, and it isn't trusted.";
+const ANSWER_FIRST: &str = "Answer first whether you trust this folder";
+
+/// A stand-in agy in a project with hooks.
+fn with_hooks() -> Folder {
+    let folder = with_agy();
+    put(&folder.work.join(".agents").join("hooks.json"));
+    folder
+}
+
+fn answer(pi: &mut Translator, question: &Value, value: &str) {
+    pi.send(json!({"type": "extension_ui_response", "id": question["id"], "value": value}));
+}
+
+/// Starts it, and says whether it asked. It dismisses the question, which must
+/// leave nothing behind.
+fn agy_asks(folder: &Folder) -> bool {
+    let starts = || std::fs::read_to_string(folder.dir.join("starts")).unwrap_or_default();
+    let before = starts();
+    let kept = std::fs::read(folder.dir.join("trusted-folders.json")).ok();
+    let mut pi = folder.start();
+    pi.send(json!({"type": "get_available_models", "id": "models"}));
+    let asked = loop {
+        let record = pi.until(json!({}));
+        if record["method"] == "select" {
+            pi.send(json!({"type": "extension_ui_response", "id": record["id"],
+                "cancelled": true}));
+            break true;
+        }
+        if record["id"] == "models" {
+            break false;
+        }
+    };
+    if asked {
+        let (code, stderr) = pi.exit();
+        assert_eq!((code, stderr.trim()), (Some(1), NOT_OPENED));
+        assert_eq!(starts(), before);
+        let now = std::fs::read(folder.dir.join("trusted-folders.json")).ok();
+        assert_eq!(now, kept);
+    } else {
+        assert_eq!(notices(&pi).len(), 0);
+        assert_ne!(starts(), before);
+    }
+    asked
+}
+
+#[test]
+fn antigravity_asks_before_it_starts_and_remembers_a_yes() {
+    let folder = with_hooks();
+    folder.script(1, &answers("Hi"));
+    let mut pi = folder.start();
+    let question = pi.until(json!({"method": "select"}));
+    let title = question["title"].as_str().unwrap();
+    assert!(
+        title.contains("can run commands on this computer"),
+        "{title}"
+    );
+    assert!(title.contains("Antigravity can't leave them out"));
+    assert!(title.contains("only opens if you trust the folder"));
+    assert!(title.contains(folder.work.to_str().unwrap()));
+    assert_eq!(question["options"], json!([OPEN, DO_NOT_OPEN]));
+    pi.send(json!({"type": "prompt", "message": "hello", "id": "early"}));
+    assert_eq!(pi.get(json!({"type": "get_state"}))["isStreaming"], false);
+    let messages = pi.get(json!({"type": "get_messages"}));
+    assert_eq!(messages, json!({"messages": []}));
+    assert!(!folder.started());
+    answer(&mut pi, &question, OPEN);
+    pi.settled();
+    assert_eq!(folder.prompts(), ["hello"]);
+    let work = folder.work.to_str().unwrap();
+    assert_eq!(folder.remembered(), Some(json!({work: true})));
+    pi.finish();
+    assert!(!agy_asks(&folder));
+}
+
+#[test]
+fn antigravity_does_not_open_without_a_yes() {
+    let folder = with_hooks();
+    for _ in 0..2 {
+        let mut pi = folder.start();
+        let question = pi.until(json!({"method": "select"}));
+        answer(&mut pi, &question, DO_NOT_OPEN);
+        let (code, stderr) = pi.exit();
+        assert_eq!((code, stderr.trim()), (Some(1), NOT_OPENED));
+        assert!(!folder.started());
+        assert_eq!(folder.remembered(), None);
+        assert!(agy_asks(&folder), "dismissed");
+    }
+}
+
+#[test]
+fn only_a_saved_yes_opens_antigravity() {
+    let folder = with_hooks();
+    let (work, dir) = (&*folder.work, &*folder.dir);
+    let default = |value: &str| {
+        let settings = json!({"defaultProjectTrust": value}).to_string();
+        folder.gentle_shell("settings.json", &settings);
+    };
+    let ours = |text: &str| {
+        std::fs::write(folder.dir.join("trusted-folders.json"), text).unwrap();
+    };
+    folder.pi_says(&[(dir, json!(true))]);
+    assert!(!agy_asks(&folder));
+    folder.pi_says(&[(dir, json!(true)), (work, json!(false))]);
+    assert!(agy_asks(&folder));
+    folder.gentle_shell("trust.json", "{");
+    assert!(agy_asks(&folder));
+    folder.gentle_shell("trust.json", "{}");
+    default("always");
+    assert!(!agy_asks(&folder));
+    default("never");
+    assert!(agy_asks(&folder));
+    ours(&json!({work.to_str().unwrap(): true}).to_string());
+    assert!(!agy_asks(&folder));
+    // Which of the two came last can't be told.
+    folder.pi_says(&[(work, json!(false))]);
+    assert!(agy_asks(&folder));
+    folder.gentle_shell("trust.json", "{}");
+    // As Claude can have it.
+    ours(&json!({work.to_str().unwrap(): false}).to_string());
+    assert!(agy_asks(&folder));
+    ours("{");
+    assert!(agy_asks(&folder));
+}
+
+#[test]
+fn antigravity_asks_only_about_what_can_run() {
+    let mut folder = with_agy();
+    let outer = folder.dir.join("outer");
+    let repo = outer.join("repo");
+    folder.work = repo.join("part").join("work");
+    let work = folder.work.clone();
+    std::fs::create_dir_all(&work).unwrap();
+    // Text for the model, or what agy doesn't read.
+    for name in ["AGENTS.md", "rules/r.md", "rules.json", "skills/s/SKILL.md"] {
+        put(&work.join(".agents").join(name));
+    }
+    for name in [
+        "skills.json",
+        "workflows/w.md",
+        "workflows.json",
+        ".gitkeep",
+    ] {
+        put(&work.join(".agents").join(name));
+    }
+    put(&work.join(".gemini").join("hooks.json"));
+    put(&work.join("below").join(".agents").join("hooks.json"));
+    put(&outer.join(".agents").join("hooks.json"));
+    // Without a repository, only of its own folder.
+    put(&repo.join(".agents").join("hooks.json"));
+    assert!(!agy_asks(&folder));
+    std::fs::remove_file(repo.join(".agents").join("hooks.json")).unwrap();
+    put(&repo.join(".git").join("HEAD"));
+    assert!(!agy_asks(&folder));
+
+    let part = repo.join("part");
+    for (dir, name) in [
+        (&work, ".agents/hooks.json"),
+        (&work, ".agents/mcp_config.json"),
+        (&work, ".agents/plugins.json"),
+        (&work, ".agents/plugins/p.json"),
+        // One we know nothing of.
+        (&work, ".agents/news"),
+        (&work, ".agent/hooks.json"),
+        (&work, "_agents/hooks.json"),
+        (&work, "_agent/hooks.json"),
+        (&part, ".agents/hooks.json"),
+        (&repo, ".agents/hooks.json"),
+    ] {
+        let file = dir.join(name);
+        put(&file);
+        assert!(agy_asks(&folder), "{}", file.display());
+        std::fs::remove_file(&file).unwrap();
+        // agy doesn't mind an empty folder, but we can't tell what `plugins` has.
+        if name.contains("plugins/") {
+            std::fs::remove_dir(file.parent().unwrap()).unwrap();
+        }
+    }
+    // Between a folder and the user's home, when that is the repository.
+    folder.home = Some(repo.clone());
+    put(&part.join(".agents").join("hooks.json"));
+    assert!(agy_asks(&folder));
+    std::fs::remove_file(part.join(".agents").join("hooks.json")).unwrap();
+    folder.home = None;
+    // agy goes on past a `.git` that is no repository.
+    put(&part.join(".git").join("junk"));
+    put(&repo.join(".agents").join("hooks.json"));
+    assert!(agy_asks(&folder));
+}
+
+/// A turn that goes on until [`end_turn`].
+fn long_turn() -> Vec<Value> {
+    let mut steps = vec![
+        want_prompt("p"),
+        json!({"want": {"method": "session/set_config_option"}, "as": "c"}),
+        json!({"say": {"jsonrpc": "2.0", "id": "$c/id",
+            "error": {"code": -32602, "message": "no such model"}}}),
+    ];
+    steps.extend(answers("Worked").into_iter().skip(1));
+    steps
+}
+
+/// The stand-in leaves only this one for its script.
+fn end_turn(pi: &mut Translator) {
+    pi.refused(json!({"type": "set_model", "provider": "antigravity", "modelId": "nope"}));
+    pi.settled();
+}
+
+/// The project gets hooks, as with a pull.
+fn pull(folder: &Folder) {
+    put(&folder.work.join(".agents").join("hooks.json"));
+}
+
+fn undo_pull(folder: &Folder) {
+    std::fs::remove_dir_all(folder.work.join(".agents")).unwrap();
+}
+
+#[test]
+fn a_no_leaves_antigravitys_session_as_it_was() {
+    let folder = with_agy();
+    folder.script(1, &[answers("One"), answers("Two")].concat());
+    let mut pi = folder.start();
+    let first = pi.file();
+    pi.prompt("one");
+    pi.settled();
+    pull(&folder);
+    pi.send(json!({"type": "new_session", "id": "new"}));
+    let question = pi.until(json!({"method": "select"}));
+    assert_eq!(pi.file(), first);
+    for command in [
+        json!({"type": "new_session"}),
+        json!({"type": "prompt", "message": "lost?"}),
+    ] {
+        assert_eq!(pi.refused(command), ANSWER_FIRST);
+    }
+    answer(&mut pi, &question, DO_NOT_OPEN);
+    let done = pi.until(json!({"type": "response", "id": "new"}));
+    assert_eq!(
+        (&done["success"], &done["data"]),
+        (&json!(true), &json!({"cancelled": true}))
+    );
+    assert_eq!(pi.file(), first);
+    undo_pull(&folder);
+    pi.prompt("two");
+    pi.settled();
+    assert_eq!(folder.prompts(), ["one", "two"]);
+    let messages = pi.get(json!({"type": "get_messages"}));
+    assert_eq!(messages["messages"].as_array().unwrap().len(), 4);
+    assert_eq!(folder.read("starts").lines().count(), 1);
+    assert_eq!(folder.remembered(), None);
+}
+
+#[test]
+fn a_yes_changes_antigravitys_session() {
+    let folder = with_agy();
+    folder.script(1, &[answers("One"), long_turn()].concat());
+    folder.script(2, &answers("Three"));
+    let mut pi = folder.start();
+    let first = pi.file();
+    pi.prompt("one");
+    pi.settled();
+    pi.prompt("two");
+    pull(&folder);
+    pi.send(json!({"type": "switch_session", "sessionPath": first, "id": "again"}));
+    let question = pi.until(json!({"method": "select"}));
+    end_turn(&mut pi);
+    answer(&mut pi, &question, OPEN);
+    let done = pi.until(json!({"type": "response", "id": "again"}));
+    assert_eq!(done["data"], json!({"cancelled": false}));
+    pi.prompt("three");
+    pi.settled();
+    // With what was said while it asked.
+    let messages = pi.get(json!({"type": "get_messages"}));
+    assert_eq!(messages["messages"].as_array().unwrap().len(), 6);
+    assert!(folder.agent_ends(1));
+    let work = folder.work.to_str().unwrap();
+    assert_eq!(folder.remembered(), Some(json!({work: true})));
+    pi.get(json!({"type": "new_session"}));
+    assert_ne!(pi.file(), first);
+    assert_eq!(questions(&pi), 1);
+}
+
+/// A stop closes every dialog in the app.
+#[test]
+fn a_stop_is_a_no_to_another_session() {
+    let folder = with_agy();
+    folder.script(
+        1,
+        &[
+            want_prompt("p"),
+            json!({"want": {"method": "session/cancel"}}),
+            crate::agy::done("p", "cancelled"),
+        ],
+    );
+    let mut pi = folder.start();
+    let first = pi.file();
+    pi.prompt("work");
+    put(&folder.work.join(".agents").join("hooks.json"));
+    pi.send(json!({"type": "new_session", "id": "new"}));
+    pi.until(json!({"method": "select"}));
+    pi.send(json!({"type": "abort", "id": "stop"}));
+    let done = pi.until(json!({"type": "response", "id": "new"}));
+    assert_eq!(done["data"], json!({"cancelled": true}));
+    assert_eq!(pi.file(), first);
+    assert_eq!(folder.read("starts").lines().count(), 1);
+}
+
+// ── Settings that appear while it is open ─────────────────────────────────
+
+#[test]
+fn a_message_waits_when_the_folder_gets_something_to_run() {
+    let folder = with_agy();
+    folder.script(
+        1,
+        &[answers("One"), answers("Two"), answers("Three")].concat(),
+    );
+    let mut pi = folder.start();
+    pi.prompt("one");
+    pi.settled();
+    assert_eq!(questions(&pi), 0);
+    pull(&folder);
+    pi.send(json!({"type": "prompt", "message": "two", "id": "two"}));
+    let question = pi.until(json!({"method": "select"}));
+    assert_eq!(question["options"], json!([OPEN, DO_NOT_OPEN]));
+    assert_eq!(pi.get(json!({"type": "get_state"}))["isStreaming"], false);
+    let error = pi.refused(json!({"type": "prompt", "message": "another"}));
+    assert_eq!(error, ANSWER_FIRST);
+    assert_eq!(folder.prompts(), ["one"]);
+    answer(&mut pi, &question, OPEN);
+    let taken = pi.until(json!({"type": "response", "id": "two"}));
+    assert_eq!(taken["data"]["disposition"], "started");
+    pi.settled();
+    pi.prompt("three");
+    pi.settled();
+    assert_eq!(folder.prompts(), ["one", "two", "three"]);
+    assert_eq!(questions(&pi), 1);
+    let work = folder.work.to_str().unwrap();
+    assert_eq!(folder.remembered(), Some(json!({work: true})));
+    assert_eq!(folder.read("starts").lines().count(), 1);
+}
+
+#[test]
+fn a_no_refuses_what_would_reach_antigravity() {
+    let folder = with_agy();
+    folder.script(1, &[answers("One"), answers("Two")].concat());
+    let mut pi = folder.start();
+    pi.prompt("one");
+    pi.settled();
+    pull(&folder);
+    let no = [json!({"value": DO_NOT_OPEN}), json!({"cancelled": true})];
+    let commands = [
+        json!({"type": "prompt", "message": "a"}),
+        json!({"type": "steer", "message": "b"}),
+        json!({"type": "follow_up", "message": "c"}),
+        json!({"type": "compact"}),
+    ];
+    for (n, mut command) in commands.into_iter().enumerate() {
+        command["id"] = json!("held");
+        pi.send(command);
+        pi.dialog(no[n % 2].clone());
+        let refused = pi.until(json!({"type": "response", "id": "held"}));
+        // Refused, the app gives the text back.
+        assert_eq!(
+            (&refused["success"], &refused["error"]),
+            (&json!(false), &json!(NOT_SENT))
+        );
+    }
+    assert!(pi.all("compaction_start").is_empty());
+    assert_eq!(folder.prompts(), ["one"]);
+    assert_eq!(folder.remembered(), None);
+    // The session goes on.
+    undo_pull(&folder);
+    pi.prompt("two");
+    pi.settled();
+    assert_eq!(folder.prompts(), ["one", "two"]);
+    assert_eq!(questions(&pi), 4);
+}
+
+#[test]
+fn a_compaction_goes_on_with_a_yes() {
+    let folder = with_agy();
+    let compacts = vec![want_prompt("c"), crate::agy::done("c", "end_turn")];
+    folder.script(1, &[answers("One"), compacts].concat());
+    let mut pi = folder.start();
+    pi.prompt("one");
+    pi.settled();
+    pull(&folder);
+    pi.send(json!({"type": "compact", "id": "held"}));
+    pi.dialog(json!({"value": OPEN}));
+    let done = pi.until(json!({"type": "response", "id": "held"}));
+    assert_eq!(done["success"], true, "{done}");
+    assert_eq!(folder.prompts(), ["one", "/compact"]);
+}
+
+/// Sends two messages while agy works in a folder that just got hooks, and
+/// ends that turn.
+fn queue_two(folder: &Folder) -> Translator {
+    let mut pi = folder.start();
+    pi.prompt("work");
+    pull(folder);
+    for (kind, text) in [("steer", "sooner"), ("follow_up", "later")] {
+        let taken = pi.get(json!({"type": kind, "message": text}));
+        assert_eq!(taken["disposition"], "queued");
+    }
+    assert_eq!(questions(&pi), 0, "it asks when they would go");
+    end_turn(&mut pi);
+    pi
+}
+
+#[test]
+fn queued_messages_go_with_a_yes() {
+    let folder = with_agy();
+    folder.script(
+        1,
+        &[long_turn(), answers("Sooner"), answers("Later")].concat(),
+    );
+    let mut pi = queue_two(&folder);
+    let queue = pi.until(json!({"type": "queue_update"}));
+    assert_eq!(
+        (&queue["steering"], &queue["followUp"]),
+        (&json!(["sooner"]), &json!(["later"]))
+    );
+    let question = pi.until(json!({"method": "select"}));
+    assert_eq!(folder.prompts(), ["work"]);
+    answer(&mut pi, &question, OPEN);
+    pi.settled();
+    assert_eq!(folder.prompts(), ["work", "sooner", "later"]);
+    assert_eq!(questions(&pi), 1);
+}
+
+#[test]
+fn queued_messages_stay_with_a_no_and_can_be_taken_back() {
+    let folder = with_agy();
+    folder.script(1, &long_turn());
+    let mut pi = queue_two(&folder);
+    pi.dialog(json!({"value": DO_NOT_OPEN}));
+    pi.until(json!({"method": "notify"}));
+    assert_eq!(notices(&pi), [NOT_SENT]);
+    let taken = pi.get(json!({"type": "clear_queue"}));
+    assert_eq!(
+        taken,
+        json!({"steering": ["sooner"], "followUp": ["later"]})
+    );
+    assert_eq!(folder.prompts(), ["work"]);
+    assert_eq!(folder.remembered(), None);
+}
+
+#[test]
+fn a_trusted_session_is_not_looked_at_again() {
+    let folder = with_agy();
+    folder.script(1, &answers("One"));
+    folder.pi_says(&[(&folder.work, json!(true))]);
+    let mut pi = folder.start();
+    ready(&mut pi);
+    // Reading it again would ask.
+    folder.gentle_shell("trust.json", "{");
+    pull(&folder);
+    pi.prompt("one");
+    pi.settled();
+    assert_eq!(questions(&pi), 0);
+    assert_eq!(folder.prompts(), ["one"]);
+}
+
+/// It was started without them for good.
+#[test]
+fn claude_does_not_ask_about_settings_that_appear() {
+    let folder = Folder::of("claude");
+    let mut pi = folder.start();
+    ready(&mut pi);
+    put(&folder.work.join(".claude").join("settings.json"));
+    pi.prompt("one");
+    pi.get(json!({"type": "get_available_models"}));
+    assert_eq!(questions(&pi), 0);
+    assert!(!folder.loaded());
+    assert_eq!(folder.read("starts").lines().count(), 1);
 }

@@ -39,6 +39,8 @@ enum Input {
     Ended { start: u32, stderr: String },
 }
 
+const ANSWER_FIRST: &str = "Answer first whether you trust this folder";
+
 struct Host {
     options: Options,
     agent: Box<dyn Agent>,
@@ -54,9 +56,25 @@ struct Host {
     input: Sender<Input>,
     /// Commands that wait for the agent's first answers.
     early: Vec<Value>,
-    /// The dialog that asks whether to trust the folder. The agent starts
-    /// with its answer.
-    asking: Option<String>,
+    /// The question whether to trust the folder, while it waits.
+    asking: Option<Asking>,
+}
+
+struct Asking {
+    dialog: String,
+    then: Then,
+}
+
+/// What waits for the answer.
+enum Then {
+    /// The start of the agent.
+    Start,
+    /// The change to another session: the one in `path`, or a new one.
+    Change { path: Option<PathBuf>, reply: Reply },
+    /// A command that gives the agent something to do.
+    Command { command: Value, reply: Reply },
+    /// The messages in the queue.
+    Queue,
 }
 
 /// Runs a session until its input or its agent ends; the exit code.
@@ -267,6 +285,11 @@ impl Host {
                 }
                 Input::Agent { .. } | Input::Ended { .. } => {}
             }
+            let pi = &self.pi;
+            let closed = self.asking.take_if(|asking| !pi.asks(&asking.dialog));
+            if let Some(asking) = closed {
+                self.trust_answered(asking, &Answer::Cancelled)?;
+            }
             if self.pi.broken {
                 // Nobody reads us.
                 return Ok(0);
@@ -282,20 +305,47 @@ impl Host {
             Trust::Load => self.start_agent(true, None),
             Trust::LeaveOut(notice) => self.start_agent(false, notice),
             Trust::Ask => {
-                self.ask_trust();
+                self.ask_trust(Then::Start);
                 Ok(())
             }
         }
     }
 
-    fn ask_trust(&mut self) {
-        let question = trust::question(self.options.spec, &self.cwd);
-        self.asking = Some(self.pi.ask(question));
+    /// Whether the folder has settings now that nobody trusts, and the agent
+    /// would load them with the next message: it can't leave them out, and
+    /// started when there were none.
+    fn needs_trust(&self) -> bool {
+        let Options {
+            spec,
+            project_settings,
+            ..
+        } = self.options;
+        !project_settings
+            && !spec.leaves_settings_out
+            && matches!(trust::decide(spec, &self.cwd, &self.sessions), Trust::Ask)
     }
 
-    fn trust_answered(&mut self, answer: &Answer) -> Result<()> {
+    /// Asks before `command` reaches the agent. A no refuses it, which gives
+    /// its text back.
+    fn hold(&mut self, command: &Value, reply: Reply) -> Option<(Reply, Result<Value, String>)> {
+        if self.asking.is_some() {
+            return Some((reply, Err(ANSWER_FIRST.into())));
+        }
+        let command = command.clone();
+        self.ask_trust(Then::Command { command, reply });
+        None
+    }
+
+    fn ask_trust(&mut self, then: Then) {
+        let question = trust::question(self.options.spec, &self.cwd);
+        let dialog = self.pi.ask(question);
+        self.asking = Some(Asking { dialog, then });
+    }
+
+    fn trust_answered(&mut self, asking: Asking, answer: &Answer) -> Result<()> {
+        let spec = self.options.spec;
         let trusted = trust::answer(answer);
-        if let Some(trusted) = trusted
+        if let Some(trusted) = trusted.filter(|yes| *yes || spec.leaves_settings_out)
             && let Err(error) = trust::remember(&self.cwd, &self.sessions, trusted)
         {
             self.pi.warn(&format!(
@@ -303,8 +353,41 @@ impl Host {
             ));
         }
         let load = trusted == Some(true);
-        let notice = (!load).then(|| trust::left_out(self.options.spec));
-        self.start_agent(load, notice)
+        let answer = match asking.then {
+            Then::Start if load || spec.leaves_settings_out => {
+                let notice = (!load).then(|| trust::left_out(spec));
+                return self.start_agent(load, notice);
+            }
+            Then::Start => bail!(trust::not_opened(spec)),
+            // Read again: the talk may have gone on while it asked.
+            Then::Change { path, reply } if load => match self.log_of(path.as_deref()) {
+                Ok(log) => self.go_to(log, reply, true, None),
+                Err(error) => Some((reply, Err(error))),
+            },
+            Then::Change { reply, .. } => Some((reply, Ok(json!({"cancelled": true})))),
+            Then::Command { command, reply } if load => {
+                self.options.project_settings = true;
+                let kind = command["type"].as_str().unwrap_or_default();
+                self.run(kind, &command, reply)
+            }
+            Then::Command { reply, .. } => Some((reply, Err(trust::not_sent(spec)))),
+            Then::Queue if load => {
+                self.options.project_settings = true;
+                if let Some(message) = self.pi.take_queued() {
+                    self.begin(&message);
+                }
+                None
+            }
+            // They stay in the queue, from which the user can take them back.
+            Then::Queue => {
+                self.pi.inform(&trust::not_sent(spec));
+                None
+            }
+        };
+        if let Some((reply, result)) = answer {
+            self.pi.reply(reply, result);
+        }
+        Ok(())
     }
 
     fn start_agent(&mut self, project_settings: bool, notice: Option<String>) -> Result<()> {
@@ -323,8 +406,18 @@ impl Host {
 
     fn agent_says(&mut self, record: &Value) -> Result<()> {
         let next = self.agent.received(record, &mut self.pi, &mut self.link)?;
-        if let Some(message) = next {
-            self.begin(&message);
+        match next {
+            Some(message) if self.needs_trust() => {
+                self.pi.keep_queued(message);
+                if self.asking.is_none() {
+                    self.ask_trust(Then::Queue);
+                } else {
+                    // The question open is about another session.
+                    self.pi.inform(&trust::not_sent(self.options.spec));
+                }
+            }
+            Some(message) => self.begin(&message),
+            None => {}
         }
         if self.pi.ready {
             for command in std::mem::take(&mut self.early) {
@@ -344,8 +437,8 @@ impl Host {
         let kind = command["type"].as_str().unwrap_or_default().to_string();
         if kind == "extension_ui_response" {
             if let Some((dialog, answer)) = self.pi.answered(&command) {
-                if self.asking.take_if(|asking| *asking == dialog).is_some() {
-                    return self.trust_answered(&answer);
+                if let Some(asking) = self.asking.take_if(|asking| asking.dialog == dialog) {
+                    return self.trust_answered(asking, &answer);
                 }
                 let link = &mut self.link;
                 self.agent.answered(&dialog, answer, &mut self.pi, link);
@@ -403,6 +496,9 @@ impl Host {
             }
             "prompt" => return self.prompt(command, reply),
             "steer" | "follow_up" => {
+                if !self.pi.busy() && self.needs_trust() {
+                    return self.hold(command, reply);
+                }
                 let message = message(command);
                 return Some((reply, Ok(self.send(message, kind == "steer"))));
             }
@@ -423,9 +519,12 @@ impl Host {
             "compact" => {
                 if self.pi.busy() {
                     Err("Stop the current turn before compacting".into())
+                } else if self.needs_trust() {
+                    return self.hold(command, reply);
                 } else {
                     self.pi.compaction_start("manual");
                     let instructions = text("customInstructions");
+                    let link = &mut self.link;
                     self.agent.compact(instructions, reply, &mut self.pi, link);
                     return None;
                 }
@@ -452,17 +551,10 @@ impl Host {
                 }
                 None => Err("A session name can't be empty".into()),
             },
-            "new_session" => {
-                let log = Log::create(&self.sessions, self.options.spec.kind, &self.cwd);
-                return self.change_session(log, reply);
-            }
+            "new_session" => return self.change_session(None, reply),
             "switch_session" => {
-                let path = Path::new(text("sessionPath"));
-                let spec = self.options.spec;
-                match Log::open(path, spec.kind, spec.name, &self.cwd) {
-                    Ok(log) => return self.change_session(log, reply),
-                    Err(error) => Err(format!("{error:#}")),
-                }
+                let path = text("sessionPath").into();
+                return self.change_session(Some(path), reply);
             }
             _ => Err(format!(
                 "{kind} isn't available with {}",
@@ -511,6 +603,9 @@ impl Host {
         if self.pi.busy() {
             return Some((reply, Ok(self.send(message, steer))));
         }
+        if self.needs_trust() {
+            return self.hold(command, reply);
+        }
         // The answer goes before what the prompt starts.
         self.pi.reply(reply, Ok(json!({"disposition": "started"})));
         self.begin(&message);
@@ -524,8 +619,11 @@ impl Host {
             return json!({"disposition": "started"});
         }
         if steer {
-            // Not while it compacts: there is no turn to steer.
-            let sent = self.pi.running && self.agent.steer(&message, &mut self.link);
+            // Not while it compacts: there is no turn to steer. One that needs
+            // the user's trust waits for the end of the turn, which asks.
+            let sent = self.pi.running
+                && !self.needs_trust()
+                && self.agent.steer(&message, &mut self.link);
             self.pi.queue_steering(message, sent);
         } else {
             self.pi.queue_follow_up(message);
@@ -533,27 +631,57 @@ impl Host {
         json!({"disposition": "queued"})
     }
 
-    /// Goes on with the conversation of `log`, in an agent of its own, which
-    /// follows the same rule for the project's settings.
-    fn change_session(&mut self, log: Log, reply: Reply) -> Option<(Reply, Result<Value, String>)> {
-        let done = Ok(json!({"cancelled": false}));
-        let notice = match trust::decide(self.options.spec, &self.cwd, &self.sessions) {
-            Trust::Load => {
-                self.options.project_settings = true;
+    /// The session in `path`, or a new one.
+    fn log_of(&self, path: Option<&Path>) -> Result<Log, String> {
+        let spec = self.options.spec;
+        match path {
+            Some(path) => Log::open(path, spec.kind, spec.name, &self.cwd)
+                .map_err(|error| format!("{error:#}")),
+            None => Ok(Log::create(&self.sessions, spec.kind, &self.cwd)),
+        }
+    }
+
+    /// Goes on with the session in `path`, or a new one, which follows the
+    /// same rule for the project's settings.
+    fn change_session(
+        &mut self,
+        path: Option<PathBuf>,
+        reply: Reply,
+    ) -> Option<(Reply, Result<Value, String>)> {
+        if self.asking.is_some() {
+            return Some((reply, Err(ANSWER_FIRST.into())));
+        }
+        let log = match self.log_of(path.as_deref()) {
+            Ok(log) => log,
+            Err(error) => return Some((reply, Err(error))),
+        };
+        match trust::decide(self.options.spec, &self.cwd, &self.sessions) {
+            Trust::Load => self.go_to(log, reply, true, None),
+            Trust::LeaveOut(notice) => self.go_to(log, reply, false, notice),
+            Trust::Ask if self.options.spec.leaves_settings_out => {
+                // Any answer starts it: it shows at once, and waits.
+                self.leave(log);
+                self.pi.reply(reply, Ok(json!({"cancelled": false})));
+                self.ask_trust(Then::Start);
                 None
             }
-            Trust::LeaveOut(notice) => {
-                self.options.project_settings = false;
-                notice
-            }
             Trust::Ask => {
-                // The new one shows at once, and waits for the answer.
-                self.leave(log);
-                self.pi.reply(reply, done);
-                self.ask_trust();
-                return None;
+                // A no must leave the session there is as it was.
+                self.ask_trust(Then::Change { path, reply });
+                None
             }
-        };
+        }
+    }
+
+    /// Goes on with the conversation of `log`, in an agent of its own.
+    fn go_to(
+        &mut self,
+        log: Log,
+        reply: Reply,
+        project_settings: bool,
+        notice: Option<String>,
+    ) -> Option<(Reply, Result<Value, String>)> {
+        self.options.project_settings = project_settings;
         let mut pi_log = std::mem::replace(&mut self.pi.log, log);
         let next = self.start + 1;
         let input = self.input.clone();
@@ -568,7 +696,7 @@ impl Host {
         (self.child, self.link) = (Some(child), link);
         self.agent = agent;
         self.agent.started(&mut self.pi, &mut self.link);
-        self.pi.reply(reply, done);
+        self.pi.reply(reply, Ok(json!({"cancelled": false})));
         if let Some(notice) = notice {
             self.pi.inform(&notice);
         }
