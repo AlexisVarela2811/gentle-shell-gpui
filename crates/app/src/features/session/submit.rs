@@ -115,12 +115,14 @@ impl SessionView {
         if alone
             && let Some((name, _)) = builtins::split_command(&typed)
             && matches!(name, "bug" | "gentle:music")
+            && self.runs_command(name)
         {
             self.open_screen_command(typed.trim_start_matches('/'), window, cx);
             return;
         }
         if alone
             && let Some((name, "")) = builtins::split_command(&typed)
+            && self.runs_command(name)
             && matches!(
                 name,
                 "model"
@@ -396,6 +398,17 @@ impl SessionView {
         let Some((command, exclude)) = shell_command(command) else {
             return;
         };
+        if let Some(agent) = self.agent {
+            let why = language::text(cx, "session.agent.no_shell")
+                .replace("{agent}", crate::features::remote::agent_name(agent));
+            if let Some(message) = self.from_outside.take() {
+                let refused = Some(super::command_center::Refused::Unfit(why));
+                cx.emit(SessionEvent::Settled { message, refused });
+            } else {
+                self.note(why, cx);
+            }
+            return;
+        }
         let outside = self.from_outside.take();
         let command = command.to_string();
         let index = self.live_transcript().start_shell(command.clone());
@@ -450,6 +463,11 @@ impl SessionView {
             self.note(refusal, cx);
             return true;
         }
+        if let Some((name, _)) = builtins::split_command(text)
+            && !self.runs_command(name)
+        {
+            return self.refuse_command(name, cx);
+        }
         match builtins::classify(text) {
             builtins::Submit::Builtin(builtin) => {
                 self.run_builtin(builtin, cx);
@@ -473,6 +491,37 @@ impl SessionView {
             }
             builtins::Submit::Prompt => self.intercept_pi_builtin(text, cx),
         }
+    }
+
+    /// Whether the app runs its own command `name` in this tab: with another
+    /// agent, only those that don't need Gentle Shell.
+    fn runs_command(&self, name: &str) -> bool {
+        self.agent.is_none() || gentle_core::commands::works_with_any_agent(name)
+    }
+
+    /// `/name` in another agent's tab, which the app doesn't run there: false
+    /// sends it to the agent, for its own commands and those nobody knows. One
+    /// of Gentle Shell's never goes as a prompt: the tab says it isn't here.
+    fn refuse_command(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+        // Any agent starts another conversation, by its own RPC.
+        if name == "new" {
+            self.replace_session(json!({"type": "new_session"}), cx);
+            return true;
+        }
+        let gentle = name.starts_with("gentle:");
+        let own = self.commands.iter().any(|(command, _)| command == name);
+        let known = gentle
+            || name == "clone"
+            || builtins::description_key(name).is_some()
+            || gentle_core::commands::route(name).is_some();
+        let Some(agent) = self.agent.filter(|_| known && (gentle || !own)) else {
+            return false;
+        };
+        let says = language::text(cx, "session.agent.no_command")
+            .replace("{command}", &format!("/{name}"))
+            .replace("{agent}", crate::features::remote::agent_name(agent));
+        self.note(says, cx);
+        true
     }
 
     /// A Pi built-in the session feed lists (none on a Shell without it):

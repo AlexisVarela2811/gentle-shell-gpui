@@ -209,7 +209,14 @@ impl SessionView {
         let search = self.model_search.clone();
         let has_any = !self.models.available.is_empty();
         let loading = models_loading(self.models.loaded, &self.backend.status);
-        let (empty_key, show_sign_in) = model_picker_empty_state(loading, has_any);
+        let (mut empty_key, mut show_sign_in) = model_picker_empty_state(loading, has_any);
+        // The sign-ins the app offers are Gentle Shell's.
+        if self.agent.is_some() {
+            show_sign_in = false;
+            if !loading && !has_any {
+                empty_key = "session.picker.no_model";
+            }
+        }
         // A tab in a backend signs in there: say where.
         let empty_message = match &self.runs_on {
             Some(choice)

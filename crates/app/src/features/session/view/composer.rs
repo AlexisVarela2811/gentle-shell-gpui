@@ -93,6 +93,8 @@ impl SessionView {
     fn render_context_control(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let compacting = self.usage.compacting;
         let auto = self.usage.auto_compaction;
+        // Another agent compacts by its own rules: there is no switch.
+        let switches_auto = self.agent.is_none();
         let ready = self.backend.is_ready();
         let prefix = if self.usage.context_estimated {
             "~"
@@ -274,7 +276,7 @@ impl SessionView {
                     )
                     .into_any_element(),
             );
-            rows.extend(vec![
+            rows.push(
                 h_flex()
                     .id("context-compact-control")
                     .debug_selector(|| "context-compact-control".into())
@@ -293,6 +295,8 @@ impl SessionView {
                             }),
                     )
                     .into_any_element(),
+            );
+            rows.extend(switches_auto.then(|| {
                 h_flex()
                     .id("context-auto-compaction")
                     .debug_selector(|| "context-auto-compaction".into())
@@ -319,8 +323,8 @@ impl SessionView {
                     })
                     .test_support()
                     .a11y_disabled(auto.is_none() || !ready)
-                    .into_any_element(),
-            ]);
+                    .into_any_element()
+            }));
             let toggle_details = weak.clone();
             rows.push(
                 Button::new("context-session-details-toggle")

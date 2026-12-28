@@ -9,6 +9,7 @@ use super::*;
 use crate::shared::button::ActionButton;
 use crate::shared::language;
 use gentle_core::workspaces::{ProjectSection, project_sections};
+use pi_rpc::remote::relay::Agent;
 
 mod accordion;
 mod bots;
@@ -35,6 +36,8 @@ pub(super) struct TabEntry {
     pub pane: Option<PaneId>,
     pub title: SharedString,
     pub kind: PaneKind,
+    /// Its agent, when it isn't Gentle Shell.
+    pub agent: Option<Agent>,
     /// Active, in the shown workspace: the tab on screen.
     pub shown: bool,
     pub pinned: bool,
@@ -576,6 +579,7 @@ impl Workspace {
                                 .map(|pane| saved_title(pane, cx))
                                 .unwrap_or_default(),
                             kind: focused.map_or(PaneKind::Agent, |p| p.kind),
+                            agent: self.tab_agent(tab, cx),
                             shown,
                             pinned: tab.pinned,
                             running: false,
@@ -603,6 +607,7 @@ impl Workspace {
                                 .panes
                                 .get(focused)
                                 .map_or(PaneKind::Agent, |p| p.item.kind),
+                            agent: self.tab_agent(tab, cx),
                             shown,
                             pinned: tab.pinned,
                             running: self.tab_running(tab),

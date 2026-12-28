@@ -93,8 +93,9 @@ impl SessionView {
     /// always need this restart.
     pub fn reload_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A session asleep has no agent to reload: the one its next wake
-        // starts reads the settings as they are then.
-        if !self.backend.started || self.asleep {
+        // starts reads the settings as they are then. Another agent reads none
+        // of Gentle Shell's.
+        if !self.backend.started || self.asleep || self.agent.is_some() {
             return;
         }
         if self.transcript.items.is_empty() {
@@ -200,8 +201,9 @@ impl SessionView {
     /// backend). A tab in the middle of a turn switches when the turn ends.
     pub fn restart_for_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A tab not started yet starts on the new version anyway, and one
-        // asleep has no agent to move: its next wake starts the new one.
-        if !self.backend.started || self.asleep {
+        // asleep has no agent to move: its next wake starts the new one. The
+        // update isn't another agent's.
+        if !self.backend.started || self.asleep || self.agent.is_some() {
             return;
         }
         let waiting = language::text(cx, "session.lifecycle.updated");
@@ -346,7 +348,9 @@ impl SessionView {
             self.permission
                 .set_permission_mode(self.desktop.session(), wire_mode, Some(true));
         match mode_action(applied.report.as_ref()) {
-            ModeAction::Legacy if !self.is_remote() => self.legacy_choose_mode(mode, window, cx),
+            ModeAction::Legacy if !self.is_remote() && self.agent.is_none() => {
+                self.legacy_choose_mode(mode, window, cx)
+            }
             _ => self.apply_permission(applied, cx),
         }
     }
@@ -447,7 +451,11 @@ impl SessionView {
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.remote.is_none() && crate::features::onboarding::setup_running(cx) {
+        // Setup installs Gentle Shell: another agent doesn't wait for it.
+        if self.remote.is_none()
+            && self.agent.is_none()
+            && crate::features::onboarding::setup_running(cx)
+        {
             self.start_after_setup(window, cx);
             return;
         }
@@ -564,6 +572,7 @@ impl SessionView {
         // The backend chosen when the tab first started: a restart resumes
         // its conversation there, wherever new tabs go now.
         let runs_on = self.runs_on.clone();
+        let agent = self.agent;
         let served = self.served.clone();
         let attach = std::mem::take(&mut self.attach_served);
         let title = cwd
@@ -608,7 +617,13 @@ impl SessionView {
                     // holds (asked before the distro's first agent).
                     let mut env = env;
                     env.extend(crate::features::backend::engram::launch_env(&runs_on));
-                    let spec = crate::features::backend::launch_spec(&runs_on, &cwd, &env, &files)?;
+                    // Another agent is its server's to find and start.
+                    let spec = match agent {
+                        Some(_) => None,
+                        None => Some(crate::features::backend::launch_spec(
+                            &runs_on, &cwd, &env, &files,
+                        )?),
+                    };
                     let resolved = std::time::Instant::now();
                     // A conversation listed from this computer's view of the
                     // backend's home reads there as the backend's path.
@@ -622,7 +637,7 @@ impl SessionView {
                     anyhow::Ok((spec, runs_on, resume, resolved, launch))
                 })
                 .await;
-            let (mut spec, runs_on, resume, resolved, launch) = match built {
+            let (spec, runs_on, resume, resolved, launch) = match built {
                 Ok(built) => built,
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
@@ -694,6 +709,11 @@ impl SessionView {
                     }
                 }
                 None => {
+                    // Only a WSL distro's or a container's agent comes here,
+                    // which is always Gentle Shell.
+                    let Some(mut spec) = spec.clone() else {
+                        return;
+                    };
                     if let Some(path) = &resume {
                         spec.args.push("--session".into());
                         spec.args.push(path.clone());
@@ -724,7 +744,7 @@ impl SessionView {
             let probe = {
                 let runs_on = runs_on.clone();
                 cx.background_executor()
-                    .spawn(async move { crate::features::backend::shell_version(&runs_on, &spec) })
+                    .spawn(async move { crate::features::backend::shell_version(&runs_on, &spec?) })
             };
             let ok = this.update(cx, |this, cx| {
                 this.backend.status = BackendStatus::Ready(link);
@@ -770,7 +790,9 @@ impl SessionView {
         resume: Option<&str>,
         cx: &mut App,
     ) -> Result<async_channel::Receiver<Result<String, String>>, String> {
-        let asked = crate::features::remote::start_here(served, attach, folder, launch, resume, cx);
+        let agent = self.agent;
+        let asked =
+            crate::features::remote::start_here(served, attach, folder, launch, resume, agent, cx);
         self.backend.opening = asked.is_ok();
         asked
     }
@@ -917,7 +939,8 @@ impl SessionView {
     /// this computer reads for the tab's backend counts (`backend::
     /// agent_settings`); display only, never sent to the agent.
     fn read_provisional_model(&mut self, cx: &mut Context<Self>) {
-        if self.models.current.is_some() {
+        // That default is Gentle Shell's, not another agent's.
+        if self.models.current.is_some() || self.agent.is_some() {
             self.models.provisional = Provisional::Off;
             self._provisional = Task::ready(());
             return;

@@ -487,6 +487,7 @@ impl FileTreeView {
         let started = crate::features::remote::open_session(
             machine.fingerprint(),
             &folder.to_string_lossy(),
+            None,
             cx,
         );
         if let Err(why) = started {

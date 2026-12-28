@@ -296,6 +296,10 @@ impl SessionView {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> Option<Popover> {
+        // It counts the plans signed in to in Gentle Shell.
+        if self.agent.is_some() {
+            return None;
+        }
         let snapshot = self.subscription_snapshot(cx);
         let chip = plan_chip(
             &snapshot.providers,

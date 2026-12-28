@@ -377,7 +377,7 @@ impl Workspace {
                 if let Some(why) = why {
                     self.not_picked(why, cx);
                 } else {
-                    self.open_remote_explorer(machine.clone(), None, window, cx);
+                    self.open_remote_explorer(machine.clone(), None, None, window, cx);
                     self.wait_for_pick(cx);
                 }
             }
@@ -466,7 +466,7 @@ impl Workspace {
             return;
         };
         let view = view.clone();
-        let answer = match remote::start_there(machine, folder, cx) {
+        let answer = match remote::start_there(machine, folder, None, cx) {
             Ok(answer) => answer,
             Err(why) => {
                 // It may have dropped while the user chose the folder.
@@ -612,6 +612,7 @@ impl Workspace {
         let site = all_sessions::space_site(&self.spaces[space]).id;
         let root = self.spaces[space].root.clone();
         let pane = self.new_agent_pane(root, None, None, false, window, cx);
+        self.run_pane_by(pane, view.read(cx).new_agent(), cx);
         let Some(agent) = self.pane_agent(pane, cx) else {
             return;
         };
@@ -652,7 +653,7 @@ impl Workspace {
             view.update(cx, |view, cx| view.refused(why, cx));
             return;
         }
-        self.open_remote_explorer(machine.to_owned(), None, window, cx);
+        self.open_remote_explorer(machine.to_owned(), None, None, window, cx);
         view.update(cx, |view, cx| {
             view.wait_for_folder(message);
             if !matches!(self.overlay, Some((Overlay::Explorer(_), _))) {
@@ -675,7 +676,8 @@ impl Workspace {
             return;
         };
         let view = view.clone();
-        let answer = match remote::start_there(machine, folder, cx) {
+        let agent = view.read(cx).new_agent();
+        let answer = match remote::start_there(machine, folder, agent, cx) {
             Ok(answer) => answer,
             Err(why) => {
                 view.update(cx, |view, cx| {
@@ -767,6 +769,23 @@ impl Workspace {
             _ => None,
         });
         let agents = agents.collect();
+        let runs = sessions.iter().filter_map(|entry| {
+            let agent = match &entry.key {
+                SessionKey::Pane(id) => self.pane_agent(*id, cx)?.read(cx).agent(),
+                SessionKey::Saved { tab, leaf } => {
+                    let mut tabs = self.spaces.iter().flat_map(|space| &space.tabs);
+                    match &tabs.find(|found| found.id == *tab)?.state {
+                        TabState::Unbuilt(saved) => saved.layout.leaves().get(*leaf)?.agent,
+                        TabState::Built { .. } => None,
+                    }
+                }
+                SessionKey::Detached { machine, session } => {
+                    remote::listed_session(machine, session, cx)?.agent
+                }
+            };
+            Some((entry.key.clone(), agent?))
+        });
+        let runs = runs.collect();
         let tabs = self.spaces.iter().flat_map(|space| &space.tabs);
         let unbuilt = tabs.filter_map(|tab| match &tab.state {
             TabState::Unbuilt(saved) => Some((tab.id, saved.layout.leaves())),
@@ -822,6 +841,7 @@ impl Workspace {
         let mut others: Vec<_> = others.map(all_sessions::machine_site).collect();
         tell_sites_apart(others.iter_mut().collect());
         view.update(cx, |view, cx| {
+            view.set_runs(runs);
             for (tab, session) in gone {
                 view.rekey(&tab, session, cx);
             }
@@ -1032,6 +1052,7 @@ pub(super) mod tests {
                     session: None,
                     title: None,
                     served: None,
+                    agent: None,
                 }),
                 pinned: false,
                 focused: 0,

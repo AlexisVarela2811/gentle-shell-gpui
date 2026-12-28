@@ -9,6 +9,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::text::TextViewState;
 use gpui_kit::*;
 use pi_rpc::desktop_rpc::DesktopMethod;
+use pi_rpc::remote::relay::Agent;
 use pi_rpc::{UiAnswer, UiMethod};
 
 use crate::shared::{language, ui};
@@ -161,6 +162,9 @@ pub enum SessionEvent {
     /// A tool printed a local web app's URL: the window keeps it in its
     /// instance tray until the user looks.
     AgentWeb(String),
+    /// Type this command in a terminal of the machine the session runs on,
+    /// for the user to run it.
+    TypeInTerminal(String),
     /// Show this file in the file viewer, at this line (a code reference
     /// in a generative UI surface).
     OpenFile {
@@ -184,6 +188,7 @@ pub enum SessionEvent {
 #[derive(PartialEq)]
 struct Chrome {
     title: String,
+    agent: Option<Agent>,
     running: bool,
     /// Or a prompt is on its way to its turn: the Command center says so.
     busy: bool,
@@ -253,6 +258,8 @@ pub struct SessionView {
     /// Where this tab's agent runs (`features::backend`), fixed when it
     /// first starts so a restart resumes its conversation in the same place.
     runs_on: Option<gentle_core::backend::Backend>,
+    /// The agent it runs; `None` is Gentle Shell.
+    agent: Option<Agent>,
     /// This conversation is on screen with nothing over the window (the
     /// workspace says so): its web views may show.
     web_shown: bool,
@@ -651,6 +658,7 @@ impl SessionView {
             genui_mode: crate::features::genui::mode::mode(cx),
             canvas: None,
             runs_on: None,
+            agent: None,
             web_shown: false,
             stream_pace: Default::default(),
             remote: None,
@@ -776,6 +784,67 @@ impl SessionView {
         self.live_layer.clone()
     }
 
+    /// The agent this tab runs when it isn't Gentle Shell.
+    pub fn agent(&self) -> Option<Agent> {
+        self.agent
+    }
+
+    /// Run `agent` instead of Gentle Shell, from the first start on. It runs
+    /// in this computer's server, wherever Gentle Shell's agents run.
+    pub fn run_by(&mut self, agent: Option<Agent>) {
+        self.agent = agent;
+        if agent.is_some() {
+            self.runs_on = Some(gentle_core::backend::Backend::Local);
+        }
+    }
+
+    /// What the tab's agent needs to work, when `why` it failed says so: in
+    /// words, and the command for the machine the session runs on.
+    fn agent_help(&self, why: &str, cx: &App) -> Option<(String, Option<String>)> {
+        use gentle_core::agent_help::{Need, install_command, need};
+        let agent = self.agent?;
+        let (key, command) = match need(agent.program(), why)? {
+            Need::SignIn(command) => ("session.agent.not_signed_in", Some(command)),
+            Need::Install => {
+                let os = match &self.remote {
+                    None => Some(std::env::consts::OS),
+                    Some(at) => {
+                        let mut machines = crate::features::remote::get(cx)?.machines().iter();
+                        machines
+                            .find(|machine| machine.saved.fingerprint == at.machine)
+                            .and_then(|machine| machine.os())
+                    }
+                };
+                let install = os.and_then(|os| install_command(agent.program(), os));
+                ("session.agent.not_installed", install.map(str::to_string))
+            }
+        };
+        let name = crate::features::remote::agent_name(agent);
+        let says = language::text(cx, key).replace("{agent}", name);
+        Some((says, command))
+    }
+
+    /// Take the agent the session's server lists it with: it may have been
+    /// started, or started again, from another device.
+    pub(super) fn sync_agent(&mut self, cx: &mut Context<Self>) {
+        let listed = match (&self.served, &self.remote) {
+            (Some(served), _) => crate::features::remote::session_agent(
+                gentle_core::remote_machines::THIS_MACHINE,
+                served,
+                cx,
+            ),
+            (None, Some(at)) => {
+                crate::features::remote::session_agent(&at.machine, &at.session, cx)
+            }
+            (None, None) => None,
+        };
+        if let Some(agent) = listed.filter(|agent| *agent != self.agent) {
+            self.run_by(agent);
+            self.sync_chrome(cx);
+            cx.notify();
+        }
+    }
+
     /// A tab following another machine's session `at`; `cwd` is the
     /// workspace's folder. It attaches when first shown.
     pub fn new_remote(
@@ -786,6 +855,7 @@ impl SessionView {
     ) -> Self {
         let mut this = Self::new(cwd, None, window, cx, false);
         this.remote = Some(at);
+        this.sync_agent(cx);
         this
     }
 
@@ -803,6 +873,7 @@ impl SessionView {
         this.served = Some(id);
         this.attach_served = true;
         this.served_file = file;
+        this.sync_agent(cx);
         this
     }
 
@@ -1107,13 +1178,17 @@ impl SessionView {
     /// Commands for the `/` menu and the palette: Pi's built-ins the app
     /// runs, then the session's Pi and extension commands. Unsupported user
     /// commands remain visible as SOON; internal channels are excluded.
+    /// Another agent's has the ones of the app that work with it, and its own.
     pub fn commands(&self) -> Vec<gentle_core::commands::SlashCommand> {
-        let mut rows = gentle_core::commands::menu(
-            builtins::BUILTINS,
-            &self.desktop.sections().pi_commands(),
-            &self.desktop.sections().extension_commands(),
-            &self.commands,
-        );
+        let mut rows = match self.agent {
+            Some(_) => gentle_core::commands::agent_menu(builtins::BUILTINS, &self.commands),
+            None => gentle_core::commands::menu(
+                builtins::BUILTINS,
+                &self.desktop.sections().pi_commands(),
+                &self.desktop.sections().extension_commands(),
+                &self.commands,
+            ),
+        };
         // Every skill row says where it comes from, or that Pi did not say.
         for row in rows.iter_mut().filter(|row| row.name.starts_with("skill:")) {
             row.source = Some(
@@ -1304,6 +1379,7 @@ impl SessionView {
     fn sync_chrome(&mut self, cx: &mut Context<Self>) {
         let chrome = Chrome {
             title: self.title(),
+            agent: self.agent,
             running: self.is_running(),
             busy: self.busy(),
             needs_you: self.needs_you() && !self.out_of_reach(cx),

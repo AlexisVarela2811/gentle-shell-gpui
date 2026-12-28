@@ -5,6 +5,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::{Action, App};
 
 use gentle_core::commands::{self, SlashCommand};
+use pi_rpc::remote::relay::Agent;
 
 use crate::features::{session, workspace as ws};
 use crate::shared::{language, ui};
@@ -663,6 +664,28 @@ pub(super) fn command_row(command: SlashCommand, cx: &App) -> Option<Row> {
         workspace: None,
         current: false,
     })
+}
+
+/// A new tab on each of `agents`, those besides Gentle Shell that a tab here
+/// can run.
+pub(super) fn agent_tab_rows(agents: &[Agent], cx: &App) -> Vec<Row> {
+    let row = |agent: &Agent| {
+        let name = crate::features::remote::agent_name(*agent);
+        let says = |key| language::text(cx, key).replace("{agent}", name);
+        Row {
+            icon: IconName::Bot,
+            title: says("workspace.menu.new_tab_running"),
+            meta: String::new(),
+            detail: says("workspace.new_tab.running_why"),
+            // The app's own name, the same in every language.
+            group: "Gentle Shell".into(),
+            action: PaletteAction::NewTabRunning(*agent),
+            pending: false,
+            workspace: None,
+            current: false,
+        }
+    };
+    agents.iter().map(row).collect()
 }
 
 #[cfg(test)]

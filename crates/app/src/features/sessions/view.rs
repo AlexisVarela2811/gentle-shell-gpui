@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use gentle_core::sessions::{SessionSummary, listed_matches, project_name};
+use gentle_core::sessions::{SessionSummary, listed_matches, project_name, sort_newest_first};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 use pi_rpc::desktop_rpc::{
@@ -11,7 +11,7 @@ use pi_rpc::desktop_rpc::{
     SessionsScope,
 };
 
-use super::discovery::{find_session, list_sessions};
+use super::discovery::{find_session, list_others, list_sessions, others_dir};
 use super::{OpenTab, Pending, RowKey, Scope, SessionsEvent, SessionsView, Source};
 use crate::features::session::{
     READ_DECIDE_WAIT, ReadFailure, ReadOutcome, ReadRequest, ReadSupport, SessionView,
@@ -46,6 +46,14 @@ pub(super) enum Row<'a> {
 }
 
 impl Row<'_> {
+    /// When it was last used, in Unix milliseconds.
+    fn modified(self) -> i64 {
+        match self {
+            Row::File(session) => session.modified_ms,
+            Row::Shell(entry) => entry.modified as i64,
+        }
+    }
+
     /// The session to open, owned (a click handler outlives the list).
     pub(super) fn target(self) -> Target {
         match self {
@@ -229,6 +237,7 @@ impl SessionsView {
             open_tabs: Vec::new(),
             renaming: None,
             _load: Task::ready(()),
+            _others: Task::ready(()),
             _manage: Task::ready(()),
             _subscriptions: subscriptions,
         }
@@ -257,7 +266,10 @@ impl SessionsView {
         match self.source {
             Source::Files => self.reload_files(cx),
             Source::Unserved => self.use_files(None, cx),
-            Source::Shell => self.list_page(false, cx),
+            Source::Shell => {
+                self.reload_others(cx);
+                self.list_page(false, cx)
+            }
             Source::Undecided => {
                 self.loading = true;
                 self._load = cx.spawn(async move |this, cx| {
@@ -349,7 +361,9 @@ impl SessionsView {
             let (sessions, current_rows) = cx
                 .background_executor()
                 .spawn(async move {
-                    let sessions = list_sessions(&agent, &cwd, scope);
+                    let mut sessions = list_sessions(&agent, &cwd, scope);
+                    sessions.extend(list_others(others_dir().as_deref(), &cwd, scope));
+                    sort_newest_first(&mut sessions);
                     let current_rows = current_rows(current.as_deref(), &sessions);
                     (sessions, current_rows)
                 })
@@ -362,6 +376,28 @@ impl SessionsView {
             });
         });
         cx.notify();
+    }
+
+    /// Beside Gentle Shell's own list, which has only its own: the
+    /// conversations of the other agents on this computer.
+    fn reload_others(&mut self, cx: &mut Context<Self>) {
+        if self.machine.is_some() {
+            return;
+        }
+        let (cwd, scope) = (self.cwd.clone(), self.scope);
+        self._others = cx.spawn(async move |this, cx| {
+            let sessions = cx
+                .background_executor()
+                .spawn(async move { list_others(others_dir().as_deref(), &cwd, scope) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // The files have them all by themselves.
+                if this.source == Source::Shell {
+                    this.sessions = sessions;
+                    cx.notify();
+                }
+            });
+        });
     }
 
     /// Ask Gentle Shell for the first page of the scope, or (`more`) the page
@@ -479,7 +515,7 @@ impl SessionsView {
     /// How many sessions are listed (loaded pages, for Gentle Shell).
     pub(super) fn count(&self) -> usize {
         match self.source {
-            Source::Shell => self.entries.len(),
+            Source::Shell => self.entries.len() + self.sessions.len(),
             Source::Undecided | Source::Files | Source::Unserved => self.sessions.len(),
         }
     }
@@ -492,12 +528,21 @@ impl SessionsView {
     pub(super) fn visible(&self, cx: &App) -> Vec<Row<'_>> {
         let query = self.filter.read(cx).value().trim().to_lowercase();
         match self.source {
-            Source::Shell => self
-                .entries
-                .iter()
-                .filter(|e| listed_matches(&query, e.name.as_deref(), &e.first_message, &e.project))
-                .map(Row::Shell)
-                .collect(),
+            Source::Shell => {
+                let entries = self.entries.iter().filter(|e| {
+                    listed_matches(&query, e.name.as_deref(), &e.first_message, &e.project)
+                });
+                let others = self.sessions.iter().filter(|s| s.matches(&query));
+                let mut rows: Vec<_> = entries
+                    .map(Row::Shell)
+                    .chain(others.map(Row::File))
+                    .collect();
+                // Stable: Gentle Shell's own keep its order.
+                if !self.sessions.is_empty() {
+                    rows.sort_by_key(|row| std::cmp::Reverse(row.modified()));
+                }
+                rows
+            }
             Source::Undecided | Source::Files | Source::Unserved => self
                 .sessions
                 .iter()

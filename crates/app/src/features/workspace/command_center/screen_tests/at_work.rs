@@ -206,6 +206,7 @@ fn a_session_its_tab_does_not_follow_works(cx: &mut TestAppContext) {
                 session: None,
                 title: Some(title.into()),
                 served: Some(served.into()),
+                agent: None,
             }))
         };
         let layout = PaneTree::Split {

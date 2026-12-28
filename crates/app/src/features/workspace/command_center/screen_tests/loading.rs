@@ -527,6 +527,7 @@ fn the_other_session_of_its_tab_loads_on_its_own(cx: &mut TestAppContext) {
                 session: None,
                 title: Some(title.into()),
                 served: None,
+                agent: None,
             }))
         };
         let layout = PaneTree::Split {

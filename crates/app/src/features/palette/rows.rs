@@ -479,6 +479,7 @@ mod tests {
             root: std::env::temp_dir(),
             category,
             tab_layout: TabLayout::Horizontal,
+            agents: Vec::new(),
             browser_card: None,
         };
         cx.add_window_view(|window, cx| PaletteView::new(input, window, cx))

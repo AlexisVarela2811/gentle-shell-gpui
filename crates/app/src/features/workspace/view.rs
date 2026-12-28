@@ -167,6 +167,14 @@ impl Workspace {
             .unwrap_or_default()
     }
 
+    /// The agent of `tab`'s focused pane, when it isn't Gentle Shell.
+    pub(super) fn tab_agent(&self, tab: &Tab, cx: &App) -> Option<Agent> {
+        match tab.focused() {
+            Some(id) => self.panes.get(&id)?.session.as_ref()?.read(cx).agent(),
+            None => tab.state.saved_focused()?.agent,
+        }
+    }
+
     /// The workspace and machine selector stays available with no workspace open.
     pub(super) fn render_workspace_chip(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let space = self.space();
@@ -333,6 +341,7 @@ impl Workspace {
                             (None, Some(saved)) => sidebars::saved_title(saved, cx),
                             _ => SharedString::default(),
                         };
+                        let agent = self.tab_agent(tab, cx);
                         let icon_color = if active { ui::petal() } else { ui::faint() };
                         let is_tab_selected = self.is_tab_selected(self.current, tab.id);
                         let drag = TabDrag {
@@ -511,6 +520,7 @@ impl Workspace {
                                     }
                                 },
                             )
+                            .children(agent.map(agent_chip))
                             .when_some(
                                 crate::features::session::todo_style::tab_progress(cx)
                                     .then(|| self.tab_todo(tab))
@@ -602,6 +612,7 @@ impl Workspace {
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .child(
                         title_button("new-tab", IconName::Plus)
+                            .debug_selector(|| "title-new-tab".into())
                             .action_tooltip(
                                 language::text(cx, "workspace.tabs.new"),
                                 &NewTab,
@@ -1277,8 +1288,17 @@ pub(super) fn title_button(id: &'static str, icon: IconName) -> ActionButton {
     ActionButton::new(id).ghost().xsmall().icon(Icon::new(icon))
 }
 
-/// The new-tab menu (Agent, Terminal, Canvas, Tower), shared by the title
-/// bar's + and the vertical navigator's.
+/// The name of a tab's agent, when it isn't Gentle Shell.
+pub(super) fn agent_chip(agent: Agent) -> Div {
+    let name = crate::features::remote::agent_name(agent);
+    ui::chip(name, ui::muted())
+        .flex_none()
+        .debug_selector(move || format!("tab-agent-{name}"))
+}
+
+/// The new-tab menu (Agent, one for each other agent this computer has,
+/// Terminal, Canvas, Tower), shared by the title bar's + and the vertical
+/// navigator's.
 pub(super) fn new_tab_menu(
     menu: PopupMenu,
     weak: WeakEntity<Workspace>,
@@ -1290,8 +1310,15 @@ pub(super) fn new_tab_menu(
             menu_row(icon, label.clone(), detail.clone(), keys.clone())
         })
     };
-    let (agent, terminal, canvas, tower) = (weak.clone(), weak.clone(), weak.clone(), weak);
-    menu.min_w(rems(260. / 16.).to_pixels(window.rem_size()))
+    let (agent, terminal, canvas) = (weak.clone(), weak.clone(), weak.clone());
+    let (running, tower) = (weak.clone(), weak.clone());
+    // Read where the tab would open.
+    let others = weak
+        .upgrade()
+        .map(|this| crate::features::remote::agents_here(&this.read(cx).active_cwd(cx), cx))
+        .unwrap_or_default();
+    let mut menu = menu
+        .min_w(rems(260. / 16.).to_pixels(window.rem_size()))
         .item(
             item(
                 IconName::Bot,
@@ -1302,44 +1329,60 @@ pub(super) fn new_tab_menu(
             .on_click(move |_, window, cx| {
                 let _ = agent.update(cx, |this, cx| this.on_new_tab(&NewTab, window, cx));
             }),
-        )
-        .item(
+        );
+    for agent in others {
+        let running = running.clone();
+        let name = crate::features::remote::agent_name(agent);
+        let says = |key| language::text(cx, key).replace("{agent}", name);
+        menu = menu.item(
             item(
-                IconName::SquareTerminal,
-                language::text(cx, "workspace.new_tab.terminal"),
-                language::text(cx, "workspace.new_tab.terminal_why"),
-                ui::action_keys(&NewTerminalTab, None, cx),
-            )
-            .on_click(move |_, window, cx| {
-                let _ = terminal.update(cx, |this, cx| {
-                    this.on_new_terminal_tab(&NewTerminalTab, window, cx)
-                });
-            }),
-        )
-        .item(
-            item(
-                IconName::PenTool,
-                language::text(cx, "workspace.new_tab.canvas"),
-                language::text(cx, "workspace.new_tab.canvas_why"),
-                ui::action_keys(&NewCanvasTab, None, cx),
-            )
-            .on_click(move |_, window, cx| {
-                let _ = canvas.update(cx, |this, cx| {
-                    this.on_new_canvas_tab(&NewCanvasTab, window, cx)
-                });
-            }),
-        )
-        .item(
-            item(
-                IconName::Building2,
-                language::text(cx, "workspace.new_tab.tower"),
-                language::text(cx, "workspace.new_tab.tower_why"),
+                IconName::Bot,
+                says("workspace.new_tab.running"),
+                says("workspace.new_tab.running_why"),
                 None,
             )
             .on_click(move |_, window, cx| {
-                let _ = tower.update(cx, |this, cx| this.open_tower(window, cx));
+                let _ = running.update(cx, |this, cx| this.new_tab_running(agent, window, cx));
             }),
+        );
+    }
+    menu.item(
+        item(
+            IconName::SquareTerminal,
+            language::text(cx, "workspace.new_tab.terminal"),
+            language::text(cx, "workspace.new_tab.terminal_why"),
+            ui::action_keys(&NewTerminalTab, None, cx),
         )
+        .on_click(move |_, window, cx| {
+            let _ = terminal.update(cx, |this, cx| {
+                this.on_new_terminal_tab(&NewTerminalTab, window, cx)
+            });
+        }),
+    )
+    .item(
+        item(
+            IconName::PenTool,
+            language::text(cx, "workspace.new_tab.canvas"),
+            language::text(cx, "workspace.new_tab.canvas_why"),
+            ui::action_keys(&NewCanvasTab, None, cx),
+        )
+        .on_click(move |_, window, cx| {
+            let _ = canvas.update(cx, |this, cx| {
+                this.on_new_canvas_tab(&NewCanvasTab, window, cx)
+            });
+        }),
+    )
+    .item(
+        item(
+            IconName::Building2,
+            language::text(cx, "workspace.new_tab.tower"),
+            language::text(cx, "workspace.new_tab.tower_why"),
+            None,
+        )
+        .on_click(move |_, window, cx| {
+            let _ = tower.update(cx, |this, cx| this.open_tower(window, cx));
+        }),
+    )
 }
 
 /// A two-line menu entry: icon, label, muted description, the keys bound to
@@ -1851,6 +1894,7 @@ done
                     session: None,
                     title: Some("kept".into()),
                     served: Some("kept".into()),
+                    agent: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -3136,6 +3180,7 @@ exec /bin/cat >/dev/null
                             session: None,
                             title: None,
                             served: None,
+                            agent: None,
                         }),
                         pinned: false,
                         focused: 0,

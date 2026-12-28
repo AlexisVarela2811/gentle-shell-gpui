@@ -30,7 +30,11 @@ impl SessionView {
         // conversation, mid-turn once the turn ends, and the chip shows both
         // until then.
         let current = self.mode;
-        let default = self.default_mode.or(current);
+        // The saved default is Gentle Shell's.
+        let default = self
+            .default_mode
+            .filter(|_| self.agent.is_none())
+            .or(current);
         let pending = default.filter(|d| current.is_some_and(|c| c != *d));
         let (icon, color) = mode_style(current);
         let weak = cx.entity().downgrade();

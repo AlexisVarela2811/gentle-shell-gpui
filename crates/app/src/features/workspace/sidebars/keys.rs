@@ -618,6 +618,7 @@ mod tests {
                     session: None,
                     title: None,
                     served: None,
+                    agent: None,
                 }),
                 pinned: false,
                 focused: 0,

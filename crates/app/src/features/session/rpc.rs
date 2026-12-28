@@ -1101,7 +1101,7 @@ impl SessionView {
         self.request(
             json!({"type": "get_available_models"}),
             cx,
-            |this, result, _| {
+            |this, result, cx| {
                 this.models.loaded = true;
                 this.models.rev += 1;
                 if let Some(data) = this.report(result) {
@@ -1111,6 +1111,11 @@ impl SessionView {
                         .flatten()
                         .filter_map(ModelInfo::parse)
                         .collect();
+                }
+                // Another agent says its models only once it has started, and
+                // which one is in use, its window and its levels with them.
+                if this.agent.is_some() {
+                    this.refresh_model(cx);
                 }
             },
         );
@@ -1236,6 +1241,7 @@ impl SessionView {
             return;
         }
         self.shown_attachment = snapshot["attachment"].as_u64();
+        self.sync_agent(cx);
         self.reconnecting = false;
         self.waking = None;
         // Image fetches sent before it may have been lost on the way.
@@ -1921,6 +1927,8 @@ impl SessionView {
             || !first
             || self.session_name.is_some()
             || self.remote.is_some()
+            // Gentle Shell writes the title, on its own account.
+            || self.agent.is_some()
             || self.title_asked == Some(self.conversation())
         {
             return;
@@ -2207,6 +2215,8 @@ impl SessionView {
             || self.awaiting_workspace_snapshot
             || self.link().is_none()
             || self.remote.is_some()
+            // Its extension is Gentle Shell's.
+            || self.agent.is_some()
         {
             return;
         }

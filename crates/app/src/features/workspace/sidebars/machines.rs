@@ -829,20 +829,20 @@ impl Workspace {
                                     let (agent, terminal) = (weak.clone(), weak.clone());
                                     let (agent_machine, shell_machine) =
                                         (fingerprint.clone(), fingerprint.clone());
-                                    menu.min_w(rems(260. / 16.).to_pixels(window.rem_size()))
-                                        .item(
-                                            item(
-                                                IconName::SquareTerminal,
-                                                "workspace.pane_kind.terminal",
-                                                if can_terminal {
-                                                    "workspace.machines.terminal_home"
-                                                } else {
-                                                    "workspace.machines.terminal_unavailable"
-                                                },
-                                            )
-                                            .disabled(!can_terminal)
-                                            .on_click(
-                                                move |_, window, cx| {
+                                    let mut menu =
+                                        menu.min_w(rems(260. / 16.).to_pixels(window.rem_size()))
+                                            .item(
+                                                item(
+                                                    IconName::SquareTerminal,
+                                                    "workspace.pane_kind.terminal",
+                                                    if can_terminal {
+                                                        "workspace.machines.terminal_home"
+                                                    } else {
+                                                        "workspace.machines.terminal_unavailable"
+                                                    },
+                                                )
+                                                .disabled(!can_terminal)
+                                                .on_click(move |_, window, cx| {
                                                     let (rows, cols) = INITIAL_GRID;
                                                     let _ = terminal.update(cx, |this, cx| {
                                                         // In the account's home there.
@@ -858,34 +858,62 @@ impl Workspace {
                                                             cx,
                                                         )
                                                     });
-                                                },
-                                            ),
-                                        )
-                                        .item(
-                                            item(
-                                                IconName::Bot,
-                                                "workspace.pane_kind.agent",
-                                                "workspace.machines.agent_folder",
+                                                }),
                                             )
-                                            .on_click(
-                                                move |_, window, cx| {
+                                            .item(
+                                                item(
+                                                    IconName::Bot,
+                                                    "workspace.pane_kind.agent",
+                                                    "workspace.machines.agent_folder",
+                                                )
+                                                .on_click(move |_, window, cx| {
                                                     let _ = agent.update(cx, |this, cx| {
                                                         this.open_remote_explorer(
                                                             agent_machine.clone(),
+                                                            None,
                                                             None,
                                                             window,
                                                             cx,
                                                         )
                                                     });
-                                                },
-                                            ),
-                                        )
-                                        .item(Self::add_machine_space_item(
-                                            weak.clone(),
-                                            fingerprint.clone(),
-                                            machine_name.clone(),
-                                            cx,
-                                        ))
+                                                }),
+                                            );
+                                    for running in
+                                        crate::features::remote::other_agents(&fingerprint, cx)
+                                    {
+                                        let (agent, machine) = (weak.clone(), fingerprint.clone());
+                                        let name = crate::features::remote::agent_name(running);
+                                        let label = name.to_string();
+                                        let detail =
+                                            language::text(cx, "workspace.machines.agent_folder");
+                                        menu = menu.item(
+                                            PopupMenuItem::element(move |_, _| {
+                                                super::super::view::menu_row(
+                                                    IconName::Bot,
+                                                    label.clone(),
+                                                    detail.clone(),
+                                                    None,
+                                                )
+                                            })
+                                            .on_click(move |_, window, cx| {
+                                                let _ = agent.update(cx, |this, cx| {
+                                                    this.open_remote_explorer(
+                                                        machine.clone(),
+                                                        Some(running),
+                                                        None,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                });
+                                            }),
+                                        );
+                                    }
+                                    menu.item(Self::add_machine_space_item(
+                                        weak.clone(),
+                                        fingerprint.clone(),
+                                        machine_name.clone(),
+                                        cx,
+                                    ))
                                 })
                                 .on_open_change(|open, window, cx| {
                                     crate::features::browser::popover_open(
@@ -3498,6 +3526,7 @@ mod tests {
                     session: None,
                     title: Some(served.into()),
                     served: Some(served.into()),
+                    agent: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -4259,6 +4288,7 @@ mod tests {
                     session: None,
                     title: Some("held".into()),
                     served: Some("held".into()),
+                    agent: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -4965,6 +4995,7 @@ mod tests {
                     session: None,
                     title: Some("here".into()),
                     served: None,
+                    agent: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -5361,6 +5392,7 @@ mod tests {
                     session: None,
                     title: Some("here".into()),
                     served: None,
+                    agent: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -5469,6 +5501,7 @@ mod tests {
                 session: None,
                 title: Some("here".into()),
                 served: None,
+                agent: None,
             })
         };
         let mut space = Space::new("app".into(), root.clone());
@@ -5773,6 +5806,7 @@ mod tests {
                     session: None,
                     title: Some("here".into()),
                     served: None,
+                    agent: None,
                 }),
                 pinned: false,
                 focused: 0,

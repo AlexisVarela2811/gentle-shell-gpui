@@ -1148,8 +1148,11 @@ impl SessionView {
 
     fn render_hero(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let version = self.backend.version.clone().unwrap_or_default();
-        let needs_sign_in =
-            self.backend.is_ready() && self.models.loaded && self.models.available.is_empty();
+        // The sign-ins the app offers are Gentle Shell's.
+        let needs_sign_in = self.agent.is_none()
+            && self.backend.is_ready()
+            && self.models.loaded
+            && self.models.available.is_empty();
         // The banner is ~175px per unit of scale; shrink it to fit the pane.
         let scale = ((self.pane_width.get() - 48.) / 175.).clamp(1.5, 4.0);
         v_flex()
@@ -1169,7 +1172,9 @@ impl SessionView {
                     .font_family(ui::mono())
                     .text_size(ui::code_rems(12.))
                     .text_color(ui::faint())
-                    .child(if version.is_empty() {
+                    .child(if let Some(agent) = self.agent {
+                        crate::features::remote::agent_name(agent).to_string()
+                    } else if version.is_empty() {
                         String::new()
                     } else {
                         format!("v{version}")
@@ -1262,7 +1267,10 @@ impl SessionView {
         } else {
             language::text(cx, "session.view.try_again")
         };
-        let (title, body): (String, String) = match &self.backend.status {
+        let named = |key, agent| {
+            language::text(cx, key).replace("{agent}", crate::features::remote::agent_name(agent))
+        };
+        let (mut title, mut body): (String, String) = match &self.backend.status {
             BackendStatus::Starting | BackendStatus::Ready(_) => {
                 let label = match (&self.remote, &self.backend.status) {
                     (Some(at), BackendStatus::Ready(_)) if self.reconnecting => {
@@ -1301,6 +1309,16 @@ impl SessionView {
             ),
             BackendStatus::Exited(_) => self.stopped_card_text(cx).expect("the backend is Exited"),
         };
+        let mut help = None;
+        if let Some(agent) = self.agent {
+            title = match self.backend.status {
+                BackendStatus::Exited(_) => named("session.agent.stopped", agent),
+                _ => named("session.agent.could_not_start", agent),
+            };
+            // Its server has its last words, not this end of the link.
+            body = self.failure(cx).unwrap_or(body);
+            help = self.agent_help(&body, cx);
+        }
         Some(
             ui::card()
                 .mt_6()
@@ -1332,6 +1350,7 @@ impl SessionView {
                         .whitespace_normal()
                         .child(body),
                 )
+                .children(help.map(|(says, command)| self.render_agent_help(0, says, command, cx)))
                 .child(
                     h_flex().child(folder_missing_action("backend-restart", |button| {
                         button
@@ -1543,6 +1562,9 @@ impl SessionView {
                         self.expired_login_card(ix, error, cx)
                             .unwrap_or_else(|| notice_card(NoticeLevel::Error, error)),
                     );
+                    if let Some((says, command)) = self.agent_help(error, cx) {
+                        column = column.child(self.render_agent_help(ix + 1, says, command, cx));
+                    }
                 }
                 if let Some(hint) = self.balance_hint(ix, cx) {
                     column = column.child(hint);
@@ -1613,6 +1635,55 @@ impl SessionView {
                     .into_any_element(),
             },
         }
+    }
+
+    /// What the tab's agent needs: in words, the command, and a terminal of
+    /// the machine it runs on with it typed.
+    fn render_agent_help(
+        &self,
+        ix: usize,
+        says: String,
+        command: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut card = v_flex()
+            .debug_selector(|| "agent-help".into())
+            .w_full()
+            .gap_2()
+            .text_size(rems(13. / 16.))
+            .text_color(ui::fg())
+            .child(says);
+        if let Some(command) = command {
+            card = card
+                .child(
+                    div()
+                        .text_color(ui::muted())
+                        .child(language::text(cx, "session.agent.run_this")),
+                )
+                .child(
+                    ui::well_box()
+                        .p_3()
+                        .font_family(ui::mono())
+                        .text_size(ui::code_rems(12.))
+                        .whitespace_normal()
+                        .child(command.clone()),
+                )
+                .child(
+                    h_flex().child(
+                        div().debug_selector(|| "agent-help-terminal".into()).child(
+                            ActionButton::new(("agent-help-terminal", ix))
+                                .primary()
+                                .small()
+                                .icon(Icon::new(IconName::SquareTerminal))
+                                .label(language::text(cx, "session.agent.open_terminal"))
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(super::SessionEvent::TypeInTerminal(command.clone()))
+                                })),
+                        ),
+                    ),
+                );
+        }
+        card
     }
 
     /// In place of the raw refresh error (a stack trace) when a provider's

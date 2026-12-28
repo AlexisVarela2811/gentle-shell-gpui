@@ -29,6 +29,7 @@ use gpui_kit::component::text::TextViewState;
 use gpui_kit::*;
 use pi_rpc::UiAnswer;
 use pi_rpc::remote::relay;
+use pi_rpc::remote::relay::Agent;
 use serde_json::{Value, json};
 
 use crate::features::remote;
@@ -103,6 +104,8 @@ pub struct CommandCenter {
     /// The agents of those whose tab is built. Weak: a closed tab's agent
     /// must stop.
     agents: HashMap<SessionKey, WeakEntity<SessionView>>,
+    /// The agents of those that don't run Gentle Shell.
+    runs: HashMap<SessionKey, Agent>,
     /// What this computer's server calls the sessions of the tabs not built
     /// yet.
     served: HashMap<SessionKey, String>,
@@ -119,6 +122,8 @@ pub struct CommandCenter {
     /// Where a new session goes, by its id, when it isn't the workspace shown:
     /// another one, or a machine.
     new_in: Option<String>,
+    /// What a new session runs, when it isn't Gentle Shell.
+    new_agent: Option<Agent>,
     /// The messages each waiting for a machine to start its session.
     starting: Vec<Starting>,
     for_you: ForYou<SessionKey>,
@@ -470,6 +475,7 @@ impl CommandCenter {
         Self {
             sessions: Vec::new(),
             agents: HashMap::new(),
+            runs: HashMap::new(),
             served: HashMap::new(),
             given: HashMap::new(),
             told: None,
@@ -477,6 +483,7 @@ impl CommandCenter {
             workspace: 0,
             machines: Vec::new(),
             new_in: None,
+            new_agent: None,
             starting: Vec::new(),
             for_you: ForYou::default(),
             chosen: None,
@@ -632,7 +639,7 @@ impl CommandCenter {
     fn called(&self, entry: &SessionEntry<SessionKey>) -> String {
         let mut others = self.sessions.iter().filter(|other| other.key != entry.key);
         match others.any(|other| other.title == entry.title) {
-            true => format!("{} · {}", entry.title, view::place(entry)),
+            true => format!("{} · {}", entry.title, self.place_and_agent(entry)),
             false => entry.title.clone(),
         }
     }
@@ -1357,6 +1364,7 @@ impl CommandCenter {
             to,
         });
         self.new_in = None;
+        self.new_agent = None;
         self.panel_scroll.set_offset(Point::default());
         self.note = None;
         self.all_said = false;
@@ -2061,7 +2069,17 @@ impl CommandCenter {
     pub fn writes_to(&self) -> impl PartialEq + use<> {
         let to = self.recipient();
         let to = to.map(|to| (to.talk, to.subagent.map(|subagent| subagent.id)));
-        (to, self.new_in.clone())
+        (to, self.new_in.clone(), self.new_agent)
+    }
+
+    /// The sessions there are run these, those not in it Gentle Shell.
+    pub fn set_runs(&mut self, runs: HashMap<SessionKey, Agent>) {
+        self.runs = runs;
+    }
+
+    /// What a new session is to run, when it isn't Gentle Shell.
+    pub fn new_agent(&self) -> Option<Agent> {
+        self.new_agent
     }
 
     /// What was picked opened behind this screen, in the tab of `key`.

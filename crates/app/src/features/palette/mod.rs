@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
+use pi_rpc::remote::relay::Agent;
 
 use gentle_core::command_key;
 use gentle_core::commands::Screen;
@@ -24,7 +25,7 @@ mod sources;
 mod tests;
 mod view;
 
-use commands::{card_rows, command_row, screen_rows};
+use commands::{agent_tab_rows, card_rows, command_row, screen_rows};
 pub use sources::switch_branch;
 pub(crate) use sources::walk_files;
 use sources::{Branch, list_branches};
@@ -61,6 +62,8 @@ pub enum PaletteAction {
     Agents,
     /// A new tab with an agent pane.
     NewTab,
+    /// The same, on another agent than Gentle Shell.
+    NewTabRunning(Agent),
     NewTerminalTab,
     NewCanvasTab,
     /// A new pane of the focused kind, tiled Hyprland-style.
@@ -288,6 +291,8 @@ pub struct PaletteInput {
     pub category: Category,
     /// Current window tab placement; determines the available view command.
     pub tab_layout: TabLayout,
+    /// The agents a new tab can run besides Gentle Shell.
+    pub agents: Vec<Agent>,
     /// The browser card with the keyboard: its commands come first.
     pub browser_card: Option<BrowserCard>,
 }
@@ -359,6 +364,7 @@ impl PaletteView {
             .map(|card| card_rows(card, cx))
             .unwrap_or_default();
         commands.extend(screen_rows(input.tab_layout, cx));
+        commands.extend(agent_tab_rows(&input.agents, cx));
         commands.extend(
             input
                 .commands

@@ -126,7 +126,11 @@ impl Workspace {
         } else {
             session.cwd
         };
-        self.open_tab(PaneKind::Agent, cwd, None, Some(session.path), window, cx);
+        let agent = session
+            .agent
+            .as_deref()
+            .and_then(crate::features::remote::agent_of_file);
+        self.open_tab_running(agent, cwd, Some(session.path), window, cx);
         self.schedule_save(cx);
         cx.notify();
     }

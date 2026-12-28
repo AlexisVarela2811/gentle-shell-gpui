@@ -31,6 +31,8 @@ pub(super) enum SpaceMenuItem {
     MoveUp,
     MoveDown,
     NewAgentTab,
+    /// The same, on another agent than Gentle Shell.
+    NewTabRunning(Agent),
     NewTerminalTab,
     NewCanvasTab,
     NewTowerTab,
@@ -47,6 +49,10 @@ impl SpaceMenuItem {
             Self::Badge => ("workspace.menu.badge", IconName::Palette),
             Self::MoveUp => ("workspace.tabs.move_up", IconName::ArrowUp),
             Self::MoveDown => ("workspace.tabs.move_down", IconName::ArrowDown),
+            Self::NewTabRunning(agent) => {
+                return PopupMenuItem::new(new_tab_running_label(agent, cx))
+                    .icon(Icon::new(IconName::Bot));
+            }
             Self::NewAgentTab => ("workspace.menu.new_agent_tab", IconName::Bot),
             Self::NewTerminalTab => ("workspace.menu.new_terminal_tab", IconName::SquareTerminal),
             Self::NewCanvasTab => ("workspace.menu.new_canvas_tab", IconName::PenTool),
@@ -56,6 +62,12 @@ impl SpaceMenuItem {
         };
         PopupMenuItem::new(language::text(cx, key)).icon(Icon::new(icon))
     }
+}
+
+/// "New Claude tab".
+pub(super) fn new_tab_running_label(agent: Agent, cx: &App) -> String {
+    language::text(cx, "workspace.menu.new_tab_running")
+        .replace("{agent}", crate::features::remote::agent_name(agent))
 }
 
 /// `item` doing `action` once the menu closed and its event dispatch is
@@ -86,6 +98,8 @@ pub(super) fn deferred_item(
 /// Continue last session shows greyed.
 pub(super) struct AddMenu {
     pub agent: AddMenuAction,
+    /// The other agents a tab there can run.
+    pub others: Vec<(Agent, AddMenuAction)>,
     pub terminal: Option<AddMenuAction>,
     pub resume: Option<AddMenuAction>,
 }
@@ -210,8 +224,20 @@ impl Workspace {
                 }
             })
         };
+        let others = crate::features::remote::agents_here(&space.root, cx)
+            .into_iter()
+            .map(|agent| -> (Agent, AddMenuAction) {
+                let open: AddMenuAction = Rc::new(move |this, window, cx| {
+                    if let Some(index) = this.spaces.iter().position(|space| space.id == id) {
+                        this.open_workspace_tab_running(index, agent, window, cx);
+                    }
+                });
+                (agent, open)
+            })
+            .collect();
         let actions = AddMenu {
             agent: tab(PaneKind::Agent),
+            others,
             terminal: Some(tab(PaneKind::Terminal)),
             resume: Some(Rc::new(move |this, window, cx| {
                 if let Some(index) = this.spaces.iter().position(|space| space.id == id) {
@@ -245,6 +271,7 @@ impl Workspace {
                 };
                 let AddMenu {
                     agent,
+                    others,
                     terminal,
                     resume,
                 } = actions;
@@ -268,6 +295,10 @@ impl Workspace {
                 let mut menu = menu
                     .min_w(rems(160. / 16.).to_pixels(window.rem_size()))
                     .item(new_agent);
+                for (agent, open) in others {
+                    let item = SpaceMenuItem::NewTabRunning(agent).item(cx);
+                    menu = menu.item(deferred_item(item, &weak, Some(open)));
+                }
                 if let Some(new_terminal) = new_terminal {
                     menu = menu.item(new_terminal);
                 }
@@ -317,7 +348,13 @@ impl Workspace {
         let canvas = weak.clone();
         let tower = weak.clone();
         let new_space = weak.clone();
-        let delete = weak;
+        let delete = weak.clone();
+        let others = weak
+            .upgrade()
+            .and_then(|this| Some(this.read(cx).spaces.get(index)?.root.clone()))
+            .map(|root| crate::features::remote::agents_here(&root, cx))
+            .unwrap_or_default();
+        let running = weak.clone();
         let menu = menu
             .min_w(rems(220. / 16.).to_pixels(window.rem_size()))
             .item(
@@ -342,38 +379,48 @@ impl Workspace {
         } else {
             menu
         };
+        let mut menu = menu
+            .item(
+                SpaceMenuItem::Badge
+                    .item(cx)
+                    .on_click(move |_, window, cx| {
+                        let _ = badge.update(cx, |this, cx| {
+                            // Open the picker where the menu was.
+                            if let Some(position) = this.open_menu.as_ref().map(|m| m.position) {
+                                this.open_badge_picker(
+                                    super::badge::BadgeTarget::Workspace(index),
+                                    position,
+                                    window,
+                                    cx,
+                                )
+                            }
+                        });
+                    }),
+            )
+            .separator()
+            .item(
+                SpaceMenuItem::NewAgentTab
+                    .item(cx)
+                    .on_click(move |_, window, cx| {
+                        let _ = agent.update(cx, |this, cx| {
+                            this.switch_workspace(index, window, cx);
+                            let Some(root) = this.space().map(|s| s.root.clone()) else {
+                                return;
+                            };
+                            this.open_tab(PaneKind::Agent, root, None, None, window, cx);
+                        });
+                    }),
+            );
+        for agent in others {
+            let running = running.clone();
+            let item = SpaceMenuItem::NewTabRunning(agent).item(cx);
+            menu = menu.item(item.on_click(move |_, window, cx| {
+                let _ = running.update(cx, |this, cx| {
+                    this.open_workspace_tab_running(index, agent, window, cx)
+                });
+            }));
+        }
         menu.item(
-            SpaceMenuItem::Badge
-                .item(cx)
-                .on_click(move |_, window, cx| {
-                    let _ = badge.update(cx, |this, cx| {
-                        // Open the picker where the menu was.
-                        if let Some(position) = this.open_menu.as_ref().map(|m| m.position) {
-                            this.open_badge_picker(
-                                super::badge::BadgeTarget::Workspace(index),
-                                position,
-                                window,
-                                cx,
-                            )
-                        }
-                    });
-                }),
-        )
-        .separator()
-        .item(
-            SpaceMenuItem::NewAgentTab
-                .item(cx)
-                .on_click(move |_, window, cx| {
-                    let _ = agent.update(cx, |this, cx| {
-                        this.switch_workspace(index, window, cx);
-                        let Some(root) = this.space().map(|s| s.root.clone()) else {
-                            return;
-                        };
-                        this.open_tab(PaneKind::Agent, root, None, None, window, cx);
-                    });
-                }),
-        )
-        .item(
             SpaceMenuItem::NewTerminalTab
                 .item(cx)
                 .on_click(move |_, window, cx| {
@@ -647,7 +694,13 @@ impl Workspace {
                             .icon(Icon::new(IconName::Plus))
                             .on_click(move |_, window, cx| {
                                 let _ = weak.update(cx, |ws, cx| {
-                                    ws.open_remote_explorer(fingerprint.clone(), None, window, cx)
+                                    ws.open_remote_explorer(
+                                        fingerprint.clone(),
+                                        None,
+                                        None,
+                                        window,
+                                        cx,
+                                    )
                                 });
                             }),
                         );

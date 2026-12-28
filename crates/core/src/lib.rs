@@ -3,6 +3,7 @@
 //! no OS APIs (see docs/adr/0002-nucleo-puro-incremental.md).
 
 pub mod activity;
+pub mod agent_help;
 pub mod agent_settings;
 pub mod alert_timing;
 pub mod appearance_preview;
@@ -73,6 +74,7 @@ pub mod remote_path;
 pub mod remote_tab_close;
 pub mod screen;
 pub mod scroll;
+pub mod server_state;
 pub mod session_stats;
 pub mod session_title;
 pub mod sessions;

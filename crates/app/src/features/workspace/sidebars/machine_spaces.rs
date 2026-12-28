@@ -31,6 +31,7 @@ use gentle_core::command_center::Site;
 use gentle_core::paths;
 use gentle_core::remote_machines::{self as machines, Pin, Placement};
 use gentle_core::workspaces::reorder_workspaces;
+use pi_rpc::remote::relay::Agent;
 
 /// What Machines lists of a machine: its sessions, its shells open in a
 /// pane (and their titles), and those open in none.
@@ -395,8 +396,9 @@ impl MachineSpaces {
 /// The items of a machine workspace's right-click menu, in order (`None`: a
 /// separator): a local workspace's, but Project group… (local groups) and
 /// New canvas tab and New tower tab (they run on this computer); Move up /
-/// Move down after Badge…; New terminal tab only with `terminals`.
-pub(super) fn space_menu(terminals: bool) -> Vec<Option<SpaceMenuItem>> {
+/// Move down after Badge…; New terminal tab only with `terminals`, and one
+/// for each of the other `agents` it runs.
+pub(super) fn space_menu(agents: &[Agent], terminals: bool) -> Vec<Option<SpaceMenuItem>> {
     use SpaceMenuItem::*;
     let mut items = vec![
         Some(Rename),
@@ -406,6 +408,7 @@ pub(super) fn space_menu(terminals: bool) -> Vec<Option<SpaceMenuItem>> {
         None,
         Some(NewAgentTab),
     ];
+    items.extend(agents.iter().map(|agent| Some(NewTabRunning(*agent))));
     if terminals {
         items.push(Some(NewTerminalTab));
     }
@@ -510,7 +513,7 @@ impl Workspace {
         else {
             return;
         };
-        start_agent(machine, &root, window, cx);
+        start_agent(machine, &root, None, window, cx);
     }
 
     /// Follow Remote access: machines removed from the list, to forget their
@@ -1190,7 +1193,17 @@ impl Workspace {
             (machine.to_owned(), root.to_owned()),
         );
         let agent: AddMenuAction =
-            Rc::new(move |_, window, cx| start_agent(&agent_at.0, &agent_at.1, window, cx));
+            Rc::new(move |_, window, cx| start_agent(&agent_at.0, &agent_at.1, None, window, cx));
+        let others = remote::other_agents(machine, cx)
+            .into_iter()
+            .map(|agent| -> (Agent, AddMenuAction) {
+                let at = (machine.to_owned(), root.to_owned());
+                let open: AddMenuAction = Rc::new(move |_, window, cx| {
+                    start_agent(&at.0, &at.1, Some(agent), window, cx)
+                });
+                (agent, open)
+            })
+            .collect();
         let terminal = can_terminal.then(|| -> AddMenuAction {
             Rc::new(move |this, window, cx| {
                 let (rows, cols) = INITIAL_GRID;
@@ -1207,6 +1220,7 @@ impl Workspace {
                 });
         let actions = AddMenu {
             agent,
+            others,
             terminal,
             resume,
         };
@@ -1297,6 +1311,7 @@ impl Workspace {
             .machine_spaces
             .place(machine, root)
             .map_or((false, false), |(at, count)| (at > 0, at + 1 < count));
+        let agents = remote::other_agents(machine, cx);
         let (machine, root) = (machine.to_owned(), root.to_owned());
         let action = move |item: SpaceMenuItem| -> Option<AddMenuAction> {
             let (machine, root, name) = (machine.clone(), root.clone(), name.clone());
@@ -1324,8 +1339,11 @@ impl Workspace {
                 // What starts something on the machine waits for it.
                 _ if !connected => return None,
                 SpaceMenuItem::NewAgentTab => {
-                    Rc::new(move |_, window, cx| start_agent(&machine, &root, window, cx))
+                    Rc::new(move |_, window, cx| start_agent(&machine, &root, None, window, cx))
                 }
+                SpaceMenuItem::NewTabRunning(agent) => Rc::new(move |_, window, cx| {
+                    start_agent(&machine, &root, Some(agent), window, cx)
+                }),
                 SpaceMenuItem::NewTerminalTab => Rc::new(move |this, window, cx| {
                     let (rows, cols) = INITIAL_GRID;
                     let start = StartTerminal::Open {
@@ -1348,7 +1366,7 @@ impl Workspace {
             position,
             move |mut menu, window, cx| {
                 menu = menu.min_w(rems(220. / 16.).to_pixels(window.rem_size()));
-                for item in space_menu(terminals) {
+                for item in space_menu(&agents, terminals) {
                     menu = match item {
                         None => menu.separator(),
                         Some(item) => menu.item(deferred_item(item.item(cx), &weak, action(item))),
@@ -1451,9 +1469,16 @@ impl Workspace {
     }
 }
 
-/// Start an agent in `folder` on `machine`, warning why not.
-fn start_agent(machine: &str, folder: &str, window: &mut Window, cx: &mut App) {
-    if let Err(why) = remote::open_session(machine, folder, cx) {
+/// Start `agent`, or Gentle Shell without one, in `folder` on `machine`,
+/// warning why not.
+fn start_agent(
+    machine: &str,
+    folder: &str,
+    agent: Option<Agent>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if let Err(why) = remote::open_session(machine, folder, agent, cx) {
         let why = open_failure(machine, why, cx);
         window.push_notification(Notification::warning(why), cx);
     }
@@ -2200,12 +2225,12 @@ mod tests {
             None,
             Some(Delete),
         ];
-        assert_eq!(super::space_menu(true), with);
+        assert_eq!(super::space_menu(&[], true), with);
         let without: Vec<_> = with
             .into_iter()
             .filter(|item| *item != Some(NewTerminalTab))
             .collect();
-        assert_eq!(super::space_menu(false), without);
+        assert_eq!(super::space_menu(&[], false), without);
     }
 
     /// While its machine is away, the items that start something there
@@ -3788,7 +3813,7 @@ mod tests {
         cx.update(|_, cx| {
             remote::reconnect(&machine, None, &pi_rpc::remote::plain::hello(), cx);
             crate::shared::language::use_for_test("es", cx);
-            let why = remote::open_session(&machine, "/srv/app", cx).unwrap_err();
+            let why = remote::open_session(&machine, "/srv/app", None, cx).unwrap_err();
             assert_eq!(
                 super::open_failure(&machine, why, cx),
                 format!("{} no está conectada ahora mismo.", saved.name)

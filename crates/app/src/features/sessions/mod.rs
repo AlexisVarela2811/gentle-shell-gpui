@@ -37,6 +37,7 @@ use gentle_core::sessions::{MAX_SCAN_BYTES, SessionSummary};
 use gpui_kit::component::input::InputState;
 use gpui_kit::*;
 use pi_rpc::desktop_rpc::{SessionEntry, SessionsScope};
+use pi_rpc::remote::relay::Agent;
 
 use crate::features::session::{ReadTicket, SessionView};
 
@@ -56,6 +57,12 @@ pub fn file_title(path: &Path) -> Option<String> {
     (summary.name.is_some() || summary.first_message.is_some()).then(|| summary.title())
 }
 
+/// The agent that goes on with the conversation in the file at `path`, as its
+/// header says; `None` is Gentle Shell. Blocking: call off the UI thread.
+pub(crate) fn file_agent(path: &Path) -> Option<Agent> {
+    crate::features::remote::agent_of_file(&summary::cached_summary(path)?.agent?)
+}
+
 /// The saved sessions of `cwd`'s project, newest first, with their files
 /// resolved so a tab's spelling of one still matches, and the backend `cwd`'s
 /// agents run on (whose own spelling of an open tab's file
@@ -68,7 +75,15 @@ pub(crate) fn project_sessions(
     let backend = crate::features::backend::for_tab(cwd);
     let project = gentle_core::sessions::ProjectCwds::new(cwd, &backend);
     let resolved = |path: &Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let sessions = discovery::list_project_sessions(agent_home, &project, Scope::Project)
+    let mut listed = discovery::list_project_sessions(agent_home, &project, Scope::Project);
+    let others = discovery::others_dir();
+    listed.extend(discovery::list_others(
+        others.as_deref(),
+        cwd,
+        Scope::Project,
+    ));
+    gentle_core::sessions::sort_newest_first(&mut listed);
+    let sessions = listed
         .into_iter()
         .map(|mut session| {
             session.path = resolved(&session.path);
@@ -254,7 +269,8 @@ pub struct SessionsView {
     /// past conversations are that machine's, never this computer's files.
     machine: Option<String>,
     source: Source,
-    /// The files' summaries (`Source::Files`).
+    /// The files' summaries (`Source::Files`), or with Gentle Shell's own list
+    /// (`Source::Shell`) only the conversations of other agents.
     sessions: Vec<SessionSummary>,
     /// The listed files that are `current` under any spelling, resolved
     /// when the list loads so drawing a row never touches the disk.
@@ -272,6 +288,8 @@ pub struct SessionsView {
     open_tabs: Vec<OpenTab>,
     renaming: Option<Renaming>,
     _load: Task<()>,
+    /// The other agents' conversations, read beside Gentle Shell's list.
+    _others: Task<()>,
     /// The rename or delete in flight.
     _manage: Task<()>,
     _subscriptions: Vec<Subscription>,

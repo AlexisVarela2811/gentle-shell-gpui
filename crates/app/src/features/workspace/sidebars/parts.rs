@@ -221,6 +221,7 @@ impl Workspace {
                 if tab.shown { ui::fg() } else { ui::muted() },
                 cx,
             ))
+            .children(tab.agent.map(crate::features::workspace::view::agent_chip))
             .when(tab.pinned, |d| {
                 d.child(Icon::new(IconName::Pin).xsmall().text_color(ui::faint()))
             })

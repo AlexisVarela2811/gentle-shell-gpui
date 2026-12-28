@@ -159,6 +159,8 @@ pub enum DeleteBlocker {
     OpenInTab,
     /// A Gentle Shell somewhere (a terminal, another app) runs it.
     Running,
+    /// This computer's server keeps it, on another agent than Gentle Shell.
+    OnServer,
 }
 
 /// Whether deleting a session would pull it from under someone: a tab that

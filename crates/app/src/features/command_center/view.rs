@@ -19,6 +19,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use pi_rpc::UiAnswer;
 use pi_rpc::desktop_rpc::SessionQuestionContext;
+use pi_rpc::remote::relay::Agent;
 
 use super::map::{count_words, entry_words, number_badge, state_words, tasks_done, unreached};
 use super::{
@@ -717,7 +718,7 @@ impl CommandCenter {
     fn render_target(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let shown = match (self.recipient(), self.new_in()) {
             (Some(to), _) => self.whose(&to),
-            (None, Some(site)) => self.new_in_words(site, cx),
+            (None, Some(site)) => running(self.new_in_words(site, cx), self.new_agent),
             (None, None) => language::text(cx, "command_center.new_session"),
         };
         let height = rems(MENU_MAX_HEIGHT / 16.).to_pixels(window.rem_size());
@@ -778,6 +779,7 @@ impl CommandCenter {
             Some(id) => self.choose_new_in(id.clone(), window, cx),
             None => self.choose_to(choice.to.clone(), window, cx),
         }
+        self.new_agent = choice.agent;
         self.focus_message(window, cx);
     }
 
@@ -794,8 +796,9 @@ impl CommandCenter {
         let nobody = self.chosen.is_none();
         let into = self.new_in().map(|site| &site.id);
         let new = |shown: bool, ix: usize, site: &Site| Choice {
-            chosen: nobody && into == Some(&site.id),
+            chosen: nobody && into == Some(&site.id) && self.new_agent.is_none(),
             to: None,
+            agent: None,
             new_in: (!shown).then(|| site.id.clone()),
             name: self.new_in_words(site, cx),
             selector: match shown {
@@ -803,11 +806,31 @@ impl CommandCenter {
                 false => format!("command-center-target-new-{ix}"),
             },
         };
+        // After each place, the same with each other agent it has.
+        let with_others = |choice: Choice, site: &Site| {
+            let agents = match self.is_machine(site) {
+                true => remote::other_agents(&site.id, cx),
+                false => remote::agents_here(std::path::Path::new(&site.at), cx),
+            };
+            let others: Vec<_> = agents
+                .into_iter()
+                .map(|agent| Choice {
+                    chosen: nobody && into == Some(&site.id) && self.new_agent == Some(agent),
+                    to: None,
+                    new_in: choice.new_in.clone(),
+                    agent: Some(agent),
+                    name: running(choice.name.clone(), Some(agent)),
+                    selector: format!("{}-{}", choice.selector, agent.as_str()),
+                })
+                .collect();
+            std::iter::once(choice).chain(others)
+        };
         let mut choices: Vec<_> = match self.workspaces.get(self.workspace) {
-            Some(site) => vec![new(true, self.workspace, site)],
+            Some(site) => with_others(new(true, self.workspace, site), site).collect(),
             None => vec![Choice {
                 chosen: nobody,
                 to: None,
+                agent: None,
                 new_in: None,
                 name: language::text(cx, "command_center.new_session"),
                 selector: "command-center-target-new".into(),
@@ -815,12 +838,15 @@ impl CommandCenter {
         };
         let others = self.workspaces.iter().enumerate();
         let others = others.filter(|(ix, _)| *ix != self.workspace);
-        choices.extend(others.map(|(ix, site)| new(false, ix, site)));
+        choices.extend(others.flat_map(|(ix, site)| with_others(new(false, ix, site), site)));
         let machines = self.machines.iter().enumerate();
         let machines = machines.filter(|(_, site)| !remote::out_of_reach(&site.id, cx));
-        choices.extend(machines.map(|(ix, site)| Choice {
-            selector: format!("command-center-target-new-on-{ix}"),
-            ..new(false, ix, site)
+        choices.extend(machines.flat_map(|(ix, site)| {
+            let choice = Choice {
+                selector: format!("command-center-target-new-on-{ix}"),
+                ..new(false, ix, site)
+            };
+            with_others(choice, site)
         }));
         choices
     }
@@ -841,7 +867,8 @@ impl CommandCenter {
                 chosen: chosen(Some(&to)),
                 to: Some(to),
                 new_in: None,
-                name: format!("{} · {}", entry.title, place(entry)),
+                agent: None,
+                name: format!("{} · {}", entry.title, self.place_and_agent(entry)),
                 selector: format!("command-center-target-{ix}"),
             });
             let agent = self.agent(&entry.key);
@@ -858,12 +885,18 @@ impl CommandCenter {
                     chosen: chosen(Some(&to)),
                     to: Some(to),
                     new_in: None,
+                    agent: None,
                     name,
                     selector: format!("command-center-target-{ix}-{n}"),
                 });
             }
         }
         choices
+    }
+
+    /// Where a session is, and its agent when it isn't Gentle Shell.
+    pub(super) fn place_and_agent(&self, entry: &SessionEntry<SessionKey>) -> String {
+        running(place(entry), self.runs.get(&entry.key).copied())
     }
 
     /// A new session in the workspace, or on the machine, `site`, in words.
@@ -1013,10 +1046,10 @@ impl CommandCenter {
             let entry = self.entry(&key)?;
             let asks = self.asks(&key, cx);
             let asks = asks.map(|question| one_line(&question.title, LINE_MOST));
-            let from = format!("{} · {}", entry.title, place(entry));
+            let from = format!("{} · {}", entry.title, self.place_and_agent(entry));
             let (first, second) = match asks {
                 Some(asks) => (asks, from),
-                None => (entry.title.clone(), place(entry)),
+                None => (entry.title.clone(), self.place_and_agent(entry)),
             };
             let number = ix + 1;
             let waits = waits(entry, cx);
@@ -1122,7 +1155,7 @@ impl CommandCenter {
             };
             let rows = found[..shown].iter().enumerate().map(|(ix, entry)| {
                 let ix = drawn + ix;
-                let from = format!("{} · {}", entry.title, place(entry));
+                let from = format!("{} · {}", entry.title, self.place_and_agent(entry));
                 let why = entry.failure.as_ref().map(|why| one_line(why, LINE_MOST));
                 let mut label = format!("{from}, {}", state_words(state, 0, false, cx).0);
                 if let Some(why) = &why {
@@ -2203,11 +2236,21 @@ fn menu_of(
     }
 }
 
+/// `words`, a session, with the agent it runs when it isn't Gentle Shell.
+fn running(words: String, agent: Option<Agent>) -> String {
+    match agent {
+        Some(agent) => format!("{words} · {}", remote::agent_name(agent)),
+        None => words,
+    }
+}
+
 /// One of the menu of who gets what is written.
 struct Choice {
     to: Option<Recipient>,
     /// The workspace of a new session, when it isn't the one shown.
     new_in: Option<String>,
+    /// What a new session runs, when it isn't Gentle Shell.
+    agent: Option<Agent>,
     name: String,
     selector: String,
     chosen: bool,

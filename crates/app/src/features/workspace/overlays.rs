@@ -70,6 +70,7 @@ impl Workspace {
             root: self.root(),
             category,
             tab_layout: self.tab_layout,
+            agents: crate::features::remote::agents_here(&self.active_cwd(cx), cx),
             browser_card,
         };
         let view = cx.new(|cx| PaletteView::new(input, window, cx));
@@ -264,6 +265,7 @@ impl Workspace {
             PaletteAction::DesktopEntry { install } => self.run_desktop_entry(install, window, cx),
             PaletteAction::OpenExplorer => self.open_explorer(window, cx),
             PaletteAction::NewTab => self.on_new_tab(&NewTab, window, cx),
+            PaletteAction::NewTabRunning(agent) => self.new_tab_running(agent, window, cx),
             PaletteAction::NewTerminalTab => self.on_new_terminal_tab(&NewTerminalTab, window, cx),
             PaletteAction::NewCanvasTab => self.on_new_canvas_tab(&NewCanvasTab, window, cx),
             PaletteAction::TilePane => self.tile(None, window, cx),
@@ -380,7 +382,7 @@ impl Workspace {
                 self.on_open_remote_session(&crate::features::remote::OpenSession(at), window, cx)
             }
             PaletteAction::NewRemoteSession(fingerprint) => {
-                self.open_remote_explorer(fingerprint, None, window, cx)
+                self.open_remote_explorer(fingerprint, None, None, window, cx)
             }
             PaletteAction::OpenFile(path) => self.open_file(path, window, cx),
             PaletteAction::SwitchBranch(branch) => self.confirm_switch_branch(branch, window, cx),
@@ -413,7 +415,7 @@ impl Workspace {
                     .iter()
                     .any(|m| m.saved.fingerprint == fingerprint)
             }) {
-                self.open_remote_explorer(fingerprint, None, window, cx);
+                self.open_remote_explorer(fingerprint, None, None, window, cx);
                 return;
             }
             // Removed since: back to this computer.
@@ -496,18 +498,19 @@ impl Workspace {
                     .is_some_and(|machine| machine.fingerprint() == fingerprint)
             });
         let tab = self.tab().map(|tab| tab.id);
-        self.open_remote_explorer(fingerprint, tab.zip(shown), window, cx);
+        self.open_remote_explorer(fingerprint, None, tab.zip(shown), window, cx);
     }
 
     /// The folder explorer on the machine whose key is `fingerprint`: its
     /// folders, read through its connection; opening one starts a session
-    /// there, which opens as a tab once it has started. With `for_tab`, a
-    /// tab's id and the folder there it shows: from that folder, and the
-    /// folder picked to show in the tab is shown there instead. Why not,
-    /// when the machine can't.
+    /// there on `agent` (Gentle Shell without one), which opens as a tab once
+    /// it has started. With `for_tab`, a tab's id and the folder there it
+    /// shows: from that folder, and the folder picked to show in the tab is
+    /// shown there instead. Why not, when the machine can't.
     pub(super) fn open_remote_explorer(
         &mut self,
         fingerprint: String,
+        agent: Option<Agent>,
         for_tab: Option<(usize, crate::features::git::Folder)>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -551,9 +554,12 @@ impl Workspace {
                                     this.pick_folder_there(&fingerprint, &folder, window, cx);
                                 } else if let Some(message) = message {
                                     this.start_there(&fingerprint, &folder, message, window, cx);
-                                } else if let Err(why) =
-                                    crate::features::remote::open_session(&fingerprint, &folder, cx)
-                                {
+                                } else if let Err(why) = crate::features::remote::open_session(
+                                    &fingerprint,
+                                    &folder,
+                                    agent,
+                                    cx,
+                                ) {
                                     window.push_notification(Notification::warning(why), cx);
                                 }
                             }
@@ -577,6 +583,37 @@ impl Workspace {
         }
     }
 
+    /// A new terminal tab where agent pane `id` runs, on this computer or on
+    /// its machine, with `command` typed for the user to run it. Where none
+    /// can open, the clipboard holds it.
+    pub(super) fn type_in_agent_terminal(
+        &mut self,
+        id: PaneId,
+        command: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::remote::StartTerminal;
+        match self.pane_terminal_start(id, cx).flatten() {
+            None => {
+                let session = self.panes.get(&id).and_then(|pane| pane.session.as_ref());
+                let cwd = session.map(|session| session.read(cx).cwd().clone());
+                let cwd = cwd.unwrap_or_else(|| self.active_cwd(cx));
+                self.open_typed_terminal(cwd, command, "session.agent.typed", window, cx);
+            }
+            Some((machine, Ok(cwd))) => {
+                let (rows, cols) = crate::features::terminal::INITIAL_GRID;
+                let start = StartTerminal::Open { cwd, rows, cols };
+                self.open_relay_terminal_typing(&machine, start, Some(command), None, window, cx);
+            }
+            Some((_, Err(why))) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(command));
+                let copied = language::text(cx, "workspace.setup.clipboard_run");
+                window.push_notification(Notification::info(format!("{why}\n{copied}")), cx);
+            }
+        }
+    }
+
     /// Open or attach a terminal of the machine whose key is `fingerprint`:
     /// a tab of its own, or `beside` that pane (as a new pane tiles) when it
     /// is still in the shown tab once the machine answers.
@@ -584,6 +621,19 @@ impl Workspace {
         &mut self,
         fingerprint: &str,
         start: crate::features::remote::StartTerminal,
+        beside: Option<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_relay_terminal_typing(fingerprint, start, None, beside, window, cx);
+    }
+
+    /// The same, with `command` typed in it for the user to run.
+    fn open_relay_terminal_typing(
+        &mut self,
+        fingerprint: &str,
+        start: crate::features::remote::StartTerminal,
+        command: Option<String>,
         beside: Option<PaneId>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -649,7 +699,17 @@ impl Workspace {
                         );
                         remote::refresh_terminals(&machine, cx);
                     }
+                    let id = connection.id().to_owned();
+                    let on = machine.clone();
                     this.show_relay_terminal(machine, title, connection, beside, window, cx);
+                    if let Some(command) = command
+                        && let Some((pane, _)) = this.relay_terminal_pane(&on, &id, cx)
+                        && let Some(terminal) = this.panes[&pane].terminal_view()
+                    {
+                        terminal.update(cx, |terminal, cx| terminal.type_when_ready(command, cx));
+                        let typed = language::text(cx, "session.agent.typed");
+                        window.push_notification(Notification::info(typed), cx);
+                    }
                 }
                 Err(why) => window.push_notification(Notification::warning(format!("{why:#}")), cx),
             });
@@ -663,7 +723,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_remote_explorer(action.0.clone(), None, window, cx);
+        self.open_remote_explorer(action.0.clone(), None, None, window, cx);
     }
 
     /// Show the workspace rooted at `folder`, creating it empty when there's
@@ -1117,10 +1177,13 @@ impl Workspace {
             .active_session()
             .filter(|tab| *tab.read(cx).cwd() == cwd);
         cx.spawn_in(window, async move |this, cx| {
-            let resolved = cx
+            let file = path.clone();
+            let (resolved, runs) = cx
                 .background_executor()
                 .spawn(async move {
-                    resolved_open_paths(&files, &crate::features::backend::for_tab(&folder))
+                    let backend = crate::features::backend::for_tab(&folder);
+                    let resolved = resolved_open_paths(&files, &backend);
+                    (resolved, crate::features::sessions::file_agent(&file))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -1135,11 +1198,14 @@ impl Workspace {
                 }
                 // Closed meanwhile, it has no tab to show it in.
                 let mut panes = this.panes.values();
-                let agent =
-                    agent.filter(|agent| panes.any(|pane| pane.session.as_ref() == Some(agent)));
+                // Only the agent that had a conversation goes on with it.
+                let agent = agent.filter(|agent| {
+                    agent.read(cx).agent() == runs
+                        && panes.any(|pane| pane.session.as_ref() == Some(agent))
+                });
                 match agent {
                     Some(tab) => tab.update(cx, |s, cx| s.open_session(path, cx)),
-                    None => this.open_tab(PaneKind::Agent, cwd, None, Some(path), window, cx),
+                    None => this.open_tab_running(runs, cwd, Some(path), window, cx),
                 }
             });
         })
@@ -1746,6 +1812,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_typed_terminal(cwd, command, "workspace.setup.typed", window, cx);
+    }
+
+    /// The same, saying the text `typed` once the command is there.
+    fn open_typed_terminal(
+        &mut self,
+        cwd: PathBuf,
+        command: String,
+        typed: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(pane) = self.new_pane(PaneKind::Terminal, cwd, None, None, window, cx) else {
             cx.write_to_clipboard(ClipboardItem::new_string(command));
             window.push_notification(
@@ -1765,7 +1843,7 @@ impl Workspace {
         let note = match terminal {
             Some(terminal) => {
                 terminal.update(cx, |terminal, cx| terminal.type_when_ready(command, cx));
-                language::text(cx, "workspace.setup.typed")
+                language::text(cx, typed)
             }
             None => {
                 cx.write_to_clipboard(ClipboardItem::new_string(command));
@@ -2272,6 +2350,7 @@ mod tests {
             session: None,
             title: None,
             served: None,
+            agent: None,
         };
         let space = Space::new("A".into(), root.clone());
         with_workspace(cx, vec![space], 0, move |ws, window, cx| {
@@ -2635,6 +2714,7 @@ mod tests {
                         session: None,
                         title: None,
                         served: None,
+                        agent: None,
                     };
                     let pane = ws.restore_pane_in_space(0, &saved, window, cx).unwrap();
                     // Set as its start would, before showing it starts it.
@@ -2705,6 +2785,7 @@ mod tests {
                         session: None,
                         title: None,
                         served: None,
+                        agent: None,
                     };
                     let pane = ws.restore_pane_in_space(0, &saved, window, cx).unwrap();
                     ws.push_pane_tab(pane, window, cx);
