@@ -222,7 +222,6 @@ fn a_session_its_tab_does_not_follow_works(cx: &mut TestAppContext) {
         });
         cx.notify();
     });
-    home.unfold();
     home.chooses("Left");
     home.click("command-center-load");
     home.redraw();
@@ -242,7 +241,6 @@ fn a_session_its_tab_does_not_follow_works(cx: &mut TestAppContext) {
 fn a_session_somebody_else_wakes_works(cx: &mut TestAppContext) {
     let (mut home, served, _end) = Home::beside_a_box(cx);
     let machine = served.1.fingerprint.clone();
-    home.unfold();
     home.chooses("far");
     home.click("command-center-load");
     let end = home.answers(&machine, None, &[asleep("far")]);

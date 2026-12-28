@@ -142,7 +142,7 @@ export const state = {
   machines: null, // null until the first `machines` event
   linked: false, // the events stream is open
   tried: false, // a connection attempt finished, either way
-  unfolded: new Set(), // the machines whose quiet sessions the Command center shows
+  unfolded: new Set(), // the machines whose folded sessions the Command center shows
   filter: null, // the machine the session views show, or all
   unsent: new Map(), // `${machine}\n${session}` -> texts not sent when its screen was left
   unsentImages: new Map(), // the same, of the images pasted for a session before it was there

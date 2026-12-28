@@ -400,12 +400,12 @@ fn history_lights_nothing(cx: &mut TestAppContext) {
     assert!(!home.shows("command-center-told-0"));
 }
 
-/// S25: an arrow joins two sessions that wrote to each other, which both have
-/// a card, and says what. In one column their cards say it.
+/// S25: an arrow joins the cards of two sessions that wrote to each other, and
+/// says what. In one column their cards say it.
 #[gpui::test]
 fn an_arrow_joins_two_sessions_that_wrote(cx: &mut TestAppContext) {
     let mut home = Home::pair(cx);
-    assert!(!home.shows("command-center-card-0"), "they are idle");
+    assert!(!home.shows("command-center-arrow-0"), "nothing yet");
     home.writes("The memory code is yours", "s2", "m");
     // The other end tells the same.
     let about = json!({"senderSessionId": "s1", "recipientSessionId": "s2",
@@ -550,6 +550,8 @@ fn a_note_that_is_replaced_does_not_blink(cx: &mut TestAppContext) {
 fn what_a_message_brings_does_not_jump(cx: &mut TestAppContext) {
     for calm in [true, false] {
         let mut home = Home::pair(cx);
+        // Both are folded until then.
+        let _served = home.no_room();
         if !calm {
             home.moving();
         }

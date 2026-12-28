@@ -5588,8 +5588,7 @@ fn phone_access_lists_the_open_question_and_refuses_an_answer_to_a_closed_one() 
     let idle = asking(None);
     assert_eq!(
         idle["center"],
-        json!({"place": 0, "name": idle["name"], "cards": [],
-            "folded": [{"state": "idle", "sessions": [session]}]})
+        json!({"place": 0, "name": idle["name"], "cards": [session], "folded": []})
     );
 
     for id in ["q1", "q2"] {
@@ -12085,11 +12084,8 @@ fn the_host_follows_its_machines_over_ssh_and_keeps_the_last_known_when_one_goes
             &json!({"state": "unknown", "project": "project"})
         )
     );
-    assert_eq!(gone["center"]["cards"], json!([]));
-    assert_eq!(
-        gone["center"]["folded"],
-        json!([{"state": "unknown", "sessions": [session]}])
-    );
+    assert_eq!(gone["center"]["cards"], json!([session]));
+    assert_eq!(gone["center"]["folded"], json!([]));
     loop {
         let machines = events.next_of("machines");
         if machines[1]["status"] == "connected" && machines[1]["sessionsKnown"] == true {

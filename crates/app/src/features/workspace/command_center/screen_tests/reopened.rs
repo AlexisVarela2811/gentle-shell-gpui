@@ -645,6 +645,49 @@ fn one_that_waits_for_its_session_to_start_is_kept(cx: &mut TestAppContext) {
     assert_eq!(home.saved(), Value::Null);
 }
 
+/// The user's sessions are all in the map as soon as the app opens, none of
+/// them loaded. Choosing one after another moves and takes away no card, and
+/// starts no agent.
+#[gpui::test]
+fn every_session_has_its_card_before_it_loads(cx: &mut TestAppContext) {
+    in_its_own_app!("every_session_has_its_card_before_it_loads");
+    let mut home = Home::saving(cx);
+    home.quiet(4);
+    let mut home = home.reopens(None);
+    let names = [
+        "One, not opened yet, A",
+        "Quiet 0, not opened yet, A",
+        "Quiet 1, not opened yet, A",
+        "Quiet 2, not opened yet, A",
+        "Quiet 3, not opened yet, A",
+        "Three, not opened yet, B",
+        "Two, not opened yet, A",
+    ];
+    assert_eq!(home.labels("command-center-card"), names);
+    let cards = [
+        "command-center-card-0",
+        "command-center-card-1",
+        "command-center-card-2",
+        "command-center-card-3",
+        "command-center-card-4",
+        "command-center-card-5",
+        "command-center-card-6",
+    ];
+    let places = cards.map(|card| home.bounds(card));
+    for (card, name) in [(cards[1], "Two"), (cards[4], "Quiet 2")] {
+        home.click(card);
+        // With the pointer on it, and once it left.
+        for _ in 0..2 {
+            home.redraw();
+            assert_eq!(home.talks_to(), name);
+            assert_eq!(home.labels("command-center-card"), names, "{name}");
+            assert_eq!(cards.map(|card| home.bounds(card)), places, "{name}");
+            home.point_at("command-center-message");
+        }
+    }
+    home.nothing_opened();
+}
+
 /// Opened in a folder, the app shows a tab and not the Command center: the
 /// text is kept meanwhile, and follows its session if that is the tab.
 #[gpui::test]

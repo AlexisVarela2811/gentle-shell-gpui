@@ -931,14 +931,13 @@ pub(super) mod tests {
         let here = format!("This computer, {system}, 4 sessions");
         assert_eq!(machines, [here.as_str(), "box, 5 sessions"]);
         let cards = heard_of("command-center-card", &mut cx);
-        assert_eq!(cards.len(), 2, "{cards:?}");
+        assert_eq!(cards.len(), 8, "{cards:?}");
         assert!(cards[0].starts_with("1. far, needs you · "), "{cards:?}");
         assert!(cards[0].ends_with(", Other folders"), "{cards:?}");
-        assert_eq!(cards[1], "loose, working, A");
-        assert_eq!(
-            heard_of("command-center-fold", &mut cx),
-            ["Show 3 idle, 1 asleep", "Show 3 not opened yet"]
-        );
+        for card in ["loose, working, A", "first, idle, Other folders"] {
+            assert!(cards.contains(&card.into()), "{cards:?}");
+        }
+        assert_eq!(heard_of("command-center-fold", &mut cx), ["Show 1 asleep"]);
         click("command-center-fold-box", &mut cx);
         let pills = heard_of("command-center-pill", &mut cx);
         assert!(

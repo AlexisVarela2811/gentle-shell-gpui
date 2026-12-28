@@ -118,7 +118,7 @@ fn the_menu_and_the_map_choose_the_same_subagent(cx: &mut TestAppContext) {
     assert_eq!(home.talks_to(), "New session in A");
     // By the keys, which stay on it.
     home.click("command-center-message");
-    home.keys("tab tab tab tab tab tab home down down enter");
+    home.keys("tab tab tab tab tab tab home right right down down enter");
     home.redraw();
     assert_eq!(home.talks_to(), "Three ↳ Explore 2");
     assert!(

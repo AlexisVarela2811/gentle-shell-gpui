@@ -71,7 +71,7 @@ What you write in the Command center and don't send is still there after closing
 
 The question shows what the agent said about it: what is happening, what was done, what can go wrong, what it recommends and what it does if you don't answer. Choose an option, or answer in your own words in the box when the question takes them. **Later** leaves it at the end of the list. A few questions can only be answered in their own tab; the panel says so, and **Open session** takes you there.
 
-**The map.** A box for each machine, and in it a card for each session: its project, its state, how far its to-do is and up to three of its subagents, with a count of the rest. Idle sessions fold into one line. **Find a session** searches by name, project, question or subagent. A session that isn't open in the app yet, here or on another machine, doesn't show its to-do or its subagents until you load or open it.
+**The map.** A box for each machine, and in it a card for each session: its project, its state, how far its to-do is and up to three of its subagents, with a count of the rest. Sessions that are asleep, and the quiet ones past a machine's twelve cards, fold into one line. **Find a session** searches by name, project, question or subagent. A session that isn't open in the app yet, here or on another machine, doesn't show its to-do or its subagents until you load or open it.
 
 <img width="100%" src="images/command-center-session.jpg" alt="A session chosen in the map: at the side what it last said, its to-do with two of five tasks done and one blocked, and its three subagents with their state">
 

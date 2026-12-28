@@ -182,7 +182,7 @@ fn a_search_finds_what_a_session_is_about(cx: &mut TestAppContext) {
     home.keys("escape");
     home.redraw();
     assert_eq!(home.talks_to(), "Quiet 2");
-    assert_eq!(home.labels("command-center-card").len(), 3);
+    assert_eq!(home.labels("command-center-card").len(), 6, "all again");
     home.keys("escape");
     home.redraw();
     assert_eq!(home.talks_to(), "New session in A");

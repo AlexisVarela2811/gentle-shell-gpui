@@ -57,10 +57,8 @@ fn a_machine_out_of_reach_keeps_its_sessions(cx: &mut TestAppContext) {
     home.says("3 idle · 2 not reachable");
     home.quiet_about("not opened yet");
     home.quiet_about("aren't open");
-    home.click("command-center-fold-box");
-    home.redraw();
     home.says("asks, not reachable, ");
-    home.click("command-center-pill-3");
+    home.click("command-center-card-3");
     home.types("for far away");
     home.keys("enter");
     home.redraw();
