@@ -105,11 +105,13 @@ fn heading(progress: Progress, cx: &App) -> Div {
     h_flex()
         .gap_1p5()
         .items_center()
-        .child(
-            Icon::new(IconName::ListTodo)
-                .xsmall()
-                .text_color(tone(progress)),
-        )
+        .child(Icon::new(IconName::ListTodo).xsmall().text_color(
+            if progress.finished() || progress.blocked > 0 {
+                tone(progress)
+            } else {
+                ui::accent_icon()
+            },
+        ))
         .child(
             div()
                 .text_size(rems(11.5 / 16.))

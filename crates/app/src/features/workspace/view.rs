@@ -468,7 +468,11 @@ impl Workspace {
                                         None if kind == PaneKind::Agent => div()
                                             .text_size(rems(13. / 16.))
                                             .line_height(relative(1.))
-                                            .text_color(icon_color)
+                                            .text_color(if active {
+                                                ui::petal()
+                                            } else {
+                                                ui::faint()
+                                            })
                                             .child("❀")
                                             .into_any_element(),
                                         None => Icon::new(kind.icon())
