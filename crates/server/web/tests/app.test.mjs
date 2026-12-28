@@ -7082,6 +7082,83 @@ test('the wait for a switched conversation ends when it is drawn, not when it ar
   assert.equal(await sends('once it is drawn'), true);
 });
 
+test('a conversation being resumed says so: in the sheet while it switches, then under the one it left', async (t) => {
+  let finish;
+  const env = await slashOf(t, { desktop: (method) => (method === 'list_sessions'
+    ? listing(past('b'))
+    : new Promise((resolve) => { finish = resolve; })) });
+  const row = () => byTag(sheetBodyOf(env), 'BUTTON').find((b) => hasClass(b, 'opt'));
+  const spins = () => [classed(row(), 'spin').length > 0, row().getAttribute('aria-busy')];
+  const pick = async () => {
+    row().click();
+    await settle();
+  };
+  await env.submit('/resume');
+  assert.deepEqual(spins(), [false, null]);
+  await pick();
+  assert.deepEqual(spins(), [true, 'true'], 'while it switches');
+  assert.match(env.transcript(), /the first talk/);
+  finish({ ok: true, data: { cancelled: true } });
+  await settle();
+  assert.deepEqual(spins(), [false, null], 'cancelled');
+  assert.match(env.transcript(), /the first talk/, 'it stays open');
+
+  await pick();
+  finish({ ok: true, data: { id: 'b', changed: true } });
+  await settle();
+  await settle(); // and it is drawn
+  const tx = classed(env.root, 'tx')[0];
+  const waits = () => {
+    assert.match(textOf(tx), /^the first talk.*Loading the conversation…$/s);
+    assert.equal(classed(tx.childNodes.at(-1), 'spin').length, 1);
+  };
+  waits();
+  const shown = tx.childNodes.at(-1);
+  env.streams().at(-1).fire('record', { type: 'message_start', message: { role: 'user', content: 'left behind' } });
+  await settle();
+  waits();
+  assert.equal(tx.childNodes.at(-1), shown, 'it spins on');
+  await env.says('talk b');
+  assert.match(env.transcript(), /talk b/);
+  assert.doesNotMatch(env.transcript(), /Loading|the first talk/);
+});
+
+for (const [how, lose] of [
+  ['its machine stopped', (env) => env.streams().at(-1).fire('ended', { reason: 'the machine stopped' })],
+  ['its host no longer lists it', (env) => {
+    app.state.machines = [studio([])];
+    for (let i = 0; i < 9; i++) drop(env.streams().at(-1), 2);
+  }],
+]) {
+  test(`a resumed conversation that never comes stops loading: ${how}`, async (t) => {
+    const env = await slashOf(t, { desktop: switching });
+    await switched(env);
+    assert.match(env.transcript(), /Loading the conversation…/);
+    lose(env);
+    await settle();
+    assert.doesNotMatch(env.transcript(), /Loading/);
+    assert.match(env.transcript(), /the first talk/, 'what it last had');
+    assert.equal(classed(env.root, 'ended')[0].hidden, false);
+  });
+}
+
+test('a session that ends while it switches shows nothing loading once the switch is answered', async (t) => {
+  let finish;
+  const env = await slashOf(t, { desktop: (method) => (method === 'list_sessions'
+    ? listing(past('b'))
+    : new Promise((resolve) => { finish = resolve; })) });
+  await env.submit('/resume');
+  byTag(sheetBodyOf(env), 'BUTTON').find((b) => hasClass(b, 'opt')).click();
+  await settle();
+  env.streams().at(-1).fire('ended', { reason: 'the machine stopped' });
+  finish({ ok: true, data: { id: 'b', changed: true } });
+  await settle();
+  await settle(); // and it is drawn
+  assert.doesNotMatch(env.transcript(), /Loading/);
+  assert.match(env.transcript(), /the first talk/, 'what it last had');
+  assert.equal(classed(env.root, 'ended')[0].hidden, false);
+});
+
 // The page's streams, with time in the test's hands.
 function streamsOf(t) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
