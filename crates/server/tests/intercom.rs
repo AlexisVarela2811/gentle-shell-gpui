@@ -828,6 +828,78 @@ fn a_session_still_turning_on_is_turned_off() {
     until("stopped", || a.read("serve.log") == "stopped\n");
 }
 
+/// A session whose turning off got no thread is asked again, and the intercom
+/// stops after it. Root has no such limit.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_the_system_gave_no_thread_is_asked_again() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let (a, b) = two("thread");
+    let (on_a, on_b) = (a.client(), b.client());
+    a.open(&on_a);
+    a.put("slow-on", "10");
+    turn_on((&a, &on_a), (&b, &on_b));
+    until("asking", || a.read("slow-on").is_empty());
+    done(&on_a, Ask::Stop { address: b.address });
+    let limit = NoThreads::for_server(&a);
+    let log = a.dir.join("state/server.log");
+    until("got no thread", || {
+        std::fs::read_to_string(&log).is_ok_and(|log| log.contains("intercom: session"))
+    });
+    drop(limit);
+    until("turned off", || a.read("asked") == "on project\noff\n");
+    until("stopped", || a.read("serve.log") == "stopped\n");
+}
+
+/// While it lives, a server can't start a thread or a process.
+#[cfg(target_os = "linux")]
+struct NoThreads {
+    server: i32,
+    had: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl NoThreads {
+    fn for_server(machine: &Machine) -> Self {
+        let server = machine.read("server.pid").trim().parse().unwrap();
+        let had = limit_threads(server, 0).unwrap();
+        Self { server, had }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for NoThreads {
+    fn drop(&mut self) {
+        let _ = limit_threads(self.server, self.had);
+    }
+}
+
+/// Let `pid` start no thread or process past `most` of its user's; what it
+/// had.
+#[cfg(target_os = "linux")]
+fn limit_threads(pid: i32, most: u64) -> std::io::Result<u64> {
+    let mut limit = libc::rlimit64 {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let kind = libc::RLIMIT_NPROC;
+    // SAFETY: `limit` outlives both calls, which only fill or read it.
+    let failed = unsafe {
+        libc::prlimit64(pid, kind, std::ptr::null(), &mut limit) != 0 || {
+            let had = std::mem::replace(&mut limit.rlim_cur, most);
+            let failed = libc::prlimit64(pid, kind, &limit, std::ptr::null_mut()) != 0;
+            limit.rlim_cur = had;
+            failed
+        }
+    };
+    if failed {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(limit.rlim_cur)
+}
+
 /// A machine whose access couldn't be taken away is cut off at once, without
 /// waiting for a session that is still turning on.
 #[test]

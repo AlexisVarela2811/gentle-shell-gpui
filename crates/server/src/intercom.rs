@@ -1343,12 +1343,23 @@ fn reach(server: &Arc<Server>) -> bool {
                         turn_off(server, session, had).map(|()| None)
                     }
                 };
-                (session, scope.spawn(ask))
+                // `scope.spawn` would panic without a thread for it, and end
+                // the settling for good.
+                (
+                    session,
+                    std::thread::Builder::new().spawn_scoped(scope, ask),
+                )
             })
             .collect();
         asked
             .into_iter()
-            .map(|(session, asked)| (session, asked.join().unwrap_or(Err("panicked".into()))))
+            .map(|(session, asked)| {
+                let answer = match asked {
+                    Ok(asked) => asked.join().unwrap_or(Err("panicked".into())),
+                    Err(error) => Err(error.to_string()),
+                };
+                (session, answer)
+            })
             .collect()
     });
     let (mut settled, mut gone) = (true, false);
