@@ -53,6 +53,11 @@ pub fn save(state: &Path, session: &str, command: &Value) -> Result<String, Stri
     Ok(path)
 }
 
+/// Whether a device sent files to `session` that are still kept.
+pub fn kept(state: &Path, session: &str) -> bool {
+    folder(state).join(session).is_dir()
+}
+
 /// Write `bytes` to the new `file` in the new folder `own`, the owner's
 /// alone: on Windows by the access they inherit from the state folder.
 fn write(own: &Path, file: &Path, bytes: &[u8]) -> std::io::Result<()> {

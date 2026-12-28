@@ -3574,10 +3574,10 @@ mod tests {
                 })
             });
             cx.run_until_parked();
-            let seen = workspace.read_with(&cx, |ws, _| {
+            let seen = workspace.read_with(&cx, |ws, cx| {
                 (
-                    ws.space_activity(&ws.spaces[0]).done,
-                    ws.strip_status(&ws.spaces[0].tabs[0]),
+                    ws.space_activity(&ws.spaces[0], cx).done,
+                    ws.strip_status(&ws.spaces[0].tabs[0], cx),
                 )
             });
             assert_eq!(seen, want, "{served} finished");

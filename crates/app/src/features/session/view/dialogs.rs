@@ -516,7 +516,7 @@ impl SessionView {
     }
 }
 
-pub(super) fn checkbox_box(checked: bool) -> Div {
+pub(crate) fn checkbox_box(checked: bool) -> Div {
     div()
         .size(rems(1.))
         .flex_shrink_0()
@@ -537,7 +537,7 @@ pub(super) fn checkbox_box(checked: bool) -> Div {
 }
 
 /// `ask_user_question` multi-select rows: `[x] label` / `[ ] label`.
-fn checkbox_option(option: &str) -> Option<(bool, &str)> {
+pub(crate) fn checkbox_option(option: &str) -> Option<(bool, &str)> {
     [
         ("[x] ", true),
         ("[X] ", true),

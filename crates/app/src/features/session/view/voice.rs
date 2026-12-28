@@ -19,10 +19,28 @@ use gentle_core::voice::VoicePhase;
 /// decline.
 type Answer = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 
+/// How a screen draws its buttons beyond their look: the Command center's are
+/// reached with Tab. The flag is of its group's main one.
+type Dress = fn(ActionButton, bool) -> ActionButton;
+
 impl SessionView {
     /// The mic button beside send: idle mic, recording stop, transcribing
     /// spinner, installing progress. Nothing without the voice domain.
     pub(super) fn render_voice_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let weak = cx.entity().downgrade();
+        let toggle = move |_: &mut Window, cx: &mut App| {
+            let _ = weak.update(cx, |this, cx| this.toggle_voice(cx));
+        };
+        self.voice_button(|button, _| button, toggle, cx)
+    }
+
+    /// That button for any input, which `toggle`s its own dictation.
+    pub(crate) fn voice_button(
+        &self,
+        dress: Dress,
+        toggle: impl Fn(&mut Window, &mut App) + 'static,
+        cx: &App,
+    ) -> Option<AnyElement> {
         let voice = self.desktop.voice();
         if !voice.available() {
             return None;
@@ -83,12 +101,8 @@ impl SessionView {
                 ),
             }
         };
-        let weak = cx.entity().downgrade();
-        let button = ActionButton::new("voice")
-            .ghost()
-            .small()
-            .text_color(color)
-            .icon(Icon::new(icon));
+        let button = ActionButton::new("voice").ghost().small();
+        let button = dress(button, false).text_color(color).icon(Icon::new(icon));
         let button = if keyed {
             button.action_tooltip(tip.clone(), &ToggleVoice, Some(CONTEXT), cx)
         } else {
@@ -97,12 +111,12 @@ impl SessionView {
         let button = button
             .disabled(!active)
             .debug_selector(|| "voice-button".into())
-            .on_click(move |event, _, cx| {
+            .on_click(move |event, window, cx| {
                 // A fast backend can open the mic between two clicks.
                 if event.click_count() > 1 {
                     return;
                 }
-                let _ = weak.update(cx, |this, cx| this.toggle_voice(cx));
+                toggle(window, cx);
             })
             .into_any_element();
         // Only an open mic pulses. Opening and decoding are busy states,
@@ -134,11 +148,12 @@ impl SessionView {
     /// The app's own confirmation before the model download: it names the
     /// size and that everything stays local, before anything is sent.
     pub(super) fn render_voice_confirm(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.desktop.voice().confirming() {
+        if !self.desktop.voice().confirming() || self.voice_lent {
             return None;
         }
         let weak = cx.entity().downgrade();
         Some(voice_confirm_card(
+            |button, _| button,
             Rc::new(move |approved, _, cx| {
                 let _ = weak.update(cx, |this, cx| {
                     if approved {
@@ -155,7 +170,7 @@ impl SessionView {
 
 /// The confirmation card: approving queues `voice_install`, declining sends
 /// nothing. The download's progress shows in the mic button afterwards.
-fn voice_confirm_card(on_answer: Answer, cx: &App) -> AnyElement {
+pub(crate) fn voice_confirm_card(dress: Dress, on_answer: Answer, cx: &App) -> AnyElement {
     let approve = on_answer.clone();
     let decline = on_answer;
     let card = v_flex()
@@ -206,8 +221,7 @@ fn voice_confirm_card(on_answer: Answer, cx: &App) -> AnyElement {
             h_flex()
                 .gap_2()
                 .child(
-                    ActionButton::new("voice-install-confirm")
-                        .primary()
+                    dress(ActionButton::new("voice-install-confirm").primary(), true)
                         .small()
                         .icon(Icon::new(IconName::Check))
                         .label(language::text(cx, "session.voice.install_confirm"))
@@ -215,7 +229,7 @@ fn voice_confirm_card(on_answer: Answer, cx: &App) -> AnyElement {
                         .on_click(move |_, window, cx| approve(true, window, cx)),
                 )
                 .child(
-                    ActionButton::new("voice-install-cancel")
+                    dress(ActionButton::new("voice-install-cancel"), false)
                         .small()
                         .label(language::text(cx, "session.voice.install_cancel"))
                         .debug_selector(|| "voice-install-cancel".into())
