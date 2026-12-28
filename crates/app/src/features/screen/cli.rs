@@ -91,7 +91,7 @@ fn answer(op: Op) -> Result<Value, Value> {
             let read = number(&w, last)?;
             let mut text = outline(&read.listed, &read.numbers);
             if is_bare(&read.listed) {
-                text += "\n(almost nothing in this window is accessible: use its screenshot, and x and y)";
+                text += "\n(almost nothing in this window is accessible: ask again if it is still loading, else use its screenshot, and x and y)";
             }
             let mut answer = json!({ "window": w.id, "elements": text.trim_start() });
             if read.truncated {

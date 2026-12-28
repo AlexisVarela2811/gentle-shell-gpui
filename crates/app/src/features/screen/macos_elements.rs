@@ -131,10 +131,11 @@ fn window_of(app: &Element, w: &Window) -> Result<Element, String> {
 }
 
 /// What is asked of every element at once.
-const ATTRIBUTES: [&str; 13] = [
+const ATTRIBUTES: [&str; 14] = [
     "AXRole",
     "AXSubrole",
     "AXIdentifier",
+    "ChromeAXNodeId",
     "AXTitle",
     "AXDescription",
     "AXPlaceholderValue",
@@ -151,6 +152,7 @@ const ATTRIBUTES: [&str; 13] = [
 fn walk(window: &Element, w: &Window) -> Reading {
     let names: Vec<CFString> = ATTRIBUTES.iter().map(|a| CFString::new(a)).collect();
     let names = CFArray::from_CFTypes(&names);
+    let title = window.text("AXTitle").filter(|t| !t.trim().is_empty());
     let started = Instant::now();
     let mut reading = Reading {
         nodes: Vec::new(),
@@ -251,9 +253,13 @@ fn walk(window: &Element, w: &Window) -> Reading {
                 own.filter(|_| title.role() == "AXStaticText")
             });
         }
+        // A web app's outer group repeats the window's title, which changes
+        // with what it shows.
+        let titled = role == "AXGroup" && title.is_some() && label == title;
         let label = label
             .or_else(|| text("AXPlaceholderValue"))
             .or_else(|| text("AXHelp"))
+            .filter(|_| !titled)
             .unwrap_or_default();
         let clip = match shown {
             Some(shown) if role == "AXScrollArea" => shown,
@@ -275,6 +281,7 @@ fn walk(window: &Element, w: &Window) -> Reading {
             role,
             subrole: subrole.unwrap_or_default(),
             identifier: text("AXIdentifier").unwrap_or_default(),
+            web: value("ChromeAXNodeId").and_then(plain).unwrap_or_default(),
             label,
             value: content,
             on_screen: shown.is_some(),

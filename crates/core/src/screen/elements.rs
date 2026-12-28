@@ -4,7 +4,7 @@
 //! elements; this module never sees a secure field's value.
 //!
 //! An element is known by its place under its (listed) parent, its role and
-//! identifier, and its label: never by its value, which typing changes.
+//! identifier (and Chromium's number for it, on a page), and its label: never by its value, which typing changes.
 //! Where that names more than one element, none of them can be acted on by
 //! number ([`Numbering::find`]).
 
@@ -29,6 +29,8 @@ pub struct Node {
     pub subrole: String,
     /// The app's own name for it (`AXIdentifier`), often empty.
     pub identifier: String,
+    /// Chromium's number for it on its page (`ChromeAXNodeId`), or empty.
+    pub web: String,
     /// What names it; for a static text, its words.
     pub label: String,
     pub value: String,
@@ -69,6 +71,7 @@ struct Name {
     role: String,
     subrole: String,
     identifier: String,
+    web: String,
     label: String,
 }
 
@@ -78,6 +81,15 @@ impl Name {
         self.role == other.role
             && self.subrole == other.subrole
             && self.identifier == other.identifier
+            && self.web == other.web
+    }
+
+    /// Whether it is known without its label: by an identifier the app gave
+    /// it, or as the page itself, titled after what it shows, where what is
+    /// in it has Chromium's numbers. Those alone name nothing: another page
+    /// may count from the start again.
+    fn may_be_relabelled(&self) -> bool {
+        !self.identifier.is_empty() || (self.role == "AXWebArea" && !self.web.is_empty())
     }
 
     /// `button "Save"`.
@@ -118,14 +130,27 @@ pub struct Listed {
 /// takes its first words as its label, so what repeats in every row (a
 /// Delete button) can be told apart.
 pub fn list(nodes: &[Node]) -> (Vec<Listed>, bool) {
-    let mut labels: Vec<&str> = nodes.iter().map(|n| n.label.trim()).collect();
-    for node in nodes.iter().filter(|n| n.role == TEXT && n.on_screen) {
+    // An icon font's letters (private use) say nothing.
+    let icon = |s: &str| s.chars().all(|c| ('\u{e000}'..='\u{f8ff}').contains(&c));
+    let mut labels: Vec<&str> = nodes
+        .iter()
+        .map(|n| {
+            Some(n.label.trim())
+                .filter(|l| !icon(l))
+                .unwrap_or_default()
+        })
+        .collect();
+    for (n, node) in nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.role == TEXT && n.on_screen)
+    {
         let row = std::iter::successors(node.parent, |p| nodes[*p].parent)
             .find(|p| nodes[*p].role == ROW);
         if let Some(row) = row
             && labels[row].is_empty()
         {
-            labels[row] = node.label.trim();
+            labels[row] = labels[n];
         }
     }
     let mut listed: Vec<Listed> = Vec::new();
@@ -148,6 +173,7 @@ pub fn list(nodes: &[Node]) -> (Vec<Listed>, bool) {
             role: node.role.clone(),
             subrole: node.subrole.clone(),
             identifier: node.identifier.clone(),
+            web: node.web.clone(),
             label: labels[n].to_string(),
         };
         let toggle = ["AXCheckBox", "AXRadioButton"].contains(&role)
@@ -305,7 +331,7 @@ impl Numbering {
 
     /// For each element of `now`, the known one it is, and whether that is
     /// certain. Looked for under the same parent, by role, identifier and
-    /// label; one with an identifier of its own may have a new label.
+    /// label; some may have a new label ([`Name::may_be_relabelled`]).
     /// Several alike keep their numbers in order so an answer doesn't call
     /// them new each time, but are never certain, nor is anything in them.
     fn same(&self, now: &[Listed]) -> Vec<Option<(usize, bool)>> {
@@ -339,9 +365,7 @@ impl Numbering {
             same.push(match (twins.len(), known_twins.len()) {
                 (1, 1) => Some((known_twins[0], certain)),
                 (1, 0)
-                    if like.len() == 1
-                        && known_like.len() == 1
-                        && !el.name.identifier.is_empty() =>
+                    if like.len() == 1 && known_like.len() == 1 && el.name.may_be_relabelled() =>
                 {
                     Some((known_like[0], certain))
                 }
@@ -609,6 +633,60 @@ mod tests {
     }
 
     #[test]
+    fn a_web_page_numbers_its_own_look_alikes() {
+        // VS Code has two tab groups of the same name.
+        let web = |parent, role: &str, label: &str, web: &str| Node {
+            web: web.into(),
+            ..node(parent, role, label)
+        };
+        let mut nodes = vec![
+            web(None, "AXWebArea", "a.txt", "1"),
+            web(Some(0), "AXTabGroup", "Views", "173"),
+            web(Some(1), "AXRadioButton", "Search", "181"),
+            web(Some(0), "AXTabGroup", "Views", "611"),
+            web(Some(3), "AXRadioButton", "Search", "615"),
+        ];
+        let mut numbering = Numbering::new(1);
+        read(&mut numbering, &nodes);
+        let at = |numbering: &Numbering, number, nodes: &[Node]| {
+            numbering.find(number, &listed(nodes)).map(|el| el.node)
+        };
+        assert_eq!(at(&numbering, 3, &nodes), Some(2));
+        assert_eq!(at(&numbering, 5, &nodes), Some(4));
+        // The page's title changes with the open file: it's the same page.
+        nodes[0].label = "b.txt".into();
+        assert_eq!(at(&numbering, 3, &nodes), Some(2));
+        assert_eq!(read(&mut numbering, &nodes).1, "~ 1 web area \"b.txt\"");
+        // Another page may count from the start again: the label must agree
+        // too, and so must the number.
+        nodes[2].label = "Delete".into();
+        assert_eq!(at(&numbering, 3, &nodes), None);
+        nodes[2].label = "Search".into();
+        nodes[2].web = "900".into();
+        assert_eq!(at(&numbering, 3, &nodes), None);
+        // Without Chromium's numbers, a new title is another page.
+        let mut plain = vec![
+            node(None, "AXWebArea", "Ana"),
+            node(Some(0), "AXButton", "Delete"),
+        ];
+        let mut numbering = Numbering::new(1);
+        read(&mut numbering, &plain);
+        plain[0].label = "Bo".into();
+        assert_eq!(at(&numbering, 2, &plain), None);
+    }
+
+    #[test]
+    fn an_icon_drawn_as_a_letter_is_no_label() {
+        let nodes = [
+            node(None, "AXButton", "\u{ea76}"),
+            node(Some(0), "AXStaticText", "\u{ea76}"),
+            node(None, "AXStaticText", "\u{ea76} Saved"),
+        ];
+        let (text, _) = read(&mut Numbering::new(1), &nodes);
+        assert_eq!(text, "1 button\n2 text \"\u{ea76} Saved\"");
+    }
+
+    #[test]
     fn what_repeats_in_every_row_is_told_apart_by_the_row() {
         let row = |at: usize, who: &str| {
             [
@@ -623,6 +701,14 @@ mod tests {
         assert_eq!(
             read(&mut numbering, &nodes).0,
             "1 row \"Ana\"\n  2 button \"Delete\"\n3 row \"Bo\"\n  4 button \"Delete\""
+        );
+        // An icon before the words doesn't name the row.
+        let mut icon = row(0, "\u{ea7b}").to_vec();
+        icon.push(node(Some(1), "AXStaticText", "Ana"));
+        assert!(
+            read(&mut Numbering::new(1), &icon)
+                .0
+                .starts_with("1 row \"Ana\"")
         );
         // Ana went and Bo took her place.
         let left = row(0, "Bo");
