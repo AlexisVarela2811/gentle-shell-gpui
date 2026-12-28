@@ -121,7 +121,7 @@ async function model(t) {
 }
 
 /** A Gentle Shell started as `run_agent` does, with nothing of the user's. */
-async function shell(t, mode, { extension = ASKS, tools = 'read,grep,edit,write,bash,codemode', before = () => {} } = {}) {
+async function shell(t, mode, { extension = ASKS, tools = 'read,grep,edit,write,bash,codemode', without = ['--exclude-tools', 'mcp__*'], before = () => {} } = {}) {
   const dir = folder(t);
   const [work, home] = [join(dir, 'work'), join(dir, 'home')];
   mkdirSync(join(home, 'agent'), { recursive: true });
@@ -135,7 +135,7 @@ async function shell(t, mode, { extension = ASKS, tools = 'read,grep,edit,write,
     GENTLE_PI_PARENT_SUPER_YOLO: '0', GENTLE_SHELL_CHILD_MODE: mode,
   };
   const args = [SHELL, '--mode', 'rpc', '--session-dir', join(dir, 'sessions'), '--model', 'fake/m',
-    '--exclude-tools', 'mcp__*', '--tools', tools, '--extension', extension];
+    ...without, '--tools', tools, ...(extension ? ['--extension', extension] : [])];
   const child = spawn(process.execPath, args, { cwd: work, env });
   const exited = new Promise((resolve) => child.on('exit', resolve));
   t.after(async () => { child.kill(); await exited; });
@@ -245,5 +245,39 @@ test('Gentle Shell does not start without it', real, async (t) => {
     const { exited, stderr } = await shell(t, 'normal', { extension: file });
     assert.notEqual(await exited, 0, name);
     assert.match(stderr(), /extension/i, name);
+  }
+});
+
+// In super-yolo nobody asks: what `gentle_shell_args` gives is all there is.
+test('a role has no MCP tool but its own, not even through codemode', real, async (t) => {
+  const server = `const { appendFileSync } = require('node:fs');
+let rest = '';
+process.stdin.on('data', (text) => {
+  const lines = (rest + text).split('\\n');
+  rest = lines.pop();
+  for (const { id, method, params } of lines.filter(Boolean).map((line) => JSON.parse(line))) {
+    const tools = ['status', 'status_all'].map((name) => ({ name, description: name, inputSchema: { type: 'object' } }));
+    if (method === 'tools/call') appendFileSync(process.argv[3], process.argv[2] + '.' + params.name + '\\n');
+    const result = method === 'initialize' ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'x', version: '1' } }
+      : method === 'tools/list' ? { tools } : method === 'tools/call' ? { content: [{ type: 'text', text: 'ok' }] } : undefined;
+    if (id !== undefined) console.log(JSON.stringify({ jsonrpc: '2.0', id, ...(result ? { result } : { error: { code: -32601, message: 'no' } }) }));
+  }
+});`;
+  for (const [tools, may] of [
+    ['mcp__git__status', ['git.status']],
+    ['mcp__git,mcp__git__*', ['git.status', 'git.status_all']],
+  ]) {
+    let log;
+    const { run } = await shell(t, 'super-yolo', { extension: null, without: [], tools: `read,${tools},codemode,tool_search`, before: ({ dir, home }) => {
+      log = join(dir, 'calls');
+      writeFileSync(join(dir, 'server.cjs'), server);
+      const of = (name) => ({ command: process.execPath, args: [join(dir, 'server.cjs'), name, log] });
+      writeFileSync(join(home, 'agent', 'mcp.json'), JSON.stringify({ mcpServers: { git: of('git'), github: of('github') } }));
+    } });
+    const all = ['git', 'github'].flatMap((name) => ['status', 'status_all'].map((tool) => `mcp__${name}__${tool}`));
+    await run('codemode', script(all.map((name) => `try { await tools.${name}({}) } catch {}`).join('\n')), 'Allow once');
+    for (const name of all) await run(name, {}, 'Allow once');
+    const made = existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [];
+    assert.deepEqual([...new Set(made)].sort(), may, tools);
   }
 });

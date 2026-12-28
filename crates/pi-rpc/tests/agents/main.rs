@@ -11,6 +11,7 @@ mod engine;
 mod harness;
 mod mcp;
 mod profiles;
+mod roles;
 mod sessions;
 mod stand_in;
 mod trust;

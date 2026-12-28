@@ -45,6 +45,7 @@ extern "C" fn before_main() {
         Some("claude") => crate::claude::play,
         Some("agy") => crate::agy::play,
         Some("gentle-shell") => |dir: &Path| play(dir, |_| None),
+        Some("git") => old_git(&args),
         _ => return,
     };
     if args == ["helper"] {
@@ -83,6 +84,22 @@ extern "C" fn before_main() {
     );
     append(&dir.join("starts"), "start");
     play(dir);
+    std::process::exit(0);
+}
+
+/// What git answered to `rev-parse` before 2.31, in a folder of a clone.
+fn old_git(args: &[String]) -> ! {
+    let cwd = std::env::current_dir().unwrap();
+    let up = cwd.ancestors().position(|dir| dir.join(".git").exists());
+    let up = up.unwrap();
+    for arg in args {
+        match arg.as_str() {
+            "--show-toplevel" => println!("{}", cwd.ancestors().nth(up).unwrap().display()),
+            "--git-common-dir" => println!("{}.git", "../".repeat(up)),
+            "--path-format=absolute" => println!("{arg}"),
+            _ => {}
+        }
+    }
     std::process::exit(0);
 }
 

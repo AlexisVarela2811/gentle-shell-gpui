@@ -304,3 +304,27 @@ fn a_role_with_every_tool_does_not_start_once_the_user_takes_some() {
     let (said, failed) = mcp.run("run_agent", task("every", "x"));
     assert!(!failed, "{said}");
 }
+
+/// Before 2.31 git takes no `--path-format`: it writes it back, and the folder
+/// from where it is.
+#[test]
+fn an_older_git_finds_the_clones_pin() {
+    let (child, git) = (Folder::of("claude"), Folder::of("git"));
+    child.script(0, &answers("Hi"));
+    let mut folder = session("claude", &[&git, &child]);
+    has_profiles(
+        &folder,
+        "work",
+        json!({"work": {}, "mine": {"worker": {"model": "claude-code/mine"}}}),
+    );
+    let root = folder.work.clone();
+    git_init(&root);
+    folder.work = root.join("deep").join("inside");
+    std::fs::create_dir_all(&folder.work).unwrap();
+    let clone = root.join(".git").join("gentle-ai").join("profile-pin.json");
+    pin(&clone, "mine");
+    let mut pi = folder.start_with(&["--wait-ms", LONG]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    let got = chosen(&mut mcp, &child, json!({"role": "worker", "task": "x"}));
+    assert_eq!(got.0.as_deref(), Some("mine"));
+}

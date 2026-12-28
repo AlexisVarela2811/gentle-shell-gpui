@@ -3,6 +3,7 @@
 //! `lib/agent-tool-overlay.ts`), and which program runs each.
 
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use gentle_core::profiles::{THINKING_LEVELS, parse_model_ref};
@@ -47,7 +48,7 @@ impl Role {
     }
 
     pub fn runs_commands(&self) -> bool {
-        self.has(&["bash", "bash_background"])
+        self.has(&["bash", "bash_background", "powershell"])
     }
 
     fn has(&self, any: &[&str]) -> bool {
@@ -81,7 +82,6 @@ pub(super) struct Places {
 }
 
 struct Definition {
-    name: String,
     description: String,
     prompt: String,
     tools: Tools,
@@ -100,16 +100,19 @@ pub(super) fn resolve(
     profile: &Result<Option<Profile>, String>,
     places: &Places,
 ) -> Result<Role, String> {
-    let (definitions, problems) = definitions(places);
-    let names: Vec<_> = definitions.iter().map(|d| d.name.clone()).collect();
-    let Some(definition) = definitions.into_iter().find(|d| d.name == name) else {
+    let mut found = definitions(places)?;
+    let Some(definition) = found.remove(name) else {
+        let of_each = found.iter();
+        let names: Vec<_> = of_each
+            .filter_map(|(name, one)| one.is_ok().then_some(&**name))
+            .collect();
         let mut error = format!("There is no role {name:?}.");
         if names.is_empty() {
             error += " No role is defined here.";
         } else {
             error += &format!(" There are: {}.", names.join(", "));
         }
-        for problem in problems {
+        for problem in found.values().filter_map(|one| one.as_ref().err()) {
             error += &format!(" {problem}.");
         }
         if places.project.is_none() {
@@ -117,6 +120,8 @@ pub(super) fn resolve(
         }
         return Err(error);
     };
+    let definition =
+        definition.map_err(|why| format!("The role {name:?} can't be used: {why}."))?;
     let unusable = |why: &String| {
         format!("The agent wasn't started, because the user's profile can't be used: {why}.")
     };
@@ -162,7 +167,7 @@ pub(super) fn resolve(
         (None, None) => return Err(format!("Which model of {provider}? Give one in \"model\".")),
     };
     Ok(Role {
-        name: definition.name,
+        name: name.into(),
         prompt: definition.prompt,
         tools: definition.tools,
         runner,
@@ -173,48 +178,70 @@ pub(super) fn resolve(
     })
 }
 
-/// The roles there are, each with its description.
-pub(super) fn list(places: &Places) -> Vec<(String, String)> {
-    let roles = definitions(places).0.into_iter();
-    roles.map(|role| (role.name, role.description)).collect()
+/// The roles there are, each with its description; or why none can start.
+pub(super) fn list(places: &Places) -> Result<Vec<(String, String)>, String> {
+    let roles = definitions(places)?.into_iter();
+    let usable = roles.filter_map(|(name, role)| Some((name, role.ok()?.description)));
+    Ok(usable.collect())
 }
 
-/// Every definition by name, and what is wrong with the files that have none.
-fn definitions(places: &Places) -> (Vec<Definition>, Vec<String>) {
+/// The definition that counts for each name, or what is wrong with it. An error
+/// when no role can be trusted to be what the user made it.
+fn definitions(places: &Places) -> Result<BTreeMap<String, Result<Definition, String>>, String> {
     let mut folders = vec![places.agent.join("agents"), places.agent.join("subagents")];
     if let Some(project) = &places.project {
         folders.push(project.join(".pi").join("agents"));
         folders.push(project.join(".pi").join("subagents"));
     }
-    let overlay = overlay(places);
-    let (mut found, mut problems) = (BTreeMap::new(), Vec::new());
-    for file in folders.iter().flat_map(|dir| files_in(dir, "md")) {
-        let read = std::fs::read_to_string(&file).map_err(|error| error.to_string());
-        match read.and_then(|text| parse(&text, &file, &overlay)) {
-            // A later folder's wins.
-            Ok(definition) => {
-                found.insert(definition.name.clone(), definition);
-            }
-            Err(error) => problems.push(format!("{} is left out: {error}", file.display())),
+    let overlay = overlay(places).map_err(|why| {
+        format!("No role can start: what the user gives or takes from them can't be read: {why}.")
+    })?;
+    let mut found = BTreeMap::new();
+    for dir in &folders {
+        let files = files_in(dir, "md").map_err(|why| format!("No role can start: {why}."))?;
+        for file in files {
+            let (name, definition) = match std::fs::read_to_string(&file) {
+                Ok(text) => parse(&text, &file, &overlay),
+                Err(error) => (stem(&file), Err(error.to_string())),
+            };
+            let left_out = |why| format!("{} is left out: {why}", file.display());
+            // A later folder's wins, also one that can't be used: whoever
+            // wrote it doesn't want the earlier one.
+            found.insert(name, definition.map_err(left_out));
         }
     }
-    (found.into_values().collect(), problems)
+    Ok(found)
 }
 
-/// The files of `dir` with the extension `kind`, in order.
-fn files_in(dir: &Path, kind: &str) -> Vec<PathBuf> {
-    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
-    let files = entries.map(|entry| entry.path());
-    let is_one = |file: &PathBuf| {
+/// The files of `dir` with the extension `kind`, in order; none when it isn't
+/// there.
+fn files_in(dir: &Path, kind: &str) -> Result<Vec<PathBuf>, String> {
+    let unread = |error: std::io::Error| format!("{} can't be read: {error}", dir.display());
+    let entries = match std::fs::read_dir(dir) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries.map_err(unread)?,
+    };
+    let files: std::io::Result<Vec<_>> = entries.map(|entry| Ok(entry?.path())).collect();
+    let mut files = files.map_err(unread)?;
+    files.retain(|file| {
         file.extension()
             .is_some_and(|e| e.eq_ignore_ascii_case(kind))
-    };
-    let mut files: Vec<_> = files.filter(is_one).collect();
+    });
     files.sort();
-    files
+    Ok(files)
 }
 
-fn parse(text: &str, file: &Path, overlay: &Overlay) -> Result<Definition, String> {
+fn stem(file: &Path) -> String {
+    file.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into()
+}
+
+/// The name of the definition `text`, and what it says.
+fn parse(text: &str, file: &Path, overlay: &Overlay) -> (String, Result<Definition, String>) {
+    // What Windows' editors begin a file with.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let (fields, body) = frontmatter(text);
     let field = |key: &str| {
         let of_key = fields.iter().rev().find(|(name, _)| name == key);
@@ -224,41 +251,57 @@ fn parse(text: &str, file: &Path, overlay: &Overlay) -> Result<Definition, Strin
         Some(Field::Line(value)) if !value.is_empty() => Some(value.clone()),
         _ => None,
     };
-    if body.is_empty() {
-        return Err("no instructions after the frontmatter".into());
-    }
-    let stem = || {
-        file.file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into()
+    let name = line("name").unwrap_or_else(|| stem(file));
+    let definition = || {
+        let body = body.ok_or("the part between its --- isn't closed")?;
+        if body.is_empty() {
+            return Err("no instructions after the frontmatter".into());
+        }
+        let effort = line("thinking")
+            .or(line("effort"))
+            .or(line("thinking_level"));
+        let effort = effort.map(|effort| effort.to_lowercase());
+        if let Some(effort) = effort
+            .as_ref()
+            .filter(|e| !THINKING_LEVELS.contains(&&***e))
+        {
+            return Err(format!("{effort:?} isn't an effort"));
+        }
+        let marked = text.lines().any(|line| line == LOCAL_TOOLS);
+        let given = field("tools").map(tools_in);
+        // Without any it would have all, which nobody wrote.
+        let given = match given {
+            Some(None) => return Err("its \"tools\" isn't a list of names".into()),
+            Some(Some(names)) if names.is_empty() && !marked => {
+                return Err("its \"tools\" is empty: take it out to give it all".into());
+            }
+            given => given.flatten().unwrap_or_default(),
+        };
+        Ok(Definition {
+            tools: overlay.apply(&name, given, marked)?,
+            description: line("description").unwrap_or_default(),
+            prompt: body.into(),
+            model: line("model"),
+            effort,
+        })
     };
-    let name = line("name").unwrap_or_else(stem);
-    let effort = line("thinking")
-        .or(line("effort"))
-        .or(line("thinking_level"));
-    let effort = effort.map(|effort| effort.to_lowercase());
-    if let Some(effort) = effort
-        .as_ref()
-        .filter(|e| !THINKING_LEVELS.contains(&&***e))
-    {
-        return Err(format!("{effort:?} isn't an effort"));
-    }
-    let given: Vec<String> = match field("tools") {
-        Some(Field::List(items)) => items.clone(),
-        Some(Field::Line(line)) => line.split(',').map(|item| item.trim().into()).collect(),
-        None => Vec::new(),
+    let definition = definition();
+    (name, definition)
+}
+
+/// The names in `field`; none when it has something else.
+fn tools_in(field: &Field) -> Option<Vec<String>> {
+    let names: Vec<_> = match field {
+        Field::List(items) => items.iter().map(|item| item.trim()).collect(),
+        Field::Line(line) => line.split(',').map(str::trim).collect(),
     };
-    let given = given.into_iter().filter(|tool| !tool.is_empty()).collect();
-    let marked = text.lines().any(|line| line == LOCAL_TOOLS);
-    Ok(Definition {
-        tools: overlay.apply(&name, given, marked)?,
-        description: line("description").unwrap_or_default(),
-        prompt: body.into(),
-        model: line("model"),
-        effort,
-        name,
-    })
+    let names = names.into_iter().filter(|name| !name.is_empty());
+    let is_name = |name: &str| {
+        let mut chars = name.chars();
+        chars.all(|c| c.is_ascii_alphanumeric() || "_-.*".contains(c))
+    };
+    let names = names.map(|name| (name == NO_OTHER || is_name(name)).then(|| name.into()));
+    names.collect()
 }
 
 enum Field {
@@ -267,12 +310,15 @@ enum Field {
 }
 
 /// The part of YAML these files use (`key: value`, `key: [a, b]`, and `key:`
-/// with `- item` lines), and what comes after it.
-fn frontmatter(text: &str) -> (Vec<(String, Field)>, &str) {
-    let rest = text.strip_prefix("---\n").or(text.strip_prefix("---\r\n"));
-    let Some((head, body)) = rest.and_then(|rest| rest.split_once("\n---")) else {
-        return (Vec::new(), text.trim());
+/// with `- item` lines), and what comes after it: nothing when it begins and
+/// doesn't end.
+fn frontmatter(text: &str) -> (Vec<(String, Field)>, Option<&str>) {
+    let Some(rest) = text.trim_start().strip_prefix("---") else {
+        return (Vec::new(), Some(text.trim()));
     };
+    let closed = rest.split_once("\n---");
+    // Its name still says which role it is.
+    let (head, body) = closed.map_or((rest, None), |(head, body)| (head, Some(body)));
     let mut fields: Vec<(String, Field)> = Vec::new();
     for line in head.lines() {
         let item = line.trim_start().strip_prefix("- ");
@@ -296,7 +342,7 @@ fn frontmatter(text: &str) -> (Vec<(String, Field)>, &str) {
         };
         fields.push((key.into(), field));
     }
-    (fields, body.trim())
+    (fields, body.map(str::trim))
 }
 
 fn unquoted(value: &str) -> String {
@@ -311,27 +357,35 @@ fn unquoted(value: &str) -> String {
 /// last word for each.
 struct Overlay(Vec<(String, String, bool)>);
 
-fn overlay(places: &Places) -> Overlay {
-    let mut files = files_in(&places.config.join("agent-overlays.d"), "json");
+fn overlay(places: &Places) -> Result<Overlay, String> {
+    let mut files = files_in(&places.config.join("agent-overlays.d"), "json")?;
     files.push(places.config.join("tools.json"));
     if let Some(project) = &places.project {
         files.push(project.join(".pi").join("gentle-ai").join("tools.json"));
     }
     let mut says: Vec<(String, String, bool)> = Vec::new();
     for file in files {
-        let text = std::fs::read_to_string(file).unwrap_or_default();
-        let roles: Value = serde_json::from_str(&text).unwrap_or_default();
-        for (role, change) in roles.as_object().into_iter().flatten() {
+        let text = match std::fs::read_to_string(&file) {
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            text => text.map_err(|error| format!("{}: {error}", file.display()))?,
+        };
+        let damaged = || format!("{} is damaged", file.display());
+        let roles: Value = serde_json::from_str(&text).map_err(|_| damaged())?;
+        for (role, change) in roles.as_object().ok_or_else(damaged)? {
+            let change = change.as_object().ok_or_else(damaged)?;
             for (key, given) in [("add", true), ("remove", false)] {
-                let tools = change[key].as_array().into_iter().flatten();
-                for tool in tools.filter_map(Value::as_str) {
+                let Some(tools) = change.get(key) else {
+                    continue;
+                };
+                for tool in tools.as_array().ok_or_else(damaged)? {
+                    let tool = tool.as_str().ok_or_else(damaged)?;
                     says.retain(|(of, name, _)| of != role || name != tool);
                     says.push((role.clone(), tool.into(), given));
                 }
             }
         }
     }
-    Overlay(says)
+    Ok(Overlay(says))
 }
 
 impl Overlay {

@@ -19,6 +19,7 @@ use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
 
 use super::host::{GRACE, Input};
+use super::kept::Kept;
 use super::mcp::{Call, Request, Server};
 use super::pi::Pi;
 use super::profile::{self, Profile};
@@ -141,15 +142,11 @@ impl Child {
         ]
     }
 
-    fn remove_files(&self, folder: &Path) {
+    fn remove_files(&self, dir: &Path) {
         for (name, _) in self.files() {
-            let _ = std::fs::remove_file(roles_in(folder).join(name));
+            let _ = std::fs::remove_file(dir.join(name));
         }
     }
-}
-
-fn roles_in(folder: &Path) -> PathBuf {
-    folder.join("roles")
 }
 
 pub(super) struct Children {
@@ -162,6 +159,8 @@ pub(super) struct Children {
     pub provider: Option<String>,
     input: Sender<Input>,
     list: Vec<Child>,
+    /// Their files, from the first one's.
+    kept: Option<Kept>,
 }
 
 impl Children {
@@ -174,6 +173,7 @@ impl Children {
             sessions: sessions.into(),
             input,
             list: Vec::new(),
+            kept: None,
         }
     }
 
@@ -223,11 +223,16 @@ impl Children {
             let effort = role.effort.map(|effort| format!(", {effort}"));
             Some(format!(" ({who}{})", effort.unwrap_or_default()))
         };
-        let roles = roles::list(&places).into_iter().map(|(name, about)| {
-            let runs = runs(&name).unwrap_or_default();
-            format!("\n- {name}{runs}: {about}")
-        });
-        let roles: String = roles.collect();
+        let roles = match roles::list(&places) {
+            Ok(roles) => {
+                let roles = roles.into_iter().map(|(name, about)| {
+                    let runs = runs(&name).unwrap_or_default();
+                    format!("\n- {name}{runs}: {about}")
+                });
+                format!("The roles:{}", roles.collect::<String>())
+            }
+            Err(why) => why,
+        };
         let own = match self.options.spec.profile {
             "" => String::new(),
             own => format!("One that {own} runs can also be a subagent of your own. "),
@@ -240,8 +245,7 @@ impl Children {
                     provider, and works in this same folder. It knows nothing of this \
                     conversation: the task must say everything it needs. Answers with its result \
                     when it is quick, or else with its id for wait_agent; meanwhile you can run \
-                    others. Only one that writes works at a time. {own}{about}The \
-                    roles:{roles}"),
+                    others. Only one that writes works at a time. {own}{about}{roles}"),
                 "inputSchema": {"type": "object", "properties": {
                     "role": {"type": "string", "description": "Which agent."},
                     "task": {"type": "string", "description": "What it has to do."},
@@ -434,11 +438,16 @@ impl Children {
     /// Starts those whose turn has come, in the order they were asked for.
     fn start_next(&mut self, pi: &mut Pi, server: &mut Server) {
         for at in 0..self.list.len() {
+            let room = self.at_work() < AT_ONCE;
             let child = &self.list[at];
             if child.process.is_some() || child.ended.is_some() || child.outcome.is_some() {
                 continue;
             }
             match child.turn {
+                Turn::Asked => {}
+                // One that can't use the folder leaves it to other sessions,
+                // and asks for it again when it can.
+                _ if !room => self.list[at].turn = Turn::None,
                 Turn::None if child.role.writes() => {
                     // Asked for one at a time, so that ours keep their order.
                     let taken = |child: &Child| !matches!(child.turn, Turn::None);
@@ -446,14 +455,12 @@ impl Children {
                         self.ask_folder(at, pi, server);
                     }
                 }
-                Turn::Asked => {}
-                Turn::None | Turn::Held(_) if self.at_work() < AT_ONCE => {
+                Turn::None | Turn::Held(_) => {
                     if let Err(error) = self.start(at, pi) {
                         let why = format!("it couldn't start: {error:#}");
                         self.finish(at, Outcome::Failed(why), pi, server);
                     }
                 }
-                Turn::None | Turn::Held(_) => {}
             }
         }
     }
@@ -478,10 +485,20 @@ impl Children {
     }
 
     fn start(&mut self, at: usize, pi: &mut Pi) -> Result<()> {
+        if self.kept.is_none() {
+            let roles = self.folder().join("roles");
+            let kept = Kept::new(&roles);
+            let kept = kept.with_context(|| format!("Couldn't write in {}", roles.display()))?;
+            self.kept = Some(kept);
+        }
         let child = &self.list[at];
-        let dir = roles_in(&self.folder());
+        let kept = self
+            .kept
+            .as_ref()
+            .context("There is nowhere for its files")?;
+        let dir = kept.dir();
         for (name, text) in child.files() {
-            write_private(&dir, &name, text.as_bytes())
+            write_private(dir, &name, text.as_bytes())
                 .with_context(|| format!("Couldn't write {}", dir.join(&name).display()))?;
         }
         let [prompt, asks] = child.files().map(|(name, _)| dir.join(name));
@@ -653,7 +670,9 @@ impl Children {
                 child.process = None;
                 child.ended = Some(Instant::now() + LAST_WORDS);
                 child.turn = Turn::None;
-                self.list[at].remove_files(&self.folder());
+                if let Some(kept) = &self.kept {
+                    self.list[at].remove_files(kept.dir());
+                }
             }
             _ if child.outcome.is_some() => {}
             Incoming::Ui(request) => self.asks(at, request, pi),
@@ -951,14 +970,6 @@ impl Children {
     }
 }
 
-impl Drop for Children {
-    fn drop(&mut self) {
-        for child in &self.list {
-            child.remove_files(&self.folder());
-        }
-    }
-}
-
 /// The permission mode `role` starts in when its session is in `mode`: the
 /// same, as long as it gives the role nothing it doesn't have. One that can't
 /// change files could do it with a command, so its commands always ask.
@@ -1000,6 +1011,12 @@ fn gentle_shell_args(role: &Role) -> Vec<String> {
         .iter()
         .any(|name| name == "mcp" || name.starts_with("mcp__"))
     {
+        // Pi takes a server's tools by a pattern, and gives no other then.
+        let servers = tools.iter().filter(|name| {
+            let server = name.strip_prefix("mcp__");
+            server.is_some_and(|server| !server.contains("__"))
+        });
+        names.extend(servers.map(|server| format!("{server}__*")));
         // What Pi reaches MCP's tools with.
         names.retain(|name| name != "mcp");
         for name in ["codemode", "tool_search"].map(String::from) {

@@ -605,6 +605,45 @@ fn four_work_at_once() {
     assert!(said.ends_with("finished.\n\nDone"), "{said}");
 }
 
+/// One that has no place in its session doesn't keep the folder from those of
+/// another, also when its turn there came once the places were taken.
+#[test]
+fn one_without_a_place_leaves_the_folder_to_others() {
+    let (ours, theirs) = (Folder::of("claude"), Folder::of("claude"));
+    ours.script(0, &holds("Ours"));
+    theirs.script(1, &holds("First"));
+    theirs.script(0, &answers("Second"));
+    let folder = session("claude", &[&ours]);
+    let mut pi = folder.start_with(&["--wait-ms", "0,60000"]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    let mut other = session("claude", &[&theirs]);
+    other.base = vec![
+        "--sessions".into(),
+        folder.dir.join("sessions").display().to_string(),
+    ];
+    other.work = folder.work.clone();
+    let mut also = other.start_with(&["--wait-ms", "0,60000"]);
+    let mut others = Mcp::of(&other, &mut also);
+
+    let first = id_in(&others.run("run_agent", task("worker", "1")).0);
+    assert!(soon(|| theirs.starts() == 1));
+    let waits = id_in(&mcp.run("run_agent", task("worker", "2")).0);
+    for n in 0..4 {
+        mcp.run("run_agent", task("explorer", &n.to_string()));
+    }
+    let five = ["queued", "running", "running", "running", "running"];
+    listed(&mut pi, |agents| are(agents, &five));
+    std::fs::write(theirs.dir.join("go"), "").unwrap();
+    others.run("wait_agent", json!({"id": first}));
+    let second = id_in(&others.run("run_agent", task("worker", "3")).0);
+    let (said, _) = others.run("wait_agent", json!({"id": second}));
+    assert!(said.ends_with("finished.\n\nSecond"), "{said}");
+
+    std::fs::write(ours.dir.join("go"), "").unwrap();
+    let (said, _) = mcp.run("wait_agent", json!({"id": waits}));
+    assert!(said.ends_with("finished.\n\nOurs"), "{said}");
+}
+
 // ── What it may do ────────────────────────────────────────────────────────
 
 #[test]
@@ -830,6 +869,7 @@ fn antigravity_starts_in_the_nearest_mode_that_asks() {
     child.script(0, &agy::answers("Hi"));
     let folder = session("claude", &[&child]);
     role(&folder, "editor", "tools: read, edit");
+    role(&folder, "shell", "tools: edit, powershell");
     let mut steps = Vec::new();
     for name in ["s0", "s1"] {
         steps.push(claude::want_control("set_permission_mode", name));
@@ -850,6 +890,7 @@ fn antigravity_starts_in_the_nearest_mode_that_asks() {
     };
     pi.desktop("set_permission_mode", json!({"mode": "auto"}));
     assert_eq!(modes(&mut mcp, "worker"), ["auto"]);
+    assert_eq!(modes(&mut mcp, "shell"), ["auto"]);
     // It has no commands, and in `auto` agy wouldn't ask for them.
     assert_eq!(modes(&mut mcp, "editor"), ["accept-edits"]);
     pi.desktop("set_permission_mode", json!({"mode": "super-yolo"}));
@@ -1081,6 +1122,41 @@ fn any_other_provider_runs_in_gentle_shell() {
     assert!(got.contains(&"--no-tools".to_string()), "{got:?}");
 }
 
+/// What Pi takes for one MCP tool, for a server's and for all; `asks.test.mjs`
+/// sees what the real one gives for it.
+#[test]
+fn gentle_shell_gets_only_the_mcp_tools_of_the_role() {
+    let shell = Folder::of("gentle-shell");
+    let mut steps = takes_the_prompt().to_vec();
+    steps.extend(gentle_shell_says(json!("Hi")));
+    shell.script(0, &steps);
+    let mut folder = session("claude", &[]);
+    let program = shell.program().into();
+    folder.vars.push(("GENTLE_SHELL_BIN", program));
+    let mut pi = folder.start_with(&["--wait-ms", LONG]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    for (n, (given, tools)) in [
+        (
+            "read, mcp__git__status",
+            "read,mcp__git__status,codemode,tool_search",
+        ),
+        (
+            "read, mcp__git",
+            "read,mcp__git,mcp__git__*,codemode,tool_search",
+        ),
+        ("read, mcp", "read,codemode,tool_search"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        role(&folder, "one", &format!("tools: {given}"));
+        let ask = json!({"role": "one", "task": "x", "model": "openai/gpt"});
+        mcp.run("run_agent", ask);
+        let got = args(&shell, n + 1);
+        assert_eq!(after(&got, "--tools"), Some(tools));
+    }
+}
+
 fn folder_env(folder: &Folder) -> String {
     folder.read("env")
 }
@@ -1157,6 +1233,49 @@ fn they_end_when_the_session_is_killed() {
         pi.child.kill().unwrap();
         pi.exit();
     });
+}
+
+/// What a killed session left goes at the next start, and nothing of the ones
+/// that are open.
+#[test]
+fn the_files_of_a_dead_session_go_and_no_others() {
+    let child = Folder::of("claude");
+    child.script(0, &holds("Hi"));
+    let folder = session("claude", &[&child]);
+    let files = |folder: &Folder| -> Vec<std::path::PathBuf> {
+        let places = [
+            folder.dir.join("mcp"),
+            folder.dir.join("child-sessions").join("roles"),
+        ];
+        let inside = |dir: &std::path::PathBuf| std::fs::read_dir(dir).into_iter().flatten();
+        let found = places.iter().flat_map(inside);
+        found.map(|entry| entry.unwrap().path()).collect()
+    };
+    let start = |folder: &Folder, n: usize| {
+        let mut pi = folder.start_with(&["--wait-ms", NONE]);
+        let mut mcp = Mcp::of(folder, &mut pi);
+        mcp.run("run_agent", task("explorer", "x"));
+        assert!(soon(|| child.starts() == n));
+        (pi, mcp)
+    };
+    let (mut dead, _pipe) = start(&folder, 1);
+    let of_dead = files(&folder);
+    assert!(of_dead.len() >= 2, "{of_dead:?}");
+    let _open = start(&folder, 2);
+    let of_open: Vec<_> = files(&folder)
+        .into_iter()
+        .filter(|file| !of_dead.contains(file))
+        .collect();
+    dead.child.kill().unwrap();
+    dead.exit();
+    assert!(of_dead.iter().all(|file| file.exists()));
+    let _new = start(&folder, 3);
+    for file in &of_dead {
+        assert!(!file.exists(), "{file:?}");
+    }
+    for file in &of_open {
+        assert!(file.exists(), "{file:?}");
+    }
 }
 
 #[test]

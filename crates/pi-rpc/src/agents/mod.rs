@@ -17,6 +17,7 @@ mod claude;
 mod desktop;
 mod engine;
 mod host;
+mod kept;
 mod log;
 mod mcp;
 mod pi;
@@ -147,7 +148,11 @@ impl Options {
         };
         tools.iter().any(|tool| match tool.as_str() {
             "mcp" => raw.contains("mcp"),
-            server if server.starts_with("mcp__") => raw.starts_with(server),
+            // One of a server, or all of its.
+            given if given.starts_with("mcp__") => {
+                let rest = raw.strip_prefix(given);
+                rest.is_some_and(|rest| rest.is_empty() || rest.starts_with("__"))
+            }
             tool => tool == name,
         })
     }

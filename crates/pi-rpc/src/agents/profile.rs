@@ -118,13 +118,13 @@ fn git(cwd: &Path, which: &str) -> Option<PathBuf> {
             git.env_remove(name);
         }
     }
-    git.args(["--no-optional-locks", "rev-parse", "--path-format=absolute"])
-        .arg(which)
+    git.args(["--no-optional-locks", "rev-parse", which])
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stderr(Stdio::null());
     let (true, path) = crate::output_within(&mut git, Duration::from_secs(5))? else {
         return None;
     };
-    dunce::canonicalize(path.trim_end_matches(['\n', '\r'])).ok()
+    // From `cwd`, when it isn't whole: only git 2.31 can be asked for that.
+    dunce::canonicalize(cwd.join(path.trim_end_matches(['\n', '\r']))).ok()
 }

@@ -17,6 +17,7 @@ use anyhow::{Context as _, Result};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq as _;
 
+use super::kept::Kept;
 use super::uuid;
 use crate::remote::write_private;
 
@@ -92,6 +93,7 @@ pub(super) enum Request {
 pub(super) struct Server {
     /// None when it answers on our own stdout.
     pub launch: Option<Launch>,
+    _kept: Option<Kept>,
     clients: HashMap<u64, Client>,
 }
 
@@ -133,16 +135,18 @@ impl Server {
             .collect();
         let config = json!({"mcpServers": {NAME: {"type": "stdio", "command": command,
             "args": Launch::ARGS, "env": vars, "timeout": TOOL_TIMEOUT.as_millis() as u64}}});
-        let name = format!("{}.json", uuid());
-        write_private(dir, &name, config.to_string().as_bytes())
-            .with_context(|| format!("Couldn't write in {}", dir.display()))?;
+        let name = "mcp.json";
+        let unwritten = || format!("Couldn't write in {}", dir.display());
+        let kept = Kept::new(dir).with_context(unwritten)?;
+        write_private(kept.dir(), name, config.to_string().as_bytes()).with_context(unwritten)?;
         let launch = Launch {
             command,
             env,
-            config: dir.join(name),
+            config: kept.dir().join(name),
         };
         let server = Self {
             launch: Some(launch),
+            _kept: Some(kept),
             clients: HashMap::new(),
         };
         let thread = std::thread::Builder::new().name("agent-mcp".into());
@@ -165,6 +169,7 @@ impl Server {
     pub fn on_stdout() -> Self {
         Self {
             launch: None,
+            _kept: None,
             clients: HashMap::from([(0, Client::Stdout)]),
         }
     }
@@ -277,14 +282,6 @@ impl Server {
                 let _ = stream.shutdown(Shutdown::Both);
             }
             self.clients.remove(&conn);
-        }
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        if let Some(launch) = &self.launch {
-            let _ = std::fs::remove_file(&launch.config);
         }
     }
 }
