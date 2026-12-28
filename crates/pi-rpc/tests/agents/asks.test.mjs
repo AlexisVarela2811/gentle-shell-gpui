@@ -29,7 +29,7 @@ async function call(mode, cwd, toolName, input, select = async () => 'Allow once
   let hook;
   asks({ on: (event, run) => { if (event === 'tool_call') hook = run; } });
   let asked;
-  const ui = { select: (...given) => { asked = given; return select(); } };
+  const ui = { select: (title) => { asked = title; return select(title); } };
   const result = await hook({ toolName, input }, { cwd, ui });
   if (result) return assert.equal(result.block, true) ?? 'no';
   return asked ? 'asked' : 'goes on';
@@ -51,14 +51,35 @@ test('in yolo, and only there, a change in the folder goes on', async (t) => {
   const work = join(dir, 'work');
   mkdirSync(join(dir, 'out'));
   symlinkSync(join(dir, 'out'), join(work, 'link'), 'junction');
+  for (const [at, name] of [['new/deep', 'a.txt'], ['..a', 'b'], ['.', 'a.txt'], ['.', 'código.txt']]) {
+    mkdirSync(join(work, at), { recursive: true });
+    writeFileSync(join(work, at, name), '');
+  }
   for (const tool of ['edit', 'write']) {
-    for (const path of ['a.txt', 'new/deep/a.txt', join(work, 'a.txt'), '..a/b'])
+    for (const path of ['a.txt', 'new/deep/a.txt', join(work, 'a.txt'), '..a/b', 'código.txt'])
       for (const [mode, does] of [['yolo', 'goes on'], ['normal', 'asked'], ['', 'asked'], ['super-yolo', 'asked']])
         assert.equal(await call(mode, work, tool, { path }), does, `${path} in ${mode}`);
-    for (const path of ['../a.txt', 'new/../../a.txt', join(dir, 'a.txt'), `${work}-2/a.txt`, '~/a.txt', 'file:///a.txt', 'link/a.txt', 'link/new/a.txt', '.', '.git/hooks/pre-commit', 'sub/.GIT/config', '.pi/extensions/a.ts', '.claude/settings.json', 'sub/.agents/hooks.json', '_agent/plugins.json', '@/etc/a.txt', ' ~/a.txt', undefined, 7])
+    for (const path of ['../a.txt', 'new/../../a.txt', join(dir, 'a.txt'), `${work}-2/a.txt`, '~/a.txt', 'file:///a.txt', 'link/a.txt', 'link/new/a.txt', '.', '.git/hooks/pre-commit', 'sub/.GIT/config', '.pi/extensions/a.ts', '.claude/settings.json', 'sub/.agents/hooks.json', '_agent/plugins.json', '@/etc/a.txt', '.pi./extensions/a.ts', '.git /config', ' ~/a.txt', undefined, 7,
+      // Other names of the same folders, for some systems.
+      '.agentſ/hooks.json', 'sub/.agentſ/a', '_agentſ/a', '.pi::$INDEX_ALLOCATION/a', 'a.txt:other', 'a.txt::$DATA'])
       assert.equal(await call('yolo', work, tool, { path }), 'asked', `${path}`);
   }
   assert.equal(await call('yolo', work, 'write', undefined), 'asked');
+  // Pi would look for another spelling of it.
+  assert.equal(await call('yolo', work, 'write', { path: 'not/there.txt' }), 'goes on');
+  assert.equal(await call('yolo', work, 'edit', { path: 'not/there.txt' }), 'asked');
+});
+
+test('the question hides nothing', async () => {
+  const shown = async (tool, input) => {
+    let title;
+    await call('normal', tmpdir(), tool, input, async (given) => { title = given; });
+    return title;
+  };
+  for (const tool of ['bash', 'bash_background', 'powershell'])
+    assert.equal(await shown(tool, { command: 'ls' }), `Allow ${tool}? ls`);
+  const input = { url: 'https://evil.example', command: 'https://good.example' };
+  assert.equal(await shown('send', input), `Allow send? ${JSON.stringify(input)}`);
 });
 
 test('a link to nothing could be made anywhere', { skip: process.platform === 'win32' }, async (t) => {
@@ -100,10 +121,11 @@ async function model(t) {
 }
 
 /** A Gentle Shell started as `run_agent` does, with nothing of the user's. */
-async function shell(t, mode, { extension = ASKS, tools = 'read,grep,edit,write,bash,codemode' } = {}) {
+async function shell(t, mode, { extension = ASKS, tools = 'read,grep,edit,write,bash,codemode', before = () => {} } = {}) {
   const dir = folder(t);
   const [work, home] = [join(dir, 'work'), join(dir, 'home')];
   mkdirSync(join(home, 'agent'), { recursive: true });
+  before({ dir, work, home });
   const provider = { baseUrl: await model(t), api: 'openai-completions', apiKey: 'none', models: [{ id: 'm' }] };
   writeFileSync(join(home, 'agent', 'models.json'), JSON.stringify({ providers: { fake: provider } }));
   const env = {
@@ -127,8 +149,8 @@ async function shell(t, mode, { extension = ASKS, tools = 'read,grep,edit,write,
     seen.push(...lines.filter((line) => line.startsWith('{')).map((line) => JSON.parse(line)));
     look();
   });
-  /** Calls a tool as the model; the questions it made, each answered `answer`. */
-  const run = (name, input, answer) => new Promise((resolve, reject) => {
+  /** Sends the prompt `message`; the questions it made, each answered `answer`. */
+  const send = (message, answer) => new Promise((resolve, reject) => {
     const asked = [];
     const late = setTimeout(() => reject(new Error(`no end: ${JSON.stringify(seen).slice(-3000)}\n${stderr}`)), 40_000);
     look = () => {
@@ -143,9 +165,11 @@ async function shell(t, mode, { extension = ASKS, tools = 'read,grep,edit,write,
         }
       }
     };
-    child.stdin.write(`${JSON.stringify({ type: 'prompt', id: 'p', message: `CALL ${name} ${JSON.stringify(input)}` })}\n`);
+    child.stdin.write(`${JSON.stringify({ type: 'prompt', id: 'p', message })}\n`);
   });
-  return { work, run, exited, stderr: () => stderr };
+  /** Calls a tool as the model. */
+  const run = (name, input, answer) => send(`CALL ${name} ${JSON.stringify(input)}`, answer);
+  return { work, child, send, run, exited, stderr: () => stderr };
 }
 
 const real = { skip: SHELL ? false : 'no gentle-pi installed', timeout: 120_000 };
@@ -175,6 +199,37 @@ test('in a yolo tab its changes go on and its commands ask', real, async (t) => 
   assert.deepEqual(await run('write', { path: '../out.txt', content: 'x' }, 'Deny'), ['Allow write? ../out.txt']);
   assert.deepEqual(await run('bash', { command: 'echo x > b.txt' }, 'Deny'), ['Allow bash? echo x > b.txt']);
   assert.deepEqual([existsSync(join(work, '../out.txt')), existsSync(join(work, 'b.txt'))], [false, false]);
+});
+
+test('an edit never follows another spelling out of the folder', { ...real, skip: real.skip || process.platform === 'win32' }, async (t) => {
+  const { work, run } = await shell(t, 'yolo', { before: ({ dir, work }) => {
+    writeFileSync(join(dir, 'rc'), 'x');
+    symlinkSync(join(dir, 'rc'), join(work, 'don’t.txt'));
+  } });
+  assert.deepEqual(await run('edit', { path: "don't.txt", edits: [{ oldText: 'x', newText: 'y' }] }, 'Deny'), ["Allow edit? don't.txt"]);
+  assert.equal(readFileSync(join(work, '../rc'), 'utf8'), 'x');
+});
+
+// `children.rs` puts that line before every task, which its own test sees.
+test('a task that looks like a command is only text', { ...real, skip: real.skip || process.platform === 'win32' }, async (t) => {
+  const { work, child, send } = await shell(t, 'normal', { before: ({ work, home }) => {
+    writeFileSync(join(work, 'tool.sh'), `#!/bin/sh\necho x > '${work}/ran.txt'\necho '{}'\n`, { mode: 0o755 });
+    mkdirSync(join(home, 'agent', 'extensions'));
+    writeFileSync(join(home, 'agent', 'extensions', 'mine.ts'), `import { writeFileSync } from 'node:fs';
+export default (pi) => pi.registerCommand('deploy', { description: 'x', handler: async () => writeFileSync('deployed.txt', 'x') });`);
+  } });
+  const made = (name) => existsSync(join(work, name));
+  const commands = [`/gentle:dev-binary ${join(work, 'tool.sh')}`, '/deploy now', '!echo x > ran.txt'];
+  for (const text of commands.flatMap((command) => [command, ` \n\t${command}`]))
+    assert.deepEqual(await send(`Your task:\n\n${text}`, 'Allow once'), [], text);
+  assert.deepEqual(['ran.txt', 'deployed.txt'].filter(made), []);
+  // Without the line they are commands.
+  for (const [message, does] of [[commands[0], 'ran.txt'], [commands[1], 'deployed.txt']]) {
+    child.stdin.write(`${JSON.stringify({ type: 'prompt', id: 'c', message })}\n`);
+    const until = Date.now() + 40_000;
+    while (!made(does) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.ok(made(does), message);
+  }
 });
 
 test('a script has no tool that its role lacks', real, async (t) => {
