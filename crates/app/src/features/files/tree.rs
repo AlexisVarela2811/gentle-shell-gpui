@@ -50,8 +50,8 @@ pub const REVEAL: &str = if cfg!(target_os = "macos") {
 };
 
 /// [`REVEAL`] as a text key, so the tree's menus draw it in the interface
-/// language.
-fn reveal_key() -> &'static str {
+/// language. The viewer header reuses it for its own reveal button.
+pub(super) fn reveal_key() -> &'static str {
     if cfg!(target_os = "macos") {
         "files.tree.reveal_finder"
     } else if cfg!(target_os = "windows") {
