@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use gpui_kit::component::input::{BufferPoint, DisplayPoint, InlineToken, Position, RopeExt as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
@@ -14,10 +15,16 @@ use serde_json::json;
 use super::attach::{self, Beside, Tile, chip};
 use super::attachments::Kind;
 use super::message::{Attached, Message};
+use super::state::Link;
 use super::{SessionEvent, SessionView, attachments, builtins};
 use crate::shared::language;
 use gentle_core::commands::PiBuiltin;
 use gentle_core::composer_rows;
+
+/// How long a machine has to keep a file: up to 15 MB must reach it first, over
+/// a link that may be slow. As long as one sent from the phone has (the
+/// server's `FILE_DEADLINE`).
+const UPLOAD_WAIT: Duration = Duration::from_secs(120);
 
 /// What a `!` shell command still carrying a file or an image is told: no
 /// shell answer would show the attachment.
@@ -67,6 +74,9 @@ impl SessionView {
         if self.fork_pending {
             let waiting = language::text(cx, "session.submit.fork_pending");
             self.note(waiting, cx);
+            return;
+        }
+        if self.waits_for_upload(window, cx) {
             return;
         }
         // A send while recording cuts the transcription: the recognized text
@@ -215,6 +225,8 @@ impl SessionView {
                     ready,
                     &wording,
                 ) {
+                    // One dropped since the press isn't in either draft.
+                    AfterCheck::Send if this.waits_for_upload(window, cx) => {}
                     AfterCheck::Send => this.send(window, cx),
                     AfterCheck::Warn(message) => this.warn(message, window, cx),
                     AfterCheck::Abort => {}
@@ -222,6 +234,18 @@ impl SessionView {
             });
         })
         .detach();
+    }
+
+    /// Whether a file of this conversation still uploads, which a message
+    /// would go without; the user is told so.
+    fn waits_for_upload(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let waits = self.uploading.contains(&self.conversation());
+        if waits {
+            let why = language::text(cx, "session.submit.uploading")
+                .replace("{machine}", self.remote_machine().unwrap_or_default());
+            self.warn(why, window, cx);
+        }
+        waits
     }
 
     /// What the composer holds right now, as [`after_check`] reads it.
@@ -618,11 +642,25 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let refused = self.beside().attach(loaded, window, cx);
+        self.attach_with_warnings(loaded, Vec::new(), window, cx);
         self.composer
             .update(cx, |state, cx| state.focus(window, cx));
-        if let Some(message) = refused {
-            self.warn(message, window, cx);
+    }
+
+    /// [`Self::attach`], with localized failures from a remote upload shown
+    /// in the same warning, and the keyboard left where it is.
+    fn attach_with_warnings(
+        &mut self,
+        loaded: Vec<Result<attachments::Loaded, attachments::Rejection>>,
+        extra_warnings: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let refused = self.beside().attach(loaded, window, cx);
+        let mut warnings = Vec::from_iter(refused);
+        warnings.extend(extra_warnings);
+        if !warnings.is_empty() {
+            self.warn(warnings.join("\n"), window, cx);
         }
         cx.notify();
     }
@@ -635,6 +673,10 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         if paths.is_empty() {
+            return;
+        }
+        if self.is_remote() {
+            self.attach_remote_paths(paths, window, cx);
             return;
         }
         // The prompt's naming of the files decides what a path may carry (a
@@ -653,6 +695,124 @@ impl SessionView {
             window,
             cx,
         );
+    }
+
+    /// Upload files dropped on a remote tab to its host through `save_file`,
+    /// then attach the absolute host paths it returns. Nothing local is ever
+    /// attached, and a refused or failed upload warns in the interface
+    /// language instead. The keyboard goes to the composer now: by the end
+    /// the user may be elsewhere, or the tab on another conversation, which
+    /// doesn't get the files.
+    fn attach_remote_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd = self.cwd.clone();
+        let backend = self.runs_on.clone();
+        let machine = self.remote_machine().unwrap_or_default().to_string();
+        let silent = language::text(cx, "session.attachments.remote_silent");
+        let conversation = self.conversation();
+        self.uploading.push(conversation);
+        self.composer
+            .update(cx, |state, cx| state.focus(window, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            // Each with the name of its file.
+            let mut loaded = Vec::new();
+            let mut errors = Vec::new();
+            for path in paths {
+                let called = attachments::file_name(&path);
+                // Read when its turn comes: they don't all wait in memory.
+                let (cwd, backend) = (cwd.clone(), backend.clone());
+                let prepared = cx.background_executor().spawn(async move {
+                    attachments::prepare_remote(&path, &cwd, backend.as_ref())
+                });
+                let prepared = match prepared.await {
+                    Ok(prepared) => prepared,
+                    Err(rejection) => {
+                        loaded.push((called, Err(rejection)));
+                        continue;
+                    }
+                };
+                match prepared {
+                    attachments::RemotePrepared::Loaded(item) => loaded.push((called, Ok(item))),
+                    attachments::RemotePrepared::TooLarge { name } => {
+                        errors.push(attachments::RemoteError::TooLarge { name })
+                    }
+                    attachments::RemotePrepared::Upload {
+                        name,
+                        bytes,
+                        command,
+                    } => {
+                        let Ok(link) = this.update(cx, |this, _| this.link()) else {
+                            return;
+                        };
+                        let Some(Link::Remote(session)) = link else {
+                            errors.push(attachments::RemoteError::NotConnected { name });
+                            continue;
+                        };
+                        // Megabytes to write out: not on the UI thread. Only
+                        // the answer is kept, so a tab that closes still
+                        // lets go of its session.
+                        let answer = cx.background_executor().spawn(async move {
+                            let answer = session.request(command);
+                            drop(session);
+                            answer.await
+                        });
+                        let deadline = cx.background_executor().timer(UPLOAD_WAIT);
+                        let too_long = async {
+                            deadline.await;
+                            Err(anyhow!(silent.clone()))
+                        };
+                        match smol::future::or(answer, too_long).await {
+                            Ok(response) => match response.data["path"]
+                                .as_str()
+                                .filter(|path| !path.is_empty())
+                            {
+                                Some(path) => {
+                                    let path = PathBuf::from(path);
+                                    let file = attachments::AttachedFile {
+                                        name,
+                                        canonical: path.clone(),
+                                        path,
+                                        bytes,
+                                        remote: Some(machine.clone()),
+                                    };
+                                    loaded.push((called, Ok(attachments::Loaded::File(file))));
+                                }
+                                None => errors.push(attachments::RemoteError::MissingPath { name }),
+                            },
+                            Err(error) => errors.push(attachments::RemoteError::Failed {
+                                name,
+                                error: format!("{error:#}"),
+                            }),
+                        }
+                    }
+                }
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(at) = this.uploading.iter().position(|of| *of == conversation) {
+                    this.uploading.swap_remove(at);
+                }
+                let moved_on = this.conversation() != conversation;
+                let mut kept = Vec::new();
+                for (name, item) in loaded {
+                    match item {
+                        Ok(_) if moved_on => {
+                            errors.push(attachments::RemoteError::MovedOn { name })
+                        }
+                        item => kept.push(item),
+                    }
+                }
+                let warnings = errors
+                    .into_iter()
+                    .map(|error| error.warning(cx, &machine))
+                    .collect();
+                this.attach_with_warnings(kept, warnings, window, cx);
+            });
+        })
+        .detach();
     }
 
     /// The composer's paste hook: clipboard images and copied files become
@@ -1137,6 +1297,7 @@ mod tests {
             path: PathBuf::from(path),
             canonical: PathBuf::from(path),
             bytes: 12,
+            remote: None,
         }
     }
 

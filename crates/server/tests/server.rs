@@ -2456,6 +2456,63 @@ fn a_file_is_kept_for_the_agent_in_the_servers_private_folder() {
     }
 }
 
+/// S3, S8, S10: a small file uploaded through `save_file` answers with an
+/// absolute path on the host whose bytes can be read back, kept under
+/// `<state dir>/uploads/<session>/<id>/`, and closing the session forgets
+/// that folder.
+#[test]
+fn a_saved_file_is_read_at_its_host_path_and_its_folder_goes_when_the_session_closes() {
+    let scratch = Scratch::new("drop");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    attach_for_sweep(&client, &session);
+
+    let bytes = "las notas del telefono\n";
+    let saved = history_request(&client, &session, save_file("notas.txt", bytes.as_bytes()));
+    assert_eq!(saved["success"], true, "{saved}");
+    let path = PathBuf::from(saved["data"]["path"].as_str().expect("a host path"));
+    // The path the prompt names lives on the host, and holds what was sent.
+    assert!(path.is_absolute(), "{}", path.display());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes.as_bytes());
+    // `cat` of that path on the host prints the file's bytes.
+    client
+        .send(&exec(
+            "cat-file",
+            &cwd,
+            &["cat", path.to_str().unwrap()],
+            json!({}),
+        ))
+        .unwrap();
+    assert_eq!(
+        exec_answer(&client),
+        json!({"type": "exec_result", "id": "cat-file", "code": 0,
+            "stdout": bytes, "stderr": "", "truncated": false})
+    );
+
+    // The file is kept in a folder of its own under the session's.
+    let uploads = state_dir(&scratch).join("uploads");
+    let kept = uploads.join(&session);
+    let own = path.parent().expect("a folder for the file");
+    assert_eq!(path.file_name().unwrap(), "notas.txt");
+    assert_eq!(own.parent(), Some(kept.as_path()));
+    assert!(own.is_dir(), "{}", own.display());
+
+    // Closing the session forgets it, and the uploaded folder goes with it.
+    client.send(&relay::close(&session)).unwrap();
+    listed_where(&client, |listed| listed["sessions"] == json!([]));
+    let mut gone = false;
+    for _ in 0..200 {
+        if !kept.exists() {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(gone, "{} was still there", kept.display());
+    assert!(!own.exists(), "{} was still there", own.display());
+}
+
 #[test]
 fn a_file_that_cannot_be_written_whole_leaves_nothing_behind() {
     let scratch = Scratch::new("upload-full");

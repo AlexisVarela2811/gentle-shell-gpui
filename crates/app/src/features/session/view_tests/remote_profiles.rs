@@ -47,7 +47,7 @@ fn remote_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestC
 /// on `host`, and what the host sends is handed to `session`, whose items
 /// the tab applies.
 pub(super) struct Played {
-    session: Arc<RemoteSession>,
+    pub(super) session: Arc<RemoteSession>,
     items: async_channel::Receiver<Incoming>,
     host: async_channel::Receiver<Value>,
     _host: Connection,

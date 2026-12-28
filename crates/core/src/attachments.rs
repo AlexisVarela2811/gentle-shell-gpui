@@ -15,6 +15,10 @@ use crate::backend::Backend;
 
 // ── Files ──────────────────────────────────────────────────────────────────
 
+/// The largest file the session host keeps for an upload, matching
+/// `gentle-shell-server`'s `save_file` limit (15 MiB).
+pub const MAX_HOST_FILE_BYTES: u64 = 15 * 1024 * 1024;
+
 /// A regular file waiting in the composer, sent to the agent by path: the
 /// agent reads it with its own tools, nothing of it is inlined.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,7 +26,8 @@ pub struct AttachedFile {
     /// The file's name, as its card and the sent prompt name it.
     pub name: String,
     /// The file as it was dropped or picked: what its card, its tooltip and
-    /// the prompt name it by.
+    /// the prompt name it by. When `remote` is set this is the absolute host
+    /// path the other machine returned, not a path on this computer.
     pub path: PathBuf,
     /// [`AttachedFile::path`] with symlinks and `.`/`..` resolved, as far as
     /// the disk could (the path itself when it could not): two spellings of one
@@ -31,6 +36,15 @@ pub struct AttachedFile {
     pub canonical: PathBuf,
     /// Its size in bytes, as its card shows it.
     pub bytes: u64,
+    /// The machine the file lives on when it was uploaded from a remote tab:
+    /// `None` for a file on this computer.
+    pub remote: Option<String>,
+}
+
+/// The `save_file` request that gives the session host `name` with bytes
+/// encoded as base64 `data`; the host answers with `{"path": …}`.
+pub fn save_file_command(name: &str, data: &str) -> serde_json::Value {
+    serde_json::json!({"type": "save_file", "name": name, "data": data})
 }
 
 /// Why a file was not attached.
@@ -209,7 +223,9 @@ fn relative(path: &Path, cwd: &Path) -> String {
 }
 
 /// `text` followed by the block naming `files`, one path per line; the block
-/// alone when `text` is blank. Contents stay out: the agent reads them.
+/// alone when `text` is blank. Contents stay out: the agent reads them. A
+/// file uploaded to another machine is named by its absolute host path,
+/// marked with the machine it lives on.
 pub fn with_files(
     text: &str,
     files: &[AttachedFile],
@@ -221,7 +237,10 @@ pub fn with_files(
     }
     let block = files
         .iter()
-        .map(|file| format!("- {}", message_path(&file.path, cwd, backend)))
+        .map(|file| match &file.remote {
+            Some(machine) => format!("- {} (on {machine})", file.path.to_string_lossy()),
+            None => format!("- {}", message_path(&file.path, cwd, backend)),
+        })
         .collect::<Vec<_>>()
         .join("\n");
     if text.trim().is_empty() {
@@ -239,7 +258,8 @@ const FILES_HEADER: &str = "Attached files:";
 /// [`with_files`] wrote comes out (the message's last lines, a `- ` path per
 /// line, after a blank line or at its very start). Anything else — a text
 /// that mentions the header, a block that is not last, a line without `- ` —
-/// stays in the body. The body has no trailing blank lines.
+/// stays in the body. The body has no trailing blank lines. A path comes
+/// without the machine it was marked with ([`without_machine`]).
 pub fn split_files(message: &str) -> (&str, Vec<&str>) {
     let trimmed = message.trim_end();
     // Line starts, so the block's lines and the body stay slices of `trimmed`.
@@ -258,7 +278,7 @@ pub fn split_files(message: &str) -> (&str, Vec<&str>) {
     while ix > 0 {
         let text = line(ix - 1);
         match text.strip_prefix("- ").filter(|path| !path.is_empty()) {
-            Some(path) => files.push(path),
+            Some(path) => files.push(without_machine(path)),
             None => break,
         }
         ix -= 1;
@@ -278,6 +298,17 @@ pub fn split_files(message: &str) -> (&str, Vec<&str>) {
     };
     files.reverse();
     (body, files)
+}
+
+/// A `path` of the block without the ` (on machine)` [`with_files`] marks an
+/// uploaded file's with. Those are absolute, on a machine of any system, so a
+/// relative path is whole.
+fn without_machine(path: &str) -> &str {
+    let absolute = path.starts_with(['/', '\\']) || path.get(1..3) == Some(":\\");
+    match path.rsplit_once(" (on ") {
+        Some((file, machine)) if absolute && machine.ends_with(')') => file,
+        _ => path,
+    }
 }
 
 /// The note Pi ends a message with for an image it made smaller.
@@ -405,11 +436,12 @@ pub fn summary(message: &str) -> String {
 
 /// The warning for the `files` `exists` says are gone from disk, naming each
 /// on its own line: nothing is sent until they are removed from the
-/// composer. `None` when they are all there.
+/// composer. `None` when they are all there. A remote file lives on its
+/// host, so it is not checked here.
 pub fn missing_files(files: &[AttachedFile], exists: impl Fn(&Path) -> bool) -> Option<String> {
     let gone = files
         .iter()
-        .filter(|file| !exists(&file.path))
+        .filter(|file| file.remote.is_none() && !exists(&file.path))
         .map(|file| {
             format!(
                 "{} is no longer there; remove it from the attachments to send.",
@@ -712,6 +744,7 @@ mod tests {
             path: PathBuf::from(path),
             canonical: PathBuf::from(path),
             bytes: 0,
+            remote: None,
         }
     }
 
@@ -722,7 +755,138 @@ mod tests {
             path: PathBuf::from(path),
             canonical: PathBuf::from(path),
             bytes: 0,
+            remote: None,
         }
+    }
+
+    /// A file uploaded to the machine `machine`, at `path` there.
+    fn remote_file(name: &str, path: &str, machine: &str) -> AttachedFile {
+        AttachedFile {
+            name: name.to_string(),
+            path: PathBuf::from(path),
+            canonical: PathBuf::from(path),
+            bytes: 0,
+            remote: Some(machine.to_string()),
+        }
+    }
+
+    /// S9: the host request that keeps a file's bytes under `name`.
+    #[test]
+    fn save_file_command_carries_the_name_and_base64_data() {
+        assert_eq!(
+            save_file_command("report.pdf", "aGVsbG8="),
+            serde_json::json!({"type": "save_file", "name": "report.pdf", "data": "aGVsbG8="})
+        );
+    }
+
+    /// S6: a remote file's absolute host path is named as the host returned
+    /// it, marked with the machine it lives on, whatever this computer's
+    /// folder or backend is; local files keep their old block byte for byte.
+    #[test]
+    fn remote_files_are_named_by_their_host_path_and_machine() {
+        let cwd = Path::new("/work");
+        let wsl = Backend::Wsl {
+            distro: "Ubuntu".to_string(),
+        };
+        let files = [
+            named("main.rs", "/work/src/main.rs"),
+            remote_file(
+                "report.pdf",
+                "/srv/gentle/uploads/s1/abc/report.pdf",
+                "studio",
+            ),
+        ];
+        assert_eq!(
+            with_files("look", &files, cwd, Some(&wsl)),
+            "look\n\nAttached files:\n- src/main.rs\n- /srv/gentle/uploads/s1/abc/report.pdf (on studio)"
+        );
+        // A host path under the local folder is still the host's absolute path.
+        let remote = [remote_file("report.pdf", "/work/report.pdf", "studio")];
+        assert_eq!(
+            with_files("", &remote, cwd, None),
+            "Attached files:\n- /work/report.pdf (on studio)"
+        );
+        let message = with_files("look", &files, cwd, Some(&wsl));
+        assert_eq!(split_files(&message).0, "look");
+        assert_eq!(
+            split_files(&message).1,
+            vec!["src/main.rs", "/srv/gentle/uploads/s1/abc/report.pdf"]
+        );
+        assert_eq!(typed(&message), "look");
+    }
+
+    /// What shows a sent file (its tile, a preview) gets its path, without
+    /// the machine the agent is told of; a relative path is never a remote
+    /// file's, so its name stays whole.
+    #[test]
+    fn a_sent_remote_file_reads_without_its_machine() {
+        for (path, shown) in [
+            ("/up/1/report.pdf (on studio)", "/up/1/report.pdf"),
+            (r"C:\up\1\report.pdf (on the pc)", r"C:\up\1\report.pdf"),
+            ("/up/a (on b)/c.pdf (on studio)", "/up/a (on b)/c.pdf"),
+            (
+                "/Users/me/plan (on hold).pdf",
+                "/Users/me/plan (on hold).pdf",
+            ),
+            ("docs/plan (on hold)", "docs/plan (on hold)"),
+        ] {
+            let message = format!("look\n\nAttached files:\n- {path}");
+            assert_eq!(split_files(&message), ("look", vec![shown]));
+        }
+        let only = "Attached files:\n- /up/1/report.pdf (on studio)";
+        assert_eq!(summary(only), "report.pdf");
+    }
+
+    /// A remote file lives on its host: it is never checked against this
+    /// computer's disk, while local files still are.
+    #[test]
+    fn remote_files_are_not_checked_against_this_computers_disk() {
+        let files = [
+            named("local.txt", "/definitely/missing/local.txt"),
+            remote_file("report.pdf", "/srv/uploads/report.pdf", "studio"),
+        ];
+        assert_eq!(
+            missing_files(&files, |path| {
+                path != Path::new("/definitely/missing/local.txt")
+                    && path != Path::new("/srv/uploads/report.pdf")
+            })
+            .as_deref(),
+            Some("local.txt is no longer there; remove it from the attachments to send.")
+        );
+        assert_eq!(missing_files(&files[1..], |_| false), None);
+    }
+
+    /// Probe S2/S6: local blocks are unchanged, remote ones carry the host
+    /// path and machine, and this disk is never asked about a host path.
+    #[test]
+    fn probe_prompt_block_and_disk_check_for_local_and_remote_files() {
+        let cwd = Path::new("/work");
+        assert_eq!(with_files("just text", &[], cwd, None), "just text");
+        assert_eq!(with_files("", &[], cwd, None), "");
+        let local = [named("notes.txt", "/work/dir/notes.txt")];
+        assert_eq!(
+            with_files("hi", &local, cwd, None),
+            "hi\n\nAttached files:\n- dir/notes.txt"
+        );
+        let remote = [remote_file(
+            "my notes.txt",
+            "/var/tmp/x/my notes.txt",
+            "studio",
+        )];
+        assert_eq!(
+            with_files("hi", &remote, cwd, None),
+            "hi\n\nAttached files:\n- /var/tmp/x/my notes.txt (on studio)"
+        );
+        let hit = std::cell::Cell::new(false);
+        assert_eq!(
+            missing_files(&remote, |_| {
+                hit.set(true);
+                false
+            }),
+            None
+        );
+        assert!(!hit.get(), "the host path was never asked of this disk");
+        assert!(missing_files(&local, |_| false).is_some());
     }
 
     /// S4: files are sent as paths in a short block after the text, relative

@@ -921,6 +921,7 @@ fn with_file(text: &str) -> Message {
         canonical: path.clone(),
         path,
         bytes: 1,
+        remote: None,
     };
     let attached = Attached {
         files: vec![file],

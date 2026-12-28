@@ -248,14 +248,9 @@ impl RemoteSession {
                 };
                 self.end_with_details_locked(&mut link, why, exit_code, &stderr);
             }
-            // A detach names the session, not the attachment. Before the new
-            // snapshot it may still belong to the previous attachment.
-            _ if !link.snapshot => {}
-            Some("detached") => {
-                let connection = connection.clone();
-                self.attach_locked(&mut link, connection);
-            }
-            Some("event") => self.record(&mut link, &message["record"]),
+            // It names its request, and those of the previous attachment are
+            // gone: one the host answers itself (`save_file`) can come before
+            // the snapshot.
             Some("response") => {
                 let id = message["id"].as_str().unwrap_or_default();
                 if let Some(waiting) = link.pending.remove(id) {
@@ -279,6 +274,14 @@ impl RemoteSession {
                     let _ = waiting.try_send(response);
                 }
             }
+            // A detach names the session, not the attachment. Before the new
+            // snapshot it may still belong to the previous attachment.
+            _ if !link.snapshot => {}
+            Some("detached") => {
+                let connection = connection.clone();
+                self.attach_locked(&mut link, connection);
+            }
+            Some("event") => self.record(&mut link, &message["record"]),
             Some("resolved") => {
                 self.emit(
                     &mut link,

@@ -59,12 +59,7 @@ pub(crate) fn attach_strip(
     });
     let says = language::text(cx, "session.composer.remove");
     let files = files.iter().enumerate().map(|(ix, file)| {
-        let tip: SharedString = format!(
-            "{} ({})",
-            file.path.display(),
-            attachments::human_size(file.bytes)
-        )
-        .into();
+        let tip: SharedString = attachments::attachment_tip(file, cx).into();
         file_tile(("file-tile", ix), &file.name, tip, FileStrip::Composer)
             .debug_selector(move || format!("composer-file-{ix}"))
             .children(cross(("file-remove", ix), Tile::File(ix)).map(|cross| {
