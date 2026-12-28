@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use super::host::{GRACE, Input};
 use super::mcp::{Call, Request, Server};
 use super::pi::Pi;
+use super::profile::{self, Profile};
 use super::roles::{self, Choice, Places, Role, Runner};
 use super::subagents::Task;
 use super::tools::{CANCEL_AGENT, RUN_AGENT, WAIT_AGENT, text};
@@ -31,6 +32,9 @@ use crate::{Incoming, LaunchSpec, PiProcess, StderrTail, UiAnswer, UiMethod, UiR
 const AT_ONCE: usize = 4;
 /// The extension that asks the user in a Gentle Shell.
 const ASKS: &str = include_str!("asks.mjs");
+/// Goes before every task: one that starts with `/` or `!` would be a command
+/// of the agent, which runs without asking.
+const TASK: &str = "Your task:\n\n";
 /// How long the last words of an agent that ended have to come: something it
 /// left running can keep its stderr open.
 const LAST_WORDS: Duration = Duration::from_millis(500);
@@ -152,13 +156,17 @@ pub(super) struct Children {
     /// The folder of the session's conversations; ours go beside it, where
     /// they aren't listed as the user's, with the same answers on trust.
     sessions: PathBuf,
+    /// Who serves the session's own model, when that is known.
+    pub provider: Option<String>,
     input: Sender<Input>,
     list: Vec<Child>,
 }
 
 impl Children {
     pub fn new(options: Options, cwd: &Path, sessions: &Path, input: Sender<Input>) -> Self {
+        let provider = options.spec.profile;
         Self {
+            provider: (!provider.is_empty()).then(|| provider.into()),
             options,
             cwd: cwd.into(),
             sessions: sessions.into(),
@@ -189,11 +197,39 @@ impl Children {
     }
 
     fn tools(&self) -> Value {
-        let roles = roles::list(&self.places());
-        let roles = roles
-            .iter()
-            .map(|(name, about)| format!("\n- {name}: {about}"));
+        let places = self.places();
+        let profile = self.profile(&places);
+        let about = match &profile {
+            Ok(Some(profile)) => {
+                let name = &profile.name;
+                format!("The user's profile {name:?} says who runs some of them. ")
+            }
+            Ok(None) => String::new(),
+            Err(why) => format!("The user's profile can't be used: {why}. "),
+        };
+        let runs = |role: &str| {
+            let session = Choice {
+                provider: self.provider.clone(),
+                model: None,
+            };
+            let role = roles::resolve(role, Choice::default(), session, &profile, &places).ok()?;
+            let who = match (role.runner, role.model) {
+                (Runner::Agent(spec), Some(model)) => format!("{}/{model}", spec.profile),
+                (Runner::Agent(spec), None) => spec.profile.into(),
+                (Runner::GentleShell, model) => model?,
+            };
+            let effort = role.effort.map(|effort| format!(", {effort}"));
+            Some(format!(" ({who}{})", effort.unwrap_or_default()))
+        };
+        let roles = roles::list(&places).into_iter().map(|(name, about)| {
+            let runs = runs(&name).unwrap_or_default();
+            format!("\n- {name}{runs}: {about}")
+        });
         let roles: String = roles.collect();
+        let own = match self.options.spec.profile {
+            "" => String::new(),
+            own => format!("One that {own} runs can also be a subagent of your own. "),
+        };
         let id = json!({"type": "object", "properties": {"id": {"type": "string",
             "description": "The id run_agent gave."}}, "required": ["id"]});
         json!([
@@ -202,7 +238,8 @@ impl Children {
                     provider, and works in this same folder. It knows nothing of this \
                     conversation: the task must say everything it needs. Answers with its result \
                     when it is quick, or else with its id for wait_agent; meanwhile you can run \
-                    others. Only one that writes works at a time. The roles:{roles}"),
+                    others. Only one that writes works at a time. {own}{about}The \
+                    roles:{roles}"),
                 "inputSchema": {"type": "object", "properties": {
                     "role": {"type": "string", "description": "Which agent."},
                     "task": {"type": "string", "description": "What it has to do."},
@@ -233,6 +270,10 @@ impl Children {
         }
     }
 
+    fn profile(&self, places: &Places) -> Result<Option<Profile>, String> {
+        profile::active(&self.cwd, &places.config)
+    }
+
     /// `run_agent`. The agent takes the session's permission mode as it starts,
     /// and keeps it: lowering the session's later doesn't lower that of the
     /// ones at work.
@@ -249,10 +290,12 @@ impl Children {
             model: given("model"),
         };
         let session = Choice {
-            provider: Some(self.options.spec.profile.into()),
+            provider: self.provider.clone(),
             model: pi.model.clone(),
         };
-        let role = match roles::resolve(&role, asked, session, &self.places()) {
+        let places = self.places();
+        let profile = self.profile(&places);
+        let role = match roles::resolve(&role, asked, session, &profile, &places) {
             Ok(role) => role,
             Err(error) => return server.answer(&call, text(&error), true),
         };
@@ -452,7 +495,7 @@ impl Children {
             let _ = input.send(Input::Child(Event::Closed { id }));
         });
         let (id, input) = (child.id.clone(), self.input.clone());
-        let task = json!({"type": "prompt", "message": child.task});
+        let task = json!({"type": "prompt", "message": format!("{TASK}{}", child.task)});
         let asked = process.clone();
         std::thread::spawn(move || {
             // It can wait for the user to trust the folder, without a limit.

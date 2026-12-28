@@ -1,0 +1,211 @@
+//! `agent-rpc gentle-shell --mode rpc --sessions DIR [--harness ROOT]`: only
+//! what runs other agents (`run_agent`, `wait_agent`, `cancel_agent`), for a
+//! Gentle Shell session, whose extension starts it in the session's folder,
+//! one for each session. DIR and ROOT are the ones the Claude and Antigravity
+//! tabs of the same app or server get: beside DIR are the locks that let only
+//! one agent write in a folder, whichever tab started it. It exits with 2 in
+//! an agent that `run_agent` started (`GENTLE_PI_AGENTS_CHILD=1`).
+//!
+//! # Protocol
+//!
+//! One JSON object per line, both ways. stderr is only for people.
+//!
+//! **The tools** are MCP: JSON-RPC 2.0, with the caller's ids. `initialize` can
+//! be left out.
+//! - `{"jsonrpc":"2.0","id":ID,"method":"tools/list"}` gives
+//!   `{"jsonrpc":"2.0","id":ID,"result":{"tools":[{name,description,inputSchema}]}}`.
+//!   The descriptions name the roles and who runs each, so list them again when
+//!   a role or a profile can have changed.
+//! - `{"jsonrpc":"2.0","id":ID,"method":"tools/call","params":{"name":NAME,
+//!   "arguments":{...},"_meta":{"progressToken":TOKEN}}}` gives
+//!   `{...,"id":ID,"result":{"content":[{"type":"text","text":...}],"isError":BOOL}}`,
+//!   or an `error` when there is no such tool. An agent that takes long gives
+//!   an answer that says to call `wait_agent`. With a TOKEN, each step comes as
+//!   `{"jsonrpc":"2.0","method":"notifications/progress","params":{
+//!   "progressToken":TOKEN,"progress":N,"message":"ROLE: TOOL"}}`.
+//! - `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":ID}}`:
+//!   nobody waits for that call, and it is never answered. Its agent goes on:
+//!   only `cancel_agent`, `cancel_subagent` and `abort` stop one.
+//!
+//! **What the user sees** comes as Pi's own records, as in any `--mode rpc`.
+//! - Tasks: `{"type":"extension_ui_request","id":...,"method":"setWidget",
+//!   "widgetKey":"gentle-agents","widgetLines":[LINE]}` each time one changes.
+//!   LINE has them all, those that ended too, as a `gentle-agents.activity/v1`
+//!   document. The same list as Desktop RPC's `agents_update` event follows
+//!   under the key `gentle-desktop-rpc`.
+//! - Dialogs: `{"type":"extension_ui_request","id":DIALOG,"method":"select"|
+//!   "confirm"|"input"|"editor","title":"ROLE: ...",...}` with Pi's fields for
+//!   each (`options`; `message`; `placeholder`; `prefill`) and maybe a
+//!   `timeout` in ms. Several can be open. Answer with
+//!   `{"type":"extension_ui_response","id":DIALOG,"value":TEXT}`, or
+//!   `"confirmed":BOOL` for a `confirm`, or `"cancelled":true`, which is a no.
+//!   The last one, sent *by* the engine, closes a dialog that needs no answer
+//!   any more.
+//!
+//! **What the session does** is told with commands; each is answered with
+//! `{"type":"response","id":ID,"command":TYPE,"success":BOOL,"error":...}`.
+//! - `{"type":"set_permission_mode","id":ID,"mode":"normal"|"auto"|"yolo"|
+//!   "super-yolo"}`: at the start and at every change. It counts for the agents
+//!   that start from then on. Until it is told, and for a mode it doesn't
+//!   know, it is `normal`, which asks for everything.
+//! - `{"type":"set_model","id":ID,"provider":P,"modelId":M}`: the session's, at
+//!   the start and at every change. A role that has none takes it.
+//! - `{"type":"abort","id":ID}`: the user stopped the turn. The agents that a
+//!   call waits for stop, the rest go on, and every open dialog is a no.
+//! - `{"type":"cancel_subagent","id":ID,"taskId":TASK}`: the user stops the
+//!   agent that has that id in the tasks.
+//! - The end of its input: the session ends, and every agent with it. The same
+//!   when whoever started it dies. For another session, start another.
+
+use std::path::Path;
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result};
+use serde_json::{Value, json};
+
+use super::children::Children;
+#[cfg(unix)]
+use super::host::on_signal;
+use super::host::{GRACE, Input, read_commands};
+use super::log::Log;
+use super::mcp::{self, Server};
+use super::pi::Pi;
+use super::{Options, Reply, Spec};
+use crate::desktop_rpc::PermissionMode;
+
+/// Set to 1 in the Gentle Shells that `run_agent` starts.
+pub(super) const CHILD: &str = "GENTLE_PI_AGENTS_CHILD";
+pub(super) const OPTIONS: [&str; 4] = ["--mode", "--sessions", "--harness", "--wait-ms"];
+
+/// Gentle Shell, which nobody drives here.
+pub(super) const SPEC: Spec = Spec {
+    kind: "gentle-shell",
+    name: "Gentle Shell",
+    provider: "",
+    // Its models have their own.
+    profile: "",
+    program: "gentle-shell",
+    install: "install Gentle Shell first",
+    has_project_settings: |_: &Path| false,
+    leaves_settings_out: true,
+    new: |_| unreachable!("the engine drives no agent"),
+};
+
+struct Engine {
+    /// It has no conversation: only its dialogs and tasks are used.
+    pi: Pi,
+    server: Server,
+    children: Children,
+}
+
+/// Runs until its input ends; the exit code.
+pub(super) fn run(options: Options) -> Result<i32> {
+    let cwd = std::env::current_dir().context("Couldn't tell the working folder")?;
+    let sessions = options.sessions.clone();
+    let sessions = sessions.context("There is nowhere to keep sessions")?;
+    let (input, inputs) = channel();
+    #[cfg(unix)]
+    on_signal(input.clone())?;
+    // Nothing is ever written in this one.
+    let log = Log::create(&sessions, SPEC.kind, &cwd);
+    let mut engine = Engine {
+        pi: Pi::new(log, SPEC.provider),
+        server: Server::on_stdout(),
+        children: Children::new(options, &cwd, &sessions, input.clone()),
+    };
+    read_commands(input)?;
+    let code = loop {
+        let next = match engine.children.deadline() {
+            Some(at) => inputs.recv_timeout(at.saturating_duration_since(Instant::now())),
+            None => inputs.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        let before = engine.pi.dialogs().clone();
+        let mut answered = None;
+        let Engine {
+            pi,
+            server,
+            children,
+        } = &mut engine;
+        match next {
+            Ok(Input::Command(line)) if line["type"].is_string() => {
+                answered = engine.command(line);
+            }
+            Ok(Input::Command(record)) => {
+                if let Some(request) = server.received(mcp::Event::Line { conn: 0, record }) {
+                    children.requested(request, pi, server);
+                }
+            }
+            Ok(Input::Child(event)) => children.received(event, pi, server),
+            Err(RecvTimeoutError::Timeout) => {
+                children.answer_waiting(Instant::now(), pi, server);
+            }
+            #[cfg(unix)]
+            Ok(Input::Signal(signal)) => break 128 + signal,
+            Ok(Input::Closed) | Err(RecvTimeoutError::Disconnected) => break 0,
+            // Only an agent it drove would send these.
+            Ok(_) => {}
+        }
+        let open = engine.pi.dialogs().clone();
+        for id in before.difference(&open) {
+            if answered.as_ref() != Some(id) {
+                let closed = json!({"type": "extension_ui_response", "id": id, "cancelled": true});
+                engine.pi.emit(&closed);
+            }
+        }
+        if engine.pi.broken {
+            // Nobody reads us.
+            break 0;
+        }
+    };
+    let deadline = Instant::now() + GRACE + Duration::from_millis(600);
+    engine.children.end();
+    engine.children.wait_ended(&inputs, deadline);
+    Ok(code)
+}
+
+impl Engine {
+    /// Does what `command` says. The dialog it answered, if it did.
+    fn command(&mut self, mut command: Value) -> Option<String> {
+        let kind = command["type"].as_str().unwrap_or_default().to_string();
+        if kind == "extension_ui_response" {
+            let (dialog, _) = self.pi.answered(&command)?;
+            self.children.answered(&dialog, &command, &mut self.pi);
+            return Some(dialog);
+        }
+        let text = |key: &str| command[key].as_str().unwrap_or_default();
+        let result = match &*kind {
+            "set_permission_mode" => {
+                let mode = text("mode");
+                let known = mode.parse::<PermissionMode>().is_ok();
+                // Never freer than the tab, also than one we don't know.
+                self.pi.mode = if known { mode } else { "normal" }.into();
+                known.then_some(Value::Null).ok_or(format!(
+                    "There is no permission mode {mode:?}: new agents ask for everything"
+                ))
+            }
+            "set_model" => {
+                let given = |key| Some(text(key)).filter(|v| !v.is_empty()).map(String::from);
+                self.children.provider = given("provider");
+                self.pi.model = given("modelId");
+                Ok(Value::Null)
+            }
+            "abort" => {
+                self.children.stop_turn(&mut self.pi, &mut self.server);
+                self.pi.close_dialogs();
+                self.children.close_dialogs(&mut self.pi);
+                Ok(Value::Null)
+            }
+            "cancel_subagent" if self.pi.subagents.is_ours(text("taskId")) => {
+                let id = text("taskId");
+                self.children.stop(id, &mut self.pi, &mut self.server);
+                Ok(Value::Null)
+            }
+            "cancel_subagent" => Err("There is no such agent".into()),
+            _ => Err(format!("There is no command {kind:?} here")),
+        };
+        let id = command["id"].take();
+        self.pi.reply(Reply::Rpc { id, command: kind }, result);
+        None
+    }
+}

@@ -13,12 +13,15 @@ use gentle_core::sessions::manage::clean_name;
 use serde_json::{Value, json};
 
 use super::children::{self, Children};
+use super::desktop::{self, ForHost};
 use super::log::Log;
 use super::mcp::{self, Server};
 use super::pi::Pi;
+use super::sessions::{self, Place, Query};
 use super::trust::{self, Trust};
-use super::{Agent, Answer, Image, Link, Message, Options, Reply, desktop, uuid};
+use super::{Agent, Answer, Image, Link, Message, Options, Reply, uuid};
 use crate::StderrTail;
+use crate::desktop_rpc::SessionsScope;
 use crate::harness::{self, Harness};
 
 /// How long the agent has to end by itself. Whoever started us waits 3 s
@@ -43,6 +46,8 @@ pub(super) enum Input {
     Mcp(mcp::Event),
     /// An agent that `run_agent` started said or did something.
     Child(children::Event),
+    /// The conversations `reply` waits for were read.
+    Listed { reply: Reply, page: Value },
 }
 
 /// Gentle's own tools: their server, and the agents one of them runs.
@@ -120,7 +125,7 @@ pub(super) fn run(mut options: Options) -> Result<i32> {
         });
         match started {
             Ok(server) => {
-                options.gentle = Some(server.launch.clone());
+                options.gentle = server.launch.clone();
                 let children = Children::new(options.clone(), &cwd, &sessions, input.clone());
                 gentle = Some(Gentle { server, children });
             }
@@ -241,7 +246,7 @@ fn stop(mut child: Child, link: Link) {
     }
 }
 
-fn read_commands(input: Sender<Input>) -> std::io::Result<()> {
+pub(super) fn read_commands(input: Sender<Input>) -> std::io::Result<()> {
     let read = move || {
         for line in std::io::stdin().lock().split(b'\n').map_while(Result::ok) {
             if line.iter().all(u8::is_ascii_whitespace) {
@@ -263,7 +268,7 @@ fn read_commands(input: Sender<Input>) -> std::io::Result<()> {
 /// do what is safe in a signal, so it writes the signal's number to a socket
 /// that a thread reads. The agent doesn't inherit it.
 #[cfg(unix)]
-fn on_signal(input: Sender<Input>) -> Result<()> {
+pub(super) fn on_signal(input: Sender<Input>) -> Result<()> {
     use std::io::Read as _;
     use std::os::fd::IntoRawFd as _;
     use std::sync::atomic::{AtomicI32, Ordering};
@@ -332,6 +337,7 @@ impl Host {
                         children.received(event, &mut self.pi, server);
                     }
                 }
+                Input::Listed { reply, page } => self.pi.reply(reply, Ok(page)),
                 Input::Command(command) => self.command(command)?,
                 Input::Closed => return Ok(0),
                 #[cfg(unix)]
@@ -659,8 +665,11 @@ impl Host {
                 self.pi.reply(reply, Ok(json!({"disposition": "handled"})));
                 let name = self.options.spec.name;
                 let (agent, gentle) = (&mut *self.agent, self.gentle.as_mut());
-                desktop::request(rest, name, agent, gentle, &mut self.pi, &mut self.link);
-                return None;
+                let (pi, link) = (&mut self.pi, &mut self.link);
+                return match desktop::request(rest, name, agent, gentle, pi, link)? {
+                    ForHost::List { query, reply } => self.list_sessions(query, reply),
+                    ForHost::Switch { request, id, scope } => self.switch_to(request, id, scope),
+                };
             }
             "/gentle-ui:event" => return Some((reply, Ok(json!({"disposition": "handled"})))),
             // It would leave this conversation under another id.
@@ -713,6 +722,64 @@ impl Host {
             self.pi.queue_follow_up(message);
         }
         json!({"disposition": "queued"})
+    }
+
+    fn place(&self) -> Place {
+        Place {
+            sessions: self.sessions.clone(),
+            cwd: self.cwd.clone(),
+            kind: self.options.spec.kind,
+        }
+    }
+
+    /// Reads them in another thread: they can be many, and the agent goes on.
+    fn list_sessions(
+        &mut self,
+        query: Query,
+        reply: Reply,
+    ) -> Option<(Reply, Result<Value, String>)> {
+        let (place, current) = (self.place(), self.pi.log.id.clone());
+        let input = self.input.clone();
+        std::thread::spawn(move || {
+            let page = sessions::page(&place, &query, &current);
+            let _ = input.send(Input::Listed { reply, page });
+        });
+        None
+    }
+
+    /// `switch_session` by the id that `list_sessions` gave.
+    fn switch_to(
+        &mut self,
+        request: Value,
+        id: String,
+        scope: SessionsScope,
+    ) -> Option<(Reply, Result<Value, String>)> {
+        let refuse = |id, code, why: &str| Some((Reply::Desktop { id, code }, Err(why.into())));
+        if id == self.pi.log.id {
+            let reply = Reply::Desktop {
+                id: request,
+                code: "",
+            };
+            return Some((reply, Ok(json!({"id": id, "changed": false}))));
+        }
+        if self.asking.is_some() {
+            return refuse(request, "sessions_unavailable", ANSWER_FIRST);
+        }
+        match sessions::find(&self.place(), &id, scope) {
+            Some((path, cwd)) if cwd == self.cwd => {
+                let reply = Reply::Switch {
+                    id: request,
+                    session: id,
+                };
+                self.change_session(Some(path), reply)
+            }
+            // The agent keeps it with its folder, and wouldn't find it here.
+            Some(_) => {
+                let why = "This conversation is about another folder: open it there";
+                refuse(request, "sessions_unavailable", why)
+            }
+            None => refuse(request, "not_found", "There is no such conversation here"),
+        }
     }
 
     /// The session in `path`, or a new one.

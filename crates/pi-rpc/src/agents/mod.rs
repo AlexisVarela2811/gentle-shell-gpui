@@ -8,18 +8,22 @@
 //!
 //! Gentle's own tools reach the agent through `mcp`, whose other end the agent
 //! starts as `agent-rpc mcp`. One of them runs other agents (`children`), each
-//! with one of Pi's definitions (`roles`).
+//! with one of Pi's definitions (`roles`). A Gentle Shell session, which has no
+//! translator, gets the same from `engine`.
 
 mod agy;
 mod children;
 mod claude;
 mod desktop;
+mod engine;
 mod host;
 mod log;
 mod mcp;
 mod pi;
+mod profile;
 mod questions;
 mod roles;
+mod sessions;
 mod subagents;
 mod tools;
 mod trust;
@@ -42,7 +46,8 @@ const USAGE: &str = "usage: agent-rpc claude|agy --mode rpc (--sessions DIR | --
 [--harness ROOT] [--program FILE], or agent-rpc claude|agy --version; in place of the harness's: \
 claude [--mcp-config FILE] [--settings FILE] [--plugin-dir DIR] [--append-system-prompt-file FILE], \
 agy [--gemini-dir DIR] [--app-data-dir DIR]; for one that run_agent starts: --role-prompt FILE \
-[--role-tools NAME,...] [--model ID] [--effort LEVEL] [--permission-mode MODE]";
+[--role-tools NAME,...] [--model ID] [--effort LEVEL] [--permission-mode MODE]; for the agents \
+of a Gentle Shell session: agent-rpc gentle-shell --mode rpc --sessions DIR [--harness ROOT]";
 
 /// The agents there are.
 const AGENTS: [&Spec; 2] = [&claude::SPEC, &agy::SPEC];
@@ -228,6 +233,8 @@ pub fn run(args: Vec<String>) -> i32 {
     };
     let ended = if options.version {
         version(&options).map(|()| 0)
+    } else if options.spec.kind == engine::SPEC.kind {
+        engine::run(options)
     } else {
         host::run(options)
     };
@@ -240,11 +247,19 @@ pub fn run(args: Vec<String>) -> i32 {
 fn parse(args: Vec<String>) -> Result<Options, String> {
     let mut args = args.into_iter();
     let kind = args.next().ok_or(USAGE)?;
-    let spec = AGENTS.into_iter().find(|spec| spec.kind == kind);
+    let mut specs = AGENTS.into_iter().chain([&engine::SPEC]);
+    let spec = specs.find(|spec| spec.kind == kind);
     let spec = spec.ok_or(format!("unknown agent {kind:?}; {USAGE}"))?;
+    let engine = kind == engine::SPEC.kind;
+    if engine && std::env::var_os(engine::CHILD).is_some_and(|child| child == "1") {
+        return Err("an agent that run_agent started can't start others".into());
+    }
     let claude = kind == claude::SPEC.kind;
     let mut options = Options::new(spec);
     while let Some(name) = args.next() {
+        if engine && !engine::OPTIONS.contains(&&*name) {
+            return Err(format!("unknown option {name}"));
+        }
         let slot = match name.as_str() {
             "--version" => {
                 options.version = true;
@@ -283,7 +298,7 @@ fn parse(args: Vec<String>) -> Result<Options, String> {
     if options.sessions.is_none() && options.session.is_none() {
         return Err("--sessions DIR or --session FILE is needed".into());
     }
-    if !claude && options.harness.is_none() && options.gemini_dir.is_none() {
+    if kind == agy::SPEC.kind && options.harness.is_none() && options.gemini_dir.is_none() {
         // agy would read and write the user's own ~/.gemini.
         return Err("--harness ROOT or --gemini-dir DIR is needed".into());
     }
@@ -396,6 +411,8 @@ enum Reply {
     Rpc { id: Value, command: String },
     /// A Desktop RPC request; `code` is its error's.
     Desktop { id: Value, code: &'static str },
+    /// The one that changes to the conversation `session`.
+    Switch { id: Value, session: String },
 }
 
 /// What the user can answer to a tool that asks for permission.

@@ -7,8 +7,11 @@
 mod agy;
 mod children;
 mod claude;
+mod engine;
 mod harness;
 mod mcp;
+mod profiles;
+mod sessions;
 mod stand_in;
 mod trust;
 

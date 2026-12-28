@@ -11,15 +11,15 @@ use crate::stand_in::*;
 
 /// Long enough for a result, and nothing: for the tests that need one or the
 /// other whatever the computer does meanwhile.
-const LONG: &str = "60000,60000";
-const NONE: &str = "0,0";
+pub const LONG: &str = "60000,60000";
+pub const NONE: &str = "0,0";
 
 /// The extension that asks in Gentle Shell; `asks.test.mjs` is its own test.
 const ASKS: &str = include_str!("../../src/agents/asks.mjs");
 
 /// A session of the agent `kind`, whose agents find `programs`, with a role
 /// that reads (`explorer`) and one that writes (`worker`).
-fn session(kind: &'static str, programs: &[&Folder]) -> Folder {
+pub fn session(kind: &'static str, programs: &[&Folder]) -> Folder {
     let mut folder = match kind {
         "agy" => with_agy(),
         _ => Folder::of(kind),
@@ -34,23 +34,23 @@ fn session(kind: &'static str, programs: &[&Folder]) -> Folder {
     folder
 }
 
-fn role(folder: &Folder, name: &str, fields: &str) {
+pub fn role(folder: &Folder, name: &str, fields: &str) {
     let text = format!("---\nname: {name}\n{fields}\n---\nYou are the {name}.\n");
     folder.gentle_shell(&format!("agents/{name}.md"), &text);
 }
 
-fn task(role: &str, task: &str) -> Value {
+pub fn task(role: &str, task: &str) -> Value {
     json!({"role": role, "task": task, "provider": "claude-code"})
 }
 
 /// The id in what the model reads.
-fn id_in(said: &str) -> String {
+pub fn id_in(said: &str) -> String {
     let rest = said.strip_prefix("Agent ").unwrap();
     rest.split_once(' ').unwrap().0.into()
 }
 
 /// Works until the test makes the file `go`, then says `answer`.
-fn holds(answer: &str) -> Vec<Value> {
+pub fn holds(answer: &str) -> Vec<Value> {
     let mut steps = vec![want_user("p"), claude::replay("p"), json!({"file": "go"})];
     steps.extend(claude::message("m", &[text(answer)]));
     steps.push(claude::done(0.0));
@@ -58,7 +58,7 @@ fn holds(answer: &str) -> Vec<Value> {
 }
 
 /// Asks to run a command, then says what it was answered.
-fn asks(steps: &mut Vec<Value>, name: &str, input: Value) {
+pub fn asks(steps: &mut Vec<Value>, name: &str, input: Value) {
     steps.push(want_user("p"));
     steps.extend(claude::message(
         "m",
@@ -74,12 +74,12 @@ fn asks(steps: &mut Vec<Value>, name: &str, input: Value) {
     steps.push(claude::done(0.0));
 }
 
-fn args(child: &Folder, start: usize) -> Vec<String> {
+pub fn args(child: &Folder, start: usize) -> Vec<String> {
     let args = child.read(&format!("args-{start}"));
     args.lines().map(String::from).collect()
 }
 
-fn after<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+pub fn after<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     let at = args.iter().position(|arg| arg == name)?;
     Some(&args[at + 1])
 }
@@ -102,11 +102,11 @@ fn are(agents: &[Value], statuses: &[&str]) -> bool {
 }
 
 /// The question shown next.
-fn question(pi: &mut Translator) -> Value {
+pub fn question(pi: &mut Translator) -> Value {
     pi.until(json!({"method": "select"}))
 }
 
-fn answer(pi: &mut Translator, question: &Value, with: &str) {
+pub fn answer(pi: &mut Translator, question: &Value, with: &str) {
     pi.send(json!({"type": "extension_ui_response", "id": question["id"], "value": with}));
 }
 
@@ -126,11 +126,11 @@ fn a_quick_one_answers_with_its_result() {
         format!("Agent {id} (explorer) finished.\n\nThere are three.")
     );
     assert!(!failed);
-    // It got the task and nothing else.
+    // It got the task and nothing else but the line before it.
     let sent = child.received_users();
     assert_eq!(
         sent,
-        [json!({"role": "user", "content": "Count the files"})]
+        [json!({"role": "user", "content": "Your task:\n\nCount the files"})]
     );
     // It is over: the result is still there.
     assert_eq!(mcp.run("wait_agent", json!({"id": id})), (said, false));
@@ -771,7 +771,7 @@ fn antigravity_is_refused_what_the_role_does_not_have() {
     }
     assert_eq!(
         child.prompts(),
-        ["You are the reviewer.\n\n# Your task\n\nReview"]
+        ["You are the reviewer.\n\n# Your task\n\nYour task:\n\nReview"]
     );
     assert_eq!(child.sent("session/new")[0]["mcpServers"], json!([]));
     let set = child.sent("session/set_config_option");
@@ -901,10 +901,49 @@ fn the_definitions_are_gentle_shells() {
     assert_eq!(after(&args(&child, 2), "--tools"), Some("Write,Read"));
 }
 
+/// One that starts with `/` or `!` would be a command of whoever runs it.
+#[test]
+fn a_task_is_never_a_command() {
+    let (claude, agy) = (Folder::of("claude"), with_agy());
+    let shell = Folder::of("gentle-shell");
+    claude.script(0, &answers("Hi"));
+    agy.script(0, &agy::answers("Hi"));
+    let mut steps = takes_the_prompt().to_vec();
+    steps.extend(gentle_shell_says(json!("Hi")));
+    shell.script(0, &steps);
+    let mut folder = session("claude", &[&claude, &agy]);
+    let program = shell.program().into();
+    folder.vars.push(("GENTLE_SHELL_BIN", program));
+    let (root, _) = harness(&folder);
+    let mut pi = folder.start_with(&["--wait-ms", LONG, "--harness", &root]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    let tasks = ["/deploy now", "!touch x", " \n\t\n /deploy now", "Plain"];
+    for (provider, child, at) in [
+        ("claude-code", &claude, "/message/content"),
+        ("antigravity", &agy, "/params/prompt/0/text"),
+        ("openai", &shell, "/message"),
+    ] {
+        for text in tasks {
+            let ask = json!({"role": "explorer", "task": text, "provider": provider, "model": "m"});
+            let (said, failed) = mcp.run("run_agent", ask);
+            assert!(!failed, "{said}");
+        }
+        let lines = child.received();
+        let got = lines.iter().filter_map(|line| line.pointer(at)?.as_str());
+        let got: Vec<_> = got.map(str::trim_start).collect();
+        assert_eq!(got.len(), tasks.len(), "{got:?}");
+        for (got, text) in got.iter().zip(tasks) {
+            let task = got.split_once("Your task:\n\n").map(|(_, task)| task);
+            assert_eq!(task, Some(text.trim()), "{provider}: {got:?}");
+            assert!(!got.starts_with(['/', '!']), "{provider}: {got:?}");
+        }
+    }
+}
+
 // ── Gentle Shell's ────────────────────────────────────────────────────────
 
 /// What Gentle Shell says when it gives one answer to the prompt `p`.
-fn gentle_shell_says(said: Value) -> [Value; 2] {
+pub fn gentle_shell_says(said: Value) -> [Value; 2] {
     let message = json!({"role": "assistant", "model": "gpt", "stopReason": "stop",
         "content": [{"type": "text", "text": said}], "usage": {"totalTokens": 7}});
     [
@@ -913,7 +952,7 @@ fn gentle_shell_says(said: Value) -> [Value; 2] {
     ]
 }
 
-fn takes_the_prompt() -> [Value; 2] {
+pub fn takes_the_prompt() -> [Value; 2] {
     [
         json!({"want": {"type": "prompt"}, "as": "p"}),
         json!({"say": {"type": "response", "id": "$p/id", "command": "prompt",
@@ -963,7 +1002,10 @@ fn any_other_provider_runs_in_gentle_shell() {
         assert_eq!(dialog["title"], format!("{role}: Write outside?"));
         assert_eq!(dialog["message"], "/etc/x");
         let (said, _) = mcp.result(call);
-        assert!(said.ends_with("finished.\n\nFix it"), "{said}");
+        assert!(
+            said.ends_with("finished.\n\nYour task:\n\nFix it"),
+            "{said}"
+        );
         (folder_env(&shell), asks.as_deref() == Some(ASKS))
     };
     let (env, asks) = run(&mut mcp, &mut pi, "worker");

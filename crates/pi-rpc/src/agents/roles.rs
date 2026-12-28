@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use gentle_core::profiles::{THINKING_LEVELS, parse_model_ref};
 use serde_json::Value;
 
+use super::profile::Profile;
 use super::{AGENTS, Spec};
 
 /// Pi's rule against every tool, before the ones a definition gives.
@@ -89,14 +90,14 @@ struct Definition {
 }
 
 /// Decides everything about the role `name`: who runs it, with which model
-/// and effort, and its definition. `asked` is what the caller wants and
-/// `session` what the session itself runs on. The active profile's choice for
-/// the role goes between the caller's and the definition's: this function is
-/// the only one that decides, so that is the only place to add it.
+/// and effort, and its definition. First what the caller asks (`asked`), then
+/// what the user's `profile` says of the role, its definition, and what the
+/// session itself runs on (`session`).
 pub(super) fn resolve(
     name: &str,
     asked: Choice,
     session: Choice,
+    profile: &Result<Option<Profile>, String>,
     places: &Places,
 ) -> Result<Role, String> {
     let (definitions, problems) = definitions(places);
@@ -116,6 +117,14 @@ pub(super) fn resolve(
         }
         return Err(error);
     };
+    let unusable = |why: &String| {
+        format!("The agent wasn't started, because the user's profile can't be used: {why}.")
+    };
+    let profile = profile.as_ref().map_err(unusable)?;
+    let by_profile = match &profile {
+        Some(profile) => profile.of(name).map_err(|why| unusable(&why))?,
+        None => None,
+    };
     let of_ref = |model: &String| match parse_model_ref(model) {
         Some((provider, id)) => Choice {
             provider: Some(provider),
@@ -126,23 +135,28 @@ pub(super) fn resolve(
             model: Some(model.clone()),
         },
     };
+    let by_profile_model = by_profile.and_then(|entry| entry.model.as_ref());
+    let mut own = by_profile_model
+        .into_iter()
+        .chain(&definition.model)
+        .map(of_ref);
     let mut chosen = match (&asked.provider, &asked.model) {
-        (Some(_), _) => asked,
+        (Some(_), Some(_)) => asked,
         (None, Some(model)) => of_ref(model),
-        (None, None) => definition
-            .model
-            .as_ref()
-            .map(of_ref)
-            .unwrap_or(session.clone()),
+        // Its own model still, when it is one of that provider.
+        (Some(_), None) => own
+            .find(|own| own.provider == asked.provider)
+            .unwrap_or(asked),
+        (None, None) => own.next().unwrap_or(session.clone()),
     };
     // A model alone is of whoever serves the session's.
-    let provider = chosen
-        .provider
-        .take()
-        .or(session.provider)
-        .unwrap_or_default();
-    let own = AGENTS.into_iter().find(|spec| spec.profile == provider);
-    let (runner, model) = match (own, chosen.model) {
+    let Some(provider) = chosen.provider.take().or(session.provider) else {
+        return Err(format!(
+            "The role {name:?} has no model here. Give one in \"model\", as provider/id."
+        ));
+    };
+    let agent = AGENTS.into_iter().find(|spec| spec.profile == provider);
+    let (runner, model) = match (agent, chosen.model) {
         (Some(spec), model) => (Runner::Agent(spec), model),
         (None, Some(id)) => (Runner::GentleShell, Some(format!("{provider}/{id}"))),
         (None, None) => return Err(format!("Which model of {provider}? Give one in \"model\".")),
@@ -153,7 +167,9 @@ pub(super) fn resolve(
         tools: definition.tools,
         runner,
         model,
-        effort: definition.effort,
+        effort: by_profile
+            .and_then(|entry| entry.thinking.clone())
+            .or(definition.effort),
     })
 }
 

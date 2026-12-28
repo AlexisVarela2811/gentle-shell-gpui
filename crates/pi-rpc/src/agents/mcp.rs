@@ -2,7 +2,9 @@
 //! translator. The agent starts `agent-rpc mcp` as a server on stdio, and that
 //! is only a pipe to the translator, over this computer's loopback (the same
 //! on every system) with a token that only the agent's private configuration
-//! has. What the tools do is not here: [`Server::received`] gives each call,
+//! has. A command that the user allowed the agent can read that token, and so
+//! call these tools: the token keeps out other programs, not the agent's own
+//! commands. What the tools do is not here: [`Server::received`] gives each call,
 //! and whoever runs it answers when it wants.
 
 use std::collections::HashMap;
@@ -88,8 +90,28 @@ pub(super) enum Request {
 }
 
 pub(super) struct Server {
-    pub launch: Launch,
-    clients: HashMap<u64, TcpStream>,
+    /// None when it answers on our own stdout.
+    pub launch: Option<Launch>,
+    clients: HashMap<u64, Client>,
+}
+
+enum Client {
+    Pipe(TcpStream),
+    Stdout,
+}
+
+impl Client {
+    /// Writes `line` in one piece: that is what the other side reads.
+    fn write(&mut self, line: &str) -> std::io::Result<()> {
+        match self {
+            Self::Pipe(stream) => stream.write_all(line.as_bytes()),
+            Self::Stdout => {
+                let mut out = std::io::stdout().lock();
+                out.write_all(line.as_bytes())?;
+                out.flush()
+            }
+        }
+    }
 }
 
 impl Server {
@@ -120,7 +142,7 @@ impl Server {
             config: dir.join(name),
         };
         let server = Self {
-            launch,
+            launch: Some(launch),
             clients: HashMap::new(),
         };
         let thread = std::thread::Builder::new().name("agent-mcp".into());
@@ -138,11 +160,20 @@ impl Server {
         Ok(server)
     }
 
+    /// For whoever started us, whose lines come to our stdin: they are the
+    /// connection 0.
+    pub fn on_stdout() -> Self {
+        Self {
+            launch: None,
+            clients: HashMap::from([(0, Client::Stdout)]),
+        }
+    }
+
     /// Takes in `event`, and answers what the protocol itself asks.
     pub fn received(&mut self, event: Event) -> Option<Request> {
         let (conn, record) = match event {
             Event::Open { conn, stream } => {
-                self.clients.insert(conn, stream);
+                self.clients.insert(conn, Client::Pipe(stream));
                 return None;
             }
             Event::Closed { conn } => {
@@ -238,12 +269,13 @@ impl Server {
     }
 
     fn send(&mut self, conn: u64, record: &Value) {
-        let Some(stream) = self.clients.get_mut(&conn) else {
+        let Some(client) = self.clients.get_mut(&conn) else {
             return;
         };
-        // In one piece: a line is what the other side reads.
-        if stream.write_all(format!("{record}\n").as_bytes()).is_err() {
-            let _ = stream.shutdown(Shutdown::Both);
+        if client.write(&format!("{record}\n")).is_err() {
+            if let Client::Pipe(stream) = client {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
             self.clients.remove(&conn);
         }
     }
@@ -251,7 +283,9 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.launch.config);
+        if let Some(launch) = &self.launch {
+            let _ = std::fs::remove_file(&launch.config);
+        }
     }
 }
 

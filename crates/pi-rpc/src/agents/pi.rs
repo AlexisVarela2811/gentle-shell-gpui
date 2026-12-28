@@ -180,6 +180,18 @@ impl Pi {
                 }
                 self.widget(desktop_rpc::WIDGET_KEY, &record);
             }
+            Reply::Switch { id, session } => {
+                let result = match result {
+                    Ok(data) if data["cancelled"] == true => {
+                        Ok(json!({"id": session, "changed": false, "cancelled": true}))
+                    }
+                    Ok(_) => Ok(json!({"id": session, "changed": true})),
+                    // The reason names files of this machine.
+                    Err(_) => Err("The conversation couldn't be opened".into()),
+                };
+                let code = "sessions_unavailable";
+                self.reply(Reply::Desktop { id, code }, result);
+            }
         }
     }
 
@@ -880,6 +892,16 @@ impl Pi {
     /// The dialog `id` still waits for its answer: a stop closes them all.
     pub fn asks(&self, id: &str) -> bool {
         self.dialogs.contains(id)
+    }
+
+    /// Every dialog that waits for its answer.
+    pub fn dialogs(&self) -> &HashSet<String> {
+        &self.dialogs
+    }
+
+    /// Closes them all without one.
+    pub fn close_dialogs(&mut self) {
+        self.dialogs.clear();
     }
 
     /// The dialog `id` needs no answer any more.

@@ -210,7 +210,7 @@ fn it_tells_its_tools_and_the_roles() {
     assert_eq!(needs(2), json!(["id"]));
     let about = word(&tools[0]["description"]);
     assert!(
-        about.ends_with("The roles:\n- explorer: Reads and tells"),
+        about.ends_with("The roles:\n- explorer (claude-code): Reads and tells"),
         "{about}"
     );
 }

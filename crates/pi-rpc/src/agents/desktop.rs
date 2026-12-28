@@ -5,21 +5,37 @@ use serde_json::{Value, json};
 
 use super::host::Gentle;
 use super::pi::Pi;
+use super::sessions::{self, Query};
 use super::{Agent, Link, Reply};
-use crate::desktop_rpc::{PermissionMode, SCHEMA};
+use crate::desktop_rpc::{PermissionMode, SCHEMA, SessionsScope};
 
-const METHODS: [&str; 6] = [
+const METHODS: [&str; 8] = [
     "capabilities",
     "get_snapshot",
     "get_permission_mode",
     "set_permission_mode",
     "list_subagents",
     "cancel_subagent",
+    "list_sessions",
+    "switch_session",
 ];
 const EVENTS: [&str; 2] = ["agents_update", "permission_mode_changed"];
 
+/// What only the host of the session can do.
+pub(super) enum ForHost {
+    List {
+        query: Query,
+        reply: Reply,
+    },
+    Switch {
+        request: Value,
+        id: String,
+        scope: SessionsScope,
+    },
+}
+
 /// Answers the request in `payload`, now or when the agent, called `name`,
-/// has.
+/// has; or gives it back for the host.
 pub(super) fn request(
     payload: &str,
     name: &str,
@@ -27,7 +43,7 @@ pub(super) fn request(
     gentle: Option<&mut Gentle>,
     pi: &mut Pi,
     link: &mut Link,
-) {
+) -> Option<ForHost> {
     let request: Value = serde_json::from_str(payload).unwrap_or_default();
     let params = &request["params"];
     let reply = |code| Reply::Desktop {
@@ -52,7 +68,7 @@ pub(super) fn request(
             let mode = params["mode"].as_str().unwrap_or_default();
             if mode.parse::<PermissionMode>().is_ok() {
                 agent.set_mode(mode, reply("permission_unavailable"), pi, link);
-                return;
+                return None;
             }
             invalid("There is no such permission mode")
         }
@@ -64,13 +80,27 @@ pub(super) fn request(
                 let task = pi.subagents.get(id).map(|task| task.listed());
                 let data = json!({"agent": task, "requested": true});
                 pi.reply(reply(""), Ok(data));
-                return;
+                return None;
             }
             if pi.subagents.get(id).is_some() {
                 agent.stop_subagent(id, reply("agents_unavailable"), pi, link);
-                return;
+                return None;
             }
             invalid("There is no such subagent")
+        }
+        Some("list_sessions") => {
+            if let Some(query) = sessions::query(params) {
+                let reply = reply("sessions_unavailable");
+                return Some(ForHost::List { query, reply });
+            }
+            invalid("Invalid sessions parameters")
+        }
+        Some("switch_session") => {
+            if let Some((id, scope)) = sessions::wanted(params) {
+                let request = request["requestId"].clone();
+                return Some(ForHost::Switch { request, id, scope });
+            }
+            invalid("Invalid sessions parameters")
         }
         method => {
             let method = method.unwrap_or("This");
@@ -79,4 +109,5 @@ pub(super) fn request(
         }
     };
     pi.reply(reply, answer);
+    None
 }
