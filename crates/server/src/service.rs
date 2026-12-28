@@ -234,6 +234,17 @@ fn save_web_options(
         )
     })?;
     stop()?;
+    // The stopped server kept the old owner's subscriptions in memory and
+    // could write them back until it was gone.
+    if owner_changed {
+        web::clear_subscriptions(&paths.dir).with_context(|| {
+            format!(
+                "stopped any server running here, but could not clear the push \
+                 subscriptions of the previous owner in {}",
+                paths.dir.join("web-push.json").display()
+            )
+        })?;
+    }
     // The stopped server could write `web.json` until it was gone (a change
     // from Desktop): what was given wins over it, the rest stays. What it
     // leaves out is not made up when `web.json` can't be read then, nor when
@@ -1334,6 +1345,50 @@ mod tests {
         );
         assert_eq!(web::read_settings(&file, web::DEFAULT_PORT).1, Ok(new));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The server `install` stops keeps the old owner's subscriptions in
+    /// memory and can write them back until it is gone: they are cleared
+    /// again once it stopped, and `install` says so when that fails.
+    #[test]
+    fn install_clears_the_old_owners_subscriptions_the_stopping_server_wrote_back() {
+        let dir = std::env::temp_dir().join(format!("gss-svc-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::in_dir(&dir);
+        paths.create().unwrap();
+        let push = dir.join("web-push.json");
+        let old_server_writes = || {
+            crate::push::Store::load(&dir).add(crate::push::Subscription {
+                endpoint: "https://push.invalid/send/1".into(),
+                p256dh: vec![4u8; 65],
+                auth: vec![7u8; 16],
+            })
+        };
+        let given = |owner: &str| {
+            Options::parse(&[
+                "--web=8080".into(),
+                "--web-identity-header=X-Auth-Email".into(),
+                format!("--web-owner={owner}"),
+            ])
+            .unwrap()
+        };
+        save_web_options(&paths, &given("new@example.com"), old_server_writes).unwrap();
+        assert_eq!(crate::push::Store::load(&dir).list(), []);
+        // A folder where the subscriptions go: clearing them again fails.
+        let failed = save_web_options(&paths, &given("other@example.com"), || {
+            std::fs::remove_file(&push)?;
+            Ok(std::fs::create_dir(&push)?)
+        })
+        .unwrap_err();
+        let why = format!("{failed:#}");
+        assert!(
+            why.starts_with(
+                "stopped any server running here, but could not clear the push \
+                 subscriptions of the previous owner in "
+            ),
+            "{why}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The server `install` stops can write `web.json` until it is gone (a
