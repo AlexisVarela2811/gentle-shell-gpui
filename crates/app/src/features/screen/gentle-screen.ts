@@ -112,7 +112,7 @@ export default function gentleScreen(pi: ExtensionAPI) {
 				} catch (error) {
 					if (p.op === "screenshot") throw error;
 					// The input already happened: say so, never as a failure to retry.
-					const answer = { ...rest, screenshot_error: `the screenshot could not be read: ${(error as Error).message}` };
+					const answer = { done: true, ...rest, screenshot_error: `the screenshot could not be read: ${(error as Error).message}` };
 					return { content: [{ type: "text", text: JSON.stringify(answer, null, 1) }], details: undefined };
 				} finally {
 					if (path) await fs.rm(path, { force: true }).catch(() => {});
