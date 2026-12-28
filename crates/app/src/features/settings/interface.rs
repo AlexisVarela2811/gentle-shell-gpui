@@ -815,7 +815,7 @@ impl SettingsView {
                         Some(_) => placement_preview(placement, &tools).into_any_element(),
                         None => Icon::new(placement_icon(placement))
                             .small()
-                            .text_color(ui::accent_icon())
+                            .text_color(ui::accent_icon_tinted())
                             .into_any_element(),
                     })
                     .child(
