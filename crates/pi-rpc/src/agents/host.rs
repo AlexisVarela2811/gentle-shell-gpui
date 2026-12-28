@@ -1,0 +1,528 @@
+//! The process: reads Pi's commands and the agent's lines, answers the
+//! commands, and ends the agent when it ends.
+
+use std::io::{BufRead as _, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use gentle_core::profiles::thinking_levels;
+use gentle_core::sessions::manage::clean_name;
+use serde_json::{Value, json};
+
+use super::claude::{self, Claude};
+use super::log::Log;
+use super::pi::Pi;
+use super::{Agent, Image, Link, Message, Options, Reply, desktop, uuid};
+use crate::StderrTail;
+
+/// How long the agent has to end by itself. Whoever started us waits 3 s
+/// before it kills everything.
+const GRACE: Duration = Duration::from_secs(2);
+
+enum Input {
+    /// A line from whoever started us.
+    Command(Value),
+    /// They closed our input.
+    Closed,
+    /// A signal asked us to end.
+    #[cfg(unix)]
+    Signal(i32),
+    /// A line from the agent process started `start`th.
+    Agent { start: u32, record: Value },
+    /// That process ended, with what it wrote to stderr last.
+    Ended { start: u32, stderr: String },
+}
+
+/// The agent's process.
+struct Process {
+    child: Child,
+    link: Link,
+}
+
+struct Host {
+    agent: Claude,
+    pi: Pi,
+    process: Process,
+    /// Counts the processes, to tell a line of one we already left.
+    start: u32,
+    cwd: PathBuf,
+    /// Where new sessions go.
+    sessions: PathBuf,
+    input: Sender<Input>,
+    /// Commands that wait for the agent's first answers.
+    early: Vec<Value>,
+}
+
+/// Runs a session until its input or its agent ends; the exit code.
+pub(super) fn run(options: Options) -> Result<i32> {
+    let cwd = std::env::current_dir().context("Couldn't tell the working folder")?;
+    let beside = || options.session.as_ref()?.parent().map(Path::to_path_buf);
+    let sessions = options.sessions.clone().or_else(beside);
+    let sessions = sessions.ok_or_else(|| anyhow!("There is nowhere to keep sessions"))?;
+    let log = match &options.session {
+        Some(file) => Log::open(file, claude::KIND, claude::NAME, &cwd)?,
+        None => Log::create(&sessions, claude::KIND, &cwd),
+    };
+    let (input, inputs) = channel();
+    #[cfg(unix)]
+    on_signal(input.clone())?;
+    let mut pi = Pi::new(log, claude::PROVIDER);
+    let mut agent = Claude::new(options);
+    let process = start(&mut agent, &mut pi, &cwd, 1, &input)?;
+    read_commands(input.clone())?;
+    let mut host = Host {
+        agent,
+        pi,
+        process,
+        start: 1,
+        cwd,
+        sessions,
+        input,
+        early: Vec::new(),
+    };
+    host.agent.started(&mut host.pi, &mut host.process.link);
+    let ended = host.serve(&inputs);
+    stop(host.process);
+    ended
+}
+
+/// Starts the agent on the conversation of `pi.log`.
+fn start(
+    agent: &mut dyn Agent,
+    pi: &mut Pi,
+    cwd: &Path,
+    start: u32,
+    input: &Sender<Input>,
+) -> Result<Process> {
+    let mut command = agent.command(cwd, pi)?;
+    let program = Path::new(command.get_program()).display().to_string();
+    // It stays in our process group, which is what gets killed if we don't
+    // end in time.
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("Couldn't start {program}"))?;
+    crate::contain(&child);
+    let pipe = || anyhow!("{program} has no pipes");
+    let link = Link(child.stdin.take().ok_or_else(pipe)?);
+    let stdout = child.stdout.take().ok_or_else(pipe)?;
+    let stderr = child.stderr.take().ok_or_else(pipe)?;
+    let errors = std::thread::Builder::new()
+        .name("agent-stderr".into())
+        .spawn(move || {
+            let mut tail = StderrTail::new();
+            for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+                let line = String::from_utf8_lossy(&line);
+                eprintln!("{line}");
+                tail.push(&line);
+            }
+            tail.lines().join("\n")
+        })?;
+    let input = input.clone();
+    std::thread::Builder::new()
+        .name("agent-stdout".into())
+        .spawn(move || {
+            for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
+                match serde_json::from_slice(&line) {
+                    Ok(record) => {
+                        if input.send(Input::Agent { start, record }).is_err() {
+                            return;
+                        }
+                    }
+                    Err(_) => eprintln!("{}", String::from_utf8_lossy(&line)),
+                }
+            }
+            let stderr = errors.join().unwrap_or_default();
+            let _ = input.send(Input::Ended { start, stderr });
+        })?;
+    Ok(Process { child, link })
+}
+
+/// Ends the agent: asked first, so that it stops what it runs, then killed.
+fn stop(process: Process) {
+    let Process { mut child, link } = process;
+    drop(link);
+    #[cfg(unix)]
+    if matches!(child.try_wait(), Ok(None))
+        && let Some(mut term) = crate::signal("-TERM", &child.id().to_string())
+    {
+        let _ = term.wait();
+    }
+    let deadline = Instant::now() + GRACE;
+    while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if matches!(child.try_wait(), Ok(None)) {
+        crate::kill_tree(&mut child);
+    }
+}
+
+fn read_commands(input: Sender<Input>) -> std::io::Result<()> {
+    let read = move || {
+        for line in std::io::stdin().lock().split(b'\n').map_while(Result::ok) {
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            // One that isn't JSON gets the answer of a command without a type.
+            let command = serde_json::from_slice(&line).unwrap_or_default();
+            if input.send(Input::Command(command)).is_err() {
+                return;
+            }
+        }
+        let _ = input.send(Input::Closed);
+    };
+    let thread = std::thread::Builder::new().name("agent-commands".into());
+    thread.spawn(read).map(|_| ())
+}
+
+/// SIGTERM, SIGINT and SIGHUP end the session in order. A handler may only
+/// do what is safe in a signal, so it writes the signal's number to a socket
+/// that a thread reads. The agent doesn't inherit it.
+#[cfg(unix)]
+fn on_signal(input: Sender<Input>) -> Result<()> {
+    use std::io::Read as _;
+    use std::os::fd::IntoRawFd as _;
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    static WAKE: AtomicI32 = AtomicI32::new(-1);
+    extern "C" fn wake(signal: libc::c_int) {
+        let byte = signal as u8;
+        // SAFETY: `write` is async-signal-safe, and the socket stays open for
+        // as long as the process runs.
+        unsafe {
+            libc::write(WAKE.load(Ordering::Relaxed), (&raw const byte).cast(), 1);
+        }
+    }
+
+    let (mut woken, waker) = std::os::unix::net::UnixStream::pair()?;
+    WAKE.store(waker.into_raw_fd(), Ordering::Relaxed);
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: `wake` only writes one byte, see above.
+        unsafe {
+            libc::signal(
+                signal,
+                wake as extern "C" fn(libc::c_int) as libc::sighandler_t,
+            );
+        }
+    }
+    let thread = std::thread::Builder::new().name("agent-signals".into());
+    thread.spawn(move || {
+        let mut byte = [0u8];
+        while woken.read_exact(&mut byte).is_ok() {
+            if input.send(Input::Signal(byte[0].into())).is_err() {
+                return;
+            }
+        }
+    })?;
+    Ok(())
+}
+
+impl Host {
+    fn serve(&mut self, inputs: &Receiver<Input>) -> Result<i32> {
+        while let Ok(input) = inputs.recv() {
+            match input {
+                Input::Command(command) => self.command(command),
+                Input::Closed => return Ok(0),
+                #[cfg(unix)]
+                Input::Signal(signal) => return Ok(128 + signal),
+                Input::Agent { start, record } if start == self.start => self.agent_says(&record),
+                Input::Ended { start, stderr } if start == self.start => {
+                    let said = self.agent.last_error().unwrap_or("no reason given");
+                    let why = if stderr.is_empty() { said } else { &stderr };
+                    self.pi.cut(false);
+                    bail!("{} ended: {why}", self.agent.name());
+                }
+                Input::Agent { .. } | Input::Ended { .. } => {}
+            }
+            if self.pi.broken {
+                // Nobody reads us.
+                return Ok(0);
+            }
+        }
+        Ok(0)
+    }
+
+    fn agent_says(&mut self, record: &Value) {
+        let link = &mut self.process.link;
+        let next = self.agent.received(record, &mut self.pi, link);
+        if let Some(message) = next {
+            self.begin(&message);
+        }
+        if self.pi.ready {
+            for command in std::mem::take(&mut self.early) {
+                self.command(command);
+            }
+        }
+    }
+
+    /// Shows `message` and gives it to the agent.
+    fn begin(&mut self, message: &Message) {
+        self.pi.user(message);
+        self.agent.prompt(message, &mut self.process.link);
+    }
+
+    fn command(&mut self, mut command: Value) {
+        let kind = command["type"].as_str().unwrap_or_default().to_string();
+        if kind == "extension_ui_response" {
+            if let Some((dialog, answer)) = self.pi.answered(&command) {
+                let link = &mut self.process.link;
+                self.agent.answered(&dialog, answer, &mut self.pi, link);
+            }
+            return;
+        }
+        // What can be told without the agent is told at once: a tab and the
+        // server wait for these to show the session.
+        let at_once = ["get_state", "get_messages"].contains(&&*kind);
+        if !self.pi.ready && !at_once {
+            self.early.push(command);
+            return;
+        }
+        let reply = Reply::Rpc {
+            id: command["id"].take(),
+            command: kind.clone(),
+        };
+        if let Some((reply, result)) = self.run(&kind, &command, reply) {
+            self.pi.reply(reply, result);
+        }
+    }
+
+    /// Runs a command. Its answer, unless it was given or comes later.
+    fn run(
+        &mut self,
+        kind: &str,
+        command: &Value,
+        reply: Reply,
+    ) -> Option<(Reply, Result<Value, String>)> {
+        let link = &mut self.process.link;
+        let text = |key: &str| command[key].as_str().unwrap_or_default();
+        let result = match kind {
+            "get_state" => Ok(self.state()),
+            "get_messages" => {
+                let messages = self.pi.log.messages();
+                let messages = messages.map(|messages| json!({"messages": messages}));
+                messages.map_err(|error| format!("{error:#}"))
+            }
+            "get_session_stats" => Ok(self.stats()),
+            "get_last_assistant_text" => self.last_text(),
+            "get_available_models" => {
+                let models = self.pi.models.iter();
+                let models: Vec<_> = models.map(|m| m.info(self.pi.provider)).collect();
+                Ok(json!({"models": models}))
+            }
+            "get_available_thinking_levels" => {
+                Ok(json!({"levels": thinking_levels(&self.pi.model_info())}))
+            }
+            "get_commands" => {
+                let desktop = json!({"name": "gentle:desktop", "source": "extension",
+                    "description": "Desktop records"});
+                let commands: Vec<_> = self.pi.commands.iter().chain([&desktop]).collect();
+                Ok(json!({"commands": commands}))
+            }
+            "prompt" => return self.prompt(command, reply),
+            "steer" | "follow_up" => {
+                let message = message(command);
+                return Some((reply, Ok(self.send(message, kind == "steer"))));
+            }
+            "clear_queue" => {
+                for id in self.pi.clear_queue(reply) {
+                    self.agent.withdraw(&id, link);
+                }
+                return None;
+            }
+            "abort" => {
+                if self.pi.busy() {
+                    self.pi.stop(reply);
+                    self.agent.interrupt(link);
+                    return None;
+                }
+                Ok(Value::Null)
+            }
+            "compact" => {
+                if self.pi.busy() {
+                    Err("Stop the current turn before compacting".into())
+                } else {
+                    self.pi.compaction_start("manual");
+                    self.agent.compact(text("customInstructions"), reply, link);
+                    return None;
+                }
+            }
+            "set_model" => {
+                self.agent.set_model(text("modelId"), reply, link);
+                return None;
+            }
+            "set_thinking_level" => {
+                let (model, level) = (self.pi.model_info(), text("level"));
+                if thinking_levels(&model).contains(&level) {
+                    self.agent.set_effort(level, reply, link);
+                    return None;
+                }
+                let name = model["name"].as_str().unwrap_or_default();
+                Err(format!("{name} has no {level} effort"))
+            }
+            "set_session_name" => match clean_name(text("name")) {
+                Some(name) => {
+                    self.pi.save("session_info", json!({"name": name}));
+                    let changed = json!({"type": "session_info_changed", "name": name});
+                    self.pi.emit(&changed);
+                    Ok(Value::Null)
+                }
+                None => Err("A session name can't be empty".into()),
+            },
+            "new_session" => {
+                let log = Log::create(&self.sessions, claude::KIND, &self.cwd);
+                self.change_session(log)
+            }
+            "switch_session" => {
+                let path = Path::new(text("sessionPath"));
+                match Log::open(path, claude::KIND, claude::NAME, &self.cwd) {
+                    Ok(log) => self.change_session(log),
+                    Err(error) => Err(format!("{error:#}")),
+                }
+            }
+            _ => Err(format!("{kind} isn't available with {}", self.agent.name())),
+        };
+        Some((reply, result))
+    }
+
+    fn prompt(&mut self, command: &Value, reply: Reply) -> Option<(Reply, Result<Value, String>)> {
+        let message = message(command);
+        let (word, rest) = match message.text.split_once(char::is_whitespace) {
+            Some((word, rest)) => (word, rest),
+            None => (&*message.text, ""),
+        };
+        // Gentle Shell's own commands: none is for the model.
+        match word {
+            "/gentle:desktop" => {
+                self.pi.reply(reply, Ok(json!({"disposition": "handled"})));
+                let link = &mut self.process.link;
+                desktop::request(rest, &mut self.agent, &mut self.pi, link);
+                return None;
+            }
+            "/gentle-ui:event" => return Some((reply, Ok(json!({"disposition": "handled"})))),
+            // It would leave this conversation under another id.
+            "/clear" => {
+                let error = "Start a new session instead of /clear";
+                return Some((reply, Err(error.into())));
+            }
+            _ if word.starts_with("/gentle:") => {
+                let error = format!("{word} isn't available with {}", self.agent.name());
+                return Some((reply, Err(error)));
+            }
+            _ => {}
+        }
+        let steer = match command["streamingBehavior"].as_str() {
+            Some("steer") => true,
+            Some("followUp") => false,
+            _ if self.pi.busy() => {
+                let error = "The agent is working. Set streamingBehavior to 'steer' or 'followUp' \
+                    to queue the message.";
+                return Some((reply, Err(error.into())));
+            }
+            _ => false,
+        };
+        if self.pi.busy() {
+            return Some((reply, Ok(self.send(message, steer))));
+        }
+        // The answer goes before what the prompt starts.
+        self.pi.reply(reply, Ok(json!({"disposition": "started"})));
+        self.begin(&message);
+        None
+    }
+
+    /// Queues `message` when the agent works, else starts a turn with it.
+    fn send(&mut self, message: Message, steer: bool) -> Value {
+        if !self.pi.busy() {
+            self.begin(&message);
+            return json!({"disposition": "started"});
+        }
+        if steer {
+            // Not while it compacts: there is no turn to steer.
+            let sent = self.pi.running && self.agent.steer(&message, &mut self.process.link);
+            self.pi.queue_steering(message, sent);
+        } else {
+            self.pi.queue_follow_up(message);
+        }
+        json!({"disposition": "queued"})
+    }
+
+    /// Goes on with the conversation of `log`, in an agent of its own.
+    fn change_session(&mut self, log: Log) -> Result<Value, String> {
+        let mut pi_log = std::mem::replace(&mut self.pi.log, log);
+        let next = self.start + 1;
+        let input = self.input.clone();
+        let mut agent = Claude::new(self.agent.options().clone());
+        let started = start(&mut agent, &mut self.pi, &self.cwd, next, &input);
+        std::mem::swap(&mut self.pi.log, &mut pi_log);
+        let process = started.map_err(|error| format!("{error:#}"))?;
+        // From here on the old one only ends, away from the user's sight.
+        self.pi.cut(true);
+        self.start = next;
+        self.agent = agent;
+        self.pi.replace_log(pi_log);
+        let old = std::mem::replace(&mut self.process, process);
+        std::thread::spawn(move || stop(old));
+        self.agent.started(&mut self.pi, &mut self.process.link);
+        Ok(json!({"cancelled": false}))
+    }
+
+    fn state(&self) -> Value {
+        let pi = &self.pi;
+        json!({"sessionId": pi.log.id, "sessionFile": pi.log.path, "sessionName": pi.log.name,
+            "model": pi.model_info(), "thinkingLevel": pi.thinking_level(),
+            "isStreaming": pi.running, "isCompacting": pi.compacting,
+            "messageCount": pi.log.totals.messages})
+    }
+
+    fn stats(&self) -> Value {
+        let totals = &self.pi.log.totals;
+        let window = self.pi.window.filter(|window| *window > 0);
+        let percent = totals.context.zip(window);
+        let percent = percent.map(|(tokens, window)| tokens as f64 * 100.0 / window as f64);
+        json!({"sessionId": self.pi.log.id, "sessionFile": self.pi.log.path,
+            "userMessages": totals.user, "assistantMessages": totals.assistant,
+            "toolCalls": totals.tool_calls, "toolResults": totals.tool_results,
+            "totalMessages": totals.messages,
+            "tokens": {"input": totals.input, "output": totals.output,
+                "cacheRead": totals.cache_read, "cacheWrite": totals.cache_write,
+                "total": totals.input + totals.output + totals.cache_read + totals.cache_write},
+            "cost": totals.cost,
+            "contextUsage": {"tokens": totals.context, "contextWindow": window,
+                "percent": percent}})
+    }
+
+    fn last_text(&self) -> Result<Value, String> {
+        let messages = self
+            .pi
+            .log
+            .messages()
+            .map_err(|error| format!("{error:#}"))?;
+        let mut said = messages.iter().rev().filter(|m| m["role"] == "assistant");
+        let text = said.find_map(|message| {
+            let blocks = message["content"].as_array()?.iter();
+            let text: Vec<_> = blocks.filter_map(|block| block["text"].as_str()).collect();
+            (!text.is_empty()).then(|| text.join(""))
+        });
+        Ok(json!({"text": text}))
+    }
+}
+
+/// The message in a `prompt`, `steer` or `follow_up`.
+fn message(command: &Value) -> Message {
+    let images = command["images"].as_array().into_iter().flatten();
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    Message {
+        id: uuid(),
+        text: text(&command["message"]),
+        images: images
+            .map(|image| Image {
+                data: text(&image["data"]),
+                mime: text(&image["mimeType"]),
+            })
+            .collect(),
+    }
+}

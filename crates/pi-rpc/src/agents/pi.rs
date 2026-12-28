@@ -1,0 +1,803 @@
+//! The Pi side of a session: what the agent does, told in Pi's records and
+//! kept in the session file. An [`Agent`](super::Agent) calls these methods in
+//! the order things happen; the order Pi's readers need is kept here.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write as _;
+use std::time::Instant;
+
+use serde_json::{Value, json};
+
+use super::log::Log;
+use super::subagents::Subagents;
+use super::{Answer, Dialog, Message, Model, Reply, now_ms};
+use crate::desktop_rpc;
+
+/// What a model message used.
+#[derive(Default)]
+pub(super) struct Usage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+}
+
+/// How a model message ended.
+pub(super) enum End {
+    Stop,
+    /// It ran out of room.
+    Length,
+    Aborted,
+    Error(String),
+}
+
+enum Block {
+    Text(String),
+    Thinking(String),
+    /// `args` once they are known; a call that never got them is dropped.
+    Tool {
+        id: String,
+        name: String,
+        args: Option<Value>,
+    },
+}
+
+/// The model message being written.
+struct Open {
+    blocks: Vec<Block>,
+    /// The last block still takes text.
+    growing: bool,
+    timestamp: i64,
+}
+
+struct Queued {
+    message: Message,
+    /// The agent has it, and says when it takes it in.
+    sent: bool,
+}
+
+/// What waits for the end of the message being written.
+enum Held {
+    Dialog(Value),
+    ToolEnd {
+        id: String,
+        content: Value,
+        details: Value,
+        is_error: bool,
+    },
+}
+
+/// A `clear_queue` waiting for the agent to say what it gave back.
+struct Clearing {
+    reply: Reply,
+    waiting: HashSet<String>,
+    steering: Vec<String>,
+    follow_up: Vec<String>,
+}
+
+pub(super) struct Pi {
+    pub log: Log,
+    pub provider: &'static str,
+    /// The agent answered its first questions: what it offers is known.
+    pub ready: bool,
+    pub models: Vec<Model>,
+    pub commands: Vec<Value>,
+    /// The current model's id, once known.
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub window: Option<u64>,
+    /// The permission mode, in Gentle Shell's names, and the one it began with.
+    pub mode: String,
+    pub default_mode: String,
+    pub running: bool,
+    pub compacting: bool,
+    pub subagents: Subagents,
+    /// The output is gone: nobody reads any more.
+    pub broken: bool,
+    aborts: Vec<Reply>,
+    turn: bool,
+    open: Option<Open>,
+    held: Vec<Held>,
+    /// The calls without a result yet, with their Pi name and start.
+    tools: HashMap<String, (String, Instant)>,
+    dialogs: HashSet<String>,
+    steering: VecDeque<Queued>,
+    follow_up: VecDeque<Message>,
+    clearing: Option<Clearing>,
+    retrying: bool,
+    next_ui: u64,
+    /// The Desktop RPC events sent.
+    pub events: u64,
+}
+
+impl Pi {
+    pub fn new(log: Log, provider: &'static str) -> Self {
+        Self {
+            log,
+            provider,
+            ready: false,
+            models: Vec::new(),
+            commands: Vec::new(),
+            model: None,
+            effort: None,
+            window: None,
+            mode: "normal".into(),
+            default_mode: "normal".into(),
+            running: false,
+            compacting: false,
+            subagents: Subagents::default(),
+            broken: false,
+            aborts: Vec::new(),
+            turn: false,
+            open: None,
+            held: Vec::new(),
+            tools: HashMap::new(),
+            dialogs: HashSet::new(),
+            steering: VecDeque::new(),
+            follow_up: VecDeque::new(),
+            clearing: None,
+            retrying: false,
+            next_ui: 0,
+            events: 0,
+        }
+    }
+
+    /// Another conversation, with a new agent process behind it.
+    pub fn replace_log(&mut self, log: Log) {
+        let old = std::mem::replace(self, Self::new(log, self.provider));
+        // Ids and numbers go on: the app is the same.
+        self.next_ui = old.next_ui;
+        self.events = old.events;
+        self.broken = old.broken;
+    }
+
+    // ── Writing ──────────────────────────────────────────────────────────
+
+    pub fn emit(&mut self, record: &Value) {
+        let mut out = std::io::stdout().lock();
+        let sent = writeln!(out, "{record}").and_then(|()| out.flush());
+        self.broken |= sent.is_err();
+    }
+
+    pub fn reply(&mut self, reply: Reply, result: Result<Value, String>) {
+        match reply {
+            Reply::Rpc { id, command } => {
+                let mut record = json!({"type": "response", "id": id, "command": command,
+                    "success": result.is_ok()});
+                match result {
+                    Ok(Value::Null) => {}
+                    Ok(data) => record["data"] = data,
+                    Err(error) => record["error"] = json!(error),
+                }
+                self.emit(&record);
+            }
+            Reply::Desktop { id, code } => {
+                let mut record = json!({"schema": desktop_rpc::SCHEMA, "kind": "response",
+                    "requestId": id, "ok": result.is_ok()});
+                match result {
+                    Ok(data) => record["data"] = data,
+                    Err(error) => record["error"] = json!({"code": code, "message": error}),
+                }
+                self.widget(desktop_rpc::WIDGET_KEY, &record);
+            }
+        }
+    }
+
+    fn ui_id(&mut self) -> String {
+        self.next_ui += 1;
+        format!("u{}", self.next_ui)
+    }
+
+    fn widget(&mut self, key: &str, line: &Value) {
+        let id = self.ui_id();
+        self.emit(
+            &json!({"type": "extension_ui_request", "id": id, "method": "setWidget",
+            "widgetKey": key, "widgetLines": [line.to_string()]}),
+        );
+    }
+
+    /// A Desktop RPC event.
+    pub fn desktop_event(&mut self, event: &str, data: Value) {
+        self.events += 1;
+        let record = json!({"schema": desktop_rpc::SCHEMA, "kind": "event", "seq": self.events,
+            "event": event, "data": data});
+        self.widget(desktop_rpc::WIDGET_KEY, &record);
+    }
+
+    /// Something the user should know that is no part of the talk.
+    fn warn(&mut self, message: &str) {
+        let id = self.ui_id();
+        self.emit(
+            &json!({"type": "extension_ui_request", "id": id, "method": "notify",
+            "message": message, "notifyType": "warning"}),
+        );
+    }
+
+    /// Adds to the session file. The talk goes on when that fails, and says so.
+    pub fn save(&mut self, kind: &str, fields: Value) {
+        let saved = self.log.append(kind, fields);
+        self.saved(saved);
+    }
+
+    pub fn cost(&mut self, total: f64) {
+        let saved = self.log.cost(total);
+        self.saved(saved);
+    }
+
+    fn saved(&mut self, saved: anyhow::Result<()>) {
+        if let Err(error) = saved {
+            self.warn(&format!("{error:#}"));
+        }
+    }
+
+    // ── What the agent offers ────────────────────────────────────────────
+
+    /// The current model as Pi describes one. Before the agent names it, the
+    /// one that answered last here, or a stand-in the first message replaces.
+    pub fn model_info(&self) -> Value {
+        let known = self.model.as_deref();
+        let id = known.or(self.log.last_model.as_deref());
+        let model = self.models.iter().find(|m| Some(&*m.id) == id);
+        let mut info = match (model, id) {
+            (Some(model), _) => model.info(self.provider),
+            (None, id) => Model::unlisted(id.unwrap_or("default")).info(self.provider),
+        };
+        info["contextWindow"] = json!(self.window.unwrap_or_default());
+        info
+    }
+
+    pub fn thinking_level(&self) -> &str {
+        let chosen = self.log.chosen_effort.as_deref();
+        self.effort.as_deref().or(chosen).unwrap_or("off")
+    }
+
+    /// The effort changed.
+    pub fn effort_is(&mut self, effort: Option<&str>) {
+        let before = self.thinking_level().to_string();
+        self.effort = Some(effort.unwrap_or("off").into());
+        if self.thinking_level() != before {
+            let level = self.effort.clone();
+            self.emit(&json!({"type": "thinking_level_changed", "level": level}));
+        }
+    }
+
+    /// The permission mode is now `mode`; `source` as Desktop RPC names it.
+    pub fn mode_is(&mut self, mode: &str, source: &str) {
+        if mode == self.mode {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.mode, mode.into());
+        let data = json!({"mode": mode, "previous_mode": previous,
+            "default_mode": self.default_mode, "persisted": false, "source": source});
+        self.desktop_event("permission_mode_changed", data);
+    }
+
+    /// Tells what the subagents do.
+    pub fn publish_subagents(&mut self) {
+        let activity = self.subagents.activity();
+        self.widget("gentle-agents", &activity);
+        let list = self.subagents.list();
+        self.desktop_event("agents_update", list);
+    }
+
+    // ── A run ────────────────────────────────────────────────────────────
+
+    fn begin_run(&mut self) {
+        if !self.running {
+            self.running = true;
+            self.emit(&json!({"type": "agent_start"}));
+        }
+        self.begin_turn();
+    }
+
+    fn begin_turn(&mut self) {
+        if !self.turn {
+            self.turn = true;
+            self.emit(&json!({"type": "turn_start"}));
+        }
+    }
+
+    fn end_turn(&mut self) {
+        if self.turn && self.open.is_none() && self.tools.is_empty() {
+            self.turn = false;
+            self.emit(&json!({"type": "turn_end", "message": {}, "toolResults": []}));
+        }
+    }
+
+    /// The user said `message`, which starts a run or joins the one going.
+    pub fn user(&mut self, message: &Message) {
+        self.begin_run();
+        let content = if message.images.is_empty() {
+            json!(message.text)
+        } else {
+            let text = json!({"type": "text", "text": message.text});
+            let images = message
+                .images
+                .iter()
+                .map(|image| json!({"type": "image", "data": image.data, "mimeType": image.mime}));
+            std::iter::once(text).chain(images).collect()
+        };
+        let message = json!({"role": "user", "content": content, "timestamp": now_ms()});
+        self.whole_message(message);
+    }
+
+    /// A message that isn't streamed.
+    fn whole_message(&mut self, message: Value) {
+        self.emit(&json!({"type": "message_start", "message": message}));
+        self.emit(&json!({"type": "message_end", "message": message}));
+        self.save("message", json!({"message": message}));
+    }
+
+    /// A model message begins, when none is open.
+    pub fn begin_message(&mut self) {
+        if self.open.is_some() {
+            return;
+        }
+        self.begin_run();
+        self.end_retry(None);
+        let timestamp = now_ms();
+        let message = self.assistant(json!([]), &Usage::default(), "pending", timestamp);
+        self.emit(&json!({"type": "message_start", "message": message}));
+        self.open = Some(Open {
+            blocks: Vec::new(),
+            growing: false,
+            timestamp,
+        });
+    }
+
+    fn assistant(&self, content: Value, usage: &Usage, stop: &str, timestamp: i64) -> Value {
+        let total = usage.input + usage.output + usage.cache_read + usage.cache_write;
+        let model = self.model_info();
+        json!({"role": "assistant", "content": content, "provider": self.provider,
+            "model": model["id"], "usage": {"input": usage.input, "output": usage.output,
+                "cacheRead": usage.cache_read, "cacheWrite": usage.cache_write,
+                "totalTokens": total,
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}},
+            "stopReason": stop, "timestamp": timestamp})
+    }
+
+    fn update(&mut self, event: Value) {
+        self.emit(&json!({"type": "message_update", "assistantMessageEvent": event}));
+    }
+
+    pub fn text(&mut self, delta: &str) {
+        self.grow(delta, "text", Block::Text(String::new()));
+    }
+
+    pub fn thinking(&mut self, delta: &str) {
+        self.grow(delta, "thinking", Block::Thinking(String::new()));
+    }
+
+    /// Adds `delta` to the last block, or to `empty` as a new one when that
+    /// is of another `kind`.
+    fn grow(&mut self, delta: &str, kind: &str, empty: Block) {
+        if delta.is_empty() {
+            return;
+        }
+        self.begin_message();
+        let same = self.open.as_ref().is_some_and(|open| {
+            let last = open.blocks.last().map(std::mem::discriminant);
+            open.growing && last == Some(std::mem::discriminant(&empty))
+        });
+        if !same {
+            self.end_block();
+        }
+        let Some(open) = &mut self.open else { return };
+        if !same {
+            open.blocks.push(empty);
+            open.growing = true;
+        }
+        if let Some(Block::Text(text) | Block::Thinking(text)) = open.blocks.last_mut() {
+            text.push_str(delta);
+        }
+        let index = open.blocks.len() - 1;
+        if !same {
+            self.update(json!({"type": format!("{kind}_start"), "contentIndex": index}));
+        }
+        self.update(
+            json!({"type": format!("{kind}_delta"), "contentIndex": index, "delta": delta}),
+        );
+    }
+
+    /// What comes next is another block.
+    pub fn end_block(&mut self) {
+        let Some(open) = self.open.as_mut().filter(|open| open.growing) else {
+            return;
+        };
+        open.growing = false;
+        let (kind, text) = match open.blocks.last() {
+            Some(Block::Text(text)) => ("text_end", text.clone()),
+            Some(Block::Thinking(text)) => ("thinking_end", text.clone()),
+            _ => return,
+        };
+        let index = open.blocks.len() - 1;
+        self.update(json!({"type": kind, "contentIndex": index, "content": text}));
+    }
+
+    /// The message calls the tool `name` (Pi's name). A second time for the
+    /// same call only brings its arguments.
+    pub fn tool_call(&mut self, id: &str, name: &str, args: Option<Value>) {
+        self.begin_message();
+        self.end_block();
+        let Some(open) = &mut self.open else { return };
+        let known = open.blocks.iter_mut().find_map(|block| match block {
+            Block::Tool {
+                id: known, args, ..
+            } if known == id => Some(args),
+            _ => None,
+        });
+        if let Some(known) = known {
+            *known = args;
+            return;
+        }
+        let index = open.blocks.len();
+        open.blocks.push(Block::Tool {
+            id: id.into(),
+            name: name.into(),
+            args,
+        });
+        self.update(
+            json!({"type": "toolcall_start", "contentIndex": index, "id": id, "toolName": name}),
+        );
+    }
+
+    /// The model message ends, its tools start, and what waited for it goes.
+    pub fn end_message(&mut self, end: End, usage: &Usage) {
+        self.end_block();
+        let Some(open) = self.open.take() else { return };
+        let mut content = Vec::new();
+        let mut calls = Vec::new();
+        for block in open.blocks {
+            content.push(match block {
+                Block::Text(text) => json!({"type": "text", "text": text}),
+                Block::Thinking(text) => json!({"type": "thinking", "thinking": text}),
+                Block::Tool { args: None, .. } => continue,
+                Block::Tool {
+                    id,
+                    name,
+                    args: Some(args),
+                } => {
+                    let call =
+                        json!({"type": "toolCall", "id": id, "name": name, "arguments": args});
+                    calls.push((id, name, args));
+                    call
+                }
+            });
+        }
+        let stop = match &end {
+            End::Stop if !calls.is_empty() => "toolUse",
+            End::Stop => "stop",
+            End::Length => "length",
+            End::Aborted => "aborted",
+            End::Error(_) => "error",
+        };
+        let mut message = self.assistant(json!(content), usage, stop, open.timestamp);
+        if let End::Error(error) = end {
+            message["errorMessage"] = json!(error);
+        }
+        self.emit(&json!({"type": "message_end", "message": message}));
+        self.save("message", json!({"message": message}));
+        for (id, name, args) in calls {
+            self.emit(
+                &json!({"type": "tool_execution_start", "toolCallId": id, "toolName": name,
+                "args": args}),
+            );
+            self.tools.insert(id, (name, Instant::now()));
+        }
+        for held in std::mem::take(&mut self.held) {
+            match held {
+                Held::Dialog(record) => self.emit(&record),
+                Held::ToolEnd {
+                    id,
+                    content,
+                    details,
+                    is_error,
+                } => self.tool_end(&id, content, details, is_error),
+            }
+        }
+        self.end_turn();
+    }
+
+    /// Everything a running tool has given so far.
+    pub fn tool_update(&mut self, id: &str, content: Value, details: Value) {
+        if let Some((name, _)) = self.tools.get(id) {
+            let record = json!({"type": "tool_execution_update", "toolCallId": id,
+                "toolName": name, "args": {},
+                "partialResult": {"content": content, "details": details}});
+            self.emit(&record);
+        }
+    }
+
+    /// A tool ended with `content`, Pi's blocks.
+    pub fn tool_end(&mut self, id: &str, content: Value, details: Value, is_error: bool) {
+        if self.open.is_some() {
+            // Its message is still being written: tools run meanwhile.
+            self.held.push(Held::ToolEnd {
+                id: id.into(),
+                content,
+                details,
+                is_error,
+            });
+            return;
+        }
+        let Some((name, start)) = self.tools.remove(id) else {
+            return;
+        };
+        self.emit(
+            &json!({"type": "tool_execution_end", "toolCallId": id, "toolName": name,
+            "result": {"content": content, "details": details}, "isError": is_error,
+            "durationMs": start.elapsed().as_millis() as u64}),
+        );
+        self.whole_message(
+            json!({"role": "toolResult", "toolCallId": id, "toolName": name,
+            "content": content, "details": details, "isError": is_error, "timestamp": now_ms()}),
+        );
+        self.end_turn();
+    }
+
+    /// The provider failed and the agent tries again.
+    pub fn retry(&mut self, attempt: u64, most: u64, delay_ms: u64, error: &str) {
+        self.retrying = true;
+        self.emit(
+            &json!({"type": "auto_retry_start", "attempt": attempt, "maxAttempts": most,
+            "delayMs": delay_ms, "errorMessage": error}),
+        );
+    }
+
+    fn end_retry(&mut self, failed: Option<&str>) {
+        if std::mem::take(&mut self.retrying) {
+            let mut record = json!({"type": "auto_retry_end", "success": failed.is_none()});
+            if let Some(error) = failed {
+                record["finalError"] = json!(error);
+            }
+            self.emit(&record);
+        }
+    }
+
+    /// The run failed for `error`, which the talk shows.
+    pub fn fail(&mut self, error: String) {
+        self.end_retry(Some(&error));
+        self.begin_message();
+        self.end_message(End::Error(error), &Usage::default());
+    }
+
+    // ── Stopping, settling and the queue ─────────────────────────────────
+
+    pub fn busy(&self) -> bool {
+        self.running || self.compacting
+    }
+
+    /// A stop was asked for and is on its way.
+    pub fn stopping(&self) -> bool {
+        !self.aborts.is_empty()
+    }
+
+    /// Answers `reply` when what goes on has stopped.
+    pub fn stop(&mut self, reply: Reply) {
+        self.aborts.push(reply);
+    }
+
+    /// The agent is done with a turn. The message to send it next, if one
+    /// waits; otherwise the run settles, unless the agent still has one.
+    pub fn turn_over(&mut self, aborted: bool) -> Option<Message> {
+        if !self.running {
+            return None;
+        }
+        let aborted = aborted || self.stopping();
+        self.end_message(End::Aborted, &Usage::default());
+        if !aborted {
+            if self.agent_has_queued() {
+                return None;
+            }
+            if let Some(message) = self.take_queued() {
+                return Some(message);
+            }
+        }
+        self.settle(aborted);
+        // A stop that left messages queued goes on with them, as Pi's does.
+        self.take_queued()
+    }
+
+    fn settle(&mut self, aborted: bool) {
+        self.tools.clear();
+        self.end_turn();
+        self.running = false;
+        self.end_retry(None);
+        if aborted {
+            self.dialogs.clear();
+        }
+        self.emit(&json!({"type": "agent_end", "messages": [], "willRetry": false}));
+        self.emit(&json!({"type": "agent_settled", "aborted": aborted}));
+        self.answer_aborts();
+    }
+
+    fn answer_aborts(&mut self) {
+        for reply in std::mem::take(&mut self.aborts) {
+            self.reply(reply, Ok(Value::Null));
+        }
+    }
+
+    /// The agent is gone, or about to be: whatever ran ends here.
+    pub fn cut(&mut self, aborted: bool) {
+        self.end_message(End::Aborted, &Usage::default());
+        if self.running {
+            self.settle(aborted);
+        }
+        self.answer_aborts();
+    }
+
+    /// The agent has messages it goes on with by itself.
+    fn agent_has_queued(&self) -> bool {
+        self.steering.iter().any(|queued| queued.sent)
+    }
+
+    fn take_queued(&mut self) -> Option<Message> {
+        if self.agent_has_queued() {
+            return None;
+        }
+        let steering = self.steering.pop_front();
+        let message = steering
+            .map(|queued| queued.message)
+            .or_else(|| self.follow_up.pop_front())?;
+        self.queue_changed();
+        Some(message)
+    }
+
+    fn queue_changed(&mut self) {
+        let steering: Vec<_> = self.steering.iter().map(|q| &q.message.text).collect();
+        let follow_up: Vec<_> = self.follow_up.iter().map(|m| &m.text).collect();
+        let record = json!({"type": "queue_update", "steering": steering, "followUp": follow_up});
+        self.emit(&record);
+    }
+
+    /// Queues `message` for the running turn; `sent` when the agent has it.
+    pub fn queue_steering(&mut self, message: Message, sent: bool) {
+        self.steering.push_back(Queued { message, sent });
+        self.queue_changed();
+    }
+
+    pub fn queue_follow_up(&mut self, message: Message) {
+        self.follow_up.push_back(message);
+        self.queue_changed();
+    }
+
+    /// The agent took in the steering message `id`.
+    pub fn delivered(&mut self, id: &str) {
+        let Some(at) = self.steering.iter().position(|q| q.message.id == id) else {
+            return;
+        };
+        if let Some(queued) = self.steering.remove(at) {
+            self.queue_changed();
+            self.user(&queued.message);
+        }
+    }
+
+    /// Empties the queue for `reply`. The ids the agent has to give back,
+    /// each to be answered with [`Self::withdrawn`].
+    pub fn clear_queue(&mut self, reply: Reply) -> Vec<String> {
+        if self.clearing.is_some() {
+            self.reply(reply, Err("The queue is already being cleared".into()));
+            return Vec::new();
+        }
+        let follow_up: Vec<_> = self.follow_up.drain(..).map(|m| m.text).collect();
+        let (sent, held): (VecDeque<_>, VecDeque<_>) =
+            self.steering.drain(..).partition(|queued| queued.sent);
+        self.steering = sent;
+        let ids: Vec<_> = self.steering.iter().map(|q| q.message.id.clone()).collect();
+        self.clearing = Some(Clearing {
+            reply,
+            waiting: ids.iter().cloned().collect(),
+            steering: held.into_iter().map(|q| q.message.text).collect(),
+            follow_up,
+        });
+        self.cleared();
+        ids
+    }
+
+    /// Whether the agent gave back the steering message `id`; one it didn't
+    /// is about to be delivered.
+    pub fn withdrawn(&mut self, id: &str, back: bool) {
+        let at = self.steering.iter().position(|q| q.message.id == id);
+        let taken = at.filter(|_| back).and_then(|at| self.steering.remove(at));
+        if let Some(clearing) = &mut self.clearing {
+            clearing.waiting.remove(id);
+            clearing.steering.extend(taken.map(|q| q.message.text));
+        }
+        self.cleared();
+    }
+
+    fn cleared(&mut self) {
+        if let Some(done) = self
+            .clearing
+            .take_if(|clearing| clearing.waiting.is_empty())
+        {
+            if !done.steering.is_empty() || !done.follow_up.is_empty() {
+                self.queue_changed();
+            }
+            let taken = json!({"steering": done.steering, "followUp": done.follow_up});
+            self.reply(done.reply, Ok(taken));
+        }
+    }
+
+    // ── Compaction ───────────────────────────────────────────────────────
+
+    pub fn compaction_start(&mut self, reason: &str) {
+        if !self.compacting {
+            self.compacting = true;
+            self.emit(&json!({"type": "compaction_start", "reason": reason}));
+        }
+    }
+
+    /// The context became `summary`, from `before` tokens to `after`. The
+    /// result, as Pi gives it.
+    pub fn compacted(&mut self, summary: &str, before: u64, after: Option<u64>) -> Value {
+        self.compacting = false;
+        self.save(
+            "compaction",
+            json!({"summary": summary, "tokensBefore": before, "tokensAfter": after}),
+        );
+        let result = json!({"summary": summary, "tokensBefore": before,
+            "estimatedTokensAfter": after});
+        self.emit(&json!({"type": "compaction_end", "result": result, "aborted": false}));
+        result
+    }
+
+    pub fn compaction_failed(&mut self, error: &str) {
+        if std::mem::take(&mut self.compacting) {
+            let aborted = self.stopping();
+            let mut record = json!({"type": "compaction_end", "aborted": aborted});
+            if !aborted {
+                record["errorMessage"] = json!(error);
+            }
+            self.emit(&record);
+        }
+    }
+
+    /// Nothing runs after a compaction: a stop has its answer, and the next
+    /// message queued meanwhile goes.
+    pub fn idle(&mut self) -> Option<Message> {
+        self.answer_aborts();
+        self.take_queued()
+    }
+
+    // ── Dialogs ──────────────────────────────────────────────────────────
+
+    /// Shows `dialog`; its answer comes back with the id given here.
+    pub fn ask(&mut self, dialog: Dialog) -> String {
+        let id = self.ui_id();
+        let record = match dialog {
+            Dialog::Select { title, options } => {
+                json!({"type": "extension_ui_request", "id": id, "method": "select",
+                    "title": title, "options": options})
+            }
+            Dialog::Input { title, placeholder } => {
+                json!({"type": "extension_ui_request", "id": id, "method": "input",
+                    "title": title, "placeholder": placeholder})
+            }
+        };
+        self.dialogs.insert(id.clone());
+        if self.open.is_some() {
+            self.held.push(Held::Dialog(record));
+        } else {
+            self.emit(&record);
+        }
+        id
+    }
+
+    /// What the app answered to a dialog still open.
+    pub fn answered(&mut self, response: &Value) -> Option<(String, Answer)> {
+        let id = response["id"].as_str()?;
+        let answer = match response["value"].as_str() {
+            Some(value) => Answer::Value(value.into()),
+            None => Answer::Cancelled,
+        };
+        self.dialogs.remove(id).then(|| (id.into(), answer))
+    }
+
+    /// The dialog `id` needs no answer any more.
+    pub fn withdraw_dialog(&mut self, id: &str) {
+        self.dialogs.remove(id);
+        self.held
+            .retain(|held| !matches!(held, Held::Dialog(record) if record["id"] == id));
+    }
+}
