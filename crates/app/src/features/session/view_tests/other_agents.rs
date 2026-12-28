@@ -217,3 +217,27 @@ fn a_tab_takes_the_agent_its_server_lists(cx: &mut TestAppContext) {
         assert_eq!(view.read_with(cx, |view, _| view.agent()), agent);
     }
 }
+
+/// The files already have its conversations; its own list would show them
+/// twice.
+#[gpui::test]
+fn resume_lists_each_conversation_once(cx: &mut TestAppContext) {
+    use crate::features::sessions::SessionsView;
+    use gpui_kit::AppContext as _;
+
+    let (view, cx) = tab(cx);
+    for (agent, by_files) in [(None, false), (Some(Agent::Claude), true)] {
+        let cwd = view.update(cx, |view, _| {
+            view.run_by(agent);
+            view.backend.status = BackendStatus::Starting;
+            view.cwd().clone()
+        });
+        let screen = cx.update(|window, cx| {
+            let tab = Some(view.clone());
+            cx.new(|cx| SessionsView::new(cwd, None, tab, Vec::new(), window, cx))
+        });
+        screen.read_with(cx, |screen, _| {
+            assert_eq!(screen.on_this_computers_files(), by_files, "{agent:?}");
+        });
+    }
+}

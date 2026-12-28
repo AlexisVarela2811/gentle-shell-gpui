@@ -249,7 +249,9 @@ impl SessionsView {
         };
         let session = session.read(cx);
         choose_source(
-            Some(session.cwd().as_path()),
+            // Another agent's would only list its own, which the files have
+            // too, with everyone's.
+            Some(session.cwd().as_path()).filter(|_| session.agent().is_none()),
             &self.cwd,
             [DesktopMethod::ListSessions, DesktopMethod::SwitchSession]
                 .map(|method| session.read_support(method)),
