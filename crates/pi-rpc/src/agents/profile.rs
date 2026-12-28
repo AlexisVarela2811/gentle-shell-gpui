@@ -2,7 +2,7 @@
 //! Shell's own files (gentle-pi `lib/agent-profiles.ts` and
 //! `lib/agent-profile-pin.ts`), only read, each time they are needed.
 
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -10,6 +10,9 @@ use std::time::Duration;
 use gentle_core::profiles::{
     PinRead, PinStatus, RouteEntry, Routing, inherited_profile, parse_pin, parse_profiles,
 };
+
+/// Far more than a pin has.
+const MAX_PIN: u64 = 64 * 1024;
 
 /// The profile that counts in a folder.
 pub(super) struct Profile {
@@ -54,7 +57,7 @@ pub(super) fn active(cwd: &Path, config: &Path) -> Result<Option<Profile>, Strin
             store.display()
         ));
     };
-    let pins = pins(cwd);
+    let pins = pins(cwd)?;
     let Some((_, name)) = inherited_profile(Some(&pins), &file, &drops)
         .map_err(|error| format!("{error} (the profiles are in {})", store.display()))?
     else {
@@ -72,28 +75,38 @@ pub(super) fn active(cwd: &Path, config: &Path) -> Result<Option<Profile>, Strin
     }))
 }
 
-fn pins(cwd: &Path) -> PinStatus {
+fn pins(cwd: &Path) -> Result<PinStatus, String> {
     let (root, common) = match (git(cwd, "--show-toplevel"), git(cwd, "--git-common-dir")) {
         (Some(root), Some(common)) => (root, Some(common)),
+        // The clone may have a pin.
+        _ if cwd.ancestors().any(|dir| dir.join(".git").exists()) => {
+            return Err(format!("git can't tell about {}", cwd.display()));
+        }
         // Only what the folder itself declares.
         _ => (cwd.into(), None),
     };
     let repo_path = root.join(".pi").join("gentle-ai").join("profile.json");
     let local_path = common.map(|common| common.join("gentle-ai").join("profile-pin.json"));
-    PinStatus {
+    Ok(PinStatus {
         local: local_path.as_deref().map_or(PinRead::Missing, read_pin),
         repo: read_pin(&repo_path),
         local_path: local_path.unwrap_or_default(),
         repo_path,
-    }
+    })
 }
 
+/// A project may be anyone's, and its file a link to a device that never ends.
 fn read_pin(file: &Path) -> PinRead {
-    match std::fs::read_to_string(file) {
-        Err(error) if error.kind() == ErrorKind::NotFound => PinRead::Missing,
-        Err(_) => PinRead::Invalid,
-        Ok(text) => parse_pin(&text).map_or(PinRead::Invalid, PinRead::Valid),
+    match std::fs::metadata(file) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return PinRead::Missing,
+        Ok(found) if found.is_file() && found.len() <= MAX_PIN => {}
+        _ => return PinRead::Invalid,
     }
+    let mut text = String::new();
+    let read =
+        std::fs::File::open(file).and_then(|file| file.take(MAX_PIN).read_to_string(&mut text));
+    let name = read.ok().and_then(|_| parse_pin(&text));
+    name.map_or(PinRead::Invalid, PinRead::Valid)
 }
 
 /// One of the folders of the repository `cwd` is in.

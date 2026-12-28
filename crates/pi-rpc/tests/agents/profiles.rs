@@ -222,12 +222,28 @@ fn a_file_it_cannot_read_is_the_reason_and_nothing_starts() {
     let declared = declaration(&folder.work);
     write(&declared, "[]");
     refused(&declared, unread);
+    // A project may be anyone's: no more of it is read than a pin has.
+    pin(&declared, "team");
+    let long = std::fs::read_to_string(&declared).unwrap() + &" ".repeat(64 * 1024);
+    write(&declared, &long);
+    refused(&declared, unread);
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&declared).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", &declared).unwrap();
+        refused(&declared, unread);
+    }
     // One that doesn't count can't be in the way.
     let clone = folder.work.join(".git").join("gentle-ai");
     pin(&clone.join("profile-pin.json"), "team");
     assert_eq!(child.starts(), 0);
     let (said, failed) = mcp.run("run_agent", task("worker", "x"));
     assert!(!failed, "{said}");
+    // Without git nobody knows whether the clone has a pin.
+    write(&folder.work.join(".git").join("config"), "[damaged");
+    let ask = task("worker", "x");
+    let (said, failed) = mcp.run("run_agent", ask);
+    assert!(failed && said.contains("git can't tell"), "{said}");
 }
 
 #[test]

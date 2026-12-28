@@ -91,6 +91,14 @@ pub fn inherited_profile(
             path.display()
         ));
     }
+    let dropped = |name: &String| drops.profiles.contains(name);
+    let mut stale = eval.stale.iter().filter(|_| !decided("local"));
+    if let Some((_, name, path)) = stale.find(|(_, name, _)| dropped(name)) {
+        return Err(format!(
+            "{} names {name:?}, which can't be read",
+            path.display()
+        ));
+    }
     if winner.is_some() {
         return Ok(winner);
     }
@@ -164,6 +172,19 @@ mod tests {
         assert!(error.starts_with("repo.json can't be read"), "{error}");
         let error = is(Missing, Missing, "gone").unwrap_err();
         assert!(error.contains("\"gone\""), "{error}");
+        // One that is there and can't be read isn't one that is missing.
+        let (file, mut drops) = store("global");
+        drops.profiles.push("broken".into());
+        let mut status = PinStatus {
+            local_path: "clone.json".into(),
+            repo_path: "repo.json".into(),
+            local: named("broken"),
+            repo: named("team"),
+        };
+        let error = inherited_profile(Some(&status), &file, &drops).unwrap_err();
+        assert!(error.contains("clone.json") && error.contains("\"broken\""));
+        (status.local, status.repo) = (named("mine"), named("broken"));
+        assert!(inherited_profile(Some(&status), &file, &drops).is_ok());
         let empty = inherited_profile(None, &ProfilesFile::default(), &Drops::default());
         assert_eq!(empty, Ok(None));
     }
