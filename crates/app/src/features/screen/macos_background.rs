@@ -476,6 +476,9 @@ fn focus_at(el: &Element, at: CGPoint) -> Outcome {
 /// As the foreground path types (`super::type_text`): up to `CHUNK` UTF-16
 /// units per key event, or one character per event, paced, with `per_key`.
 fn type_text(w: &Window, text: &str, per_key: bool) -> Result<(), String> {
+    // Electron (the apps that answer this) drops an event with several
+    // characters whole.
+    let per_key = per_key || Element::app(w.pid).get("AXManualAccessibility").is_some();
     for chunk in text_chunks(text, if per_key { 1 } else { super::CHUNK }) {
         let units: Vec<u16> = chunk.encode_utf16().collect();
         for down in [true, false] {
