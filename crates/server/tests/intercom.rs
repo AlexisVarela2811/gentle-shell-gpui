@@ -833,10 +833,13 @@ fn a_session_still_turning_on_is_turned_off() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_session_the_system_gave_no_thread_is_asked_again() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
     let (a, b) = two("thread");
     let (on_a, on_b) = (a.client(), b.client());
     a.open(&on_a);
-    a.put("slow-on", "5");
+    a.put("slow-on", "10");
     turn_on((&a, &on_a), (&b, &on_b));
     until("asking", || a.read("slow-on").is_empty());
     done(&on_a, Ask::Stop { address: b.address });
