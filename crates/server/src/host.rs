@@ -2300,8 +2300,10 @@ impl Server {
                 // cleared for good before the change is accepted, so a
                 // restart can never load them again; a clearing that can't
                 // be persisted refuses the change, leaving everything as
-                // it was.
-                if (web.proxy.identity_header != proxy.identity_header
+                // it was. Settings that can't be used don't say who the
+                // owner was: replacing them counts as a change.
+                if (web.invalid.is_some()
+                    || web.proxy.identity_header != proxy.identity_header
                     || web.proxy.owner != proxy.owner)
                     && let Err(error) = web::clear_subscriptions(&self.paths.dir)
                 {
@@ -7057,6 +7059,39 @@ mod tests {
             }),
         );
         assert_eq!(crate::push::Store::load(&dir).list().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Saved proxy settings that can't be used don't say who the owner was:
+    /// the settings that replace them drop the subscriptions, the default
+    /// ones too.
+    #[test]
+    fn replacing_invalid_proxy_settings_drops_the_push_subscriptions() {
+        #[cfg(unix)]
+        let server = test_server("web-invalid-owner", None);
+        #[cfg(not(unix))]
+        let server = test_server("web-invalid-owner");
+        let dir = server.paths.dir.clone();
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("web.json");
+        let saved = r#"{"enabled":true,"port":8080,"owner":"old@example.com"}"#;
+        std::fs::write(&file, saved).unwrap();
+        // As the server starts with them.
+        let why = web::read_settings(&file, web::DEFAULT_PORT).1.unwrap_err();
+        server.web.lock().unwrap().invalid = Some(why);
+        crate::push::Store::load(&dir)
+            .add(crate::push::Subscription {
+                endpoint: "https://push.invalid/send/1".into(),
+                p256dh: vec![4u8; 65],
+                auth: vec![7u8; 16],
+            })
+            .unwrap();
+        server.apply_web(None, None, Some(WebProxy::default()));
+        assert_eq!(
+            web::read_settings(&file, web::DEFAULT_PORT).1,
+            Ok(WebProxy::default())
+        );
+        assert_eq!(crate::push::Store::load(&dir).list(), []);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
