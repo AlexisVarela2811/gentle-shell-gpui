@@ -13,12 +13,15 @@ use std::rc::{Rc, Weak};
 
 use gentle_core::browser::{PARKED_PAGE_IDLE, Profile};
 
+#[cfg(target_os = "macos")]
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{Sandbox, native, page_background, pump_interval};
-use crate::shared::{floating, ui};
+#[cfg(target_os = "macos")]
+use crate::shared::floating;
+use crate::shared::ui;
 
 thread_local! {
     /// The GTK pump every live native view shares (see [`shared_pump`]).
@@ -65,7 +68,8 @@ pub struct WebSurface {
     /// native view exists, unless it is live.
     hidden: bool,
     /// What the card around the page is painted with, from the back: its
-    /// rounded corners show it.
+    /// rounded corners show it (on macOS, where GPUI paints them).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     card: Vec<Hsla>,
     /// The native web view, created after the surface is first laid out.
     view: Option<native::NativeView>,
