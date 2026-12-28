@@ -7,6 +7,7 @@
 
 pub mod desktop_rpc;
 pub mod file_cache;
+pub mod harness;
 mod home;
 mod job;
 mod launch;
