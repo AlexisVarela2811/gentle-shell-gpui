@@ -1,0 +1,334 @@
+//! Runs gentle-ai once, in a home of its own, to generate the untouched base
+//! of the harness. The user's own Claude and Gemini folders are never used.
+
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, anyhow, bail};
+
+use super::binaries::GentleAi;
+
+/// It takes about a second; this only ends a run that hangs.
+const TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// How much of gentle-ai's output an error shows.
+const OUTPUT_LINES: usize = 20;
+
+/// Generates the base in `destination`, an existing empty folder. A failed
+/// run removes it. Blocks until gentle-ai ends.
+pub fn base(gentle_ai: &GentleAi, engram: Option<&Path>, destination: &Path) -> Result<()> {
+    let engram = engram
+        .context("The harness needs Engram, and none was found. Install Engram and try again.")?;
+    // gentle-ai refuses to lock its state in a home reached through a link
+    // (macOS's /var).
+    let home = dunce::canonicalize(destination)
+        .with_context(|| format!("Couldn't open {}", destination.display()))?;
+    let mut entries =
+        std::fs::read_dir(&home).with_context(|| format!("Couldn't read {}", home.display()))?;
+    // A failure removes the whole folder, so it must hold nothing else.
+    if entries.next().is_some() {
+        bail!(
+            "{} must be empty to generate the harness in it.",
+            home.display()
+        );
+    }
+    install(gentle_ai, engram, &home).map_err(|error| match std::fs::remove_dir_all(&home) {
+        Ok(()) => error,
+        Err(kept) => anyhow!("{error}\nCouldn't remove {}: {kept}", home.display()),
+    })
+}
+
+fn install(gentle_ai: &GentleAi, engram: &Path, home: &Path) -> Result<()> {
+    // Where gentle-ai works and its stderr is kept; not part of the base.
+    let run = home.join("run");
+    std::fs::create_dir(&run).with_context(|| format!("Couldn't create {}", run.display()))?;
+    let log = run.join("stderr");
+    let stderr = std::fs::File::create(&log)
+        .with_context(|| format!("Couldn't create {}", log.display()))?;
+
+    let mut command = crate::command(&gentle_ai.path);
+    command
+        .args([
+            "install",
+            "--agent",
+            "claude-code",
+            "--agent",
+            "antigravity",
+        ])
+        .args(["--component", "persona", "--component", "engram"])
+        .args(["--component", "skills"])
+        .current_dir(&run)
+        .env("PATH", crate::child_path())
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        // These would send files to the user's own folders.
+        .env_remove("GENTLE_AI_HOME")
+        .env_remove("GENTLE_AI_PI_CONFIG_DIR")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        // "workspace" would generate in the working folder instead.
+        .env_remove("GENTLE_AI_INSTALL_SCOPE")
+        .env("GENTLE_AI_TELEMETRY", "0")
+        .env("GENTLE_AI_NO_SELF_UPDATE", "1")
+        .env("GENTLE_AI_ENGRAM_SETUP_MODE", "off")
+        .env("GENTLE_AI_ENGRAM_BIN", engram)
+        .stdin(Stdio::null())
+        .stderr(stderr);
+    // A run that hangs is ended with everything it started.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let ran = crate::output_within(&mut command, TIMEOUT);
+    // Windows can't remove a file that is still open here.
+    drop(command);
+
+    let failure = match &ran {
+        Some((true, _)) => {
+            return std::fs::remove_dir_all(&run)
+                .with_context(|| format!("Couldn't remove {}", run.display()));
+        }
+        Some((false, _)) => "couldn't generate the harness:".to_owned(),
+        None => format!(
+            "couldn't start, or didn't finish in {} minutes.",
+            TIMEOUT.as_secs() / 60
+        ),
+    };
+    let mut output = ran.map(|(_, stdout)| stdout).unwrap_or_default();
+    output.push_str(&String::from_utf8_lossy(
+        &std::fs::read(&log).unwrap_or_default(),
+    ));
+    let lines: Vec<&str> = output.trim_end().lines().collect();
+    let end = lines[lines.len().saturating_sub(OUTPUT_LINES)..].join("\n");
+    let error = format!("gentle-ai {} {failure}\n{end}", gentle_ai.version);
+    Err(anyhow!("{}", error.trim_end()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// Set in the copy of the test binary that runs a test with the user's
+    /// own Gentle AI variables in its environment.
+    #[cfg(unix)]
+    const CHILD: &str = "GENTLE_TEST_HARNESS_CHILD";
+
+    /// A temporary folder with an empty `base` to generate in, and a stand-in
+    /// for gentle-ai that writes what it was given beside itself.
+    struct StandIn {
+        dir: PathBuf,
+        gentle_ai: GentleAi,
+        base: PathBuf,
+    }
+
+    impl StandIn {
+        fn new(then: &str) -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "gs-harness-generate-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let base = dir.join("base");
+            std::fs::create_dir_all(&base).unwrap();
+            let path = dir.join("gentle-ai");
+            let script = format!(
+                "#!/bin/sh\nhere=$(dirname \"$0\")\nprintf '%s\\n' \"$@\" >\"$here/args\"\n\
+                 env >\"$here/variables\"\npwd -P >\"$here/cwd\"\ncat >\"$here/stdin\"\n\
+                 echo made >\"$HOME/made\"\n{then}\n"
+            );
+            std::fs::write(&path, script).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            Self {
+                dir,
+                gentle_ai: GentleAi {
+                    path,
+                    version: "5.1.0".into(),
+                },
+                base,
+            }
+        }
+
+        fn generate(&self) -> Result<()> {
+            base(&self.gentle_ai, Some(Path::new("/opt/engram")), &self.base)
+        }
+
+        #[cfg(unix)]
+        fn recorded(&self, name: &str) -> String {
+            std::fs::read_to_string(self.dir.join(name)).unwrap()
+        }
+    }
+
+    impl Drop for StandIn {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gentle_ai_runs_once_in_a_home_of_its_own() {
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "harness::generate::tests::gentle_ai_runs_once_in_a_home_of_its_own",
+                ])
+                .env(CHILD, "1")
+                .env("GENTLE_AI_HOME", "/user")
+                .env("GENTLE_AI_PI_CONFIG_DIR", "/user")
+                .env("CLAUDE_CONFIG_DIR", "/user")
+                .env("CODEX_HOME", "/user")
+                .env("GENTLE_AI_INSTALL_SCOPE", "workspace")
+                .env("GENTLE_AI_TELEMETRY", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let mut stand_in = StandIn::new("");
+        // The destination is given through a link, as macOS's /var is.
+        let home = dunce::canonicalize(&stand_in.base).unwrap();
+        let link = stand_in.dir.join("link");
+        std::os::unix::fs::symlink(&stand_in.base, &link).unwrap();
+        stand_in.base = link;
+        stand_in.generate().unwrap();
+
+        assert_eq!(
+            stand_in.recorded("args"),
+            "install\n--agent\nclaude-code\n--agent\nantigravity\n--component\npersona\n\
+             --component\nengram\n--component\nskills\n"
+        );
+        let variables = stand_in.recorded("variables");
+        let value = |name: &str| {
+            variables
+                .lines()
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+        };
+        let home_text = home.to_str().unwrap();
+        for (name, expected) in [
+            ("HOME", home_text),
+            ("USERPROFILE", home_text),
+            ("PATH", crate::child_path().to_str().unwrap()),
+            ("GENTLE_AI_TELEMETRY", "0"),
+            ("GENTLE_AI_NO_SELF_UPDATE", "1"),
+            ("GENTLE_AI_ENGRAM_SETUP_MODE", "off"),
+            ("GENTLE_AI_ENGRAM_BIN", "/opt/engram"),
+        ] {
+            assert_eq!(value(name), Some(expected), "{name}");
+        }
+        for name in [
+            "GENTLE_AI_HOME",
+            "GENTLE_AI_PI_CONFIG_DIR",
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "GENTLE_AI_INSTALL_SCOPE",
+        ] {
+            assert_eq!(value(name), None, "{name}");
+        }
+        assert_eq!(
+            stand_in.recorded("cwd").trim_end(),
+            home.join("run").to_str().unwrap()
+        );
+        assert_eq!(stand_in.recorded("stdin"), "");
+        // Only gentle-ai's own files stay in the base.
+        assert_eq!(names(&home), ["made"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_shows_the_end_of_the_output_and_removes_the_destination() {
+        let stand_in = StandIn::new("seq 1 30\necho 'Error: the state is locked' >&2\nexit 3");
+        let lines: Vec<String> = (12..=30).map(|n| n.to_string()).collect();
+        assert_eq!(
+            stand_in.generate().unwrap_err().to_string(),
+            format!(
+                "gentle-ai 5.1.0 couldn't generate the harness:\n{}\nError: the state is locked",
+                lines.join("\n")
+            )
+        );
+        assert_eq!(
+            names(&stand_in.dir),
+            ["args", "cwd", "gentle-ai", "stdin", "variables"]
+        );
+    }
+
+    #[test]
+    fn a_gentle_ai_that_cant_start_removes_the_destination() {
+        let mut stand_in = StandIn::new("");
+        stand_in.gentle_ai.path = stand_in.dir.join("missing");
+        assert_eq!(
+            stand_in.generate().unwrap_err().to_string(),
+            "gentle-ai 5.1.0 couldn't start, or didn't finish in 5 minutes."
+        );
+        assert_eq!(names(&stand_in.dir), ["gentle-ai"]);
+    }
+
+    #[test]
+    fn a_missing_engram_is_an_error() {
+        let stand_in = StandIn::new("");
+        assert_eq!(
+            base(&stand_in.gentle_ai, None, &stand_in.base)
+                .unwrap_err()
+                .to_string(),
+            "The harness needs Engram, and none was found. Install Engram and try again."
+        );
+        assert_eq!(names(&stand_in.dir), ["base", "gentle-ai"]);
+    }
+
+    #[test]
+    fn a_destination_with_files_is_left_as_it_was() {
+        let stand_in = StandIn::new("");
+        std::fs::write(stand_in.base.join("notes"), "mine").unwrap();
+        assert_eq!(
+            stand_in.generate().unwrap_err().to_string(),
+            format!(
+                "{} must be empty to generate the harness in it.",
+                dunce::canonicalize(&stand_in.base).unwrap().display()
+            )
+        );
+        assert_eq!(names(&stand_in.dir), ["base", "gentle-ai"]);
+        assert_eq!(names(&stand_in.base), ["notes"]);
+    }
+
+    /// Generates with this computer's Gentle Shell (`GENTLE_SHELL_BIN` picks
+    /// another one) in `GENTLE_TEST_HARNESS_BASE`, an empty folder that is
+    /// left there to look at.
+    #[test]
+    #[ignore = "runs the real gentle-ai"]
+    fn live_base() {
+        let destination = PathBuf::from(std::env::var_os("GENTLE_TEST_HARNESS_BASE").unwrap());
+        let found = super::super::binaries::find(&std::env::temp_dir()).unwrap();
+        println!("{found:?}");
+        base(&found.gentle_ai, found.engram.as_deref(), &destination).unwrap();
+
+        let read = |path: &str| std::fs::read_to_string(destination.join(path)).unwrap();
+        let prompt = read(".claude/CLAUDE.md");
+        for block in ["persona", "engram-protocol", "orchestrator"] {
+            assert!(
+                prompt.contains(&format!("<!-- gentle-ai:{block} -->")),
+                "{block}"
+            );
+        }
+        let servers: serde_json::Value = serde_json::from_str(&read(".claude.json")).unwrap();
+        let servers = servers["mcpServers"].as_object().unwrap();
+        assert_eq!(servers.keys().collect::<Vec<_>>(), ["engram"]);
+        assert!(destination.join(".gemini/config/rules").is_dir());
+        assert!(!destination.join("run").exists());
+    }
+}

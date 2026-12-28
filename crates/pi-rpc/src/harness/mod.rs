@@ -3,3 +3,4 @@
 //! bundles. It is here because the app and `gentle-shell-server` both need it.
 
 pub mod binaries;
+pub mod generate;
