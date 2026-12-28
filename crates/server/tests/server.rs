@@ -3136,9 +3136,106 @@ fn an_attached_phone_reads_a_twice_compacted_conversation_back_to_its_start() {
         assert!(refused["error"].is_string());
     }
 
-    // The desktop pages what the agent holds, as before.
-    let desktop = history_attach(&scratch.client(), &session);
-    assert!(desktop.get("historyBefore").is_none());
+    // The desktop reads the same back through its pages.
+    let desktop = scratch.client();
+    let snapshot = history_attach(&desktop, &session);
+    assert!(snapshot.get("historyBefore").is_none());
+    assert_eq!(snapshot["messages"].as_array().unwrap().len(), 2);
+    let generation = snapshot["historyPage"]["generation"].as_str().unwrap();
+    for page in ["2", "99", "-1", "x"] {
+        let command = json!({"type":"get_history_page","cursor":format!("{generation}:{page}")});
+        assert_eq!(
+            history_request(&desktop, &session, command)["success"],
+            false
+        );
+    }
+    let (starts, read) = pages_back(&desktop, &session, &snapshot);
+    assert_eq!(starts, [120, 70, 20, 0]);
+    assert_eq!(texts(&read), told_back(121));
+
+    // A renewal reads on from the same place, and expires the cursors.
+    let renewed = history_request(&desktop, &session, json!({"type":"get_messages"}));
+    assert_ne!(renewed["data"]["historyPage"]["generation"], generation);
+    let (starts, read) = pages_back(&desktop, &session, &renewed["data"]);
+    assert_eq!(starts, [120, 70, 20, 0]);
+    assert_eq!(texts(&read), told_back(121));
+    let old = json!({"type":"get_history_page","cursor":snapshot["historyPage"]["before"]});
+    assert_eq!(history_request(&desktop, &session, old)["success"], false);
+}
+
+/// Every message `newest`, a paged history, reads back to, oldest first, and
+/// where each page starts, newest first. Read forward again, each page is the
+/// same.
+fn pages_back(client: &Connection, session: &str, newest: &Value) -> (Vec<u64>, Vec<Value>) {
+    let part = |data: &Value| json!([data["historyPage"], data["messages"]]);
+    let read = |cursor: &Value| {
+        let command = json!({"type":"get_history_page","cursor":cursor});
+        let page = history_request(client, session, command);
+        assert_eq!(page["success"], true, "{page}");
+        part(&page["data"])
+    };
+    let mut pages = vec![part(newest)];
+    loop {
+        let page = &pages.last().unwrap()[0];
+        assert_eq!(page["before"].is_string(), page["start"] != 0, "{page}");
+        if page["before"].is_null() {
+            break;
+        }
+        pages.push(read(&page["before"]));
+    }
+    let mut starts = Vec::new();
+    let mut messages = Vec::new();
+    let mut end = newest["historyPage"]["total"].as_u64().unwrap();
+    for (at, page) in pages.iter().enumerate() {
+        let held = page[1].as_array().unwrap();
+        let start = page[0]["start"].as_u64().unwrap();
+        assert_eq!(page[0]["total"], newest["historyPage"]["total"]);
+        assert_eq!(start + held.len() as u64, end);
+        match at.checked_sub(1) {
+            Some(newer) => assert_eq!(read(&page[0]["after"]), pages[newer]),
+            None => assert_eq!(page[0]["after"], Value::Null),
+        }
+        messages.splice(0..0, held.iter().cloned());
+        starts.push(start);
+        end = start;
+    }
+    (starts, messages)
+}
+
+fn texts(messages: &[Value]) -> Vec<&str> {
+    messages
+        .iter()
+        .map(|m| m["content"].as_str().or(m["summary"].as_str()).unwrap())
+        .collect()
+}
+
+/// What [`compacted_conversation`] with `count` numbered messages tells from
+/// its start: the last compaction's summary goes before what it kept.
+fn told_back(count: usize) -> Vec<String> {
+    let mut told: Vec<_> = (0..count).map(|n| n.to_string()).collect();
+    told.insert(count - 1, "most".into());
+    told
+}
+
+#[test]
+fn a_desktops_pages_count_no_deleted_message() {
+    let (scratch, client, session, _) = oversized_fixture("earlier-edit");
+    let project = scratch.project().join("project");
+    compacted_conversation(&project, 4, |n| json!(n.to_string()));
+    let file = project.join("conversation.jsonl");
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    for entry in [
+        json!({"type":"context_edit","id":"x1","parentId":"last","targetId":"m0","replacement":null}),
+        json!({"type":"context_edit","id":"x2","parentId":"x1","targetId":"m1","replacement":{"content":"short"}}),
+    ] {
+        text.push_str(&format!("{entry}\n"));
+    }
+    std::fs::write(&file, text).unwrap();
+    let snapshot = history_attach(&client, &session);
+    assert_eq!(snapshot["historyPage"]["total"], 4);
+    let (starts, read) = pages_back(&client, &session, &snapshot);
+    assert_eq!(starts, [2, 0]);
+    assert_eq!(texts(&read), ["short", "2", "most", "3"]);
 }
 
 #[test]
@@ -3152,6 +3249,14 @@ fn a_snapshot_says_nothing_of_earlier_messages_when_there_are_none() {
     let snapshot = attach_for_sweep(&scratch.client(), &session);
     assert!(snapshot.get("historyBefore").is_none(), "not in its file");
     assert_eq!(snapshot["messages"].as_array().unwrap().len(), 2);
+    let desktop = history_attach(&scratch.client(), &session);
+    assert!(desktop.get("historyPage").is_none(), "nor for the desktop");
+    assert!(desktop.get("historyError").is_none());
+    assert_eq!(desktop["messages"], snapshot["messages"]);
+    std::fs::remove_file(project.join("conversation.jsonl")).unwrap();
+    let unread = history_attach(&scratch.client(), &session);
+    assert!(unread.get("historyPage").is_none(), "without its file");
+    assert_eq!(unread["messages"], snapshot["messages"]);
 }
 
 #[test]
@@ -3181,6 +3286,24 @@ fn earlier_messages_over_a_page_are_cut_and_their_images_fetched() {
     let first = earlier_page(&client, &session, &big["historyBefore"]);
     assert_eq!(first["messages"][0]["content"], "0");
     assert_eq!(first["historyBefore"], Value::Null);
+
+    // The desktop reads the one over a page in parts, whole.
+    let desktop = scratch.client();
+    let snapshot = history_attach(&desktop, &session);
+    let (starts, read) = pages_back(&desktop, &session, &snapshot);
+    assert_eq!(starts, [4, 2, 1, 0]);
+    let mut text = String::new();
+    while text.len() < 3_000_000 {
+        let command =
+            json!({"type":"get_history_chunk","ref":read[1]["historyRef"],"offset":text.len()});
+        let part = history_request(&desktop, &session, command);
+        assert_eq!(part["success"], true, "{part}");
+        text.push_str(part["data"]["text"].as_str().unwrap());
+    }
+    assert!(text == "ñ".repeat(1_500_000));
+    let command = json!({"type":"get_image","ref":read[2]["content"][1]["ref"]});
+    let fetched = history_request(&desktop, &session, command);
+    assert_eq!(fetched["data"]["data"], image["data"]);
 }
 
 #[test]
