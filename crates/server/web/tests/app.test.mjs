@@ -7142,6 +7142,23 @@ for (const [how, lose] of [
   });
 }
 
+test('a session that ends while it switches shows nothing loading once the switch is answered', async (t) => {
+  let finish;
+  const env = await slashOf(t, { desktop: (method) => (method === 'list_sessions'
+    ? listing(past('b'))
+    : new Promise((resolve) => { finish = resolve; })) });
+  await env.submit('/resume');
+  byTag(sheetBodyOf(env), 'BUTTON').find((b) => hasClass(b, 'opt')).click();
+  await settle();
+  env.streams().at(-1).fire('ended', { reason: 'the machine stopped' });
+  finish({ ok: true, data: { id: 'b', changed: true } });
+  await settle();
+  await settle(); // and it is drawn
+  assert.doesNotMatch(env.transcript(), /Loading/);
+  assert.match(env.transcript(), /the first talk/, 'what it last had');
+  assert.equal(classed(env.root, 'ended')[0].hidden, false);
+});
+
 // The page's streams, with time in the test's hands.
 function streamsOf(t) {
   t.mock.timers.enable({ apis: ['setTimeout'] });

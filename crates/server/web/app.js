@@ -5296,6 +5296,7 @@ export function conversation(machineId, sessionId) {
     // Only a fresh snapshot shows the conversation the session has now, and
     // nothing is sent to it before it is drawn.
     const replaced = () => {
+      if (c.ended) return; // its stream is closed: no snapshot will come
       c.replaced = 'waiting';
       c.stick = true;
       schedule();
