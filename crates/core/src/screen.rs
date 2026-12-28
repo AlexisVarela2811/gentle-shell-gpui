@@ -485,6 +485,21 @@ pub fn in_front(windows: &[Window], id: u64, point: (f64, f64)) -> Option<&Windo
         .then_some(target)
 }
 
+/// Whether window `id` is its app's first of `windows` (frontmost first) at
+/// `point` (relative to it), so a click there doesn't reach another window
+/// of the app. Other apps' windows are [`in_front`]'s to tell.
+pub fn on_top(windows: &[Window], id: u64, point: (f64, f64)) -> bool {
+    let Some(target) = windows.iter().find(|w| w.id == id) else {
+        return false;
+    };
+    let (x, y) = (target.x + point.0, target.y + point.1);
+    windows
+        .iter()
+        .filter(|w| w.pid == target.pid)
+        .find(|w| (w.x..w.x + w.width).contains(&x) && (w.y..w.y + w.height).contains(&y))
+        .is_some_and(|w| w.id == id)
+}
+
 /// The window `windows` names by app (case-insensitive substring of the
 /// app's name) or pid: the first one listed, which is the frontmost.
 pub fn pick<'a>(windows: &'a [Window], app: Option<&str>, pid: Option<u32>) -> Option<&'a Window> {
@@ -1449,6 +1464,27 @@ mod tests {
         let own = w(4, 10, 0., 0., 400., 400.);
         assert_eq!(in_front(&[own, target.clone()], 1, at), Some(&target));
         assert_eq!(in_front(&[target], 9, at), None);
+    }
+
+    #[test]
+    fn a_window_of_the_same_app_over_the_point_is_on_top_of_it() {
+        let w = |id, pid, x| Window {
+            id,
+            pid,
+            app: String::new(),
+            title: String::new(),
+            x,
+            y: 0.,
+            width: 100.,
+            height: 100.,
+        };
+        let list = [w(2, 10, 50.), w(1, 10, 0.)];
+        assert!(!on_top(&list, 1, (60., 10.)));
+        assert!(on_top(&list, 1, (40., 10.)));
+        assert!(on_top(&list, 2, (10., 10.)));
+        assert!(!on_top(&list, 9, (10., 10.)));
+        // A window manager's border around it, which clicks go through.
+        assert!(on_top(&[w(3, 20, 0.), w(1, 10, 0.)], 1, (40., 10.)));
     }
 
     #[test]

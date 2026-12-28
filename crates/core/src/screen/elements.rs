@@ -130,6 +130,15 @@ pub struct Listed {
 /// takes its first words as its label, so what repeats in every row (a
 /// Delete button) can be told apart.
 pub fn list(nodes: &[Node]) -> (Vec<Listed>, bool) {
+    let mut listed = list_all(nodes);
+    let cut = listed.len() > LISTED;
+    listed.truncate(LISTED);
+    (listed, cut)
+}
+
+/// All of them, for [`Numbering::find`]: a look-alike past the answer's end
+/// counts too.
+pub fn list_all(nodes: &[Node]) -> Vec<Listed> {
     // An icon font's letters (private use) say nothing.
     let icon = |s: &str| s.chars().all(|c| ('\u{e000}'..='\u{f8ff}').contains(&c));
     let mut labels: Vec<&str> = nodes
@@ -165,9 +174,6 @@ pub fn list(nodes: &[Node]) -> (Vec<Listed>, bool) {
         if !node.on_screen || repeated || (labels[n].is_empty() && (!used || role == TEXT)) {
             under.push(parent);
             continue;
-        }
-        if listed.len() == LISTED {
-            return (listed, true);
         }
         let name = Name {
             role: node.role.clone(),
@@ -212,7 +218,7 @@ pub fn list(nodes: &[Node]) -> (Vec<Listed>, bool) {
             mark: mark.finish(),
         });
     }
-    (listed, false)
+    listed
 }
 
 /// Whether so little of a window is listed that its picture says more:
@@ -319,8 +325,8 @@ impl Numbering {
         (numbers, lines.join("\n"))
     }
 
-    /// The element of `now` that `number` named in the last answer, only
-    /// when nothing else could be it.
+    /// The element of `now` ([`list_all`] of a whole reading) that `number`
+    /// named in the last answer, only when nothing else could be it.
     pub fn find<'a>(&self, number: u32, now: &'a [Listed]) -> Option<&'a Listed> {
         let same = self.same(now);
         let at = same.iter().position(
@@ -528,6 +534,17 @@ mod tests {
         assert_eq!((all.len(), cut), (LISTED, false));
         let (some, cut) = list(&nodes(LISTED + 1));
         assert_eq!((some.len(), cut), (LISTED, true));
+    }
+
+    #[test]
+    fn a_look_alike_past_the_answers_end_still_makes_a_number_uncertain() {
+        let mut nodes = vec![node(None, "AXButton", "Go")];
+        let mut numbering = Numbering::new(1);
+        read(&mut numbering, &nodes);
+        nodes.extend((0..LISTED).map(|i| node(None, "AXButton", &i.to_string())));
+        assert!(numbering.find(1, &list_all(&nodes)).is_some());
+        nodes.push(node(None, "AXButton", "Go"));
+        assert!(numbering.find(1, &list_all(&nodes)).is_none());
     }
 
     #[test]

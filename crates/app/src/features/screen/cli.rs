@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use gentle_core::screen::elements::{Listed, Numbering, is_bare, list, outline, shows};
+use gentle_core::screen::elements::{Listed, Numbering, is_bare, list, list_all, outline, shows};
 use gentle_core::screen::{
-    Mode, Op, Step, Still, Until, Wait, Window, error, matches, may_drive, ok, parse_args,
+    Mode, Op, Step, Still, Until, Wait, Window, error, matches, may_drive, ok, on_top, parse_args,
     parse_keys, pick, picture_size, run_steps,
 };
 use image::RgbImage;
@@ -219,8 +219,12 @@ fn place(w: &Window, n: u32) -> Result<Place, Value> {
     let last = numbers(w)
         .ok_or_else(|| stale("this window's elements have no numbers yet: ask `elements` first"))?;
     let reading = elements::read(w).map_err(|e| error("failed", e))?;
-    let (listed, _) = list(&reading.nodes);
-    last.find(n, &listed)
+    if reading.truncated {
+        return Err(stale(&format!(
+            "the window couldn't be read whole, so element {n} can't be told from one like it: try again, or use x and y"
+        )));
+    }
+    last.find(n, &list_all(&reading.nodes))
         .and_then(|el| reading.place(el.node))
         .ok_or_else(|| {
             stale(&format!(
@@ -384,7 +388,17 @@ fn input(launched: &Launched, op: Op) -> Result<Mode, Value> {
         Mode::Background
     } else {
         // The window as it is once in front: bringing it there can move it.
-        let w = &native::focus(w, op.point(w.width, w.height)).map_err(|e| error("failed", e))?;
+        let point = op.point(w.width, w.height);
+        let w = &native::focus(w, point).map_err(|e| error("failed", e))?;
+        // The element is this window's: a click on another one there isn't it.
+        if let (Some(_), Some(point)) = (on, point)
+            && !on_top(&windows()?, w.id, point)
+        {
+            return Err(error(
+                "failed",
+                "another window of the app covers the element; nothing was sent",
+            ));
+        }
         foreground(w, op).map_err(|e| error("failed", e))?;
         Mode::Foreground
     };
