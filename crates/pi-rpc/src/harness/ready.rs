@@ -1,0 +1,311 @@
+//! The one way in to the harness: the active version, made again when the
+//! things it was made with changed. One process at a time, because the app and
+//! `gentle-shell-server` share the folder.
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result};
+
+use super::binaries::{self, Binaries};
+use super::versions;
+
+/// The blocks we replace in gentle-ai's instructions, each with our body.
+const OVERLAY: &[(&str, &str)] = &[];
+
+/// What starts `claude` and `agy` with the harness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Harness {
+    /// For `--append-system-prompt-file`.
+    pub claude_prompt: PathBuf,
+    /// For `--settings`.
+    pub claude_settings: PathBuf,
+    /// For `--mcp-config`.
+    pub claude_mcp: PathBuf,
+    /// For `--plugin-dir`.
+    pub claude_plugin: PathBuf,
+    /// For agy's `--gemini-dir`.
+    pub gemini: PathBuf,
+    /// For agy's `--app-data-dir`, which must be relative to `gemini`. It is
+    /// `antigravity` in the harness folder, outside `versions`, so that the
+    /// conversations outlive the version they started with.
+    pub gemini_app_data: &'static str,
+    /// Why the harness couldn't be brought up to date, when this is the
+    /// version from before. To show to the user.
+    pub update_error: Option<String>,
+}
+
+impl Harness {
+    fn new(out: &Path, update_error: Option<String>) -> Self {
+        let claude = out.join("claude");
+        Self {
+            claude_prompt: claude.join("prompt.md"),
+            claude_settings: claude.join("settings.json"),
+            claude_mcp: claude.join("mcp.json"),
+            claude_plugin: claude.join("plugin"),
+            gemini: out.join("gemini"),
+            gemini_app_data: "../../../../antigravity",
+            update_error,
+        }
+    }
+}
+
+/// The harness in `root` (created when missing), generated first when there is
+/// none or it was made with other things. `cwd` finds the Gentle Shell in use.
+/// Blocks for seconds when it generates, and while another process does.
+pub fn ready(root: &Path, cwd: &Path) -> Result<Harness> {
+    let user = crate::find_program("gentle-ai");
+    ready_with(root, || binaries::find(cwd), user.as_deref(), OVERLAY)
+}
+
+fn ready_with(
+    root: &Path,
+    find: impl FnOnce() -> Result<Binaries>,
+    user: Option<&Path>,
+    overlay: &[(&str, &str)],
+) -> Result<Harness> {
+    let (_held, root) = lock(root)?;
+    // Looked at only now: whoever had the lock may have just made it.
+    let made =
+        find().and_then(
+            |binaries| match versions::current(&root, &binaries, user, overlay) {
+                Some(out) => Ok(out),
+                None => versions::update(&root, &binaries, user, overlay),
+            },
+        );
+    match made {
+        Ok(out) => Ok(Harness::new(&out, None)),
+        Err(error) => match versions::active(&root) {
+            Ok(Some(out)) => Ok(Harness::new(&out, Some(format!("{error:#}")))),
+            _ => Err(error),
+        },
+    }
+}
+
+/// Goes back to the version before the active one, which then stays until
+/// something it is made with changes. Doing it again undoes it.
+pub fn restore_previous(root: &Path) -> Result<Harness> {
+    let (_held, root) = lock(root)?;
+    Ok(Harness::new(&versions::restore_previous(&root)?, None))
+}
+
+/// Waits for the harness folder to be this caller's alone, until the file is
+/// dropped. The system also lets go of it when the process dies.
+fn lock(root: &Path) -> Result<(File, PathBuf)> {
+    std::fs::create_dir_all(root).with_context(|| format!("Couldn't create {}", root.display()))?;
+    let root =
+        dunce::canonicalize(root).with_context(|| format!("Couldn't open {}", root.display()))?;
+    let path = root.join("lock");
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.lock().map(|()| file))
+        .with_context(|| format!("Couldn't lock {}", path.display()))?;
+    Ok((file, root))
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use super::super::fixture::{StandIn, at, read, write};
+    use super::*;
+
+    #[cfg(unix)]
+    fn ready(stand_in: &StandIn) -> Result<Harness> {
+        ready_with(&stand_in.root, || Ok(stand_in.binaries.clone()), None, &[])
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn it_is_generated_again_only_when_something_it_is_made_with_changes() {
+        let mut stand_in = StandIn::new();
+        let mut user = None;
+        let mut overlay: &[(&str, &str)] = &[];
+        type Change = fn(&mut StandIn, &mut Option<&Path>, &mut &[(&str, &str)]);
+        let changes: [(&str, Change); 10] = [
+            ("nothing generated yet", |_, _, _| {}),
+            ("gentle-ai's version", |s, _, _| {
+                s.binaries.gentle_ai.version = "5.4.0".into();
+            }),
+            ("gentle-ai's binary", |s, _, _| {
+                s.binaries.gentle_ai.sha256 = "b2".into();
+            }),
+            ("Engram", |s, _, _| {
+                s.binaries.engram = Some("/my/engram".into());
+            }),
+            ("the hooks' gentle-ai", |_, user, _| {
+                *user = Some(Path::new("/my/gentle-ai"));
+            }),
+            ("the overlay", |_, _, o| *o = &[("persona", "Ours.")]),
+            ("the overlay's body", |_, _, o| *o = &[("persona", "New.")]),
+            ("the app's version", |s, _, _| {
+                edit_record(s, |record| {
+                    let ours = env!("CARGO_PKG_VERSION");
+                    assert!(record.contains(ours), "{record}");
+                    Some(record.replace(ours, "0.0.1"))
+                });
+            }),
+            ("a damaged record", |s, _, _| {
+                edit_record(s, |_| Some("{".into()));
+            }),
+            ("a missing record", |s, _, _| edit_record(s, |_| None)),
+        ];
+        for (n, (what, change)) in changes.into_iter().enumerate() {
+            change(&mut stand_in, &mut user, &mut overlay);
+            let find = || Ok(stand_in.binaries.clone());
+            let made = ready_with(&stand_in.root, find, user, overlay).unwrap();
+            assert_eq!(stand_in.runs(), n + 1, "{what}");
+            let again = ready_with(&stand_in.root, find, user, overlay).unwrap();
+            assert_eq!(stand_in.runs(), n + 1, "{what}, asked again");
+            assert_eq!(made, again, "{what}");
+            assert_eq!(made.update_error, None, "{what}");
+        }
+    }
+
+    /// Changes, or removes, what the active version says it was made with.
+    #[cfg(unix)]
+    fn edit_record(stand_in: &StandIn, edit: fn(String) -> Option<String>) {
+        let id = read(&stand_in.root, "active");
+        let path = at(&stand_in.root, &format!("versions/{id}/made-with.json"));
+        match edit(std::fs::read_to_string(&path).unwrap()) {
+            Some(record) => std::fs::write(path, record).unwrap(),
+            None => std::fs::remove_file(path).unwrap(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_that_start_together_generate_once() {
+        let stand_in = StandIn::new();
+        let start = std::sync::Barrier::new(2);
+        let run = || {
+            start.wait();
+            ready(&stand_in).unwrap()
+        };
+        let (one, other) = std::thread::scope(|scope| {
+            let other = scope.spawn(run);
+            (run(), other.join().unwrap())
+        });
+        assert_eq!(one, other);
+        assert_eq!(stand_in.runs(), 1);
+        assert_eq!(stand_in.versions().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_waits_for_its_turn() {
+        let stand_in = StandIn::new();
+        stand_in.update(&[]).unwrap();
+        stand_in.update(&[]).unwrap();
+        let active = read(&stand_in.root, "active");
+        let (held, _) = lock(&stand_in.root).unwrap();
+        std::thread::scope(|scope| {
+            let restore = scope.spawn(|| restore_previous(&stand_in.root));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let meanwhile = read(&stand_in.root, "active");
+            drop(held);
+            restore.join().unwrap().unwrap();
+            assert_eq!(meanwhile, active);
+        });
+        assert_ne!(read(&stand_in.root, "active"), active);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_gives_the_active_version_and_says_why() {
+        let mut stand_in = StandIn::new();
+        let gone = || anyhow::bail!("Reinstall Gentle Shell.");
+        let error = ready_with(&stand_in.root, gone, None, &[]).unwrap_err();
+        assert_eq!(error.to_string(), "Reinstall Gentle Shell.");
+
+        let first = ready(&stand_in).unwrap();
+        let kept = |error: &str| Harness {
+            update_error: Some(error.into()),
+            ..first.clone()
+        };
+        assert_eq!(
+            ready_with(&stand_in.root, gone, None, &[]).unwrap(),
+            kept("Reinstall Gentle Shell.")
+        );
+        stand_in.binaries.engram = None;
+        assert_eq!(
+            ready(&stand_in).unwrap(),
+            kept("The harness needs Engram, and none was found. Install Engram and try again.")
+        );
+        assert_eq!(stand_in.versions().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restored_version_stays_until_something_else_changes() {
+        let mut stand_in = StandIn::new();
+        let first = ready(&stand_in).unwrap();
+        stand_in.binaries.gentle_ai.version = "5.4.0".into();
+        let second = ready(&stand_in).unwrap();
+
+        assert_eq!(restore_previous(&stand_in.root).unwrap(), first);
+        assert_eq!(ready(&stand_in).unwrap(), first);
+        // Undone, it is the newer one that stays.
+        assert_eq!(restore_previous(&stand_in.root).unwrap(), second);
+        assert_eq!(ready(&stand_in).unwrap(), second);
+        assert_eq!(stand_in.runs(), 2);
+
+        restore_previous(&stand_in.root).unwrap();
+        stand_in.binaries.gentle_ai.version = "5.5.0".into();
+        let third = ready(&stand_in).unwrap();
+        assert!(third != first && third != second);
+        assert_eq!(stand_in.runs(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agys_state_is_outside_the_versions_and_outlives_them() {
+        let mut stand_in = StandIn::new();
+        write(&stand_in.root, "antigravity/conversation", "Hello.");
+        for version in ["5.1.0", "5.4.0", "5.5.0"] {
+            stand_in.binaries.gentle_ai.version = version.into();
+            let harness = ready(&stand_in).unwrap();
+            for path in [
+                &harness.claude_prompt,
+                &harness.claude_settings,
+                &harness.claude_mcp,
+                &harness.claude_plugin,
+                &harness.gemini,
+            ] {
+                assert!(path.exists(), "{}", path.display());
+            }
+            assert!(!Path::new(harness.gemini_app_data).is_absolute());
+            let state = harness.gemini.join(harness.gemini_app_data);
+            assert_eq!(
+                dunce::canonicalize(state).unwrap(),
+                stand_in.root.join("antigravity")
+            );
+        }
+        // The first one was removed, the state wasn't.
+        assert_eq!(stand_in.versions().len(), 2);
+        assert_eq!(read(&stand_in.root, "antigravity/conversation"), "Hello.");
+    }
+
+    /// Makes the harness in `GENTLE_TEST_HARNESS_ROOT`, an empty folder, with
+    /// this computer's Gentle Shell (`GENTLE_SHELL_BIN` picks another one) and
+    /// leaves it there to look at and to start the clients with.
+    #[test]
+    #[ignore = "runs the real gentle-ai"]
+    fn live_ready() {
+        let root = PathBuf::from(std::env::var_os("GENTLE_TEST_HARNESS_ROOT").unwrap());
+        let ready = || {
+            let start = std::time::Instant::now();
+            let harness = super::ready(&root, &std::env::temp_dir()).unwrap();
+            println!("{:?} {harness:#?}", start.elapsed());
+            harness
+        };
+        let first = ready();
+        assert_eq!(first.update_error, None);
+        assert_eq!(ready(), first);
+        // gentle-ai didn't run again: each run makes a version.
+        let versions = std::fs::read_dir(root.join("versions")).unwrap();
+        assert_eq!(versions.count(), 1);
+    }
+}

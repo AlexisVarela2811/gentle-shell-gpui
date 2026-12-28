@@ -13,6 +13,8 @@ use crate::LaunchSpec;
 pub struct GentleAi {
     pub path: PathBuf,
     pub version: String,
+    /// Its SHA-256, in hexadecimal.
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,7 +78,11 @@ pub fn gentle_ai(package: &Path, windows: bool) -> Result<GentleAi> {
             path.display()
         );
     }
-    Ok(GentleAi { path, version })
+    Ok(GentleAi {
+        path,
+        version,
+        sha256: actual,
+    })
 }
 
 /// The user's own Engram, else the one Gentle Shell bundles.
@@ -215,6 +221,7 @@ mod tests {
                 GentleAi {
                     path: package.join(".gentle-ai").join("v5.1.0").join(exe),
                     version: "5.1.0".into(),
+                    sha256: ABC.into(),
                 }
             );
         }

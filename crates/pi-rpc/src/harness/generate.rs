@@ -149,6 +149,7 @@ mod tests {
                 gentle_ai: GentleAi {
                     path,
                     version: "5.1.0".into(),
+                    sha256: "a1".into(),
                 },
                 base,
             }

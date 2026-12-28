@@ -1,13 +1,15 @@
 //! Makes new versions of the harness and switches between them.
 //!
 //! The harness folder holds `versions/<id>/{base,out}` and two files with the
-//! id of a version: `active` and `previous`. Callers must not run two updates
-//! or restores of the same folder at once.
+//! id of a version: `active` and `previous`. Each version says what it was made
+//! with in `made-with.json`. Only `ready.rs` calls this, holding the folder's
+//! lock.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use serde_json::json;
 
 use super::binaries::Binaries;
 use super::{build, generate};
@@ -15,20 +17,19 @@ use crate::remote::write_private;
 
 const ACTIVE: &str = "active";
 const PREVIOUS: &str = "previous";
+/// Beside `out`, so the clients never see it.
+const MADE_WITH: &str = "made-with.json";
 
 /// Makes a version with `binaries` and `overlay` (block names and the bodies
 /// that replace them), activates it and returns its `out`. A failure removes
 /// it and leaves the active one as it was. Blocks until gentle-ai ends.
-pub fn update(root: &Path, binaries: &Binaries, overlay: &[(&str, &str)]) -> Result<PathBuf> {
-    update_with(root, binaries, crate::find_program("gentle-ai"), overlay)
-}
-
+///
 /// The hooks run `user`, the user's own gentle-ai, when there is one: a
 /// review is refused when another version than the terminal's runs it.
-fn update_with(
+pub fn update(
     root: &Path,
     binaries: &Binaries,
-    user: Option<PathBuf>,
+    user: Option<&Path>,
     overlay: &[(&str, &str)],
 ) -> Result<PathBuf> {
     let versions = root.join("versions");
@@ -45,13 +46,15 @@ fn update_with(
         .with_context(|| format!("Couldn't create {}", folder.display()))?;
 
     let (base, out) = (folder.join("base"), folder.join("out"));
-    let hooks = user.as_deref().unwrap_or(&binaries.gentle_ai.path);
+    let hooks = hooks(binaries, user);
     let make = || {
         std::fs::create_dir(&base)
             .with_context(|| format!("Couldn't create {}", base.display()))?;
         generate::base(&binaries.gentle_ai, binaries.engram.as_deref(), &base)?;
         build::build(&base, &out, hooks, overlay)?;
         build::validate(&base, &out)?;
+        let record = made_with(binaries, user, overlay);
+        save(&folder, MADE_WITH, record.as_bytes())?;
         activate(root, &id)
     };
     make().map_err(|error| match std::fs::remove_dir_all(&folder) {
@@ -62,6 +65,40 @@ fn update_with(
     Ok(out)
 }
 
+/// The gentle-ai the hooks run.
+fn hooks<'a>(binaries: &'a Binaries, user: Option<&'a Path>) -> &'a Path {
+    user.unwrap_or(&binaries.gentle_ai.path)
+}
+
+/// Everything a version depends on, as its record says it. Our own rules to
+/// build it change with this crate's version.
+fn made_with(binaries: &Binaries, user: Option<&Path>, overlay: &[(&str, &str)]) -> String {
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    let record = json!({
+        "app": env!("CARGO_PKG_VERSION"),
+        "gentleAi": binaries.gentle_ai.version,
+        "gentleAiSha256": binaries.gentle_ai.sha256,
+        "engram": binaries.engram.as_deref().map(text),
+        "hooksGentleAi": text(hooks(binaries, user)),
+        "overlay": overlay,
+    });
+    format!("{record:#}\n")
+}
+
+/// The `out` of the active version when its record says these same things.
+/// A record that is missing or can't be read doesn't.
+pub fn current(
+    root: &Path,
+    binaries: &Binaries,
+    user: Option<&Path>,
+    overlay: &[(&str, &str)],
+) -> Option<PathBuf> {
+    let id = pointer(root, ACTIVE).ok()??;
+    let record = std::fs::read_to_string(root.join("versions").join(&id).join(MADE_WITH)).ok()?;
+    let same = record == made_with(binaries, user, overlay);
+    same.then(|| out(root, &id).ok()).flatten()
+}
+
 /// The `out` of the active version, or `None` when there is none yet.
 pub fn active(root: &Path) -> Result<Option<PathBuf>> {
     pointer(root, ACTIVE)?.map(|id| out(root, &id)).transpose()
@@ -69,10 +106,19 @@ pub fn active(root: &Path) -> Result<Option<PathBuf>> {
 
 /// Makes the previous version the active one, and the other way round.
 /// Returns its `out`.
+///
+/// It takes the record of the version it replaces: the user chose it for those
+/// same things, so it stays until one of them changes.
 pub fn restore_previous(root: &Path) -> Result<PathBuf> {
     let id =
         pointer(root, PREVIOUS)?.context("There is no previous harness version to restore.")?;
     let out = out(root, &id)?;
+    let versions = root.join("versions");
+    if let Ok(Some(replaced)) = pointer(root, ACTIVE)
+        && let Ok(record) = std::fs::read(versions.join(replaced).join(MADE_WITH))
+    {
+        save(&versions.join(&id), MADE_WITH, &record)?;
+    }
     activate(root, &id)?;
     Ok(out)
 }
@@ -83,9 +129,9 @@ fn activate(root: &Path, id: &str) -> Result<()> {
     let before = std::fs::read(root.join(PREVIOUS)).ok();
     // A damaged pointer names nothing to go back to.
     if let Ok(Some(replaced)) = pointer(root, ACTIVE) {
-        point(root, PREVIOUS, replaced.as_bytes())?;
+        save(root, PREVIOUS, replaced.as_bytes())?;
     }
-    point(root, ACTIVE, id.as_bytes()).inspect_err(|_| {
+    save(root, ACTIVE, id.as_bytes()).inspect_err(|_| {
         let _ = match before {
             Some(before) => write_private(root, PREVIOUS, &before),
             None => std::fs::remove_file(root.join(PREVIOUS)),
@@ -93,9 +139,10 @@ fn activate(root: &Path, id: &str) -> Result<()> {
     })
 }
 
-fn point(root: &Path, name: &str, id: &[u8]) -> Result<()> {
-    write_private(root, name, id)
-        .with_context(|| format!("Couldn't write {}", root.join(name).display()))
+/// Writes a small file whole, or leaves the one there was.
+fn save(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    write_private(dir, name, bytes)
+        .with_context(|| format!("Couldn't write {}", dir.join(name).display()))
 }
 
 /// The id in a pointer file, or `None` when there is no such file.
@@ -146,58 +193,10 @@ fn remove_old(root: &Path, versions: &Path, active: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::super::fixture::StandIn;
     use super::super::fixture::{TempDir, at, read, write};
     use super::*;
-
-    /// The harness folder, and a stand-in for gentle-ai that copies the
-    /// fixture beside it into its home.
-    #[cfg(unix)]
-    struct StandIn {
-        dir: TempDir,
-        root: PathBuf,
-        binaries: Binaries,
-    }
-
-    #[cfg(unix)]
-    impl StandIn {
-        fn new() -> Self {
-            use std::os::unix::fs::PermissionsExt as _;
-            let dir = TempDir::new();
-            super::super::fixture::base_5_1_0(&dir.0.join("fixture"));
-            let path = dir.0.join("gentle-ai");
-            std::fs::write(
-                &path,
-                "#!/bin/sh\ncp -R \"$(dirname \"$0\")/fixture/.\" \"$HOME\"\n",
-            )
-            .unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            Self {
-                root: dir.0.join("harness"),
-                binaries: Binaries {
-                    gentle_ai: super::super::binaries::GentleAi {
-                        path,
-                        version: "5.1.0".into(),
-                    },
-                    engram: Some("/opt/engram".into()),
-                },
-                dir,
-            }
-        }
-
-        fn update(&self, overlay: &[(&str, &str)]) -> Result<PathBuf> {
-            update_with(&self.root, &self.binaries, None, overlay)
-        }
-
-        /// The ids in `versions`, oldest first.
-        fn versions(&self) -> Vec<String> {
-            let mut names: Vec<_> = std::fs::read_dir(self.root.join("versions"))
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-                .collect();
-            names.sort();
-            names
-        }
-    }
 
     #[cfg(unix)]
     #[test]
@@ -229,9 +228,9 @@ mod tests {
         let bundled = stand_in.binaries.gentle_ai.path.clone();
         for (user, expected) in [
             (None, bundled),
-            (Some("/my/gentle-ai".into()), "/my/gentle-ai".into()),
+            (Some(Path::new("/my/gentle-ai")), "/my/gentle-ai".into()),
         ] {
-            let out = update_with(&stand_in.root, &stand_in.binaries, user, &[]).unwrap();
+            let out = update(&stand_in.root, &stand_in.binaries, user, &[]).unwrap();
             let settings = read(&out, "claude/settings.json");
             assert!(
                 settings.contains(&format!("'{}' review", expected.display())),
@@ -349,18 +348,5 @@ mod tests {
         assert!(error.contains("previous"), "{error}");
         assert_eq!(active(&stand_in.root).unwrap(), Some(out));
         assert_eq!(stand_in.versions(), versions);
-    }
-
-    /// Updates the harness in `GENTLE_TEST_HARNESS_ROOT` with this computer's
-    /// Gentle Shell (`GENTLE_SHELL_BIN` picks another one) and leaves it there
-    /// to look at and to start the clients with.
-    #[test]
-    #[ignore = "runs the real gentle-ai"]
-    fn live_update() {
-        let root = PathBuf::from(std::env::var_os("GENTLE_TEST_HARNESS_ROOT").unwrap());
-        let found = super::super::binaries::find(&std::env::temp_dir()).unwrap();
-        let out = update(&root, &found, &[]).unwrap();
-        assert_eq!(active(&root).unwrap(), Some(out.clone()));
-        println!("OUT={}", out.display());
     }
 }

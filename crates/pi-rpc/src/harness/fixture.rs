@@ -146,3 +146,60 @@ pub fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>, std::fs::Permissions)> {
     files.sort_by(|a, b| a.0.cmp(&b.0));
     files
 }
+
+/// The harness folder, and a stand-in for gentle-ai that copies the
+/// fixture beside it into its home, slowly enough to overlap another run.
+#[cfg(unix)]
+pub struct StandIn {
+    pub dir: TempDir,
+    pub root: PathBuf,
+    pub binaries: super::binaries::Binaries,
+}
+
+#[cfg(unix)]
+impl StandIn {
+    pub fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new();
+        base_5_1_0(&dir.0.join("fixture"));
+        let path = dir.0.join("gentle-ai");
+        std::fs::write(
+            &path,
+            "#!/bin/sh\nhere=$(dirname \"$0\")\necho run >>\"$here/runs\"\nsleep 0.2\n\
+             cp -R \"$here/fixture/.\" \"$HOME\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Self {
+            root: dir.0.join("harness"),
+            binaries: super::binaries::Binaries {
+                gentle_ai: super::binaries::GentleAi {
+                    path,
+                    version: "5.1.0".into(),
+                    sha256: "a1".into(),
+                },
+                engram: Some("/opt/engram".into()),
+            },
+            dir,
+        }
+    }
+
+    pub fn update(&self, overlay: &[(&str, &str)]) -> anyhow::Result<PathBuf> {
+        super::versions::update(&self.root, &self.binaries, None, overlay)
+    }
+
+    /// How many times gentle-ai ran.
+    pub fn runs(&self) -> usize {
+        std::fs::read_to_string(self.dir.0.join("runs")).map_or(0, |runs| runs.lines().count())
+    }
+
+    /// The ids in `versions`, oldest first.
+    pub fn versions(&self) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(self.root.join("versions"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+}

@@ -21,6 +21,7 @@ flowchart TD
     Features --> Rpc["pi-rpc: process and JSONL protocol"]
     Features --> Platform["Platform: Git, terminal, files, browser and updates"]
     Features --> Shared["Shared UI, themes and assets"]
+    Rpc --> Core
     Rpc --> Backend["Gentle Shell"]
     Server["server: headless sessions"] --> Rpc
     Platform --> OS["Operating system"]
@@ -30,7 +31,7 @@ flowchart TD
 | --- | --- |
 | `crates/app` | Binary, composition, feature state, GPUI views, and the effects (files, processes, sound) of the logic that lives in `core`. |
 | `crates/core` (`gentle-core`) | Pure logic with no GPUI or IO: transcript and subagent activity models, tool summaries, permission mode, jobs and ODD phase, `/` command routing, `notifications.json` policy, usage and statistics models, the profile and model routing model, `list_nav` (keyboard selection in lists and popovers) and `vim_keys` (the opt-in vim-style navigation setting). |
-| `crates/pi-rpc` | Backend resolution and launch, JSONL transport, authentication and protocol types, and the remote relay's transport and messages (TLS between paired machines, plain over a local socket or SSH). |
+| `crates/pi-rpc` | Backend resolution and launch, JSONL transport, authentication and protocol types, and the remote relay's transport and messages (TLS between paired machines, plain over a local socket or SSH). `harness/`: the contained Gentle AI harness for `claude` and `agy`, generated with Gentle Shell's own gentle-ai (`harness::ready`; nothing calls it yet). Depends on `gentle-core` (the harness's block rules). |
 | `crates/server` (`gentle-shell-server`) | The headless server: agent sessions that keep running with no window or client, served over the relay on an owner-only local socket and reached from other machines with `ssh HOST gentle-shell-server stdio`, over Tailscale, or by devices paired with its pairing host (`pairing.rs`, set from this machine's app; it keeps listening after the app quits). Its own binary because the app links GPUI, which a machine without a desktop can't run. Depends on `pi-rpc` and `gentle-core` (pure theme resolution for the phone client). |
 | `packaging` | Packaging and distribution integration per operating system. |
 
@@ -305,7 +306,7 @@ Effects must not hide state changes. Results return to the feature so it decides
 
 ## Dependency rules
 
-1. `pi-rpc` **does not depend** on `app` or GPUI.
+1. `pi-rpc` may depend on `core`; it **does not depend** on `app` or GPUI.
 2. `app` may depend on `pi-rpc` and `core`; the reverse direction is forbidden.
 3. `core` **does not depend** on anything in the project (`app`, `pi-rpc`), nor on GPUI, the filesystem, processes, the clock or system APIs.
 4. A feature consumes another through its public API; it does not access its private modules.
