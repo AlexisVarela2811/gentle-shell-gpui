@@ -1249,7 +1249,7 @@ impl FileView {
         let has_mode = !toggle_labels.is_empty();
         // Include conservative room for xsmall buttons and their gaps.
         // The compact mode menu and diff wrapping control remain usable.
-        let action_count = 2
+        let action_count = 3
             + usize::from(edit.is_some())
             + usize::from(has_mode)
             + usize::from(diff_mode.is_some());
@@ -1502,8 +1502,9 @@ impl FileView {
                         .on_click(cx.listener(|this, _, window, cx| this.save(&Save, window, cx))),
                 )
             })
-            // Another machine's file isn't one here to open.
+            // Another machine's file isn't one here to open or show.
             .when(self.machine_folder().is_none(), |d| {
+                let folder_path = path.clone();
                 d.child(
                     ActionButton::new("file-view-reveal")
                         .ghost()
@@ -1511,6 +1512,14 @@ impl FileView {
                         .icon(Icon::new(IconName::ExternalLink))
                         .tooltip(language::text(cx, "files.viewer.open_default"))
                         .on_click(cx.listener(move |_, _, _, cx| cx.open_with_system(&path))),
+                )
+                .child(
+                    ActionButton::new("file-view-reveal-folder")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::FolderOpen))
+                        .tooltip(language::text(cx, super::tree::reveal_key()))
+                        .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&folder_path))),
                 )
             })
             .child({
