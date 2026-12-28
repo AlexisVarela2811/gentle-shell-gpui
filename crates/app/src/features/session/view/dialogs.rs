@@ -140,7 +140,7 @@ impl SessionView {
                     .justify_center()
                     .rounded_lg()
                     .bg(ui::accent().opacity(0.12))
-                    .child(Icon::new(icon).small().text_color(ui::accent_icon())),
+                    .child(Icon::new(icon).small().text_color(ui::accent_icon_tinted())),
             )
             .child(
                 div()

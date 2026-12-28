@@ -291,7 +291,6 @@ impl RenderOnce for ActionButton {
         // The caller's styles win over the look below, as the kit's do.
         let caller = std::mem::take(self.base.style());
         let accent = ui::accent();
-        let accent_icon = ui::accent_icon();
         let accent_active = ui::petal_active();
         let on_accent = themes::palette(|p| p.on_accent);
         let danger = ui::danger();
@@ -301,6 +300,12 @@ impl RenderOnce for ActionButton {
         let icon_only = self.label.is_none() && !self.caret;
         let interactive = !self.disabled && !self.loading;
         let selected = self.is_selected() || self.is_open();
+        // A selected or open button is washed with the accent.
+        let accent_icon = if selected {
+            ui::accent_icon_tinted()
+        } else {
+            ui::accent_icon()
+        };
         let icon_color = match self.variant {
             _ if filled => on_accent,
             _ if selected => accent_icon,

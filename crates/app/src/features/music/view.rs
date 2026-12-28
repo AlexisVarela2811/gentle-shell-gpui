@@ -71,7 +71,7 @@ impl Music {
                     .justify_center()
                     .rounded(rems(ui::ISLAND_ROW / 16.))
                     .bg(ui::petal().opacity(0.14))
-                    .text_color(ui::accent_icon())
+                    .text_color(ui::accent_icon_tinted())
                     .child(Icon::new(IconName::Music).small()),
             )
             .child(

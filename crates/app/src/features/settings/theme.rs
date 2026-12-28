@@ -1770,7 +1770,7 @@ fn theme_card(
                     d.child(
                         Icon::new(IconName::Check)
                             .xsmall()
-                            .text_color(ui::accent_icon()),
+                            .text_color(ui::accent_icon_tinted()),
                     )
                 })
                 .when(shareable, |d| d.child(share_button(index, cx))),

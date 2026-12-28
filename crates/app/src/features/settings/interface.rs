@@ -499,7 +499,7 @@ fn preset_card(
                     d.child(
                         Icon::new(IconName::Check)
                             .xsmall()
-                            .text_color(ui::accent_icon()),
+                            .text_color(ui::accent_icon_tinted()),
                     )
                 }),
         )

@@ -197,7 +197,7 @@ pub(crate) fn voice_confirm_card(dress: Dress, on_answer: Answer, cx: &App) -> A
                         .child(
                             Icon::new(IconName::Download)
                                 .small()
-                                .text_color(ui::accent_icon()),
+                                .text_color(ui::accent_icon_tinted()),
                         ),
                 )
                 .child(

@@ -108,7 +108,7 @@ impl OnboardingView {
         let icon = if mine {
             Spinner::new()
                 .small()
-                .color(ui::accent_icon())
+                .color(ui::accent_icon_tinted())
                 .into_any_element()
         } else {
             Icon::new(match tone {

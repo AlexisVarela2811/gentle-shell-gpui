@@ -1196,7 +1196,7 @@ impl SessionView {
                                 .child(
                                     Icon::new(IconName::KeyRound)
                                         .small()
-                                        .text_color(ui::accent_icon()),
+                                        .text_color(ui::accent_icon_tinted()),
                                 ),
                         )
                         .child(

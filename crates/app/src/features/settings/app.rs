@@ -95,7 +95,7 @@ pub(super) fn app_section(cx: &App) -> Div {
                         .child(
                             Icon::new(IconName::ArrowUp)
                                 .small()
-                                .text_color(ui::accent_icon()),
+                                .text_color(ui::accent_icon_tinted()),
                         )
                         .child(
                             div()
@@ -179,7 +179,7 @@ pub(super) fn app_section(cx: &App) -> Div {
                     h_flex()
                         .gap_2()
                         .text_xs()
-                        .child(Spinner::new().xsmall().color(ui::accent_icon()))
+                        .child(Spinner::new().xsmall().color(ui::accent_icon_tinted()))
                         .child(div().flex_1().text_color(ui::fg()).child(format!(
                             "{} Gentle Shell {}…",
                             language::text(cx, "settings.updates.app.downloading"),

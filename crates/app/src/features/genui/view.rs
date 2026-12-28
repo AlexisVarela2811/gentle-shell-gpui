@@ -847,7 +847,7 @@ impl DiagramView {
                         .rounded(px(5. * s))
                         .cursor_pointer()
                         .text_color(if found {
-                            ui::accent_icon()
+                            ui::accent_icon_card()
                         } else {
                             ui::faint()
                         })
