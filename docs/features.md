@@ -549,6 +549,14 @@ Never for short answers, small edits or when you want text only; an open surface
 
 ## Agents and control
 
+### Agents of other providers — Your Claude and Antigravity as roles of Gentle Shell
+
+In a Gentle Shell tab, a role of your profile can run in your own Claude (`claude-code/ID`) or Antigravity (`antigravity/ID`), whatever model the orchestrator has. The orchestrator gets `run_agent`, `wait_agent` and `cancel_agent` for it, and one that it gives to Gentle Shell's own `subagent_run` is sent there instead. They use your programs and sign-ins, in the folder of the tab and with its permission mode, and what needs your approval is asked in the tab. Only one agent that writes works in a folder at a time, those of your other tabs included.
+
+You see them beside Gentle Shell's own subagents, with **Stop**, in the tab, the Command center and the phone. To choose them, open a role in Profiles: each has **Type a model id…**, and the app lists the models of any Claude or Antigravity tab you have open. The orchestrator, **All agents** and the Review roles aren't offered them: the first is the tab's own agent, and Gentle Shell runs its reviews itself, with its own models. Not in WSL, a container or a virtual machine. If they can't start, the tab works as before and the tool says why.
+
+---
+
 ### Agents (⌘⇧A) — Every helper, live
 
 Gentle Agents helpers: status, last step and the thread (Activity tab). With Gentle Shell 4.8+ the list comes from its Desktop channel (`list_subagents` and live `agents_update`), with each helper's model, tokens and cost (an in-flight helper's cost reads "unavailable" until known), and **Stop** cancels it host-side (`cancel_subagent`); the thread, prompt and live progress still come from Shell's `gentle-agents` activity widget, joined by task id. In the Command center, a session's context lists its subagents; choose one to see what it does, and **Open Agents** there opens this window on it.

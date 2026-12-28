@@ -6025,7 +6025,7 @@ const refusedWith = (code, message = code) => answer({ ok: false, error: { code,
 const lostAnswer = () => answer({ error: 'the session did not answer the request' }, 502);
 const saves = (asked) => asked.filter(([method, params]) => method === 'save_profile' && params.draft.config).map(([, params]) => params);
 const asksOf = (asked, wanted) => asked.filter(([method]) => method === wanted).map(([, params]) => params);
-async function profilesPage(t, { profiles, active = 'work', workflow, binding = { kind: 'explicit', profile: 'fable', origin: 'session' }, on = {}, sessions = 1, models = () => answer({ success: true, data: { models: profileModels } }) } = {}) {
+async function profilesPage(t, { profiles, active = 'work', workflow, binding = { kind: 'explicit', profile: 'fable', origin: 'session' }, on = {}, sessions = 1, commands = [], models = () => answer({ success: true, data: { models: profileModels } }) } = {}) {
   const shell = { active, workflow, binding, profiles: profiles ?? {
     work: { orchestrator: { model: OPUS, thinking: 'high' }, 'gentle-ai-worker': { model: OPUS, thinking: 'high', later: { kept: 1 } }, 'jd-fix-agent': { model: SOL, thinking: 'low' }, elsewhere: { model: 'x/y' } },
     fable: { orchestrator: { model: ASTRA, thinking: 'high', tier: 'fast' } },
@@ -6034,6 +6034,7 @@ async function profilesPage(t, { profiles, active = 'work', workflow, binding = 
   const env = page(t, [studio(Array.from({ length: sessions }, (_, i) => ({ id: `s${i + 1}`, state: 'idle', title: 'Work', cwd: '/work/x' })))], async (path, request) => {
     if (path === 'api/command') {
       const { command } = JSON.parse(request.body);
+      if (command.type === 'get_commands') return answer({ success: true, data: { commands: commands.map((name) => ({ name })) } });
       return command.type === 'get_available_models' ? models() : answer({ success: true, data: {} });
     }
     if (path !== 'api/desktop') return answer({ ok: true, data: {} });
@@ -6189,6 +6190,45 @@ test('a job sets all its agents, and one of them on its own; effort and inherit 
   await phone.tap('Save 2 changes');
   const [{ draft }] = saves(phone.asked);
   assert.deepEqual([draft.config['gentle-ai-worker'].thinking, draft.config['jd-fix-agent']], ['medium', { model: SOL }]);
+});
+
+test('a role goes to the user’s Claude or Antigravity by its model’s id, where the session can run them', async (t) => {
+  const phone = await profilesPage(t, { commands: ['gentle-run-agents:stop'] });
+  const fields = () => byTag(phone.body(), 'INPUT').filter((input) => input.getAttribute('type') === 'text');
+  const write = async (at, id) => {
+    fields()[at].value = id;
+    await byTag(phone.body(), 'FORM')[at].fire('submit');
+    await settle();
+  };
+  await phone.open('work', 'Orchestrator');
+  assert.equal(fields().length, 0, 'the orchestrator is the session’s own agent');
+  await phone.tap('Back to work');
+  await phone.tap('All agents');
+  assert.equal(fields().length, 0, 'nor with it');
+  await phone.tap('Back to work');
+  await phone.tap('Explore');
+  assert.deepEqual(fields().map((input) => input.getAttribute('aria-label')), ['Claude Code: model id', 'Antigravity: model id']);
+  await write(0, 'not one');
+  assert.match(textOf(phone.body()), /letters, numbers/);
+  await write(0, 'claude-code/opus');
+  await write(1, ' gemini-3-pro ');
+  await phone.tap('Back to work');
+  assert.match(phone.says('Explore'), /gemini-3-pro/);
+  await phone.tap('Review2 agents');
+  assert.equal(fields().length, 0, 'Gentle Shell runs its reviews itself');
+  await phone.tap('Back to work');
+  await phone.tap('Save 1 change');
+  assert.deepEqual(saves(phone.asked)[0].draft.config['gentle-ai-explore'], { model: 'antigravity/gemini-3-pro' });
+  // The orchestrator isn't offered what another role has.
+  await phone.tap('Orchestrator');
+  assert.doesNotMatch(textOf(phone.body()), /gemini-3-pro/);
+});
+
+test('a session without run_agent offers the models it always did', async (t) => {
+  const phone = await profilesPage(t);
+  await phone.open('work', 'Explore');
+  assert.equal(byTag(phone.body(), 'FORM').length, 0);
+  assert.doesNotMatch(textOf(phone.body()), /Claude Code|Antigravity/);
 });
 
 test('Fast shows only where the model offers it, says what it costs, and saves', async (t) => {
@@ -9363,6 +9403,49 @@ test('a conversation’s subagents are listed, and can be stopped, before their 
   await settled();
   assert.deepEqual(classed(sheetBodyOf(env), 'run-task').map(textOf), ['Write the tests']);
   assert.equal(buttonNamed(sheetBodyOf(env), 'Cancel'), stop, 'the list isn’t drawn again');
+});
+
+// `pi_rpc::extensions`: the widget of the agents of `run_agent`.
+const runAgentsSay = (...agents) => ({ type: 'extension_ui_request', id: 'w', method: 'setWidget', widgetKey: 'gentle-run-agents',
+  ...(agents.length && { widgetLines: ['{}', JSON.stringify({ kind: 'event', event: 'agents_update', data: { agents: agents.map(([id, status]) => ({ id, agent: 'reviewer', status, lastStep: status })) } })] }) });
+
+test('the agents of run_agent are listed beside a conversation’s own, and each stops its own way', async (t) => {
+  const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
+  const asked = [];
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    if (path.startsWith('api/session-details?')) return answer({});
+    const body = JSON.parse(options.body);
+    if (body.method === 'capabilities') return gentleShellSays();
+    if (body.method === 'cancel_subagent' || body.command?.type === 'prompt') asked.push(body.params || body.command);
+    return answer({ ok: true, success: true, data: body.method === 'list_subagents' ? { agents: [{ id: 'a0', agent: 'worker', status: 'running' }] } : {} });
+  });
+  const chip = () => all(env.root).find((n) => n.getAttribute?.('aria-label')?.startsWith('Subagents:'));
+  const count = () => chip().getAttribute('aria-label');
+  const rows = () => byTag(sheetBodyOf(env), 'LI').map((li) => textOf(li).match(/^(worker|reviewer)(running|completed|cancelled)/)?.slice(1).join(' '));
+  const stops = () => all(sheetBodyOf(env)).filter((n) => n.tagName === 'BUTTON' && textOf(n) === 'Cancel');
+  env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settled();
+  assert.equal(count(), 'Subagents: 1');
+  env.stream.fire('record', runAgentsSay(['agent-1', 'running'], ['agent-2', 'completed']));
+  await settled();
+  assert.equal(count(), 'Subagents: 3');
+  await chip().click();
+  await settled();
+  assert.deepEqual(rows(), ['worker running', 'reviewer running', 'reviewer completed']);
+  assert.equal(stops().length, 2);
+  await stops()[1].click();
+  await settled();
+  await stops()[0].click();
+  await settled();
+  assert.deepEqual(asked, [{ type: 'prompt', message: '/gentle-run-agents:stop agent-1' }, { id: 'a0' }]);
+  // It says so once it stopped.
+  env.stream.fire('record', runAgentsSay(['agent-1', 'cancelled'], ['agent-2', 'completed']));
+  await settled();
+  assert.deepEqual(rows(), ['worker running', 'reviewer cancelled', 'reviewer completed']);
+  // Another conversation has none.
+  env.stream.fire('record', runAgentsSay());
+  await settled();
+  assert.equal(count(), 'Subagents: 1');
 });
 
 test('Command center: a chosen subagent says what it needs, was asked, did and got, and what is written names it to its session', async (t) => {

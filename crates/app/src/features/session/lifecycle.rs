@@ -506,6 +506,7 @@ impl SessionView {
         self.extension.statuses.clear();
         self.extension.widgets.clear();
         self.activity.agents = None;
+        self.activity.run_agents = Default::default();
         self.activity.jobs.clear();
         self.activity.job_commands.clear();
         self.activity.phase = None;
@@ -1073,6 +1074,7 @@ impl SessionView {
         self.session_name = None;
         self.restored_title = None;
         self.activity.agents = None;
+        self.activity.run_agents = Default::default();
         self.live = view::Live::default();
         self.capture = None;
         self.usage.reset_session_stats();

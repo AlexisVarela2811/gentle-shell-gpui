@@ -12452,13 +12452,19 @@ fn state_dir(scratch: &Scratch) -> PathBuf {
 }
 
 /// What the server started each of its agents with, oldest first: the
-/// stand-in records its arguments there.
+/// stand-in records its arguments there. Without the extension every Gentle
+/// Shell gets ([`every_gentle_shell_session_gets_run_agent`]).
 fn agents_started(scratch: &Scratch) -> Vec<String> {
     std::fs::read_to_string(state_dir(scratch).join("agents.args"))
         .unwrap_or_default()
         .lines()
-        .map(str::to_string)
+        .map(|args| args.replacen(&run_agent_args(scratch), "", 1))
         .collect()
+}
+
+fn run_agent_args(scratch: &Scratch) -> String {
+    let file = state_dir(scratch).join("extensions").join("run-agent.mjs");
+    format!(" --extension {}", file.display())
 }
 
 /// The pid of each agent the server started, oldest first.
@@ -15689,4 +15695,160 @@ fn the_phone_never_asks_an_older_server_for_another_agent() {
         http(port, "POST", "/api/open", None, Some(&body)),
         (200, json!({"session": "s2"}))
     );
+}
+
+/// The widget of the agents `run_agent` started, as its extension writes it.
+fn run_agents_say(agents: &[(&str, &str, &str)]) -> Value {
+    let tasks: Vec<Value> = agents
+        .iter()
+        .map(|(id, agent, status)| subagent(id, agent, status, 5, json!({})))
+        .collect();
+    let mut told = subagents_say(json!(tasks));
+    let list = subagents_update(agents)["widgetLines"][0].clone();
+    told["widgetKey"] = json!("gentle-run-agents");
+    told["widgetLines"].as_array_mut().unwrap().push(list);
+    told
+}
+
+/// Every Gentle Shell session loads the extension, whoever opens it, with the
+/// folders the Claude and Antigravity sessions of this server have.
+#[test]
+fn every_gentle_shell_session_gets_run_agent() {
+    let scratch = Scratch::new("runagent");
+    let project = scratch.project().join("project");
+    std::fs::write(
+        project.join("startup"),
+        "env | grep '^GENTLE_SHELL_AGENTS_' | sort > agents.env\n",
+    )
+    .unwrap();
+    let client = scratch.client();
+    let (session, project) = open_attached(&scratch, &client);
+    let state = state_dir(&scratch);
+    let started = || std::fs::read_to_string(state.join("agents.args")).unwrap();
+    let given = run_agent_args(&scratch);
+    assert_eq!(started(), format!("--mode rpc{given}\n"));
+    assert_eq!(
+        std::fs::read_to_string(state.join("extensions/run-agent.mjs")).unwrap(),
+        include_str!("../../pi-rpc/src/extensions/run-agent.mjs")
+    );
+    let env = std::fs::read_to_string(project.join("agents.env")).unwrap();
+    let vars: Vec<&str> = env.lines().collect();
+    let harness = state.join("harness");
+    let sessions = state.join("agent-sessions");
+    assert_eq!(
+        vars[0],
+        format!("GENTLE_SHELL_AGENTS_HARNESS={}", harness.display())
+    );
+    assert!(
+        vars[1].starts_with("GENTLE_SHELL_AGENTS_PROGRAM=/"),
+        "{env}"
+    );
+    assert_eq!(
+        vars[2],
+        format!("GENTLE_SHELL_AGENTS_SESSIONS={}", sessions.display())
+    );
+
+    // A session that can't have it opens as it did before there was one.
+    std::fs::remove_dir_all(state.join("extensions")).unwrap();
+    std::fs::write(state.join("extensions"), "").unwrap();
+    client
+        .send(&relay::restart(
+            &session,
+            project.to_str().unwrap(),
+            None,
+            None,
+        ))
+        .unwrap();
+    next(&client, "detached");
+    attach_for_sweep(&client, &session);
+    assert_eq!(started().lines().last(), Some("--mode rpc"));
+}
+
+/// The agents of `run_agent` are listed beside Gentle Shell's own, whose list
+/// is whole each time and never has them, and the session works while one does.
+#[test]
+fn phone_access_lists_the_agents_of_run_agent_beside_the_sessions_own() {
+    let mut told = Told::new("webrunagents");
+    let states = |session: &Value| {
+        let shown = session["subagents"]["shown"].as_array().cloned();
+        let shown = shown.unwrap_or_default().into_iter();
+        shown
+            .map(|one| {
+                format!(
+                    "{} {}",
+                    one["id"].as_str().unwrap(),
+                    one["state"].as_str().unwrap()
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        subagents_update(&[("w", "worker", "completed")]),
+        subagents_say(json!([subagent("w", "worker", "completed", 1, json!({}))])),
+        run_agents_say(&[("agent-1", "reviewer", "running")]),
+    ]);
+    told.listed(|session| states(session) == ["w finished", "agent-1 running"]);
+    // Gentle Shell says all of its own again, and its turn ends.
+    told.emit(&[
+        subagents_update(&[("w", "worker", "completed")]),
+        subagents_say(json!([])),
+        json!({"type": "session_info_changed", "name": "Told again"}),
+    ]);
+    told.does(json!({"type": "settle"}));
+    told.emit(&[json!({"type": "session_info_changed", "name": "Settled"})]);
+    let settled = told.listed(|session| session["title"] == "Settled");
+    assert_eq!(states(&settled), ["w finished", "agent-1 running"]);
+    assert_eq!(settled["state"], "working");
+    let path = format!(
+        "/api/session-details?machine=this&session={}&subagent=agent-1",
+        told.session
+    );
+    let about = http((told.port, told.prefix.as_str()), "GET", &path, None, None).1;
+    let about = &about["subagent"];
+    assert_eq!(
+        (&about["name"], &about["task"], &about["tokens"]),
+        (&json!("Reviewer"), &json!("Task agent-1"), &json!(2))
+    );
+
+    told.emit(&[run_agents_say(&[("agent-1", "reviewer", "failed")])]);
+    let idle = told.listed(|session| session["state"] == "idle");
+    assert_eq!(states(&idle), ["w finished", "agent-1 failed"]);
+    // Its engine ended with the conversation.
+    let mut cleared = run_agents_say(&[]);
+    cleared.as_object_mut().unwrap().remove("widgetLines");
+    told.emit(&[cleared]);
+    told.listed(|session| states(session) == ["w finished"]);
+}
+
+/// Nobody can ask for them: who attaches later is told the last ones.
+#[test]
+fn who_attaches_later_is_told_the_agents_of_run_agent() {
+    let told = Told::new("runagentslate");
+    let last = run_agents_say(&[("agent-1", "reviewer", "completed")]);
+    told.emit(&[
+        run_agents_say(&[("agent-1", "reviewer", "running")]),
+        last.clone(),
+    ]);
+    let later = |has: Option<&Value>| {
+        let client = told.scratch.client();
+        client.send(&relay::attach(&told.session)).unwrap();
+        next(&client, "snapshot");
+        let mark = json!({"type": "session_info_changed", "name": "Mark"});
+        told.emit(std::slice::from_ref(&mark));
+        let mut events = Vec::new();
+        while events.last() != Some(&mark) {
+            events.push(next(&client, "event")["record"].clone());
+        }
+        let widgets: Vec<&Value> = events
+            .iter()
+            .filter(|record| record["widgetKey"] == "gentle-run-agents")
+            .collect();
+        assert_eq!(widgets, Vec::from_iter(has));
+    };
+    later(Some(&last));
+    let mut cleared = last.clone();
+    cleared.as_object_mut().unwrap().remove("widgetLines");
+    told.emit(&[cleared]);
+    later(None);
 }

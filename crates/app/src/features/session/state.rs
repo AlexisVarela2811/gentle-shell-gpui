@@ -421,6 +421,8 @@ pub(super) struct TurnActivity {
     pub(super) launches: gentle_core::command_center::Launches,
     /// Helpers (`gentle-agents` widget).
     pub(super) agents: Option<gentle_core::activity::Activity>,
+    /// The ones of `run_agent`, in a widget of their own.
+    pub(super) run_agents: pi_rpc::extensions::RunAgents,
 }
 
 /// The task list, and how its view folds and moves (see [`view`] for the

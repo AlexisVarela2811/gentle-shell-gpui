@@ -715,7 +715,7 @@ async function latest(read) {
   }
 }
 
-function profilesSheet({ machine, session, ask, readModels, readProfile, applied, edited, closed }) {
+function profilesSheet({ machine, session, ask, readModels, hasRunAgent, readProfile, applied, edited, closed }) {
   const place = { machine: machine.name || ui('its_machine') };
   const title = ui('profiles_on', place);
   const loading = () => h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('profiles_loading', place));
@@ -763,6 +763,7 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
       readModels().catch(() => null),
       ask('list_agent_definitions').then((data) => data.agents.map((agent) => agent.name)).catch(() => null),
       names().length ? ask('save_profile', { profile: names()[0], draft: {}, base: {} }).then(() => true, (error) => error.code !== 'unsupported_method') : true,
+      hasRunAgent().catch(() => false),
     ]);
     showList();
   }
@@ -909,7 +910,7 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
     redraw = null;
     const back = { label: ui('profiles_back_list'), go: () => showList(name) };
     sheet.turn(name, loading(), { back });
-    const [models, reported, editable] = await details;
+    const [models, reported, editable, runAgent] = await details;
     if (shown !== edit) return;
     const agents = rules.agentJobs(rules.assignmentNames(reported ?? Object.keys(edit.base.config).filter((agent) => agent !== rules.ORCHESTRATOR)));
     const everyone = agents.flatMap(([, keys]) => keys);
@@ -1017,7 +1018,25 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
         return { text: [text, route].filter(Boolean).join(' '), node: h('li', {}, button) };
       };
       const catalog = (models || []).map((model) => ({ ...model, route: `${model.provider}/${model.id}` })).filter((model) => rules.isRoute(model.route));
-      const here = [...new Set(Object.values(edit.draft.config).map((entry) => entry?.model).filter(Boolean))];
+      const elsewhere = rules.runAgentRuns(keys);
+      const here = [...new Set(Object.values(edit.draft.config).map((entry) => entry?.model).filter(Boolean))].filter((route) => elsewhere || !rules.isOfRunAgent(route));
+      // The user's Claude and Antigravity say no list here: their ids are written.
+      const written = runAgent && elsewhere ? rules.RUN_AGENT_PROVIDERS.map((provider) => {
+        const field = ui('profiles_model_id', { agent: RUN_AGENT_NAMES[provider] });
+        const input = h('input', { type: 'text', 'aria-label': field, autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false' });
+        const wrong = h('p', { class: 'line bad', role: 'status' });
+        return h('form', { class: 'gform', onsubmit: (event) => {
+          event.preventDefault();
+          const id = input.value.trim().replace(`${provider}/`, '');
+          if (!rules.isRoute(id)) {
+            wrong.textContent = ui('profiles_model_id_invalid');
+            return;
+          }
+          set(rules.setModel(edit.draft.config, keys, `${provider}/${id}`, levels));
+          openRoute(page);
+        } }, h('label', { class: 'field' }, h('span', { class: 'flabel' }, field), input), wrong,
+          h('button', { class: 'btn sec', type: 'submit' }, ui('profiles_model_id_use')));
+      }) : [];
       const nameOf = (route) => catalog.find((model) => model.route === route)?.name || rules.shortModel(route);
       const groups = [
         { rows: [modelRow(null, all ? ui('profiles_inherit') : inheritedModel(agent))] },
@@ -1042,6 +1061,7 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
             count: (n, total, text) => ui(text ? 'profiles_models_matches' : 'profiles_models_count', { n, total, text }),
           },
         }),
+        written,
       ], { back: from });
     }
 
@@ -5561,6 +5581,23 @@ export function conversation(machineId, sessionId) {
       h('span', { class: 'pill' }, icon(iconName), h('span', {}, text)));
   }
 
+  // The agents of `run_agent`: Gentle Shell doesn't list them, their widget
+  // does (`pi_rpc::extensions`).
+  let runAgents = [];
+  let agentsChanged = null; // draws the open list of agents again
+  function hearRunAgents(r) {
+    const states = (list) => list.map((a) => `${a.id} ${a.status}`).join();
+    const before = states(runAgents);
+    try {
+      runAgents = r.widgetLines ? JSON.parse(r.widgetLines[1]).data.agents : [];
+    } catch {
+      return; // not understood: the last ones stand
+    }
+    if (states(runAgents) === before) return;
+    drawBar();
+    agentsChanged?.();
+  }
+
   let profileChip = null;
   function drawBar() {
     const model = bar.model || c.state?.model;
@@ -5576,8 +5613,9 @@ export function conversation(machineId, sessionId) {
       items.push(profileChip);
     }
     if (offers('list_subagents')) {
-      const running = (bar.agents || []).filter(isLiveAgent).length;
-      items.push(chip('agents', bar.agents ? `${running || bar.agents.length}` : '…', `Subagents: ${bar.agents ? bar.agents.length : 'loading'}`, showAgents, running ? 'live' : ''));
+      const agents = [...bar.agents || [], ...runAgents];
+      const running = agents.filter(isLiveAgent).length;
+      items.push(chip('agents', bar.agents ? `${running || agents.length}` : '…', `Subagents: ${bar.agents ? agents.length : 'loading'}`, showAgents, running ? 'live' : ''));
     }
     if (offers('list_jobs')) {
       const jobsRunning = (bar.jobs || []).filter(isLiveJob).length;
@@ -5752,6 +5790,8 @@ export function conversation(machineId, sessionId) {
       session: sessionId,
       ask,
       readModels: async () => (await command({ type: 'get_available_models' })).data.models,
+      // Its extension's command says that the session has it.
+      hasRunAgent: async () => (await command({ type: 'get_commands' })).data.commands.some(({ name }) => `/${name}` === STOP_RUN_AGENT),
       readProfile: () => again().readProfile(),
       applied: (name) => again().usesProfile(name),
       edited: () => onScreen(view?.machine === machineId).drawBar(),
@@ -5767,8 +5807,8 @@ export function conversation(machineId, sessionId) {
         // Their tasks come from its server, as in the Command center; an older
         // one doesn't say them.
         const details = request(`api/session-details?machine=${encodeURIComponent(machineId)}&session=${encodeURIComponent(sessionId)}`).catch(() => null);
-        const agents = (await ask('list_subagents'))?.agents || [];
-        bar.agents = agents;
+        bar.agents = (await ask('list_subagents'))?.agents || [];
+        const agents = [...bar.agents, ...runAgents];
         drawBar();
         const does = new Map(); // by id, the line under each one's task
         refill(sheet.body, agents.length ? h('ul', { class: 'runs' }, agents.map((a) => {
@@ -5781,6 +5821,11 @@ export function conversation(machineId, sessionId) {
             live && offers('cancel_subagent') ? h('button', { class: 'btn sec small warn', type: 'button', onclick: async (e) => {
               e.currentTarget.disabled = true;
               try {
+                if (runAgents.some(({ id }) => id === a.id)) {
+                  // Its widget says when it stopped.
+                  await command({ type: 'prompt', message: `${STOP_RUN_AGENT} ${a.id}` });
+                  return;
+                }
                 await ask('cancel_subagent', { id: a.id });
               } catch (error) {
                 sheet.body.append(h('p', { class: 'err' }, error.message));
@@ -5793,6 +5838,7 @@ export function conversation(machineId, sessionId) {
         refill(sheet.body, h('p', { class: 'err' }, error.message));
       }
     };
+    agentsChanged = () => (sheet.body.isConnected ? draw() : null);
     draw();
   }
 
@@ -5895,12 +5941,14 @@ export function conversation(machineId, sessionId) {
         schedule();
         announcing = null;
         unknown.clear();
+        runAgents = []; // told again right after, when there are
         refreshAll();
       },
       record(r) {
         if (!c.loaded) return;
         applyRecord(r);
         schedule();
+        if (r?.widgetKey === 'gentle-run-agents') hearRunAgents(r);
         if (r?.type === 'agent_settled' || r?.type === 'compaction_end') refreshAll();
         else if (r?.type === 'tool_execution_end' && /^(subagent|job|bash)/.test(c.tools.get(r.toolCallId)?.name || '')) refreshDesktop();
       },
@@ -7227,6 +7275,9 @@ export function usageRows(data) {
   }));
 }
 
+// The command that stops an agent of run_agent, which its extension has.
+const STOP_RUN_AGENT = '/gentle-run-agents:stop';
+const RUN_AGENT_NAMES = { 'claude-code': 'Claude Code', antigravity: 'Antigravity' };
 const PROVIDER_NAMES = { anthropic: 'Claude', openai: 'OpenAI', 'openai-codex': 'ChatGPT (Codex)', google: 'Gemini', 'google-gemini-cli': 'Gemini CLI', 'github-copilot': 'GitHub Copilot', xai: 'Grok' };
 
 function statsScreen() {

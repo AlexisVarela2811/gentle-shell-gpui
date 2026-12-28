@@ -15,6 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use pi_rpc::desktop_rpc::{DesktopAgent, DesktopJob, JobExitCode};
+use pi_rpc::extensions::STOP_RUN_AGENT;
 
 use super::SessionView;
 use super::state::desktop;
@@ -32,7 +33,7 @@ use gentle_core::activity::{
 use gentle_core::command_center::AgentNumbers;
 use gentle_core::gentle_state::{Job, JobOutcome, JobTally};
 use gentle_core::header_layout::label_width;
-use gentle_core::transcript::format_tokens;
+use gentle_core::transcript::{NoticeLevel, format_tokens};
 
 /// How often the job output on screen is read again while the job runs.
 const JOB_OUTPUT_POLL: Duration = Duration::from_secs(1);
@@ -1031,8 +1032,17 @@ impl SessionView {
     }
 
     /// The helpers to show: structured first once the channel seeded them, the
-    /// legacy `gentle-agents` widget otherwise.
+    /// legacy `gentle-agents` widget otherwise; then the ones of `run_agent`,
+    /// which neither has.
     pub(super) fn helpers(&self) -> Vec<Helper<'_>> {
+        let run = &self.activity.run_agents;
+        let mut helpers = self.own_helpers();
+        let ours = run.agents.iter();
+        helpers.extend(ours.map(|agent| Helper::Structured(agent, run.live(&agent.id))));
+        helpers
+    }
+
+    fn own_helpers(&self) -> Vec<Helper<'_>> {
         if self.desktop.subagents_ready() {
             let live = |id: &str| {
                 self.activity
@@ -1158,6 +1168,17 @@ impl SessionView {
     /// Stop one helper over `cancel_subagent`; the legacy prompt stays only for
     /// a peer that genuinely does not offer the method.
     pub(super) fn stop_agent(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.activity.run_agents.has(id) {
+            // Its widget says when it stopped.
+            let command = format!("{STOP_RUN_AGENT} {id}");
+            self.run_extension_command(command, cx, |result, this, cx| {
+                if let Err(error) = result {
+                    this.transcript.notice(NoticeLevel::Warning, error);
+                    cx.notify();
+                }
+            });
+            return;
+        }
         let applied = self.desktop.cancel_subagent(id.to_string());
         match applied.report.as_ref() {
             Some(desktop::supervision::Report::Unsupported) => self.ask_to_stop_agent(id, cx),
@@ -1484,10 +1505,11 @@ impl SessionView {
                     .filter(|h| !on_jobs && h.is_active())
                     .map(|h| h.id().to_string()),
                 |d, id| {
-                    let rpc = selected.is_some_and(|h| {
-                        matches!(h, Helper::Structured(..))
-                            && self.desktop.cancel_subagent_supported()
-                    });
+                    let rpc = self.activity.run_agents.has(&id)
+                        || selected.is_some_and(|h| {
+                            matches!(h, Helper::Structured(..))
+                                && self.desktop.cancel_subagent_supported()
+                        });
                     if rpc {
                         d.child(
                             ActionButton::new("agents-stop")

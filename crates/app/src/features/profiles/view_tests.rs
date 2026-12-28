@@ -344,3 +344,124 @@ fn opening_on_a_profile_shows_it_and_its_group(cx: &mut TestAppContext) {
     });
     draw(cx);
 }
+
+/// [`opened`] on `daily`, in a tab whose session has `run_agent` or not, and
+/// with a model that a Claude tab knows.
+fn beside_run_agent(
+    has_it: bool,
+    cx: &mut TestAppContext,
+) -> (Entity<ProfilesView>, &mut VisualTestContext) {
+    let (view, _, cx) = opened(&["daily"], 900., 16., cx);
+    view.update_in(cx, |view, window, cx| {
+        cx.set_global(InertTestBackend(Default::default()));
+        let cwd = std::env::temp_dir();
+        let session = cx.new(|cx| SessionView::new(cwd, None, window, cx, false));
+        session.update(cx, |session, _| {
+            session.lists_command(if has_it {
+                pi_rpc::extensions::STOP_RUN_AGENT
+            } else {
+                "gentle:mode"
+            });
+        });
+        view.session = Some(session);
+        view.show_profile("daily".into(), cx);
+        view.know_models(vec![ModelChoice {
+            provider: "claude-code".into(),
+            id: "claude-sonnet-5-5".into(),
+            name: "Sonnet 5.5".into(),
+            thinking_levels: vec!["low", "high"],
+        }]);
+    });
+    (view, cx)
+}
+
+fn typed(view: &Entity<ProfilesView>, key: &str, id: &str, cx: &mut VisualTestContext) {
+    view.update_in(cx, |view, window, cx| {
+        view.open_custom(key, window, cx);
+        let input = view.custom_input.clone();
+        input.update(cx, |input, cx| input.set_value(id, window, cx));
+        view.submit_custom(window, cx);
+    });
+}
+
+/// The user's Claude and Antigravity, for the roles that `run_agent` runs.
+#[gpui::test]
+fn other_agents_are_offered_only_where_they_can_run(cx: &mut TestAppContext) {
+    let before = [
+        "Inherit",
+        "# anthropic",
+        OPUS,
+        "# openai-codex",
+        SOL,
+        "Custom",
+    ];
+    let with = [
+        "Inherit",
+        "# anthropic",
+        OPUS,
+        "# openai-codex",
+        SOL,
+        "# claude-code",
+        "claude-code/claude-sonnet-5-5",
+        "Write(\"claude-code\")",
+        "# antigravity",
+        "Write(\"antigravity\")",
+        "Custom",
+    ];
+    for (has_it, role) in [(false, &before[..]), (true, &with[..])] {
+        let (view, cx) = beside_run_agent(has_it, cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.offered("gentle-ai-worker", cx), role);
+            // The orchestrator is the tab's own agent, and is in the row of all.
+            assert_eq!(view.offered("orchestrator", cx), before);
+            assert_eq!(view.offered(ALL_ROW, cx), before);
+            // Gentle Shell runs its reviews itself.
+            assert_eq!(view.offered("review-risk", cx), before);
+        });
+    }
+}
+
+#[gpui::test]
+fn a_role_goes_to_another_agent_by_an_id_written_by_hand(cx: &mut TestAppContext) {
+    let (view, cx) = beside_run_agent(true, cx);
+    let model = |key: &str, cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            view.draft.get(key).and_then(|entry| entry.model.clone())
+        })
+    };
+    let tone = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.status_tone());
+    typed(&view, "gentle-ai-worker", "antigravity/gemini-3-pro", cx);
+    let worker = model("gentle-ai-worker", cx);
+    assert_eq!(worker.as_deref(), Some("antigravity/gemini-3-pro"));
+    assert_eq!(tone(cx), Some("info"));
+    // Gentle Shell's own format, which it reads as any other model.
+    let saved = view.read_with(cx, |view, _| view.draft.to_json());
+    let route = json!({"model": "antigravity/gemini-3-pro", "thinking": "high"});
+    assert_eq!(saved["gentle-ai-worker"], route);
+    // A provider alone is no model.
+    typed(&view, "my-agent", "claude-code/", cx);
+    assert_eq!((model("my-agent", cx), tone(cx)), (None, Some("bad")));
+    // Neither the orchestrator nor the row that has it.
+    for key in ["orchestrator", ALL_ROW] {
+        typed(&view, key, "claude-code/opus", cx);
+        assert_eq!(model("orchestrator", cx).as_deref(), Some(OPUS));
+        assert_eq!((model("my-agent", cx), tone(cx)), (None, Some("bad")));
+    }
+    // Gentle Shell runs its reviews itself: it is told what comes of it.
+    typed(&view, "review-risk", "claude-code/opus", cx);
+    assert_eq!(
+        model("review-risk", cx).as_deref(),
+        Some("claude-code/opus")
+    );
+    assert_eq!(tone(cx), Some("warn"));
+}
+
+#[gpui::test]
+fn an_agent_this_session_cant_run_is_told(cx: &mut TestAppContext) {
+    let (view, cx) = beside_run_agent(false, cx);
+    let tone = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.status_tone());
+    typed(&view, "gentle-ai-worker", "claude-code/opus", cx);
+    assert_eq!(tone(cx), Some("warn"));
+    typed(&view, "gentle-ai-worker", "somewhere/else", cx);
+    assert_eq!(tone(cx), Some("info"));
+}

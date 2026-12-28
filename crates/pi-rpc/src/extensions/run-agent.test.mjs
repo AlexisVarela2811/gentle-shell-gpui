@@ -1,0 +1,491 @@
+// The extension that gives a Gentle Shell session `run_agent`, with a stand-in
+// engine: alone, and in the real Gentle Shell with a model that is a server of
+// this test. `node --test crates/pi-rpc/src/extensions/run-agent.test.mjs`.
+// The second part needs an installed gentle-pi: GENTLE_PI_DIR, else npm's. Its
+// last test also needs the real engine, a program that has `agent-rpc`:
+// GENTLE_SHELL_TEST_ENGINE.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const EXTENSION = new URL('./run-agent.mjs', import.meta.url);
+const SHELL = [process.env.GENTLE_PI_DIR, join(homedir(), '.npm-global/lib/node_modules/gentle-pi'), join(homedir(), '.local/lib/node_modules/gentle-pi')]
+  .filter(Boolean).map((dir) => join(dir, 'bin', 'gentle-shell.mjs')).find(existsSync);
+const ENGINE = process.env.GENTLE_SHELL_TEST_ENGINE;
+
+/** The engine of these tests. The extension starts its program with `agent-rpc`
+ * first: with Node as the program, that is this file in the session's folder.
+ * What a call does is in its task, or else its id. */
+const STAND_IN = `
+const { appendFileSync, readFileSync } = require('node:fs');
+const say = (record) => process.stdout.write(JSON.stringify(record) + '\\n');
+const note = (what) => appendFileSync('seen', JSON.stringify(what) + '\\n');
+note({ args: process.argv.slice(2), cwd: process.cwd(), env: process.env.GENTLE_SHELL_AGENTS_PROGRAM });
+if (process.argv.includes('broken')) { console.error('no harness here'); process.exit(3); }
+const tasks = (status) => {
+  const summary = { id: 'agent-1', agent: 'reviewer', status, createdAt: 1, startedAt: 1, turns: 1, toolCalls: 2 };
+  const show = (widgetKey, line) => say({ type: 'extension_ui_request', id: 'w', method: 'setWidget', widgetKey, widgetLines: [JSON.stringify(line)] });
+  show('gentle-agents', { schema: 'gentle-agents.activity/v1', summary: {}, tasks: [{ summary, thread: { dropped: 0, items: [] } }] });
+  show('gentle-desktop-rpc', { schema: 'gentle-shell.desktop-rpc/v1', kind: 'event', seq: 1, event: 'agents_update', data: { agents: [{ id: 'agent-1', agent: 'reviewer', status, lastStep: status, usage: { total: 5, cost: 0 } }] } });
+};
+let call;
+const answer = (id, text, isError = false) => say({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }], isError } });
+let rest = '';
+process.stdin.on('data', (data) => {
+  const lines = (rest + data).split('\\n');
+  rest = lines.pop();
+  for (const record of lines.map((line) => JSON.parse(line))) {
+    note(record);
+    const { id, method, params } = record;
+    if (record.type === 'extension_ui_response') answer(call, 'you said ' + JSON.stringify(record));
+    else if (record.type === 'abort') tasks('cancelled');
+    if (method === 'tools/list') {
+      let by = 'claude-code/opus, high';
+      try { by = readFileSync('by', 'utf8'); } catch {}
+      const inputSchema = { type: 'object', properties: { role: { type: 'string' }, task: { type: 'string' }, provider: { type: 'string' }, model: { type: 'string' }, id: { type: 'string' } } };
+      const run = 'Gives a task.\\n- reviewer (' + by + '): Reads (a lot): all.\\n- fast: No model.\\n- writer (openai/gpt-5): Writes.';
+      say({ jsonrpc: '2.0', id, result: { tools: [['run_agent', run], ['wait_agent', 'Waits.'], ['cancel_agent', 'Stops.']].map(([name, description]) => ({ name, description, inputSchema })) } });
+    } else if (method === 'tools/call') {
+      call = id;
+      const task = params.arguments.task ?? params.arguments.id;
+      if (task === 'work') tasks('running');
+      else if (task === 'die') { tasks('running'); console.error('it broke'); process.exit(4); }
+      else if (task === 'fail') answer(id, 'it failed', true);
+      else if (task === 'step') { say({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken: params._meta.progressToken, progress: 1, message: 'reviewer: read' } }); answer(id, 'done'); }
+      else if (task.startsWith('{')) say({ type: 'extension_ui_request', id: 'd1', ...JSON.parse(task) });
+      else if (task === 'close') { say({ type: 'extension_ui_request', id: 'd1', method: 'select', title: 'reviewer: Go?', options: ['Yes'] }); setTimeout(() => { say({ type: 'extension_ui_response', id: 'd1', cancelled: true }); answer(id, 'closed'); }, 50); }
+      else { tasks('completed'); answer(id, 'result of ' + task); }
+    }
+  }
+});
+process.stdin.on('end', () => { note('ended'); process.exit(0); });
+`;
+
+function folder(t) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'run-agent-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10 }));
+  mkdirSync(join(dir, 'work', '.git'), { recursive: true });
+  writeFileSync(join(dir, 'work', 'agent-rpc'), STAND_IN);
+  return dir;
+}
+
+/** What the stand-in engine was told. */
+const seenIn = (work) => (existsSync(join(work, 'seen')) ? readFileSync(join(work, 'seen'), 'utf8').trim().split('\n').map((line) => JSON.parse(line)) : []);
+
+async function until(is, what) {
+  const late = Date.now() + 20_000;
+  for (;;) {
+    const found = await is();
+    if (found) return found;
+    if (Date.now() > late) assert.fail(`never: ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+let loads = 0;
+/** The extension in a session that is only what it uses of one. */
+async function session(t, { env = {}, ui = {}, mode } = {}) {
+  // Nothing of the extension keeps this process open.
+  const open = setInterval(() => {}, 1000);
+  const work = join(folder(t), 'work');
+  Object.assign(process.env, { GENTLE_SHELL_AGENTS_PROGRAM: process.execPath, GENTLE_SHELL_AGENTS_SESSIONS: '/s', GENTLE_SHELL_AGENTS_HARNESS: '/h', GENTLE_PI_AGENTS_CHILD: '' }, env);
+  const { default: extension } = await import(`${EXTENSION}?${loads += 1}`);
+  const [hooks, tools, commands, widgets] = [new Map(), new Map(), new Map(), []];
+  const adapter = mode && { readMode: async () => mode.now, observe: (told) => { mode.changed = told; }, dispose: () => { mode.disposed = true; } };
+  const context = { cwd: work, model: { provider: 'openai', id: 'gpt-5' }, sessionManager: { getSessionId: () => 'here' },
+    ui: { setWidget: (key, lines) => widgets.push({ key, lines }), ...ui } };
+  extension({
+    on: (event, run) => hooks.set(event, run),
+    registerTool: (tool) => tools.set(tool.name, tool),
+    registerCommand: (name, { handler }) => commands.set(name, handler),
+    events: { emit: (channel, { respond }) => { if (adapter && channel === 'gentle:yolo:host-ui') respond(adapter); } },
+  });
+  const tell = (event, more = {}) => hooks.get(event)?.({ type: event, ...more }, context);
+  const call = (name, args, { signal, turn = signal, onUpdate } = {}) => tools.get(name).execute('c', args, signal, onUpdate, { ...context, signal: turn });
+  const tasks = () => widgets.at(-1)?.lines?.map((line) => JSON.parse(line));
+  t.after(async () => {
+    await tell('session_shutdown', { reason: 'quit' });
+    clearInterval(open);
+  });
+  await tell('session_start', { reason: 'startup' });
+  return { work, tools, commands, widgets, hooks, tell, call, tasks, seen: () => seenIn(work) };
+}
+
+const alone = { timeout: 60_000 };
+
+test('nothing starts before a message, and then one engine with the folders of the tabs', alone, async (t) => {
+  const pi = await session(t);
+  assert.deepEqual([pi.tools.size, pi.seen(), pi.widgets], [0, [], []]);
+  await pi.tell('before_agent_start');
+  await pi.tell('before_agent_start');
+  assert.deepEqual([...pi.tools.keys()], ['run_agent', 'wait_agent', 'cancel_agent']);
+  assert.match(pi.tools.get('run_agent').description, /^Gives a task\.\n- reviewer/);
+  assert.equal(pi.tools.get('wait_agent').parameters.type, 'object');
+  const starts = pi.seen().filter(({ args }) => args);
+  assert.deepEqual(starts.map(({ args, cwd }) => [args, cwd]), [[['gentle-shell', '--mode', 'rpc', '--sessions', '/s', '--harness', '/h'], pi.work]]);
+  // Without an agent the session shows what it always did.
+  assert.deepEqual(pi.widgets, []);
+});
+
+test('the tools say who runs each role now', alone, async (t) => {
+  const pi = await session(t);
+  await pi.tell('before_agent_start');
+  const before = pi.tools.get('run_agent');
+  await pi.tell('before_agent_start');
+  assert.equal(pi.tools.get('run_agent'), before, 'the same is not registered again');
+  writeFileSync(join(pi.work, 'by'), 'antigravity/gemini');
+  await pi.tell('before_agent_start');
+  assert.match(pi.tools.get('run_agent').description, /antigravity\/gemini/);
+});
+
+test('a result, a failure and the steps reach the model', alone, async (t) => {
+  const pi = await session(t);
+  await pi.tell('before_agent_start');
+  const { content } = await pi.call('run_agent', { role: 'reviewer', task: 'x' });
+  assert.deepEqual(content, [{ type: 'text', text: 'result of x' }]);
+  await assert.rejects(pi.call('run_agent', { role: 'reviewer', task: 'fail' }), /^Error: it failed$/);
+  assert.deepEqual((await pi.call('wait_agent', { id: 'agent-1' })).content[0].text, 'result of agent-1');
+  const steps = [];
+  await pi.call('run_agent', { role: 'reviewer', task: 'step' }, { onUpdate: ({ content }) => steps.push(content[0].text) });
+  assert.deepEqual(steps, ['reviewer: read']);
+});
+
+test('the engine knows the permission mode and the model, and each change', alone, async (t) => {
+  const mode = { now: 'yolo' };
+  const pi = await session(t, { mode });
+  await pi.tell('before_agent_start');
+  const told = (type) => pi.seen().filter((record) => record.type === type).map(({ mode, provider, modelId }) => mode ?? `${provider}/${modelId}`);
+  await until(() => told('set_permission_mode').length, 'a mode');
+  mode.now = 'normal';
+  mode.changed();
+  await until(() => told('set_permission_mode').length === 2, 'a change');
+  await pi.tell('model_select', { model: { provider: 'google', id: 'g/3' } });
+  // Also when nobody said it changed.
+  mode.now = 'auto';
+  await pi.call('run_agent', { role: 'reviewer', task: 'x' });
+  assert.deepEqual(told('set_permission_mode'), ['yolo', 'normal', 'auto']);
+  assert.deepEqual(told('set_model'), ['openai/gpt-5', 'google/g/3']);
+  const [last, call] = pi.seen().filter((record) => record.mode || record.method === 'tools/call').slice(-2);
+  assert.deepEqual([last.mode, call.method], ['auto', 'tools/call'], 'before the agent starts');
+});
+
+test('a Gentle Shell that does not say its mode is one that asks', alone, async (t) => {
+  const pi = await session(t);
+  await pi.tell('before_agent_start');
+  assert.equal((await until(() => pi.seen().find(({ type }) => type === 'set_permission_mode'), 'a mode')).mode, 'normal');
+});
+
+test('a dialog is shown and its answer goes back', alone, async (t) => {
+  const shown = [];
+  const says = (name, answer) => async (...given) => { shown.push([name, ...given.slice(0, 2), given[2]?.timeout]); return answer; };
+  const pi = await session(t, { ui: { select: says('select', 'No'), confirm: says('confirm', true), input: says('input', undefined), editor: says('editor', 'text') } });
+  await pi.tell('before_agent_start');
+  const ask = async (dialog) => JSON.parse((await pi.call('run_agent', { role: 'reviewer', task: JSON.stringify(dialog) })).content[0].text.slice('you said '.length));
+  const said = { type: 'extension_ui_response', id: 'd1' };
+  assert.deepEqual(await ask({ method: 'select', title: 'reviewer: Go?', options: ['Yes', 'No'], timeout: 5000 }), { ...said, value: 'No' });
+  assert.deepEqual(await ask({ method: 'confirm', title: 'T', message: 'M' }), { ...said, confirmed: true });
+  assert.deepEqual(await ask({ method: 'input', title: 'T', placeholder: 'P' }), { ...said, cancelled: true });
+  assert.deepEqual(await ask({ method: 'editor', title: 'T', prefill: 'P' }), { ...said, value: 'text' });
+  assert.deepEqual(shown, [['select', 'reviewer: Go?', ['Yes', 'No'], 5000], ['confirm', 'T', 'M', undefined], ['input', 'T', 'P', undefined], ['editor', 'T', 'P', undefined]]);
+});
+
+test('a dialog the engine closes ends here and is not answered', alone, async (t) => {
+  let closed;
+  const pi = await session(t, { ui: { select: (_title, _options, { signal }) => new Promise((resolve) => signal.addEventListener('abort', () => { closed = true; resolve(undefined); })) } });
+  await pi.tell('before_agent_start');
+  await pi.call('run_agent', { role: 'reviewer', task: 'close' });
+  assert.equal(closed, true);
+  await pi.call('run_agent', { role: 'reviewer', task: 'x' });
+  assert.equal(pi.seen().some(({ type }) => type === 'extension_ui_response'), false);
+});
+
+test('a stop ends the agents a call waits for; a call nobody waits for is only left', alone, async (t) => {
+  const pi = await session(t);
+  await pi.tell('before_agent_start');
+  const [turn, script] = [new AbortController(), new AbortController()];
+  const left = pi.call('run_agent', { role: 'reviewer', task: 'work' }, { signal: script.signal, turn: turn.signal });
+  await until(() => pi.tasks(), 'a task');
+  script.abort();
+  await assert.rejects(left, /Stopped/);
+  const gone = await until(() => pi.seen().find(({ method }) => method === 'notifications/cancelled'), 'it left');
+  assert.equal(gone.params.requestId, pi.seen().find(({ method }) => method === 'tools/call').id);
+  assert.equal(pi.seen().some(({ type }) => type === 'abort'), false);
+
+  const stopped = pi.call('run_agent', { role: 'reviewer', task: 'work' }, { signal: turn.signal });
+  turn.abort();
+  await assert.rejects(stopped, /Stopped/);
+  await until(() => pi.tasks()[0].tasks[0].summary.status === 'cancelled', 'the stop');
+
+  const aborts = () => pi.seen().filter(({ type }) => type === 'abort').length;
+  const before = aborts();
+  await pi.tell('agent_settled', { aborted: false });
+  await pi.tell('agent_settled', { aborted: true });
+  await until(() => aborts() === before + 1, 'a stop with no call');
+});
+
+test('the tasks go in a widget of their own, and the app stops one by its id', alone, async (t) => {
+  const pi = await session(t);
+  await pi.tell('before_agent_start');
+  await pi.call('run_agent', { role: 'reviewer', task: 'x' });
+  assert.deepEqual([...new Set(pi.widgets.map(({ key }) => key))], ['gentle-run-agents']);
+  const [activity, update] = pi.tasks();
+  assert.deepEqual([activity.schema, activity.tasks[0].summary.status], ['gentle-agents.activity/v1', 'completed']);
+  assert.deepEqual([update.event, update.data.agents[0].usage.total], ['agents_update', 5]);
+  await pi.commands.get('gentle-run-agents:stop')(' agent-1 ');
+  const stop = await until(() => pi.seen().find(({ type }) => type === 'cancel_subagent'), 'a stop');
+  assert.equal(stop.taskId, 'agent-1');
+});
+
+for (const [reason, left] of [['quit', 'cancelled'], ['reload', 'cancelled'], ['new', undefined], ['resume', undefined], ['fork', undefined]]) {
+  test(`the session ends with a ${reason}, and its engine and agents too`, alone, async (t) => {
+    const mode = { now: 'normal' };
+    const pi = await session(t, { mode });
+    await pi.tell('before_agent_start');
+    const working = assert.rejects(pi.call('run_agent', { role: 'reviewer', task: 'work' }));
+    await until(() => pi.tasks(), 'a task');
+    await pi.tell('session_shutdown', { reason });
+    await working;
+    assert.equal(pi.seen().at(-1), 'ended', 'once it returns');
+    const tasks = pi.tasks();
+    assert.deepEqual([tasks?.[0].tasks[0].summary.status, tasks?.[1].data.agents[0].status], [left, left]);
+    assert.equal(mode.disposed, true);
+  });
+}
+
+test('an engine that cannot start leaves the session as it was, and the tool says why', alone, async (t) => {
+  const pi = await session(t, { env: { GENTLE_SHELL_AGENTS_SESSIONS: 'broken' } });
+  await pi.tell('before_agent_start');
+  assert.deepEqual([...pi.tools.keys()], ['run_agent']);
+  await assert.rejects(pi.call('run_agent', { role: 'reviewer', task: 'x' }), /no harness here/);
+  assert.deepEqual(pi.widgets, []);
+  assert.equal(await pi.tell('tool_call', { toolName: 'subagent_run', input: { agent: 'reviewer' } }), undefined);
+  const missing = await session(t, { env: { GENTLE_SHELL_AGENTS_PROGRAM: join(pi.work, 'nowhere') } });
+  await missing.tell('before_agent_start');
+  await assert.rejects(missing.call('run_agent', { role: 'reviewer', task: 'x' }), /nowhere/);
+});
+
+test('an engine that dies fails its agents, and the next call starts another', alone, async (t) => {
+  const pi = await session(t);
+  await pi.tell('before_agent_start');
+  await assert.rejects(pi.call('run_agent', { role: 'reviewer', task: 'die' }), /it broke/);
+  const { status, error } = pi.tasks()[0].tasks[0].summary;
+  assert.deepEqual([status, error], ['failed', 'it broke']);
+  assert.equal((await pi.call('run_agent', { role: 'reviewer', task: 'x' })).content[0].text, 'result of x');
+});
+
+test('an agent of an agent, and a session of nobody, have none of this', alone, async (t) => {
+  for (const env of [{ GENTLE_PI_AGENTS_CHILD: '1' }, { GENTLE_SHELL_AGENTS_PROGRAM: '' }]) {
+    const pi = await session(t, { env });
+    assert.deepEqual([pi.hooks.size, pi.commands.size], [0, 0]);
+  }
+});
+
+test('subagent_run is refused only for a role of the user\'s own Claude or Antigravity', alone, async (t) => {
+  const pi = await session(t);
+  await pi.tell('before_agent_start');
+  const run = (agent, toolName = 'subagent_run') => pi.tell('tool_call', { toolName, input: { agent } });
+  const refused = run('reviewer');
+  assert.equal(refused.block, true);
+  assert.match(refused.reason, /run_agent instead, with role "reviewer", provider "claude-code" and model "opus"/);
+  for (const [agent, tool] of [['fast'], ['writer'], ['nobody'], [undefined], ['reviewer', 'subagent_continue']])
+    assert.equal(run(agent, tool), undefined, `${agent}`);
+});
+
+test('the profile of this session counts before the files', alone, async (t) => {
+  const pi = await session(t);
+  await pi.tell('before_agent_start');
+  const [bindings, freeze] = ['gentle-pi:session-profile-bindings', 'gentle-pi:session-profile-freeze'].map(Symbol.for);
+  t.after(() => { delete globalThis[bindings]; delete globalThis[freeze]; });
+  const run = (agent) => pi.tell('tool_call', { toolName: 'subagent_run', input: { agent } })?.reason.match(/provider "(.+?)"/)?.[1];
+  const given = async (args) => {
+    await pi.call('run_agent', { task: 'x', ...args });
+    const { role, provider, model } = pi.seen().at(-1).params.arguments;
+    return [role, provider, model];
+  };
+  assert.deepEqual(await given({ role: 'reviewer' }), ['reviewer', undefined, undefined]);
+  globalThis[freeze] = { frozen: new Map([['here', { profile: { modelProfiles: { writer: { model: 'antigravity/gemini-3', thinking: 'high' }, reviewer: 'openai/a/b' } } }]]) };
+  assert.deepEqual([run('writer'), run('reviewer'), run('fast')], ['antigravity', undefined, undefined]);
+  assert.deepEqual(await given({ role: 'reviewer' }), ['reviewer', 'openai', 'a/b']);
+  globalThis[bindings] = new Map([['here', { origin: 'user', modelProfiles: { fast: { model: 'claude-code/haiku' } } }]]);
+  assert.deepEqual([run('writer'), run('fast')], [undefined, 'claude-code']);
+  assert.deepEqual(await given({ role: 'fast' }), ['fast', 'claude-code', 'haiku']);
+  assert.deepEqual(await given({ role: 'fast', model: 'mine' }), ['fast', undefined, 'mine']);
+  assert.deepEqual(await given({ role: 'writer' }), ['writer', undefined, undefined]);
+});
+
+// ── The real Gentle Shell ─────────────────────────────────────────────────
+
+/** A model that calls what the user's message says, then says what it got. */
+async function model(t) {
+  const requests = [];
+  const server = createServer(async (request, response) => {
+    let body = '';
+    for await (const piece of request) body += piece;
+    const { messages = [], tools = [] } = JSON.parse(body || '{}');
+    requests.push(tools.map((tool) => tool.function.name));
+    const last = messages.at(-1);
+    const text = typeof last?.content === 'string' ? last.content : last?.content?.map((part) => part.text).join('');
+    const say = (delta, finish_reason = null) => response.write(`data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', created: 1, model: 'm', choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    const [, name, args] = last?.role === 'user' ? text.match(/CALL (\S+) (.*)/s) ?? [] : [];
+    say(name ? { role: 'assistant', tool_calls: [{ index: 0, id: `c${messages.length}`, type: 'function', function: { name, arguments: args } }] } : { role: 'assistant', content: 'done' });
+    say({}, name ? 'tool_calls' : 'stop');
+    response.end('data: [DONE]\n\n');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.closeAllConnections() ?? server.close());
+  return { url: `http://127.0.0.1:${server.address().port}/v1`, requests };
+}
+
+/** A tab's Gentle Shell, with nothing of the user's. */
+async function shell(t, { program = process.execPath, env = {}, before = () => {}, extension = true } = {}) {
+  const dir = folder(t);
+  const [work, home] = [join(dir, 'work'), join(dir, 'home')];
+  mkdirSync(join(home, 'agent', 'agents'), { recursive: true });
+  mkdirSync(join(home, 'config'), { recursive: true });
+  const { url, requests } = await model(t);
+  const provider = { baseUrl: url, api: 'openai-completions', apiKey: 'none', models: [{ id: 'm' }] };
+  writeFileSync(join(home, 'agent', 'models.json'), JSON.stringify({ providers: { fake: provider } }));
+  writeFileSync(join(home, 'agent', 'agents', 'reviewer.md'), '---\nname: reviewer\ndescription: Reads.\ntools: read\n---\nYou review.');
+  const profiles = { kind: 'gentle-pi.agent_model_profiles', version: 1, active: 'mixed', profiles: { mixed: { reviewer: { model: 'claude-code/opus' } } } };
+  writeFileSync(join(home, 'config', 'profiles.json'), JSON.stringify(profiles));
+  const found = before({ dir, work, home });
+  const args = [SHELL, '--mode', 'rpc', '--session-dir', join(dir, 'sessions'), '--model', 'fake/m',
+    ...(extension ? ['--extension', fileURLToPath(EXTENSION)] : [])];
+  const child = spawn(process.execPath, args, { cwd: work, env: {
+    PATH: [dirname(process.execPath), '/usr/bin', '/bin'].join(':'), HOME: home, TMPDIR: dir,
+    GENTLE_SHELL_HOME: join(home, 'agent'), GENTLE_PI_CONFIG_HOME: join(home, 'config'), PI_OFFLINE: '1',
+    GENTLE_SHELL_INTERACTIVE_HOST: '1', GENTLE_SHELL_NO_AUTO_SETUP: '1',
+    GENTLE_SHELL_AGENTS_PROGRAM: program, GENTLE_SHELL_AGENTS_SESSIONS: join(dir, 'agent-sessions'), GENTLE_SHELL_AGENTS_HARNESS: join(dir, 'harness'), ...env, ...found } });
+  const exited = new Promise((resolve) => child.on('exit', resolve));
+  t.after(async () => { child.kill(); await exited; });
+  let [rest, stderr] = ['', ''];
+  const seen = [];
+  child.stderr.setEncoding('utf8').on('data', (text) => { stderr += text; });
+  child.stdout.setEncoding('utf8').on('data', (text) => {
+    const lines = (rest + text).split('\n');
+    rest = lines.pop();
+    seen.push(...lines.filter((line) => line.startsWith('{')).map((line) => JSON.parse(line)));
+  });
+  const send = (record) => child.stdin.write(`${JSON.stringify(record)}\n`);
+  /** The next record that is so, after what was already found. */
+  let at = 0;
+  const next = (is, what) => until(() => {
+    const found = seen.findIndex((record, ix) => ix >= at && is(record));
+    if (found >= 0) at = found + 1;
+    return seen[found];
+  }, what).catch((error) => { throw new Error(`${error.message}\n${JSON.stringify(seen).slice(-3000)}\n${stderr}`); });
+  /** Calls a tool as the model: what it gave. */
+  const run = async (name, input) => {
+    send({ type: 'prompt', id: 'p', message: `CALL ${name} ${JSON.stringify(input)}` });
+    return (await next(({ type, toolName }) => type === 'tool_execution_end' && toolName === name, `the end of ${name}`));
+  };
+  const settled = () => next(({ type }) => type === 'agent_settled', 'the end of the turn');
+  return { dir, work, home, child, send, next, run, settled, exited, requests, seen, stderr: () => stderr };
+}
+
+const real = { skip: SHELL ? false : 'no gentle-pi installed', timeout: 120_000 };
+const OURS = ['cancel_agent', 'run_agent', 'wait_agent'];
+
+test('in Gentle Shell the first message already has the tools, and one runs', real, async (t) => {
+  const pi = await shell(t);
+  const { result, isError } = await pi.run('run_agent', { role: 'reviewer', task: 'x' });
+  assert.deepEqual([result.content[0].text, isError], ['result of x', false]);
+  assert.deepEqual(pi.requests[0].filter((name) => OURS.includes(name)).sort(), OURS);
+  assert.ok(pi.seen.some(({ widgetKey, widgetLines }) => widgetKey === 'gentle-run-agents' && widgetLines.length === 2));
+  await pi.settled();
+  // The user's profile gives it to Claude.
+  const refused = await pi.run('subagent_run', { agent: 'reviewer', task: 'x' });
+  assert.equal(refused.isError, true);
+  assert.match(refused.result.content[0].text, /Call run_agent instead/);
+});
+
+test('in Gentle Shell the engine follows the permission mode', real, async (t) => {
+  const pi = await shell(t);
+  await pi.run('run_agent', { role: 'reviewer', task: 'x' });
+  await pi.settled();
+  const modes = () => seenIn(pi.work).filter(({ type }) => type === 'set_permission_mode').map(({ mode }) => mode);
+  assert.deepEqual(modes(), ['normal']);
+  pi.send({ type: 'prompt', id: 'm', message: '/gentle:mode yolo' });
+  await until(() => modes().at(-1) === 'yolo', 'yolo');
+  pi.send({ type: 'prompt', id: 'm', message: '/gentle:mode normal' });
+  await until(() => modes().at(-1) === 'normal', 'normal again');
+});
+
+test('in Gentle Shell a stop, a new session and the end reach the engine', real, async (t) => {
+  const pi = await shell(t);
+  const has = (is) => until(() => seenIn(pi.work).find(is), String(is));
+  const starts = () => seenIn(pi.work).filter(({ args }) => args).length;
+  pi.send({ type: 'prompt', id: 'p', message: 'CALL run_agent {"role":"reviewer","task":"work"}' });
+  await has(({ method }) => method === 'tools/call');
+  pi.send({ type: 'abort', id: 'a' });
+  await has(({ type }) => type === 'abort');
+  await pi.settled();
+  pi.send({ type: 'new_session', id: 'n' });
+  await has((record) => record === 'ended');
+  await pi.next(({ widgetKey, widgetLines }) => widgetKey === 'gentle-run-agents' && !widgetLines, 'no tasks');
+  await pi.next(({ command }) => command === 'new_session', 'the new session');
+  await pi.run('run_agent', { role: 'reviewer', task: 'x' });
+  await pi.settled();
+  assert.equal(starts(), 2);
+  pi.child.stdin.end();
+  await pi.exited;
+  assert.equal(seenIn(pi.work).filter((record) => record === 'ended').length, 2);
+});
+
+test('Gentle Shell works as before when the engine cannot start', real, async (t) => {
+  const [broken, before] = [await shell(t, { program: join(tmpdir(), 'nowhere') }), await shell(t, { extension: false })];
+  for (const pi of [broken, before]) {
+    writeFileSync(join(pi.work, 'note.txt'), 'hi');
+    assert.equal((await pi.run('read', { path: 'note.txt' })).result.content[0].text, 'hi');
+    await pi.settled();
+  }
+  const others = ({ requests }) => requests[0].filter((name) => !OURS.includes(name));
+  assert.deepEqual(others(broken), others(before));
+  const { result, isError } = await broken.run('run_agent', { role: 'reviewer', task: 'x' });
+  assert.equal(isError, true);
+  assert.match(result.content[0].text, /nowhere/);
+});
+
+// The real engine starts the user's Claude, here one that speaks its protocol
+// as far as it needs to answer.
+test('with the real engine a role of Claude answers in Gentle Shell', { ...real, skip: real.skip || (ENGINE ? process.platform === 'win32' : 'no engine given') }, async (t) => {
+  const pi = await shell(t, { program: ENGINE, before: ({ dir, work }) => {
+    // It asks git which profile the project has.
+    execFileSync('git', ['init', '-q', work]);
+    mkdirSync(join(dir, 'bin'));
+    const claude = join(dir, 'bin', 'claude');
+    writeFileSync(claude, `#!${process.execPath}
+if (process.argv.includes('--version')) { console.log('9.9.9 (Claude Code)'); process.exit(0); }
+const say = (record) => console.log(JSON.stringify(record));
+let rest = '';
+process.stdin.on('data', (data) => {
+  const lines = (rest + data).split('\\n');
+  rest = lines.pop();
+  for (const { type, request_id, request } of lines.map((line) => JSON.parse(line))) {
+    if (type === 'control_request') say({ type: 'control_response', response: { subtype: 'success', request_id, response: request.subtype === 'initialize' ? { commands: [], models: [{ value: 'opus', displayName: 'Opus' }], account: {} } : {} } });
+    if (type !== 'user') continue;
+    say({ type: 'system', subtype: 'init', session_id: '00000000-0000-4000-8000-000000000001', model: 'opus', tools: [], slash_commands: [], permissionMode: 'default' });
+    say({ type: 'assistant', parent_tool_use_id: null, message: { id: 'm1', role: 'assistant', model: 'opus', content: [{ type: 'text', text: 'It looks good.' }], stop_reason: 'end_turn', usage: { input_tokens: 3, output_tokens: 4 } } });
+    say({ type: 'result', subtype: 'success', is_error: false, result: 'It looks good.', usage: { input_tokens: 3, output_tokens: 4 }, session_id: '00000000-0000-4000-8000-000000000001' });
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+`);
+    chmodSync(claude, 0o755);
+    // The harness is written for an Engram, which only says its version here.
+    writeFileSync(join(dir, 'bin', 'engram'), '#!/bin/sh\necho engram 9.9.9\n', { mode: 0o755 });
+    // Only this Claude, never one of the user's.
+    return { PATH: [dirname(claude), dirname(process.execPath), '/usr/bin', '/bin'].join(':'), GENTLE_SHELL_BIN: SHELL };
+  } });
+  const { result, isError } = await pi.run('run_agent', { role: 'reviewer', task: 'Review it' });
+  assert.equal(isError, false, JSON.stringify(result));
+  assert.match(result.content[0].text, /^Agent agent-\w+ \(reviewer\) finished\.\n\nIt looks good\.$/);
+  const last = pi.seen.filter(({ widgetKey }) => widgetKey === 'gentle-run-agents').at(-1);
+  assert.equal(JSON.parse(last.widgetLines[1]).data.agents[0].status, 'completed');
+});

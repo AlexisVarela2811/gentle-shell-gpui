@@ -166,6 +166,12 @@ export function libraryRows(profiles, { query, maker, used, folds }) {
 
 const routeOf = (model) => `${model.provider}/${model.id}`;
 const known = (models, route) => models.find((model) => routeOf(model) === route);
+// The providers that only run_agent runs, each in the user's own agent.
+export const RUN_AGENT_PROVIDERS = ['claude-code', 'antigravity'];
+export const isOfRunAgent = (route) => RUN_AGENT_PROVIDERS.includes(route.split('/')[0]);
+// Whether it runs all of `keys`: the orchestrator is the session's own agent,
+// and Gentle Shell runs its reviews itself.
+export const runAgentRuns = (keys) => !keys.some((key) => key === ORCHESTRATOR || JOBS.find(([job]) => job === 'review')[1].includes(key));
 // Whether Gentle Shell takes `route` as a model.
 export const isRoute = (route) => /^[A-Za-z0-9._~:@/+%-]+$/.test(route);
 

@@ -784,6 +784,36 @@ impl SessionView {
         self.live_layer.clone()
     }
 
+    /// Whether this session has `run_agent`, for agents of other providers:
+    /// its extension's command says so, wherever the session runs. `None`
+    /// until it lists its commands.
+    pub fn has_run_agent(&self) -> Option<bool> {
+        let command = pi_rpc::extensions::STOP_RUN_AGENT.trim_start_matches('/');
+        let mut commands = self.commands.iter();
+        (!self.commands.is_empty()).then(|| commands.any(|(name, _)| name == command))
+    }
+
+    /// The models this tab's Claude or Antigravity knows, as a profile names
+    /// them. Empty for Gentle Shell.
+    pub fn known_to_run_agent(&self) -> Vec<gentle_core::profiles::ModelChoice> {
+        let provider = match self.agent {
+            None => return Vec::new(),
+            Some(Agent::Claude) => "claude-code",
+            Some(Agent::Antigravity) => "antigravity",
+        };
+        let mut models = self.model_choices();
+        for model in &mut models {
+            model.provider = provider.into();
+        }
+        models
+    }
+
+    /// As when its agent lists only the command `name`.
+    #[cfg(test)]
+    pub(crate) fn lists_command(&mut self, name: &str) {
+        self.commands = vec![(name.trim_start_matches('/').into(), String::new())];
+    }
+
     /// The agent this tab runs when it isn't Gentle Shell.
     pub fn agent(&self) -> Option<Agent> {
         self.agent

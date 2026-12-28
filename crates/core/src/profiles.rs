@@ -38,10 +38,10 @@ pub use pins::{
     serialize_pin,
 };
 pub use routing::{
-    ModelChoice, ORCHESTRATOR, RouteEntry, Routing, THINKING_LEVELS, clamp_level,
-    format_model_price, format_selection, group_by_provider, is_review_role, is_thinking_level,
-    normalize_entry, normalize_model_id, normalize_routing, normalized_json, parse_model_ref,
-    sort_like_shell, thinking_levels,
+    ModelChoice, ORCHESTRATOR, RUN_AGENT_PROVIDERS, RouteEntry, Routing, THINKING_LEVELS,
+    clamp_level, format_model_price, format_selection, group_by_provider, is_of_run_agent,
+    is_review_role, is_thinking_level, normalize_entry, normalize_model_id, normalize_routing,
+    normalized_json, parse_model_ref, sort_like_shell, thinking_levels,
 };
 pub use store::{
     Drops, OrchestratorMode, PROFILE_EXPORT_FILE, ProfileExport, ProfilesFile, bootstrap_profiles,

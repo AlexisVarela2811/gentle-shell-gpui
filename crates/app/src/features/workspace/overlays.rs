@@ -1332,10 +1332,28 @@ impl Workspace {
             .unwrap_or_default();
         let session = self.active_session();
         let view = cx.new(|cx| ProfilesView::new(cwd, models, session, window, cx));
+        let known = self.known_to_run_agent(cx);
+        view.update(cx, |view, _| view.know_models(known));
         if let Some(profile) = profile {
             view.update(cx, |view, cx| view.show_profile(profile, cx));
         }
         self.show_profiles(view, window, cx);
+    }
+
+    /// What the open Claude and Antigravity tabs of the active agent's machine
+    /// say of their models.
+    fn known_to_run_agent(&self, cx: &App) -> Vec<gentle_core::profiles::ModelChoice> {
+        let machine =
+            |session: &Entity<SessionView>| session.read(cx).remote_machine().map(str::to_string);
+        let Some(active) = self.active_session() else {
+            return Vec::new();
+        };
+        let mut sessions = self.sessions();
+        sessions.retain(|session| machine(session) == machine(&active));
+        sessions
+            .iter()
+            .flat_map(|session| session.read(cx).known_to_run_agent())
+            .collect()
     }
 
     /// Show the profiles library `view`, which reads and edits the active

@@ -45,7 +45,9 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
+use gentle_core::activity::is_active_status;
 use pi_rpc::desktop_rpc::{DesktopRecord, decode_widget};
+use pi_rpc::extensions::{RUN_AGENTS_WIDGET, RunAgents};
 use pi_rpc::remote::relay::{self as wire, Activity, Agent, DeviceMessage, Launch, SessionInfo};
 use pi_rpc::remote::{Connection, Stream, plain};
 use pi_rpc::{Incoming, LaunchSpec, PiProcess, StderrTail, UiAnswer, UiMethod, UiRequest};
@@ -892,6 +894,9 @@ impl Session {
 struct Work {
     records: Option<async_channel::Receiver<Value>>,
     pending: HashMap<String, Instant>,
+    /// The last widget with the agents of `run_agent`: nobody can ask for it,
+    /// so who attaches later is told it.
+    run_agents: Option<Value>,
     probe_delay: u8,
     probe_skips: u8,
 }
@@ -925,6 +930,9 @@ impl Work {
                 break;
             };
             told.note(&record);
+            if record["widgetKey"] == RUN_AGENTS_WIDGET {
+                self.run_agents = record["widgetLines"].is_array().then(|| record.clone());
+            }
             active |= match record["type"].as_str() {
                 // The tap synthesizes these for answers and expiry. The
                 // server already records those at the source.
@@ -1085,6 +1093,22 @@ fn note_agents_ended(
         }
     }
     background.len() != before
+}
+
+/// Keep in `background` the agents of `run_agent` at work, when `request` says
+/// them. Whether it changed.
+fn note_run_agents(
+    background: &mut std::collections::BTreeSet<String>,
+    request: &UiRequest,
+) -> bool {
+    let Some(told) = RunAgents::told(&request.method) else {
+        return false;
+    };
+    let before = background.clone();
+    background.retain(|key| !key.starts_with("run-agent:"));
+    let at_work = told.agents.iter().filter(|a| is_active_status(&a.status));
+    background.extend(at_work.map(|agent| format!("run-agent:{}", agent.id)));
+    *background != before
 }
 
 /// An assignment's run as its owner sees it: the stored outcome, whether its
@@ -4388,11 +4412,30 @@ impl Server {
         }
         .map_err(|err| format!("{err:#}"))?;
         Self::apply_agent_env(&mut spec.env, launch);
+        if agent.is_none()
+            && let Err(error) = self.give_run_agent(&mut spec)
+        {
+            // It works without, as it always did.
+            eprintln!("a session opens without run_agent: {error:#}");
+        }
         if let Some(file) = resume {
             spec.args.push("--session".into());
             spec.args.push(file.to_string());
         }
         PiProcess::spawn(&spec).map_err(|err| format!("{err:#}"))
+    }
+
+    /// Give a Gentle Shell session the agents of other providers.
+    fn give_run_agent(&self, spec: &mut LaunchSpec) -> Result<()> {
+        let state = &self.paths.dir;
+        pi_rpc::extensions::give_run_agent(
+            spec,
+            state,
+            &translator()?,
+            &state.join("agent-sessions"),
+            &state.join("harness"),
+        )?;
+        Ok(())
     }
 
     /// Start a session's agent as `start` says, then list and save it and
@@ -4694,7 +4737,8 @@ impl Server {
                         session.sync_work();
                         if !request.method.is_dialog() {
                             let told = session.told.changed();
-                            if note_agents_ended(&mut session.background, &request) || told {
+                            let run = note_run_agents(&mut session.background, &request);
+                            if note_agents_ended(&mut session.background, &request) || told || run {
                                 state.touched(id);
                             }
                             continue;
@@ -5275,6 +5319,10 @@ impl Forwarder {
                     } else {
                         self.deliver(&self.with_earlier(snapshot))?;
                     }
+                    // A woken agent starts with none.
+                    if !woke && let Some(widget) = self.run_agents() {
+                        self.forward(widget)?;
+                    }
                     // The snapshot has the questions, but not the statuses,
                     // widgets, titles and notices.
                     early.retain(|record| match record["type"].as_str() {
@@ -5291,6 +5339,15 @@ impl Forwarder {
                 _ => held.push(record),
             }
         }
+    }
+
+    /// The last widget with the agents of `run_agent`.
+    fn run_agents(&self) -> Option<Value> {
+        let server = self.server.upgrade()?;
+        let mut state = server.state.lock().unwrap();
+        let session = state.session(&self.session)?;
+        session.sync_work();
+        session.work.run_agents.clone()
     }
 
     /// A woken agent could not be read for a snapshot (`why`): no made-up
