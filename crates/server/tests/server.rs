@@ -6202,7 +6202,9 @@ fn phone_access_lists_a_sessions_subagents_and_says_what_one_is_about_when_asked
             "result": {"details": {"gentleAgents": {"taskId": "w2", "agent": worker}}}}),
         subagents_say(tasks("running")),
     ]);
-    let listed = told.listed(|session| session["subagents"].is_object());
+    // A list from just before the turn counts as work leaves out the one at work.
+    let listed =
+        told.listed(|session| session["state"] == "working" && session["subagents"].is_object());
     let entry = |id: &str, name: &str, agent: &str, task: &str, state: &str| json!({"id": id, "name": name, "agent": agent, "task": task, "state": state});
     let first = entry(
         "w1",
