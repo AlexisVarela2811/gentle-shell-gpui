@@ -9,22 +9,24 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{anyhow, bail};
+use anyhow::{Context as _, anyhow, bail};
 use gentle_core::profiles::THINKING_LEVELS;
 use serde_json::{Map, Value, json};
 
 use super::pi::{End, Pi, Usage};
 use super::questions::{Given, Next, Questions};
 use super::subagents::Task;
+use super::tools::RUN;
 use super::{
     ALLOW, ALLOW_SESSION, Agent, Answer, DENY, Dialog, Link, Message, Model, Options, Reply, Spec,
-    permission_title,
+    mcp, permission_title, roles,
 };
 
 pub(super) const SPEC: Spec = Spec {
     kind: "agy",
     name: "Antigravity",
     provider: "antigravity",
+    profile: "antigravity",
     program: "agy",
     install: "install Antigravity first",
     has_project_settings: project::has_settings,
@@ -77,6 +79,8 @@ struct Request {
 struct Call {
     name: String,
     input: Value,
+    /// Its arguments, when it is one of Gentle's.
+    gentle: Option<Value>,
 }
 
 struct Agy {
@@ -113,6 +117,8 @@ struct Agy {
     calls: HashMap<String, Call>,
     /// The subagent of each conversation that called a tool.
     children: HashMap<String, String>,
+    /// The instructions of its role, until the first message takes them.
+    role: Option<String>,
 }
 
 impl Agy {
@@ -139,6 +145,7 @@ impl Agy {
             context: 0,
             calls: HashMap::new(),
             children: HashMap::new(),
+            role: None,
         }
     }
 
@@ -160,7 +167,13 @@ impl Agy {
             .images
             .iter()
             .map(|image| json!({"type": "image", "data": image.data, "mimeType": image.mime}));
-        let text = json!({"type": "text", "text": message.text});
+        // It has no option for them.
+        let role = self.role.take();
+        let text = match role {
+            Some(role) => format!("{role}\n\n# Your task\n\n{}", message.text),
+            None => message.text.clone(),
+        };
+        let text = json!({"type": "text", "text": text});
         let prompt: Vec<_> = [text].into_iter().chain(images).collect();
         let params = json!({"sessionId": self.session, "prompt": prompt});
         let asked = Asked::Prompt(message.id.clone());
@@ -189,7 +202,8 @@ impl Agy {
     /// them by itself too, but only waits for the ones it is given here: with
     /// any other the first message goes before their tools are there.
     fn mcp_servers(&self) -> Vec<Value> {
-        let plugins = self.options.gemini_dir.iter();
+        let has_any = roles::has_mcp(&self.options.role_tools);
+        let plugins = self.options.gemini_dir.iter().filter(|_| has_any);
         let plugins = plugins.map(|dir| dir.join("config").join("plugins"));
         let plugins = plugins.filter_map(|dir| std::fs::read_dir(dir).ok());
         let mut servers = Vec::new();
@@ -206,6 +220,13 @@ impl Agy {
                 servers.push(json!({"name": name, "command": server["command"],
                     "args": server["args"], "env": vars}));
             }
+        }
+        if let Some(gentle) = &self.options.gentle {
+            let vars = gentle.env.iter();
+            let vars = vars.map(|(name, value)| json!({"name": name, "value": value}));
+            let vars: Vec<_> = vars.collect();
+            servers.push(json!({"name": mcp::NAME, "command": gentle.command,
+                "args": mcp::Launch::ARGS, "env": vars}));
         }
         servers
     }
@@ -502,15 +523,17 @@ impl Agy {
         let id = update["toolCallId"].as_str().unwrap_or_default();
         if !self.calls.contains_key(id) {
             let (name, args) = tools::call(update, &self.servers);
+            let gentle = tools::is_gentles(update);
             let call = Call {
                 name: name.into(),
                 input: update["rawInput"].clone(),
+                gentle: gentle.then(|| args.clone()),
             };
             self.calls.insert(id.into(), call);
             // `conversation:call` is a subagent's.
             match id.split_once(':') {
                 Some((child, _)) => self.child_calls(child, id, name, &args, pi),
-                None => self.calls(id, name, args, pi),
+                None => self.calls(id, name, args, gentle, pi),
             }
         }
         if update["status"] != "completed" && update["status"] != "failed" {
@@ -532,16 +555,18 @@ impl Agy {
             self.end_message(End::Stop, pi);
         }
         let call = &self.calls[id];
-        let details = match pi.subagents.get(id) {
-            Some(task) => {
-                if failed {
-                    task.end("failed");
-                }
-                task.details()
+        let details = if let Some(args) = &call.gentle {
+            let task = pi.subagents.of_call(&call.name, args);
+            task.map_or(json!({}), |task| task.details())
+        } else if let Some(task) = pi.subagents.get(id) {
+            if failed {
+                task.end("failed");
             }
-            None => tools::details(&call.name, &call.input, update),
+            task.details()
+        } else {
+            tools::details(&call.name, &call.input, update)
         };
-        let is_agent = call.name == "subagent_run";
+        let is_agent = call.name == RUN && call.gentle.is_none();
         pi.tool_end(id, content, details, failed);
         if is_agent && failed {
             pi.publish_subagents();
@@ -549,13 +574,14 @@ impl Agy {
     }
 
     /// The model calls a tool. Its message ends there: agy tells the call
-    /// after everything else in it, and runs it at once.
-    fn calls(&mut self, id: &str, name: &str, args: Value, pi: &mut Pi) {
+    /// after everything else in it, and runs it at once. `gentle`: it is one
+    /// of Gentle's, which shows its own agents.
+    fn calls(&mut self, id: &str, name: &str, args: Value, gentle: bool, pi: &mut Pi) {
         if !self.writing {
             self.deliver(pi);
         }
         self.writing = true;
-        let agent = (name == "subagent_run").then(|| {
+        let agent = (name == RUN && !gentle).then(|| {
             let text = |key: &str| args[key].as_str();
             let agent = text("agent").unwrap_or("self");
             Task::new(id, agent, text("label"), text("prompt"))
@@ -631,6 +657,27 @@ impl Agy {
             Some("session/request_permission") => {
                 let call = &params["toolCall"];
                 let (name, args) = tools::call(call, &self.servers);
+                let of_kind = |kind: &str| {
+                    let offered = params["options"].as_array().into_iter().flatten();
+                    let mut offered = offered.filter(|option| option["kind"] == kind);
+                    Some(offered.next()?["optionId"].clone())
+                };
+                let choose =
+                    |option: Value| json!({"outcome": {"outcome": "selected", "optionId": option}});
+                // What Gentle's do asks by itself, when it has to.
+                if tools::is_gentles(call)
+                    && let Some(yes) = of_kind("allow_once")
+                {
+                    return respond(link, &id, choose(yes));
+                }
+                if !self
+                    .options
+                    .allows(name, call["name"].as_str().unwrap_or_default())
+                {
+                    let no = of_kind("reject_once").map(choose);
+                    let cancelled = json!({"outcome": {"outcome": "cancelled"}});
+                    return respond(link, &id, no.unwrap_or(cancelled));
+                }
                 let title = permission_title(name, &args, call["rawInput"]["toolSummary"].as_str());
                 let offered = params["options"].as_array().into_iter().flatten();
                 let options: Vec<_> = offered
@@ -698,6 +745,11 @@ impl Agy {
 impl Agent for Agy {
     fn command(&mut self, cwd: &Path, _: &mut Pi) -> anyhow::Result<Command> {
         self.cwd = cwd.into();
+        if let Some(file) = &self.options.role_prompt {
+            let role = std::fs::read_to_string(file);
+            let role = role.with_context(|| format!("Couldn't read {}", file.display()))?;
+            self.role = Some(role);
+        }
         let mut command = crate::command(self.options.program()?);
         command.current_dir(cwd);
         command.arg("acp");

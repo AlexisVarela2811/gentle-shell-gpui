@@ -43,6 +43,14 @@ pub(super) fn decide(spec: &Spec, cwd: &Path, sessions: &Path) -> Trust {
     }
 }
 
+/// Whether the user said that they trust the folder.
+pub(super) fn is_trusted(cwd: &Path, sessions: &Path) -> bool {
+    matches!(
+        known(cwd, &sessions.with_file_name(ANSWERS)),
+        Ok(Some(true))
+    )
+}
+
 pub(super) fn left_out(spec: &Spec) -> String {
     let name = spec.name;
     format!("This project's own {name} settings were left out: the folder isn't trusted.")

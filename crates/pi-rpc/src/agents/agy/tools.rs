@@ -2,10 +2,26 @@
 
 use serde_json::{Value, json};
 
-use crate::agents::tools::{Hunk, diff, text};
+use crate::agents::mcp;
+use crate::agents::tools::{Hunk, diff, gentle, gentle_args, text};
 
 /// The lines around a change that a diff shows, as Pi's does.
 const AROUND: usize = 4;
+
+/// The name in Gentle's server of the tool that `call` calls, when it is there.
+fn of_gentle(call: &Value) -> Option<&str> {
+    let tool = call["name"].as_str()?;
+    let input = &call["rawInput"];
+    if tool == "call_mcp_tool" && input["ServerName"] == mcp::NAME {
+        return input["ToolName"].as_str();
+    }
+    let tool = tool.strip_prefix("mcp_")?.strip_prefix(mcp::NAME)?;
+    tool.strip_prefix('_')
+}
+
+pub(super) fn is_gentles(call: &Value) -> bool {
+    of_gentle(call).is_some()
+}
 
 /// Pi's name and arguments for the tool call `call`. agy names it; one we
 /// don't know goes by its kind. `servers` are the MCP servers' names, which
@@ -14,6 +30,13 @@ pub(super) fn call<'a>(call: &'a Value, servers: &[String]) -> (&'a str, Value) 
     let tool = call["name"].as_str().unwrap_or_default();
     let input = &call["rawInput"];
     let path = &input["Path"];
+    if let Some(name) = of_gentle(call) {
+        let input = match tool {
+            "call_mcp_tool" => &input["Arguments"],
+            _ => input,
+        };
+        return (gentle(name), gentle_args(name, input));
+    }
     match tool {
         "read_file" => {
             let mut args = json!({"path": path});

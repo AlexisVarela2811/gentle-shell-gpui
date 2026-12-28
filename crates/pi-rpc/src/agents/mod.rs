@@ -5,14 +5,21 @@
 //! `pi` tells what happens in Pi's records and `log` keeps it in Pi's session
 //! format; `host` runs the process and answers Pi's commands. What differs
 //! between agents is behind [`Agent`].
+//!
+//! Gentle's own tools reach the agent through `mcp`, whose other end the agent
+//! starts as `agent-rpc mcp`. One of them runs other agents (`children`), each
+//! with one of Pi's definitions (`roles`).
 
 mod agy;
+mod children;
 mod claude;
 mod desktop;
 mod host;
 mod log;
+mod mcp;
 mod pi;
 mod questions;
+mod roles;
 mod subagents;
 mod tools;
 mod trust;
@@ -25,13 +32,17 @@ use gentle_core::profiles::THINKING_LEVELS;
 use gentle_core::tools::summarize;
 use serde_json::{Map, Value, json};
 
+use crate::desktop_rpc::PermissionMode;
 use crate::harness::Harness;
+use children::Waits;
 use pi::Pi;
+use roles::Tools;
 
 const USAGE: &str = "usage: agent-rpc claude|agy --mode rpc (--sessions DIR | --session FILE) \
 [--harness ROOT] [--program FILE], or agent-rpc claude|agy --version; in place of the harness's: \
 claude [--mcp-config FILE] [--settings FILE] [--plugin-dir DIR] [--append-system-prompt-file FILE], \
-agy [--gemini-dir DIR] [--app-data-dir DIR]";
+agy [--gemini-dir DIR] [--app-data-dir DIR]; for one that run_agent starts: --role-prompt FILE \
+[--role-tools NAME,...] [--model ID] [--effort LEVEL] [--permission-mode MODE]";
 
 /// The agents there are.
 const AGENTS: [&Spec; 2] = [&claude::SPEC, &agy::SPEC];
@@ -44,6 +55,8 @@ struct Spec {
     name: &'static str,
     /// Who its models come through.
     provider: &'static str,
+    /// Its name as a provider in the user's profiles.
+    profile: &'static str,
     /// Its program, and what to do when there is none.
     program: &'static str,
     install: &'static str,
@@ -70,6 +83,18 @@ struct Options {
     harness: Option<PathBuf>,
     /// The project's own settings load: the user trusts its folder.
     project_settings: bool,
+    /// The instructions of its role, which make it an agent that `run_agent`
+    /// started: it has none of Gentle's tools, so it starts no other.
+    role_prompt: Option<PathBuf>,
+    /// The tools of the role; any other is refused.
+    role_tools: Tools,
+    /// What a new session starts with.
+    model: Option<String>,
+    effort: Option<String>,
+    mode: Option<String>,
+    waits: Waits,
+    /// How the agent starts the server of Gentle's tools, when it has them.
+    gentle: Option<mcp::Launch>,
     // For claude.
     mcp_config: Option<PathBuf>,
     settings: Option<PathBuf>,
@@ -91,6 +116,13 @@ impl Options {
             session: None,
             harness: None,
             project_settings: false,
+            role_prompt: None,
+            role_tools: None,
+            model: None,
+            effort: None,
+            mode: None,
+            waits: Waits::default(),
+            gentle: None,
             mcp_config: None,
             settings: None,
             plugin_dir: None,
@@ -99,6 +131,49 @@ impl Options {
             app_data_dir: None,
             version: false,
         }
+    }
+
+    /// Whether its role may use the tool that Pi names `name` and the agent
+    /// `raw`.
+    fn allows(&self, name: &str, raw: &str) -> bool {
+        let Some(tools) = &self.role_tools else {
+            // An agent that `run_agent` started starts no other.
+            return self.role_prompt.is_none() || name != tools::RUN;
+        };
+        tools.iter().any(|tool| match tool.as_str() {
+            "mcp" => raw.contains("mcp"),
+            server if server.starts_with("mcp__") => raw.starts_with(server),
+            tool => tool == name,
+        })
+    }
+
+    /// Sets one of the options that aren't a path.
+    fn set(&mut self, name: &str, value: String) -> Result<(), String> {
+        match name {
+            "--role-tools" => {
+                let names = value.split(',').filter(|name| !name.is_empty());
+                self.role_tools = Some(names.map(String::from).collect());
+            }
+            "--model" => self.model = Some(value),
+            "--effort" => self.effort = Some(value),
+            "--permission-mode" => {
+                let mode = value.parse::<PermissionMode>();
+                mode.map_err(|_| format!("there is no permission mode {value:?}"))?;
+                self.mode = Some(value);
+            }
+            // `RUN,WAIT`, for the tests, which can't wait as long.
+            _ => {
+                let ms = |text: &str| text.parse().ok().map(std::time::Duration::from_millis);
+                let waits = value.split_once(',').and_then(|(run, wait)| {
+                    Some(Waits {
+                        run: ms(run)?,
+                        wait: ms(wait)?,
+                    })
+                });
+                self.waits = waits.ok_or("--wait-ms takes RUN,WAIT")?;
+            }
+        }
+        Ok(())
     }
 
     /// Takes the paths that weren't given from `harness`.
@@ -135,6 +210,15 @@ impl Options {
 /// 2: it was started wrong. 1: the agent couldn't start or died, with the
 /// reason on stderr. 0: whoever started it closed its input.
 pub fn run(args: Vec<String>) -> i32 {
+    if args == ["mcp"] {
+        return match mcp::pipe() {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("agent-rpc: {error:#}");
+                1
+            }
+        };
+    }
     let options = match parse(args) {
         Ok(options) => options,
         Err(error) => {
@@ -172,6 +256,12 @@ fn parse(args: Vec<String>) -> Result<Options, String> {
                 }
                 continue;
             }
+            "--role-tools" | "--model" | "--effort" | "--permission-mode" | "--wait-ms" => {
+                let value = args.next().ok_or(format!("{name} needs a value"))?;
+                options.set(&name, value)?;
+                continue;
+            }
+            "--role-prompt" => &mut options.role_prompt,
             "--program" => &mut options.program,
             "--sessions" => &mut options.sessions,
             "--session" => &mut options.session,

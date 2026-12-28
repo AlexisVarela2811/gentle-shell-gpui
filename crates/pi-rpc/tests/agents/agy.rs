@@ -77,7 +77,7 @@ fn update(update: Value) -> Value {
         "params": {"sessionId": SESSION, "update": update}}})
 }
 
-fn said(text: &str) -> Value {
+pub fn said(text: &str) -> Value {
     update(json!({"sessionUpdate": "agent_message_chunk",
         "content": {"type": "text", "text": text}}))
 }
@@ -88,7 +88,7 @@ fn thought(text: &str) -> Value {
 }
 
 /// The model finished a message, with `used` tokens in the context.
-fn used(used: u64) -> Value {
+pub fn used(used: u64) -> Value {
     update(json!({"sessionUpdate": "usage_update", "used": used, "size": 1000}))
 }
 
@@ -123,12 +123,12 @@ fn call(id: &str, name: &str, input: &Value, more: &Value) -> Value {
     with(call, more)
 }
 
-fn tool(id: &str, name: &str, input: &Value, more: &Value) -> Value {
+pub fn tool(id: &str, name: &str, input: &Value, more: &Value) -> Value {
     let start = json!({"sessionUpdate": "tool_call"});
     update(with(start, &call(id, name, input, more)))
 }
 
-fn tool_ends(id: &str, more: &Value) -> Value {
+pub fn tool_ends(id: &str, more: &Value) -> Value {
     let end = json!({"sessionUpdate": "tool_call_update", "toolCallId": id,
         "status": "completed"});
     update(with(end, more))
@@ -139,13 +139,13 @@ fn output(text: &str) -> Value {
 }
 
 /// Asks as `r1` for permission to run `input`, the call `t1`.
-fn may_i(input: &Value, options: Value) -> Value {
+pub fn may_i(input: &Value, options: Value) -> Value {
     let call = call("t1", "run_command", input, &json!({}));
     json!({"say": {"jsonrpc": "2.0", "id": "r1", "method": "session/request_permission",
         "params": {"sessionId": SESSION, "toolCall": call, "options": options}}})
 }
 
-fn allow_or_deny() -> Value {
+pub fn allow_or_deny() -> Value {
     json!([{"optionId": "allow", "name": "Allow", "kind": "allow_once"},
         {"optionId": "deny", "name": "Deny", "kind": "reject_once"}])
 }
@@ -177,7 +177,7 @@ pub fn with_agy() -> Folder {
 
 impl Folder {
     /// The params of each `method` agy was sent.
-    fn sent(&self, method: &str) -> Vec<Value> {
+    pub fn sent(&self, method: &str) -> Vec<Value> {
         let lines = self.received().into_iter();
         let mut lines: Vec<_> = lines.filter(|line| line["method"] == method).collect();
         lines.iter_mut().map(|line| line["params"].take()).collect()
@@ -191,7 +191,7 @@ impl Folder {
     }
 
     /// What agy was answered to its request `id`, whole.
-    fn reply_to(&self, id: &str) -> Value {
+    pub fn reply_to(&self, id: &str) -> Value {
         let mut lines = self.received().into_iter();
         lines.find(|line| line["id"] == id).unwrap()
     }
@@ -231,13 +231,18 @@ fn agy_starts_contained_and_hears_who_we_are() {
     );
     // Named here, agy answers once they are ready.
     let work = folder.dir.join("work");
+    let mut opened = folder.sent("session/new");
+    let servers = opened[0]["mcpServers"].as_array_mut().unwrap();
+    let gentle = servers.pop().unwrap();
     assert_eq!(
-        folder.sent("session/new"),
+        opened,
         [
             json!({"cwd": work, "mcpServers": [{"name": "engram", "command": "/opt/engram",
             "args": ["mcp"], "env": [{"name": "A", "value": "b"}]}]})
         ]
     );
+    assert_eq!(gentle["name"], "gentle");
+    assert_eq!(gentle["args"], json!(["agent-rpc", "mcp"]));
     assert!(folder.sent("session/set_config_option").is_empty());
 }
 

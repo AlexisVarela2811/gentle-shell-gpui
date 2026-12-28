@@ -30,19 +30,42 @@ extern "C" fn before_main() {
     let Ok(program) = std::env::current_exe() else {
         return;
     };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|word| word == "agent-rpc") {
+        // As the app and the server do. A real start ignores this signal
+        // before `main`, which hasn't come.
+        #[cfg(unix)]
+        // SAFETY: it only says what the signal does.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        }
+        std::process::exit(pi_rpc::agents::run(args[1..].to_vec()));
+    }
     let play = match program.file_stem().and_then(|name| name.to_str()) {
         Some("claude") => crate::claude::play,
         Some("agy") => crate::agy::play,
+        Some("gentle-shell") => |dir: &Path| play(dir, |_| None),
         _ => return,
     };
-    let args: Vec<String> = std::env::args().skip(1).collect();
     if args == ["--version"] {
         println!("9.9.9");
         std::process::exit(0);
     }
     let dir = program.parent().unwrap();
     let save = |name: &str, lines: String| std::fs::write(dir.join(name), lines).unwrap();
-    save("args", args.iter().map(|arg| format!("{arg}\n")).collect());
+    // Several can start at once: each takes a number of its own. The system
+    // lets go of the file when this process ends, however it ends.
+    let (start, running) = (1..)
+        .find_map(|start| {
+            let file = std::fs::File::create_new(running(dir, start));
+            Some((start, file.ok()?))
+        })
+        .unwrap();
+    running.lock().unwrap();
+    START.store(start, std::sync::atomic::Ordering::Relaxed);
+    let args: String = args.iter().map(|arg| format!("{arg}\n")).collect();
+    save(&format!("args-{start}"), args.clone());
+    save("args", args);
     let vars = std::env::vars_os();
     let vars = vars.map(|(name, value)| (name.into_string(), value.into_string()));
     let vars = vars.filter_map(|(name, value)| Some((name.ok()?, value.ok()?)));
@@ -51,15 +74,23 @@ extern "C" fn before_main() {
         vars.map(|(name, value)| format!("{name}={value}\n"))
             .collect(),
     );
-    let starts = dir.join("starts");
-    let before = std::fs::read_to_string(&starts).unwrap_or_default();
-    // The system lets go of it when this process ends, however it ends.
-    let running = running(dir, before.lines().count() + 1);
-    let running = std::fs::File::create(running).unwrap();
-    running.lock().unwrap();
-    std::fs::write(starts, before + "start\n").unwrap();
+    append(&dir.join("starts"), "start");
     play(dir);
     std::process::exit(0);
+}
+
+/// Which start of the stand-in this process is.
+static START: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Adds a line, in one piece: other processes can be adding theirs.
+fn append(file: &Path, line: &str) {
+    let file = std::fs::File::options()
+        .append(true)
+        .create(true)
+        .open(file);
+    file.unwrap()
+        .write_all(format!("{line}\n").as_bytes())
+        .unwrap();
 }
 
 /// The file the stand-in's `start`th process holds locked while it runs.
@@ -69,25 +100,24 @@ fn running(dir: &Path, start: usize) -> PathBuf {
 
 /// Plays `script-N.json`, N counting the starts. A step is `{"want": part,
 /// "as": name}` (wait for a line that has `part`), `{"say": record}` (with
-/// `$name/pointer` filled in from what was wanted), or `{"exit": code}`. What
+/// `$name/pointer` filled in from what was wanted), `{"file": name}` (wait
+/// until the test makes it), or `{"exit": code}`. What
 /// `usual_answer` answers is answered by itself unless the script opens with
 /// `"by hand"`. Then it reads until its input ends.
 pub fn play(dir: &Path, mut usual_answer: impl FnMut(&Value) -> Option<Vec<Value>>) {
-    let starts = std::fs::read_to_string(dir.join("starts")).unwrap();
-    let script = dir.join(format!("script-{}.json", starts.lines().count()));
-    let script = std::fs::read_to_string(script).unwrap_or("[]".into());
+    let start = START.load(std::sync::atomic::Ordering::Relaxed);
+    let script = std::fs::read_to_string(dir.join(format!("script-{start}.json")));
+    // The one of every start that has none of its own.
+    let script = script.or_else(|_| std::fs::read_to_string(dir.join("script-0.json")));
+    let script = script.unwrap_or("[]".into());
     let mut steps: VecDeque<Value> = serde_json::from_str(&script).unwrap();
     let by_hand = steps.pop_front_if(|step| step == "by hand").is_some();
-    let received = std::fs::File::options()
-        .append(true)
-        .create(true)
-        .open(dir.join("received"));
-    let mut received = received.unwrap();
+    let received = dir.join("received");
     let mut lines = std::io::stdin().lock().lines();
     let mut next = || -> Option<Value> {
         loop {
             let line = lines.next()?.ok()?;
-            writeln!(received, "{line}").unwrap();
+            append(&received, &line);
             let line: Value = serde_json::from_str(&line).unwrap();
             match (!by_hand).then(|| usual_answer(&line)).flatten() {
                 Some(answer) => answer.iter().for_each(say),
@@ -110,6 +140,14 @@ pub fn play(dir: &Path, mut usual_answer: impl FnMut(&Value) -> Option<Vec<Value
             }
         } else if let Some(record) = step.get("say") {
             say(&filled(record, &Value::Object(known.clone())));
+        } else if let Some(name) = step["file"].as_str() {
+            while !dir.join(name).exists() {
+                if !dir.exists() {
+                    // The test failed, and won't make it.
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
         } else if let Some(code) = step["exit"].as_i64() {
             eprintln!("{}", step["stderr"].as_str().unwrap_or_default());
             std::process::exit(code as i32);
@@ -165,6 +203,8 @@ pub struct Folder {
     pub work: PathBuf,
     /// The user's home, when it isn't the real one.
     pub home: Option<PathBuf>,
+    /// More of the environment, over [`Folder::env`].
+    pub vars: Vec<(&'static str, std::ffi::OsString)>,
 }
 
 impl Folder {
@@ -182,6 +222,7 @@ impl Folder {
             agent,
             base: Vec::new(),
             home: None,
+            vars: Vec::new(),
         };
         let stand_in = folder.program();
         let program = std::env::current_exe().unwrap();
@@ -201,25 +242,27 @@ impl Folder {
 
     /// What a translator is started with, so that nothing of the user's own
     /// Gentle Shell is read: neither its programs nor what it trusts.
-    pub fn env(&self) -> [(&'static str, PathBuf); 4] {
+    pub fn env(&self) -> [(&'static str, PathBuf); 5] {
         [
             // No Gentle Shell to generate a harness with: each test has its own.
             ("GENTLE_SHELL_BIN", self.dir.join("none")),
             ("GENTLE_SHELL_CONFIG", self.dir.join("none.json")),
             ("GENTLE_SHELL_ARGS", PathBuf::new()),
             ("GENTLE_SHELL_HOME", self.dir.join("gentle-shell")),
+            ("GENTLE_PI_CONFIG_HOME", self.dir.join("gentle-ai")),
         ]
     }
 
     /// Writes the `name` file of Gentle Shell's agent folder.
     pub fn gentle_shell(&self, name: &str, text: &str) -> PathBuf {
-        let dir = self.dir.join("gentle-shell");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(name), text).unwrap();
-        dir.join(name)
+        let file = self.dir.join("gentle-shell").join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, text).unwrap();
+        file
     }
 
-    /// What the stand-in does on its `start`th start.
+    /// What the stand-in does on its `start`th start; 0 for any without its
+    /// own.
     pub fn script(&self, start: usize, steps: &[Value]) -> &Self {
         let path = self.dir.join(format!("script-{start}.json"));
         std::fs::write(path, Value::from(steps).to_string()).unwrap();
@@ -259,14 +302,13 @@ impl Folder {
     /// can take one to say so.
     pub fn agent_ends(&self, start: usize) -> bool {
         let running = std::fs::File::open(running(&self.dir, start)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while running.try_lock().is_err() {
-            if Instant::now() > deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        true
+        soon(|| running.try_lock().is_ok())
+    }
+
+    /// How many times the agent was started.
+    pub fn starts(&self) -> usize {
+        let starts = std::fs::read_to_string(self.dir.join("starts"));
+        starts.unwrap_or_default().lines().count()
     }
 }
 
@@ -274,6 +316,18 @@ impl Drop for Folder {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Whether `it` is so, now or in a moment.
+pub fn soon(it: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !it() {
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
 }
 
 pub struct Translator {
@@ -293,6 +347,7 @@ impl Translator {
             .env("GS_ARGS", args)
             .env("CLAUDE_AGENT_SDK_VERSION", "1.0")
             .envs(folder.env())
+            .envs(folder.vars.iter().map(|(name, value)| (name, value)))
             .envs(folder.home.iter().map(|home| ("HOME", home)))
             .envs(folder.home.iter().map(|home| ("USERPROFILE", home)))
             .current_dir(&folder.work)

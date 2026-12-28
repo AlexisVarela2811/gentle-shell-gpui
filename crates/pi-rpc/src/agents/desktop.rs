@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 
+use super::host::Gentle;
 use super::pi::Pi;
 use super::{Agent, Link, Reply};
 use crate::desktop_rpc::{PermissionMode, SCHEMA};
@@ -23,6 +24,7 @@ pub(super) fn request(
     payload: &str,
     name: &str,
     agent: &mut dyn Agent,
+    gentle: Option<&mut Gentle>,
     pi: &mut Pi,
     link: &mut Link,
 ) {
@@ -57,6 +59,13 @@ pub(super) fn request(
         Some("list_subagents") => (reply(""), Ok(pi.subagents.list())),
         Some("cancel_subagent") => {
             let id = params["id"].as_str().unwrap_or_default();
+            if let Some(gentle) = gentle.filter(|_| pi.subagents.is_ours(id)) {
+                gentle.children.stop(id, pi, &mut gentle.server);
+                let task = pi.subagents.get(id).map(|task| task.listed());
+                let data = json!({"agent": task, "requested": true});
+                pi.reply(reply(""), Ok(data));
+                return;
+            }
             if pi.subagents.get(id).is_some() {
                 agent.stop_subagent(id, reply("agents_unavailable"), pi, link);
                 return;

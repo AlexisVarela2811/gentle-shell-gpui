@@ -4,7 +4,7 @@
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -12,7 +12,9 @@ use gentle_core::profiles::thinking_levels;
 use gentle_core::sessions::manage::clean_name;
 use serde_json::{Value, json};
 
+use super::children::{self, Children};
 use super::log::Log;
+use super::mcp::{self, Server};
 use super::pi::Pi;
 use super::trust::{self, Trust};
 use super::{Agent, Answer, Image, Link, Message, Options, Reply, desktop, uuid};
@@ -21,9 +23,9 @@ use crate::harness::{self, Harness};
 
 /// How long the agent has to end by itself. Whoever started us waits 3 s
 /// before it kills everything.
-const GRACE: Duration = Duration::from_secs(2);
+pub(super) const GRACE: Duration = Duration::from_secs(2);
 
-enum Input {
+pub(super) enum Input {
     /// A line from whoever started us.
     Command(Value),
     /// They closed our input.
@@ -37,6 +39,16 @@ enum Input {
     Agent { start: u32, record: Value },
     /// That process ended, with what it wrote to stderr last.
     Ended { start: u32, stderr: String },
+    /// The agent called one of Gentle's tools.
+    Mcp(mcp::Event),
+    /// An agent that `run_agent` started said or did something.
+    Child(children::Event),
+}
+
+/// Gentle's own tools: their server, and the agents one of them runs.
+pub(super) struct Gentle {
+    pub server: Server,
+    pub children: Children,
 }
 
 const ANSWER_FIRST: &str = "Answer first whether you trust this folder";
@@ -58,6 +70,8 @@ struct Host {
     early: Vec<Value>,
     /// The question whether to trust the folder, while it waits.
     asking: Option<Asking>,
+    /// None in an agent that `run_agent` started.
+    gentle: Option<Gentle>,
 }
 
 struct Asking {
@@ -78,7 +92,7 @@ enum Then {
 }
 
 /// Runs a session until its input or its agent ends; the exit code.
-pub(super) fn run(options: Options) -> Result<i32> {
+pub(super) fn run(mut options: Options) -> Result<i32> {
     let cwd = std::env::current_dir().context("Couldn't tell the working folder")?;
     let beside = || options.session.as_ref()?.parent().map(Path::to_path_buf);
     let sessions = options.sessions.clone().or_else(beside);
@@ -86,15 +100,38 @@ pub(super) fn run(options: Options) -> Result<i32> {
     let spec = options.spec;
     let log = match &options.session {
         Some(file) => Log::open(file, spec.kind, spec.name, &cwd)?,
-        None => Log::create(&sessions, spec.kind, &cwd),
+        None => {
+            let mut log = Log::create(&sessions, spec.kind, &cwd);
+            log.chosen_model = options.model.clone();
+            log.chosen_effort = options.effort.clone();
+            log.chosen_mode = options.mode.clone();
+            log
+        }
     };
     let (input, inputs) = channel();
     #[cfg(unix)]
     on_signal(input.clone())?;
+    let mut pi = Pi::new(log, spec.provider);
+    let mut gentle = None;
+    if options.role_prompt.is_none() {
+        let mcp = input.clone();
+        let started = Server::start(&sessions.with_file_name("mcp"), move |event| {
+            mcp.send(Input::Mcp(event)).is_ok()
+        });
+        match started {
+            Ok(server) => {
+                options.gentle = Some(server.launch.clone());
+                let children = Children::new(options.clone(), &cwd, &sessions, input.clone());
+                gentle = Some(Gentle { server, children });
+            }
+            // The rest of the session works without them.
+            Err(error) => pi.warn(&format!("Gentle's tools aren't available: {error:#}")),
+        }
+    }
     let mut host = Host {
         agent: (spec.new)(options.clone()),
         options,
-        pi: Pi::new(log, spec.provider),
+        pi,
         child: None,
         link: Link(None),
         start: 0,
@@ -103,6 +140,7 @@ pub(super) fn run(options: Options) -> Result<i32> {
         input,
         early: Vec::new(),
         asking: None,
+        gentle,
     };
     match host.options.harness.clone() {
         // It can take seconds, and the session has to show meanwhile.
@@ -117,8 +155,16 @@ pub(super) fn run(options: Options) -> Result<i32> {
     }
     read_commands(host.input.clone())?;
     let ended = host.serve(&inputs);
+    // All at the same time: whoever started us doesn't wait long.
+    let deadline = Instant::now() + GRACE + Duration::from_millis(600);
+    if let Some(gentle) = &host.gentle {
+        gentle.children.end();
+    }
     if let Some(child) = host.child {
         stop(child, host.link);
+    }
+    if let Some(gentle) = &mut host.gentle {
+        gentle.children.wait_ended(&inputs, deadline);
     }
     ended
 }
@@ -257,8 +303,35 @@ fn on_signal(input: Sender<Input>) -> Result<()> {
 
 impl Host {
     fn serve(&mut self, inputs: &Receiver<Input>) -> Result<i32> {
-        while let Ok(input) = inputs.recv() {
+        loop {
+            let calls = self.gentle.as_ref();
+            let input = match calls.and_then(|gentle| gentle.children.deadline()) {
+                Some(at) => inputs.recv_timeout(at.saturating_duration_since(Instant::now())),
+                None => inputs.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            let input = match input {
+                Ok(input) => input,
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(Gentle { server, children }) = &mut self.gentle {
+                        children.answer_waiting(Instant::now(), server);
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => return Ok(0),
+            };
             match input {
+                Input::Mcp(event) => {
+                    if let Some(Gentle { server, children }) = &mut self.gentle
+                        && let Some(request) = server.received(event)
+                    {
+                        children.requested(request, &mut self.pi, server);
+                    }
+                }
+                Input::Child(event) => {
+                    if let Some(Gentle { server, children }) = &mut self.gentle {
+                        children.received(event, &mut self.pi, server);
+                    }
+                }
                 Input::Command(command) => self.command(command)?,
                 Input::Closed => return Ok(0),
                 #[cfg(unix)]
@@ -290,12 +363,14 @@ impl Host {
             if let Some(asking) = closed {
                 self.trust_answered(asking, &Answer::Cancelled)?;
             }
+            if let Some(gentle) = &mut self.gentle {
+                gentle.children.close_dialogs(&mut self.pi);
+            }
             if self.pi.broken {
                 // Nobody reads us.
                 return Ok(0);
             }
         }
-        Ok(0)
     }
 
     /// Starts the agent, now or once the user says whether they trust the
@@ -440,6 +515,11 @@ impl Host {
                 if let Some(asking) = self.asking.take_if(|asking| asking.dialog == dialog) {
                     return self.trust_answered(asking, &answer);
                 }
+                if let Some(gentle) = &mut self.gentle
+                    && gentle.children.answered(&dialog, &command, &mut self.pi)
+                {
+                    return Ok(());
+                }
                 let link = &mut self.link;
                 self.agent.answered(&dialog, answer, &mut self.pi, link);
             }
@@ -512,6 +592,9 @@ impl Host {
                 if self.pi.busy() {
                     self.pi.stop(reply);
                     self.agent.interrupt(link);
+                    if let Some(Gentle { server, children }) = &mut self.gentle {
+                        children.stop_turn(&mut self.pi, server);
+                    }
                     return None;
                 }
                 Ok(Value::Null)
@@ -575,7 +658,8 @@ impl Host {
             "/gentle:desktop" => {
                 self.pi.reply(reply, Ok(json!({"disposition": "handled"})));
                 let name = self.options.spec.name;
-                desktop::request(rest, name, &mut *self.agent, &mut self.pi, &mut self.link);
+                let (agent, gentle) = (&mut *self.agent, self.gentle.as_mut());
+                desktop::request(rest, name, agent, gentle, &mut self.pi, &mut self.link);
                 return None;
             }
             "/gentle-ui:event" => return Some((reply, Ok(json!({"disposition": "handled"})))),
@@ -706,6 +790,9 @@ impl Host {
     /// Shows the conversation of `log` instead. From here on the agent there
     /// was only ends, away from the user's sight.
     fn leave(&mut self, log: Log) {
+        if let Some(Gentle { server, children }) = &mut self.gentle {
+            children.stop_all(&mut self.pi, server);
+        }
         self.pi.cut(true);
         self.start += 1;
         self.pi.replace_log(log);

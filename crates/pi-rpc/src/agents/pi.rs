@@ -841,17 +841,23 @@ impl Pi {
 
     /// Shows `dialog`; its answer comes back with the id given here.
     pub fn ask(&mut self, dialog: Dialog) -> String {
-        let id = self.ui_id();
-        let record = match dialog {
+        self.show(match dialog {
             Dialog::Select { title, options } => {
-                json!({"type": "extension_ui_request", "id": id, "method": "select",
-                    "title": title, "options": options})
+                json!({"method": "select", "title": title, "options": options})
             }
             Dialog::Input { title, placeholder } => {
-                json!({"type": "extension_ui_request", "id": id, "method": "input",
-                    "title": title, "placeholder": placeholder})
+                json!({"method": "input", "title": title, "placeholder": placeholder})
             }
-        };
+        })
+    }
+
+    /// The same for any of Pi's dialogs, with the fields of `dialog`.
+    pub fn show(&mut self, dialog: Value) -> String {
+        let id = self.ui_id();
+        let mut record = json!({"type": "extension_ui_request", "id": id});
+        for (key, value) in dialog.as_object().into_iter().flatten() {
+            record[key] = value.clone();
+        }
         self.dialogs.insert(id.clone());
         if self.open.is_some() {
             self.held.push(Held::Dialog(record));

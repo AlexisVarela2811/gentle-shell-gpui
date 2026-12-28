@@ -1,0 +1,322 @@
+//! Gentle's tools for an agent that isn't Pi: an MCP server, which is this
+//! translator. The agent starts `agent-rpc mcp` as a server on stdio, and that
+//! is only a pipe to the translator, over this computer's loopback (the same
+//! on every system) with a token that only the agent's private configuration
+//! has. What the tools do is not here: [`Server::received`] gives each call,
+//! and whoever runs it answers when it wants.
+
+use std::collections::HashMap;
+use std::io::{BufRead as _, BufReader, Read, Write};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context as _, Result};
+use serde_json::{Value, json};
+use subtle::ConstantTimeEq as _;
+
+use super::uuid;
+use crate::remote::write_private;
+
+/// The server's name, which the agents put before its tools'.
+pub(super) const NAME: &str = "gentle";
+const PORT: &str = "GENTLE_MCP_PORT";
+const TOKEN: &str = "GENTLE_MCP_TOKEN";
+/// The protocol's versions this speaks: the tools are the same in all.
+const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+/// How long claude may wait for a tool: a review by the user takes up to 30
+/// minutes.
+const TOOL_TIMEOUT: Duration = Duration::from_secs(31 * 60);
+
+const PARSE_ERROR: i64 = -32700;
+const NO_SUCH_METHOD: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+
+/// How an agent starts the pipe.
+#[derive(Clone)]
+pub(super) struct Launch {
+    pub command: PathBuf,
+    pub env: [(&'static str, String); 2],
+    /// The same, as claude's `--mcp-config` takes it.
+    pub config: PathBuf,
+}
+
+impl Launch {
+    pub const ARGS: [&str; 2] = ["agent-rpc", "mcp"];
+}
+
+/// What comes from the pipes.
+pub(super) enum Event {
+    Open { conn: u64, stream: TcpStream },
+    Line { conn: u64, record: Value },
+    Closed { conn: u64 },
+}
+
+/// A request that waits for its answer.
+pub(super) struct Call {
+    conn: u64,
+    id: Value,
+    /// What its progress goes under, when the agent wants it, and how much
+    /// was told.
+    progress: Value,
+    told: u64,
+}
+
+impl Call {
+    pub fn is(&self, conn: u64, id: &Value) -> bool {
+        self.conn == conn && self.id == *id
+    }
+
+    pub fn came_from(&self, conn: u64) -> bool {
+        self.conn == conn
+    }
+}
+
+/// What the server can't answer by itself.
+pub(super) enum Request {
+    /// The tools there are.
+    Tools(Call),
+    Call {
+        call: Call,
+        tool: String,
+        args: Value,
+    },
+    /// The agent doesn't wait for this call any more.
+    Cancelled { conn: u64, id: Value },
+    /// Nor for any of this pipe's.
+    Gone { conn: u64 },
+}
+
+pub(super) struct Server {
+    pub launch: Launch,
+    clients: HashMap<u64, TcpStream>,
+}
+
+impl Server {
+    /// Listens, and gives what comes to `input` until that says no. The
+    /// configuration goes in `dir`.
+    pub fn start(
+        dir: &Path,
+        input: impl Fn(Event) -> bool + Clone + Send + 'static,
+    ) -> Result<Self> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .context("Couldn't listen on this computer")?;
+        let port = listener.local_addr()?.port().to_string();
+        let token = uuid();
+        let command = std::env::current_exe().context("Couldn't tell our own program")?;
+        let env = [(PORT, port), (TOKEN, token.clone())];
+        let vars: serde_json::Map<_, _> = env
+            .iter()
+            .map(|(name, value)| (name.to_string(), json!(value)))
+            .collect();
+        let config = json!({"mcpServers": {NAME: {"type": "stdio", "command": command,
+            "args": Launch::ARGS, "env": vars, "timeout": TOOL_TIMEOUT.as_millis() as u64}}});
+        let name = format!("{}.json", uuid());
+        write_private(dir, &name, config.to_string().as_bytes())
+            .with_context(|| format!("Couldn't write in {}", dir.display()))?;
+        let launch = Launch {
+            command,
+            env,
+            config: dir.join(name),
+        };
+        let server = Self {
+            launch,
+            clients: HashMap::new(),
+        };
+        let thread = std::thread::Builder::new().name("agent-mcp".into());
+        thread.spawn(move || {
+            for (conn, stream) in (0..).zip(listener.incoming()) {
+                let Ok(stream) = stream else {
+                    // Too many files open, or a client that left already.
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                };
+                let (token, input) = (token.clone(), input.clone());
+                std::thread::spawn(move || read(conn, stream, &token, &input));
+            }
+        })?;
+        Ok(server)
+    }
+
+    /// Takes in `event`, and answers what the protocol itself asks.
+    pub fn received(&mut self, event: Event) -> Option<Request> {
+        let (conn, record) = match event {
+            Event::Open { conn, stream } => {
+                self.clients.insert(conn, stream);
+                return None;
+            }
+            Event::Closed { conn } => {
+                self.clients.remove(&conn);
+                return Some(Request::Gone { conn });
+            }
+            Event::Line { conn, record } => (conn, record),
+        };
+        let params = &record["params"];
+        let call = Call {
+            conn,
+            id: record["id"].clone(),
+            progress: params["_meta"]["progressToken"].clone(),
+            told: 0,
+        };
+        let method = record["method"].as_str();
+        if method == Some("notifications/cancelled") {
+            let id = params["requestId"].clone();
+            return Some(Request::Cancelled { conn, id });
+        }
+        if call.id.is_null() {
+            if !record.is_object() {
+                self.refuse(&call, PARSE_ERROR, "This isn't a JSON object");
+            }
+            // Any other notification asks for nothing.
+            return None;
+        }
+        match method {
+            Some("initialize") => {
+                let asked = params["protocolVersion"].as_str();
+                let version = VERSIONS.into_iter().find(|known| Some(*known) == asked);
+                let result = json!({"protocolVersion": version.unwrap_or(VERSIONS[0]),
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": NAME, "version": env!("CARGO_PKG_VERSION")}});
+                self.result(&call, result);
+            }
+            Some("ping") => self.result(&call, json!({})),
+            Some("tools/list") => return Some(Request::Tools(call)),
+            Some("tools/call") => {
+                return Some(Request::Call {
+                    call,
+                    tool: params["name"].as_str().unwrap_or_default().into(),
+                    args: params["arguments"].clone(),
+                });
+            }
+            Some(method) => {
+                let error = format!("There is no {method} here");
+                self.refuse(&call, NO_SUCH_METHOD, &error);
+            }
+            // An answer: we ask nothing.
+            None => {}
+        }
+        None
+    }
+
+    /// The tools, as MCP describes each.
+    pub fn tools(&mut self, call: &Call, tools: Value) {
+        self.result(call, json!({"tools": tools}));
+    }
+
+    /// The end of a tool call, with MCP's blocks: text, images.
+    pub fn answer(&mut self, call: &Call, content: Value, is_error: bool) {
+        self.result(call, json!({"content": content, "isError": is_error}));
+    }
+
+    pub fn no_such_tool(&mut self, call: &Call, tool: &str) {
+        self.refuse(call, INVALID_PARAMS, &format!("There is no tool {tool}"));
+    }
+
+    /// How a call goes, when the agent wants to know: it also tells it that
+    /// the call is alive.
+    pub fn progress(&mut self, call: &mut Call, message: &str) {
+        if call.progress.is_null() {
+            return;
+        }
+        call.told += 1;
+        let params = json!({"progressToken": call.progress, "progress": call.told,
+            "message": message});
+        let record = json!({"jsonrpc": "2.0", "method": "notifications/progress",
+            "params": params});
+        self.send(call.conn, &record);
+    }
+
+    fn result(&mut self, call: &Call, result: Value) {
+        let record = json!({"jsonrpc": "2.0", "id": call.id, "result": result});
+        self.send(call.conn, &record);
+    }
+
+    fn refuse(&mut self, call: &Call, code: i64, message: &str) {
+        let error = json!({"code": code, "message": message});
+        let record = json!({"jsonrpc": "2.0", "id": call.id, "error": error});
+        self.send(call.conn, &record);
+    }
+
+    fn send(&mut self, conn: u64, record: &Value) {
+        let Some(stream) = self.clients.get_mut(&conn) else {
+            return;
+        };
+        // In one piece: a line is what the other side reads.
+        if stream.write_all(format!("{record}\n").as_bytes()).is_err() {
+            let _ = stream.shutdown(Shutdown::Both);
+            self.clients.remove(&conn);
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.launch.config);
+    }
+}
+
+/// Reads one pipe, once it has shown the token.
+fn read(conn: u64, stream: TcpStream, token: &str, input: &impl Fn(Event) -> bool) {
+    let open = || -> std::io::Result<_> {
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        // The translator does nothing else while it writes.
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let mut lines = BufReader::new(stream.try_clone()?);
+        let mut shown = Vec::new();
+        let most = token.len() as u64 + 1;
+        lines.by_ref().take(most).read_until(b'\n', &mut shown)?;
+        stream.set_read_timeout(None)?;
+        Ok((lines, shown))
+    };
+    let Ok((lines, shown)) = open() else {
+        return;
+    };
+    let shown = shown.strip_suffix(b"\n").unwrap_or_default();
+    if !bool::from(shown.ct_eq(token.as_bytes())) || !input(Event::Open { conn, stream }) {
+        return;
+    }
+    for line in lines.split(b'\n').map_while(Result::ok) {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let record = serde_json::from_slice(&line).unwrap_or_default();
+        if !input(Event::Line { conn, record }) {
+            return;
+        }
+    }
+    input(Event::Closed { conn });
+}
+
+/// `agent-rpc mcp`: passes lines both ways until either side ends.
+pub(super) fn pipe() -> Result<()> {
+    let var = |name| std::env::var(name).with_context(|| format!("{name} isn't set"));
+    let port: u16 = var(PORT)?.parse().context("GENTLE_MCP_PORT isn't a port")?;
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .context("The session these tools are of has ended")?;
+    stream.set_nodelay(true)?;
+    writeln!(stream, "{}", var(TOKEN)?)?;
+    let mut up = stream.try_clone()?;
+    std::thread::spawn(move || {
+        let _ = pass(&mut std::io::stdin().lock(), &mut up);
+        let _ = up.shutdown(Shutdown::Both);
+    });
+    // However it ends, there is nothing left to pass.
+    let _ = pass(&mut stream, &mut std::io::stdout().lock());
+    Ok(())
+}
+
+/// Each piece goes on as it comes.
+fn pass(from: &mut impl Read, to: &mut impl Write) -> std::io::Result<()> {
+    let mut piece = [0; 16 * 1024];
+    loop {
+        let read = match from.read(&mut piece) {
+            Ok(0) => return Ok(()),
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        to.write_all(&piece[..read])?;
+        to.flush()?;
+    }
+}

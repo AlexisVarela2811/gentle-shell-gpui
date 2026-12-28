@@ -8,7 +8,7 @@ use crate::stand_in::*;
 
 /// A harness folder with a version already made. The tests have no Gentle
 /// Shell to make another with, so it is always the one from before.
-fn harness(folder: &Folder) -> (String, PathBuf) {
+pub fn harness(folder: &Folder) -> (String, PathBuf) {
     let root = folder.dir.join("harness");
     let out = root.join("versions").join("v1").join("out");
     std::fs::create_dir_all(&out).unwrap();

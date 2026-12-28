@@ -2,6 +2,29 @@
 
 use serde_json::{Value, json};
 
+/// The name `run_agent` shows under: Gentle Shell's, which is what the app,
+/// the hub and the phone know a subagent's start by.
+pub(super) const RUN: &str = "subagent_run";
+
+/// The name one of Gentle's own tools shows under.
+pub(super) fn gentle(tool: &str) -> &str {
+    match tool {
+        "run_agent" => RUN,
+        "wait_agent" => "subagent_result",
+        "cancel_agent" => "subagent_cancel",
+        _ => tool,
+    }
+}
+
+/// The arguments of one of them as Gentle Shell's.
+pub(super) fn gentle_args(tool: &str, input: &Value) -> Value {
+    match tool {
+        "run_agent" => json!({"agent": input["role"], "prompt": input["task"]}),
+        "wait_agent" | "cancel_agent" => json!({"task_id": input["id"]}),
+        _ => input.clone(),
+    }
+}
+
 /// A run of lines that changed: where it starts in the old and the new file,
 /// and its lines, each after `-`, `+` or a space.
 pub(super) struct Hunk<'a> {

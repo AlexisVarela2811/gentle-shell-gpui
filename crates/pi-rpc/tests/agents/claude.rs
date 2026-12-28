@@ -24,14 +24,14 @@ fn with_claude() -> Folder {
 }
 
 impl Folder {
-    fn received_users(&self) -> Vec<Value> {
+    pub fn received_users(&self) -> Vec<Value> {
         let mut lines = self.received();
         lines.retain(|line| line["type"] == "user");
         lines.into_iter().map(|mut l| l["message"].take()).collect()
     }
 
     /// What claude was answered to its request `id`.
-    fn answered(&self, id: &str) -> Value {
+    pub fn answered(&self, id: &str) -> Value {
         let mut lines = self.received().into_iter();
         let answer = lines.find(|line| line["response"]["request_id"] == id);
         answer.unwrap()["response"]["response"].take()
@@ -76,7 +76,7 @@ fn event(event: Value) -> Value {
 }
 
 /// One whole message of the model, streamed: text, thinking and tool uses.
-fn message(id: &str, blocks: &[Value]) -> Vec<Value> {
+pub fn message(id: &str, blocks: &[Value]) -> Vec<Value> {
     let model = "claude-big-9";
     let mut steps = vec![event(json!({"type": "message_start",
         "message": {"id": id, "model": model, "role": "assistant", "content": []}}))];
@@ -125,53 +125,53 @@ fn message(id: &str, blocks: &[Value]) -> Vec<Value> {
     steps
 }
 
-fn tool(id: &str, name: &str, input: Value) -> Value {
+pub fn tool(id: &str, name: &str, input: Value) -> Value {
     json!({"type": "tool_use", "id": id, "name": name, "input": input})
 }
 
-fn tool_result(id: &str, content: Value, structured: Value) -> Value {
+pub fn tool_result(id: &str, content: Value, structured: Value) -> Value {
     json!({"say": {"type": "user", "parent_tool_use_id": null, "tool_use_result": structured,
         "message": {"role": "user", "content": [
             {"type": "tool_result", "tool_use_id": id, "content": content}]}}})
 }
 
-fn can_use(request: &str, id: &str, name: &str, input: Value, suggestions: Value) -> Value {
+pub fn can_use(request: &str, id: &str, name: &str, input: Value, suggestions: Value) -> Value {
     json!({"say": {"type": "control_request", "request_id": request, "request": {
         "subtype": "can_use_tool", "tool_name": name, "input": input, "tool_use_id": id,
         "permission_suggestions": suggestions}}})
 }
 
-fn done(cost: f64) -> Value {
+pub fn done(cost: f64) -> Value {
     json!({"say": {"type": "result", "subtype": "success", "is_error": false,
         "terminal_reason": "completed", "total_cost_usd": cost}})
 }
 
-fn stopped() -> Value {
+pub fn stopped() -> Value {
     json!({"say": {"type": "result", "subtype": "error_during_execution", "is_error": true,
         "terminal_reason": "aborted_streaming", "total_cost_usd": 0.0,
         "errors": ["[ede_diagnostic] result_type=user"]}})
 }
 
-fn want_user(name: &str) -> Value {
+pub fn want_user(name: &str) -> Value {
     json!({"want": {"type": "user"}, "as": name})
 }
 
-fn want_control(subtype: &str, name: &str) -> Value {
+pub fn want_control(subtype: &str, name: &str) -> Value {
     json!({"want": {"type": "control_request", "request": {"subtype": subtype}}, "as": name})
 }
 
-fn say_ok(name: &str, answer: Value) -> Value {
+pub fn say_ok(name: &str, answer: Value) -> Value {
     json!({"say": ok(&json!(format!("${name}/request_id")), answer)})
 }
 
 /// Claude takes in the message wanted as `name`.
-fn replay(name: &str) -> Value {
+pub fn replay(name: &str) -> Value {
     json!({"say": {"type": "user", "isReplay": true, "parent_tool_use_id": null,
         "uuid": format!("${name}/uuid"), "message": format!("${name}/message")}})
 }
 
 /// A turn that answers one prompt with `answer`.
-fn answers(answer: &str) -> Vec<Value> {
+pub fn answers(answer: &str) -> Vec<Value> {
     let mut steps = vec![want_user("p"), replay("p")];
     steps.extend(message("m", &[text(answer)]));
     steps.push(done(0.25));

@@ -2,10 +2,48 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::agents::tools::{Hunk, diff, text};
+use crate::agents::mcp;
+use crate::agents::tools::{Hunk, diff, gentle, gentle_args, text};
+
+/// The name in Gentle's server of claude's tool `tool`, when it is there.
+fn of_gentle(tool: &str) -> Option<&str> {
+    let tool = tool.strip_prefix("mcp__")?.strip_prefix(mcp::NAME)?;
+    tool.strip_prefix("__")
+}
+
+pub(super) fn is_gentles(tool: &str) -> bool {
+    of_gentle(tool).is_some()
+}
+
+/// Claude's own tools for the ones a role has, by Pi's names, as `--tools`
+/// takes them. The others Pi has are no tool of claude's.
+pub(super) fn built_in(tools: &[String]) -> String {
+    let mut names = Vec::new();
+    for tool in tools {
+        let name = match tool.as_str() {
+            "bash" | "bash_background" => "Bash",
+            "read" => "Read",
+            "write" => "Write",
+            "edit" => "Edit",
+            "grep" => "Grep",
+            "find" | "ls" => "Glob",
+            "web_search" => "WebSearch",
+            "fetch_content" | "get_search_content" => "WebFetch",
+            "todo" => "TodoWrite",
+            _ => continue,
+        };
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names.join(",")
+}
 
 /// Pi's name for claude's tool `name`; an MCP tool loses its server's prefix.
 pub(super) fn name(name: &str) -> &str {
+    if let Some(tool) = of_gentle(name) {
+        return gentle(tool);
+    }
     match name {
         "Bash" => "bash",
         "Read" => "read",
@@ -28,6 +66,9 @@ pub(super) fn name(name: &str) -> &str {
 
 /// `input` of claude's tool `tool` as Pi's arguments.
 pub(super) fn args(tool: &str, input: &Value) -> Value {
+    if let Some(tool) = of_gentle(tool) {
+        return gentle_args(tool, input);
+    }
     let edit = |edit: &Value| json!({"oldText": edit["old_string"], "newText": edit["new_string"]});
     match tool {
         "Edit" => json!({"path": input["file_path"], "edits": [edit(input)]}),

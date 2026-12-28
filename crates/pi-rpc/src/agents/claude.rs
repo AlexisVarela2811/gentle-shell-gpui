@@ -17,13 +17,14 @@ use super::questions::{Next, Questions};
 use super::subagents::Task;
 use super::{
     ALLOW, ALLOW_SESSION, Agent, Answer, DENY, Dialog, Link, Message, Model, Options, Reply, Spec,
-    permission_title, uuid,
+    permission_title, roles, uuid,
 };
 
 pub(super) const SPEC: Spec = Spec {
     kind: "claude",
     name: "Claude",
     provider: "anthropic",
+    profile: "claude-code",
     program: "claude",
     install: "install Claude Code first",
     has_project_settings: project::has_settings,
@@ -240,8 +241,18 @@ impl Claude {
             self.go_through(id.into(), waiting, next, pi, link);
             return;
         }
+        let name = tools::name(tool);
+        if tools::is_gentles(tool) {
+            // What it does asks by itself, when it has to.
+            allow(link, id, &input, &[]);
+            return;
+        }
+        if !self.options.allows(name, tool) {
+            deny(link, id, "Your role doesn't have this tool.");
+            return;
+        }
         let about = request["description"].as_str();
-        let title = permission_title(tools::name(tool), &tools::args(tool, &input), about);
+        let title = permission_title(name, &tools::args(tool, &input), about);
         let always = for_session(&request["permission_suggestions"]);
         let mut options = vec![ALLOW.to_string(), DENY.to_string()];
         if !always.is_empty() {
@@ -438,10 +449,16 @@ impl Claude {
             self.close_unstreamed(pi);
             let result = &record["tool_use_result"];
             let content = tools::content(&call.tool, &block["content"], result);
-            let task = self.tasks.get(id).and_then(|task| pi.subagents.get(task));
-            let details = match task {
-                Some(task) => task.details(),
-                None => tools::details(&call.tool, &call.input, result),
+            let details = if tools::is_gentles(&call.tool) {
+                let args = tools::args(&call.tool, &call.input);
+                let task = pi.subagents.of_call(tools::name(&call.tool), &args);
+                task.map_or(json!({}), |task| task.details())
+            } else {
+                let task = self.tasks.get(id).and_then(|task| pi.subagents.get(task));
+                match task {
+                    Some(task) => task.details(),
+                    None => tools::details(&call.tool, &call.input, result),
+                }
             };
             pi.tool_end(id, content, details, block["is_error"] == true);
         }
@@ -620,15 +637,33 @@ impl Agent for Claude {
             command.env("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1");
         }
         command.arg("--strict-mcp-config");
+        let options = &self.options;
+        let gentle = options.gentle.as_ref().map(|gentle| &gentle.config);
+        let own = options.mcp_config.as_ref();
+        let own = own.filter(|_| roles::has_mcp(&options.role_tools));
+        let servers: Vec<_> = own.into_iter().chain(gentle).collect();
+        if !servers.is_empty() {
+            command.arg("--mcp-config").args(servers);
+        }
+        // A role's instructions go instead of the session's, which are for who
+        // gives the tasks.
+        let prompt = options.role_prompt.as_ref();
+        let prompt = prompt.or(options.system_prompt.as_ref()).cloned();
         for (name, value) in [
-            ("--mcp-config", &self.options.mcp_config),
-            ("--settings", &self.options.settings),
-            ("--plugin-dir", &self.options.plugin_dir),
-            ("--append-system-prompt-file", &self.options.system_prompt),
+            ("--settings", &options.settings),
+            ("--plugin-dir", &options.plugin_dir),
+            ("--append-system-prompt-file", &prompt),
         ] {
             if let Some(value) = value {
                 command.arg(name).arg(value);
             }
+        }
+        if options.role_prompt.is_some() {
+            // It is the only agent there: it starts no other.
+            command.args(["--disallowedTools", "Agent,Task"]);
+        }
+        if let Some(tools) = &options.role_tools {
+            command.args(["--tools", &tools::built_in(tools)]);
         }
         if let Some(native) = &pi.log.native {
             command.args(["--resume", native]);
