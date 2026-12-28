@@ -1739,7 +1739,7 @@ impl TerminalView {
                 self.hovered_link.set(link);
                 cx.notify();
             }
-            self.show_link_menu(hovered_link, window, cx);
+            self.show_hovered_link_menu(hovered_link, window, cx);
             let mode = self.modes();
             // Only a button the program saw pressed drags: in all-motion
             // mode (1003) the engine sets no drag flag.
@@ -1882,11 +1882,66 @@ impl TerminalView {
         }
     }
 
+    /// [`Self::show_link_menu`] for where the pointer is now: off the links,
+    /// an open menu stays while the pointer is on it or within a row of it,
+    /// and its link is still there.
+    fn show_hovered_link_menu(
+        &mut self,
+        hovered: Option<(usize, Bounds<Pixels>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let held = hovered.is_none()
+            && self.pointer.get().is_some_and(|position| {
+                self.link_menu.as_ref().is_some_and(|open| {
+                    open.holds(position)
+                        && self
+                            .links
+                            .borrow()
+                            .span(open.link)
+                            .is_some_and(|span| span.target() == open.target)
+                })
+            });
+        if !held {
+            self.show_link_menu(hovered, window, cx);
+        }
+    }
+
+    /// Where the menu of a link drawn at `bounds` opens: under it, by the
+    /// pointer, a row to its left so that straight down meets an entry.
+    fn link_menu_position(&self, bounds: Bounds<Pixels>) -> Point<Pixels> {
+        let x = self.pointer.get().map_or(bounds.left(), |pointer| {
+            (pointer.x - self.geometry.borrow().cell.height)
+                .max(bounds.left())
+                .min(bounds.right())
+        });
+        point(x, bounds.bottom())
+    }
+
+    /// The pointer moved along the open menu's link: once past the menu's
+    /// sides, or on another of the link's rows, the menu follows it.
+    fn follow_pointer(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+        let position = self.link_menu_position(bounds);
+        let margin = self.geometry.borrow().cell.height / 2.;
+        let pointer = self.pointer.get();
+        let Some(open) = self.link_menu.as_mut() else {
+            return;
+        };
+        let under = pointer.zip(*open.frame.borrow()).is_none_or(|(at, frame)| {
+            at.x >= frame.left() + margin && at.x <= frame.right() - margin
+        });
+        if (!under || open.position.y != position.y) && open.position != position {
+            open.position = position;
+            cx.notify();
+        }
+    }
+
     /// S12: the menu over the link under the pointer. The one open stays
     /// while it is for the same link, another link's replaces it, and off
     /// the links, or with the pointer, it closes. It opens under the link,
-    /// from its left edge, and takes the keyboard from nobody (PR #1310,
-    /// round 4): the pointer entering it does, [`entered_link_menu`].
+    /// by the pointer, which it follows along the link, and takes the
+    /// keyboard from nobody (PR #1310, round 4): the pointer entering it
+    /// does, [`entered_link_menu`].
     fn show_link_menu(
         &mut self,
         hovered: Option<(usize, Bounds<Pixels>)>,
@@ -1902,10 +1957,11 @@ impl TerminalView {
         // The one open stays while it is for the same link: its place in the
         // row's links and what it opens (S15 of PR #1310).
         if let Some(open) = self.link_menu.as_ref()
-            && hovered
-                .as_ref()
-                .is_some_and(|(link, target, ..)| *link == open.link && target == &open.target)
+            && let Some((link, target, _, bounds)) = &hovered
+            && *link == open.link
+            && target == &open.target
         {
+            self.follow_pointer(*bounds, cx);
             return;
         }
         // A menu replacing one that had the keyboard gets it and whose it
@@ -1978,7 +2034,7 @@ impl TerminalView {
             link,
             target,
             previous,
-            position: point(bounds.left(), bounds.bottom()),
+            position: self.link_menu_position(bounds),
             frame: Rc::new(RefCell::new(None)),
             reach: self.geometry.borrow().cell.height,
             _events: events,
@@ -2114,7 +2170,7 @@ impl TerminalView {
             .get()
             .and_then(|position| hovered_path(&self.link_bounds.borrow(), position));
         self.hovered_link.set(hovered.map(|(link, _)| link));
-        self.show_link_menu(hovered, window, cx);
+        self.show_hovered_link_menu(hovered, window, cx);
     }
 
     /// S15 (PR #1310): an open menu is for the link under the pointer as
@@ -2128,7 +2184,7 @@ impl TerminalView {
             .pointer
             .get()
             .and_then(|position| hovered_path(&self.link_bounds.borrow(), position));
-        self.show_link_menu(hovered, window, cx);
+        self.show_hovered_link_menu(hovered, window, cx);
     }
 
     /// `button` pressed or released at a cell, as the program's modes encode
@@ -7710,7 +7766,8 @@ bind '"\C-v": "handed\n"'
         cx.run_until_parked();
         assert_eq!(open(&cx), Some(0), "the pointer on the menu keeps it open");
 
-        let nowhere = on("nope/missing.rs", &cx, &view);
+        // Further than a row from the menu: within that, it stays.
+        let nowhere = cell_point(&view, &cx, 6, 40);
         cx.simulate_mouse_move(nowhere, None, Modifiers::none());
         cx.run_until_parked();
         assert_eq!(open(&cx), None, "it closes off the links and the menu");
@@ -7935,6 +7992,90 @@ bind '"\C-v": "handed\n"'
         assert!(reports(&rx).is_empty(), "the click was not the program's");
         assert_eq!(selection(&view, &cx), (None, false), "nor a selection");
         assert!(view.read_with(&cx, |view, _| view.link_menu.is_none()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The menu of a long link opens by the pointer, follows it along the
+    /// link, stays on the way down to its entry, closes far from it and
+    /// stays inside the window.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_long_links_menu_opens_by_the_pointer_and_can_be_reached(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        let url = format!("https://e.com/{}", "a".repeat(136));
+        let (view, mut cx, _rx, _events) = linked_pane(cx, &dir);
+        program_wrote(&view, &mut cx, format!("\r\nsee {url} now").as_bytes());
+        in_folder(&view, &mut cx, &dir);
+        cx.simulate_resize(gpui::size(px(330.), px(400.)));
+        in_folder(&view, &mut cx, &dir);
+        let open = |cx: &VisualTestContext| view.read_with(cx, |view, _| view.link_menu.is_some());
+        let menu = |cx: &mut VisualTestContext| {
+            cx.debug_bounds("terminal-link-menu")
+                .expect("the menu is drawn")
+        };
+        let hover = |cx: &mut VisualTestContext, at| {
+            cx.simulate_mouse_move(at, None, Modifiers::none());
+            cx.run_until_parked();
+        };
+        let width = cx.update(|window, _| window.viewport_size().width);
+        // The link's own box: the narrower window moved its row.
+        let link = view.read_with(&cx, |view, _| view.link_bounds.borrow()[0].0);
+        let on_column =
+            |column: usize| point(link.left() + px(2. * (column - 4) as f32), link.center().y);
+
+        // Near the right end: by the pointer, inside the window.
+        let right = on_column(150);
+        hover(&mut cx, right);
+        let drawn = menu(&mut cx);
+        assert!(
+            drawn.left() <= right.x && right.x <= drawn.right(),
+            "{drawn:?} {right:?}"
+        );
+        assert!(drawn.right() <= width, "{drawn:?} {width:?}");
+
+        // Along the link it moves with the pointer.
+        let left = on_column(20);
+        hover(&mut cx, left);
+        let drawn = menu(&mut cx);
+        assert!(
+            drawn.left() <= left.x && left.x <= drawn.right(),
+            "{drawn:?} {left:?}"
+        );
+        let middle = on_column(90);
+        hover(&mut cx, middle);
+        let drawn = menu(&mut cx);
+        assert!(
+            drawn.left() < middle.x && middle.x < drawn.right(),
+            "{drawn:?} {middle:?}"
+        );
+
+        // Straight down, a few pixels at a time, to the entry.
+        let mut at = middle;
+        while at.y < drawn.top() + px(17.) {
+            at.y += px(3.);
+            hover(&mut cx, at);
+            assert!(open(&cx), "open at {at:?}");
+        }
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url(), Some(url));
+
+        // Beside the menu, within a row of it, it stays; far away it closes.
+        hover(&mut cx, middle);
+        let drawn = menu(&mut cx);
+        hover(&mut cx, point(drawn.left() - px(6.), drawn.top() + px(6.)));
+        assert!(open(&cx), "within a row of the menu");
+        let far = on_column(20) + point(px(0.), px(192.));
+        hover(&mut cx, far);
+        assert!(!open(&cx), "far from it");
+
+        // A link that is no longer there takes its menu with it.
+        hover(&mut cx, middle);
+        assert!(open(&cx));
+        program_wrote(&view, &mut cx, b"\x1b[2J");
+        in_folder(&view, &mut cx, &dir);
+        assert!(!open(&cx), "its link is gone");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
