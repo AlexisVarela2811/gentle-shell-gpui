@@ -618,6 +618,55 @@ fn the_last_thing_said_follows_the_conversation(cx: &mut TestAppContext) {
     assert_eq!(said(cx), None);
 }
 
+/// What the conversation points to follows it: the pages somebody named, not
+/// the ones a command printed, and the files it wrote once they are.
+#[gpui::test]
+fn the_resources_follow_the_conversation(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let at = |cx: &mut VisualTestContext| {
+        let resources = view.read_with(cx, |view, _| view.points());
+        let at = resources.into_iter().map(|one| one.at);
+        at.collect::<Vec<_>>()
+    };
+    let message = |kind: &str, content: Value| json!({"type": kind, "message": {"role": "assistant", "content": content}});
+    let start = |id: &str, tool: &str, args: Value| json!({"type": "tool_execution_start", "toolCallId": id, "toolName": tool, "args": args});
+    let end = |id: &str, tool: &str, failed: bool| {
+        json!({"type": "tool_execution_end", "toolCallId": id, "toolName": tool, "isError": failed,
+        "result": {"content": [{"type": "text", "text": "https://printed.dev"}]}})
+    };
+    assert!(at(cx).is_empty());
+    events(
+        &view,
+        cx,
+        &[
+            start("w", "write", json!({"path": "src/a.rs"})),
+            start("b", "bash", json!({"command": "curl https://run.dev"})),
+            end("b", "bash", false),
+        ],
+    );
+    assert!(at(cx).is_empty(), "not written yet");
+    events(
+        &view,
+        cx,
+        &[
+            end("w", "write", false),
+            start("e", "edit", json!({"path": "src/b.rs"})),
+            end("e", "edit", true),
+            message("message_start", json!([])),
+            message(
+                "message_end",
+                json!([{"type": "text", "text": "See https://one.dev and https://two.dev"}]),
+            ),
+        ],
+    );
+    assert_eq!(at(cx), ["https://two.dev", "https://one.dev", "src/a.rs"]);
+    view.update(cx, |view, cx| {
+        view.reset_conversation();
+        view.sync_view(cx);
+    });
+    assert!(at(cx).is_empty());
+}
+
 /// Reading it looks at one message, however long the conversation: a change
 /// the tab was not told of is not found by a search.
 #[gpui::test]

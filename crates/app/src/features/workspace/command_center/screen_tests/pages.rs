@@ -182,6 +182,29 @@ fn a_link_opens_beside_it(cx: &mut TestAppContext) {
     assert!((home.first_words().y - read_at.y).abs() < px(1.));
 }
 
+/// The panel of a session lists what its conversation points to, the last five
+/// first, and choosing one opens it as a link of what it said does.
+#[gpui::test]
+fn the_panel_lists_the_resources_of_a_session(cx: &mut TestAppContext) {
+    let mut home = Home::docked(cx);
+    home.target("command-center-target-0");
+    assert!(!home.shows("command-center-resource-0"), "none yet");
+    let pages = (1..=6).map(|n| format!("https://github.com/a/b/pull/{n}"));
+    let pages: Vec<_> = pages.collect();
+    home.said(ONE, &format!("{} {GUIDE}", pages.join(" ")));
+    assert!(home.shows("command-center-resource-4"));
+    assert!(!home.shows("command-center-resource-5"));
+    home.says("Pull request, a/b #6");
+    home.quiet_about("Pull request, a/b #1");
+    home.click("command-center-resource-0");
+    home.redraw();
+    assert!(home.stays());
+    assert_eq!(home.addresses(), [GUIDE]);
+    // Another session has its own.
+    home.target("command-center-target-1");
+    assert!(!home.shows("command-center-resource-0"));
+}
+
 /// Coming back to it narrower than it was left starts at its top: what the
 /// panel had scrolled beside the map is not where the only column is. As wide
 /// as it was left, the panel is where it was.

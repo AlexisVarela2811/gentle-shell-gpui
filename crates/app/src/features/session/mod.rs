@@ -13,6 +13,7 @@ use pi_rpc::{UiAnswer, UiMethod};
 
 use crate::shared::{language, ui};
 use gentle_core::double_interrupt::{self, Outcome};
+use gentle_core::resources::Resource;
 use gentle_core::skill_source::{SkillScope, SkillSource};
 use gentle_core::transcript::{NoticeLevel, Transcript};
 
@@ -223,6 +224,8 @@ pub struct SessionView {
     history: history::History,
     /// The live item [`Self::last_said`] reads.
     said_at: Option<usize>,
+    /// What its live conversation points to, by the item that does.
+    points: Vec<(usize, Resource)>,
     /// Rendered Markdown per (item, block): the state, the byte length of
     /// the shown text already pushed and how many Mermaid diagrams it showed
     /// drawn (a new drawing replaces source, so the text is set again).
@@ -641,6 +644,7 @@ impl SessionView {
             transcript: Transcript::default(),
             history: Default::default(),
             said_at: None,
+            points: Vec::new(),
             markdown: HashMap::new(),
             segment_plans: Default::default(),
             paths,
