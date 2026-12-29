@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use gentle_core::screen::elements::{Listed, Numbering, is_bare, list, list_all, outline, shows};
 use gentle_core::screen::{
-    Mode, Op, Step, Still, Until, Wait, Window, app_pid, error, matches, may_drive, ok, on_top,
-    parse_args, parse_keys, pick, picture_size, run_steps,
+    Mode, Op, Step, Still, Until, Wait, Window, app_pid, error, handed_off, matches, may_drive, ok,
+    on_top, parse_args, parse_keys, pick, picture_size, run_steps,
 };
 use image::RgbImage;
 use serde_json::{Value, json};
@@ -550,6 +550,8 @@ fn launch(
     wait: f64,
 ) -> Result<Value, Value> {
     let before: Vec<u64> = windows().unwrap_or_default().iter().map(|w| w.id).collect();
+    let running = app.map(|_| running()).unwrap_or_default();
+    let mut theirs = false;
     let mut process = std::process::Command::new(&command[0]);
     process
         .args(&command[1..])
@@ -576,9 +578,11 @@ fn launch(
         };
         // The app's first new window: from the process started or a child
         // of it, or (when the command hands off, `open -a`) from `app`.
-        let found = list.into_iter().find(|w| {
-            !before.contains(&w.id)
-                && (launched.allows(w.pid) || app.is_some_and(|app| matches(w, Some(app), None)))
+        let mut new = list.into_iter().filter(|w| !before.contains(&w.id));
+        let found = new.find(|w| {
+            let ours = launched.allows(w.pid) || handed_off(w, app, &running);
+            theirs |= !ours && app.is_some() && matches(w, app, None);
+            ours
         });
         if let Some(w) = found {
             // Even a child of the process started, which may end before it.
@@ -591,13 +595,26 @@ fn launch(
             }
         }
     }
+    let why = if theirs {
+        "; its window opened in a copy that was already running, which may be the user's and stays out of reach: start a separate one (`open -n` on macOS)"
+    } else {
+        "; `gentle-screen windows` lists them"
+    };
     Err(error(
         "timeout",
         format!(
-            "{} started (pid {pid}) but showed no window in {wait} s; `gentle-screen windows` lists them",
+            "{} started (pid {pid}) but showed no window of its own in {wait} s{why}",
             command[0]
         ),
     ))
+}
+
+/// Every process there is now.
+fn running() -> Vec<u32> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut system = System::new();
+    system.refresh_processes_specifics(ProcessesToUpdate::All, ProcessRefreshKind::new());
+    system.processes().keys().map(|pid| pid.as_u32()).collect()
 }
 
 #[cfg(unix)]
