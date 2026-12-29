@@ -1908,6 +1908,9 @@ struct Notice<K> {
     to: Vec<Vec<Who<K>>>,
     /// While it is up, what comes next is of the same one.
     until: u64,
+    /// What it says, and whether so far it only answers one.
+    text: String,
+    answers: bool,
 }
 
 impl<K: PartialEq> Notice<K> {
@@ -2084,6 +2087,19 @@ impl<K: Clone + PartialEq> Traffic<K> {
         let up = self.notes.iter().any(|note| from(note) && note.up(now));
         self.notices
             .retain(|notice| now < notice.until || (up && notice.from == message.from));
+        // What answers one is told to others too only when it says the same.
+        let answers = message.said == Said::Reply;
+        let apart = |notice: &Notice<K>| {
+            notice.from == message.from
+                && (answers || notice.answers)
+                && notice.text != message.text
+        };
+        if let Some(ix) = self.notices.iter().position(apart) {
+            if answers && !self.notices[ix].answers {
+                return;
+            }
+            self.notices.remove(ix);
+        }
         let mut notices = self.notices.iter();
         let ix = notices.position(|notice| notice.from == message.from);
         let ix = ix.unwrap_or_else(|| {
@@ -2091,12 +2107,16 @@ impl<K: Clone + PartialEq> Traffic<K> {
                 from: message.from.clone(),
                 to: Vec::new(),
                 until: now,
+                text: String::new(),
+                answers,
             });
             self.notices.len() - 1
         });
         let notice = &mut self.notices[ix];
         let read = now + TRAVEL + STAYS;
         notice.until = read;
+        notice.text.clone_from(&message.text);
+        notice.answers &= answers;
         let who = |message: &Message<K>| (message.to.clone(), message.names.1.clone());
         if notice.told(&who(message)).is_none() {
             notice.to.push(vec![who(message)]);
@@ -4344,6 +4364,34 @@ mod tests {
                 .find(|note| note.message.text == "two");
             assert_eq!(two.unwrap().told, told, "{said:?}");
         }
+    }
+
+    /// What answers one is no part of what is told to others, before or after
+    /// it, unless it says the same to all.
+    #[test]
+    fn an_answer_is_apart_from_what_others_are_told() {
+        let told = |sent: &[(u32, &str)]| {
+            let mut traffic = Traffic::default();
+            traffic.tell(message(2, 1, "ready?"), None, true, 0);
+            traffic.step(0, ALL);
+            for (ix, (to, text)) in sent.iter().enumerate() {
+                let now = 1000 + 100 * ix as u64;
+                traffic.tell(message(1, *to, text), None, true, now);
+                traffic.step(now, ALL);
+            }
+            let from_it = |note: &&Note<u32>| note.message.from == Party::Session(1);
+            let listed = traffic.listed().into_iter().filter(from_it);
+            let listed = listed.map(|note| (note.message.text.clone(), note.told));
+            let mut listed: Vec<_> = listed.collect();
+            listed.sort();
+            listed
+        };
+        let apart = [("hi".to_owned(), 1), ("yes".to_owned(), 1)];
+        assert_eq!(told(&[(3, "hi"), (2, "yes")]), apart);
+        assert_eq!(told(&[(2, "yes"), (3, "hi")]), apart);
+        let all = [("all".to_owned(), 3)];
+        assert_eq!(told(&[(3, "all"), (2, "all"), (4, "all")]), all);
+        assert_eq!(told(&[(2, "all"), (3, "all"), (4, "all")]), all);
     }
 
     /// The notice of the turn before keeps its note in the list.
