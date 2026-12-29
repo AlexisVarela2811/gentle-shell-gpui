@@ -52,8 +52,9 @@ const AGAIN: u8 = 3;
 const UNSURE: &str = "The tool's program ended before it answered: the agent may not know.";
 const UNHEARD: &str = "The tool's program couldn't start: the agent doesn't know.";
 const LEFT: &str = "The session was left.";
-/// How long the agent waits for the tools. Later ones are announced.
-const TO_LIST: Duration = Duration::from_secs(10);
+/// How long the agent waits for the tools. Later ones are announced. As it
+/// resumes a conversation, agy leaves out a server that takes over 5 s.
+const TO_LIST: Duration = Duration::from_secs(3);
 /// Claude cuts a description after 2048 characters.
 const DESCRIPTION: usize = 2000;
 const MORE: &str = "The rest of how to use it comes with your first call's result.";

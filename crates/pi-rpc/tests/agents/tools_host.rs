@@ -844,7 +844,10 @@ fn one_that_starts_late_still_gives_its_tools() {
     shell.script(0, &[json!({"file": "go"}), ready()]);
     let mut pi = folder.start();
     let mut mcp = Mcp::of(&folder, &mut pi);
+    let asked = std::time::Instant::now();
     assert_eq!(names(&mut mcp), OURS);
+    // agy gives up on the whole server at 5 s.
+    assert!(asked.elapsed() < std::time::Duration::from_millis(4500));
     shell.go("go");
     let theirs = ["gentle_ui", "gentle_design", "ask_user_choice"];
     assert!(soon_mut(
