@@ -133,9 +133,10 @@ static LARGE_READING: AtomicUsize = AtomicUsize::new(0);
 /// (`capabilities`), so it is asked for nothing else, what it reads, and
 /// the few changes the composer offers (cancel a subagent or a job, refresh
 /// the subscription usage, save a profile's edits, apply one to the session,
-/// resume a conversation of its project). Settings, telemetry, other
+/// resume a conversation of its project). It reads the permission mode and
+/// never chooses it. Settings, telemetry, other
 /// projects' conversations and credentials stay with the computer.
-const DESKTOP_METHODS: [&str; 19] = [
+const DESKTOP_METHODS: [&str; 20] = [
     "capabilities",
     "get_subscription_usage",
     "refresh_subscription_usage",
@@ -150,6 +151,7 @@ const DESKTOP_METHODS: [&str; 19] = [
     "get_config",
     "list_agent_definitions",
     "get_profile_binding",
+    "get_permission_mode",
     "save_profile",
     "apply_profile",
     "get_status",
@@ -1272,7 +1274,10 @@ fn desktop_allowed(method: &str, params: &Value) -> Result<(), (u16, String)> {
         // With a `draft`, applying to a session may write profiles.json.
         "apply_profile" => &["profile", "mode"],
         "save_profile" => &["profile", "draft", "base"],
-        "capabilities" | "list_agent_definitions" | "get_profile_binding" => &[],
+        "capabilities"
+        | "list_agent_definitions"
+        | "get_profile_binding"
+        | "get_permission_mode" => &[],
         "list_sessions" => &["scope", "limit", "cursor"],
         "switch_session" => &["scope", "id"],
         _ => return Ok(()),
@@ -1441,7 +1446,8 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
             Ok(message) => match message["type"].as_str() {
                 // The session hibernated and woke: another agent answers.
                 Some("snapshot") => snapshot(&mut stream, &message),
-                Some("event") => event(&mut stream, "record", &message["record"]),
+                // A `response` is what came of a choice of model that took long.
+                Some("event" | "response") => event(&mut stream, "record", &message["record"]),
                 Some("resolved") => event(&mut stream, "resolved", &json!({"id": message["id"]})),
                 Some("detached") => {
                     ended(
@@ -1794,6 +1800,8 @@ mod tests {
                 json!({"profile": "deep", "draft": {"config": {}}, "base": {"config": {}}, "confirmation": "9b07"}),
             ),
             ("clear_profile_binding", json!({})),
+            // The phone reads the permission mode, and never chooses it.
+            ("set_permission_mode", json!({"mode": "yolo"})),
         ] {
             assert_eq!(
                 desktop_allowed(method, &params).map_err(|(status, _)| status),
@@ -1818,6 +1826,7 @@ mod tests {
             ("list_agent_definitions", json!({})),
             ("list_agent_definitions", Value::Null),
             ("get_profile_binding", json!({})),
+            ("get_permission_mode", json!({})),
         ] {
             assert_eq!(desktop_allowed(method, &params), Ok(()), "{method}");
         }
@@ -1849,6 +1858,7 @@ mod tests {
             ("save_profile", Value::Null),
             ("list_agent_definitions", json!({"path": "/x"})),
             ("get_profile_binding", json!({"session": "other"})),
+            ("get_permission_mode", json!({"mode": "yolo"})),
         ] {
             assert_eq!(
                 desktop_allowed(method, &params).map_err(|(status, _)| status),

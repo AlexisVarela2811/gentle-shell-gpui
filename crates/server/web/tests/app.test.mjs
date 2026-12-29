@@ -4049,7 +4049,6 @@ test('each workspace row has actions; renaming an agent is local to its machine 
   const writes = [];
   const { root, appEl, sources, go, follow } = await phoneViews(t, 'en-NZ-x-tab-label', (path, options) => {
     if (path === 'api/workspaces' && !options.method) return answer({ workspaces: [] });
-    if (path.startsWith('api/agents?')) return answer({ agents: [] });
     writes.push([path, options.method]);
     return answer({ ok: true });
   });
@@ -5143,6 +5142,23 @@ test('a page a new snapshot overtakes is dropped', async (t) => {
   assert.match(tx.textContent, /fresh.*kept0/s);
 });
 
+test('a snapshot of the same conversation keeps the reader’s place, and another one starts at its end', async (t) => {
+  const { stream, tx, scrollTo, rest, place } = await compacted(t);
+  const prompts = (n) => Array.from({ length: n }, (_, i) => ({ role: 'user', content: `kept${i}` }));
+  const says = async (sessionFile, n) => {
+    stream.fire('snapshot', { messages: prompts(n), state: { sessionFile }, questions: [] });
+    await settle();
+  };
+  await says('/a.jsonl', 30);
+  assert.equal(tx.scrollTop, 2300, 'the first one shows its end');
+  await scrollTo(1050);
+  await rest();
+  await says('/a.jsonl', 30);
+  assert.equal(place(), 'kept10+50');
+  await says('/b.jsonl', 30);
+  assert.equal(tx.scrollTop, 2300);
+});
+
 test('without a cursor the transcript ends where the snapshot does', async (t) => {
   const { tx, asked, scrollTo, rest, snapshot } = await compacted(t);
   snapshot(null);
@@ -6023,6 +6039,241 @@ test('the model sheet filters as the reader types, keeps only the provider heade
   assert.equal(ofClass(env.appEl, 'sheet-back').length, 0, 'the sheet closes on the model it applied');
 });
 
+// A session's page whose Desktop requests and commands `on` answers by name;
+// `asked` is every one of them, `sheet` what is open over it.
+async function modelPage(t, { on = {}, entry = {}, machine = {}, state = {} } = {}) {
+  const asked = [];
+  const s1 = { id: 's1', state: 'working', title: 'Work', cwd: '/work/x', ...entry };
+  const env = page(t, [studio([s1], machine)], async (path, request) => {
+    if (path !== 'api/command' && path !== 'api/desktop') return answer({ ok: true, data: {} });
+    const body = JSON.parse(request.body);
+    const [name, params] = path === 'api/command' ? [body.command.type, body.command] : [body.method, body.params];
+    asked.push([name, params, body.session]);
+    const own = await on[name]?.(params, body.session);
+    if (own) return own;
+    if (name === 'get_available_models') return answer({ success: true, data: { models: nativeModels } });
+    return name === 'capabilities' ? answer({ ok: true, data: { methods: ['get_permission_mode', 'get_profile_binding', 'apply_profile'] } }) : answer({ ok: true, success: true, data: {} });
+  });
+  const view = app.conversation('m', 's1');
+  env.leaves.push(() => view.leave());
+  const stream = env.sources.at(-1);
+  const says = async (more = {}) => {
+    stream.fire('snapshot', { messages: [], state: { isStreaming: true, model: nativeModels[0], ...state, ...more }, questions: [] });
+    await settled();
+  };
+  await says();
+  const chip = (name) => ofClass(env.root, 'cbar')[0].childNodes.find((b) => b.getAttribute('aria-label').startsWith(name));
+  const times = (name) => asked.filter(([method]) => method === name).length;
+  return { ...env, view, stream, says, asked, chip, times,
+    composer: byTag(env.root, 'TEXTAREA').find((n) => n.getAttribute('id') === 'composer'),
+    problem: () => ofClass(env.root, 'err').map(textOf).join(''),
+    body: () => sheetBodyOf(env),
+    lists: (more) => { app.state.machines = [studio([{ ...s1, ...more }], machine)]; view.machines(); },
+    async hears(record) { stream.fire('record', record); await settled(); },
+    async choose(name) {
+      await chip('Model').click();
+      await settled();
+      byTag(listRows(sheetBodyOf(env)).find((li) => rowName(li) === name), 'BUTTON')[0].click();
+      await settled();
+    } };
+}
+const nativeModels = [
+  { provider: 'openai', id: 'gpt-9', name: 'GPT-9' },
+  { provider: 'anthropic', id: 'opus', name: 'Opus' },
+  { provider: 'claude-bridge', id: 'opus', name: 'Opus' },
+  { provider: 'claude-code', id: 'opus', name: 'Opus of mine' },
+  { provider: 'google', id: 'gemini', name: 'Gemini' },
+  { provider: 'antigravity', id: 'gemini', name: 'Gemini of mine' },
+];
+const desktopEvent = (event, data = {}) => ({ type: 'extension_ui_request', id: 'u1', method: 'setWidget', widgetKey: 'gentle-desktop-rpc', widgetLines: [JSON.stringify({ event, data })] });
+
+test('Anthropic and Gemini by subscription are providers of the model list, told apart from the ones by API key', async (t) => {
+  const env = await modelPage(t);
+  await env.chip('Model').click();
+  await settled();
+  assert.deepEqual(shownHeads(env.body()), ['OpenAI', 'Claude', 'claude-bridge', 'Anthropic · subscription', 'Gemini', 'Gemini · subscription']);
+  await typed(env.body, 'subscription');
+  assert.deepEqual(shownRows(env.body()), ['Opus of mine', 'Gemini of mine'], 'found by the name people read');
+});
+
+test('a model that waits for the work to end closes its sheet, and the session says what it goes on with', async (t) => {
+  const choice = held(() => answer({ success: true, data: { waits: true } }));
+  const env = await modelPage(t, { on: { set_model: choice.answer } });
+  env.composer.value = 'half a thought';
+  await env.choose('Opus of mine');
+  assert.ok(env.body(), 'still asking');
+  env.lists({ nextModel: 'claude-code/opus' });
+  assert.equal(env.body(), undefined, 'it waits, and the session can be used');
+  assert.equal(textOf(env.chip('Model')), 'GPT-9 → Opus of mine');
+  assert.equal(env.chip('Model').getAttribute('aria-label'), 'Model: GPT-9. This session goes on with Opus of mine once its work ends. Change it');
+  choice.finish();
+  await settled();
+  assert.equal(textOf(env.chip('Model')), 'GPT-9 → Opus of mine', 'an answer that says it waits is no change');
+  await env.says({ model: nativeModels[3] });
+  env.lists({});
+  assert.equal(textOf(env.chip('Model')), 'Opus of mine');
+  assert.equal(env.composer.value, 'half a thought');
+  assert.equal(env.problem(), '');
+});
+
+test('a choice of model that fails later says why, by its answer or by the session’s records', async (t) => {
+  const refusedLate = { type: 'response', command: 'set_model', success: false, error: 'nobody is signed in' };
+  for (const byRecord of [true, false]) {
+    await t.test(byRecord ? 'record' : 'answer', async (t) => {
+      const choice = held(() => answer(byRecord ? { success: true, data: { waits: true } } : refusedLate));
+      const env = await modelPage(t, { on: { set_model: choice.answer } });
+      env.composer.value = 'half a thought';
+      await env.choose('Opus of mine');
+      env.lists({ nextModel: 'claude-code/opus' });
+      choice.finish();
+      await settled();
+      await env.says();
+      env.lists({});
+      if (byRecord) await env.hears(refusedLate);
+      assert.equal(env.problem(), 'The model wasn’t changed: nobody is signed in');
+      assert.equal(textOf(env.chip('Model')), 'GPT-9');
+      assert.equal(env.composer.value, 'half a thought');
+    });
+  }
+});
+
+test('a model whose place another choice took isn’t told as a failure', async (t) => {
+  const env = await modelPage(t);
+  await env.hears({ type: 'response', command: 'set_model', success: false, error: 'Another model was chosen instead' });
+  assert.equal(env.problem(), '');
+});
+
+test('a model refused at once says why in its sheet', async (t) => {
+  const env = await modelPage(t, { on: { set_model: () => answer({ success: false, error: 'no such model' }) } });
+  await env.choose('Gemini');
+  assert.equal(textOf(env.body()), 'no such model');
+});
+
+test('the efforts are asked again: another model has others', async (t) => {
+  let levels = ['off', 'high'];
+  const env = await modelPage(t, { state: { thinkingLevel: 'high' }, on: { get_available_thinking_levels: () => answer({ success: true, data: { levels } }) } });
+  const offered = async () => {
+    await env.chip('Effort').click();
+    await settled();
+    return byTag(env.body(), 'BUTTON').map(textOf);
+  };
+  assert.deepEqual(await offered(), ['off', 'high']);
+  levels = ['low', 'max'];
+  await env.says();
+  assert.deepEqual(await offered(), ['low', 'max']);
+});
+
+test('models that arrive later show in the open list, with what was searched kept', async (t) => {
+  let models = nativeModels.slice(0, 2);
+  const env = await modelPage(t, { on: { get_available_models: () => answer({ success: true, data: { models } }) } });
+  await env.hears({ type: 'available_models_changed' });
+  assert.equal(env.times('get_available_models'), 0, 'no list is open');
+  await env.chip('Model').click();
+  await settled();
+  await typed(env.body, 'opus');
+  assert.deepEqual(shownRows(env.body()), ['Opus']);
+  models = nativeModels;
+  await env.hears({ type: 'available_models_changed' });
+  assert.equal(searchField(env.body()).value, 'opus');
+  assert.deepEqual(shownRows(env.body()), ['Opus', 'Opus', 'Opus of mine']);
+});
+
+test('after a snapshot the permission mode and the profile are asked again, and the mode shows in Details', async (t) => {
+  let mode = 'super-yolo';
+  let profile = 'fable';
+  const env = await modelPage(t, { on: {
+    get_permission_mode: () => answer({ ok: true, data: { mode } }),
+    get_profile_binding: () => answer({ ok: true, data: { kind: 'explicit', profile } }),
+  } });
+  const details = async () => {
+    await buttonNamed(env.root, 'Details: machine, folder, model').click();
+    return textOf(env.body());
+  };
+  assert.match(await details(), /Permission modesuper-yolo/);
+  mode = 'yolo';
+  profile = 'work';
+  await env.says();
+  assert.match(await details(), /Permission modeyolo/, 'the one it really runs in');
+  assert.equal(textOf(env.chip('Profiles')), 'work');
+  await env.hears(desktopEvent('permission_mode_changed', { mode: 'normal' }));
+  assert.match(await details(), /Permission modenormal/);
+  assert.equal(env.times('set_permission_mode'), 0);
+});
+
+test('a snapshot that comes while the session is being read has it read again', async (t) => {
+  const first = held(() => answer({ ok: true, data: { mode: 'normal' } }));
+  let reads = 0;
+  const env = await modelPage(t, { on: { get_permission_mode: () => ((reads += 1) === 1 ? first.answer() : answer({ ok: true, data: { mode: 'yolo' } })) } });
+  await env.says();
+  first.finish();
+  await settled();
+  await settled();
+  assert.equal(reads, 2);
+  await buttonNamed(env.root, 'Details: machine, folder, model').click();
+  assert.match(textOf(env.body()), /Permission modeyolo/);
+});
+
+test('a profile chosen elsewhere shows on the chip, and its model is read', async (t) => {
+  let profile = 'fable';
+  const env = await modelPage(t, { on: { get_profile_binding: () => answer({ ok: true, data: { kind: 'explicit', profile } }), get_state: () => answer({ success: true, data: { model: nativeModels[profile === 'fable' ? 0 : 3] } }) } });
+  assert.equal(textOf(env.chip('Profiles')), 'fable');
+  profile = 'work';
+  await env.hears(desktopEvent('profile_binding_changed'));
+  assert.equal(textOf(env.chip('Profiles')), 'work');
+  await env.hears(desktopEvent('profile_applied'));
+  assert.equal(textOf(env.chip('Model')), 'Opus of mine');
+});
+
+test('why a session isn’t where its profile says names the provider as people do', async (t) => {
+  const env = await modelPage(t);
+  await env.hears({ type: 'extension_ui_request', id: 'profile', method: 'notify', message: 'claude-code/opus did not start: not signed in', notifyType: 'warning' });
+  await settled();
+  assert.match(textOf(ofClass(env.root, 'tx')[0]), /Anthropic · subscription · opus did not start: not signed in/);
+});
+
+test('a session put to sleep again says to choose another permission mode on the computer', async (t) => {
+  const why = 'it was put to sleep again: it refused the permission mode auto: no';
+  const env = await modelPage(t, { entry: { state: 'idle' }, state: { isStreaming: false }, on: { prompt: () => answer({ success: false, error: why }) } });
+  env.composer.value = 'go on';
+  await classed(env.root, 'composer')[0].fire('submit');
+  await settled();
+  assert.match(env.problem(), /it refused the permission mode auto: no.*Choose another permission mode for this session on the computer\./);
+  env.stream.fire('ended', { reason: why });
+  await settled();
+  assert.match(textOf(ofClass(env.root, 'ended')[0]), /Choose another permission mode for this session on the computer\./);
+});
+
+// A Claude session has no profiles of its own to read: a Gentle Shell session of
+// its machine reads and saves them, and the session takes the one chosen.
+const claudeSession = { agent: 'claude' };
+const profileStore = (asked) => ({
+  capabilities: (_, session) => answer({ ok: true, data: { methods: session === 's1' ? ['get_profile_binding', 'apply_profile'] : ['get_config', 'save_profile', 'list_agent_definitions'] } }),
+  get_config: (_, session) => { asked.push(session); return answer({ ok: true, data: { status: 'ok', value: { active: 'work', profiles: { work: { orchestrator: { model: 'claude-code/opus' } } } } } }); },
+  apply_profile: () => answer({ ok: true, data: { status: 'applied', notes: [{ level: 'info', text: 'This session goes on with antigravity/gemini once its work ends.' }] } }),
+});
+test('a session on Claude or Antigravity uses a profile too, read by another session of its machine', async (t) => {
+  const readers = [];
+  const env = await modelPage(t, { entry: claudeSession, on: profileStore(readers) });
+  app.state.machines[0].sessions.push({ id: 'asleep', hibernated: true, cwd: '/work/x' }, { id: 'agy', agent: 'antigravity', cwd: '/work/x' }, { id: 'far', cwd: '/y' }, { id: 'near', cwd: '/work/x' });
+  await env.chip('Profiles').click();
+  await settled();
+  assert.deepEqual(readers, ['near']);
+  await buttonNamed(env.body(), byTag(env.body(), 'BUTTON').find((b) => /^work/.test(textOf(b))).textContent).click();
+  await settled();
+  const [back] = ofClass(env.appEl, 'sheet-back');
+  await buttonNamed(back, 'Use in this session').click();
+  await settled();
+  assert.deepEqual(env.asked.filter(([name]) => name === 'apply_profile'), [['apply_profile', { profile: 'work', mode: 'session' }, 's1']]);
+  assert.match(textOf(ofClass(back, 'told')[0]), /This session goes on with Gemini · subscription · gemini once its work ends\./);
+});
+
+test('with no session that reads the profiles, the sheet says what to open', async (t) => {
+  const env = await modelPage(t, { entry: claudeSession, on: profileStore([]) });
+  await env.chip('Profiles').click();
+  await settled();
+  assert.match(textOf(env.body()), /studio can’t show its profiles here: no session open there can read them\. Open one with a model that isn’t Anthropic · subscription, Gemini · subscription\./);
+});
+
 // Profiles. A session on `studio` whose Gentle Shell answers as its Desktop
 // contract says (gentle-pi, docs/desktop-rpc.md): `shell` is its store, `on` what
 // it answers instead to a method, `asked` every request made of it.
@@ -6206,43 +6457,53 @@ test('a job sets all its agents, and one of them on its own; effort and inherit 
   assert.deepEqual([draft.config['gentle-ai-worker'].thinking, draft.config['jd-fix-agent']], ['medium', { model: SOL }]);
 });
 
-test('a role goes to the user’s Claude or Antigravity by its model’s id, where the session can run them', async (t) => {
-  const phone = await profilesPage(t, { commands: ['gentle-run-agents:stop'] });
-  const fields = () => byTag(phone.body(), 'INPUT').filter((input) => input.getAttribute('type') === 'text');
-  const write = async (at, id) => {
-    fields()[at].value = id;
-    await byTag(phone.body(), 'FORM')[at].fire('submit');
-    await settle();
-  };
+test('a profile offers Anthropic and Gemini by subscription to the orchestrator, to all and to each role, but not to the reviews', async (t) => {
+  const mine = { provider: 'claude-code', id: 'opus', name: 'Opus of mine', reasoning: true };
+  const phone = await profilesPage(t, { models: () => answer({ success: true, data: { models: [...profileModels, mine, { provider: 'antigravity', id: 'gemini', name: 'Gemini of mine' }] } }) });
+  const reason = /The reviews don’t run on Anthropic · subscription, Gemini · subscription: Gentle Shell runs them itself\./;
   await phone.open('work', 'Orchestrator');
-  assert.equal(fields().length, 0, 'the orchestrator is the session’s own agent');
-  await phone.tap('Back to work');
-  await phone.tap('All agents');
-  assert.equal(fields().length, 0, 'nor with it');
+  assert.deepEqual(shownHeads(phone.body()).slice(-2), ['Anthropic · subscription', 'Gemini · subscription']);
+  assert.doesNotMatch(textOf(phone.body()), reason);
+  assert.equal(byTag(phone.body(), 'FORM').length, 0, 'no id is written by hand');
+  await phone.tap('Opus of mine');
+  assert.doesNotMatch(textOf(phone.body()), /claude-code/);
   await phone.tap('Back to work');
   await phone.tap('Explore');
-  assert.deepEqual(fields().map((input) => input.getAttribute('aria-label')), ['Claude Code: model id', 'Antigravity: model id']);
-  await write(0, 'not one');
-  assert.match(textOf(phone.body()), /letters, numbers/);
-  await write(0, 'claude-code/opus');
-  await write(1, ' gemini-3-pro ');
+  await phone.tap('Gemini of mine');
   await phone.tap('Back to work');
-  assert.match(phone.says('Explore'), /gemini-3-pro/);
   await phone.tap('Review2 agents');
-  assert.equal(fields().length, 0, 'Gentle Shell runs its reviews itself');
+  assert.doesNotMatch(textOf(phone.body()), /of mine/);
+  assert.match(textOf(phone.body()), reason);
   await phone.tap('Back to work');
-  await phone.tap('Save 1 change');
-  assert.deepEqual(saves(phone.asked)[0].draft.config['gentle-ai-explore'], { model: 'antigravity/gemini-3-pro' });
-  // The orchestrator isn't offered what another role has.
-  await phone.tap('Orchestrator');
-  assert.doesNotMatch(textOf(phone.body()), /gemini-3-pro/);
+  await phone.tap('Save 2 changes');
+  const { config } = saves(phone.asked)[0].draft;
+  assert.deepEqual([config.orchestrator.model, config['gentle-ai-explore'].model], ['claude-code/opus', 'antigravity/gemini']);
+  await phone.tap('All agents');
+  assert.match(textOf(phone.body()), reason);
+  await phone.tap('Opus of mine');
+  assert.equal(phone.button('Opus of mine').getAttribute('aria-pressed'), 'true');
+  await phone.tap('Back to work');
+  assert.match(phone.says('All agents'), /^opus/);
+  assert.match(phone.says('Review2 agents'), /Pi default|inherit/, 'left as they were');
 });
 
-test('a session without run_agent offers the models it always did', async (t) => {
+test('a machine without those models offers the ones it always did', async (t) => {
   const phone = await profilesPage(t);
+  await phone.open('work', 'All agents');
+  assert.doesNotMatch(textOf(phone.body()), /· subscription|The reviews/);
+});
+
+test('models that arrive while a profile is edited are offered there', async (t) => {
+  let models = profileModels;
+  const phone = await profilesPage(t, { models: () => answer({ success: true, data: { models } }) });
   await phone.open('work', 'Explore');
-  assert.equal(byTag(phone.body(), 'FORM').length, 0);
-  assert.doesNotMatch(textOf(phone.body()), /Claude Code|Antigravity/);
+  await typed(phone.body, 'opus');
+  models = [...profileModels, { provider: 'claude-code', id: 'opus', name: 'Opus of mine' }];
+  phone.sources.at(-1).fire('record', { type: 'available_models_changed' });
+  await settled();
+  assert.equal(phone.title(), 'Explore');
+  assert.equal(searchField(phone.body()).value, 'opus');
+  assert.ok(shownRows(phone.body()).includes('Opus of mine'));
 });
 
 test('Fast shows only where the model offers it, says what it costs, and saves', async (t) => {
@@ -8697,13 +8958,12 @@ const boxed = (sessions, extra = {}) => studio(sessions, { sessionsKnown: true, 
   folded: ['idle', 'asleep', 'unknown'].map((state) => ({ state, sessions: sessions.filter((x) => x.center.state === state).map((x) => x.id) }))
     .filter((group) => group.sessions.length), ...extra.center } });
 
-function centerOf(t, machines, route, agents = []) {
+function centerOf(t, machines, route) {
   const posts = [];
   const reads = []; // the sessions whose details were asked for
   const details = {};
   const env = page(t, machines, async (path, options) => {
     if (path === 'api/workspaces') return answer({ workspaces: [] });
-    if (path.startsWith('api/agents?')) return answer({ agents });
     if (path.startsWith('api/session-details?')) {
       const { searchParams } = new URL(path, 'https://phone.invalid/');
       const asked = [searchParams.get('session'), searchParams.get('subagent')].filter(Boolean).join('/');
@@ -10176,91 +10436,78 @@ test('Command center: what was written for a new session waits, unsent, in the o
   assert.equal(byTag(classed(root, 'thumbs')[0], 'LI').length, 0, 'and is for no other');
 });
 
-// Sessions on other agents than Gentle Shell: `api/agents` says which a
-// machine has, and what one offers is what it announces.
-const withAgents = (agents, route) => (path, options) => (path.startsWith('api/agents?')
-  ? (Array.isArray(agents) ? answer({ agents }) : answer({ error: 'too old' }, 501)) : route(path, options));
-const radioNamed = (root, name) => byTag(root, 'BUTTON').find((b) => b.getAttribute('role') === 'radio' && textOf(byTag(b, 'B')[0]) === name);
-
-for (const [agents, offered, body] of [
-  [['claude', 'antigravity', 'newer'], ['Gentle Shell', 'Claude', 'Antigravity'], { agent: 'claude' }],
-  [[], [], {}],
-  [null, [], {}],
-]) {
-  test(`a new session offers ${offered.length ? 'the agents its machine has' : `no agent (${agents ? 'only Gentle Shell there' : 'an older server'})`}`, async (t) => {
-    const opened = [];
-    const { root, sources, go } = await phoneViews(t, `en-x-new-${agents?.length}`, withAgents(agents, (path, options) => {
-      if (path.startsWith('api/browse?')) return answer({ path: '/work', entries: [] });
-      if (path === 'api/workspaces') return answer({ workspaces: [] });
-      assert.equal(path, 'api/open');
-      opened.push(JSON.parse(options.body));
-      return answer({ session: 'n1' });
-    }));
-    sources[0].fire('machines', [studio([])]);
-    go('#/machines');
-    await settled();
-    const group = byTag(root, 'UL').find((ul) => ul.getAttribute('aria-labelledby') === 'start-agent');
-    assert.deepEqual(group ? byTag(group, 'B').map(textOf) : [], offered);
-    if (group) {
-      assert.equal(radioNamed(group, 'Gentle Shell').getAttribute('aria-checked'), 'true');
-      await radioNamed(group, 'Claude').click();
-      assert.equal(radioNamed(root, 'Claude').getAttribute('aria-checked'), 'true');
-    }
-    await buttonNamed(root, 'Start in work').click();
-    await settled();
-    assert.deepEqual(opened, [{ machine: 'm', cwd: '/work', ...body }]);
+test('a new session opens without a choice of what runs it: its profile decides', async (t) => {
+  const asked = [];
+  const { root, sources, go } = await phoneViews(t, 'en-x-new', (path, options) => {
+    asked.push(path.split('?')[0]);
+    if (path.startsWith('api/browse?')) return answer({ path: '/work', entries: [] });
+    if (path === 'api/workspaces') return answer({ workspaces: [] });
+    assert.deepEqual(JSON.parse(options.body), { machine: 'm', cwd: '/work' });
+    return answer({ session: 'n1' });
   });
-}
+  sources[0].fire('machines', [studio([])]);
+  go('#/machines');
+  await settled();
+  assert.equal(byTag(root, 'UL').filter((ul) => ul.getAttribute('role') === 'radiogroup').length, 1, 'only the machines');
+  await buttonNamed(root, 'Start in work').click();
+  await settled();
+  assert.ok(asked.includes('api/open'));
+  assert.ok(!asked.includes('api/agents'));
+});
 
-test('a workspace adds the agent chosen and says which one each of its sessions runs', async (t) => {
+test('a workspace adds an agent as any other, and no row says what runs it', async (t) => {
   const opened = [];
   const saved = [{ name: 'Web', root: '/web', color: 'teal' }];
-  const { root, sources, go, follow } = await phoneViews(t, 'en-x-add', withAgents(['claude'], (path, options) => {
+  const { root, sources, go, follow } = await phoneViews(t, 'en-x-add', (path, options) => {
     if (path === 'api/workspaces') return answer({ workspaces: saved });
-    opened.push(JSON.parse(options.body));
+    opened.push([path, JSON.parse(options.body)]);
     return answer({ session: 'n1' });
-  }));
-  const at = (id, extra) => ({ id, cwd: '/web', title: `Talk ${id}`, state: 'idle', ...extra });
-  sources[0].fire('machines', [studio([at('gs'), at('agy', { agent: 'antigravity' })], { sessionsKnown: true })]);
+  });
+  sources[0].fire('machines', [studio([{ id: 'agy', cwd: '/web', title: 'Talk', state: 'idle', agent: 'antigravity' }], { sessionsKnown: true })]);
   go('#/spaces');
   await nextTurn();
   await follow(workspaceLink(root, 'Web'));
   await settled();
-  assert.match(textOf(linkByHref(root, '#/s/m/agy')), /Antigravity/);
-  assert.doesNotMatch(textOf(linkByHref(root, '#/s/m/gs')), /Gentle Shell/);
+  assert.doesNotMatch(textOf(linkByHref(root, '#/s/m/agy')), /Antigravity/);
   await buttonNamed(root, 'Add agent').click();
   const choices = all(root).filter((n) => n.getAttribute?.('role') === 'menuitem');
-  assert.deepEqual(choices.slice(0, 2).map(textOf), ['Gentle Shell', 'Claude']);
-  await choices[1].click();
+  assert.equal(textOf(choices[0]), 'Agent');
+  assert.equal(choices.length, 2, 'an agent or a terminal');
+  await choices[0].click();
   await settled();
-  assert.deepEqual(opened, [{ machine: 'm', cwd: '/web', agent: 'claude' }]);
-  assert.match(textOf(linkByHref(root, '#/s/m/n1')), /Claude/, 'before the machine lists it');
+  assert.deepEqual(opened, [['api/open', { machine: 'm', cwd: '/web' }]]);
 });
 
-test('Command center: a new session starts on the agent chosen, and a row says which one it runs', async (t) => {
-  const c = centerOf(t, [boxed([doing('w', 'working', { agent: 'claude' }), doing('i', 'working')])], null, ['claude']);
+test('Command center: a new session starts without a choice of agent, and no row says what runs one', async (t) => {
+  const c = centerOf(t, [boxed([doing('w', 'working', { agent: 'claude' }), doing('i', 'working')])]);
   await settled();
-  assert.match(textOf(c.row('w')), /Claude/);
-  assert.doesNotMatch(textOf(c.row('i')), /Gentle Shell|Claude/);
-  // Where it starts may be another test's choice: this one's own.
+  assert.doesNotMatch(textOf(c.row('w')), /Claude/);
   await c.tap(classed(c.root, 'center-pick')[0]);
   await byTag(sheetBodyOf(c), 'BUTTON').find((b) => textOf(b).startsWith('w')).click();
   await settled();
-  await c.tap('Gentle Shell');
-  await byTag(sheetBodyOf(c), 'BUTTON').find((b) => textOf(b) === 'Claude').click();
-  await settled();
-  assert.ok(buttonNamed(c.root, 'Claude'), 'the one it starts');
+  assert.equal(classed(c.root, 'center-pick').length, 1);
   await c.write('build it');
   await c.tap('Send');
-  assert.deepEqual(c.posts[0], ['api/open', { machine: 'm', cwd: '/w/w', agent: 'claude' }]);
+  assert.deepEqual(c.posts[0], ['api/open', { machine: 'm', cwd: '/w/w' }]);
+});
+
+test('a session that is over starts again in its folder, whatever ran it', async (t) => {
+  const env = await agentScreen(t, { methods: [], entry: { agent: 'claude' } });
+  env.sources.at(-1).fire('ended', { reason: 'closed' });
+  await settled();
+  await byTag(ofClass(env.root, 'ended')[0], 'BUTTON')[0].click();
+  await settled();
+  assert.deepEqual(env.opened, [{ machine: 'm', cwd: '/work/x' }]);
 });
 
 // A session's screen whose agent announces `methods` and answers a command
 // with what `on` says of it.
 async function agentScreen(t, { methods, on = {}, entry = {} }) {
   const asked = [];
+  const opened = [];
   const env = page(t, [studio([{ id: 's1', state: 'idle', title: 'Work', cwd: '/work/x', ...entry }])], async (path, req) => {
     const body = JSON.parse(req.body);
+    if (path === 'api/open') opened.push(body);
     if (path === 'api/desktop') {
       asked.push(body.method);
       return body.method === 'capabilities' ? (typeof methods === 'function' ? methods() : answer({ ok: true, data: { methods } })) : answer({ ok: true, data: {} });
@@ -10277,12 +10524,12 @@ async function agentScreen(t, { methods, on = {}, entry = {} }) {
   };
   await says();
   const chips = () => ofClass(env.root, 'cbar')[0].childNodes.map((b) => b.getAttribute('aria-label').split(/[: ]/)[0]);
-  return { ...env, asked, says, chips, chip: (name) => ofClass(env.root, 'cbar')[0].childNodes.find((b) => b.getAttribute('aria-label').startsWith(name)) };
+  return { ...env, asked, opened, says, chips, chip: (name) => ofClass(env.root, 'cbar')[0].childNodes.find((b) => b.getAttribute('aria-label').startsWith(name)) };
 }
 
 test('a session shows only what its agent announces, and is never asked for the rest', async (t) => {
   const env = await agentScreen(t, { methods: ['capabilities', 'get_snapshot', 'list_subagents', 'cancel_subagent'], entry: { agent: 'claude' } });
-  assert.match(textOf(ofClass(env.root, 'convhead')[0]), /Claude/);
+  assert.doesNotMatch(textOf(ofClass(env.root, 'convhead')[0]), /Claude/);
   assert.deepEqual(env.chips(), ['Model', 'Effort', 'Context', 'Subagents']);
   assert.deepEqual(env.asked.filter((name) => !name.startsWith('get_s')), ['capabilities', 'list_subagents']);
   // Without past conversations to list, `/resume` is a message like any other.
