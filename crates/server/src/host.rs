@@ -4854,6 +4854,8 @@ impl Server {
         work: Work,
     ) -> Result<(), String> {
         let id = start.id;
+        let wake: Arc<Mutex<()>> = Arc::default();
+        let _starting = wake.lock().unwrap();
         let mut trial = None;
         {
             let mut state = self.state.lock().unwrap();
@@ -4867,7 +4869,7 @@ impl Server {
                 cwd: start.cwd,
                 process: Some(process),
                 generation: 0,
-                wake: Arc::default(),
+                wake: wake.clone(),
                 launch: start.launch,
                 agent: start.agent,
                 change: None,
@@ -4916,7 +4918,11 @@ impl Server {
             state.persist(&self.saved_path());
             state.announce();
         }
-        self.follow_later(&id, 0, incoming)?;
+        if let Err(why) = self.follow_later(&id, 0, incoming) {
+            // Nobody would read it.
+            self.sleeps_again(&id, 0, &why);
+            return Err(why);
+        }
         self.remember_file_later(&id);
         if let Some(trial) = trial {
             self.watch(&id, trial);
@@ -5105,11 +5111,16 @@ impl Server {
         }
         session.left = false;
         session.notice = None;
-        let told = self.told_as_it_wakes(session).unwrap_or_default();
+        // One that can't be told what the user allows doesn't start.
+        let spawned = spawned.and_then(|(process, incoming)| {
+            let told = self.told_as_it_wakes(session);
+            let told = told.inspect_err(|_| process.shutdown(STOP_GRACE))?;
+            Ok((process, incoming, told))
+        });
         let generation = session.generation;
         let mut trial = None;
         let started = match spawned {
-            Ok((process, incoming)) => {
+            Ok((process, incoming, told)) => {
                 session.work = Work::track(&process);
                 trial = Some(Trial::new(generation, &process, told.mode));
                 tell(id, &process, told.commands);
@@ -5144,7 +5155,11 @@ impl Server {
         drop(state);
         eprintln!("session {id}: restarted");
         if let Some(incoming) = started {
-            self.follow_later(id, generation, incoming)?;
+            if let Err(why) = self.follow_later(id, generation, incoming) {
+                // Nobody would read it.
+                self.sleeps_again(id, generation, &why);
+                return Err(why);
+            }
             self.remember_file_later(id);
         }
         if let Some(trial) = trial {

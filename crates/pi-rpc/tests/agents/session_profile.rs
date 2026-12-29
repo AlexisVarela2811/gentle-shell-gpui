@@ -107,6 +107,32 @@ fn a_session_keeps_the_profile_it_began_with() {
     assert!(args.contains("--effort\nmax\n"), "{args}");
 }
 
+/// Only its name is kept, and it never runs with a default instead.
+#[test]
+fn a_role_that_cannot_be_read_is_refused_after_a_resume_too() {
+    let (folder, child) = with_child();
+    let mut given = profiles();
+    given["small"]["worker"] = json!({"thinking": "enormous"});
+    has_profiles(&folder, "small", given);
+    let refused = |pi: &mut Translator| {
+        let mut mcp = Mcp::of(&folder, pi);
+        let (said, failed) = mcp.run("run_agent", json!({"role": "worker", "task": "x"}));
+        assert!(failed && said.contains("can't be read"), "{said}");
+    };
+    let mut pi = folder.start_with(&["--wait-ms", LONG]);
+    refused(&mut pi);
+    say(&mut pi, "hi");
+    let file = pi.file();
+    pi.finish();
+    let orchestrator = &profiles()["small"]["orchestrator"];
+    let kept = json!({"kind": "bind", "origin": "global", "name": "small",
+        "modelProfiles": {"orchestrator": orchestrator}, "unread": ["worker"]});
+    let mut pi = folder.start_with(&["--wait-ms", LONG, "--session", file.to_str().unwrap()]);
+    refused(&mut pi);
+    assert_eq!(records(&file), [kept]);
+    assert_eq!(child.starts(), 0);
+}
+
 /// The server starts it with the model that was chosen: that one counts.
 #[test]
 fn the_model_it_is_started_with_goes_before_the_profiles() {

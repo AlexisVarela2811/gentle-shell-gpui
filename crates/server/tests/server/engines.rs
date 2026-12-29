@@ -12,7 +12,7 @@ use super::*;
 /// `unsaid`, nothing was said yet, so there is no conversation file;
 /// `mode-NAME`, the permission mode it starts in; `chosen-NAME` (JSON in a
 /// string), the one it says was chosen; `hides-NAME`, it doesn't tell; `keeps-NAME`, it takes no
-/// other; `only`, the one it takes; `late`, it takes one in a second; `hangs-NAME`, it never answers a `set_model`; `slow-NAME`, it takes
+/// other; `only`, the one it takes; `late`, it answers that in a second; `hangs-NAME`, it never answers a `set_model`; `slow-NAME`, it takes
 /// 3 s to stop, after a line in `stops`; `busy`, it compacts; `none`, there is
 /// no model; `stays`, it cancels a `new_session`; `moved`, the conversation it is in now; `applies`, what it
 /// answers to `apply_profile`, as it goes in its line; `emit`, what the `emit` command prints. A `bash` never ends.
@@ -85,8 +85,14 @@ while IFS= read -r line; do
     *gentle:desktop*set_permission_mode*)
       mode=$(printf '%s' "$line" | sed -n 's/.*\\"mode\\":\\"\([^\\]*\)\\".*/\1/p')
       if [ -f late ]; then
-        (sleep 1; printf '%s took the mode\n' "$who" >> lines; printf '%s' "$mode" > "mode-$who"
-          desktop "\\\"ok\\\":true,\\\"data\\\":{\\\"mode\\\":\\\"$mode\\\",\\\"persisted\\\":false}") &
+        (sleep 1
+          if [ -f "keeps-$who" ]; then
+            printf '%s refused the mode\n' "$who" >> lines
+            desktop '\"ok\":false'
+          else
+            printf '%s took the mode\n' "$who" >> lines; printf '%s' "$mode" > "mode-$who"
+            desktop "\\\"ok\\\":true,\\\"data\\\":{\\\"mode\\\":\\\"$mode\\\",\\\"persisted\\\":false}"
+          fi) &
       elif [ -f only ] && [ "$mode" != "$(cat only)" ] || [ -f "keeps-$who" ] || [ "$who $mode" = 'agy super-yolo' ]; then
         desktop '\"ok\":false,\"error\":{\"code\":\"x\",\"message\":\"not here\"}'
       else now=$mode; desktop "\\\"ok\\\":true,\\\"data\\\":{\\\"mode\\\":\\\"$mode\\\",\\\"persisted\\\":false}"; fi ;;
@@ -622,6 +628,34 @@ fn one_that_cannot_be_followed_is_ended() {
     engines.send("w", json!({"type": "get_state"}));
     engines.answer("w");
     assert_eq!(engines.read("overlaps"), "");
+    // When it is started again it sleeps, and what is asked wakes it.
+    engines.desktop("set_permission_mode", json!({"mode": "auto"}));
+    let folder = engines.project.to_str().unwrap();
+    let file = engines.project.join("conversation.jsonl");
+    let restart = relay::restart(&engines.session, folder, None, file.to_str());
+    let why = "a test doesn't let it be followed";
+    engines.file("unfollowed", "");
+    assert_eq!(refused(&engines.client, &restart)["message"], why);
+    engines.entry(|entry| entry["hibernated"] == true);
+    assert_eq!(running_agents(&engines.scratch), 0);
+    attach_for_sweep(&engines.client, &engines.session);
+    engines.send("s", json!({"type": "get_state"}));
+    engines.answer("s");
+    assert_eq!(engines.told("gentle-shell"), "auto");
+    assert_eq!(engines.read("overlaps"), "");
+    // A new one is there, asleep.
+    engines.file("unfollowed", "");
+    let open = relay::open("o2", folder);
+    assert_eq!(refused(&engines.client, &open)["message"], why);
+    let sleeps = |entry: &Value| entry["id"] != *engines.session && entry["hibernated"] == true;
+    engines.client.send(&json!({"type": "list"})).unwrap();
+    while !(next(&engines.client, "sessions")["sessions"]
+        .as_array()
+        .unwrap())
+    .iter()
+    .any(sleeps)
+    {}
+    assert_eq!(running_agents(&engines.scratch), 1);
 }
 
 /// Without a provider Gentle Shell says a model that it doesn't take.
@@ -1501,6 +1535,38 @@ fn one_that_wakes_takes_the_mode_before_anything_else() {
     engines.send("p", json!({"type": "prompt", "message": "go on"}));
     let mode = engines.desktop("get_permission_mode", json!({}));
     assert_eq!(mode["mode"], "auto");
+    let lines = engines.read("lines");
+    let at = |what: &str| lines.lines().position(|line| line.contains(what)).unwrap();
+    assert!(at("took the mode") < at("go on"), "{lines}");
+}
+
+/// The refusal of the one before it comes when the next one already runs.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn one_started_again_takes_the_mode_though_the_one_before_refused_it() {
+    let engines = Engines::new("eng-late", &[("mode-gentle-shell", "yolo")]);
+    engines.desktop("set_permission_mode", json!({"mode": "auto"}));
+    engines.sleep();
+    engines.file("late", "");
+    engines.file("keeps-gentle-shell", "");
+    engines.send("w", json!({"type": "get_state"}));
+    // This waits for it to wake and keeps the others waiting: the restart, and
+    // after it whoever puts to sleep the one that refuses.
+    engines.choose("m", "claude-code/opus");
+    engines.entry(|entry| !entry["nextModel"].is_null());
+    std::thread::sleep(Duration::from_millis(300));
+    let folder = engines.project.to_str().unwrap();
+    let file = engines.project.join("conversation.jsonl");
+    let restart = relay::restart(&engines.session, folder, None, file.to_str());
+    engines.client.send(&restart).unwrap();
+    while engines.heard("refused the mode").is_empty() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::remove_file(engines.project.join("keeps-gentle-shell")).unwrap();
+    next(&engines.client, "detached");
+    attach_for_sweep(&engines.client, &engines.session);
+    engines.send("p", json!({"type": "prompt", "message": "go on"}));
+    engines.answer("p");
     let lines = engines.read("lines");
     let at = |what: &str| lines.lines().position(|line| line.contains(what)).unwrap();
     assert!(at("took the mode") < at("go on"), "{lines}");

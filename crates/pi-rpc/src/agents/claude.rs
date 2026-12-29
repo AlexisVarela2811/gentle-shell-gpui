@@ -260,7 +260,7 @@ impl Claude {
         let memory = tool.strip_prefix("mcp__");
         let memory = memory.and_then(|tool| tool.strip_prefix(ENGRAM)?.strip_prefix("__"));
         // `--strict-mcp-config`: no other server can have that name.
-        if self.options.mcp_config.is_some() && memory.is_some_and(is_memory) {
+        if self.options.mcp_config.is_some() && memory.is_some_and(|tool| is_memory(tool, &input)) {
             allow(link, id, &input, &[]);
             return;
         }

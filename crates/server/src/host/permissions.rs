@@ -369,10 +369,19 @@ impl Server {
         }
     }
 
-    /// The caller holds the wake lock.
-    fn sleeps_again(&self, id: &str, generation: u64, why: &str) {
+    /// Put session `id` to sleep again, unless what was started as `generation`
+    /// isn't there any more: another start has its own watch. The caller holds
+    /// the wake lock.
+    pub(super) fn sleeps_again(&self, id: &str, generation: u64, why: &str) {
+        let mut state = self.state.lock().unwrap();
+        let runs = state.live(id, generation).is_some_and(|s| !s.closing);
+        let waking = state.session(id).and_then(|s| s.waking.as_ref());
+        let is_waited_for = waking.is_some_and(|waking| waking.generation == generation);
+        if !runs && !is_waited_for {
+            return;
+        }
         // What came of a `set_model` before, which its agent would let through.
-        for client in &self.state.lock().unwrap().clients {
+        for client in &state.clients {
             for attached in client.attached.iter().filter(|a| a.session == id) {
                 let mut pending = attached.pending.lock().unwrap();
                 for (_, asked) in pending.extract_if(|_, asked| asked.answer.is_some()) {
@@ -381,11 +390,14 @@ impl Server {
                 }
             }
         }
+        drop(state);
         let stopped = self.end_trial(id, Some(generation));
         let mut state = self.state.lock().unwrap();
         let why = format!("it was put to sleep again: {why}");
         eprintln!("session {id}: {why}");
-        state.refuse_waking(id, &why);
+        if is_waited_for {
+            state.refuse_waking(id, &why);
+        }
         if stopped && let Some(session) = state.session(id) {
             session.asleep_since = Some(now_ms());
         }

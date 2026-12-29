@@ -87,6 +87,10 @@ impl Profile {
         };
         let mut record = json!({"kind": "bind", "origin": origin, "name": name,
             "modelProfiles": self.routing.to_json()});
+        // Their names alone; Gentle Shell passes over it.
+        if !self.unread.is_empty() {
+            record["unread"] = json!(self.unread);
+        }
         if origin == CHOSEN
             && let Some((_, before)) = before
         {
@@ -142,7 +146,12 @@ pub(super) fn recorded(record: &(String, Value)) -> Result<Option<Profile>, Stri
             let given = json!({"name": data["name"], "agents": data["modelProfiles"]});
             let origin = origins.into_iter().find(known);
             let profile = origin.and_then(|_| Profile::of_session(&given));
-            profile.map(|profile| Some(Profile { origin, ..profile }))
+            profile.map(|mut profile| {
+                let unread = data["unread"].as_array().into_iter().flatten();
+                let unread = unread.filter_map(|role| role.as_str().map(String::from));
+                profile.unread.extend(unread);
+                Some(Profile { origin, ..profile })
+            })
         }
         _ => None,
     }

@@ -390,22 +390,33 @@ fn agy_knows_our_server_by_a_name_nobody_can_guess() {
 /// by itself; what changes older memories asks.
 #[test]
 fn the_memory_of_the_harness_asks_only_for_what_changes_it() {
-    let asked = |name: &str| {
+    let asked = |name: &str, input: Value| {
         let folder = Folder::of("claude");
         let config = folder.dir.join("mcp.json");
         std::fs::write(&config, "{}").unwrap();
         let mut steps = vec![claude::want_user("p")];
-        steps.push(claude::can_use("r1", "t1", name, json!({}), Value::Null));
+        steps.push(claude::can_use("r1", "t1", name, input, Value::Null));
         steps.push(json!({"want": {"type": "control_response"}}));
         steps.push(claude::done(0.0));
         folder.script(1, &steps);
         let mut pi = folder.start_with(&["--mcp-config", config.to_str().unwrap()]);
         asks_or_settles(&mut pi)
     };
-    assert!(!asked("mcp__engram__mem_save"));
-    assert!(!asked("mcp__engram__mem_search"));
-    assert!(asked("mcp__engram__mem_consolidate"));
-    assert!(asked("mcp__engram2__mem_save"));
+    assert!(!asked("mcp__engram__mem_save", json!({})));
+    assert!(!asked("mcp__engram__mem_search", json!({})));
+    assert!(asked("mcp__engram__mem_consolidate", json!({})));
+    assert!(asked("mcp__engram2__mem_save", json!({})));
+    // One tool that reads or changes them, by its action.
+    let reviews = [
+        (json!({"action": "list"}), false),
+        (json!({"action": "mark_reviewed", "id": 7}), true),
+        (json!({"action": "other"}), true),
+        (json!({}), true),
+    ];
+    for (input, asks) in &reviews {
+        let asked = asked("mcp__engram__mem_review", input.clone());
+        assert_eq!(asked, *asks, "{input}");
+    }
 
     let asked = |call: Value, whose: &str| {
         let mut folder = with_agy();
@@ -458,6 +469,13 @@ fn the_memory_of_the_harness_asks_only_for_what_changes_it() {
     };
     assert!(!asked(by_name("mem_context"), "nobody"));
     assert!(asked(by_name("mem_judge"), "nobody"));
+    for (input, asks) in reviews {
+        let own = json!({"name": "mcp_engram_mem_review", "rawInput": input});
+        assert_eq!(asked(own, "nobody"), asks, "{input}");
+        let mut named = by_name("mem_review");
+        named["rawInput"]["Arguments"] = input.clone();
+        assert_eq!(asked(named, "nobody"), asks, "{input}");
+    }
 }
 
 /// Whether the turn it starts shows a question, which gets a no.

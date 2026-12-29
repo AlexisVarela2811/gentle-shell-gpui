@@ -26,7 +26,12 @@ fn of_gentle<'a>(call: &'a Value, server: Option<&str>) -> Option<&'a str> {
 
 /// Whether it is a tool of the user's memory that needs no permission.
 pub(super) fn is_memory(call: &Value) -> bool {
-    of_server(call, ENGRAM).is_some_and(tools::is_memory)
+    let input = &call["rawInput"];
+    let args = match call["name"].as_str() {
+        Some("call_mcp_tool") => &input["Arguments"],
+        _ => input,
+    };
+    of_server(call, ENGRAM).is_some_and(|tool| tools::is_memory(tool, args))
 }
 
 pub(super) fn is_gentles(call: &Value, server: Option<&str>) -> bool {

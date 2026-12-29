@@ -51,8 +51,10 @@ const MEMORY: [&str; 15] = [
     "mem_update",
 ];
 
-pub(super) fn is_memory(tool: &str) -> bool {
-    MEMORY.contains(&tool)
+/// Whether `tool` of it, called with `args`, needs no permission.
+/// `mem_review` lists memories, which only reads, or marks them.
+pub(super) fn is_memory(tool: &str, args: &Value) -> bool {
+    MEMORY.contains(&tool) || tool == "mem_review" && args["action"] == "list"
 }
 
 /// The name `tool` of Gentle's server shows under, when it is one of its own.
