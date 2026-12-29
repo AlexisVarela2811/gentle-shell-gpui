@@ -2,6 +2,7 @@
 //! events, seeds the prompt picker or changes the live agent's context.
 use std::collections::{HashSet, VecDeque};
 
+use gentle_core::notices::{self, Mark};
 use gentle_core::resources::Resource;
 use gentle_core::transcript::{Item, Transcript};
 use gpui_kit::{Context, SharedString};
@@ -220,9 +221,13 @@ pub(super) struct History {
     // When the newest page leaves the window the event reducer keeps going
     // here, not in the older rows the reader is looking at.
     detached: Option<Transcript>,
-    // What was last said by then, and what it pointed to.
+    // What was last said before it, what that pointed to and what it told of
+    // the messages between sessions: from the oldest page read since, the one
+    // that starts at `told_from`.
+    told_from: u64,
     last_said: Option<String>,
     points: Vec<Resource>,
+    marks: Vec<Mark>,
     status: Option<SharedString>,
     retry: Option<(Side, Fetch)>,
 }
@@ -309,6 +314,7 @@ impl History {
 
     fn project(&mut self, side: Side, page: Page, transcript: &mut Transcript) -> isize {
         let old_len = self.projected;
+        let covered = self.pages.front().map(|page| page.bounds.start);
         let mut removed = None;
         // Byte length is not a valid reverse cursor (UTF-8 boundaries).
         // Older hosts without historyLast only provide offset zero.
@@ -380,15 +386,46 @@ impl History {
                 let mut live = std::mem::take(transcript);
                 // What the live end keeps is read there, as it changes.
                 let goes = &live.items[..old_len.min(live.items.len())];
-                self.last_said = goes.iter().rev().find_map(said).map(str::to_string);
-                self.points = goes.iter().flat_map(points_to).collect();
+                self.last_said = None;
+                self.points.clear();
+                self.marks.clear();
+                self.told_from = covered.unwrap_or(u64::MAX);
+                self.tells(goes);
                 live.replace_history(old_len, Transcript::default());
                 self.detached = Some(live);
+            }
+            let oldest = &self.pages[0];
+            if oldest.bounds.start < self.told_from {
+                self.told_from = oldest.bounds.start;
+                // Its items are the first ones, with the results that came in
+                // the next pages.
+                let mut alone = Transcript::default();
+                alone.load_window(&oldest.messages, true);
+                self.tells(&projection.items[..alone.items.len()]);
             }
             projection.running = self.detached.as_ref().unwrap().running;
             *transcript = projection;
         }
         delta
+    }
+
+    /// Keep what `older` items, from before the ones known, tell.
+    fn tells(&mut self, older: &[Item]) {
+        if self.last_said.is_none() {
+            self.last_said = older.iter().rev().find_map(said).map(str::to_string);
+        }
+        self.points.splice(..0, older.iter().flat_map(points_to));
+        // The result of a call may have told it, from the page after.
+        let known = |mark: &Mark| match mark {
+            Mark::Sent(sent) => self.marks.iter().any(|mark| match mark {
+                Mark::Sent(known) => known.call == sent.call,
+                _ => false,
+            }),
+            _ => false,
+        };
+        let marks = older.iter().flat_map(notices::marks);
+        let marks: Vec<_> = marks.filter(|mark| !known(mark)).collect();
+        self.marks.splice(..0, marks);
     }
 
     /// Whether the rows on screen are older pages, not the live end.
@@ -401,6 +438,14 @@ impl History {
     pub(super) fn points(&self) -> &[Resource] {
         match self.is_detached() {
             true => &self.points,
+            false => &[],
+        }
+    }
+
+    /// The same of what they tell of the messages between sessions.
+    pub(super) fn marks(&self) -> &[Mark] {
+        match self.is_detached() {
+            true => &self.marks,
             false => &[],
         }
     }

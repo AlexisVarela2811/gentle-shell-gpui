@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use gentle_core::activity::ThreadItem;
 use gentle_core::command_center::{AgentNumbers, Letter, ToDo, ssh_destinations, writes};
+use gentle_core::notices::{self, Mark, Notice};
 use gentle_core::questionnaire;
 use gentle_core::resources::{self, Kind, Resource};
 use gentle_core::text::first_line;
@@ -792,6 +793,27 @@ impl SessionView {
         latest
     }
 
+    /// The last notice it wrote to other sessions, as far as its conversation
+    /// is loaded.
+    pub(crate) fn notice(&self) -> Option<Notice> {
+        notices::latest(self.marks())
+    }
+
+    /// What its machine calls this session, once one of another machine wrote
+    /// to it.
+    pub(crate) fn activation(&self) -> Option<&str> {
+        let heard = self.marks().filter_map(|mark| match mark {
+            Mark::Heard(heard) => heard.activation.as_deref(),
+            _ => None,
+        });
+        heard.last()
+    }
+
+    fn marks(&self) -> impl Iterator<Item = &Mark> {
+        let live = self.marks.iter().map(|(_, mark)| mark);
+        self.history.marks().iter().chain(live)
+    }
+
     /// Open `resource` where the links of its conversation do. A file or a
     /// local page of another machine isn't here: its address is copied.
     pub(crate) fn open_resource(&mut self, resource: &Resource, cx: &mut Context<Self>) {
@@ -813,9 +835,9 @@ impl SessionView {
         }
     }
 
-    /// Bring [`Self::last_said`] and [`Self::points`] up to date with what
-    /// changed in the conversation: `dirty` on screen, or in the live end while older pages
-    /// are.
+    /// Bring [`Self::last_said`], [`Self::points`] and [`Self::notice`] up to
+    /// date with what changed in the conversation: `dirty` on screen, or in the
+    /// live end while older pages are.
     pub(super) fn sync_last_said(&mut self, dirty: Option<Dirty>) {
         let (transcript, dirty) = match self.history.detached() {
             Some(live) => {
@@ -831,9 +853,12 @@ impl SessionView {
         let from = dirty.from.min(transcript.items.len());
         let (before, changed) = transcript.items.split_at(from);
         self.points.retain(|(ix, _)| *ix < from);
+        self.marks.retain(|(ix, _)| *ix < from);
         for (ix, item) in changed.iter().enumerate() {
             let points = points_to(item).into_iter();
             self.points.extend(points.map(|to| (from + ix, to)));
+            let marks = notices::marks(item).into_iter();
+            self.marks.extend(marks.map(|mark| (from + ix, mark)));
         }
         self.said_at = match (find(changed), self.said_at) {
             (Some(ix), _) => Some(from + ix),
