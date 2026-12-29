@@ -94,6 +94,8 @@ pub enum PaletteAction {
     ToggleCompactSidebar,
     /// Move through the tab sidebar from the keyboard.
     BrowseTabs,
+    /// Go back to the Command center.
+    CommandCenter,
     OpenFiles,
     OpenGit,
     SetLayoutPreset(LayoutPreset),

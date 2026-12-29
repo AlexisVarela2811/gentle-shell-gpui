@@ -4,20 +4,27 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use anyhow::Result;
-use gpui_kit::component::input::{
-    BufferPoint, DisplayPoint, InlineToken, InputContent, Position, RopeExt as _,
-};
+use anyhow::{Result, anyhow};
+use gpui_kit::component::input::{BufferPoint, DisplayPoint, InlineToken, Position, RopeExt as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 use serde_json::json;
 
+use super::attach::{self, Beside, Tile, chip};
 use super::attachments::Kind;
+use super::message::{Attached, Message};
+use super::state::Link;
 use super::{SessionEvent, SessionView, attachments, builtins};
 use crate::shared::language;
 use gentle_core::commands::PiBuiltin;
 use gentle_core::composer_rows;
+
+/// How long a machine has to keep a file: up to 15 MB must reach it first, over
+/// a link that may be slow. As long as one sent from the phone has (the
+/// server's `FILE_DEADLINE`).
+const UPLOAD_WAIT: Duration = Duration::from_secs(120);
 
 /// What a `!` shell command still carrying a file or an image is told: no
 /// shell answer would show the attachment.
@@ -48,6 +55,17 @@ fn no_arguments(name: &str, cx: &App) -> String {
     )
 }
 
+/// The shell command in what follows a message's first `!`, and whether its
+/// output stays out of context. Pi's TUI convention: `!cmd` shares it, `!!cmd`
+/// does not. `None` without a command.
+pub(super) fn shell_command(text: &str) -> Option<(&str, bool)> {
+    let (command, exclude) = match text.strip_prefix('!') {
+        Some(rest) => (rest.trim(), true),
+        None => (text.trim(), false),
+    };
+    (!command.is_empty()).then_some((command, exclude))
+}
+
 impl SessionView {
     /// Enter, and the strip's send button: what the composer would send. The
     /// user's own attachments are judged first, then the disk (off the UI
@@ -58,10 +76,13 @@ impl SessionView {
             self.note(waiting, cx);
             return;
         }
+        if self.waits_for_upload(window, cx) {
+            return;
+        }
         // A send while recording cuts the transcription: the recognized text
         // commits over the provisional region and submits once its decode
         // lands. A second send while the cut awaits starts nothing.
-        if self.desktop.voice().recording() {
+        if self.dictating() {
             self.voice_send_cut(cx);
             return;
         }
@@ -204,6 +225,8 @@ impl SessionView {
                     ready,
                     &wording,
                 ) {
+                    // One dropped since the press isn't in either draft.
+                    AfterCheck::Send if this.waits_for_upload(window, cx) => {}
                     AfterCheck::Send => this.send(window, cx),
                     AfterCheck::Warn(message) => this.warn(message, window, cx),
                     AfterCheck::Abort => {}
@@ -211,6 +234,18 @@ impl SessionView {
             });
         })
         .detach();
+    }
+
+    /// Whether a file of this conversation still uploads, which a message
+    /// would go without; the user is told so.
+    fn waits_for_upload(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let waits = self.uploading.contains(&self.conversation());
+        if waits {
+            let why = language::text(cx, "session.submit.uploading")
+                .replace("{machine}", self.remote_machine().unwrap_or_default());
+            self.warn(why, window, cx);
+        }
+        waits
     }
 
     /// What the composer holds right now, as [`after_check`] reads it.
@@ -249,16 +284,17 @@ impl SessionView {
         if self.edit_waiting() {
             return;
         }
-        let typed = self.composer.read(cx).value().trim().to_string();
+        let written = self.composer.read(cx).value().to_string();
+        let typed = written.trim();
         let shell = typed.starts_with('!');
-        let text = attachments::expand(&typed, &self.pasted);
+        let text = attachments::expand(typed, &self.pasted);
         if self.link().is_none() {
             return;
         }
         self.composer
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.prompt_history.record(&text);
-        let pasted = !std::mem::take(&mut self.pasted).is_empty();
+        let pasted = std::mem::take(&mut self.pasted);
         self.list.scroll_to_end();
 
         if let Some(command) = text.strip_prefix('!').filter(|_| shell) {
@@ -269,18 +305,22 @@ impl SessionView {
 
         if self.attachments.is_empty()
             && self.files.is_empty()
-            && !pasted
+            && pasted.is_empty()
             && self.intercept(&text, cx)
         {
             cx.notify();
             return;
         }
 
-        let images = std::mem::take(&mut self.attachments);
-        let files = std::mem::take(&mut self.files);
+        let attached = Attached {
+            pasted,
+            images: std::mem::take(&mut self.attachments),
+            files: std::mem::take(&mut self.files),
+        };
+        let draft = Message::new(written, attached);
         // What the prompt says: the text, then where the agent reads the files.
-        let message = self.prompt_message(&text, &files);
-        self.send_prompt_with(message, images, cx);
+        let message = self.prompt_message(&text, &draft.attached.files);
+        self.send_prompt_with(message, draft, cx);
         cx.notify();
     }
 
@@ -303,22 +343,71 @@ impl SessionView {
         }
     }
 
-    /// Pi's TUI convention: `!cmd` runs and shares output, `!!cmd` keeps it
-    /// out of context. `command` is what follows the first `!`.
-    fn run_shell(&mut self, command: &str, cx: &mut Context<Self>) {
-        let (command, exclude) = match command.strip_prefix('!') {
-            Some(rest) => (rest.trim().to_string(), true),
-            None => (command.trim().to_string(), false),
-        };
-        if command.is_empty() {
-            return;
+    /// Why this session can't take what goes with `message`, as far as is known
+    /// without the disk: what [`Self::submit`] refuses, and a file it couldn't
+    /// name to its agent.
+    pub(super) fn unfit(&self, message: &Message, cx: &App) -> Option<String> {
+        let Attached { images, files, .. } = &message.attached;
+        if message.text.starts_with('!') {
+            let carries = !images.is_empty() || !files.is_empty();
+            return carries.then(|| language::text(cx, SHELL_ATTACHMENTS));
         }
+        if !images.is_empty()
+            && let Some(model) = self.no_image_model()
+        {
+            return Some(image_warning(model, &language::text(cx, IMAGES_REFUSED)));
+        }
+        let unprintable = files.iter().filter_map(|file| {
+            attachments::unprintable(&file.path, &self.cwd, self.runs_on.as_ref())
+        });
+        attachments::rejection_warning(&unprintable.collect::<Vec<_>>())
+    }
+
+    /// Send `message` as [`Self::send`] does the composer's, telling what
+    /// became of it ([`SessionEvent::Settled`]): at once when nothing went to
+    /// the agent.
+    pub(super) fn run_from_outside(&mut self, message: Message, cx: &mut Context<Self>) {
+        self.from_outside = Some(message.clone());
+        let text = message.words();
+        // Told apart as written: a paste that starts with `!` or `/` is no
+        // command.
+        let shell = message.text.trim_start().starts_with('!');
+        let Attached {
+            images,
+            files,
+            pasted,
+        } = &message.attached;
+        if shell || (images.is_empty() && files.is_empty() && pasted.is_empty()) {
+            self.run_text(text, cx);
+        } else {
+            self.send_prompt_with(self.prompt_message(&text, files), message, cx);
+            cx.notify();
+        }
+        if let Some(message) = self.from_outside.take() {
+            cx.emit(SessionEvent::Settled {
+                message,
+                refused: None,
+            });
+        }
+    }
+
+    /// `command` is what follows the first `!`.
+    fn run_shell(&mut self, command: &str, cx: &mut Context<Self>) {
+        let Some((command, exclude)) = shell_command(command) else {
+            return;
+        };
+        let outside = self.from_outside.take();
+        let command = command.to_string();
         let index = self.live_transcript().start_shell(command.clone());
         self.active_shell = Some(index);
         self.request(
             json!({"type": "bash", "command": command, "excludeFromContext": exclude}),
             cx,
             move |this, result, cx| {
+                if let Some(message) = outside {
+                    let refused = this.refused(&result, cx);
+                    cx.emit(SessionEvent::Settled { message, refused });
+                }
                 this.active_shell = None;
                 match result {
                     Ok(data) => this.live_transcript().finish_shell(
@@ -535,43 +624,43 @@ impl SessionView {
             .update(cx, |state, cx| state.focus(window, cx));
     }
 
-    /// Attach what was dropped, pasted or picked and warn about the rest:
-    /// images wait as numbered thumbnails, files as cards, both in the strip
-    /// above the composer. Each new image also types its `[Image #N]` token
-    /// at the cursor (N its place in the strip), shown as a chip; files type
-    /// nothing. A file or image already waiting is not attached twice (one
-    /// card, one token either way).
+    /// The composer and what waits beside its text.
+    fn beside(&mut self) -> Beside<'_> {
+        Beside {
+            input: &self.composer,
+            images: &mut self.attachments,
+            files: &mut self.files,
+            pasted: &mut self.pasted,
+        }
+    }
+
+    /// Attach what was dropped, pasted or picked ([`Beside::attach`]) and warn
+    /// about the rest.
     pub(super) fn attach(
         &mut self,
         loaded: Vec<Result<attachments::Loaded, attachments::Rejection>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut rejected = Vec::new();
-        for result in loaded {
-            match result {
-                Ok(attachments::Loaded::Image(image)) => {
-                    // The same bytes (a screenshot pasted twice, a file
-                    // dropped twice) are the same image.
-                    if !self.attachments.iter().any(|a| a.key == image.key) {
-                        self.attachments.push(image);
-                        self.type_token(Kind::Image, self.attachments.len(), window, cx);
-                    }
-                }
-                Ok(attachments::Loaded::File(file)) => {
-                    // One file is one tile, however its path is spelled (a
-                    // symlink, a `./` in it): the canonical path decides.
-                    if !self.files.iter().any(|f| f.canonical == file.canonical) {
-                        self.files.push(file);
-                    }
-                }
-                Err(rejection) => rejected.push(rejection),
-            }
-        }
+        self.attach_with_warnings(loaded, Vec::new(), window, cx);
         self.composer
             .update(cx, |state, cx| state.focus(window, cx));
-        if let Some(message) = attachments::rejection_warning(&rejected) {
-            self.warn(message, window, cx);
+    }
+
+    /// [`Self::attach`], with localized failures from a remote upload shown
+    /// in the same warning, and the keyboard left where it is.
+    fn attach_with_warnings(
+        &mut self,
+        loaded: Vec<Result<attachments::Loaded, attachments::Rejection>>,
+        extra_warnings: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let refused = self.beside().attach(loaded, window, cx);
+        let mut warnings = Vec::from_iter(refused);
+        warnings.extend(extra_warnings);
+        if !warnings.is_empty() {
+            self.warn(warnings.join("\n"), window, cx);
         }
         cx.notify();
     }
@@ -586,96 +675,175 @@ impl SessionView {
         if paths.is_empty() {
             return;
         }
+        if self.is_remote() {
+            self.attach_remote_paths(paths, window, cx);
+            return;
+        }
         // The prompt's naming of the files decides what a path may carry (a
         // folder above them that it never names can't stop the attach), and
         // the prompt names them as the tab's backend reads them.
         let cwd = self.cwd.clone();
         let backend = self.runs_on.clone();
-        self.attach_off_thread(
+        attach::read(
             move || {
                 paths
                     .iter()
                     .map(|path| attachments::load_path(path, &cwd, backend.as_ref()))
                     .collect()
             },
+            Self::attach,
             window,
             cx,
         );
     }
 
-    /// Run `load` on the background executor, then attach what it read.
-    fn attach_off_thread(
+    /// Upload files dropped on a remote tab to its host through `save_file`,
+    /// then attach the absolute host paths it returns. Nothing local is ever
+    /// attached, and a refused or failed upload warns in the interface
+    /// language instead. The keyboard goes to the composer now: by the end
+    /// the user may be elsewhere, or the tab on another conversation, which
+    /// doesn't get the files.
+    fn attach_remote_paths(
         &mut self,
-        load: impl FnOnce() -> Vec<Result<attachments::Loaded, attachments::Rejection>> + Send + 'static,
+        paths: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let loading = cx.background_executor().spawn(async move { load() });
+        let cwd = self.cwd.clone();
+        let backend = self.runs_on.clone();
+        let machine = self.remote_machine().unwrap_or_default().to_string();
+        let silent = language::text(cx, "session.attachments.remote_silent");
+        let conversation = self.conversation();
+        self.uploading.push(conversation);
+        self.composer
+            .update(cx, |state, cx| state.focus(window, cx));
         cx.spawn_in(window, async move |this, cx| {
-            let loaded = loading.await;
-            let _ = this.update_in(cx, |this, window, cx| this.attach(loaded, window, cx));
+            // Each with the name of its file.
+            let mut loaded = Vec::new();
+            let mut errors = Vec::new();
+            for path in paths {
+                let called = attachments::file_name(&path);
+                // Read when its turn comes: they don't all wait in memory.
+                let (cwd, backend) = (cwd.clone(), backend.clone());
+                let prepared = cx.background_executor().spawn(async move {
+                    attachments::prepare_remote(&path, &cwd, backend.as_ref())
+                });
+                let prepared = match prepared.await {
+                    Ok(prepared) => prepared,
+                    Err(rejection) => {
+                        loaded.push((called, Err(rejection)));
+                        continue;
+                    }
+                };
+                match prepared {
+                    attachments::RemotePrepared::Loaded(item) => loaded.push((called, Ok(item))),
+                    attachments::RemotePrepared::TooLarge { name } => {
+                        errors.push(attachments::RemoteError::TooLarge { name })
+                    }
+                    attachments::RemotePrepared::Upload {
+                        name,
+                        bytes,
+                        command,
+                    } => {
+                        let Ok(link) = this.update(cx, |this, _| this.link()) else {
+                            return;
+                        };
+                        let Some(Link::Remote(session)) = link else {
+                            errors.push(attachments::RemoteError::NotConnected { name });
+                            continue;
+                        };
+                        // Megabytes to write out: not on the UI thread. Only
+                        // the answer is kept, so a tab that closes still
+                        // lets go of its session.
+                        let answer = cx.background_executor().spawn(async move {
+                            let answer = session.request(command);
+                            drop(session);
+                            answer.await
+                        });
+                        let deadline = cx.background_executor().timer(UPLOAD_WAIT);
+                        let too_long = async {
+                            deadline.await;
+                            Err(anyhow!(silent.clone()))
+                        };
+                        match smol::future::or(answer, too_long).await {
+                            Ok(response) => match response.data["path"]
+                                .as_str()
+                                .filter(|path| !path.is_empty())
+                            {
+                                Some(path) => {
+                                    let path = PathBuf::from(path);
+                                    let file = attachments::AttachedFile {
+                                        name,
+                                        canonical: path.clone(),
+                                        path,
+                                        bytes,
+                                        remote: Some(machine.clone()),
+                                    };
+                                    loaded.push((called, Ok(attachments::Loaded::File(file))));
+                                }
+                                None => errors.push(attachments::RemoteError::MissingPath { name }),
+                            },
+                            Err(error) => errors.push(attachments::RemoteError::Failed {
+                                name,
+                                error: format!("{error:#}"),
+                            }),
+                        }
+                    }
+                }
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(at) = this.uploading.iter().position(|of| *of == conversation) {
+                    this.uploading.swap_remove(at);
+                }
+                let moved_on = this.conversation() != conversation;
+                let mut kept = Vec::new();
+                for (name, item) in loaded {
+                    match item {
+                        Ok(_) if moved_on => {
+                            errors.push(attachments::RemoteError::MovedOn { name })
+                        }
+                        item => kept.push(item),
+                    }
+                }
+                let warnings = errors
+                    .into_iter()
+                    .map(|error| error.warning(cx, &machine))
+                    .collect();
+                this.attach_with_warnings(kept, warnings, window, cx);
+            });
         })
         .detach();
     }
 
     /// The composer's paste hook: clipboard images and copied files become
     /// attachments (a copied folder is refused, as when dropped), and so does
-    /// long text ([`Self::paste_text`]); anything else pastes as text.
+    /// long text ([`Beside::paste_text`]); anything else pastes as text.
     pub(super) fn paste_clipboard(
         &mut self,
         item: &ClipboardItem,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let mut images = Vec::new();
-        let mut paths = Vec::new();
-        for entry in item.entries() {
-            match entry {
-                ClipboardEntry::Image(image) => images.push(image.bytes.clone()),
-                ClipboardEntry::ExternalPaths(external) => {
-                    paths.extend(external.paths().iter().cloned())
-                }
-                _ => {}
-            }
-        }
-        if images.is_empty() && paths.is_empty() {
+        let Some((images, paths)) = attach::copied(item) else {
             return item
                 .text()
                 .is_some_and(|text| self.paste_text(text, window, cx));
-        }
+        };
         if !images.is_empty() {
-            // Off the UI thread: a BMP or TIFF screenshot is re-encoded first.
-            let pasted = language::text(cx, "session.attachments.pasted_image");
-            self.attach_off_thread(
-                move || {
-                    images
-                        .into_iter()
-                        .map(|bytes| {
-                            attachments::Attachment::from_bytes(&pasted, bytes)
-                                .map(attachments::Loaded::Image)
-                        })
-                        .collect()
-                },
-                window,
-                cx,
-            );
+            attach::read_copied(images, Self::attach, window, cx);
         }
         self.attach_paths(paths, window, cx);
         true
     }
 
-    /// Keep a long paste ([`attachments::is_long_paste`]) as an attachment,
-    /// its `[Pasted text #N]` token at the cursor shown as a chip (a file
-    /// icon and `#N`, see the composer's token renderer);
-    /// false: it's short, paste it as text.
     fn paste_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !attachments::is_long_paste(&text) {
-            return false;
+        let kept = self.beside().paste_text(text, window, cx);
+        if kept {
+            self.composer
+                .update(cx, |state, cx| state.focus(window, cx));
+            cx.notify();
         }
-        self.pasted.push(attachments::PastedText::new(text));
-        self.type_token(Kind::Pasted, self.pasted.len(), window, cx);
-        cx.notify();
-        true
+        kept
     }
 
     /// Commit the finished decode into the draft: over the provisional
@@ -695,16 +863,14 @@ impl SessionView {
             self.toast(Notification::warning(note), cx);
             return false;
         }
-        let region = self.voice_provisional_range(cx);
-        self.voice_provisional = None;
         self.voice_writing = true;
         if attachments::is_long_paste(&text) {
-            if let Some((start, len)) = region {
+            if let Some(region) = self.voice_provisional.take(&self.composer, cx) {
                 // The chip replaces exactly the region voice owned.
                 self.pasted.push(attachments::PastedText::new(text));
                 let n = self.pasted.len();
                 self.composer.update(cx, |state, cx| {
-                    state.set_selected_range(start..start + len, cx);
+                    state.set_selected_range(region, cx);
                     if state
                         .replace_with_token(chip(Kind::Pasted, n), window, cx)
                         .is_err()
@@ -717,14 +883,8 @@ impl SessionView {
                 self.paste_text(text, window, cx);
             }
         } else {
-            self.composer.update(cx, |state, cx| {
-                if let Some((start, len)) = region {
-                    state.set_selected_range(start..start + len, cx);
-                    state.replace(text, window, cx);
-                } else {
-                    state.insert(text, window, cx);
-                }
-            });
+            self.voice_provisional
+                .confirm(&self.composer, text, window, cx);
         }
         self.voice_done_writing(cx);
         cx.notify();
@@ -741,117 +901,33 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let region = self.voice_provisional_range(cx);
-        if region.is_none() {
-            self.voice_provisional = None;
-        }
-        let cursor = self.composer.read(cx).cursor();
         self.voice_writing = true;
-        self.composer.update(cx, |state, cx| {
-            if let Some((start, len)) = region {
-                state.set_selected_range(start..start + len, cx);
-                state.replace(text.clone(), window, cx);
-            } else {
-                state.insert(text.clone(), window, cx);
-            }
-        });
+        self.voice_provisional
+            .write(&self.composer, text, window, cx);
         self.voice_done_writing(cx);
-        let start = region.map_or(cursor, |(start, _)| start);
-        self.voice_provisional = Some(super::voice::Provisional {
-            start,
-            len: text.len(),
-            text,
-        });
         cx.notify();
     }
 
     /// Remove the provisional region from the draft, leaving every other
     /// byte as it was. A detached or mismatched region is left as-is.
     pub(super) fn voice_remove_provisional(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(provisional) = self.voice_provisional.take() else {
-            return;
-        };
-        let value = self.composer.read(cx).value();
-        let end = provisional.start + provisional.len;
-        if value.get(provisional.start..end) != Some(provisional.text.as_str()) {
-            return;
-        }
         self.voice_writing = true;
-        self.composer.update(cx, |state, cx| {
-            state.set_selected_range(provisional.start..end, cx);
-            state.replace("", window, cx);
-        });
-        self.voice_done_writing(cx);
-        cx.notify();
-    }
-
-    /// The tracked region, verified against the draft's current text: a
-    /// user edit inside (or before) it no longer matches, and the tracking
-    /// detaches instead of ever clobbering their text.
-    fn voice_provisional_range(&self, cx: &App) -> Option<(usize, usize)> {
-        let provisional = self.voice_provisional.as_ref()?;
-        let value = self.composer.read(cx).value();
-        let end = provisional.start + provisional.len;
-        (value.get(provisional.start..end) == Some(provisional.text.as_str()))
-            .then_some((provisional.start, provisional.len))
-    }
-
-    /// Type attachment `n`'s token of `kind` at the cursor as its chip,
-    /// spaced from the word before it and followed by a space.
-    fn type_token(&mut self, kind: Kind, n: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.composer.update(cx, |state, cx| {
-            let value = state.value();
-            let before = value[..state.cursor().min(value.len())].chars().next_back();
-            if attachments::needs_lead(before) {
-                state.replace(" ", window, cx);
-            }
-            if state.replace_with_token(chip(kind, n), window, cx).is_err() {
-                // Mid-composition the chip can't go in; the token still works.
-                state.replace(attachments::token(kind, n), window, cx);
-            }
-            state.insert(" ", window, cx);
-            state.focus(window, cx);
-        });
+        let removed = self.voice_provisional.remove(&self.composer, window, cx);
+        self.voice_writing = false;
+        if removed {
+            self.voice_done_writing(cx);
+            cx.notify();
+        }
     }
 
     /// The 📎 button: pick files or images.
     pub(super) fn pick_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let prompt = language::text(cx, "session.submit.attach_prompt");
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some(prompt.into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            let _ = this.update_in(cx, |this, window, cx| this.attach_paths(paths, window, cx));
-        })
-        .detach();
-    }
-
-    /// Drop image `index` (0-based) and its token; later ones shift down.
-    pub(super) fn remove_attachment(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if index >= self.attachments.len() {
-            return;
-        }
-        self.attachments.remove(index);
-        self.remove_token(Kind::Image, index + 1, window, cx);
+        attach::pick(Self::attach_paths, window, cx);
     }
 
     /// Drop file `index` (0-based) from the strip; the text stays as typed.
     pub(super) fn remove_file(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index >= self.files.len() {
-            return;
-        }
-        self.files.remove(index);
+        self.beside().remove(Tile::File(index), cx);
         cx.notify();
     }
 
@@ -862,49 +938,32 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if index >= self.pasted.len() {
-            return;
+        self.remove_with_token(Tile::Pasted(index), window, cx);
+    }
+
+    /// Drop what a tile of the strip shows.
+    pub(super) fn remove_tile(&mut self, tile: Tile, window: &mut Window, cx: &mut Context<Self>) {
+        match tile {
+            Tile::File(index) => self.remove_file(index, cx),
+            Tile::Pasted(index) => self.remove_pasted(index, window, cx),
+            Tile::Image(_) => self.remove_with_token(tile, window, cx),
         }
-        self.pasted.remove(index);
-        self.remove_token(Kind::Pasted, index + 1, window, cx);
     }
 
-    /// Take token `n` of `kind` out of the text, its attachment already
-    /// dropped; later tokens of that kind shift down.
-    fn remove_token(&mut self, kind: Kind, n: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let text = attachments::remove_token(&self.composer.read(cx).value(), kind, n);
-        let end = text.len();
-        self.set_composer_text(text, end, window, cx);
-        cx.notify();
+    fn remove_with_token(&mut self, tile: Tile, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.beside().remove(tile, cx) {
+            let end = text.len();
+            self.set_composer_text(text, end, window, cx);
+            cx.notify();
+        }
     }
 
-    /// After an edit: drop the pastes and images whose token left the text
-    /// (deleted, cut, typed over) and renumber the rest, as removing their
-    /// cards would.
+    /// After an edit: what lost its token goes ([`Beside::sync`]).
     pub(super) fn sync_tokens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pasted.is_empty() && self.attachments.is_empty() {
-            return;
+        if let Some((text, cursor)) = self.beside().sync(cx) {
+            self.set_composer_text(text, cursor, window, cx);
+            cx.notify();
         }
-        let (mut text, cursor) = {
-            let state = self.composer.read(cx);
-            let text = state.value().to_string();
-            let cursor = state.cursor().min(text.len());
-            (text, cursor)
-        };
-        let pasted = attachments::present(&text, Kind::Pasted, self.pasted.len());
-        let images = attachments::present(&text, Kind::Image, self.attachments.len());
-        if pasted.len() == self.pasted.len() && images.len() == self.attachments.len() {
-            return;
-        }
-        retain_numbered(&mut self.pasted, &pasted);
-        retain_numbered(&mut self.attachments, &images);
-        let mut before = text[..cursor].to_string();
-        for (kind, kept) in [(Kind::Pasted, &pasted), (Kind::Image, &images)] {
-            before = attachments::renumber(&before, kind, kept);
-            text = attachments::renumber(&text, kind, kept);
-        }
-        self.set_composer_text(text, before.len(), window, cx);
-        cx.notify();
     }
 
     /// Put `text` in the composer with the pastes' and images' tokens as
@@ -918,32 +977,54 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let position = position_at(&text, cursor);
         // A skill's reference keeps its marking through a rebuild (a paste
         // card removed, a prompt recalled): the command is still the one the
         // prompt invokes.
         let references = self.skill_references(&text);
-        let mut content = InputContent::new(text.clone());
-        for (kind, count) in [
-            (Kind::Pasted, self.pasted.len()),
-            (Kind::Image, self.attachments.len()),
-        ] {
-            for (range, n) in attachments::find_tokens(&text, kind) {
-                if (1..=count).contains(&n) {
-                    content = content
-                        .clone()
-                        .with_token(range, chip(kind, n))
-                        .unwrap_or(content);
-                }
-            }
-        }
-        for (range, token) in references {
-            content = content.clone().with_token(range, token).unwrap_or(content);
-        }
+        let position = position_at(&text, cursor);
+        let content = self.beside().content(&text, references);
         self.composer.update(cx, |state, cx| {
             state.set_value(content, window, cx);
             state.set_cursor_position(position, window, cx);
         });
+    }
+
+    /// Put `draft` in the composer ahead of what it holds, a blank line apart,
+    /// with the cursor at the end. Nothing of either goes: the tokens of what
+    /// was there move past the draft's, so each keeps its attachment.
+    pub(super) fn put_ahead(
+        &mut self,
+        draft: Message,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (mut ahead, draft) = (draft.text, draft.attached);
+        let mut behind = self.composer.read(cx).value().to_string();
+        for (kind, added, waiting) in [
+            (Kind::Pasted, draft.pasted.len(), self.pasted.len()),
+            (Kind::Image, draft.images.len(), self.attachments.len()),
+        ] {
+            // A number typed past the draft's own attachments stands for
+            // none, here either.
+            ahead = attachments::shift(&ahead, kind, added + 1.., waiting);
+            behind = attachments::shift(&behind, kind, 1.., added);
+        }
+        self.pasted.splice(0..0, draft.pasted);
+        self.attachments.splice(0..0, draft.images);
+        // One file is one tile, as when it is attached.
+        let again = |file: &attachments::AttachedFile| {
+            draft.files.iter().any(|f| f.canonical == file.canonical)
+        };
+        self.files.retain(|file| !again(file));
+        self.files.splice(0..0, draft.files);
+        let text = [ahead, behind]
+            .into_iter()
+            .filter(|part| !part.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let end = text.len();
+        self.set_composer_text(text, end, window, cx);
+        cx.notify();
     }
 
     /// The known skills' references in `text`, each with the token marking it:
@@ -1153,31 +1234,6 @@ fn after_check(
     AfterCheck::Send
 }
 
-/// Keep the items of `items` whose 1-based number is in `kept` (ascending).
-fn retain_numbered<T>(items: &mut Vec<T>, kept: &[usize]) {
-    let mut number = 0;
-    items.retain(|_| {
-        number += 1;
-        kept.binary_search(&number).is_ok()
-    });
-}
-
-/// The id of the inline token over an image's `[Image #N]`, so the composer
-/// draws it with an image icon instead of a paste's file icon.
-pub(super) const IMAGE_TOKEN_ID: &str = "image";
-
-/// The chip attachment `n` of `kind` shows as in the composer over its token:
-/// `#N`, after the renderer's icon (a file for a paste, a picture for an
-/// image). The icon is not an emoji in the label: gpui-kit's tokens draw
-/// stray glyphs after an emoji label.
-fn chip(kind: Kind, n: usize) -> InlineToken {
-    let id = match kind {
-        Kind::Pasted => "pasted-text",
-        Kind::Image => IMAGE_TOKEN_ID,
-    };
-    InlineToken::new(id, attachments::token(kind, n)).with_label(format!("#{n}"))
-}
-
 /// The id of the inline token marking a skill the prompt invokes, so the
 /// composer draws it in the theme's accent instead of a paste's chip.
 pub(super) const SKILL_TOKEN_ID: &str = "skill-reference";
@@ -1241,6 +1297,7 @@ mod tests {
             path: PathBuf::from(path),
             canonical: PathBuf::from(path),
             bytes: 12,
+            remote: None,
         }
     }
 

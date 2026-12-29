@@ -24,7 +24,7 @@ use gpui_kit::*;
 use pi_rpc::remote::relay::{NotifyChannel, NtfySetting};
 
 use super::SettingsView;
-use super::layout::{control, field, section, section_described, setting, stacked};
+use super::layout::{control, field, section, section_described, setting, stacked, switch};
 use crate::features::remote;
 use crate::features::workspace::remote_close;
 use crate::shared::{button::ActionButton, language, qr, ui};
@@ -355,6 +355,8 @@ pub(super) struct RemoteUi {
     /// The new name of the machine being renamed, whose key is `renaming`.
     machine_name: Entity<InputState>,
     renaming: Option<String>,
+    /// The machine whose agents' switch waits for a yes ([`agents`]).
+    linking: Option<String>,
     /// Why the name typed was refused.
     name_refused: Option<&'static str>,
     /// The add count last seen: a newer one clears `machine_add`.
@@ -469,6 +471,7 @@ impl RemoteUi {
             machine_device,
             machine_name,
             renaming: None,
+            linking: None,
             name_refused: None,
             seen_adds: remote::get(cx).map_or(0, |state| state.adds()),
             ntfy_url,
@@ -511,7 +514,7 @@ impl SettingsView {
         .child(div().pt_2().text_xs().text_color(ui::muted()).child(now))
     }
 
-    /// Open on Remote access (the title bar's Host chip, the sidebar).
+    /// Open on Remote access (the title bar's Listening chip, the sidebar).
     pub(crate) fn show_remote_access(&mut self, cx: &mut Context<Self>) {
         self.navigate_to(super::navigation::SettingsPage::RemoteAccess, cx);
     }
@@ -1357,10 +1360,14 @@ impl SettingsView {
                     sessions,
                     open_error,
                     host,
-                    machine
-                        .idle_timeout
-                        .as_ref()
-                        .map(|timeout| idle_timeout_row(&machine.saved.fingerprint, timeout, cx)),
+                    machine.idle_timeout.as_ref().map(|timeout| {
+                        let which = remote::SweepSetting::IdleTimeout;
+                        sweep_setting_row(&machine.saved.fingerprint, which, timeout, cx)
+                    }),
+                    machine.close_asleep.as_ref().map(|timeout| {
+                        let which = remote::SweepSetting::CloseAsleep;
+                        sweep_setting_row(&machine.saved.fingerprint, which, timeout, cx)
+                    }),
                 )
             })
             .collect();
@@ -1389,10 +1396,15 @@ impl SettingsView {
             .into_iter()
             .enumerate()
             .map(
-                |(ix, (saved, connection, sessions, open_error, host, idle_timeout))| {
+                |(
+                    ix,
+                    (saved, connection, sessions, open_error, host, idle_timeout, close_asleep),
+                )| {
                     v_flex()
                         .child(self.machine_row(ix, &saved, &connection, host, cx))
+                        .children(self.agents_rows(ix, &saved, cx))
                         .children(idle_timeout)
+                        .children(close_asleep)
                         .when(!saved.is_this_machine(), |rows| {
                             rows.children(self.new_session_row(
                                 ix,
@@ -1467,6 +1479,7 @@ impl SettingsView {
                     .child(language::text(cx, "settings.remote.machines.hint")),
             )
             .children(list_error.map(error_notice))
+            .children(agents::still_allowed(cx))
             .children(rows)
             .child(stacked(
                 language::text(cx, "settings.remote.machines.add_title"),
@@ -1510,6 +1523,10 @@ impl SettingsView {
         )
     }
 
+    /// Where "Host" is said here, it is the machine that keeps the list of
+    /// machines and serves the phone ("Make host"); whether this one listens
+    /// for paired devices is another thing, with its own switch and words.
+    ///
     /// One machine: its name (or the field renaming it), where it is, how
     /// its connection stands and whether it is the host, then Make host,
     /// Rename and Remove, which never yield. A Windows machine says why it
@@ -1524,22 +1541,7 @@ impl SettingsView {
     ) -> Div {
         let fingerprint = saved.fingerprint.clone();
         let renaming = self.remote.renaming.as_deref() == Some(fingerprint.as_str());
-        let (label, color, reason) = match connection {
-            remote::MachineState::Connecting => {
-                ("settings.remote.machines.connecting", ui::muted(), None)
-            }
-            remote::MachineState::Connected => {
-                ("settings.remote.machines.connected", ui::success(), None)
-            }
-            remote::MachineState::Unreachable(why) => (
-                "settings.remote.machines.unreachable",
-                ui::warning(),
-                Some(why),
-            ),
-            remote::MachineState::Refused(why) => {
-                ("settings.remote.machines.refused", ui::danger(), Some(why))
-            }
-        };
+        let (label, color, reason) = connection_tag(saved, connection);
         let label = language::text(cx, label);
         let connected = matches!(connection, remote::MachineState::Connected);
         let (make_host, windows) = host.row_elements(ix, &fingerprint, connected, cx);
@@ -1648,6 +1650,34 @@ impl SettingsView {
     }
 }
 
+/// The tag of a machine's row that says how its connection stands: its
+/// catalog key, its color and, when it has one, the reason.
+fn connection_tag<'a>(
+    saved: &remote::SavedMachine,
+    connection: &'a remote::MachineState,
+) -> (&'static str, gpui_kit::Hsla, Option<&'a String>) {
+    match connection {
+        remote::MachineState::Connecting => {
+            ("settings.remote.machines.connecting", ui::muted(), None)
+        }
+        // This machine's own server, which nobody has to connect to.
+        remote::MachineState::Connected if saved.is_this_machine() => {
+            ("settings.remote.machines.running", ui::success(), None)
+        }
+        remote::MachineState::Connected => {
+            ("settings.remote.machines.connected", ui::success(), None)
+        }
+        remote::MachineState::Unreachable(why) => (
+            "settings.remote.machines.unreachable",
+            ui::warning(),
+            Some(why),
+        ),
+        remote::MachineState::Refused(why) => {
+            ("settings.remote.machines.refused", ui::danger(), Some(why))
+        }
+    }
+}
+
 fn remote_machine_display_name(
     saved: &remote::SavedMachine,
     localized: impl FnOnce() -> String,
@@ -1660,7 +1690,8 @@ fn remote_machine_display_name(
 }
 
 /// A saved machine, how its connection stands, its sessions, why the last
-/// one it was asked to start didn't, and its part as the host.
+/// one it was asked to start didn't, its part as the host, and when it puts
+/// its sessions to sleep and closes the ones asleep.
 type Listed = (
     remote::SavedMachine,
     remote::MachineState,
@@ -1672,9 +1703,12 @@ type Listed = (
     Option<String>,
     HostPart,
     Option<Div>,
+    Option<Div>,
 );
 
 const IDLE_TIMEOUT_CHOICES: [u64; 6] = [0, 300, 900, 1800, 3600, 7200];
+/// Never, 1, 4, 8 and 24 hours, 3 and 7 days.
+const CLOSE_ASLEEP_CHOICES: [u64; 7] = [0, 3600, 14400, 28800, 86400, 259_200, 604_800];
 
 fn idle_timeout_label(seconds: u64, cx: &App) -> String {
     match seconds {
@@ -1682,14 +1716,35 @@ fn idle_timeout_label(seconds: u64, cx: &App) -> String {
         300 | 900 | 1800 | 3600 => language::text(cx, "settings.remote.idle_timeout.minutes")
             .replace("{}", &(seconds / 60).to_string()),
         7200 => language::text(cx, "settings.remote.idle_timeout.two_hours"),
+        14400 | 28800 | 86400 => language::text(cx, "settings.remote.idle_timeout.hours")
+            .replace("{}", &(seconds / 3600).to_string()),
+        259_200 | 604_800 => language::text(cx, "settings.remote.idle_timeout.days")
+            .replace("{}", &(seconds / 86400).to_string()),
         1 => language::text(cx, "settings.remote.idle_timeout.one_second"),
         _ => language::text(cx, "settings.remote.idle_timeout.seconds")
             .replace("{}", &seconds.to_string()),
     }
 }
 
-fn idle_timeout_row(fingerprint: &str, timeout: &remote::IdleTimeout, cx: &App) -> Div {
-    let id = format!("idle-timeout:{fingerprint}");
+fn sweep_setting_row(
+    fingerprint: &str,
+    which: remote::SweepSetting,
+    timeout: &remote::IdleTimeout,
+    cx: &App,
+) -> Div {
+    let (choices, title, hint): (&'static [u64], _, _) = match which {
+        remote::SweepSetting::IdleTimeout => (
+            &IDLE_TIMEOUT_CHOICES,
+            language::text(cx, "settings.remote.idle_timeout.title"),
+            language::text(cx, "settings.remote.idle_timeout.hint"),
+        ),
+        remote::SweepSetting::CloseAsleep => (
+            &CLOSE_ASLEEP_CHOICES,
+            language::text(cx, "settings.remote.close_asleep.title"),
+            language::text(cx, "settings.remote.close_asleep.hint"),
+        ),
+    };
+    let id = format!("{}:{fingerprint}", which.id());
     let selected = timeout.seconds;
     let label = match selected {
         Some(seconds) => idle_timeout_label(seconds, cx),
@@ -1710,31 +1765,29 @@ fn idle_timeout_row(fingerprint: &str, timeout: &remote::IdleTimeout, cx: &App) 
         let fingerprint = fingerprint.to_string();
         picker
             .dropdown_menu(move |menu, _, cx| {
-                IDLE_TIMEOUT_CHOICES
-                    .into_iter()
-                    .fold(menu, |menu, seconds| {
-                        let fingerprint = fingerprint.clone();
-                        let label = idle_timeout_label(seconds, cx);
-                        menu.item(
-                            PopupMenuItem::element(move |_, _| {
-                                div()
-                                    .debug_selector(|| format!("idle-timeout-choice:{seconds}"))
-                                    .child(label.clone())
-                            })
-                            .checked(selected == Some(seconds))
-                            .on_click(move |_, _, cx| {
-                                remote::set_idle_timeout(&fingerprint, seconds, cx)
-                            }),
-                        )
-                    })
+                choices.iter().copied().fold(menu, |menu, seconds| {
+                    let fingerprint = fingerprint.clone();
+                    let label = idle_timeout_label(seconds, cx);
+                    menu.item(
+                        PopupMenuItem::element(move |_, _| {
+                            div()
+                                .debug_selector(|| format!("{}-choice:{seconds}", which.id()))
+                                .child(label.clone())
+                        })
+                        .checked(selected == Some(seconds))
+                        .on_click(move |_, _, cx| {
+                            remote::set_sweep_setting(&fingerprint, which, seconds, cx)
+                        }),
+                    )
+                })
             })
             .into_any_element()
     };
     v_flex()
         .debug_selector(|| id.clone())
         .child(setting(
-            language::text(cx, "settings.remote.idle_timeout.title"),
-            Some(language::text(cx, "settings.remote.idle_timeout.hint").into()),
+            title,
+            Some(hint.into()),
             div().debug_selector(|| shown.clone()).child(picker),
         ))
         .children(timeout.error.as_ref().map(|error| {
@@ -1831,6 +1884,7 @@ impl HostPart {
     }
 }
 
+mod agents;
 #[cfg(test)]
 mod host_offer_tests;
 #[cfg(test)]

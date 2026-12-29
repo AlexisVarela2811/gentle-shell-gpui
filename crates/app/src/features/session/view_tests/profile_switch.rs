@@ -17,24 +17,24 @@ use super::remote_profiles::{
 use super::{SizedSession, click, drawn};
 use crate::features::profiles::ProfilesView;
 
-type Apply = fn(&Value) -> Result<Value, Value>;
+pub(in crate::features) type Apply = fn(&Value) -> Result<Value, Value>;
 
 /// A Gentle Shell whose session uses `profile`, held as `kind`.
-struct Shell {
-    binding: RefCell<(&'static str, &'static str)>,
+pub(in crate::features) struct Shell {
+    pub(in crate::features) binding: RefCell<(&'static str, &'static str)>,
     /// How it answers `apply_profile`; without it, it doesn't offer it.
     apply: Option<Apply>,
 }
 
 impl Shell {
-    fn applying(apply: Apply) -> Self {
+    pub(in crate::features) fn applying(apply: Apply) -> Self {
         Self {
             binding: RefCell::new(("inherited", "daily")),
             apply: Some(apply),
         }
     }
 
-    fn answer(&self, message: &Value) -> Vec<Value> {
+    pub(in crate::features) fn answer(&self, message: &Value) -> Vec<Value> {
         if message["type"] != "desktop" {
             return studio(message);
         }
@@ -85,7 +85,7 @@ impl Shell {
     }
 }
 
-fn applied(params: &Value) -> Result<Value, Value> {
+pub(in crate::features) fn applied(params: &Value) -> Result<Value, Value> {
     Ok(json!({"profile": params["profile"], "mode": params["mode"],
         "status": "applied", "notes": []}))
 }
@@ -166,7 +166,7 @@ fn open(
 }
 
 /// How many `method` requests are in `sent`.
-fn asked(sent: &[Value], method: &str) -> usize {
+pub(in crate::features) fn asked(sent: &[Value], method: &str) -> usize {
     sent.iter()
         .filter(|message| message["type"] == "desktop")
         .filter(|message| {
@@ -177,12 +177,32 @@ fn asked(sent: &[Value], method: &str) -> usize {
         .count()
 }
 
-fn applies(played: &Played) -> Vec<Value> {
+pub(in crate::features) fn applies(played: &Played) -> Vec<Value> {
     desktop_requests(played)
         .into_iter()
         .filter(|document| document["method"] == "apply_profile")
         .map(|document| document["params"].clone())
         .collect()
+}
+
+/// What the switch says under its list.
+pub(in crate::features) fn status(cx: &mut VisualTestContext) -> Option<String> {
+    cx.simulate_accessibility_activation();
+    cx.run_until_parked();
+    let tree = cx.update(|window, _| window.debug_a11y_tree_json())?;
+    let tree: Value = serde_json::from_str(&tree).unwrap();
+    let mut nodes = vec![&tree];
+    while let Some(node) = nodes.pop() {
+        if node["aria"]["role"] == "Status" {
+            return node["aria"]["label"].as_str().map(str::to_owned);
+        }
+        match node {
+            Value::Array(items) => nodes.extend(items),
+            Value::Object(items) => nodes.extend(items.values()),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn is_open(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> bool {
@@ -299,7 +319,8 @@ fn a_refusal_stays_in_the_list_and_says_why(cx: &mut TestAppContext) {
         &view,
         cx,
         &|message: &Value| shell.answer(message),
-        |_, cx| drawn(cx, "profile-switch-status"),
+        // It also says that it applies, before the refusal comes.
+        |_, cx| status(cx).is_some_and(|said| said.contains("was not applied")),
     );
     cx.run_until_parked();
     assert_eq!(applies(&played).len(), 1, "never retried");

@@ -7,6 +7,7 @@ pub mod backend;
 pub mod bots;
 pub mod browser;
 pub mod canvas;
+pub mod command_center;
 pub mod devices;
 pub mod diagnostics;
 pub mod docs;

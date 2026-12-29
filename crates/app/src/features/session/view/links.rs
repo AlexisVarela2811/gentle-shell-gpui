@@ -105,8 +105,14 @@ impl SessionView {
         cx.notify();
     }
 
+    /// The link menu is open, and on screen: it has the keyboard.
+    pub(crate) fn link_menu_shows(&self, window: &Window, cx: &App) -> bool {
+        let open = self.live.link_menu.as_ref();
+        open.is_some_and(|open| open.menu.focus_handle(cx).contains_focused(window, cx))
+    }
+
     /// The link menu over everything, where it was asked for.
-    pub(super) fn render_link_menu(&self) -> Option<AnyElement> {
+    pub(crate) fn render_link_menu(&self) -> Option<AnyElement> {
         let open = self.live.link_menu.as_ref()?;
         Some(
             deferred(

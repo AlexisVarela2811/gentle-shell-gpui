@@ -2,7 +2,7 @@
 //! workspace's folder that no agent tab of the window already shows.
 
 use super::*;
-use crate::features::sessions::{newest_unopened, project_sessions, resolved_open_paths};
+use crate::features::sessions::{newest_unopened, project_sessions};
 use crate::shared::language;
 
 impl Workspace {

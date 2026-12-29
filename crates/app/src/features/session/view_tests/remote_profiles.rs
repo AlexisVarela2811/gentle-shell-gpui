@@ -46,18 +46,23 @@ fn remote_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestC
 /// [`MACHINE`]'s server as the tab reaches it: what the tab sends arrives
 /// on `host`, and what the host sends is handed to `session`, whose items
 /// the tab applies.
-pub(super) struct Played {
-    session: Arc<RemoteSession>,
+pub(in crate::features) struct Played {
+    pub(super) session: Arc<RemoteSession>,
     items: async_channel::Receiver<Incoming>,
     host: async_channel::Receiver<Value>,
     _host: Connection,
+    /// What the tab followed before: its end isn't the session's.
+    _was: BackendStatus,
     /// Every message the tab sent, in order.
-    pub(super) sent: Vec<Value>,
+    pub(in crate::features) sent: Vec<Value>,
 }
 
 impl Played {
     /// Follow session "7" through a loopback connection, attached.
-    pub(super) fn attach(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Self {
+    pub(in crate::features) fn attach(
+        view: &Entity<SessionView>,
+        cx: &mut VisualTestContext,
+    ) -> Self {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let tab = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -66,14 +71,16 @@ impl Played {
         let host = Connection::plain(Stream::Tcp(host), "tab".into()).unwrap();
         let (session, items) = RemoteSession::new("7");
         session.attach(Arc::new(tab));
-        view.update(cx, |view, _| {
-            view.backend.status = BackendStatus::Ready(Link::Remote(session.clone()));
+        let followed = BackendStatus::Ready(Link::Remote(session.clone()));
+        let was = view.update(cx, |view, _| {
+            std::mem::replace(&mut view.backend.status, followed)
         });
         Self {
             session,
             items,
             host: host.incoming(),
             _host: host,
+            _was: was,
             sent: Vec::new(),
         }
     }
@@ -82,7 +89,7 @@ impl Played {
     /// back, until `done` holds once everything that arrived on either side
     /// was handled. Never a quiet period: a condition that doesn't come
     /// within [`PLAY_DEADLINE`] fails the test.
-    pub(super) fn play(
+    pub(in crate::features) fn play(
         &mut self,
         view: &Entity<SessionView>,
         cx: &mut VisualTestContext,

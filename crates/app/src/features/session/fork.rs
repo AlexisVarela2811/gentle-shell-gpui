@@ -277,7 +277,7 @@ impl ForkView {
                     .gap_2()
                     .text_sm()
                     .text_color(ui::muted())
-                    .child(Spinner::new().small().color(ui::accent()))
+                    .child(Spinner::new().small().color(ui::accent_icon()))
                     .child(reading),
             );
         }

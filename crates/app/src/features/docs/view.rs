@@ -242,7 +242,14 @@ impl DocsView {
     fn render_ask(&self, ask: Ask, cx: &mut Context<Self>) -> AnyElement {
         let ready = self.skill_ready();
         let open = self.asking == Some(ask);
-        let icon = tone_icon(ask.icon(), if ready { ui::accent() } else { ui::faint() });
+        let icon = tone_icon(
+            ask.icon(),
+            if ready {
+                ui::accent_icon()
+            } else {
+                ui::faint()
+            },
+        );
         let line = row(
             icon,
             language::text(cx, ask.title()),
@@ -347,7 +354,7 @@ impl DocsView {
                     .gap_2()
                     .text_sm()
                     .text_color(ui::muted())
-                    .child(Spinner::new().small().color(ui::accent()))
+                    .child(Spinner::new().small().color(ui::accent_icon()))
                     .child(language::text(cx, "docs.documents.reading")),
             );
         };

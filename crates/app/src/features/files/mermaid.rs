@@ -111,7 +111,7 @@ pub fn banner(blocks: usize, id: impl Into<ElementId>, cx: &App) -> Option<Div> 
             .child(if installing {
                 Spinner::new()
                     .xsmall()
-                    .color(ui::accent())
+                    .color(ui::accent_icon())
                     .into_any_element()
             } else {
                 Icon::new(IconName::Workflow)

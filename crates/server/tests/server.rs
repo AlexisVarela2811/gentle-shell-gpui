@@ -37,7 +37,9 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// `get_state` after it fail, and `slow-state` makes it answer two seconds
 /// later from a subshell (so the stand-in reads commands meanwhile), noting
 /// that read in `slow-state-read`, both to test a conversation file that
-/// can't be read in time. Each start appends
+/// can't be read in time. `get_messages` gets no answer while its folder holds
+/// `stall-messages`. A `startup` file in its folder is sourced before it reads
+/// any command. Each start appends
 /// its pid and its arguments to `agents.pids` and `agents.args` in the
 /// server's state folder.
 const STAND_IN: &str = r#"#!/bin/sh
@@ -58,8 +60,9 @@ fi
 if [ -f log-sleep ]; then
   trap 'printf "healthy\n" >> ../project/state-probes; exit 0' TERM
 fi
+if [ -f startup ]; then . ./startup; fi
 while IFS= read -r line; do
-  case "$line" in *extension_ui_response*) continue ;; esac
+  case "$line" in *extension_ui_response*) printf '%s\n' "$line" >> answers; continue ;; esac
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   tag=$(printf '%s' "$line" | sed -n 's/.*"tag":"\([^"]*\)".*/\1/p')
   data='{}'
@@ -67,6 +70,7 @@ while IFS= read -r line; do
   case "$line" in
     *'"type":"get_messages"'*)
       command=get_messages
+      if [ -f stall-messages ]; then continue; fi
       if [ -f pages ]; then
         printf '{"type":"response","id":"%s","command":"get_messages","success":true,"data":{"messages":' "$id"
         cat pages
@@ -122,9 +126,24 @@ while IFS= read -r line; do
       elif [ -f agent-busy ] && IFS= read -r flag < agent-busy && [ -n "$flag" ]; then
         data="{\"$flag\":true,\"sessionFile\":\"$PWD/conversation.jsonl\"}"
       else
-        data="{\"isStreaming\":false,\"sessionFile\":\"$PWD/conversation.jsonl\"}"
+        name=conversation
+        if [ -f file-name ]; then name=$(cat file-name); fi
+        data="{\"isStreaming\":false,\"sessionFile\":\"$PWD/$name.jsonl\"}"
       fi ;;
     *'"type":"ask"'*) printf '{"type":"extension_ui_request","id":"%s","method":"confirm","title":"Go?","message":"Sure?"}\n' "$tag" ;;
+    # The records in the file `emit` of its folder.
+    *'"type":"emit"'*) cat emit ;;
+    # Another conversation: what the one it leaves still said (`tail`), then
+    # the outcome in `moved`, or that it changed.
+    *'"type":"new_session"'*|*'"type":"switch_session"'*|*'"type":"fork"'*|*'"type":"clone"'*)
+      command=$(printf '%s' "$line" | sed -n 's/.*"type":"\([a-z_]*\)".*/\1/p')
+      if [ -f tail ]; then cat tail; fi
+      if [ "$tag" = refuse ]; then
+        printf '{"type":"response","id":"%s","command":"%s","success":false,"error":"no"}\n' "$id" "$command"
+        continue
+      fi
+      data='{"cancelled":false}'
+      if [ -f moved ]; then data=$(cat moved); fi ;;
     *'"type":"run"'*) printf '{"type":"agent_start"}\n' ;;
     *'"type":"settle"'*) printf '{"type":"agent_settled","aborted":false}\n' ;;
     *'"type":"latestart"'*) sleep 1; printf '{"type":"agent_start"}\n' ;;
@@ -171,6 +190,11 @@ while IFS= read -r line; do
     *'"type":"agentstopped"'*) printf '{"type":"extension_ui_request","id":"e","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"schema\\":\\"gentle-shell.desktop-rpc/v1\\",\\"kind\\":\\"event\\",\\"seq\\":1,\\"event\\":\\"agents_update\\",\\"data\\":{\\"agents\\":[{\\"id\\":\\"a1\\",\\"status\\":\\"cancelled\\"}]}}"]}\n' ;;
     *'"type":"agentstray"'*) printf '{"type":"extension_ui_request","id":"e","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"kind\\":\\"event\\",\\"event\\":\\"agents_update\\",\\"data\\":{\\"agents\\":[{\\"id\\":\\"a1\\",\\"status\\":\\"cancelled\\"}]}}"]}\n' ;;
     *'"type":"jobend"'*) printf '{"type":"tool_execution_end","result":{"details":{"gentleJobs":{"jobId":"j1","status":"completed"}}}}\n' ;;
+    *gentle:desktop*switch_session*)
+      request=$(printf '%s' "$line" | sed -n 's/.*\\"requestId\\":\\"\([^\\]*\)\\".*/\1/p')
+      answer='\"ok\":true,\"data\":{\"id\":\"5e21\",\"changed\":true}'
+      if [ -f switched ]; then answer=$(cat switched); fi
+      printf '{"type":"extension_ui_request","id":"d","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"requestId\\":\\"%s\\",%s}"]}\n' "$request" "$answer" ;;
     *gentle:desktop*)
       case "$line" in *save_profile*) printf '%s\n' "$line" >> desktop-saves ;; esac
       request=$(printf '%s' "$line" | sed -n 's/.*\\"requestId\\":\\"\([^\\]*\)\\".*/\1/p')
@@ -2432,6 +2456,63 @@ fn a_file_is_kept_for_the_agent_in_the_servers_private_folder() {
     }
 }
 
+/// S3, S8, S10: a small file uploaded through `save_file` answers with an
+/// absolute path on the host whose bytes can be read back, kept under
+/// `<state dir>/uploads/<session>/<id>/`, and closing the session forgets
+/// that folder.
+#[test]
+fn a_saved_file_is_read_at_its_host_path_and_its_folder_goes_when_the_session_closes() {
+    let scratch = Scratch::new("drop");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    attach_for_sweep(&client, &session);
+
+    let bytes = "las notas del telefono\n";
+    let saved = history_request(&client, &session, save_file("notas.txt", bytes.as_bytes()));
+    assert_eq!(saved["success"], true, "{saved}");
+    let path = PathBuf::from(saved["data"]["path"].as_str().expect("a host path"));
+    // The path the prompt names lives on the host, and holds what was sent.
+    assert!(path.is_absolute(), "{}", path.display());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes.as_bytes());
+    // `cat` of that path on the host prints the file's bytes.
+    client
+        .send(&exec(
+            "cat-file",
+            &cwd,
+            &["cat", path.to_str().unwrap()],
+            json!({}),
+        ))
+        .unwrap();
+    assert_eq!(
+        exec_answer(&client),
+        json!({"type": "exec_result", "id": "cat-file", "code": 0,
+            "stdout": bytes, "stderr": "", "truncated": false})
+    );
+
+    // The file is kept in a folder of its own under the session's.
+    let uploads = state_dir(&scratch).join("uploads");
+    let kept = uploads.join(&session);
+    let own = path.parent().expect("a folder for the file");
+    assert_eq!(path.file_name().unwrap(), "notas.txt");
+    assert_eq!(own.parent(), Some(kept.as_path()));
+    assert!(own.is_dir(), "{}", own.display());
+
+    // Closing the session forgets it, and the uploaded folder goes with it.
+    client.send(&relay::close(&session)).unwrap();
+    listed_where(&client, |listed| listed["sessions"] == json!([]));
+    let mut gone = false;
+    for _ in 0..200 {
+        if !kept.exists() {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(gone, "{} was still there", kept.display());
+    assert!(!own.exists(), "{} was still there", own.display());
+}
+
 #[test]
 fn a_file_that_cannot_be_written_whole_leaves_nothing_behind() {
     let scratch = Scratch::new("upload-full");
@@ -3055,9 +3136,106 @@ fn an_attached_phone_reads_a_twice_compacted_conversation_back_to_its_start() {
         assert!(refused["error"].is_string());
     }
 
-    // The desktop pages what the agent holds, as before.
-    let desktop = history_attach(&scratch.client(), &session);
-    assert!(desktop.get("historyBefore").is_none());
+    // The desktop reads the same back through its pages.
+    let desktop = scratch.client();
+    let snapshot = history_attach(&desktop, &session);
+    assert!(snapshot.get("historyBefore").is_none());
+    assert_eq!(snapshot["messages"].as_array().unwrap().len(), 2);
+    let generation = snapshot["historyPage"]["generation"].as_str().unwrap();
+    for page in ["2", "99", "-1", "x"] {
+        let command = json!({"type":"get_history_page","cursor":format!("{generation}:{page}")});
+        assert_eq!(
+            history_request(&desktop, &session, command)["success"],
+            false
+        );
+    }
+    let (starts, read) = pages_back(&desktop, &session, &snapshot);
+    assert_eq!(starts, [120, 70, 20, 0]);
+    assert_eq!(texts(&read), told_back(121));
+
+    // A renewal reads on from the same place, and expires the cursors.
+    let renewed = history_request(&desktop, &session, json!({"type":"get_messages"}));
+    assert_ne!(renewed["data"]["historyPage"]["generation"], generation);
+    let (starts, read) = pages_back(&desktop, &session, &renewed["data"]);
+    assert_eq!(starts, [120, 70, 20, 0]);
+    assert_eq!(texts(&read), told_back(121));
+    let old = json!({"type":"get_history_page","cursor":snapshot["historyPage"]["before"]});
+    assert_eq!(history_request(&desktop, &session, old)["success"], false);
+}
+
+/// Every message `newest`, a paged history, reads back to, oldest first, and
+/// where each page starts, newest first. Read forward again, each page is the
+/// same.
+fn pages_back(client: &Connection, session: &str, newest: &Value) -> (Vec<u64>, Vec<Value>) {
+    let part = |data: &Value| json!([data["historyPage"], data["messages"]]);
+    let read = |cursor: &Value| {
+        let command = json!({"type":"get_history_page","cursor":cursor});
+        let page = history_request(client, session, command);
+        assert_eq!(page["success"], true, "{page}");
+        part(&page["data"])
+    };
+    let mut pages = vec![part(newest)];
+    loop {
+        let page = &pages.last().unwrap()[0];
+        assert_eq!(page["before"].is_string(), page["start"] != 0, "{page}");
+        if page["before"].is_null() {
+            break;
+        }
+        pages.push(read(&page["before"]));
+    }
+    let mut starts = Vec::new();
+    let mut messages = Vec::new();
+    let mut end = newest["historyPage"]["total"].as_u64().unwrap();
+    for (at, page) in pages.iter().enumerate() {
+        let held = page[1].as_array().unwrap();
+        let start = page[0]["start"].as_u64().unwrap();
+        assert_eq!(page[0]["total"], newest["historyPage"]["total"]);
+        assert_eq!(start + held.len() as u64, end);
+        match at.checked_sub(1) {
+            Some(newer) => assert_eq!(read(&page[0]["after"]), pages[newer]),
+            None => assert_eq!(page[0]["after"], Value::Null),
+        }
+        messages.splice(0..0, held.iter().cloned());
+        starts.push(start);
+        end = start;
+    }
+    (starts, messages)
+}
+
+fn texts(messages: &[Value]) -> Vec<&str> {
+    messages
+        .iter()
+        .map(|m| m["content"].as_str().or(m["summary"].as_str()).unwrap())
+        .collect()
+}
+
+/// What [`compacted_conversation`] with `count` numbered messages tells from
+/// its start: the last compaction's summary goes before what it kept.
+fn told_back(count: usize) -> Vec<String> {
+    let mut told: Vec<_> = (0..count).map(|n| n.to_string()).collect();
+    told.insert(count - 1, "most".into());
+    told
+}
+
+#[test]
+fn a_desktops_pages_count_no_deleted_message() {
+    let (scratch, client, session, _) = oversized_fixture("earlier-edit");
+    let project = scratch.project().join("project");
+    compacted_conversation(&project, 4, |n| json!(n.to_string()));
+    let file = project.join("conversation.jsonl");
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    for entry in [
+        json!({"type":"context_edit","id":"x1","parentId":"last","targetId":"m0","replacement":null}),
+        json!({"type":"context_edit","id":"x2","parentId":"x1","targetId":"m1","replacement":{"content":"short"}}),
+    ] {
+        text.push_str(&format!("{entry}\n"));
+    }
+    std::fs::write(&file, text).unwrap();
+    let snapshot = history_attach(&client, &session);
+    assert_eq!(snapshot["historyPage"]["total"], 4);
+    let (starts, read) = pages_back(&client, &session, &snapshot);
+    assert_eq!(starts, [2, 0]);
+    assert_eq!(texts(&read), ["short", "2", "most", "3"]);
 }
 
 #[test]
@@ -3071,6 +3249,14 @@ fn a_snapshot_says_nothing_of_earlier_messages_when_there_are_none() {
     let snapshot = attach_for_sweep(&scratch.client(), &session);
     assert!(snapshot.get("historyBefore").is_none(), "not in its file");
     assert_eq!(snapshot["messages"].as_array().unwrap().len(), 2);
+    let desktop = history_attach(&scratch.client(), &session);
+    assert!(desktop.get("historyPage").is_none(), "nor for the desktop");
+    assert!(desktop.get("historyError").is_none());
+    assert_eq!(desktop["messages"], snapshot["messages"]);
+    std::fs::remove_file(project.join("conversation.jsonl")).unwrap();
+    let unread = history_attach(&scratch.client(), &session);
+    assert!(unread.get("historyPage").is_none(), "without its file");
+    assert_eq!(unread["messages"], snapshot["messages"]);
 }
 
 #[test]
@@ -3100,6 +3286,24 @@ fn earlier_messages_over_a_page_are_cut_and_their_images_fetched() {
     let first = earlier_page(&client, &session, &big["historyBefore"]);
     assert_eq!(first["messages"][0]["content"], "0");
     assert_eq!(first["historyBefore"], Value::Null);
+
+    // The desktop reads the one over a page in parts, whole.
+    let desktop = scratch.client();
+    let snapshot = history_attach(&desktop, &session);
+    let (starts, read) = pages_back(&desktop, &session, &snapshot);
+    assert_eq!(starts, [4, 2, 1, 0]);
+    let mut text = String::new();
+    while text.len() < 3_000_000 {
+        let command =
+            json!({"type":"get_history_chunk","ref":read[1]["historyRef"],"offset":text.len()});
+        let part = history_request(&desktop, &session, command);
+        assert_eq!(part["success"], true, "{part}");
+        text.push_str(part["data"]["text"].as_str().unwrap());
+    }
+    assert!(text == "ñ".repeat(1_500_000));
+    let command = json!({"type":"get_image","ref":read[2]["content"][1]["ref"]});
+    let fetched = history_request(&desktop, &session, command);
+    assert_eq!(fetched["data"]["data"], image["data"]);
 }
 
 #[test]
@@ -5543,6 +5747,1314 @@ fn phone_access_does_not_restart_a_session_another_client_just_gave_work() {
     assert_eq!(running_agents(&scratch), 1);
 }
 
+/// The phone's list says what a session asks, the oldest question first, and
+/// moves on to the next one; an answer that names one already closed is
+/// refused and closes nothing.
+#[test]
+fn phone_access_lists_the_open_question_and_refuses_an_answer_to_a_closed_one() {
+    let scratch = Scratch::new("webcenter");
+    let (client, port, prefix) = phone_host(&scratch, &[], |_| ());
+    let port = (port, prefix.as_str());
+    let (session, _) = open_attached(&scratch, &client);
+    let mut events = Events::open(port, "/api/events");
+    let mut asking = |id: Option<&str>| loop {
+        let machine = events.next_of("machines")[0].clone();
+        let listed = &machine["sessions"][0];
+        let asked = listed["question"]["id"].as_str();
+        if listed["id"] == session.as_str() && asked == id {
+            break machine;
+        }
+    };
+    let idle = asking(None);
+    assert_eq!(
+        idle["center"],
+        json!({"place": 0, "name": idle["name"], "cards": [session], "folded": []})
+    );
+
+    for id in ["q1", "q2"] {
+        let ask = json!({"type": "ask", "tag": id});
+        client.send(&relay::request(&session, id, ask)).unwrap();
+        next(&client, "response");
+    }
+    let machine = asking(Some("q1"));
+    let mut listed = machine["sessions"][0].clone();
+    let asked = listed["question"]["asked"].take();
+    assert!(asked.as_u64().is_some_and(|at| at > 1_700_000_000_000));
+    assert_eq!(
+        listed["question"],
+        json!({"id": "q1", "method": "confirm", "title": "Go?", "message": "Sure?",
+            "asked": null, "here": true})
+    );
+    assert_eq!(
+        listed["center"],
+        json!({"state": "needs_you", "project": "project", "number": 1})
+    );
+    assert_eq!(machine["center"]["cards"], json!([session]));
+
+    let answer = |id: &str| {
+        let body = json!({"machine": "this", "session": session, "id": id, "confirmed": true});
+        http(port, "POST", "/api/answer", None, Some(&body))
+    };
+    assert_eq!(answer("q1"), (200, json!({"ok": true})));
+    // Still waiting, on the next one.
+    assert_eq!(asking(Some("q2"))["sessions"][0]["state"], "waiting");
+    let closed = json!({"error": "that question was already answered, or it expired"});
+    assert_eq!(answer("q1"), (200, closed));
+    // Refused, it left the open one open.
+    assert_eq!(answer("q2"), (200, json!({"ok": true})));
+    assert_eq!(asking(None)["sessions"][0]["state"], "idle");
+}
+
+/// Whatever a session asks is answered from the phone's list: a list that
+/// takes several says what is marked, and what the list has no room for comes
+/// whole when asked. Its agent gets each answer word for word.
+#[test]
+fn phone_access_gives_any_question_whole_and_its_agent_gets_the_answer() {
+    let mut told = Told::new("webwhole");
+    let ask = |id: &str, method: &str, more: Value| {
+        let mut ask = json!({"type": "extension_ui_request", "id": id, "method": method});
+        ask.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        ask
+    };
+    let long = "Before a review runs, read this. ".repeat(100);
+    let (yes, own) = ("Run it", "Type something.");
+    let rows = ["[x] Text", "[ ] Files", "Done", own];
+    for (id, method, asks, reads, answer) in [
+        (
+            "several",
+            "select",
+            json!({"title": "Keep?", "options": rows}),
+            Value::Null,
+            json!({"value": "[ ] Files"}),
+        ),
+        (
+            "consent",
+            "select",
+            json!({"title": long, "options": [yes, "Not now"]}),
+            json!({"title": long, "options": [yes, "Not now"]}),
+            json!({"value": yes}),
+        ),
+        (
+            "command",
+            "confirm",
+            json!({"title": "Go?", "message": long}),
+            json!({"title": "Go?", "message": long}),
+            json!({"confirmed": true}),
+        ),
+        (
+            "text",
+            "editor",
+            json!({"title": "Edit", "prefill": "one\ntwo"}),
+            json!({"title": "Edit", "prefill": "one\ntwo"}),
+            json!({"value": "one"}),
+        ),
+    ] {
+        told.emit(&[ask(id, method, asks)]);
+        let listed = told.listed(|session| session["question"]["id"] == id);
+        assert_eq!(listed["question"]["here"], reads.is_null(), "{id}");
+        let mut whole = reads;
+        if whole.is_null() {
+            assert_eq!(
+                listed["question"]["marks"],
+                json!([{"on": true, "label": "Text"}, {"on": false, "label": "Files"}, null, null])
+            );
+            assert_eq!(listed["question"]["own"], own);
+        } else {
+            whole["id"] = json!(id);
+            whole["method"] = json!(method);
+            whole["here"] = json!(true);
+        }
+        assert_eq!(told.details()["dialog"], whole, "{id}");
+        let mut body = json!({"machine": "this", "session": told.session, "id": id});
+        body.as_object_mut()
+            .unwrap()
+            .extend(answer.as_object().unwrap().clone());
+        let port = (told.port, told.prefix.as_str());
+        assert_eq!(
+            http(port, "POST", "/api/answer", None, Some(&body)),
+            (200, json!({"ok": true}))
+        );
+        told.listed(|session| session["question"].is_null());
+        // Once it took another command, it read the answer before it.
+        told.does(json!({"type": "warn"}));
+        let got = std::fs::read_to_string(told.scratch.project().join("project/answers"));
+        let got: Value = serde_json::from_str(got.unwrap().lines().last().unwrap()).unwrap();
+        let mut sent = json!({"type": "extension_ui_response", "id": id});
+        sent.as_object_mut()
+            .unwrap()
+            .extend(answer.as_object().unwrap().clone());
+        assert_eq!(got, sent);
+    }
+}
+
+/// A question is answered while its agent has yet to send the conversation,
+/// as a long one takes: the phone hears that it arrived then, not after it.
+#[test]
+fn phone_access_delivers_an_answer_without_waiting_for_the_conversation() {
+    let scratch = Scratch::new("webfast");
+    let (client, port, prefix) = phone_host(&scratch, &[], |_| ());
+    let port = (port, prefix.as_str());
+    let (session, _) = open_attached(&scratch, &client);
+    let mut events = Events::open(port, "/api/events");
+    let ask = json!({"type": "ask", "tag": "q1"});
+    client.send(&relay::request(&session, "a", ask)).unwrap();
+    next(&client, "response");
+    while events.next_of("machines")[0]["sessions"][0]["question"]["id"] != "q1" {}
+    std::fs::write(scratch.project().join("project/stall-messages"), "").unwrap();
+    let body = json!({"machine": "this", "session": session, "id": "q1", "confirmed": true});
+    assert_eq!(
+        http(port, "POST", "/api/answer", None, Some(&body)),
+        (200, json!({"ok": true}))
+    );
+    assert_eq!(next(&client, "resolved")["id"], "q1");
+}
+
+/// A client that only follows the list answers the question it names, once and
+/// no other, and is told; everything else still needs the session attached.
+#[test]
+fn a_listed_question_is_answered_without_attaching() {
+    let scratch = Scratch::new("ansfar");
+    let owner = scratch.client();
+    let (session, _) = open_attached(&scratch, &owner);
+    for id in ["q1", "q2"] {
+        let ask = json!({"type": "ask", "tag": id});
+        owner.send(&relay::request(&session, id, ask)).unwrap();
+        next(&owner, "response");
+    }
+    let client = scratch.client();
+    let yes = |id: &str| relay::answer_to(&session, id, &pi_rpc::UiAnswer::Confirmed(true));
+    let refused = |message: &Value| {
+        client.send(message).unwrap();
+        next(&client, "error")["message"].clone()
+    };
+    let wrong = relay::answer_to(&session, "q1", &pi_rpc::UiAnswer::Value("x".into()));
+    assert_eq!(refused(&wrong), "that answer does not fit the question");
+    client.send(&yes("q1")).unwrap();
+    assert_eq!(next(&client, "resolved")["id"], "q1");
+    assert_eq!(next(&owner, "resolved")["id"], "q1");
+    let over = "that question was already answered, or it expired";
+    assert_eq!(refused(&yes("q1")), over);
+    client.send(&json!({"type": "list"})).unwrap();
+    let listed = listed_where(&client, |listed| {
+        listed["sessions"][0]["question"]["id"] == "q2"
+    });
+    assert_eq!(listed["sessions"][0]["state"], "waiting");
+    let prompt = json!({"type": "prompt", "message": "hi"});
+    assert_eq!(
+        refused(&relay::request(&session, "p", prompt)),
+        "this client is not attached to that session"
+    );
+    client.send(&yes("q2")).unwrap();
+    assert_eq!(next(&client, "resolved")["id"], "q2");
+    // Asleep, an answer to nothing wakes nobody.
+    quiet();
+    hibernated(&owner, &session);
+    assert_eq!(refused(&yes("q2")), over);
+    assert_eq!(agent_pids(&scratch).len(), 1);
+}
+
+/// A session on the phone whose agent says what `emit` is given.
+struct Told {
+    scratch: Scratch,
+    client: Connection,
+    port: u16,
+    prefix: String,
+    session: String,
+    events: Events,
+}
+
+impl Told {
+    fn new(name: &str) -> Self {
+        Self::with(Scratch::new(name))
+    }
+
+    fn with(scratch: Scratch) -> Self {
+        let (client, port, prefix) = phone_host(&scratch, &[], |_| ());
+        let (session, _) = open_attached(&scratch, &client);
+        let events = Events::open((port, prefix.as_str()), "/api/events");
+        Self {
+            scratch,
+            client,
+            port,
+            prefix,
+            session,
+            events,
+        }
+    }
+
+    fn does(&self, command: Value) {
+        self.client
+            .send(&relay::request(&self.session, "d", command))
+            .unwrap();
+        next(&self.client, "response");
+    }
+
+    fn emit(&self, records: &[Value]) {
+        let lines: String = records.iter().map(|record| format!("{record}\n")).collect();
+        std::fs::write(self.scratch.project().join("project/emit"), lines).unwrap();
+        self.does(json!({"type": "emit"}));
+    }
+
+    /// The session in the first list that `is` so.
+    fn listed(&mut self, is: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let session = self.events.next_of("machines")[0]["sessions"][0].clone();
+            if session["id"] == self.session.as_str() && is(&session) {
+                return session;
+            }
+        }
+    }
+
+    fn details(&self) -> Value {
+        let path = format!("/api/session-details?machine=this&session={}", self.session);
+        let (status, mut details) =
+            http((self.port, self.prefix.as_str()), "GET", &path, None, None);
+        assert_eq!(status, 200, "{details}");
+        // It always says that this server tells a session's card.
+        let card = details.as_object_mut().unwrap().remove("card");
+        assert_eq!(card, Some(json!(true)));
+        details
+    }
+}
+
+/// Its agent went to another conversation on its own: once its file says so,
+/// the list no longer shows the subagents of the one it left.
+#[test]
+fn phone_access_unlists_the_subagents_of_a_conversation_its_file_left() {
+    let mut told = Told::new("webfile");
+    let named = told.scratch.project().join("project/file-name");
+    std::fs::write(&named, "other").unwrap();
+    told.does(json!({"type": "settle"}));
+    knows_conversation(&told.scratch, "other.jsonl");
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        subagents_say(json!([subagent("w1", "worker", "completed", 1, json!({}))])),
+    ]);
+    // Its file is read once the list already said it settled.
+    told.does(json!({"type": "slow-state"}));
+    told.does(json!({"type": "settle"}));
+    told.listed(|session| session["state"] == "idle" && session["subagents"].is_object());
+    told.listed(|session| session["subagents"].is_null());
+    assert_eq!(told.details(), json!({}));
+}
+
+fn todo_result(tasks: Value) -> Value {
+    json!({"type": "tool_execution_end", "toolCallId": "t", "toolName": "todo", "isError": false,
+        "result": {"content": [], "details": {"gentleTodo": {"tasks": tasks}}}})
+}
+
+/// The list says how far a running session's to-do is and the task it does
+/// now, cut, and never once it stopped; all of it comes only when asked, at
+/// rest too, as its card on the desktop has it.
+#[test]
+fn phone_access_lists_a_running_sessions_todo_and_gives_the_whole_of_it_when_asked() {
+    let mut told = Told::new("webtodo");
+    let long = "x".repeat(1000);
+    let tasks = json!([
+        {"id": 1, "title": "Find it", "status": "done"},
+        {"id": 2, "title": long, "status": "in_progress", "note": "cutting the network"},
+        {"id": 3, "title": "Agree", "status": "blocked", "note": "waits for Remote"},
+        {"id": 4, "title": "Not now", "status": "dropped"},
+        {"id": 5, "title": "Guide", "status": "pending"},
+    ]);
+    // Before any run nobody works on it: the list doesn't say it.
+    told.emit(&[todo_result(tasks.clone())]);
+    assert_eq!(told.details()["todo"][0]["title"], "Find it");
+    told.emit(&[json!({"type": "agent_start"})]);
+    let listed = told.listed(|session| session["state"] == "working");
+    let now = format!("{}…", "x".repeat(100));
+    assert_eq!(
+        listed["todo"],
+        json!({"done": 1, "doing": 1, "blocked": 1, "total": 4, "rev": 1, "now": now})
+    );
+    let title = format!("{}…", "x".repeat(300));
+    assert_eq!(
+        told.details(),
+        json!({"todo": [
+            {"title": "Find it", "status": "done"},
+            {"title": title, "status": "in_progress", "note": "cutting the network"},
+            {"title": "Agree", "status": "blocked", "note": "waits for Remote"},
+            {"title": "Guide", "status": "pending"},
+        ]})
+    );
+    // Live.
+    told.emit(&[todo_result(json!([{"title": "Find it", "status": "done"}]))]);
+    let done = json!({"done": 1, "doing": 0, "blocked": 0, "total": 1, "rev": 2});
+    told.listed(|session| session["todo"] == done);
+    told.does(json!({"type": "settle"}));
+    let idle = told.listed(|session| session["state"] == "idle");
+    assert_eq!(idle.get("todo"), None);
+    assert_eq!(
+        told.details(),
+        json!({"todo": [{"title": "Find it", "status": "done"}]})
+    );
+    // Another conversation has its own.
+    told.does(json!({"type": "new_session"}));
+    told.does(json!({"type": "run"}));
+    let new = told.listed(|session| session["state"] == "working");
+    assert_eq!(new.get("todo"), None);
+}
+
+/// What was said in a conversation is kept until its agent confirms that it
+/// went to another: asked and refused, or cancelled, it is still there. Once
+/// it did, nothing said before that shows under the new one.
+#[test]
+fn phone_access_forgets_what_a_session_said_only_once_it_changed_conversation() {
+    let mut told = Told::new("webmoved");
+    let project = told.scratch.project().join("project");
+    let ask = json!({"type": "tool_execution_start", "toolCallId": "c", "toolName": "ask_user_choice",
+        "args": {"question": "Go?", "options": [], "context": {"risk": "Old links"}}});
+    let plan = |title: &str| todo_result(json!([{"title": title, "status": "in_progress"}]));
+    let all = [json!({"type": "agent_start"}), plan("Find it"), ask];
+    let switch = |told: &Told| {
+        let body = json!({"machine": "this", "session": told.session, "method": "switch_session",
+            "params": {"scope": "project", "id": "5e21"}});
+        let port = (told.port, told.prefix.as_str());
+        http(port, "POST", "/api/desktop", None, Some(&body)).1
+    };
+    told.emit(&all);
+    told.does(json!({"type": "ask", "tag": "q1"}));
+    told.listed(|session| session["state"] == "waiting");
+    let before = told.details();
+    assert_eq!(before["question"]["context"], json!({"risk": "Old links"}));
+    for kind in ["new_session", "switch_session", "fork", "clone"] {
+        told.does(json!({"type": kind, "tag": "refuse"}));
+        assert_eq!(told.details(), before, "{kind} was refused");
+        std::fs::write(project.join("moved"), r#"{"cancelled":true}"#).unwrap();
+        told.does(json!({"type": kind}));
+        assert_eq!(told.details(), before, "{kind} was cancelled");
+        std::fs::remove_file(project.join("moved")).unwrap();
+    }
+    // Words that only look like a command are a message.
+    told.does(json!({"type": "prompt", "message": "/new is not a command here"}));
+    assert_eq!(told.details(), before);
+
+    // It changes, and what the old one says up to then goes with it.
+    let tail = format!(
+        "{}\n{}\n",
+        plan("Late"),
+        json!({"type": "agent_settled", "aborted": true})
+    );
+    for kind in ["new_session", "switch_session", "fork", "clone"] {
+        told.emit(&all);
+        told.listed(|session| session["todo"]["now"] == "Find it");
+        std::fs::write(project.join("tail"), &tail).unwrap();
+        told.does(json!({"type": kind}));
+        std::fs::remove_file(project.join("tail")).unwrap();
+        told.emit(&[json!({"type": "agent_start"})]);
+        assert_eq!(told.details(), json!({}), "{kind} changed it");
+        told.emit(&[plan("New")]);
+        told.listed(|session| session["todo"]["now"] == "New");
+        told.does(json!({"type": "settle"}));
+        told.listed(|session| session["state"] == "idle");
+        let new = json!([{"title": "New", "status": "in_progress"}]);
+        assert_eq!(told.details(), json!({"todo": new}), "only its own");
+    }
+
+    // The same through `/resume`, which waits for an idle session.
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        json!({"type": "message_end", "message": {"role": "assistant", "content": [],
+            "stopReason": "error", "errorMessage": "529"}}),
+        json!({"type": "agent_settled", "aborted": false}),
+    ]);
+    told.listed(|session| session["failed"] == "529");
+    for answer in [
+        r#"\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"no\"}"#,
+        r#"\"ok\":true,\"data\":{\"id\":\"5e21\",\"changed\":false,\"cancelled\":true}"#,
+    ] {
+        std::fs::write(project.join("switched"), answer).unwrap();
+        switch(&told);
+        told.does(json!({"type": "name"}));
+        told.does(json!({"type": "warn"}));
+        let mut events = Events::open((told.port, told.prefix.as_str()), "/api/events");
+        let listed = events.next_of("machines")[0]["sessions"][0].clone();
+        assert_eq!(listed["failed"], "529", "{answer}");
+    }
+    std::fs::remove_file(project.join("switched")).unwrap();
+    assert_eq!(switch(&told)["ok"], true);
+    told.listed(|session| session["failed"].is_null() && session["state"] == "idle");
+}
+
+/// A change of conversation it confirmed before its first file was known says
+/// nothing of a later one: that one leaves the to-do behind.
+#[test]
+fn phone_access_forgets_a_to_do_when_its_file_changes_after_the_first_one_was_unknown() {
+    let scratch = Scratch::new("webfirst");
+    let project = scratch.project().join("project");
+    std::fs::write(project.join("no-file"), "").unwrap();
+    let mut told = Told::with(scratch);
+    let settle = || json!({"type": "agent_settled", "aborted": false});
+    std::fs::write(project.join("file-name"), "first").unwrap();
+    let path = state_dir(&told.scratch).join("sessions.json");
+    // Until its file is read after a run, which nothing else shows.
+    let saved = |file: &str| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !std::fs::read_to_string(&path).is_ok_and(|saved| saved.contains(file)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{file} was never read"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    told.does(json!({"type": "new_session"}));
+    std::fs::remove_file(project.join("no-file")).unwrap();
+    told.emit(&[json!({"type": "agent_start"}), settle()]);
+    saved("first.jsonl");
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        todo_result(json!([{"title": "Old", "status": "in_progress"}])),
+    ]);
+    told.listed(|session| session["todo"]["now"] == "Old");
+    std::fs::write(project.join("file-name"), "second").unwrap();
+    told.emit(&[settle()]);
+    told.listed(|session| session["state"] == "idle");
+    saved("second.jsonl");
+    told.emit(&[json!({"type": "agent_start"})]);
+    let session = told.listed(|session| session["state"] == "working");
+    assert_eq!(session.get("todo"), None);
+    assert_eq!(told.details(), json!({}));
+}
+
+/// The widget Gentle Shell tells its subagents with, and the Desktop event
+/// that lists them, restored ones included.
+fn subagents_say(tasks: Value) -> Value {
+    let line = json!({"schema": "gentle-agents.activity/v1", "tasks": tasks}).to_string();
+    json!({"type": "extension_ui_request", "id": "a", "method": "setWidget",
+        "widgetKey": "gentle-agents", "widgetLines": [line]})
+}
+
+fn subagents_update(agents: &[(&str, &str, &str)]) -> Value {
+    let agents: Vec<Value> = agents
+        .iter()
+        .map(|(id, agent, status)| {
+            json!({"id": id, "agent": agent, "status": status, "model": null, "lastStep": status,
+                "usage": {"input": 1, "output": 1, "total": 2, "cost": 0.0}})
+        })
+        .collect();
+    let line = json!({"schema": "gentle-shell.desktop-rpc/v1", "kind": "event", "seq": 1,
+        "event": "agents_update", "data": {"agents": agents}});
+    json!({"type": "extension_ui_request", "id": "u", "method": "setWidget",
+        "widgetKey": "gentle-desktop-rpc", "widgetLines": [line.to_string()]})
+}
+
+fn subagent(id: &str, agent: &str, status: &str, at: u64, more: Value) -> Value {
+    let mut task = json!({"summary": {"id": id, "agent": agent, "label": format!("Task {id}"),
+        "prompt": "Start of it…", "status": status, "createdAt": at}, "thread": {"items": []}});
+    for (part, fields) in more.as_object().unwrap() {
+        for (name, value) in fields.as_object().unwrap() {
+            task[part][name] = value.clone();
+        }
+    }
+    task
+}
+
+/// Up to three subagents go in the list, the ones that work, ask or failed
+/// first, numbered as launched; each one's own words only when it is asked
+/// for, and nothing of them at work once their session isn't.
+#[test]
+fn phone_access_lists_a_sessions_subagents_and_says_what_one_is_about_when_asked() {
+    let mut told = Told::new("websubs");
+    let long = "x".repeat(5000);
+    let tool = |name: &str, args: Value, running: bool, failed: bool| {
+        json!({"kind": "tool", "name": name, "args": args.to_string(),
+            "running": running, "isError": failed, "output": "secret output"})
+    };
+    let steps: Vec<Value> = (0..9)
+        .map(|n| {
+            tool(
+                "read",
+                json!({"path": format!("src/{n}.rs")}),
+                n == 8,
+                n == 7,
+            )
+        })
+        .chain([
+            json!({"kind": "thinking", "text": "hidden thought"}),
+            json!({"kind": "text", "text": "Halfway there."}),
+            tool(
+                "subagent_parent_message",
+                json!({"message": "Which wait?"}),
+                true,
+                false,
+            ),
+        ])
+        .collect();
+    let worker = "gentle-ai-worker";
+    let tasks = |second: &str| {
+        json!([
+            subagent(
+                "w2",
+                worker,
+                second,
+                20,
+                json!({"thread": {"items": steps}})
+            ),
+            subagent(
+                "f",
+                "gentle-ai-explore",
+                "failed",
+                40,
+                json!({"summary": {"error": long}})
+            ),
+            subagent(
+                "w1",
+                worker,
+                "completed",
+                10,
+                json!({"thread": {"items": [
+                {"kind": "text", "text": "All rewritten."}]}})
+            ),
+            subagent(
+                "v",
+                "verify",
+                "completed",
+                30,
+                json!({"summary": {"label": long}})
+            ),
+        ])
+    };
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        json!({"type": "tool_execution_start", "toolCallId": "r", "toolName": "subagent_run",
+            "args": {"agent": worker, "prompt": "Write the tests, all of them."}}),
+        json!({"type": "tool_execution_end", "toolCallId": "r", "toolName": "subagent_run",
+            "result": {"details": {"gentleAgents": {"taskId": "w2", "agent": worker}}}}),
+        subagents_say(tasks("running")),
+    ]);
+    // A list from just before the turn counts as work leaves out the one at work.
+    let listed =
+        told.listed(|session| session["state"] == "working" && session["subagents"].is_object());
+    let entry = |id: &str, name: &str, agent: &str, task: &str, state: &str| json!({"id": id, "name": name, "agent": agent, "task": task, "state": state});
+    let first = entry(
+        "w1",
+        "Worker 1",
+        "gentle-ai-worker 1",
+        "Task w1",
+        "finished",
+    );
+    let second = entry("w2", "Worker 2", "gentle-ai-worker 2", "Task w2", "running");
+    let explore = entry("f", "Explore", "gentle-ai-explore", "Task f", "failed");
+    assert_eq!(
+        listed["subagents"],
+        json!({"shown": [first, second, explore], "more": 1, "rev": 1})
+    );
+    let whole = told.details()["subagents"].clone();
+    assert_eq!(whole.as_array().unwrap().len(), 4);
+    assert_eq!(whole[2]["name"], "Verify", "as launched");
+    assert_eq!(whole[2]["task"], format!("{}…", "x".repeat(80)));
+
+    let about = |told: &Told, id: &str| {
+        let path = format!(
+            "/api/session-details?machine=this&session={}&subagent={id}",
+            told.session
+        );
+        http((told.port, told.prefix.as_str()), "GET", &path, None, None).1
+    };
+    let step = |n: u8, state: &str| json!({"text": format!("Read src/{n}.rs"), "state": state});
+    let mut asks = second.clone();
+    asks["needs"] = json!("answer");
+    asks["question"] = json!("Which wait?");
+    asks["asked"] = json!("Write the tests, all of them.");
+    asks["said"] = json!("Halfway there.");
+    asks["cut"] = json!(true);
+    asks["steps"] = json!([
+        step(3, "done"),
+        step(4, "done"),
+        step(5, "done"),
+        step(6, "done"),
+        step(7, "failed"),
+        step(8, "running")
+    ]);
+    assert_eq!(about(&told, "w2"), json!({"subagent": asks}));
+    let mut done = first;
+    done["needs"] = json!("nothing");
+    done["asked"] = json!("Start of it…");
+    done["said"] = json!("All rewritten.");
+    done["steps"] = json!([]);
+    assert_eq!(about(&told, "w1"), json!({"subagent": done}));
+    let failure = about(&told, "f")["subagent"]["failure"].clone();
+    assert_eq!(failure, format!("{}…", "x".repeat(500)));
+    assert_eq!(about(&told, "nobody"), json!({}));
+
+    // At rest: the ones that ended are still what they are, none works.
+    told.does(json!({"type": "settle"}));
+    let idle = told.listed(|session| session["state"] == "idle");
+    let shown = idle["subagents"]["shown"].as_array().unwrap();
+    assert!(shown.iter().all(|one| one["state"] != "running"), "{idle}");
+    assert_eq!(about(&told, "w2"), json!({}));
+    // One goes away once it is told; its number stays with the rest.
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        subagents_say(tasks("cancelled")),
+    ]);
+    let listed = told.listed(|session| session["subagents"]["rev"] == 2);
+    assert_eq!(listed["subagents"]["shown"][1]["state"], "stopped");
+    // Another conversation has its own.
+    told.does(json!({"type": "new_session"}));
+    told.emit(&[json!({"type": "agent_start"})]);
+    told.listed(|session| session.get("subagents").is_none());
+    told.emit(&[subagents_say(json!([subagent(
+        "n",
+        worker,
+        "queued",
+        1,
+        json!({})
+    )]))]);
+    let listed = told.listed(|session| session["subagents"].is_object());
+    assert_eq!(listed["subagents"]["shown"][0]["name"], "Worker");
+    assert_eq!(listed["subagents"]["shown"][0]["state"], "waiting");
+    assert_eq!(about(&told, "n")["subagent"]["needs"], "turn");
+}
+
+/// Reloading the extensions cancels the ones at work after its last word of
+/// them, and starts with an empty list: they were stopped, and don't work for
+/// ever. The widget leaves out ended ones too, which are still what they were.
+#[test]
+fn phone_access_says_a_subagent_its_widget_dropped_at_work_was_stopped() {
+    let mut told = Told::new("websubsgone");
+    let both = json!([
+        subagent("w", "worker", "running", 1, json!({})),
+        subagent("d", "docs", "completed", 2, json!({}))
+    ]);
+    let states = |session: &Value| {
+        let shown = session["subagents"]["shown"].as_array().cloned();
+        let shown = shown.unwrap_or_default();
+        shown
+            .iter()
+            .map(|one| one["state"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        subagents_update(&[("w", "worker", "running"), ("d", "docs", "completed")]),
+        subagents_say(both),
+    ]);
+    told.listed(|session| states(session) == ["running", "finished"]);
+    // One the event told first isn't in the widget yet: it works.
+    told.emit(&[
+        subagents_update(&[
+            ("w", "worker", "running"),
+            ("d", "docs", "completed"),
+            ("n", "docs", "running"),
+        ]),
+        subagents_say(json!([])),
+        json!({"type": "session_info_changed", "name": "Reloaded"}),
+    ]);
+    let session = told.listed(|session| session["title"] == "Reloaded");
+    assert_eq!(states(&session), ["stopped", "finished", "running"]);
+}
+
+/// The end one told with the event stays when the widget drops it at work:
+/// it was done, whatever the widget said last, and what it got is kept.
+#[test]
+fn phone_access_keeps_how_a_subagent_ended_when_its_widget_drops_it() {
+    let mut told = Told::new("websubsended");
+    let said = json!({"thread": {"items": [{"kind": "text", "text": "All green"}]}});
+    let all = |state: [&'static str; 2]| {
+        subagents_update(&[("f", "worker", state[0]), ("x", "docs", state[1])])
+    };
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        all(["running"; 2]),
+        subagents_say(json!([
+            subagent("f", "worker", "running", 1, said.clone()),
+            subagent("x", "docs", "running", 2, said)
+        ])),
+        all(["completed", "failed"]),
+        subagents_say(json!([])),
+        json!({"type": "session_info_changed", "name": "Reloaded"}),
+    ]);
+    let session = told.listed(|session| session["title"] == "Reloaded");
+    let shown = &session["subagents"]["shown"];
+    let mut states = [&shown[0], &shown[1]].map(|one| format!("{} {}", one["id"], one["state"]));
+    states.sort();
+    assert_eq!(states, [r#""f" "finished""#, r#""x" "failed""#]);
+    let path = format!(
+        "/api/session-details?machine=this&session={}&subagent=f",
+        told.session
+    );
+    let (_, one) = http((told.port, told.prefix.as_str()), "GET", &path, None, None);
+    assert_eq!(one["subagent"]["state"], "finished");
+    assert_eq!(one["subagent"]["said"], "All green");
+}
+
+/// Each message a session, its subagents and the user really send each other
+/// is told once, when it goes, to the phones there then: never in the list,
+/// nor to one that comes later.
+#[test]
+fn phone_access_tells_each_message_once_as_it_goes() {
+    let mut told = Told::new("webletters");
+    let (session, sid) = (told.session.clone(), told.session.as_str());
+    let tool = |kind: &str, call: &str, name: &str, more: Value| {
+        let mut event = json!({"type": format!("tool_execution_{kind}"), "toolCallId": call,
+            "toolName": name});
+        event
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        event
+    };
+    let got = |text: &str, about: Value| {
+        json!({"type": "message_end", "message": {"role": "custom",
+            "customType": "gentle-agents.result", "content": text,
+            "details": {"gentleAgents": about}}})
+    };
+    let done = got(
+        "Subagent (t_1) worker finished.\n\nAll green",
+        json!({"taskId": "t_1", "status": "completed"}),
+    );
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        tool(
+            "start",
+            "c1",
+            "subagent_run",
+            json!({"args": {"agent": "worker", "task": "x".repeat(900)}}),
+        ),
+        subagents_update(&[("t_1", "worker", "running")]),
+        tool(
+            "start",
+            "c2",
+            "subagent_send_message",
+            json!({"args": {"task_id": "t_1", "message": "Only the API"}}),
+        ),
+        tool(
+            "end",
+            "c2",
+            "subagent_send_message",
+            json!({"isError": false, "result": {"content": [], "details": {}}}),
+        ),
+        tool(
+            "start",
+            "c3",
+            "subagent_send_message",
+            json!({"args": {"task_id": "t_1", "message": "Refused"}}),
+        ),
+        tool(
+            "end",
+            "c3",
+            "subagent_send_message",
+            json!({"isError": true, "result": {"content": [], "details": {}}}),
+        ),
+        done.clone(),
+        done,
+    ]);
+    let me = json!({"machine": "this", "session": sid});
+    let worker = json!({"machine": "this", "session": sid, "agent": "t_1", "name": "Worker"});
+    let mut heard = Vec::new();
+    while heard.len() < 3 {
+        let (name, data) = told.events.next();
+        assert!(
+            name == "messages" || !data.to_string().contains("\"messages\""),
+            "{data}"
+        );
+        if name == "messages" {
+            heard.extend(data.as_array().unwrap().clone());
+        }
+    }
+    let task = format!("{}…", "x".repeat(160));
+    assert_eq!(
+        heard,
+        [
+            json!({"from": me, "to": worker, "said": "task", "text": task}),
+            json!({"from": me, "to": worker, "said": "message", "text": "Only the API"}),
+            json!({"from": worker, "to": me, "said": "result", "text": "All green"}),
+        ]
+    );
+
+    // One that changes nothing else goes alone, without the machines again.
+    let reply = |text: &str| {
+        [
+            tool(
+                "start",
+                "c4",
+                "subagent_reply",
+                json!({"args": {"task_id": "t_1", "message": text}}),
+            ),
+            tool(
+                "end",
+                "c4",
+                "subagent_reply",
+                json!({"isError": false, "result": {"content": [], "details": {}}}),
+            ),
+        ]
+    };
+    told.emit(&reply("First"));
+    let first = told.events.next_of("messages");
+    assert_eq!(
+        first[0]["text"], "First",
+        "the result told twice counts once"
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    told.emit(&reply("Second"));
+    let (name, alone) = told.events.next();
+    assert_eq!(
+        (name.as_str(), &alone[0]["said"]),
+        ("messages", &json!("reply"))
+    );
+    assert_eq!(alone[0]["text"], "Second");
+
+    // What the user writes, once its agent took it. One who comes later hears
+    // only what goes from then on.
+    told.does(json!({"type": "prompt", "message": "Go on"}));
+    let yours = |text: &str| {
+        json!([{"from": {"you": true}, "to": {"machine": "this", "session": session},
+            "said": "message", "text": text}])
+    };
+    assert_eq!(told.events.next_of("messages"), yours("Go on"));
+    let mut late = Events::open((told.port, told.prefix.as_str()), "/api/events");
+    late.next_of("machines");
+    told.does(json!({"type": "prompt", "message": "And then"}));
+    assert_eq!(late.next_of("messages"), yours("And then"));
+    assert_eq!(told.events.next_of("messages"), yours("And then"));
+}
+
+/// The ones restored with the conversation count too, as on the desktop, and
+/// of one only the list tells, what it did isn't known. Asleep, the list tells
+/// none, and the ones that ended come when asked for.
+#[test]
+fn phone_access_numbers_restored_subagents_and_lists_none_of_a_session_asleep() {
+    let mut told = Told::new("websubsold");
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        subagents_update(&[("old", "worker", "completed"), ("new", "worker", "running")]),
+        subagents_say(json!([subagent("new", "worker", "running", 5, json!({}))])),
+    ]);
+    let listed = told.listed(|session| session["subagents"]["shown"][1]["task"] == "Task new");
+    let names: Vec<&Value> = listed["subagents"]["shown"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|one| &one["name"])
+        .collect();
+    assert_eq!(names, ["Worker 1", "Worker 2"]);
+    let path = format!(
+        "/api/session-details?machine=this&session={}&subagent=old",
+        told.session
+    );
+    let (_, old) = http((told.port, told.prefix.as_str()), "GET", &path, None, None);
+    assert_eq!(
+        old,
+        json!({"subagent": {"id": "old", "name": "Worker 1", "agent": "worker 1",
+            "state": "finished", "needs": "nothing", "tokens": 2, "cost": 0.0}})
+    );
+    told.emit(&[
+        subagents_update(&[
+            ("old", "worker", "completed"),
+            ("new", "worker", "completed"),
+        ]),
+        json!({"type": "agent_settled", "aborted": false}),
+    ]);
+    told.listed(|session| session["state"] == "idle" && session["subagents"].is_object());
+    quiet();
+    let asleep = hibernated(&told.client, &told.session);
+    assert_eq!(asleep.get("subagents"), None);
+    let ended = told.details()["subagents"].clone();
+    let states: Vec<&Value> = ended
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|one| &one["state"])
+        .collect();
+    assert_eq!(states, ["finished", "finished"]);
+    let (_, still) = http((told.port, told.prefix.as_str()), "GET", &path, None, None);
+    assert_eq!(still, old);
+}
+
+/// What a sleeping session last planned is nobody's work now, so the list
+/// doesn't say it, and asking for it starts no agent.
+#[test]
+fn phone_access_asks_for_details_without_waking_a_session() {
+    let mut told = Told::new("webdetails");
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        todo_result(json!([{"title": "Find it", "status": "in_progress"}])),
+        json!({"type": "agent_settled", "aborted": false}),
+    ]);
+    told.listed(|session| session["state"] == "idle");
+    quiet();
+    let asleep = hibernated(&told.client, &told.session);
+    assert_eq!(asleep.get("todo"), None);
+    let started = agent_pids(&told.scratch).len();
+    assert_eq!(
+        told.details(),
+        json!({"todo": [{"title": "Find it", "status": "in_progress"}]})
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(agent_pids(&told.scratch).len(), started);
+    let nobody = "/api/session-details?machine=this&session=nobody";
+    assert_eq!(
+        http((told.port, told.prefix.as_str()), "GET", nobody, None, None),
+        (200, json!({"error": "there is no such session"}))
+    );
+}
+
+/// A turn as an agent writes it: asked, a tool that ended, one that failed,
+/// one under way, and what it said between them.
+fn a_turn() -> [Value; 5] {
+    let call = |id: &str, name: &str, args: Value| json!({"type": "toolCall", "id": id, "name": name, "arguments": args});
+    [
+        json!({"role": "user", "timestamp": 10, "content": [{"type": "text",
+            "text": "Fix the build\n\nAttached files:\n- /up/log.txt"}]}),
+        json!({"role": "assistant", "timestamp": 11, "model": "big-1", "content": [
+            {"type": "text", "text": "Looking at **it**."},
+            call("c1", "read", json!({"path": "src/a.rs"})),
+            call("c2", "bash", json!({"command": "make"}))],
+            "usage": {"input": 100, "output": 20, "cacheRead": 3000, "cacheWrite": 0}}),
+        json!({"role": "toolResult", "toolCallId": "c1", "toolName": "read", "content": [], "timestamp": 12}),
+        json!({"role": "toolResult", "toolCallId": "c2", "toolName": "bash", "content": [],
+            "isError": true, "timestamp": 13}),
+        json!({"role": "assistant", "timestamp": 14, "model": "big-1", "content": [
+            {"type": "thinking", "thinking": "hidden thought"},
+            {"type": "text", "text": "One line is missing."},
+            call("c3", "edit", json!({"path": "src/a.rs"}))],
+            "usage": {"input": 100, "output": 50, "cacheRead": 4000, "cacheWrite": 0}}),
+    ]
+}
+
+fn a_turns_steps(last: Option<&str>) -> Value {
+    let mut steps = vec![
+        json!({"text": "Read src/a.rs", "state": "done"}),
+        json!({"text": "Bash make", "state": "failed"}),
+    ];
+    steps.extend(last.map(|state| json!({"text": "Edit src/a.rs", "state": state})));
+    steps.into()
+}
+
+/// The conversation file `name` of `scratch`'s project with `entries` in it.
+fn write_conversation(scratch: &Scratch, name: &str, entries: &[Value]) {
+    let mut text = format!("{}\n", json!({"type": "session", "version": 3, "id": "s"}));
+    let mut parent = Value::Null;
+    for (n, entry) in entries.iter().enumerate() {
+        let mut entry = entry.clone();
+        if entry.get("type").is_none() {
+            entry = json!({"type": "message", "message": entry});
+        }
+        entry["id"] = json!(format!("e{n}"));
+        entry["parentId"] = parent;
+        parent = entry["id"].clone();
+        text.push_str(&format!("{entry}\n"));
+    }
+    std::fs::write(scratch.project().join("project").join(name), text).unwrap();
+}
+
+/// The card of a session has what it was asked, what it does and did, what it
+/// said, and its model and context, while it works, at rest and asleep; what
+/// it left halfway isn't told as under way once it stopped.
+#[test]
+fn phone_access_says_what_a_session_was_asked_did_and_said() {
+    let mut told = Told::new("webcard");
+    let turn = a_turn().map(|message| json!({"type": "message_end", "message": message}));
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        json!({"type": "thinking_level_changed", "level": "high"}),
+    ]);
+    told.emit(&turn);
+    told.listed(|session| session["state"] == "working");
+    let mut card = json!({"asked": "Fix the build", "said": "One line is missing.",
+        "steps": a_turns_steps(Some("running")), "model": "big-1", "effort": "high",
+        "context": {"tokens": 4150}});
+    assert_eq!(told.details(), card);
+    // What wakes it isn't anybody's words, and a compaction starts over.
+    told.emit(&[
+        json!({"type": "message_end", "message": {"role": "user", "content": "[System-generated Gentle Agents notification, not written by the user] Subagent output was delivered to this session above. Review it and continue."}}),
+        json!({"type": "compaction_end"}),
+        json!({"type": "agent_settled", "aborted": false}),
+    ]);
+    told.listed(|session| session["state"] == "idle");
+    card["steps"] = a_turns_steps(None);
+    card.as_object_mut().unwrap().remove("context");
+    assert_eq!(told.details(), card);
+    quiet();
+    hibernated(&told.client, &told.session);
+    let started = agent_pids(&told.scratch).len();
+    assert_eq!(told.details(), card);
+    assert_eq!(agent_pids(&told.scratch).len(), started);
+}
+
+/// Wait until the server knows that a session's conversation is in `file`.
+fn knows_conversation(scratch: &Scratch, file: &str) {
+    let path = state_dir(scratch).join("sessions.json");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(&path).is_ok_and(|saved| saved.contains(file)) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{file} was never read"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What was said before the server heard it comes from the conversation file,
+/// awake and asleep, and never from the file of the one it left.
+#[test]
+fn phone_access_reads_the_card_of_a_session_from_its_file() {
+    let scratch = Scratch::new("webcardfile");
+    let mut entries = a_turn().to_vec();
+    entries.push(
+        json!({"type": "compaction", "timestamp": 15, "summary": "All", "firstKeptEntryId": "e0"}),
+    );
+    entries.push(json!({"role": "toolResult", "toolCallId": "t", "toolName": "todo", "content": [],
+        "details": {"gentleTodo": {"tasks": [{"title": "Find it", "status": "in_progress"}]}}, "timestamp": 16}));
+    write_conversation(&scratch, "conversation.jsonl", &entries);
+    let mut told = Told::with(scratch);
+    knows_conversation(&told.scratch, "conversation.jsonl");
+    // How much was used before a compaction says nothing of now.
+    let card = json!({"asked": "Fix the build", "said": "One line is missing.",
+        "steps": a_turns_steps(None), "model": "big-1",
+        "todo": [{"title": "Find it", "status": "in_progress"}]});
+    assert_eq!(told.details(), card);
+    quiet();
+    hibernated(&told.client, &told.session);
+    let started = agent_pids(&told.scratch).len();
+    assert_eq!(told.details(), card);
+    assert_eq!(agent_pids(&told.scratch).len(), started);
+
+    // It wakes and goes to another one, which says nothing yet.
+    std::fs::write(told.scratch.project().join("project/file-name"), "second").unwrap();
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        json!({"type": "agent_settled", "aborted": false}),
+    ]);
+    told.listed(|session| session["state"] == "idle");
+    knows_conversation(&told.scratch, "second.jsonl");
+    assert_eq!(told.details(), json!({}));
+}
+
+/// The same card of a session on another machine, whatever else its server
+/// says; one that doesn't tell it yet leaves it out.
+#[test]
+fn phone_access_says_the_card_of_a_session_on_a_connected_machine() {
+    let card = json!({"asked": "Fix the build", "said": "One line is missing.",
+        "steps": a_turns_steps(None), "model": "big-1", "effort": "high",
+        "context": {"tokens": 4150, "window": 200_000},
+        "todo": [{"title": "Find it", "status": "done"}]});
+    let mut says = card.clone();
+    says["secret"] = json!("x");
+    says["steps"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"text": "Odd", "state": "odd"}));
+    for (name, is, data, wanted) in [
+        (
+            "webcardfar",
+            r#""state":"idle""#,
+            says.clone(),
+            card.clone(),
+        ),
+        (
+            "webcardnap",
+            r#""state":"idle","hibernated":true"#,
+            says,
+            card,
+        ),
+        ("webcardold", r#""state":"idle""#, json!({}), json!({})),
+    ] {
+        let scratch = Scratch::new(name);
+        let does = format!(
+            r#"*'"get_session_details"'*) printf '{{"type":"response","session":"s1","id":"%s","record":{{"type":"response","success":true,"data":%s}}}}\n' "$id" '{data}' ;;"#
+        );
+        let (_client, port, prefix) = host_over_ssh(&scratch, r#""closeUndo":true"#, is, &does);
+        let port = (port, prefix.as_str());
+        listed_idle(port, 1);
+        let path = "/api/session-details?machine=ssh%3A%2F%2Fme%40old&session=s1";
+        assert_eq!(http(port, "GET", path, None, None), (200, wanted), "{name}");
+    }
+}
+
+/// What one runs on, spent and took comes when it is asked for, only what is
+/// known, and what it did stays known once Gentle Shell drops it to save room.
+#[test]
+fn phone_access_says_what_a_subagent_spent_and_keeps_what_it_did() {
+    let mut told = Told::new("websubsfigures");
+    let worked = |status: &str, thread: Value, more: Value| {
+        let mut one = subagent("w", "worker", status, 5, json!({"thread": thread}));
+        one["summary"]
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        one
+    };
+    let update = |status: &str, cost: f64| {
+        let line = json!({"schema": "gentle-shell.desktop-rpc/v1", "kind": "event", "seq": 1,
+            "event": "agents_update", "data": {"agents": [{"id": "w", "agent": "worker",
+                "status": status, "model": "lab/big-1", "thinking": "high", "lastStep": status,
+                "turns": 3, "toolCalls": 7, "usage": {"total": 34_000, "cost": cost}}]}});
+        json!({"type": "extension_ui_request", "id": "u", "method": "setWidget",
+            "widgetKey": "gentle-desktop-rpc", "widgetLines": [line.to_string()]})
+    };
+    let tool = |path: &str, running: bool| {
+        json!({"kind": "tool", "name": "read",
+        "args": json!({"path": path}).to_string(), "running": running, "isError": false})
+    };
+    let about = |told: &Told| {
+        let path = format!(
+            "/api/session-details?machine=this&session={}&subagent=w",
+            told.session
+        );
+        http((told.port, told.prefix.as_str()), "GET", &path, None, None).1["subagent"].clone()
+    };
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        update("running", 0.0),
+        subagents_say(json!([worked(
+            "running",
+            json!({"items": [tool("a.rs", false), tool("b.rs", true)]}),
+            json!({"startedAt": 1000})
+        )])),
+    ]);
+    told.listed(|session| session["subagents"]["shown"][0]["state"] == "running");
+    let works = about(&told);
+    assert_eq!(works["model"], "lab/big-1 · high");
+    assert_eq!(
+        (&works["tokens"], &works["turns"], &works["toolCalls"]),
+        (&json!(34_000), &json!(3), &json!(7))
+    );
+    assert_eq!(works.get("cost"), None, "not known while it works");
+    assert!(
+        works["elapsed"].as_u64().is_some_and(|ms| ms > 1_000_000),
+        "{works}"
+    );
+    told.emit(&[
+        update("completed", 0.27),
+        subagents_say(json!([worked(
+            "completed",
+            json!({"items": []}),
+            json!({"startedAt": 1000, "endedAt": 26_000, "toolCalls": 7})
+        )])),
+    ]);
+    told.listed(|session| session["subagents"]["shown"][0]["state"] == "finished");
+    let done = about(&told);
+    assert_eq!(
+        (&done["cost"], &done["elapsed"]),
+        (&json!(0.27), &json!(25_000))
+    );
+    assert_eq!(
+        done["steps"],
+        json!([{"text": "Read a.rs", "state": "done"}])
+    );
+    // It used tools nobody here heard of: that isn't nothing.
+    told.does(json!({"type": "new_session"}));
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        subagents_say(json!([worked(
+            "completed",
+            json!({"items": []}),
+            json!({"toolCalls": 7})
+        )])),
+    ]);
+    told.listed(|session| session["subagents"].is_object());
+    let unknown = about(&told);
+    assert_eq!(
+        (
+            unknown.get("steps"),
+            unknown.get("model"),
+            unknown.get("tokens")
+        ),
+        (None, None, None)
+    );
+    assert_eq!(unknown["toolCalls"], 7);
+}
+
+/// A turn that ended in an error failed, with why, cut, until one ends well;
+/// one the user stopped didn't, even while it was to be tried again.
+#[test]
+fn phone_access_says_a_turn_failed_until_one_ends_well() {
+    let mut told = Told::new("webfailed");
+    let turn = |stop: &str, error: &str, aborted: bool| {
+        [
+            json!({"type": "agent_start"}),
+            json!({"type": "message_end", "message": {"role": "assistant", "content": [],
+                "stopReason": stop, "errorMessage": error}}),
+            json!({"type": "agent_settled", "aborted": aborted}),
+        ]
+    };
+    let long = "9".repeat(1000);
+    told.emit(&turn("error", &long, false));
+    let failed = told.listed(|session| session["failed"].is_string());
+    assert_eq!(failed["failed"], format!("{}…", "9".repeat(200)));
+    assert_eq!(failed["center"]["state"], "failed");
+    assert_eq!(failed["state"], "idle", "the notifications as ever");
+    told.emit(&turn("stop", "", false));
+    let good = told.listed(|session| session["failed"].is_null() && session["state"] == "idle");
+    assert_eq!(good["center"]["state"], "idle");
+    for (stop, aborted) in [("aborted", true), ("error", true)] {
+        told.emit(&turn("error", "529 overloaded", false));
+        told.listed(|session| session["failed"] == "529 overloaded");
+        told.emit(&turn(stop, "529 overloaded", aborted));
+        told.listed(|session| session["failed"].is_null() && session["state"] == "idle");
+    }
+}
+
+/// What the agent said about the question a dialog shows comes when asked,
+/// matched by its title, and never the answer tokens; not in the list.
+#[test]
+fn phone_access_gives_an_open_questions_context_when_asked() {
+    let mut told = Told::new("webcontext");
+    let asks = |call: &str, tool: &str, args: Value| {
+        json!({"type": "tool_execution_start",
+        "toolCallId": call, "toolName": tool, "args": args})
+    };
+    let dialog = |id: &str, title: &str| {
+        json!({"type": "extension_ui_request", "id": id,
+        "method": "select", "title": title, "options": ["QR", "SSH"]})
+    };
+    let questions = json!({"questions": [
+        {"question": "Which step?", "header": "Docs", "options": [
+            {"label": "QR", "description": "Fast"}, {"label": "SSH", "description": "d".repeat(1000)}],
+         "context": {"happening": "Two versions", "risk": "r".repeat(1000), "done": " ", "other": "no"}},
+        {"question": "Which system?", "header": "Test", "options": [{"label": "Mac", "description": "m"}]},
+    ]});
+    told.emit(&[
+        json!({"type": "agent_start"}),
+        asks("c1", "ask_user_question", questions),
+        dialog("q1", "Docs: Which step?"),
+    ]);
+    let listed = told.listed(|session| session["question"]["id"] == "q1");
+    assert!(!listed.to_string().contains("Two versions"), "{listed}");
+    assert_eq!(
+        told.details(),
+        json!({"question": {"id": "q1", "number": 1, "of": 2,
+            "descriptions": {"QR": "Fast", "SSH": format!("{}…", "d".repeat(300))},
+            "context": {"happening": "Two versions", "risk": format!("{}…", "r".repeat(500))}}})
+    );
+    let done = |call: &str| {
+        json!({"type": "tool_execution_end", "toolCallId": call,
+        "result": {"content": [], "details": {}}})
+    };
+    let choice = json!({"question": "Same?", "options": [{"label": "QR", "description": "Fast", "value": "token-1"}]});
+    let answer = |told: &Told, id: &str| {
+        let body = json!({"machine": "this", "session": told.session, "id": id, "value": "QR"});
+        let port = (told.port, told.prefix.as_str());
+        assert_eq!(
+            http(port, "POST", "/api/answer", None, Some(&body)),
+            (200, json!({"ok": true}))
+        );
+    };
+    answer(&told, "q1");
+    told.emit(&[
+        done("c1"),
+        asks("c2", "ask_user_choice", choice.clone()),
+        dialog("q2", "Same?"),
+    ]);
+    told.listed(|session| session["question"]["id"] == "q2");
+    assert_eq!(
+        told.details(),
+        json!({"question": {"id": "q2", "number": 1, "of": 1, "descriptions": {"QR": "Fast"}}})
+    );
+    // Two with that title: neither is surely this one. Nor is an ended call's.
+    told.emit(&[asks("c3", "ask_user_choice", choice)]);
+    assert_eq!(told.details(), json!({}));
+    answer(&told, "q2");
+    told.emit(&[done("c2"), done("c3"), dialog("q3", "Same?")]);
+    told.listed(|session| session["question"]["id"] == "q3");
+    assert_eq!(told.details(), json!({}));
+}
+
 /// The new agent can't start: the phone is told why, not that it restarted.
 /// Whoever followed the session gets the `detached` it always got.
 #[test]
@@ -5570,6 +7082,18 @@ fn phone_access_says_when_the_restarted_agent_does_not_start() {
 /// ssh whose server's `hello` adds `says` and which runs `restarts`, a shell
 /// command, when asked to restart it (its request in `$line`, its id in `$id`).
 fn restart_over_ssh(scratch: &Scratch, says: &str, restarts: &str) -> (u16, Value) {
+    let does = format!(r#"*'"type":"restart"'*) {restarts} ;;"#);
+    let (_client, port, prefix) = host_over_ssh(scratch, says, r#""state":"idle""#, &does);
+    let port = (port, prefix.as_str());
+    listed_idle(port, 1);
+    let body = json!({"machine": "ssh://me@old", "session": "s1"});
+    http(port, "POST", "/api/restart", None, Some(&body))
+}
+
+/// A phone's host whose other machine, reached over ssh, has a server whose
+/// `hello` adds `says`, lists the session `s1` with `is`, and `does` what a
+/// shell `case` says of each other message.
+fn host_over_ssh(scratch: &Scratch, says: &str, is: &str, does: &str) -> (Connection, u16, String) {
     let bin = scratch.0.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::os::unix::fs::symlink(SERVER, bin.join("gentle-shell-server")).unwrap();
@@ -5582,10 +7106,10 @@ while read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   case "$line" in
     *'"type":"hello"'*) printf '%s\n' '{{"type":"hello","version":1,{says}}}' ;;
-    *'"type":"list"'*) printf '%s\n' '{{"type":"sessions","sessions":[{{"id":"s1","title":"Old","cwd":"/work","state":"idle"}}]}}' ;;
-    *'"type":"attach"'*) printf '%s\n' '{{"type":"snapshot","session":"s1","messages":[],"state":{{"sessionFile":"/s.jsonl"}},"questions":[]}}' ;;
+    *'"type":"list"'*) printf '%s\n' '{{"type":"sessions","sessions":[{{"id":"s1","title":"Old","cwd":"/work",{is}}}]}}' ;;
+    *'"type":"attach"'*) attached=yes; printf '%s\n' '{{"type":"snapshot","session":"s1","messages":[],"state":{{"sessionFile":"/s.jsonl"}},"questions":[]}}' ;;
     *'"type":"browse"'*) printf '{{"type":"folder","id":"%s","path":"/","entries":[]}}\n' "$id" ;;
-    *'"type":"restart"'*) {restarts} ;;
+    {does}
   esac
 done
 "#
@@ -5605,13 +7129,63 @@ done
         std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let old = json!({"name": "old", "host": "me@old", "port": 22, "fingerprint": "ssh://me@old"});
-    let (_client, port, prefix) = phone_host(scratch, &[old], |start| {
+    phone_host(scratch, &[old], |start| {
         start.env("PATH", &path).env("SHELL", &shell);
-    });
+    })
+}
+
+/// A machine whose server lists the question but takes its answer only from
+/// a client attached to the session, as before, still gets it.
+#[test]
+fn phone_access_answers_on_an_older_server_by_attaching() {
+    let scratch = Scratch::new("webansold");
+    let question = r#""state":"waiting","question":{"id":"q1","method":"confirm","title":"Go?"}"#;
+    // Each connection has a process of its own: only the one that attached
+    // may answer.
+    let does = r#"*'"type":"answer"'*)
+      if [ -n "$attached" ]; then printf '{"type":"resolved","session":"s1","id":"q1"}\n'
+      else printf '{"type":"error","session":"s1","id":"q1","message":"this client is not attached to that session"}\n'; fi ;;"#;
+    let (_client, port, prefix) = host_over_ssh(&scratch, r#""closeUndo":true"#, question, does);
     let port = (port, prefix.as_str());
-    listed_idle(port, 1);
-    let body = json!({"machine": "ssh://me@old", "session": "s1"});
-    http(port, "POST", "/api/restart", None, Some(&body))
+    let mut events = Events::open(port, "/api/events");
+    while events.next_of("machines")[1]["sessions"][0]["question"]["id"] != "q1" {}
+    let body = json!({"machine": "ssh://me@old", "session": "s1", "id": "q1", "confirmed": true});
+    assert_eq!(
+        http(port, "POST", "/api/answer", None, Some(&body)),
+        (200, json!({"ok": true}))
+    );
+}
+
+/// Two sessions of a machine may ask under the same id: answered at once, each
+/// phone hears of its own.
+#[test]
+fn phone_access_keeps_apart_the_answers_to_questions_of_the_same_id() {
+    let scratch = Scratch::new("webansboth");
+    let question = r#""state":"waiting","question":{"id":"q1","method":"confirm","title":"Go?"}"#;
+    let both = format!(r#"{question}}},{{"id":"s2","title":"Other","cwd":"/work",{question}"#);
+    // It says nothing until it has both.
+    let does = r#"*'"type":"answer"'*)
+      n=$((n+1))
+      if [ $n = 2 ]; then
+        printf '{"type":"resolved","session":"s1","id":"q1"}\n'
+        printf '{"type":"error","session":"s2","id":"q1","message":"it expired"}\n'
+      fi ;;"#;
+    let (_client, port, prefix) = host_over_ssh(&scratch, r#""answerListed":true"#, &both, does);
+    let port = (port, prefix.as_str());
+    let mut events = Events::open(port, "/api/events");
+    while events.next_of("machines")[1]["sessions"][1]["question"]["id"] != "q1" {}
+    let answer = |session: &str| {
+        let body =
+            json!({"machine": "ssh://me@old", "session": session, "id": "q1", "confirmed": true});
+        http(port, "POST", "/api/answer", None, Some(&body))
+    };
+    let (one, other) = std::thread::scope(|scope| {
+        let one = scope.spawn(|| answer("s1"));
+        let other = scope.spawn(|| answer("s2"));
+        (one.join().unwrap(), other.join().unwrap())
+    });
+    assert_eq!(one, (200, json!({"ok": true})));
+    assert_eq!(other, (200, json!({"error": "it expired"})));
 }
 
 /// Another client closes the session just before its restart: that `detached`
@@ -6888,8 +8462,9 @@ fn a_device_pairs_with_the_server_and_only_this_machine_manages_pairing() {
     // not the machine list's role, which a paired device may not read.
     let paired_hello = json!({"type": "hello", "version": 1,
         "server": env!("CARGO_PKG_VERSION"), "closeUndo": true, "exec": true,
-        "engram": true, "files": true, "login": true, "theme": true,
-        "terminalSessions": true, "os": std::env::consts::OS});
+        "answerListed": true, "engram": true, "files": true, "login": true, "theme": true,
+        "holdsAsleep": true,
+        "terminalSessions": true, "intercom": true, "os": std::env::consts::OS});
     assert_eq!(hello, paired_hello);
     assert!(plain::runs_exec(&hello));
     assert!(plain::runs_login(&hello));
@@ -7513,6 +9088,8 @@ fn phone_access_streams_machines_and_sessions_and_drives_them() {
 
     // This machine, the host, with its session.
     let mut events = Events::open(port, "/api/events");
+    // What a page needs to tell a silent connection from a dead one.
+    assert_eq!(events.next().0, "alive");
     let this = loop {
         let machines = events.next_of("machines");
         let this = machines[0].clone();
@@ -10662,6 +12239,41 @@ fn the_host_follows_its_machines_over_ssh_and_keeps_the_last_known_when_one_goes
             break;
         }
     }
+
+    // Again, while it asks: the Command center then claims nothing of it.
+    let body = json!({"machine": "ssh://me@box", "session": session, "command": {"type": "ask", "tag": "q1"}});
+    assert_eq!(http(port, "POST", "/api/command", None, Some(&body)).0, 200);
+    loop {
+        let machines = events.next_of("machines");
+        let asks = &machines[1]["sessions"][0];
+        if asks["question"].is_object() {
+            assert_eq!(asks["center"]["state"], "needs_you");
+            break;
+        }
+    }
+    assert!(other.command("stop").output().unwrap().status.success());
+    let gone = loop {
+        let machines = events.next_of("machines");
+        if machines[1]["status"] == "unreachable" {
+            break machines[1].clone();
+        }
+    };
+    let lost = &gone["sessions"][0];
+    assert_eq!(
+        (&lost["question"], &lost["center"]),
+        (
+            &Value::Null,
+            &json!({"state": "unknown", "project": "project"})
+        )
+    );
+    assert_eq!(gone["center"]["cards"], json!([session]));
+    assert_eq!(gone["center"]["folded"], json!([]));
+    loop {
+        let machines = events.next_of("machines");
+        if machines[1]["status"] == "connected" && machines[1]["sessionsKnown"] == true {
+            break;
+        }
+    }
     drop(events);
     // Phone access off: the hub stops and lets go of its connection, with
     // no retry left waiting, so a machine stopped stays stopped.
@@ -11105,6 +12717,8 @@ fn hibernating_stops_the_agent_keeps_the_session_listed_and_a_prompt_wakes_it() 
 
     // The client attached when it went to sleep is not detached: a prompt
     // wakes it, resuming its own conversation, and the answer comes back.
+    // Before it, a snapshot tells the client another agent answers now
+    // (#1173).
     client
         .send(&relay::request(
             &session,
@@ -11112,7 +12726,25 @@ fn hibernating_stops_the_agent_keeps_the_session_listed_and_a_prompt_wakes_it() 
             json!({"type": "prompt", "message": "again"}),
         ))
         .unwrap();
-    assert_eq!(next(&client, "response")["id"], "p2");
+    let mut before = Vec::new();
+    let answer = loop {
+        let message = plain::first_message(&client, Duration::from_secs(10)).expect("no response");
+        if message["type"] == "response" {
+            break message;
+        }
+        before.push(message);
+    };
+    assert_eq!(answer["id"], "p2");
+    let snapshot = before
+        .iter()
+        .find(|message| message["type"] == "snapshot")
+        .unwrap_or_else(|| panic!("no snapshot after the wake: {before:?}"));
+    assert_eq!(snapshot["session"], session.as_str());
+    // The snapshot says so on its own (#1649).
+    assert!(
+        !before.iter().any(|m| m["type"] == "agent_replaced"),
+        "{before:?}"
+    );
     let started = agents_started(&scratch);
     assert_eq!(started.len(), 2, "{started:?}");
     assert_eq!(
@@ -11123,6 +12755,412 @@ fn hibernating_stops_the_agent_keeps_the_session_listed_and_a_prompt_wakes_it() 
     let listed = next(&client, "sessions");
     assert_eq!(listed["sessions"][0].get("hibernated"), None, "{listed}");
     assert_eq!(listed["sessions"][0]["state"], "idle");
+}
+
+/// A paged attachment that stays attached through hibernation gets a paged
+/// snapshot of the agent that wakes, not one refused as stale (#1173).
+#[test]
+fn a_paged_attachment_keeps_its_history_pages_after_a_wake() {
+    let scratch = Scratch::new("hib-paged");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    let messages = vec![json!({"role":"user","content":"hello"}); 51];
+    std::fs::write(cwd.join("pages"), serde_json::to_vec(&messages).unwrap()).unwrap();
+    let first = history_attach(&client, &session);
+    assert!(first["historyPage"].is_object(), "{first}");
+    client
+        .send(&relay::request(
+            &session,
+            "p1",
+            json!({"type": "prompt", "message": "hi"}),
+        ))
+        .unwrap();
+    next(&client, "response");
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&client, &session);
+
+    client
+        .send(&relay::request(
+            &session,
+            "p2",
+            json!({"type": "prompt", "message": "again"}),
+        ))
+        .unwrap();
+    let woken = next(&client, "snapshot");
+    assert_eq!(woken.get("historyError"), None, "{woken}");
+    assert!(woken["historyPage"].is_object(), "{woken}");
+}
+
+/// A paged session woken by a client's own `get_messages` answers it with a
+/// page and a cursor that reads on, not a refresh refused as superseded by
+/// the wake's snapshot (#1173).
+#[test]
+fn a_get_messages_that_wakes_a_paged_session_answers_with_its_page() {
+    let scratch = Scratch::new("hib-get");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    let messages = vec![json!({"role":"user","content":"hello"}); 51];
+    std::fs::write(cwd.join("pages"), serde_json::to_vec(&messages).unwrap()).unwrap();
+    history_attach(&client, &session);
+    client
+        .send(&relay::request(
+            &session,
+            "p1",
+            json!({"type": "prompt", "message": "hi"}),
+        ))
+        .unwrap();
+    next(&client, "response");
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&client, &session);
+
+    let answer = history_request(&client, &session, json!({"type": "get_messages"}));
+    assert_eq!(answer["success"], true, "{answer}");
+    assert_eq!(answer["data"].get("historyError"), None, "{answer}");
+    let cursor = &answer["data"]["historyPage"]["before"];
+    assert!(cursor.is_string(), "{answer}");
+    let page = history_request(
+        &client,
+        &session,
+        json!({"type": "get_history_page", "cursor": cursor}),
+    );
+    assert_eq!(page["success"], true, "{page}");
+    assert!(
+        page["data"]["messages"]
+            .as_array()
+            .is_some_and(|m| !m.is_empty()),
+        "{page}"
+    );
+}
+
+/// Of what a client got from a wake without a snapshot, one message says
+/// another agent answers now, before anything that agent said (#1649).
+fn assert_agent_replaced_once(session: &str, messages: &[Value]) {
+    let told = json!({"type": "agent_replaced", "session": session});
+    let first = messages.iter().find(|message| {
+        matches!(
+            message["type"].as_str(),
+            Some("agent_replaced" | "event" | "response")
+        )
+    });
+    assert_eq!(first, Some(&told), "{messages:?}");
+    let times = messages.iter().filter(|m| m["type"] == "agent_replaced");
+    assert_eq!(times.count(), 1, "{messages:?}");
+}
+
+/// A wake whose new agent can't be read for a snapshot (its `get_state`
+/// fails) sends no made-up snapshot: the client keeps following, and the
+/// waking prompt is answered once, as the agent answered it (#1173).
+#[test]
+fn a_wake_whose_snapshot_fails_answers_the_waking_request_once() {
+    let scratch = Scratch::new("hib-unread");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    attach_for_sweep(&client, &session);
+    client
+        .send(&relay::request(
+            &session,
+            "p1",
+            json!({"type": "prompt", "message": "hi"}),
+        ))
+        .unwrap();
+    next(&client, "response");
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&client, &session);
+    std::fs::write(state_dir(&scratch).join("no-state"), b"").unwrap();
+
+    let prompt = |id: &str| relay::request(&session, id, json!({"type": "prompt", "message": id}));
+    client.send(&prompt("p2")).unwrap();
+    let mut seen = Vec::new();
+    loop {
+        let message = plain::first_message(&client, Duration::from_secs(10)).expect("no answer");
+        let answered = message["type"] == "response" && message["id"] == "p2";
+        seen.push(message);
+        if answered {
+            break;
+        }
+    }
+    assert!(
+        !seen
+            .iter()
+            .any(|m| m["type"] == "snapshot" || m["type"] == "detached"),
+        "{seen:?}"
+    );
+    // Still following: the next request is answered too, and p2 never again.
+    client.send(&prompt("p3")).unwrap();
+    let mut after = Vec::new();
+    loop {
+        let message = plain::first_message(&client, Duration::from_secs(10)).expect("no p3");
+        let answered = message["type"] == "response" && message["id"] == "p3";
+        after.push(message);
+        if answered {
+            break;
+        }
+    }
+    assert!(!after.iter().any(|m| m["id"] == "p2"), "{after:?}");
+    seen.append(&mut after);
+    assert_agent_replaced_once(&session, &seen);
+    assert_eq!(agents_started(&scratch).len(), 2);
+}
+
+/// A wake whose new agent never answers the snapshot's `get_state` waits
+/// a bounded time for it, then goes on as when that read fails: the client
+/// keeps following, and the waking prompt is answered once, as the agent
+/// answered it (#1173).
+#[test]
+fn a_wake_whose_snapshot_read_stalls_answers_the_waking_request_once() {
+    let scratch = Scratch::new("hib-stall");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    attach_for_sweep(&client, &session);
+    client
+        .send(&relay::request(
+            &session,
+            "p1",
+            json!({"type": "prompt", "message": "hi"}),
+        ))
+        .unwrap();
+    next(&client, "response");
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&client, &session);
+    std::fs::write(cwd.join("stall-state"), b"").unwrap();
+
+    let prompt = |id: &str| relay::request(&session, id, json!({"type": "prompt", "message": id}));
+    client.send(&prompt("p2")).unwrap();
+    let mut seen = Vec::new();
+    loop {
+        let message = plain::first_message(&client, Duration::from_secs(10)).expect("no answer");
+        let answered = message["type"] == "response" && message["id"] == "p2";
+        seen.push(message);
+        if answered {
+            break;
+        }
+    }
+    assert!(
+        !seen
+            .iter()
+            .any(|m| m["type"] == "snapshot" || m["type"] == "detached"),
+        "{seen:?}"
+    );
+    // Still following: the next request is answered too, and p2 never again.
+    client.send(&prompt("p3")).unwrap();
+    let mut after = Vec::new();
+    loop {
+        let message = plain::first_message(&client, Duration::from_secs(10)).expect("no p3");
+        let answered = message["type"] == "response" && message["id"] == "p3";
+        after.push(message);
+        if answered {
+            break;
+        }
+    }
+    assert!(!after.iter().any(|m| m["id"] == "p2"), "{after:?}");
+    seen.append(&mut after);
+    assert_agent_replaced_once(&session, &seen);
+    assert_eq!(agents_started(&scratch).len(), 2);
+}
+
+/// A wake whose new agent never answers the snapshot's `get_messages` but
+/// runs the waking request loses nothing it said meanwhile: with no snapshot
+/// to hold it, the client gets it in order, once (#1173).
+#[test]
+fn a_wake_whose_messages_read_stalls_keeps_what_the_agent_said() {
+    let scratch = Scratch::new("hib-stall-messages");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    attach_for_sweep(&client, &session);
+    client
+        .send(&relay::request(
+            &session,
+            "p1",
+            json!({"type": "prompt", "message": "hi"}),
+        ))
+        .unwrap();
+    next(&client, "response");
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&client, &session);
+    std::fs::write(cwd.join("stall-messages"), b"").unwrap();
+
+    let mut seen = Vec::new();
+    for (id, command) in [
+        ("r2", json!({"type": "run"})),
+        ("q3", json!({"type": "ask", "tag": "go"})),
+        ("p4", json!({"type": "prompt", "message": "more"})),
+    ] {
+        client.send(&relay::request(&session, id, command)).unwrap();
+        loop {
+            let message =
+                plain::first_message(&client, Duration::from_secs(10)).expect("no answer");
+            let answered = message["type"] == "response" && message["id"] == id;
+            match message["type"].as_str() {
+                Some("event") => seen.push(message["record"]["type"].clone()),
+                Some("response") => seen.push(message["id"].clone()),
+                Some("agent_replaced") => seen.push(message["type"].clone()),
+                Some("snapshot" | "detached") => panic!("{message}"),
+                _ => {}
+            }
+            if answered {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        seen,
+        [
+            "agent_replaced",
+            "agent_start",
+            "r2",
+            "extension_ui_request",
+            "q3",
+            "p4"
+        ]
+    );
+    assert_eq!(agents_started(&scratch).len(), 2);
+}
+
+/// What a woken agent says while it starts reaches every client still
+/// attached, once: its question in the snapshot (as a record for the bridge,
+/// which has none) and its status after it (#1173).
+#[test]
+fn a_wake_gives_every_attached_client_what_the_agent_said_starting() {
+    let scratch = Scratch::new("hib-start");
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    attach_for_sweep(&client, &session);
+    let request = |id: &str, command: Value| {
+        client.send(&relay::request(&session, id, command)).unwrap();
+    };
+    request("p1", json!({"type": "prompt", "message": "hi"}));
+    next(&client, "response");
+    waiting_for_its_file(&scratch);
+    let mut phone = Events::open(
+        (port, web.prefix.as_str()),
+        &format!("/api/session?machine=this&session={session}"),
+    );
+    phone.next_of("snapshot");
+    let mut bridge = Bridge::start(&scratch, &session);
+    // Answered: it is attached.
+    bridge.send(r#"{"type":"get_state","id":"b1"}"#);
+    assert_eq!(bridge.next()["id"], "b1");
+    quiet();
+    hibernated(&client, &session);
+    std::fs::write(
+        cwd.join("startup"),
+        r#"sleep 1
+printf '%s\n' '{"type":"extension_ui_request","id":"s1","method":"setStatus","statusKey":"k","statusText":"ready"}'
+printf '%s\n' '{"type":"extension_ui_request","id":"q1","method":"confirm","title":"Go?","message":"Sure?"}'
+"#,
+    )
+    .unwrap();
+
+    request("p2", json!({"type": "prompt", "message": "again"}));
+    // Its `agent_start` is the last record each one is read up to.
+    request("r3", json!({"type": "run"}));
+    let of_snapshot = |snapshot: &Value| {
+        let questions = snapshot["questions"].as_array().unwrap();
+        let ids: Vec<_> = questions.iter().map(|q| q["id"].clone()).collect();
+        json!({ "snapshot": ids })
+    };
+    let of_record = |record: &Value| match record["type"].as_str() {
+        Some("extension_ui_request") => record["id"].clone(),
+        _ => record["type"].clone(),
+    };
+    let expected = [
+        json!({"snapshot": ["q1"]}),
+        json!("s1"),
+        json!("agent_start"),
+    ];
+
+    let mut seen = Vec::new();
+    while seen.last() != Some(&json!("agent_start")) {
+        let message = plain::first_message(&client, Duration::from_secs(10)).expect("no record");
+        match message["type"].as_str() {
+            Some("snapshot") => seen.push(of_snapshot(&message)),
+            Some("event") => seen.push(of_record(&message["record"])),
+            _ => {}
+        }
+    }
+    assert_eq!(seen, expected, "the relay client");
+
+    let mut seen = Vec::new();
+    while seen.last() != Some(&json!("agent_start")) {
+        match phone.next() {
+            (name, data) if name == "snapshot" => seen.push(of_snapshot(&data)),
+            (name, data) if name == "record" => seen.push(of_record(&data)),
+            _ => {}
+        }
+    }
+    assert_eq!(seen, expected, "the phone");
+
+    let mut seen = Vec::new();
+    while seen.last() != Some(&json!("agent_start")) {
+        seen.push(of_record(&bridge.next()));
+    }
+    assert_eq!(seen, ["q1", "s1", "agent_start"], "the bridge");
+}
+
+/// An agent slow to start still gives its snapshot: the wait for it counts
+/// from the agent's first record, not from the wake (#1173).
+#[test]
+fn a_wake_whose_agent_is_slow_to_start_still_sends_its_snapshot() {
+    let scratch = Scratch::new("hib-slow");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    attach_for_sweep(&client, &session);
+    let prompt = |id: &str| {
+        let command = json!({"type": "prompt", "message": id});
+        client.send(&relay::request(&session, id, command)).unwrap();
+    };
+    prompt("p1");
+    next(&client, "response");
+    waiting_for_its_file(&scratch);
+    quiet();
+    hibernated(&client, &session);
+    std::fs::write(cwd.join("startup"), "sleep 6\n").unwrap();
+
+    prompt("p2");
+    let mut seen = Vec::new();
+    while seen.last() != Some(&json!("response")) {
+        let message = plain::first_message(&client, Duration::from_secs(10)).expect("no answer");
+        if message["type"] == "snapshot" || message["type"] == "response" {
+            seen.push(message["type"].clone());
+        }
+    }
+    assert_eq!(seen, ["snapshot", "response"]);
+}
+
+/// An attach whose `get_state` fails still shows the conversation its
+/// `get_messages` read: only a wake goes without a snapshot (#1173).
+#[test]
+fn an_attach_whose_state_fails_keeps_its_conversation() {
+    let scratch = Scratch::new("attach-unread");
+    let client = scratch.client();
+    let cwd = scratch.project().join("project");
+    let session = open_for_sweep(&client, &cwd);
+    std::fs::write(state_dir(&scratch).join("no-state"), b"").unwrap();
+    let snapshot = attach_for_sweep(&client, &session);
+    let messages = snapshot["messages"].as_array();
+    assert!(messages.is_some_and(|m| !m.is_empty()), "{snapshot}");
 }
 
 fn client_with_production_idle_floor(scratch: &Scratch) -> Connection {
@@ -11696,6 +13734,385 @@ fn idle_sweep_does_not_run_below_the_production_floor() {
     awake_for_sweep(&client, &session, "idle");
     assert!(running(&pid));
     assert_idle_timeout(&client, None, 1);
+}
+
+const DAY: u64 = 24 * 60 * 60;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn close_asleep(client: &Connection, seconds: Option<u64>) -> Value {
+    run_request(client, &relay::close_asleep("close", seconds))
+}
+
+fn assert_close_asleep(client: &Connection, set: Option<u64>, expected: u64) {
+    assert_eq!(
+        close_asleep(client, set),
+        json!({"type": "close_asleep", "id": "close", "seconds": expected})
+    );
+}
+
+/// Session `id` as a server saved it asleep, in a folder of its own, with a
+/// conversation last written `ago` seconds ago; `since` is when it went to
+/// sleep, which a server from before `asleepSince` doesn't say.
+fn saved_asleep(scratch: &Scratch, id: &str, ago: u64, since: Option<u64>) -> Value {
+    let folder = scratch.0.join(id);
+    std::fs::create_dir_all(&folder).unwrap();
+    let folder = std::fs::canonicalize(folder).unwrap();
+    let file = folder.join("conversation.jsonl");
+    std::fs::write(&file, format!("{id} said\n")).unwrap();
+    let written = std::time::SystemTime::now() - Duration::from_secs(ago);
+    let opened = std::fs::File::options().write(true).open(&file).unwrap();
+    opened.set_modified(written).unwrap();
+    let mut entry = json!({"id": id, "title": id, "cwd": folder,
+        "sessionFile": file, "launch": null, "hibernated": true});
+    if let Some(since) = since {
+        entry["asleepSince"] = json!(since);
+    }
+    entry
+}
+
+/// What the server finds saved when it starts.
+fn save_sessions(scratch: &Scratch, entries: &[Value]) {
+    std::fs::create_dir_all(state_dir(scratch)).unwrap();
+    std::fs::write(
+        state_dir(scratch).join("sessions.json"),
+        json!(entries).to_string(),
+    )
+    .unwrap();
+}
+
+/// The listed ids now, sorted.
+fn listed_ids(client: &Connection) -> Vec<String> {
+    client.send(&json!({"type": "list"})).unwrap();
+    ids_of(&next(client, "sessions"))
+}
+
+fn ids_of(sessions: &Value) -> Vec<String> {
+    let entries = sessions["sessions"].as_array().unwrap();
+    let mut ids: Vec<_> = entries
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap().to_owned())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Wait for the lists the server sends `client` on its own to name `ids` only.
+fn until_listed(client: &Connection, ids: &[&str]) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut now = listed_ids(client);
+    while now != ids {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "still listed: {now:?}"
+        );
+        now = ids_of(&next(client, "sessions"));
+    }
+}
+
+/// Long enough for several sweeps past the test floor.
+fn sweeps() {
+    std::thread::sleep(Duration::from_millis(3_500));
+}
+
+#[test]
+fn close_asleep_setting_is_off_by_default_and_survives_a_restart() {
+    let scratch = Scratch::new("cas");
+    let mut command = scratch.command("stdio");
+    command.env_remove("GENTLE_SHELL_SERVER_TEST_IDLE_FLOOR_SECS");
+    let (client, hello) = Scratch::greet(command);
+    assert!(relay::supports_close_asleep(&hello), "{hello}");
+    assert!(relay::supports_hold(&hello), "{hello}");
+    assert_close_asleep(&client, None, 0);
+    assert_close_asleep(&client, Some(DAY), DAY);
+    assert_eq!(
+        run_request(
+            &client,
+            &json!({"type": "close_asleep", "id": "invalid", "seconds": -1})
+        ),
+        json!({"type": "error", "id": "invalid", "message": "seconds must be a non-negative integer"})
+    );
+    // The two settings are apart.
+    assert_idle_timeout(&client, None, 1800);
+    stop_server(&scratch, client);
+    let client = client_with_production_idle_floor(&scratch);
+    assert_close_asleep(&client, None, DAY);
+    assert_idle_timeout(&client, None, 1800);
+    assert_close_asleep(&client, Some(0), 0);
+}
+
+/// The sessions a bot left asleep on a machine from before `asleepSince`:
+/// turned on, they close at once for every client; the ones a tab is on, or
+/// that slept for less, stay, and nothing of the closed ones is lost.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
+fn close_asleep_closes_twenty_old_sessions_and_keeps_the_one_with_a_tab() {
+    let scratch = Scratch::new("ca20");
+    let old: Vec<_> = (0..20).map(|n| format!("old{n:02}")).collect();
+    let mut entries: Vec<_> = old
+        .iter()
+        .map(|id| saved_asleep(&scratch, id, 3 * DAY, None))
+        .collect();
+    entries.push(saved_asleep(&scratch, "tab", 3 * DAY, None));
+    // Quiet for days, but put to sleep an hour ago.
+    let hour_ago = now_ms() - 3_600_000;
+    entries.push(saved_asleep(&scratch, "recent", 3 * DAY, Some(hour_ago)));
+    save_sessions(&scratch, &entries);
+    let app = scratch.client();
+    let other = scratch.client();
+    app.send(&relay::hold("tab")).unwrap();
+    // Off, nothing closes.
+    assert_close_asleep(&app, None, 0);
+    sweeps();
+    assert_eq!(listed_ids(&other).len(), 22);
+
+    assert_close_asleep(&app, Some(DAY), DAY);
+    until_listed(&other, &["recent", "tab"]);
+    until_listed(&app, &["recent", "tab"]);
+    sweeps();
+    assert_eq!(listed_ids(&other), ["recent", "tab"]);
+    assert!(agents_started(&scratch).is_empty(), "an agent started");
+
+    // Its conversation is as it was, and opens again.
+    let file = std::fs::canonicalize(scratch.0.join("old07/conversation.jsonl")).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "old07 said\n");
+    let folder = file.parent().unwrap().to_str().unwrap();
+    let open = json!({"type": "open", "id": "again", "cwd": folder, "resume": file});
+    let again = run_request(&other, &open)["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        attach_for_sweep(&other, &again)["messages"][0]["content"],
+        format!("resumed {}", file.display())
+    );
+    other.send(&relay::close(&again)).unwrap();
+    until_listed(&other, &["recent", "tab"]);
+
+    // Its tab closed, nothing keeps it.
+    app.send(&relay::detach("tab")).unwrap();
+    until_listed(&other, &["recent"]);
+    stop_server(&scratch, app);
+    drop(other);
+    assert_eq!(listed_ids(&scratch.client()), ["recent"]);
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
+fn close_asleep_counts_from_the_sleep_across_a_restart_and_a_hold_ends_with_its_connection() {
+    let scratch = Scratch::new("car");
+    let client = scratch.client();
+    let project = scratch.0.join("project");
+    let session = open_for_sweep(&client, &project);
+    waiting_for_its_file(&scratch);
+    hibernated(&client, &session);
+    let since = |scratch: &Scratch| {
+        let saved: Value = serde_json::from_str(&saved_sessions(scratch)).unwrap();
+        saved[0]["asleepSince"].as_u64().expect("when it slept")
+    };
+    let first = since(&scratch);
+    assert!(now_ms() - first < 10_000, "{first}");
+    assert_close_asleep(&client, Some(8), 8);
+    stop_server(&scratch, client);
+    let client = scratch.client();
+    assert_eq!(listed_ids(&client), [session.as_str()]);
+    assert_eq!(since(&scratch), first);
+    until_listed(&client, &[]);
+    let after = now_ms() - first;
+    assert!(after > 8_000, "closed early: {after} ms");
+
+    // A hold lasts as long as the connection that said it.
+    let app = scratch.client();
+    let held = open_for_sweep(&client, &project);
+    hibernated(&client, &held);
+    app.send(&relay::hold(&held)).unwrap();
+    assert_close_asleep(&app, Some(1), 1);
+    sweeps();
+    assert_eq!(listed_ids(&client), [held.as_str()]);
+    drop(app);
+    until_listed(&client, &[]);
+}
+
+/// Two days asleep by what the list says, though its conversation was written
+/// and the server started just now: counted from either, a day would not have
+/// passed.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
+fn close_asleep_does_not_count_anew_from_the_start_or_the_conversation() {
+    let scratch = Scratch::new("can");
+    let two_days_ago = now_ms() - 2 * DAY * 1000;
+    save_sessions(
+        &scratch,
+        &[saved_asleep(&scratch, "past", 0, Some(two_days_ago))],
+    );
+    let client = scratch.client();
+    assert_close_asleep(&client, Some(DAY), DAY);
+    until_listed(&client, &[]);
+}
+
+/// The two settings are apart: sessions are never put to sleep on their own,
+/// and the ones asleep still close, also after a restart.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
+fn close_asleep_works_with_the_idle_timeout_off() {
+    let scratch = Scratch::new("caz");
+    let client = scratch.client();
+    assert_idle_timeout(&client, Some(0), 0);
+    assert_close_asleep(&client, Some(1), 1);
+    let project = scratch.0.join("project");
+    let awake = open_for_sweep(&client, &project);
+    let asleep = open_for_sweep(&client, &project);
+    client.send(&relay::hibernate(&asleep)).unwrap();
+    until_listed(&client, &[&awake]);
+    sweeps();
+    awake_for_sweep(&client, &awake, "idle");
+    stop_server(&scratch, client);
+    let client = scratch.client();
+    let asleep = open_for_sweep(&client, &project);
+    client.send(&relay::hibernate(&asleep)).unwrap();
+    until_listed(&client, &[&awake]);
+}
+
+/// A `hold` from a client attached already adds nothing: one `detach` lets go
+/// of the session.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
+fn a_hold_of_an_attached_session_ends_with_its_detach() {
+    let scratch = Scratch::new("cad");
+    let client = scratch.client();
+    let session = open_for_sweep(&client, &scratch.0.join("project"));
+    attach_for_sweep(&client, &session);
+    client.send(&relay::hold(&session)).unwrap();
+    client.send(&relay::detach(&session)).unwrap();
+    assert_eq!(next(&client, "detached")["session"], session.as_str());
+    assert_eq!(
+        refused(&client, &relay::detach(&session))["message"],
+        "this client is not attached to that session"
+    );
+    quiet();
+    hibernated(&client, &session);
+    assert_close_asleep(&client, Some(1), 1);
+    until_listed(&client, &[]);
+}
+
+/// A list from before `asleepSince`, of a session with no conversation: all
+/// that is known is that it slept when the server started.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
+fn close_asleep_without_evidence_counts_from_the_restart() {
+    let scratch = Scratch::new("cae");
+    let mut entry = saved_asleep(&scratch, "bare", 0, None);
+    entry["sessionFile"] = Value::Null;
+    save_sessions(&scratch, &[entry]);
+    std::fs::write(state_dir(&scratch).join("close-asleep.json"), "6").unwrap();
+    let client = scratch.client();
+    let started = std::time::Instant::now();
+    until_listed(&client, &[]);
+    let after = started.elapsed();
+    assert!(after > Duration::from_secs(4), "closed early: {after:?}");
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
+fn close_asleep_leaves_the_sessions_in_use() {
+    let scratch = Scratch::new("cau");
+    let client = scratch.client();
+    let project = scratch.0.join("project");
+    let working = ["run", "job", "ask"].map(|command| {
+        let session = open_for_sweep(&client, &project);
+        attach_for_sweep(&client, &session);
+        let message = json!({"type": command, "tag": "question"});
+        run_request(&client, &relay::request(&session, command, message));
+        client.send(&relay::detach(&session)).unwrap();
+        next(&client, "detached");
+        session
+    });
+    let idle = open_for_sweep(&client, &project);
+    // Attached when it went to sleep, as an open tab is.
+    let followed = open_for_sweep(&client, &project);
+    attach_for_sweep(&client, &followed);
+    quiet();
+    let left = open_for_sweep(&client, &project);
+    for asleep in [&followed, &left] {
+        client.send(&relay::hibernate(asleep)).unwrap();
+        entry_where(&client, asleep, |entry| entry["hibernated"] == true);
+    }
+    assert_close_asleep(&client, Some(1), 1);
+    let mut kept: Vec<_> = working.iter().chain([&idle, &followed]).collect();
+    kept.sort();
+    let kept: Vec<_> = kept.into_iter().map(String::as_str).collect();
+    until_listed(&client, &kept);
+    sweeps();
+    assert_eq!(listed_ids(&client), kept);
+
+    // A message wakes it on its conversation; awake, it stays when its tab
+    // goes too.
+    let wake = relay::request(&followed, "w", json!({"type": "prompt", "message": "hi"}));
+    assert_eq!(run_request(&client, &wake)["record"]["success"], true);
+    client.send(&relay::detach(&followed)).unwrap();
+    sweeps();
+    assert_eq!(listed_ids(&client), kept);
+}
+
+/// An app from before `hold` reads the idle timeout and nothing else: which
+/// tabs it left asleep can't be told, so nothing closes while it is connected.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
+fn close_asleep_waits_while_an_older_app_is_connected() {
+    let scratch = Scratch::new("cao");
+    save_sessions(&scratch, &[saved_asleep(&scratch, "old", 3 * DAY, None)]);
+    let older = scratch.client();
+    assert_idle_timeout(&older, None, 1800);
+    let client = scratch.client();
+    let told = || {
+        let log = std::fs::read_to_string(scratch.0.join("state/server.log")).unwrap();
+        log.matches("an older desktop app is connected").count()
+    };
+    // Nothing is due yet: nothing is held back.
+    assert_close_asleep(&client, Some(7 * DAY), 7 * DAY);
+    sweeps();
+    assert_eq!(told(), 0);
+    assert_close_asleep(&client, Some(DAY), DAY);
+    sweeps();
+    assert_eq!(listed_ids(&client), ["old"]);
+    assert_eq!(told(), 1);
+    drop(older);
+    until_listed(&client, &[]);
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only idle floor")]
+fn close_asleep_closes_a_finished_bot_session_and_keeps_its_conversation() {
+    let scratch = Scratch::new("cab");
+    let (client, bot, assignment) = prepare_bot_run(&scratch);
+    let run = run_request(&client, &bot_run("bot_assignment_start", &bot, &assignment));
+    let session = run["sessionId"].as_str().unwrap().to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    let answer = relay::answer_to(&session, "consent", &pi_rpc::UiAnswer::Confirmed(true));
+    client.send(&answer).unwrap();
+    next(&client, "resolved");
+    client.send(&relay::detach(&session)).unwrap();
+    next(&client, "detached");
+    quiet();
+    let file = hibernated(&client, &session)["sessionFile"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_close_asleep(&client, Some(1), 1);
+    until_listed(&client, &[]);
+    assert!(Path::new(&file).is_file(), "{file} is gone");
+    let status = run_request(
+        &client,
+        &bot_run("bot_assignment_status", &bot, &assignment),
+    );
+    assert_eq!(status["state"], "delivered", "{status}");
+    assert_eq!(status["sessionAvailable"], false, "{status}");
 }
 
 #[test]
