@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use gentle_core::screen::elements::{Listed, Numbering, is_bare, list, list_all, outline, shows};
 use gentle_core::screen::{
-    Mode, Op, Step, Still, Until, Wait, Window, error, matches, may_drive, ok, on_top, parse_args,
-    parse_keys, pick, picture_size, run_steps,
+    Mode, Op, Step, Still, Until, Wait, Window, app_pid, error, matches, may_drive, ok, on_top,
+    parse_args, parse_keys, pick, picture_size, run_steps,
 };
 use image::RgbImage;
 use serde_json::{Value, json};
@@ -87,17 +87,7 @@ fn answer(op: Op) -> Result<Value, Value> {
         Op::Elements { window } => {
             let w = drivable(&launched, window)?;
             native::input_ready().map_err(|e| error("permission", e))?;
-            let last = numbers(&w).unwrap_or_else(|| Numbering::new(w.pid));
-            let read = number(&w, last)?;
-            let mut text = outline(&read.listed, &read.numbers);
-            if is_bare(&read.listed) {
-                text += "\n(almost nothing in this window is accessible: ask again if it is still loading, else use its screenshot, and x and y)";
-            }
-            let mut answer = json!({ "window": w.id, "elements": text.trim_start() });
-            if read.truncated {
-                answer["truncated"] = true.into();
-            }
-            Ok(ok(answer))
+            with_elements(json!({ "window": w.id }), &w).map(ok)
         }
         Op::Quit { pid } => {
             if !launched.pids.contains(&pid) {
@@ -195,6 +185,59 @@ fn number(w: &Window, mut last: Numbering) -> Result<Numbered, Value> {
         numbers,
         changes,
         truncated,
+    })
+}
+
+/// `answer` with window `w`'s elements as numbered text.
+fn with_elements(mut answer: Value, w: &Window) -> Result<Value, Value> {
+    let last = numbers(w).unwrap_or_else(|| Numbering::new(w.pid));
+    let read = number(w, last)?;
+    let mut text = outline(&read.listed, &read.numbers);
+    if is_bare(&read.listed) {
+        text += "\n(almost nothing in this window is accessible: ask again if it is still loading, else use its screenshot, and x and y)";
+    }
+    answer["elements"] = text.trim_start().into();
+    if read.truncated {
+        answer["truncated"] = true.into();
+    }
+    Ok(answer)
+}
+
+/// How long a new window gets to fill with elements: VS Code takes about 3 s.
+const FILL: Duration = Duration::from_secs(4);
+
+/// `launch`'s answer: the new window `w`, and its elements once it has some
+/// and their count holds. The app did start: what fails here says so beside
+/// the window.
+fn opened(launched: &Launched, pid: u32, mut w: Window) -> Value {
+    let answer = |w: &Window| json!({ "pid": pid, "window": describe(w, launched) });
+    if !cfg!(target_os = "macos") {
+        return answer(&w);
+    }
+    let read = native::input_ready()
+        .map_err(|e| error("permission", e))
+        .and_then(|()| {
+            let until = Instant::now() + FILL;
+            let mut last = None;
+            loop {
+                // It may move while it opens, and a splash goes away.
+                w = find(w.id)?.ok_or_else(not_found)?;
+                let count = elements::read(&w)
+                    .map(|reading| list(&reading.nodes).0)
+                    .ok()
+                    .filter(|listed| !is_bare(listed))
+                    .map(|listed| listed.len());
+                if (count.is_some() && count == last) || Instant::now() >= until {
+                    return with_elements(answer(&w), &w);
+                }
+                last = count;
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+    read.unwrap_or_else(|e| {
+        let mut answer = answer(&w);
+        answer["elements_error"] = e["error"].clone();
+        answer
     })
 }
 
@@ -525,11 +568,12 @@ fn launch(
                 && (launched.allows(w.pid) || app.is_some_and(|app| matches(w, Some(app), None)))
         });
         if let Some(w) = found {
-            if !launched.allows(w.pid) {
-                launched.pids.push(w.pid);
+            let pid = app_pid(pid, w.pid, native::parent);
+            if !launched.pids.contains(&pid) {
+                launched.pids.push(pid);
                 launched.save();
             }
-            return Ok(ok(json!({ "pid": pid, "window": describe(&w, launched) })));
+            return Ok(ok(opened(launched, pid, w)));
         }
     }
     Err(error(
