@@ -2,12 +2,15 @@
 //! light for each message, and S25, arrows between the sessions that wrote to
 //! each other.
 
-use pi_rpc::remote::SNAPSHOT;
+use gentle_core::intercom::Link;
+use gentle_core::remote_machines::{Machine as SavedMachine, SshAddress, THIS_MACHINE};
 use pi_rpc::remote::relay::Activity;
+use pi_rpc::remote::{Connection, SNAPSHOT, Stream, intercom, plain};
 
 use super::super::super::SessionKey;
 use super::super::super::all_sessions::tests::{Served, listed, opened, serve};
 use super::*;
+use crate::features::remote;
 
 /// The agent of the machine `box`'s session, after [`Home::apart`].
 pub(super) const FAR: usize = 3;
@@ -100,6 +103,65 @@ impl Home {
         let mut home = Self::pair(cx);
         let there = vec![listed("far", Activity::Idle, Some("/srv/app"))];
         let served = serve(Vec::new(), there, &mut home.cx);
+        home.opens_far(&served);
+        (home, served)
+    }
+
+    /// [`Self::apart`], with the agents of both machines let write to each
+    /// other: the tailnet calls this one "laptop" and the other "box". The
+    /// last ones are the servers' ends.
+    fn linked(cx: &mut TestAppContext) -> (Self, (Served, [Connection; 2])) {
+        let mut home = Self::pair(cx);
+        let there = vec![listed("far", Activity::Idle, Some("/srv/app"))];
+        let served = serve(Vec::new(), there, &mut home.cx);
+        let machine = served.1.fingerprint.clone();
+        let at = |n: u8| std::net::IpAddr::from([100, 64, 0, n]);
+        let ends = [
+            (THIS_MACHINE, "laptop", 1, 2),
+            (machine.as_str(), "box", 2, 1),
+        ];
+        let servers = ends.map(|(key, name, own, other)| {
+            let (app, server) = std::os::unix::net::UnixStream::pair().unwrap();
+            let end = |end, name: &str| Connection::plain(Stream::Unix(end), name.into()).unwrap();
+            let (app, server) = (end(app, "server"), end(server, "app"));
+            let hello = json!({"type": "hello", "version": 1, "exec": true, "intercom": true});
+            home.cx
+                .update(|_, cx| remote::reconnect(key, Some(app), &hello, cx));
+            let (address, state) = (at(other), intercom::LinkState::On);
+            let state = intercom::State {
+                address: Some(at(own)),
+                name: name.into(),
+                tailnet: Some("tail1.ts.net".into()),
+                links: vec![intercom::Link { address, state }],
+                ..Default::default()
+            };
+            server.send(&state.message()).unwrap();
+            server
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let row = home.cx.update(|_, cx| remote::agents_row(&machine, cx));
+            let on = remote::AgentsRow::Known {
+                link: Link::On,
+                now: true,
+                open: true,
+                work: None,
+                trouble: None,
+                first: true,
+            };
+            if row == Some(on) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{row:?}");
+            std::thread::sleep(Duration::from_millis(5));
+            home.cx.run_until_parked();
+        }
+        home.opens_far(&served);
+        (home, (served, servers))
+    }
+
+    fn opens_far(&mut self, served: &Served) {
+        let home = self;
         let key = SessionKey::Detached {
             machine: served.1.fingerprint.clone(),
             session: "far".into(),
@@ -107,7 +169,23 @@ impl Home {
         let far = opened(&key, &home.workspace, &mut home.cx);
         home.agents.push(far);
         home.attached_to(FAR, "s4", json!([]));
-        (home, served)
+    }
+
+    /// `n`'s agent runs `command`.
+    fn bash(&mut self, n: usize, command: &str) {
+        self.calls(n, "bash", json!({"command": command}));
+        self.redraw();
+    }
+
+    /// The only curve there is goes between the card `card` and the edge of
+    /// the other machine's box, by the room beside the card.
+    #[track_caller]
+    fn joins_the_box(&mut self, card: &'static str) {
+        let (card, far) = (self.bounds(card), self.bounds("command-center-box-1"));
+        let middle = self.bounds("command-center-arrow-0").center();
+        assert!(middle.x > card.right() || middle.x < card.left());
+        assert!(middle.y > card.top() && middle.y < far.top());
+        assert!(!self.shows("command-center-arrow-1"));
     }
 
     /// The end of a message that `n`'s session writes to the machine
@@ -158,6 +236,7 @@ fn a_light_goes_from_one_machine_to_another(cx: &mut TestAppContext) {
     let (mut home, _served) = Home::apart(cx);
     home.works(ONE);
     home.works(FAR);
+    home.target("command-center-target-0");
     home.moving();
     let (one, far) = ("command-center-card-0", "command-center-card-2");
     let ways = [
@@ -182,7 +261,7 @@ fn a_light_goes_from_one_machine_to_another(cx: &mut TestAppContext) {
                 |card: &gpui_kit::Bounds<gpui_kit::Pixels>| card.dilate(px(3.)).contains(&light);
             assert!(near(&one) && !near(&other), "{light:?} {one:?} {other:?}");
             assert!(!home.shows("command-center-light-1"));
-            home.after(400);
+            home.after(680);
             assert!(home.shows("command-center-light-0"));
             assert!(!home.shows("command-center-told-0"));
             home.after(30);
@@ -242,6 +321,179 @@ fn one_end_alone_is_said_in_words(cx: &mut TestAppContext) {
     home.says("← An agent on laptop: Old");
 }
 
+/// A message that only one end told goes between its card and the box of the
+/// other machine, when it is known which one: with its light, its note and its
+/// curve. The other end then says which card it was, and nothing is lit again.
+#[gpui::test]
+fn one_end_alone_goes_to_the_box_of_its_machine(cx: &mut TestAppContext) {
+    let (one, far) = ("command-center-card-0", "command-center-card-2");
+    for sends in [true, false] {
+        let (mut home, _served) = Home::linked(cx);
+        home.works(ONE);
+        home.works(FAR);
+        home.target("command-center-target-0");
+        home.moving();
+        let (id, says, whole) = match sends {
+            true => ("m1", "One to Backend · box: m1", "One to far: m1"),
+            false => ("m2", "An agent on box to One: m2", "far to One: m2"),
+        };
+        match sends {
+            true => home.writes_away(ONE, "box.app", id, Some(id)),
+            false => home.hears_from(ONE, "box.app", id, Some(id)),
+        }
+        let (card, there) = (home.bounds(one), home.bounds("command-center-box-1"));
+        let light = home.bounds("command-center-light-0").center();
+        match sends {
+            true => assert!(card.dilate(px(3.)).contains(&light), "{light:?} {card:?}"),
+            false => assert!(
+                (light.y - there.top()).abs() < px(3.),
+                "{light:?} {there:?}"
+            ),
+        }
+        assert_eq!(home.labels("command-center-arrow"), [says]);
+        home.joins_the_box(one);
+        home.quiet_about(if sends { "→ Backend" } else { "← An agent" });
+        home.after(710);
+        let got = if sends { there } else { card };
+        assert_eq!(home.bounds("command-center-shine-0"), got);
+        assert!(home.shows("command-center-told-0"));
+        assert_eq!(home.latest(), says);
+
+        match sends {
+            true => home.hears_from(FAR, "laptop.app", id, Some(id)),
+            false => home.writes_away(FAR, "laptop.app", id, Some(id)),
+        }
+        assert_eq!(home.labels("command-center-arrow"), [whole]);
+        assert!(!home.shows("command-center-light-0"));
+        assert!(!home.shows("command-center-told-1"));
+        home.after(230);
+        let middle = home.bounds("command-center-arrow-0").center();
+        let far = home.bounds(far);
+        assert!(middle.y > card.top() && middle.y < far.bottom());
+        home.after(5000);
+        assert!(!home.shows("command-center-told-0"));
+        assert_eq!(home.frames(), 0);
+    }
+    let (mut home, _served) = Home::linked(cx);
+    home.works(ONE);
+    home.works(FAR);
+    // One linked by hand has that name alone, and may be any other; and what
+    // the other machine's says of this computer goes to no box.
+    home.writes_away(ONE, "box", "By hand", Some("m3"));
+    home.says("One, working, A, → Backend · box: By hand");
+    home.hears_from(FAR, "laptop.app", "Back", Some("m4"));
+    home.says("← An agent on laptop: Back");
+    home.quiet_map();
+}
+
+/// An `ssh` to a machine of the map goes from the card of the session that
+/// runs it to the box of that machine, and says where it goes and nothing else
+/// of the command. With reduced motion too, and in one column in words.
+#[gpui::test]
+fn an_ssh_goes_to_the_box_of_its_machine(cx: &mut TestAppContext) {
+    let (mut home, _served) = Home::linked(cx);
+    home.works(ONE);
+    home.works(FAR);
+    home.bash(ONE, "cd app && ssh -p 22 -i my-key me@box 'echo TOKEN'");
+    assert!(!home.shows("command-center-arrow-0"), "nothing stays");
+    assert!(home.shows("command-center-told-0"));
+    home.target("command-center-target-0");
+    let says = "One to box: ssh me@box";
+    assert_eq!(home.labels("command-center-arrow"), [says]);
+    assert_eq!(home.latest(), says);
+    home.quiet_about("TOKEN");
+    home.quiet_about("my-key");
+    home.joins_the_box("command-center-card-0");
+    assert!(home.shows("command-center-told-0"));
+    assert!(!home.shows("command-center-light-0"));
+    assert_eq!(home.frames(), 0);
+
+    // Again, by any of its exact names: the same line, one light at a time.
+    home.moving();
+    let names = ["BOX", "box.tail1.ts.net", "100.64.0.2"];
+    for name in names {
+        let args = json!({"command": format!("ssh {name}")});
+        home.calls(ONE, "bash_background", args);
+    }
+    home.redraw();
+    assert!(home.shows("command-center-light-0") && !home.shows("command-center-light-1"));
+    let says = "One to box: ssh 100.64.0.2";
+    assert_eq!(home.labels("command-center-arrow"), [says]);
+    home.after(710);
+    let there = home.bounds("command-center-box-1");
+    assert_eq!(home.bounds("command-center-shine-0"), there);
+    home.after(5000);
+    home.after(5000);
+    assert_eq!(home.frames(), 0);
+
+    home.cx.simulate_resize(size(px(440.), px(2000.)));
+    home.redraw();
+    home.redraw();
+    assert!(!home.shows("command-center-arrow-0"));
+    home.says("One, working, A, → box: ssh 100.64.0.2");
+}
+
+/// An `ssh` to a machine that isn't known exactly, to the user's own computer
+/// or to the one the session is on says nothing, and nor does one of the
+/// history.
+#[gpui::test]
+fn an_ssh_elsewhere_says_nothing(cx: &mut TestAppContext) {
+    let (mut home, _served) = Home::linked(cx);
+    for to in [
+        "bo",
+        "box.example.com",
+        "box2",
+        "100.64.0.3",
+        "laptop",
+        "100.64.0.1",
+        "localhost",
+        "\"box\"",
+    ] {
+        home.bash(ONE, &format!("ssh {to}"));
+        assert!(!home.shows("command-center-latest"), "{to}");
+    }
+    home.bash(FAR, "ssh box");
+    assert!(!home.shows("command-center-latest"), "from there");
+    home.calls(ONE, "read", json!({"command": "ssh box"}));
+    let past = json!([{"role": "assistant", "content": [{"type": "toolCall", "id": "c",
+        "name": "bash", "arguments": {"command": "ssh box"}}]}]);
+    home.redraw();
+    assert!(!home.shows("command-center-latest"), "another tool");
+    home.attached_to(ONE, "s1", past);
+    home.redraw();
+    assert!(!home.shows("command-center-latest"));
+    home.quiet_map();
+}
+
+/// Two machines that a destination names are none: it isn't known which.
+#[gpui::test]
+fn an_ssh_that_two_machines_answer_to_says_nothing(cx: &mut TestAppContext) {
+    let (mut home, _served) = Home::linked(cx);
+    let saved = SavedMachine::over_ssh(&SshAddress::parse("ssh://other@box").unwrap());
+    let (app, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+    let there = vec![listed("other", Activity::Idle, Some("/srv/app"))];
+    home.cx.update(|_, cx| {
+        let end = Connection::plain(Stream::Unix(app), "server".into()).unwrap();
+        remote::serve_machine(saved, end, &plain::hello(), there, cx);
+    });
+    home.redraw();
+    assert!(home.shows("command-center-box-2"), "both have their box");
+    home.bash(ONE, "ssh box");
+    assert!(!home.shows("command-center-latest"));
+    home.bash(ONE, "ssh 100.64.0.2");
+    assert_eq!(home.latest(), "One to box (me@box): ssh 100.64.0.2");
+}
+
+/// A machine with no session has no box to go to.
+#[gpui::test]
+fn an_ssh_to_a_machine_with_no_box_says_nothing(cx: &mut TestAppContext) {
+    let mut home = Home::pair(cx);
+    let _served = serve(Vec::new(), Vec::new(), &mut home.cx);
+    home.bash(ONE, "ssh me@box");
+    assert!(!home.shows("command-center-latest"));
+    home.quiet_map();
+}
+
 /// S35: what an agent reads later didn't arrive then, and what a conversation
 /// brings when it is loaded or attached again is over.
 #[gpui::test]
@@ -298,12 +550,12 @@ fn a_light_goes_with_what_a_session_tells_its_subagent(cx: &mut TestAppContext) 
         "{from:?} {card:?}"
     );
     assert!(home.frames() > 0);
-    home.after(300);
+    home.after(500);
     let there = home.bounds("command-center-light-0").center();
     let agent = home.bounds("command-center-agent-2-0");
     assert!(there.y > from.y && there.y <= agent.center().y + px(1.));
     assert!(!home.shows("command-center-told-0"));
-    home.after(130);
+    home.after(210);
     assert!(!home.shows("command-center-light-0"));
     let shines = home.bounds("command-center-shine-0");
     assert_eq!(shines, home.bounds("command-center-agent-2-0"));
@@ -400,8 +652,8 @@ fn history_lights_nothing(cx: &mut TestAppContext) {
     assert!(!home.shows("command-center-told-0"));
 }
 
-/// S25: an arrow joins the cards of two sessions that wrote to each other, and
-/// says what. In one column their cards say it.
+/// S25: a curve joins the cards of two sessions that wrote to each other while
+/// one of them is chosen, and says what. In one column their cards say it.
 #[gpui::test]
 fn an_arrow_joins_two_sessions_that_wrote(cx: &mut TestAppContext) {
     let mut home = Home::pair(cx);
@@ -417,6 +669,10 @@ fn an_arrow_joins_two_sessions_that_wrote(cx: &mut TestAppContext) {
         about,
     );
     home.redraw();
+    assert!(!home.shows("command-center-arrow-0"), "nothing stays");
+    home.target("command-center-target-2");
+    assert!(!home.shows("command-center-arrow-0"), "it isn't Three's");
+    home.target("command-center-target-0");
     let (one, two) = (
         home.bounds("command-center-card-0"),
         home.bounds("command-center-card-1"),
@@ -429,7 +685,7 @@ fn an_arrow_joins_two_sessions_that_wrote(cx: &mut TestAppContext) {
         ["One to Two: The memory code is yours"]
     );
     assert!(home.bounds("command-center-told-0").bottom() <= two.top());
-    home.after(3000);
+    home.after(3300);
     assert!(!home.shows("command-center-told-0"), "it was one message");
     assert!(home.shows("command-center-arrow-0"), "it stays");
     // A new session gets its name later.
@@ -493,7 +749,7 @@ fn a_note_comes_in_and_goes_out(cx: &mut TestAppContext) {
     home.moving();
     let note = "command-center-told-0";
     home.writes("Take the memory code", "s2", "m");
-    home.after(430);
+    home.after(710);
     let (card, comes) = (home.bounds("command-center-card-1"), home.bounds(note));
     assert!(comes.bottom() <= card.top());
     home.after(60);
@@ -520,7 +776,7 @@ fn a_note_comes_in_and_goes_out(cx: &mut TestAppContext) {
 /// neither goes nor comes again, even when its time was over on the way.
 #[gpui::test]
 fn a_note_that_is_replaced_does_not_blink(cx: &mut TestAppContext) {
-    for wait in [700, 2500] {
+    for wait in [980, 2500] {
         let mut home = Home::pair(cx);
         home.works(ONE);
         home.works(TWO);
@@ -536,7 +792,7 @@ fn a_note_that_is_replaced_does_not_blink(cx: &mut TestAppContext) {
         }
         home.after(1900);
         assert!(home.shows("command-center-told-0"), "{wait}: to be read");
-        home.after(400);
+        home.after(600);
         assert!(!home.shows("command-center-told-0"), "{wait}");
         assert_eq!(home.frames(), 0);
     }
@@ -574,6 +830,8 @@ fn what_a_message_brings_does_not_jump(cx: &mut TestAppContext) {
             assert!(before[0] < going[0] && going[0] < after[0]);
             assert!(before[1] > going[1] && going[1] > after[1]);
         }
+        home.target("command-center-target-0");
+        home.after(5000);
         let gone = "command-center-arrow-gone";
         assert!(!home.shows(gone));
         let about = json!({"messageId": "m2", "senderSessionId": "s2",

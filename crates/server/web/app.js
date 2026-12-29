@@ -4649,7 +4649,10 @@ export function conversation(machineId, sessionId) {
     h('main', {},
       tx, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
   );
-  tx.append(h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading the conversation…'));
+  // At the transcript's end while its conversation is on its way: the first
+  // one, or the one `/resume` chose.
+  const loading = h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading the conversation…');
+  tx.append(loading);
   // Where the reader left the transcript: at its end (c.stick) or `gap` px
   // above it, measured while it was `height` px tall and `width` px wide.
   // That px distance holds while only the box's height changes (the
@@ -4997,6 +5000,8 @@ export function conversation(machineId, sessionId) {
     c.dirty.clear();
     c.older = [];
     if (c.replaced === 'loaded') c.replaced = null;
+    if (!c.replaced) loading.remove();
+    else if (tx.children[tx.children.length - 1] !== loading) tx.insertBefore(loading, null);
     groupTools();
     drawChrome();
     nearTop();
@@ -5404,11 +5409,14 @@ export function conversation(machineId, sessionId) {
     // Only a fresh snapshot shows the conversation the session has now, and
     // nothing is sent to it before it is drawn.
     const replaced = () => {
+      if (c.ended) return; // its stream is closed: no snapshot will come
       c.replaced = 'waiting';
+      c.stick = true;
+      schedule();
       live.reopen();
     };
 
-    async function choose(entry) {
+    async function choose(entry, button) {
       if (c.switching) return;
       problem.textContent = '';
       if (!entry.current) {
@@ -5417,6 +5425,9 @@ export function conversation(machineId, sessionId) {
           return;
         }
         c.switching = true;
+        const spin = icon('spin', 'spin');
+        button.append(spin);
+        button.setAttribute('aria-busy', 'true');
         drawChrome();
         try {
           const result = await ask('switch_session', { scope: 'project', id: entry.id });
@@ -5441,6 +5452,8 @@ export function conversation(machineId, sessionId) {
           return;
         } finally {
           c.switching = false;
+          spin.remove();
+          button.removeAttribute('aria-busy');
           drawChrome();
         }
       }
@@ -5451,7 +5464,7 @@ export function conversation(machineId, sessionId) {
 
     const row = (entry) => h('li', {}, h('button', {
       class: `opt compact${entry.current ? ' on' : ''}`, type: 'button', 'aria-current': entry.current ? 'true' : null,
-      onclick: () => choose(entry),
+      onclick: (e) => choose(entry, e.currentTarget),
     }, h('span', { class: 'ol' }, h('b', {}, entry.name || entry.firstMessage),
       h('span', { class: 'd' }, [entry.current ? ui('resume_current') : '', ago(entry.modified),
         entry.messageCount != null ? ui('resume_messages', { n: entry.messageCount }) : ''].filter(Boolean).join(' · '))),
@@ -5995,6 +6008,7 @@ export function conversation(machineId, sessionId) {
     showBanner();
     if (c.loaded) {
       c.ended = true;
+      schedule();
     } else {
       c.gone = true;
       tx.replaceChildren(h('div', { class: 'empty' },
