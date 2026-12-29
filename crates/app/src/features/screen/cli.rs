@@ -203,42 +203,45 @@ fn with_elements(mut answer: Value, w: &Window) -> Result<Value, Value> {
     Ok(answer)
 }
 
-/// How long a new window gets to fill with elements: VS Code takes about 3 s.
+/// After this long a new window's elements are answered as they are: VS Code
+/// takes about 3 s to have them.
 const FILL: Duration = Duration::from_secs(4);
 
 /// `launch`'s answer: the new window `w`, and its elements once it has some
 /// and their count holds. The app did start: what fails here says so beside
-/// the window.
-fn opened(launched: &Launched, pid: u32, mut w: Window) -> Value {
+/// the window. `None` when the window went away meanwhile (a splash).
+fn opened(launched: &Launched, pid: u32, mut w: Window) -> Option<Value> {
     let answer = |w: &Window| json!({ "pid": pid, "window": describe(w, launched) });
     if !cfg!(target_os = "macos") {
-        return answer(&w);
+        return Some(answer(&w));
     }
-    let read = native::input_ready()
-        .map_err(|e| error("permission", e))
-        .and_then(|()| {
-            let until = Instant::now() + FILL;
-            let mut last = None;
-            loop {
-                // It may move while it opens, and a splash goes away.
-                w = find(w.id)?.ok_or_else(not_found)?;
-                let count = elements::read(&w)
-                    .map(|reading| list(&reading.nodes).0)
-                    .ok()
-                    .filter(|listed| !is_bare(listed))
-                    .map(|listed| listed.len());
-                if (count.is_some() && count == last) || Instant::now() >= until {
-                    return with_elements(answer(&w), &w);
-                }
-                last = count;
-                std::thread::sleep(Duration::from_millis(200));
-            }
-        });
-    read.unwrap_or_else(|e| {
-        let mut answer = answer(&w);
+    let unread = |w: &Window, e: Value| {
+        let mut answer = answer(w);
         answer["elements_error"] = e["error"].clone();
         answer
-    })
+    };
+    if let Err(e) = native::input_ready() {
+        return Some(unread(&w, error("permission", e)));
+    }
+    let until = Instant::now() + FILL;
+    let mut last = None;
+    loop {
+        // It may move while it opens.
+        match find(w.id) {
+            Ok(now) => w = now?,
+            Err(e) => return Some(unread(&w, e)),
+        }
+        let count = elements::read(&w)
+            .map(|reading| list(&reading.nodes).0)
+            .ok()
+            .filter(|listed| !is_bare(listed))
+            .map(|listed| listed.len());
+        if (count.is_some() && count == last) || Instant::now() >= until {
+            return Some(with_elements(answer(&w), &w).unwrap_or_else(|e| unread(&w, e)));
+        }
+        last = count;
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 /// `answer` with what changed in window `id` since its last answer, when
@@ -573,7 +576,9 @@ fn launch(
                 launched.pids.push(pid);
                 launched.save();
             }
-            return Ok(ok(opened(launched, pid, w)));
+            if let Some(answer) = opened(launched, pid, w) {
+                return Ok(ok(answer));
+            }
         }
     }
     Err(error(
