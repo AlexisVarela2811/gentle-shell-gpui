@@ -15,9 +15,10 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
 
+use super::library::Audible;
 use super::{MusicState, cache_dir, state_of};
 
-/// More than any answer: a state is about 1 KB.
+/// More than any answer: a state is a few KB, its genre's grooves included.
 pub const MAX_ANSWER: usize = 64 * 1024;
 /// Python takes no longer handshake message either.
 const MAX_HANDSHAKE: usize = 256;
@@ -111,6 +112,7 @@ pub fn request(action: &str, value: Option<&str>) -> Option<Vec<u8>> {
             let percent: u32 = value?.parse().ok()?;
             json!({"cmd": "set_volume", "volume": f64::from(percent) / 100.})
         }
+        "groove" => json!({"cmd": "set_groove", "groove": value?}),
         _ => return None,
     };
     Some(request.to_string().into_bytes())
@@ -131,17 +133,21 @@ pub fn parse_answer(answer: &[u8]) -> Result<Option<MusicState>, String> {
 }
 
 /// The CLI's snapshot of a raw state: the rendered style (what the controls
-/// act on) and a whole percent, rounded as Python does.
+/// act on) and a whole percent, rounded as Python does; plus the piece you
+/// hear, which the CLI leaves out.
 fn snapshot(state: &Value) -> Option<MusicState> {
     let style = &state["style"];
     let percent = (state["volume"].as_f64()? * 100.).round_ties_even();
-    Some(state_of(&json!({
-        "playing": state["playing"].as_bool()?,
-        "volume": percent,
-        "name": style["name"].as_str()?,
-        "genre": style["genre"].as_str()?,
-        "mood": style["mood"].as_str()?,
-    })))
+    Some(MusicState {
+        audible: Audible::of(&state["now"]),
+        ..state_of(&json!({
+            "playing": state["playing"].as_bool()?,
+            "volume": percent,
+            "name": style["name"].as_str()?,
+            "genre": style["genre"].as_str()?,
+            "mood": style["mood"].as_str()?,
+        }))
+    })
 }
 
 #[cfg(test)]
@@ -279,6 +285,11 @@ mod tests {
             sent("volume", Some("60")),
             Some(json!({"cmd": "set_volume", "volume": 0.6}))
         );
+        assert_eq!(
+            sent("groove", Some("bossa")),
+            Some(json!({"cmd": "set_groove", "groove": "bossa"}))
+        );
+        assert_eq!(sent("groove", None), None);
         assert_eq!(sent("start", None), None);
         assert_eq!(sent("mood", Some("rain")), None);
     }
@@ -298,6 +309,21 @@ mod tests {
         let state = parse_answer(answer).unwrap();
         assert!(state.is_some());
         assert_eq!(state, super::super::parse_ctl(&ctl).unwrap());
+    }
+
+    #[test]
+    fn a_state_brings_the_piece_you_hear() {
+        // The audible one, not the one being rendered.
+        let answer = br#"{"ok": true, "state": {"playing": true, "volume": 0.5,
+            "now": {"style": {"name": "Heard", "genre": "lofi", "mood": ""}, "seed": 7,
+                "engine": "0.2.0", "playlist": null, "groove": "bossa",
+                "grooves": [{"name": "bossa", "description": "rim clave"}]},
+            "style": {"name": "Next", "genre": "jazz", "mood": ""}}}"#;
+        let state = parse_answer(answer).unwrap().unwrap();
+        assert_eq!(state.name, "Next");
+        let heard = state.audible.unwrap();
+        assert_eq!(heard.name, "Heard");
+        assert_eq!(heard.grooves.current.as_deref(), Some("bossa"));
     }
 
     #[test]
