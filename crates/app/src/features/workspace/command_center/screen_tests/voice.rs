@@ -107,6 +107,27 @@ fn dictating_writes_the_message(cx: &mut TestAppContext) {
     assert_eq!((home.tabs(), home.started.get()), (3, 0));
 }
 
+/// What the user corrects stays while it goes on, and what was recognized
+/// stays when its whole text never comes.
+#[gpui::test]
+fn a_correction_and_a_failure_lose_nothing(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.offers_voice(ONE, true);
+    home.types("note:");
+    home.records(ONE, 3);
+    home.partial(ONE, 4, "hello");
+    home.keys("backspace");
+    home.types("a");
+    home.partial(ONE, 5, "hello world");
+    assert_eq!(home.message(), "note: hella world");
+    home.click("voice-button");
+    home.takes_voice(ONE, "voice_stop");
+    let mut failed = status(true, false, false);
+    failed["error"] = json!("decode_failed");
+    home.voice_tells(ONE, told(6, failed));
+    assert_eq!(home.message(), "note: hella world");
+}
+
 /// The shortcut does the same as the button.
 #[gpui::test]
 fn the_shortcut_dictates(cx: &mut TestAppContext) {

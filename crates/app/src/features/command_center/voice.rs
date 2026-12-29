@@ -301,7 +301,11 @@ impl CommandCenter {
                 Some(heard) => voice.text.confirm(&input, heard.text.clone(), window, cx),
                 None => {
                     sends = None;
-                    voice.text.remove(&input, window, cx);
+                    if told.keeps {
+                        voice.text.detach();
+                    } else {
+                        voice.text.remove(&input, window, cx);
+                    }
                 }
             }
         }
