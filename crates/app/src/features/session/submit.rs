@@ -400,7 +400,7 @@ impl SessionView {
         };
         if let Some(agent) = self.agent {
             let why = language::text(cx, "session.agent.no_shell")
-                .replace("{agent}", crate::features::remote::agent_name(agent));
+                .replace("{agent}", &language::provider_name(cx, agent.provider()));
             if let Some(message) = self.from_outside.take() {
                 let refused = Some(super::command_center::Refused::Unfit(why));
                 cx.emit(SessionEvent::Settled { message, refused });
@@ -519,7 +519,7 @@ impl SessionView {
         };
         let says = language::text(cx, "session.agent.no_command")
             .replace("{command}", &format!("/{name}"))
-            .replace("{agent}", crate::features::remote::agent_name(agent));
+            .replace("{agent}", &language::provider_name(cx, agent.provider()));
         self.note(says, cx);
         true
     }

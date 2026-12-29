@@ -362,27 +362,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The same with an agent tab that runs `agent`.
-    pub(super) fn open_workspace_tab_running(
-        &mut self,
-        index: usize,
-        agent: Agent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(space) = self.spaces.get_mut(index) else {
-            return;
-        };
-        space.sidebar_expanded = true;
-        let root = space.root.clone();
-        if index != self.current {
-            self.switch_workspace(index, window, cx);
-        }
-        self.open_tab_running(Some(agent), root, None, window, cx);
-        self.schedule_save(cx);
-        cx.notify();
-    }
-
     /// Point the shown workspace at another folder: the sidebar re-roots on
     /// [`WorkspaceEvent::RootChanged`] and new tabs open there. Open tabs
     /// keep their own folders.

@@ -14,7 +14,6 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::features::remote::{agent_name, agent_of_file};
 use crate::shared::ui::ScrollArea as _;
 use crate::shared::{language, ui};
 
@@ -65,8 +64,6 @@ impl SessionsView {
                     subtitle.push(first_message_line(first));
                 }
                 let mut meta = Vec::new();
-                let agent = session.agent.as_deref().and_then(agent_of_file);
-                meta.extend(agent.map(|agent| agent_name(agent).to_string()));
                 if let Some(model) = &session.model {
                     meta.push(model.clone());
                 }

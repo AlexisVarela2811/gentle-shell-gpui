@@ -67,14 +67,14 @@ pub(crate) use machines::{CloseOutcome, after_close, ask_session, listed_session
 pub use machines::{
     Machine, NOT_CONNECTED, State as MachineState, add as add_machine, asleep, browse,
     close as close_session, engram_folder, engram_machines, files_folder, follow, is_server,
-    make_host, offers_close_undo, offers_engram, offers_exec, offers_files, open_session,
-    opening as opening_session, other_agents, out_of_reach, remove as remove_machine,
+    make_host, next_model, offers_close_undo, offers_engram, offers_exec, offers_files,
+    open_session, opening as opening_session, out_of_reach, remove as remove_machine,
     rename as rename_machine, serves, session_agent, session_cwd, session_folder, start_here,
     start_there, terminal_folder, this_machine,
 };
 pub(crate) use machines::{WAKE_WAIT, attach_deferred, attaches_when_asked};
 #[cfg(test)]
-pub(crate) use machines::{reconnect, serve_machine, set_other_agents};
+pub(crate) use machines::{hear, reconnect, serve_machine};
 #[cfg(all(test, unix))]
 pub(crate) use machines::{run_over, serve_this_machine, set_machine_state, set_this_machine};
 pub use runner::Runner;
@@ -84,30 +84,10 @@ pub(crate) use terminals::{
     RelayTerminal, StartTerminal, TerminalInfo, TerminalRecord, start_terminal,
 };
 
-/// What a person calls `agent`, the same in every language.
-pub fn agent_name(agent: Agent) -> &'static str {
-    match agent {
-        Agent::Claude => "Claude",
-        Agent::Antigravity => "Antigravity",
-    }
-}
-
 /// The agent a saved conversation is `kind`'s, as its header says it: the
 /// word it is started with (`agent-rpc`), not the relay's.
 pub fn agent_of_file(kind: &str) -> Option<Agent> {
     Agent::ALL.into_iter().find(|agent| agent.program() == kind)
-}
-
-/// The agents a new tab in this computer's folder `cwd` can run besides
-/// Gentle Shell. They run on this computer, so a folder whose agents run in a
-/// WSL distro or a container has none.
-pub fn agents_here(cwd: &std::path::Path, cx: &App) -> Vec<Agent> {
-    match crate::features::backend::for_tab(cwd) {
-        gentle_core::backend::Backend::Local => {
-            other_agents(gentle_core::remote_machines::THIS_MACHINE, cx)
-        }
-        _ => Vec::new(),
-    }
 }
 
 /// One of a machine's sessions, as a tab follows it.

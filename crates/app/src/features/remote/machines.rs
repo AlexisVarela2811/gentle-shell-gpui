@@ -49,7 +49,7 @@ use pi_rpc::remote::relay::{
 use pi_rpc::remote::{Connection, Execs, Identity, PairingLink, RemoteSession, plain};
 use serde_json::{Value, json};
 
-use super::{Remote, Runner, SessionRef, TerminalInfo, agent_name};
+use super::{Remote, Runner, SessionRef, TerminalInfo};
 use crate::shared::language;
 
 /// The machine list, in the host's directory.
@@ -175,11 +175,9 @@ pub struct Machine {
     /// for the machine's owner, with its own helper and `auth.json`: its
     /// tabs' Sign in acts there ([`login_target`]).
     login: bool,
-    /// The agents it runs sessions on besides Gentle Shell, as its server
-    /// answered on this connection; none from a server that can't.
-    other_agents: Vec<Agent>,
-    /// Its server said in its `hello` that it runs them.
-    runs_other_agents: bool,
+    /// The model each of its sessions goes on with once its work ends, as
+    /// `provider/model` (`nextModel` in its list).
+    next_models: HashMap<String, String>,
     /// Runs programs there through its connection, off the UI thread.
     runner: Runner,
     /// When its connection was lost (Unix ms), while it is; `None` while
@@ -912,8 +910,7 @@ impl Machine {
             engram: false,
             files: false,
             login: false,
-            other_agents: Vec::new(),
-            runs_other_agents: false,
+            next_models: HashMap::new(),
             runner,
             last_seen: None,
             listed: false,
@@ -2274,11 +2271,6 @@ fn attached(
     machine.engram = plain::runs_engram(hello);
     machine.files = plain::runs_files(hello);
     machine.login = plain::runs_login(hello);
-    machine.other_agents.clear();
-    machine.runs_other_agents = wire::supports_agents(hello);
-    if machine.runs_other_agents {
-        let _ = connection.send(&wire::agents(AGENTS_ID));
-    }
     machine
         .runner
         .connect(Some((connection.clone(), execs.clone())));
@@ -2456,12 +2448,8 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
         }
     }
     match message["type"].as_str() {
-        Some("agents") => {
-            machine.other_agents = wire::parse_agents(message).unwrap_or_default();
-            cx.refresh_windows();
-            return;
-        }
         Some("sessions") => {
+            machine.next_models = next_models(message);
             machine.list(pi_rpc::remote::relay::parse_sessions(message));
             cx.refresh_windows();
             return;
@@ -2981,26 +2969,10 @@ pub(crate) fn retry_first_host(cx: &mut App) {
     }
 }
 
-/// The `agents` request's id: only one is ever waiting on a connection.
-const AGENTS_ID: &str = "agents";
-
-/// The agents besides Gentle Shell that a session on the machine whose key is
-/// `fingerprint` can run, while it is connected.
-pub fn other_agents(fingerprint: &str, cx: &App) -> Vec<Agent> {
-    cx.try_global::<Remote>()
-        .and_then(|remote| {
-            let mut machines = remote.machines.list.iter();
-            machines.find(|machine| machine.saved.fingerprint == fingerprint)
-        })
-        .filter(|machine| machine.state == State::Connected)
-        .map(|machine| machine.other_agents.clone())
-        .unwrap_or_default()
-}
-
-/// The machine whose key is `fingerprint` answered that it runs `agents`.
+/// Take `message` as the machine whose key is `fingerprint` sends it.
 #[cfg(test)]
-pub(crate) fn set_other_agents(fingerprint: &str, agents: &[Agent], cx: &mut App) {
-    route(fingerprint, &wire::agents_answer(AGENTS_ID, agents), cx);
+pub(crate) fn hear(fingerprint: &str, message: &Value, cx: &mut App) {
+    route(fingerprint, message, cx);
 }
 
 /// The agent the machine whose key is `fingerprint` lists `session` with:
@@ -3013,18 +2985,30 @@ pub fn session_agent(fingerprint: &str, session: &str, cx: &App) -> Option<Optio
     Some(listed.agent)
 }
 
+/// The model each session in `message`, a list, goes on with.
+fn next_models(message: &Value) -> HashMap<String, String> {
+    let sessions = message["sessions"].as_array().into_iter().flatten();
+    let next = sessions.filter_map(|listed| {
+        let next = listed["nextModel"].as_str()?;
+        Some((listed["id"].as_str()?.to_string(), next.to_string()))
+    });
+    next.collect()
+}
+
+/// The model `session` of the machine whose key is `fingerprint` goes on with
+/// once its work ends, as `provider/model`.
+pub fn next_model<'a>(fingerprint: &str, session: &str, cx: &'a App) -> Option<&'a str> {
+    let mut machines = cx.try_global::<Remote>()?.machines.list.iter();
+    let machine = machines.find(|machine| machine.saved.fingerprint == fingerprint)?;
+    machine.next_models.get(session).map(String::as_str)
+}
+
 /// Start a session in `folder` on the machine whose key is `fingerprint`
 /// (one running `gentle-shell-server`); it opens as a tab once started.
 /// Why not, when it can't be asked. `folder` is sent as given: spaces are
 /// part of a picked folder's name (a blank one is refused).
-/// `agent` is the one it runs, Gentle Shell without one.
-pub fn open_session(
-    fingerprint: &str,
-    folder: &str,
-    agent: Option<Agent>,
-    cx: &mut App,
-) -> Result<(), String> {
-    if let Some((id, machine)) = ask_open(fingerprint, folder, agent, cx)? {
+pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(), String> {
+    if let Some((id, machine)) = ask_open(fingerprint, folder, cx)? {
         machine.opening = Some(id);
         machine.open_error = None;
         cx.refresh_windows();
@@ -3037,10 +3021,9 @@ pub fn open_session(
 pub fn start_there(
     fingerprint: &str,
     folder: &str,
-    agent: Option<Agent>,
     cx: &mut App,
 ) -> Result<async_channel::Receiver<Result<String, String>>, String> {
-    let (id, machine) = ask_open(fingerprint, folder, agent, cx)?.ok_or(GONE)?;
+    let (id, machine) = ask_open(fingerprint, folder, cx)?.ok_or(GONE)?;
     let (answer, answered) = async_channel::bounded(1);
     machine.starting.insert(id, answer);
     Ok(answered)
@@ -3051,7 +3034,6 @@ pub fn start_there(
 fn ask_open<'a>(
     fingerprint: &str,
     folder: &str,
-    agent: Option<Agent>,
     cx: &'a mut App,
 ) -> Result<Option<(String, &'a mut Machine)>, String> {
     if folder.trim().is_empty() {
@@ -3069,23 +3051,9 @@ fn ask_open<'a>(
         .find(|machine| machine.saved.fingerprint == fingerprint)
         .ok_or(GONE)?;
     let connection = machine.connection.as_ref().ok_or(NOT_CONNECTED)?;
-    let open = running(wire::open(&id, folder), agent, machine)?;
+    let open = wire::open(&id, folder);
     connection.send(&open).map_err(|err| format!("{err:#}"))?;
     Ok(Some((id, machine)))
-}
-
-/// `message`, an `open` or a `restart` for `machine`, asking for `agent`.
-/// Refused where it isn't known to run: a server from before other agents
-/// would start Gentle Shell instead.
-fn running(message: Value, agent: Option<Agent>, machine: &Machine) -> Result<Value, String> {
-    match agent {
-        None => Ok(message),
-        Some(agent) if machine.runs_other_agents => Ok(wire::with_agent(message, agent)),
-        Some(agent) => Err(format!(
-            "its gentle-shell-server is too old to run {}: update it there",
-            agent_name(agent)
-        )),
-    }
 }
 
 /// Whether the machine whose key is `fingerprint` last listed session
@@ -3530,8 +3498,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         engram: false,
         files: false,
         login: false,
-        other_agents: Vec::new(),
-        runs_other_agents: false,
+        next_models: HashMap::new(),
         runner,
         last_seen: None,
         listed: false,
@@ -3765,7 +3732,6 @@ pub(crate) fn serve_machine(
     machine.engram = plain::runs_engram(hello);
     machine.files = plain::runs_files(hello);
     machine.login = plain::runs_login(hello);
-    machine.runs_other_agents = wire::supports_agents(hello);
     machine.list(sessions);
     cx.global_mut::<Remote>().machines.list.push(machine);
 }
@@ -3816,7 +3782,6 @@ pub fn start_here(
     cwd: &str,
     launch: &pi_rpc::remote::relay::Launch,
     resume: Option<&str>,
-    agent: Option<Agent>,
     cx: &mut App,
 ) -> Result<async_channel::Receiver<Result<String, String>>, String> {
     if !cx.has_global::<Remote>() {
@@ -3846,13 +3811,12 @@ pub fn start_here(
         }
         Some(session) => {
             let restart = wire::restart(session, cwd, Some(launch), resume);
-            let restart = running(restart, agent, machine)?;
             // Its error, if any, reaches the tab following it.
             let _ = answer.try_send(Ok(session.to_string()));
             connection.send(&restart)
         }
         None => {
-            let open = running(wire::open_with(&id, cwd, launch, resume), agent, machine)?;
+            let open = wire::open_with(&id, cwd, launch, resume);
             machine.starting.insert(id.clone(), answer);
             connection.send(&open)
         }

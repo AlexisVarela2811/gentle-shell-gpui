@@ -65,20 +65,6 @@ impl Workspace {
         self.open_tab(PaneKind::Agent, cwd, None, None, window, cx);
     }
 
-    /// A new tab on `agent`, where a new agent tab would open.
-    pub(super) fn new_tab_running(
-        &mut self,
-        agent: Agent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.ask_for_workspace(window, cx) {
-            return;
-        }
-        let cwd = self.active_cwd(cx);
-        self.open_tab_running(Some(agent), cwd, None, window, cx);
-    }
-
     pub(super) fn on_new_terminal_tab(
         &mut self,
         _: &NewTerminalTab,

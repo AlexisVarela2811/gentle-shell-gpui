@@ -62,10 +62,6 @@ impl SessionView {
     /// `None` while Gentle Shell can't tell the session's profile, or there
     /// are none.
     pub(crate) fn profile_words(&self, cx: &App) -> Option<ProfileWords> {
-        // Another agent has none.
-        if self.agent.is_some() {
-            return None;
-        }
         let (name, tip, inherited) = match self.desktop.routed_profile()? {
             RoutedProfile::Chosen(name) => (
                 name.to_string(),

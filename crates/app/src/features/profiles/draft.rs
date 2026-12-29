@@ -1,62 +1,54 @@
 //! Draft edits to the shown profile's routes (`RoutingTablePanel`
 //! `setModel` / `setThinking` / `toggleTier`): nothing is written until Save.
 
-use std::rc::Rc;
-
-use gentle_core::profiles::{
-    self, Job, ORCHESTRATOR, is_of_run_agent, normalize_model_id, parse_model_ref,
-};
+use gentle_core::profiles::{self, Job, is_of_run_agent, normalize_model_id, parse_model_ref};
 use gpui_kit::*;
 
-use super::{ModelChoice, ProfilesView, Tone, supported_levels};
+use super::{ProfilesView, Tone, supported_levels};
 use crate::shared::language;
 
 impl ProfilesView {
-    /// Offer `known` too: the models of the Claude and Antigravity tabs.
-    pub(crate) fn know_models(&mut self, known: Vec<ModelChoice>) {
-        let models = Rc::make_mut(&mut self.models);
-        for model in known {
-            if models
-                .iter()
-                .all(|other| other.route_id() != model.route_id())
-            {
-                models.push(model);
-            }
-        }
-    }
-
-    /// Whether `run_agent` can run what row `key` sets: the orchestrator is
-    /// the tab's own agent, and Gentle Shell runs its reviews itself.
-    fn run_agent_runs(&self, key: &str) -> bool {
+    /// Whether `agent` is one of the reviews, which Gentle Shell runs itself:
+    /// never with the user's own Claude or Antigravity.
+    fn is_review(&self, agent: &str) -> bool {
         let jobs = self.jobs();
         let reviews = jobs.iter().find(|(job, _)| *job == Job::Review);
-        self.target_keys(key).iter().all(|key| {
-            key != ORCHESTRATOR && !reviews.is_some_and(|(_, agents)| agents.contains(key))
-        })
+        reviews.is_some_and(|(_, agents)| agents.iter().any(|name| name == agent))
     }
 
-    fn has_run_agent(&self, cx: &App) -> Option<bool> {
-        self.session.as_ref()?.read(cx).has_run_agent()
+    /// Whether row `key` is only of reviews.
+    pub(super) fn only_reviews(&self, key: &str) -> bool {
+        self.target_keys(key).iter().all(|key| self.is_review(key))
     }
 
-    /// Whether row `key` is offered the providers of `run_agent`.
-    pub(super) fn offers_run_agent(&self, key: &str, cx: &App) -> bool {
-        self.has_run_agent(cx) == Some(true) && self.run_agent_runs(key)
+    /// Whether the tab's session, which says its models, has none of
+    /// `model`'s provider.
+    fn is_not_here(&self, model: &str) -> bool {
+        let provider = |id: &str| id.split_once('/').map(|(provider, _)| provider.to_string());
+        let of = provider(model);
+        self.session.is_some()
+            && !self.models.is_empty()
+            && !self.models.iter().any(|m| Some(&m.provider) == of.as_ref())
     }
 
     pub(super) fn set_model(&mut self, key: &str, model: Option<String>, cx: &mut Context<Self>) {
-        let keys = self.target_keys(key);
+        let mut keys = self.target_keys(key);
         let mut trouble = None;
-        if model.as_deref().is_some_and(is_of_run_agent) {
-            if keys.iter().any(|key| key == ORCHESTRATOR) {
-                self.say(language::text(cx, "profiles.say.own_agent"), Tone::Bad);
+        if let Some(model) = model.as_deref().filter(|model| is_of_run_agent(model)) {
+            let all = keys.len();
+            keys.retain(|key| !self.is_review(key));
+            if keys.is_empty() {
+                self.say(
+                    language::text(cx, "profiles.say.reviews_refused"),
+                    Tone::Bad,
+                );
                 cx.notify();
                 return;
             }
-            trouble = if !self.run_agent_runs(key) {
-                Some("profiles.say.reviews_note")
-            } else if self.has_run_agent(cx) == Some(false) {
-                Some("profiles.say.no_run_agent_note")
+            trouble = if self.is_not_here(model) {
+                Some("profiles.say.not_here_note")
+            } else if keys.len() < all {
+                Some("profiles.say.reviews_keep_note")
             } else {
                 None
             };
@@ -166,24 +158,6 @@ impl ProfilesView {
             s.focus(window, cx);
         });
         cx.notify();
-    }
-
-    /// [`Self::open_custom`] for a model of `provider`, whose id is left to
-    /// write.
-    pub(super) fn open_custom_of(
-        &mut self,
-        key: &str,
-        provider: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_custom(key, window, cx);
-        self.custom_input.update(cx, |input, cx| {
-            let start = format!("{provider}/");
-            if !input.value().starts_with(&start) {
-                input.set_value(start, window, cx);
-            }
-        });
     }
 
     pub(super) fn submit_custom(&mut self, window: &mut Window, cx: &mut Context<Self>) {

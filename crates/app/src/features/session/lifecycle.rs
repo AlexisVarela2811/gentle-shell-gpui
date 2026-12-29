@@ -791,9 +791,7 @@ impl SessionView {
         resume: Option<&str>,
         cx: &mut App,
     ) -> Result<async_channel::Receiver<Result<String, String>>, String> {
-        let agent = self.agent;
-        let asked =
-            crate::features::remote::start_here(served, attach, folder, launch, resume, agent, cx);
+        let asked = crate::features::remote::start_here(served, attach, folder, launch, resume, cx);
         self.backend.opening = asked.is_ok();
         asked
     }

@@ -189,6 +189,8 @@ impl SessionView {
                 }
                 self.refresh_stats(cx);
             }
+            // Its server found out more of them.
+            Some("available_models_changed") => self.refresh_models(cx),
             Some(pi_rpc::remote::SNAPSHOT) => self.apply_snapshot(event, cx),
             // As a snapshot does for the agent behind it, but what the tab
             // shows stays. It marks the tab `live`: a question that follows

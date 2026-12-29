@@ -24,17 +24,21 @@ impl SessionView {
         cx.notify();
     }
 
+    /// The mode this session ends up in. On a Shell that only takes one by
+    /// restarting, the saved default; else its own.
+    pub(in crate::features::session) fn mode_to_be(&self) -> Option<PermissionMode> {
+        self.default_mode
+            .filter(|_| self.agent.is_none() && self.permission.confirmed().mode.is_none())
+            .or(self.mode)
+    }
+
     pub(super) fn render_mode_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // The chip is this session's mode. Picking one switches it now over
         // Desktop RPC; on a Shell without it the backend restarts on the same
         // conversation, mid-turn once the turn ends, and the chip shows both
         // until then.
         let current = self.mode;
-        // The saved default is Gentle Shell's.
-        let default = self
-            .default_mode
-            .filter(|_| self.agent.is_none())
-            .or(current);
+        let default = self.mode_to_be();
         let pending = default.filter(|d| current.is_some_and(|c| c != *d));
         let (icon, color) = mode_style(current);
         let weak = cx.entity().downgrade();

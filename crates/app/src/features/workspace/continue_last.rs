@@ -130,7 +130,7 @@ impl Workspace {
             .agent
             .as_deref()
             .and_then(crate::features::remote::agent_of_file);
-        self.open_tab_running(agent, cwd, Some(session.path), window, cx);
+        self.open_conversation_tab(agent, cwd, session.path, window, cx);
         self.schedule_save(cx);
         cx.notify();
     }

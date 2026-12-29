@@ -1150,11 +1150,8 @@ impl SessionView {
 
     fn render_hero(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let version = self.backend.version.clone().unwrap_or_default();
-        // The sign-ins the app offers are Gentle Shell's.
-        let needs_sign_in = self.agent.is_none()
-            && self.backend.is_ready()
-            && self.models.loaded
-            && self.models.available.is_empty();
+        let needs_sign_in =
+            self.backend.is_ready() && self.models.loaded && self.models.available.is_empty();
         // The banner is ~175px per unit of scale; shrink it to fit the pane.
         let scale = ((self.pane_width.get() - 48.) / 175.).clamp(1.5, 4.0);
         v_flex()
@@ -1174,9 +1171,7 @@ impl SessionView {
                     .font_family(ui::mono())
                     .text_size(ui::code_rems(12.))
                     .text_color(ui::faint())
-                    .child(if let Some(agent) = self.agent {
-                        crate::features::remote::agent_name(agent).to_string()
-                    } else if version.is_empty() {
+                    .child(if version.is_empty() {
                         String::new()
                     } else {
                         format!("v{version}")
@@ -1269,10 +1264,7 @@ impl SessionView {
         } else {
             language::text(cx, "session.view.try_again")
         };
-        let named = |key, agent| {
-            language::text(cx, key).replace("{agent}", crate::features::remote::agent_name(agent))
-        };
-        let (mut title, mut body): (String, String) = match &self.backend.status {
+        let (title, mut body): (String, String) = match &self.backend.status {
             BackendStatus::Starting | BackendStatus::Ready(_) => {
                 let label = match (&self.remote, &self.backend.status) {
                     (Some(at), BackendStatus::Ready(_)) if self.reconnecting => {
@@ -1312,11 +1304,7 @@ impl SessionView {
             BackendStatus::Exited(_) => self.stopped_card_text(cx).expect("the backend is Exited"),
         };
         let mut help = None;
-        if let Some(agent) = self.agent {
-            title = match self.backend.status {
-                BackendStatus::Exited(_) => named("session.agent.stopped", agent),
-                _ => named("session.agent.could_not_start", agent),
-            };
+        if self.agent.is_some() {
             // Its server has its last words, not this end of the link.
             body = self.failure(cx).unwrap_or(body);
             help = self.agent_help(&body, cx);

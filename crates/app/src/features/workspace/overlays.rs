@@ -70,7 +70,6 @@ impl Workspace {
             root: self.root(),
             category,
             tab_layout: self.tab_layout,
-            agents: crate::features::remote::agents_here(&self.active_cwd(cx), cx),
             browser_card,
         };
         let view = cx.new(|cx| PaletteView::new(input, window, cx));
@@ -265,7 +264,6 @@ impl Workspace {
             PaletteAction::DesktopEntry { install } => self.run_desktop_entry(install, window, cx),
             PaletteAction::OpenExplorer => self.open_explorer(window, cx),
             PaletteAction::NewTab => self.on_new_tab(&NewTab, window, cx),
-            PaletteAction::NewTabRunning(agent) => self.new_tab_running(agent, window, cx),
             PaletteAction::NewTerminalTab => self.on_new_terminal_tab(&NewTerminalTab, window, cx),
             PaletteAction::NewCanvasTab => self.on_new_canvas_tab(&NewCanvasTab, window, cx),
             PaletteAction::TilePane => self.tile(None, window, cx),
@@ -382,7 +380,7 @@ impl Workspace {
                 self.on_open_remote_session(&crate::features::remote::OpenSession(at), window, cx)
             }
             PaletteAction::NewRemoteSession(fingerprint) => {
-                self.open_remote_explorer(fingerprint, None, None, window, cx)
+                self.open_remote_explorer(fingerprint, None, window, cx)
             }
             PaletteAction::OpenFile(path) => self.open_file(path, window, cx),
             PaletteAction::SwitchBranch(branch) => self.confirm_switch_branch(branch, window, cx),
@@ -415,7 +413,7 @@ impl Workspace {
                     .iter()
                     .any(|m| m.saved.fingerprint == fingerprint)
             }) {
-                self.open_remote_explorer(fingerprint, None, None, window, cx);
+                self.open_remote_explorer(fingerprint, None, window, cx);
                 return;
             }
             // Removed since: back to this computer.
@@ -498,19 +496,17 @@ impl Workspace {
                     .is_some_and(|machine| machine.fingerprint() == fingerprint)
             });
         let tab = self.tab().map(|tab| tab.id);
-        self.open_remote_explorer(fingerprint, None, tab.zip(shown), window, cx);
+        self.open_remote_explorer(fingerprint, tab.zip(shown), window, cx);
     }
 
     /// The folder explorer on the machine whose key is `fingerprint`: its
     /// folders, read through its connection; opening one starts a session
-    /// there on `agent` (Gentle Shell without one), which opens as a tab once
-    /// it has started. With `for_tab`, a tab's id and the folder there it
+    /// there, which opens as a tab once it has started. With `for_tab`, a tab's id and the folder there it
     /// shows: from that folder, and the folder picked to show in the tab is
     /// shown there instead. Why not, when the machine can't.
     pub(super) fn open_remote_explorer(
         &mut self,
         fingerprint: String,
-        agent: Option<Agent>,
         for_tab: Option<(usize, crate::features::git::Folder)>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -554,12 +550,9 @@ impl Workspace {
                                     this.pick_folder_there(&fingerprint, &folder, window, cx);
                                 } else if let Some(message) = message {
                                     this.start_there(&fingerprint, &folder, message, window, cx);
-                                } else if let Err(why) = crate::features::remote::open_session(
-                                    &fingerprint,
-                                    &folder,
-                                    agent,
-                                    cx,
-                                ) {
+                                } else if let Err(why) =
+                                    crate::features::remote::open_session(&fingerprint, &folder, cx)
+                                {
                                     window.push_notification(Notification::warning(why), cx);
                                 }
                             }
@@ -723,7 +716,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_remote_explorer(action.0.clone(), None, None, window, cx);
+        self.open_remote_explorer(action.0.clone(), None, window, cx);
     }
 
     /// Show the workspace rooted at `folder`, creating it empty when there's
@@ -1205,7 +1198,7 @@ impl Workspace {
                 });
                 match agent {
                     Some(tab) => tab.update(cx, |s, cx| s.open_session(path, cx)),
-                    None => this.open_tab_running(runs, cwd, Some(path), window, cx),
+                    None => this.open_conversation_tab(runs, cwd, path, window, cx),
                 }
             });
         })
@@ -1332,28 +1325,10 @@ impl Workspace {
             .unwrap_or_default();
         let session = self.active_session();
         let view = cx.new(|cx| ProfilesView::new(cwd, models, session, window, cx));
-        let known = self.known_to_run_agent(cx);
-        view.update(cx, |view, _| view.know_models(known));
         if let Some(profile) = profile {
             view.update(cx, |view, cx| view.show_profile(profile, cx));
         }
         self.show_profiles(view, window, cx);
-    }
-
-    /// What the open Claude and Antigravity tabs of the active agent's machine
-    /// say of their models.
-    fn known_to_run_agent(&self, cx: &App) -> Vec<gentle_core::profiles::ModelChoice> {
-        let machine =
-            |session: &Entity<SessionView>| session.read(cx).remote_machine().map(str::to_string);
-        let Some(active) = self.active_session() else {
-            return Vec::new();
-        };
-        let mut sessions = self.sessions();
-        sessions.retain(|session| machine(session) == machine(&active));
-        sessions
-            .iter()
-            .flat_map(|session| session.read(cx).known_to_run_agent())
-            .collect()
     }
 
     /// Show the profiles library `view`, which reads and edits the active
@@ -1365,40 +1340,44 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         view.update(cx, |view, cx| view.keep_keyboard(window, cx));
-        let subscription = cx.subscribe_in(&view, window, |this, _, event: &ProfilesEvent, window, cx| {
-            let tab = this.active_session();
-            match event {
-                ProfilesEvent::Close => this.close_overlay(window, cx),
-                ProfilesEvent::Changed => {}
-                // The tab's machine's Sign in, or this computer's.
-                ProfilesEvent::SignIn => this.open_providers(window, cx),
-                ProfilesEvent::RunCommand(text) => {
-                    if let Some(tab) = tab {
-                        let text = text.clone();
-                        tab.update(cx, |s, cx| s.run_prompt(text, cx));
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &ProfilesEvent, window, cx| {
+                let tab = this.active_session();
+                match event {
+                    ProfilesEvent::Close => this.close_overlay(window, cx),
+                    ProfilesEvent::Changed => {}
+                    // The tab's machine's Sign in, or this computer's.
+                    ProfilesEvent::SignIn => this.open_providers(window, cx),
+                    ProfilesEvent::RunCommand(text) => {
+                        if let Some(tab) = tab {
+                            let text = text.clone();
+                            tab.update(cx, |s, cx| s.run_prompt(text, cx));
+                        }
+                    }
+                    // Read from this computer's files by Make default: never for
+                    // another machine's session.
+                    ProfilesEvent::SwitchOrchestrator { model, thinking } => {
+                        if let Some(tab) = tab.filter(|tab| !tab.read(cx).is_remote()) {
+                            let (model, thinking) = (model.clone(), thinking.clone());
+                            tab.update(cx, |s, cx| s.go_on_with(model, thinking, cx));
+                        }
+                    }
+                    ProfilesEvent::UseInSession {
+                        profile,
+                        model,
+                        thinking,
+                    } => {
+                        if let Some(tab) = tab {
+                            let (profile, model, thinking) =
+                                (profile.clone(), model.clone(), thinking.clone());
+                            tab.update(cx, |s, cx| s.use_profile(profile, model, thinking, cx));
+                        }
                     }
                 }
-                // Read from this computer's files by Make default: never for
-                // another machine's session.
-                ProfilesEvent::SwitchOrchestrator { model, thinking } => {
-                    if let Some(tab) = tab.filter(|tab| !tab.read(cx).is_remote()) {
-                        let ((provider, id), thinking) = (model.clone(), thinking.clone());
-                        tab.update(cx, |s, cx| {
-                            s.send_command(serde_json::json!({"type": "set_model", "provider": provider, "modelId": id}), cx);
-                            if let Some(level) = thinking {
-                                s.send_command(serde_json::json!({"type": "set_thinking_level", "level": level}), cx);
-                            }
-                        });
-                    }
-                }
-                ProfilesEvent::UseInSession { profile, model, thinking } => {
-                    if let Some(tab) = tab {
-                        let (profile, model, thinking) = (profile.clone(), model.clone(), thinking.clone());
-                        tab.update(cx, |s, cx| s.use_profile(profile, model, thinking, cx));
-                    }
-                }
-            }
-        });
+            },
+        );
         self.show_overlay(Overlay::Profiles(view), subscription, window, cx);
     }
 

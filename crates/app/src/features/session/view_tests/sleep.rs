@@ -25,7 +25,7 @@ pub(super) const SESSION: &str = "s1";
 /// The attachment number the played host tags the tab's Desktop requests
 /// with.
 const TAG: u64 = 3;
-const KEY: &str = "ssh://me@studio";
+pub(super) const KEY: &str = "ssh://me@studio";
 const MACHINE: &str = "studio";
 
 /// How long a played exchange may take before the test fails.

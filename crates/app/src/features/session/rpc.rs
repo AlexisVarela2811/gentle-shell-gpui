@@ -97,6 +97,10 @@ fn conversation_key(session: &Value, omitted: u64, messages: &[Value]) -> u64 {
     hasher.finish()
 }
 
+/// How a server answers a `set_model` that waited when another took its place
+/// (`crates/server/src/host/engines.rs`).
+const MODEL_REPLACED: &str = "Another model was chosen instead";
+
 /// The messages Pi's `clear_queue` took out of the queue, joined as Pi's own
 /// Esc joins them: steering first, then follow-ups, a blank line apart. Pi
 /// returns their text only; images queued with them are not returned.
@@ -209,7 +213,9 @@ impl SessionView {
         match result {
             Ok(data) => Some(data),
             Err(error) => {
-                if !self.disconnected(&error) {
+                // Another choice took its place: nothing failed.
+                let replaced = error.to_string() == MODEL_REPLACED;
+                if !replaced && !self.disconnected(&error) {
                     self.transcript
                         .notice(NoticeLevel::Error, format!("{error:#}"));
                 }
@@ -655,17 +661,8 @@ impl SessionView {
         );
         self.note(note, cx);
         self.set_session_profile(Some(profile), cx);
-        if let Some((provider, id)) = model {
-            self.send_command(
-                serde_json::json!({"type": "set_model", "provider": provider, "modelId": id}),
-                cx,
-            );
-        }
-        if let Some(level) = thinking {
-            self.send_command(
-                serde_json::json!({"type": "set_thinking_level", "level": level}),
-                cx,
-            );
+        if let Some(model) = model {
+            self.go_on_with(model, thinking, cx);
         }
     }
 
@@ -1590,6 +1587,27 @@ impl SessionView {
                 return;
             }
         }
+    }
+
+    /// Go on with the model `id` of `provider`, and then at `thinking`: the
+    /// change may wait for the work under way, and the level isn't for the
+    /// model there is until then.
+    pub(crate) fn go_on_with(
+        &mut self,
+        (provider, id): (String, String),
+        thinking: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let command = json!({"type": "set_model", "provider": provider, "modelId": id});
+        self.request(command, cx, |this, result, cx| {
+            let took = this.report(result).is_some();
+            match thinking.filter(|_| took) {
+                Some(level) => {
+                    this.send_command(json!({"type": "set_thinking_level", "level": level}), cx)
+                }
+                None => this.refresh_model(cx),
+            }
+        });
     }
 
     pub(super) fn set_model(&mut self, model: ModelInfo, cx: &mut Context<Self>) {

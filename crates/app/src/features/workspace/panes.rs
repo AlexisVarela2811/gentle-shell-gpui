@@ -1044,17 +1044,16 @@ impl Workspace {
         self.push_pane_tab(pane, window, cx);
     }
 
-    /// A new agent tab in `cwd` that runs `agent`, or Gentle Shell without
-    /// one, resuming the conversation in `resume`.
-    pub(super) fn open_tab_running(
+    /// The conversation in the file `resume`, `agent`'s, in a tab of its own.
+    pub(super) fn open_conversation_tab(
         &mut self,
         agent: Option<Agent>,
         cwd: PathBuf,
-        resume: Option<PathBuf>,
+        resume: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let pane = self.new_agent_pane(cwd, None, resume, false, window, cx);
+        let pane = self.new_agent_pane(cwd, None, Some(resume), false, window, cx);
         self.run_pane_by(pane, agent, cx);
         self.push_pane_tab(pane, window, cx);
     }
@@ -1317,13 +1316,10 @@ impl Workspace {
             }
             return;
         };
-        // The same agent beside it, unless something else was asked for.
-        let mut agent = None;
         let (kind, target) = match what {
             Some(what) => what,
             None => {
                 let pane = &self.panes[&focused];
-                agent = pane.session.as_ref().and_then(|it| it.read(cx).agent());
                 // The relay terminal's workspace folder is only for tab
                 // placement; another machine's diff has no file here.
                 if pane
@@ -1349,7 +1345,6 @@ impl Workspace {
         let Some(pane) = self.new_pane(kind, target, None, None, window, cx) else {
             return;
         };
-        self.run_pane_by(pane, agent, cx);
         let room = self
             .pane_sizes(window)
             .into_iter()

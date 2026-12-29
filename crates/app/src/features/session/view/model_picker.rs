@@ -28,6 +28,7 @@ impl SessionView {
                     || m.name.to_lowercase().contains(&query)
                     || m.id.to_lowercase().contains(&query)
                     || m.provider.to_lowercase().contains(&query)
+                    || (language::provider_name(cx, &m.provider).to_lowercase()).contains(&query)
             })
             .collect()
     }
@@ -147,25 +148,41 @@ impl SessionView {
             .map_or_else(|| default.model.clone(), |m| m.name.clone())
     }
 
+    /// The agent home's default, which stands in for "No model" while the
+    /// backend starts, until `get_state` names the real one.
+    fn provisional_model(&self) -> Option<&gentle_core::agent_settings::DefaultModel> {
+        match self.backend.status {
+            BackendStatus::Starting | BackendStatus::Ready(_) if self.models.current.is_none() => {
+                self.models.provisional.shown()
+            }
+            _ => None,
+        }
+    }
+
+    /// The model the tab is on, and the one it goes on with once its work
+    /// ends.
+    pub(in crate::features::session) fn model_label(&self, cx: &App) -> String {
+        let now = match (&self.models.current, self.provisional_model()) {
+            (Some(model), _) => model.name.clone(),
+            (None, Some(default)) => self.provisional_label(default),
+            (None, None) => language::text(cx, "session.picker.no_model"),
+        };
+        match self.next_model(cx) {
+            Some(next) => format!("{now} → {next}"),
+            None => now,
+        }
+    }
+
     pub(super) fn render_model_picker(
         &self,
         narrow: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let weak = cx.entity().downgrade();
-        // While the backend starts, the agent home's default stands in for
-        // "No model", muted and turning, until `get_state` names the real one.
-        let provisional = match self.backend.status {
-            BackendStatus::Starting | BackendStatus::Ready(_) if self.models.current.is_none() => {
-                self.models.provisional.shown()
-            }
-            _ => None,
-        };
-        let label = match (&self.models.current, provisional) {
-            (Some(model), _) => model.name.clone(),
-            (None, Some(default)) => self.provisional_label(default),
-            (None, None) => language::text(cx, "session.picker.no_model"),
-        };
+        // Muted and turning.
+        let provisional = self.provisional_model();
+        let next = self.next_model(cx);
+        let label = self.model_label(cx);
         let dot = self
             .models
             .current
@@ -179,7 +196,9 @@ impl SessionView {
             } else {
                 ui::info()
             })
-            .tooltip(if provisional.is_some() {
+            .tooltip(if let Some(next) = &next {
+                language::text(cx, "session.picker.goes_on").replace("{model}", next)
+            } else if provisional.is_some() {
                 language::text(cx, "session.picker.default_model_waiting")
             } else {
                 language::text(cx, "session.picker.choose_model")
@@ -209,14 +228,7 @@ impl SessionView {
         let search = self.model_search.clone();
         let has_any = !self.models.available.is_empty();
         let loading = models_loading(self.models.loaded, &self.backend.status);
-        let (mut empty_key, mut show_sign_in) = model_picker_empty_state(loading, has_any);
-        // The sign-ins the app offers are Gentle Shell's.
-        if self.agent.is_some() {
-            show_sign_in = false;
-            if !loading && !has_any {
-                empty_key = "session.picker.no_model";
-            }
-        }
+        let (empty_key, show_sign_in) = model_picker_empty_state(loading, has_any);
         // A tab in a backend signs in there: say where.
         let empty_message = match &self.runs_on {
             Some(choice)
@@ -276,7 +288,7 @@ impl SessionView {
                                         .rounded_full()
                                         .bg(ui::provider_color(provider)),
                                 )
-                                .child(ui::section_label(provider.to_string())),
+                                .child(ui::section_label(language::provider_name(cx, provider))),
                         );
                     }
                     let is_current = current.as_ref() == Some(model);

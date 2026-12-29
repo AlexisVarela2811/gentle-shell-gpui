@@ -68,6 +68,7 @@ fn screen(file: ProfilesFile, window: &mut Window, cx: &mut Context<ProfilesView
         local_loaded: false,
         definitions: None,
         clearing: None,
+        asked: None,
         seeding: false,
         profiles_moved: false,
         io_jobs: 0,
@@ -345,32 +346,33 @@ fn opening_on_a_profile_shows_it_and_its_group(cx: &mut TestAppContext) {
     draw(cx);
 }
 
-/// [`opened`] on `daily`, in a tab whose session has `run_agent` or not, and
-/// with a model that a Claude tab knows.
-fn beside_run_agent(
-    has_it: bool,
+const SONNET: &str = "claude-code/claude-sonnet-5-5";
+const GEMINI: &str = "antigravity/gemini-3-pro";
+
+/// [`opened`] on `daily`, in a tab whose session offers the user's Claude and
+/// Antigravity or not.
+fn beside_subscriptions(
+    offered: bool,
     cx: &mut TestAppContext,
 ) -> (Entity<ProfilesView>, &mut VisualTestContext) {
     let (view, _, cx) = opened(&["daily"], 900., 16., cx);
     view.update_in(cx, |view, window, cx| {
         cx.set_global(InertTestBackend(Default::default()));
         let cwd = std::env::temp_dir();
-        let session = cx.new(|cx| SessionView::new(cwd, None, window, cx, false));
-        session.update(cx, |session, _| {
-            session.lists_command(if has_it {
-                pi_rpc::extensions::STOP_RUN_AGENT
-            } else {
-                "gentle:mode"
-            });
-        });
-        view.session = Some(session);
+        view.session = Some(cx.new(|cx| SessionView::new(cwd, None, window, cx, false)));
         view.show_profile("daily".into(), cx);
-        view.know_models(vec![ModelChoice {
-            provider: "claude-code".into(),
-            id: "claude-sonnet-5-5".into(),
-            name: "Sonnet 5.5".into(),
-            thinking_levels: vec!["low", "high"],
-        }]);
+        if offered {
+            let models = [SONNET, GEMINI].map(|model| {
+                let (provider, id) = model.split_once('/').unwrap();
+                ModelChoice {
+                    provider: provider.into(),
+                    id: id.into(),
+                    name: id.into(),
+                    thinking_levels: vec!["low", "high"],
+                }
+            });
+            Rc::make_mut(&mut view.models).extend(models);
+        }
     });
     (view, cx)
 }
@@ -384,84 +386,86 @@ fn typed(view: &Entity<ProfilesView>, key: &str, id: &str, cx: &mut VisualTestCo
     });
 }
 
-/// The user's Claude and Antigravity, for the roles that `run_agent` runs.
+fn model_of(view: &Entity<ProfilesView>, key: &str, cx: &mut VisualTestContext) -> Option<String> {
+    view.read_with(cx, |view, _| view.draft.get(key)?.model.clone())
+}
+
+fn tone(view: &Entity<ProfilesView>, cx: &mut VisualTestContext) -> Option<&'static str> {
+    view.read_with(cx, |view, _| view.status_tone())
+}
+
+/// S14: they are offered as any other provider, by name and never as an id to
+/// type, for the orchestrator, every agent at once and each role. Gentle Shell
+/// runs its reviews itself: there it says why they aren't. A session that has
+/// none (in WSL, a container) offers none.
 #[gpui::test]
-fn other_agents_are_offered_only_where_they_can_run(cx: &mut TestAppContext) {
-    let before = [
-        "Inherit",
-        "# anthropic",
-        OPUS,
-        "# openai-codex",
-        SOL,
-        "Custom",
-    ];
-    let with = [
-        "Inherit",
-        "# anthropic",
-        OPUS,
-        "# openai-codex",
-        SOL,
-        "# claude-code",
-        "claude-code/claude-sonnet-5-5",
-        "Write(\"claude-code\")",
-        "# antigravity",
-        "Write(\"antigravity\")",
-        "Custom",
-    ];
-    for (has_it, role) in [(false, &before[..]), (true, &with[..])] {
-        let (view, cx) = beside_run_agent(has_it, cx);
+fn the_providers_by_subscription_are_offered_as_any_other(cx: &mut TestAppContext) {
+    let before = ["Inherit", "# anthropic", OPUS, "# openai-codex", SOL];
+    for offered in [false, true] {
+        let (view, cx) = beside_subscriptions(offered, cx);
+        let with = |more: &[&str]| -> Vec<String> {
+            let more = if offered { more } else { &[] };
+            names(&[&before[..], more, &["Custom"]].concat())
+        };
+        let theirs = [
+            "# Anthropic · subscription",
+            SONNET,
+            "# Gemini · subscription",
+            GEMINI,
+        ];
         view.read_with(cx, |view, cx| {
-            assert_eq!(view.offered("gentle-ai-worker", cx), role);
-            // The orchestrator is the tab's own agent, and is in the row of all.
-            assert_eq!(view.offered("orchestrator", cx), before);
-            assert_eq!(view.offered(ALL_ROW, cx), before);
-            // Gentle Shell runs its reviews itself.
-            assert_eq!(view.offered("review-risk", cx), before);
+            for key in ["orchestrator", ALL_ROW, "gentle-ai-worker"] {
+                assert_eq!(view.offered(key, cx), with(&theirs), "{key}");
+            }
+            assert_eq!(view.offered("review-risk", cx), with(&["! reviews"]));
         });
     }
 }
 
+/// S14: any agent but the reviews takes one, the orchestrator too; the row of
+/// all sets it on the rest and says so.
 #[gpui::test]
-fn a_role_goes_to_another_agent_by_an_id_written_by_hand(cx: &mut TestAppContext) {
-    let (view, cx) = beside_run_agent(true, cx);
-    let model = |key: &str, cx: &mut VisualTestContext| {
-        view.read_with(cx, |view, _| {
-            view.draft.get(key).and_then(|entry| entry.model.clone())
-        })
-    };
-    let tone = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.status_tone());
-    typed(&view, "gentle-ai-worker", "antigravity/gemini-3-pro", cx);
-    let worker = model("gentle-ai-worker", cx);
-    assert_eq!(worker.as_deref(), Some("antigravity/gemini-3-pro"));
-    assert_eq!(tone(cx), Some("info"));
-    // Gentle Shell's own format, which it reads as any other model.
-    let saved = view.read_with(cx, |view, _| view.draft.to_json());
-    let route = json!({"model": "antigravity/gemini-3-pro", "thinking": "high"});
-    assert_eq!(saved["gentle-ai-worker"], route);
+fn every_agent_but_the_reviews_takes_one(cx: &mut TestAppContext) {
+    let (view, cx) = beside_subscriptions(true, cx);
+    typed(&view, "orchestrator", SONNET, cx);
+    assert_eq!(model_of(&view, "orchestrator", cx).as_deref(), Some(SONNET));
+    assert_eq!(tone(&view, cx), Some("info"));
+    // Refused, and nothing changes.
+    typed(&view, "review-risk", SONNET, cx);
+    assert_eq!(model_of(&view, "review-risk", cx), None);
+    assert_eq!(tone(&view, cx), Some("bad"));
+    typed(&view, ALL_ROW, GEMINI, cx);
+    for key in ["orchestrator", "gentle-ai-worker", "my-agent"] {
+        assert_eq!(model_of(&view, key, cx).as_deref(), Some(GEMINI), "{key}");
+    }
+    assert_eq!(model_of(&view, "review-risk", cx), None);
+    assert_eq!(tone(&view, cx), Some("warn"));
     // A provider alone is no model.
     typed(&view, "my-agent", "claude-code/", cx);
-    assert_eq!((model("my-agent", cx), tone(cx)), (None, Some("bad")));
-    // Neither the orchestrator nor the row that has it.
-    for key in ["orchestrator", ALL_ROW] {
-        typed(&view, key, "claude-code/opus", cx);
-        assert_eq!(model("orchestrator", cx).as_deref(), Some(OPUS));
-        assert_eq!((model("my-agent", cx), tone(cx)), (None, Some("bad")));
-    }
-    // Gentle Shell runs its reviews itself: it is told what comes of it.
-    typed(&view, "review-risk", "claude-code/opus", cx);
-    assert_eq!(
-        model("review-risk", cx).as_deref(),
-        Some("claude-code/opus")
-    );
-    assert_eq!(tone(cx), Some("warn"));
+    assert_eq!(model_of(&view, "my-agent", cx).as_deref(), Some(GEMINI));
+    assert_eq!(tone(&view, cx), Some("bad"));
 }
 
 #[gpui::test]
-fn an_agent_this_session_cant_run_is_told(cx: &mut TestAppContext) {
-    let (view, cx) = beside_run_agent(false, cx);
-    let tone = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.status_tone());
-    typed(&view, "gentle-ai-worker", "claude-code/opus", cx);
-    assert_eq!(tone(cx), Some("warn"));
+fn one_this_session_cant_run_is_told(cx: &mut TestAppContext) {
+    let (view, cx) = beside_subscriptions(false, cx);
+    typed(&view, "gentle-ai-worker", SONNET, cx);
+    assert_eq!(tone(&view, cx), Some("warn"));
     typed(&view, "gentle-ai-worker", "somewhere/else", cx);
-    assert_eq!(tone(cx), Some("info"));
+    assert_eq!(tone(&view, cx), Some("info"));
+}
+
+impl ProfilesView {
+    /// The screen on this computer's files, `daily` shown, for `session`.
+    pub(crate) fn on_files(
+        session: Entity<SessionView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = screen(store(&["daily"]), window, cx);
+        view._subscriptions = vec![cx.observe(&session, |view, _, cx| view.session_changed(cx))];
+        view.session = Some(session);
+        view.show_profile("daily".into(), cx);
+        view
+    }
 }

@@ -790,34 +790,24 @@ impl SessionView {
         self.live_layer.clone()
     }
 
-    /// Whether this session has `run_agent`, for agents of other providers:
-    /// its extension's command says so, wherever the session runs. `None`
-    /// until it lists its commands.
-    pub fn has_run_agent(&self) -> Option<bool> {
-        let command = pi_rpc::extensions::STOP_RUN_AGENT.trim_start_matches('/');
-        let mut commands = self.commands.iter();
-        (!self.commands.is_empty()).then(|| commands.any(|(name, _)| name == command))
-    }
-
-    /// The models this tab's Claude or Antigravity knows, as a profile names
-    /// them. Empty for Gentle Shell.
-    pub fn known_to_run_agent(&self) -> Vec<gentle_core::profiles::ModelChoice> {
-        let provider = match self.agent {
-            None => return Vec::new(),
-            Some(Agent::Claude) => "claude-code",
-            Some(Agent::Antigravity) => "antigravity",
-        };
-        let mut models = self.model_choices();
-        for model in &mut models {
-            model.provider = provider.into();
+    /// The machine and session its server lists the tab's agent as.
+    fn listed(&self) -> Option<(&str, &str)> {
+        match (&self.served, &self.remote) {
+            (Some(served), _) => Some((gentle_core::remote_machines::THIS_MACHINE, served)),
+            (None, Some(at)) => Some((&at.machine, &at.session)),
+            (None, None) => None,
         }
-        models
     }
 
-    /// As when its agent lists only the command `name`.
-    #[cfg(test)]
-    pub(crate) fn lists_command(&mut self, name: &str) {
-        self.commands = vec![(name.trim_start_matches('/').into(), String::new())];
+    /// The name of the model the session goes on with once its work ends,
+    /// whoever chose it.
+    pub(super) fn next_model(&self, cx: &App) -> Option<String> {
+        let (machine, session) = self.listed()?;
+        let next = crate::features::remote::next_model(machine, session, cx)?;
+        let (provider, id) = next.split_once('/')?;
+        let mut models = self.models.available.iter();
+        let known = models.find(|model| model.provider == provider && model.id == id);
+        Some(known.map_or(id, |model| &model.name).to_string())
     }
 
     /// The agent this tab runs when it isn't Gentle Shell.
@@ -855,25 +845,17 @@ impl SessionView {
                 ("session.agent.not_installed", install.map(str::to_string))
             }
         };
-        let name = crate::features::remote::agent_name(agent);
-        let says = language::text(cx, key).replace("{agent}", name);
+        let name = language::provider_name(cx, agent.provider());
+        let says = language::text(cx, key).replace("{agent}", &name);
         Some((says, command))
     }
 
     /// Take the agent the session's server lists it with: it may have been
     /// started, or started again, from another device.
     pub(super) fn sync_agent(&mut self, cx: &mut Context<Self>) {
-        let listed = match (&self.served, &self.remote) {
-            (Some(served), _) => crate::features::remote::session_agent(
-                gentle_core::remote_machines::THIS_MACHINE,
-                served,
-                cx,
-            ),
-            (None, Some(at)) => {
-                crate::features::remote::session_agent(&at.machine, &at.session, cx)
-            }
-            (None, None) => None,
-        };
+        let listed = self
+            .listed()
+            .and_then(|(machine, id)| crate::features::remote::session_agent(machine, id, cx));
         if let Some(agent) = listed.filter(|agent| *agent != self.agent) {
             self.run_by(agent);
             self.sync_chrome(cx);

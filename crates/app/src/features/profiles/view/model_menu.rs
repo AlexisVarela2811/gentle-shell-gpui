@@ -3,9 +3,7 @@
 //! ↑/↓/Enter/Esc.
 
 use crate::shared::button::ActionButton;
-use gentle_core::profiles::{
-    ModelChoice, RUN_AGENT_PROVIDERS, Shared, is_of_run_agent, normalize_model_id,
-};
+use gentle_core::profiles::{Shared, is_of_run_agent, normalize_model_id};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -24,22 +22,23 @@ enum Pick {
     Inherit,
     /// `models[i]`.
     Model(usize),
-    /// Type the id of a model of this provider, one of `run_agent`'s.
-    Write(&'static str),
     /// Type a model id.
     Custom,
 }
 
-/// A line of the list: a provider heading or something to pick.
+/// A line of the list: a provider heading, why some aren't offered, or
+/// something to pick.
 enum Row {
     Provider(String),
+    NoReviews(Vec<String>),
     Pick(Pick),
 }
 
 impl ProfilesView {
     /// The list for the current search: the inherit choice (only while not
-    /// searching), the matching models under their provider, those of
-    /// `run_agent` where row `key` can run them, then the custom id.
+    /// searching), the matching models under their provider (in a row of
+    /// reviews, why the ones that can't do them aren't there), then the
+    /// custom id.
     fn model_rows(&self, key: &str, cx: &App) -> Vec<Row> {
         let query = self.model_search.read(cx).value().to_string();
         let mut rows = Vec::new();
@@ -47,26 +46,30 @@ impl ProfilesView {
             rows.push(Row::Pick(Pick::Inherit));
         }
         let mut provider: Option<&str> = None;
-        let matching = |(_, model): &(usize, &ModelChoice)| {
-            model.matches(&query) && normalize_model_id(&model.route_id()).is_some()
-        };
-        let (others, own): (Vec<_>, Vec<_>) = (self.models.iter().enumerate())
-            .filter(matching)
-            .partition(|(_, model)| is_of_run_agent(&model.route_id()));
-        for (i, model) in own {
+        let only_reviews = self.only_reviews(key);
+        let mut left_out = Vec::new();
+        for (i, model) in self.models.iter().enumerate() {
+            let route = model.route_id();
+            let found = model.matches(&query)
+                || (language::provider_name(cx, &model.provider).to_lowercase())
+                    .contains(&query.trim().to_lowercase());
+            if !found || normalize_model_id(&route).is_none() {
+                continue;
+            }
+            if only_reviews && is_of_run_agent(&route) {
+                if !left_out.contains(&model.provider) {
+                    left_out.push(model.provider.clone());
+                }
+                continue;
+            }
             if provider != Some(model.provider.as_str()) {
                 provider = Some(&model.provider);
                 rows.push(Row::Provider(model.provider.clone()));
             }
             rows.push(Row::Pick(Pick::Model(i)));
         }
-        if self.offers_run_agent(key, cx) {
-            for provider in RUN_AGENT_PROVIDERS {
-                rows.push(Row::Provider(provider.into()));
-                let known = others.iter().filter(|(_, m)| m.provider == provider);
-                rows.extend(known.map(|(i, _)| Row::Pick(Pick::Model(*i))));
-                rows.push(Row::Pick(Pick::Write(provider)));
-            }
+        if !left_out.is_empty() {
+            rows.push(Row::NoReviews(left_out));
         }
         rows.push(Row::Pick(Pick::Custom));
         rows
@@ -77,7 +80,8 @@ impl ProfilesView {
     pub(in crate::features::profiles) fn offered(&self, key: &str, cx: &App) -> Vec<String> {
         let rows = self.model_rows(key, cx).into_iter();
         rows.map(|row| match row {
-            Row::Provider(provider) => format!("# {provider}"),
+            Row::Provider(provider) => format!("# {}", language::provider_name(cx, &provider)),
+            Row::NoReviews(_) => "! reviews".into(),
             Row::Pick(Pick::Model(i)) => self.models[i].route_id(),
             Row::Pick(pick) => format!("{pick:?}"),
         })
@@ -88,7 +92,7 @@ impl ProfilesView {
         rows.iter()
             .filter_map(|row| match row {
                 Row::Pick(pick) => Some(*pick),
-                Row::Provider(_) => None,
+                Row::Provider(_) | Row::NoReviews(_) => None,
             })
             .collect()
     }
@@ -198,7 +202,6 @@ impl ProfilesView {
                     self.set_model(key, id, cx);
                 }
             }
-            Pick::Write(provider) => self.open_custom_of(key, provider, window, cx),
             Pick::Custom => self.open_custom(key, window, cx),
         }
     }
@@ -268,7 +271,25 @@ impl ProfilesView {
                                             .rounded_full()
                                             .bg(ui::provider_color(provider)),
                                     )
-                                    .child(ui::section_label(provider.clone())),
+                                    .child(ui::section_label(language::provider_name(
+                                        cx, provider,
+                                    ))),
+                            );
+                            continue;
+                        }
+                        Row::NoReviews(providers) => {
+                            let names: Vec<_> = providers
+                                .iter()
+                                .map(|provider| language::provider_name(cx, provider))
+                                .collect();
+                            let why = language::text(cx, "profiles.menu.no_reviews");
+                            list = list.child(
+                                div()
+                                    .px_2()
+                                    .pt_2()
+                                    .text_size(rems(12. / 16.))
+                                    .text_color(ui::muted())
+                                    .child(why.replace("{providers}", &names.join(", "))),
                             );
                             continue;
                         }
@@ -291,12 +312,6 @@ impl ProfilesView {
                                         == Some(model.route_id().as_str()),
                                 )
                             }
-                            Pick::Write(_) => (
-                                language::text(cx, "profiles.menu.write_id").into(),
-                                None,
-                                Some(IconName::Plus),
-                                false,
-                            ),
                             Pick::Custom => (
                                 if matched {
                                     language::text(cx, "profiles.menu.custom_id")

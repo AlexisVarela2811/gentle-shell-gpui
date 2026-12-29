@@ -10,7 +10,7 @@ use serde_json::json;
 
 use super::super::state::BackendStatus;
 use super::super::{SessionEvent, SessionView};
-use super::sleep::{Played, SESSION, listed, pair, tab as remote_tab};
+use super::sleep::{KEY, Played, SESSION, listed, pair, tab as remote_tab};
 use super::{composer_text, drawn, press_enter, tab, type_text};
 use crate::features::remote;
 
@@ -89,13 +89,13 @@ fn gentle_shells_commands_never_reach_another_agent(cx: &mut TestAppContext) {
     for command in ["/gentle:profiles", "/fork", "/clone", "/export notes.html"] {
         let name = command.split(' ').next().unwrap();
         let said = says(&view, cx, command);
-        let expected = format!("{name} doesn't work with Claude");
+        let expected = format!("{name} doesn't work with Anthropic · subscription");
         assert!(said.contains(&expected), "{command}: {said}");
         assert_eq!(composer_text(&view, cx), "");
     }
     let said = says(&view, cx, "!ls");
     assert!(
-        said.contains("Commands with ! don't work with Claude"),
+        said.contains("Commands with ! don't work with Anthropic · subscription"),
         "{said}"
     );
     played.settle(&view, cx);
@@ -264,4 +264,142 @@ fn resume_lists_each_conversation_once(cx: &mut TestAppContext) {
             assert_eq!(screen.on_this_computers_files(), by_files, "{agent:?}");
         });
     }
+}
+
+/// Its server lists it on `agent`, about to go on with `next`.
+fn list(agent: Option<Agent>, next: Option<&str>, cx: &mut VisualTestContext) {
+    let mut message = relay::sessions(&[listed_by(agent)]);
+    if let Some(next) = next {
+        message["sessions"][0]["nextModel"] = next.into();
+    }
+    cx.update(|_, cx| remote::hear(KEY, &message, cx));
+}
+
+fn model(provider: &str, id: &str, name: &str) -> super::super::state::ModelInfo {
+    let model = json!({"provider": provider, "id": id, "name": name, "contextWindow": 200000});
+    super::super::state::ModelInfo::parse(&model).unwrap()
+}
+
+/// The last `kind` request the tab sent is answered with `answer`.
+fn answer(played: &Played, kind: &str, answer: serde_json::Value) {
+    let asked = played.sent_of("request");
+    let request = asked.iter().rfind(|sent| sent["command"]["type"] == kind);
+    let id = request.expect(kind)["id"].as_str().unwrap();
+    let mut record = json!({"type": "response", "command": kind});
+    record
+        .as_object_mut()
+        .unwrap()
+        .extend(answer.as_object().unwrap().clone());
+    played
+        .session
+        .deliver(&relay::response(SESSION, id, record));
+}
+
+/// A tab on Opus by API key, its list with the user's Claude too.
+fn on_opus(cx: &mut TestAppContext) -> (Entity<SessionView>, Played, &mut VisualTestContext) {
+    let (view, played, cx) = remote_tab(vec![listed_by(None)], cx);
+    view.update(cx, |view, _| {
+        let models = [
+            model("anthropic", "opus", "Opus"),
+            model("claude-code", "fable", "Fable"),
+        ];
+        view.models.current = Some(models[0].clone());
+        view.models.available = models.into();
+    });
+    (view, played, cx)
+}
+
+/// S14: until the work under way ends the tab says what it goes on with, also
+/// when another device chose it, and works as before meanwhile.
+#[gpui::test]
+fn a_model_that_waits_is_said_and_the_tab_goes_on(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = on_opus(cx);
+    let label = |cx: &mut VisualTestContext| view.read_with(cx, |view, cx| view.model_label(cx));
+    assert_eq!(label(cx), "Opus");
+    list(None, Some("claude-code/fable"), cx);
+    assert_eq!(label(cx), "Opus → Fable");
+    // One this tab has no name for yet.
+    list(None, Some("antigravity/gemini-3-pro"), cx);
+    assert_eq!(label(cx), "Opus → gemini-3-pro");
+    type_text(&view, cx, "go on");
+    press_enter(&view, cx);
+    played.settle(&view, cx);
+    let sent = played.sent_of("request");
+    assert!(
+        sent.iter()
+            .any(|sent| sent["command"]["message"] == "go on")
+    );
+    list(None, None, cx);
+    assert_eq!(label(cx), "Opus");
+}
+
+/// S14: a choice whose place another took is no failure; one that couldn't be
+/// done says why, and the tab stays on the model it has.
+#[gpui::test]
+fn a_model_that_was_not_taken_leaves_the_one_there_is(cx: &mut TestAppContext) {
+    for (why, said) in [
+        ("Another model was chosen instead", false),
+        ("claude exited with code 1", true),
+    ] {
+        let (view, mut played, cx) = on_opus(cx);
+        view.update(cx, |view, cx| {
+            view.set_model(model("claude-code", "fable", "Fable"), cx)
+        });
+        played.settle(&view, cx);
+        answer(
+            &played,
+            "set_model",
+            json!({"success": false, "error": why}),
+        );
+        played.settle(&view, cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.model_label(cx), "Opus");
+            let items = format!("{:?}", view.transcript.items);
+            assert_eq!(items.contains(why), said, "{items}");
+        });
+    }
+}
+
+/// S14: the agent that goes on sends the same conversation: nothing the user
+/// has open, wrote or queued moves.
+#[gpui::test]
+fn another_agent_goes_on_in_the_same_view(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = on_opus(cx);
+    type_text(&view, cx, "half a thought");
+    view.update(cx, |view, _| {
+        view.expanded.insert(7);
+        let queued = json!({"steering": ["later"], "followUp": []});
+        view.activity.queue = gentle_core::message_queue::parse(&queued);
+        assert!(!view.activity.queue.is_empty());
+    });
+    let shown = view.read_with(cx, |view, _| view.transcript.items.len());
+    list(Some(Agent::Claude), None, cx);
+    played.session.deliver(&relay::snapshot(
+        SESSION,
+        json!([{"role": "user", "content": "hello"}]),
+        json!({"isStreaming": false,
+            "model": {"provider": "claude-code", "id": "fable", "name": "Fable"}}),
+        Vec::new(),
+    ));
+    played.settle(&view, cx);
+    assert_eq!(composer_text(&view, cx), "half a thought");
+    view.read_with(cx, |view, cx| {
+        assert_eq!(view.model_label(cx), "Fable");
+        assert_eq!(view.transcript.items.len(), shown);
+        assert!(view.expanded.contains(&7));
+        assert!(!view.activity.queue.is_empty());
+    });
+}
+
+/// S14: its server says when the models it offers changed.
+#[gpui::test]
+fn the_models_are_asked_again_when_they_changed(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = on_opus(cx);
+    played.sent.clear();
+    let changed = json!({"type": "available_models_changed"});
+    played.session.deliver(&relay::event(SESSION, changed));
+    played.settle(&view, cx);
+    let asked = played.sent_of("request");
+    let kinds: Vec<_> = asked.iter().map(|sent| &sent["command"]["type"]).collect();
+    assert_eq!(kinds, [&json!("get_available_models")]);
 }
