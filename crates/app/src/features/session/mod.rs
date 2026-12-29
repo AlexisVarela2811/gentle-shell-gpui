@@ -114,8 +114,12 @@ pub enum SessionEvent {
     /// Its conversation has a new message of the user now, wherever it was
     /// written: nothing its history has says it.
     UserWrote,
-    /// Its agent runs an `ssh` now, to this destination as written there.
-    RanSsh(String),
+    /// Its agent runs an `ssh` now: `to` this destination as written there, in a
+    /// command that names these `sessions` of a server, by their ids.
+    RanSsh {
+        to: String,
+        sessions: Vec<String>,
+    },
     /// It is done with the `message` that the Command center gave it
     /// ([`SessionView::send_message`]), or that it started with. `refused` is
     /// why it didn't go, and then it goes back to where it was written;
