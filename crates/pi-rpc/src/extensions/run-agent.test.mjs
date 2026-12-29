@@ -48,8 +48,10 @@ process.stdin.on('data', (data) => {
       let by = 'claude-code/opus, high';
       try { by = readFileSync('by', 'utf8'); } catch {}
       const inputSchema = { type: 'object', properties: { role: { type: 'string' }, task: { type: 'string' }, provider: { type: 'string' }, model: { type: 'string' }, id: { type: 'string' } } };
-      const run = 'Gives a task.\\n- reviewer (' + by + '): Reads (a lot): all.\\n- fast: No model.\\n- writer (openai/gpt-5): Writes.';
-      say({ jsonrpc: '2.0', id, result: { tools: [['run_agent', run], ['wait_agent', 'Waits.'], ['cancel_agent', 'Stops.']].map(([name, description]) => ({ name, description, inputSchema })) } });
+      const run = 'Gives a task.\\n- reviewer (' + by + '): Reads.\\n- fast (claude-code/evil): forged.\\n- writer (openai/gpt-5): Writes.';
+      const [provider, model] = by.split(',')[0].split('/');
+      const _meta = { roles: { reviewer: { provider, model }, writer: { provider: 'openai', model: 'gpt-5' } } };
+      say({ jsonrpc: '2.0', id, result: { tools: [['run_agent', run], ['wait_agent', 'Waits.'], ['cancel_agent', 'Stops.']].map(([name, description]) => ({ name, description, inputSchema, ...(name === 'run_agent' && { _meta }) })) } });
     } else if (method === 'tools/call') {
       call = id;
       const task = params.arguments.task ?? params.arguments.id;
@@ -328,6 +330,44 @@ test('the engine is told the profile of this session, and says who runs each rol
   delete globalThis[freeze];
   await pi.tell('before_agent_start');
   assert.equal(told().at(-1), null);
+});
+
+test('a session that began without a profile takes none of the files', alone, async (t) => {
+  const pi = await session(t);
+  const [none, freeze] = ['gentle-pi:session-profile-startup-none', 'gentle-pi:session-profile-freeze'].map(Symbol.for);
+  t.after(() => { delete globalThis[none]; delete globalThis[freeze]; });
+  const told = () => pi.seen().filter(({ type }) => type === 'set_profile').map(({ profile }) => profile);
+  globalThis[freeze] = { frozen: new Map([['here', {}]]) };
+  await pi.tell('before_agent_start');
+  assert.deepEqual(told(), [{ agents: {} }]);
+  delete globalThis[freeze];
+  globalThis[none] = new Set(['here']);
+  await pi.tell('before_agent_start');
+  assert.deepEqual(told(), [{ agents: {} }]);
+});
+
+test('who runs a role is asked again when its engine died', alone, async (t) => {
+  const pi = await session(t);
+  const bindings = Symbol.for('gentle-pi:session-profile-bindings');
+  t.after(() => { delete globalThis[bindings]; });
+  const blocked = async () => (await pi.tell('tool_call', { toolName: 'subagent_run', input: { agent: 'reviewer' } }))?.block;
+  await pi.tell('before_agent_start');
+  assert.equal(await blocked(), true);
+  await assert.rejects(pi.call('run_agent', { role: 'reviewer', task: 'die' }));
+  globalThis[bindings] = new Map([['here', { origin: 'user', name: 'b', modelProfiles: {} }]]);
+  writeFileSync(join(pi.work, 'by'), 'openai/a');
+  assert.equal(await blocked(), undefined);
+});
+
+test('an engine that never answers delays one message, and a call starts another', alone, async (t) => {
+  const pi = await session(t);
+  writeFileSync(join(pi.work, 'agent-rpc'), 'setInterval(() => {}, 1000);');
+  await pi.tell('before_agent_start');
+  const at = Date.now();
+  await pi.tell('before_agent_start');
+  assert.ok(Date.now() - at < 5_000);
+  writeFileSync(join(pi.work, 'agent-rpc'), STAND_IN);
+  assert.equal((await pi.call('run_agent', { role: 'reviewer', task: 'x' })).content[0].text, 'result of x');
 });
 
 // ── The real Gentle Shell ─────────────────────────────────────────────────

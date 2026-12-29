@@ -18,8 +18,6 @@ const WIDGET = 'gentle-run-agents';
 const STOP_COMMAND = 'gentle-run-agents:stop';
 /** Who Gentle Shell can't run: only the engine knows these. */
 const OTHERS = ['claude-code', 'antigravity'];
-/** How the engine's description of `run_agent` says who runs a role. */
-const RUNS = /^- (.+?) \(([^/,()]+)(?:\/([^,)]+))?(?:, \w+)?\): /gm;
 const ACTIVE = ['running', 'queued', 'waiting'];
 /** The most a session's message waits for the engine to say its tools. */
 const LIST_MS = 10_000;
@@ -137,7 +135,8 @@ export default function runAgent(pi) {
   let engine;
   let listed; // the tools as they were registered
   let roles = new Map(); // by whom each runs, as the engine said
-  let rolesOf = 'null'; // with this profile
+  let rolesOf; // with this profile
+  let silent = false; // an engine that never answered: a call tries again
   let shown; // the last tasks told
   let modes; // who knows the permission mode
   let telling = Promise.resolve();
@@ -231,15 +230,19 @@ export default function runAgent(pi) {
   }
 
   /** This session's profile, as Gentle Shell keeps it: the one chosen here, else
-   * the one it started with. None when it isn't there: then the engine reads the
-   * files. */
+   * the one it started with, which can be none. Not known in one that follows
+   * the files: then the engine reads them. */
   function profile() {
     const id = session.sessionManager.getSessionId();
     const bound = globalThis[Symbol.for('gentle-pi:session-profile-bindings')]?.get(id);
     const follows = process.env.GENTLE_PI_PROFILE_FOLLOW === '1';
-    const own = bound?.origin === 'user' ? bound
-      : follows ? undefined : bound ?? globalThis[Symbol.for('gentle-pi:session-profile-freeze')]?.frozen?.get(id)?.profile;
-    return JSON.stringify(own?.modelProfiles ? { name: own.name, agents: own.modelProfiles } : null);
+    const told = (own) => JSON.stringify(own && { name: own.name, agents: own.modelProfiles ?? {} });
+    if (bound?.origin === 'user') return told(bound);
+    if (follows) return told(null);
+    if (bound) return told(bound);
+    const frozen = globalThis[Symbol.for('gentle-pi:session-profile-freeze')]?.frozen?.get(id);
+    const none = globalThis[Symbol.for('gentle-pi:session-profile-startup-none')]?.has(id);
+    return told(none ? {} : frozen ? frozen.profile ?? {} : null);
   }
 
   function tellProfile() {
@@ -255,6 +258,7 @@ export default function runAgent(pi) {
     description,
     parameters: inputSchema,
     async execute(_id, args, signal, onUpdate, context) {
+      silent = false;
       const asked = running();
       if (name === 'run_agent') {
         await tellMode();
@@ -274,23 +278,32 @@ export default function runAgent(pi) {
   });
 
   async function offer() {
-    let tools;
-    try {
+    const own = profile();
+    const same = own === rolesOf;
+    let [tools, now] = [[UNAVAILABLE], same ? roles : new Map()];
+    if (!silent) {
       const asked = running();
       tellProfile();
-      const own = asked.profile;
-      ({ tools } = await asked.request('tools/list', {}, { signal: AbortSignal.timeout(LIST_MS) }));
-      roles = new Map([...tools[0].description.matchAll(RUNS)].map(([, role, provider, model]) => [role, { provider, model }]));
-      rolesOf = own;
-    } catch {
-      if (listed) return;
-      tools = [UNAVAILABLE];
+      try {
+        ({ tools } = await asked.request('tools/list', {}, { signal: AbortSignal.timeout(LIST_MS) }));
+        now = new Map(Object.entries(tools[0]._meta?.roles ?? {}));
+        asked.answered = true;
+      } catch {
+        // One that answered before is only late, and may have agents at work.
+        silent = !asked.why && !asked.answered;
+        if (silent) {
+          asked.child.kill('SIGKILL');
+          engine = undefined;
+        }
+      }
     }
+    [roles, rolesOf] = [now, own];
+    if (listed && tools[0] === UNAVAILABLE) return;
     // A role or the profile can have changed.
-    const now = JSON.stringify(tools);
-    if (now === listed) return;
+    const said = JSON.stringify(tools);
+    if (said === listed) return;
     tools.forEach(register);
-    listed = tools[0] === UNAVAILABLE ? undefined : now;
+    listed = tools[0] === UNAVAILABLE ? undefined : said;
   }
 
   pi.registerCommand(STOP_COMMAND, {
@@ -307,7 +320,7 @@ export default function runAgent(pi) {
   pi.on('tool_call', async ({ toolName, input }) => {
     if (toolName !== 'subagent_run') return;
     // Another profile was chosen since the engine said who runs each role.
-    if (engine && rolesOf !== profile()) await offer();
+    if (rolesOf !== profile()) await offer();
     const by = roles.get(input.agent);
     if (!OTHERS.includes(by?.provider)) return;
     const model = by.model ? ` and model ${JSON.stringify(by.model)}` : '';
