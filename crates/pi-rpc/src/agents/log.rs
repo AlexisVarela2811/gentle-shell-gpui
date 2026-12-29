@@ -170,7 +170,13 @@ impl Log {
                 let message = &entry["message"];
                 self.count(message);
                 let answer = message["role"] == "assistant";
-                if !self.resumes || answer && !self.is_own(message) {
+                // What the user ran, no agent has read. What they keep out of
+                // it (`!!`), none has to.
+                let ran = message["role"] == "bashExecution";
+                if ran && message["excludeFromContext"] == true {
+                    return;
+                }
+                if !self.resumes || ran || answer && !self.is_own(message) {
                     self.caught_up = false;
                 } else if self.caught_up && answer && message["stopReason"] != "error" {
                     self.read = text(&entry["id"]);

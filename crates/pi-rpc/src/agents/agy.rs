@@ -413,8 +413,7 @@ impl Agy {
                 let efforts = THINKING_LEVELS.iter().filter(has);
                 Some(Model {
                     id: id.into(),
-                    // Claude's models too are Antigravity's here.
-                    name: format!("{} (Antigravity)", model["name"].as_str().unwrap_or(id)),
+                    name: model["name"].as_str().unwrap_or(id).into(),
                     efforts: efforts.map(|level| level.to_string()).collect(),
                 })
             })

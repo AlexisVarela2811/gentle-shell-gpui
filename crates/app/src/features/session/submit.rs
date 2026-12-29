@@ -398,17 +398,6 @@ impl SessionView {
         let Some((command, exclude)) = shell_command(command) else {
             return;
         };
-        if let Some(agent) = self.agent {
-            let why = language::text(cx, "session.agent.no_shell")
-                .replace("{agent}", &language::provider_name(cx, agent.provider()));
-            if let Some(message) = self.from_outside.take() {
-                let refused = Some(super::command_center::Refused::Unfit(why));
-                cx.emit(SessionEvent::Settled { message, refused });
-            } else {
-                self.note(why, cx);
-            }
-            return;
-        }
         let outside = self.from_outside.take();
         let command = command.to_string();
         let index = self.live_transcript().start_shell(command.clone());

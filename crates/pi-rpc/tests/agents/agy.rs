@@ -327,9 +327,9 @@ fn models_levels_and_commands_are_antigravitys() {
     assert_eq!(
         named,
         [
-            ("gemini-big", "The gemini-big (Antigravity)"),
-            ("claude-small", "The claude-small (Antigravity)"),
-            ("solo", "The solo (Antigravity)"),
+            ("gemini-big", "The gemini-big"),
+            ("claude-small", "The claude-small"),
+            ("solo", "The solo"),
         ]
     );
     assert!(models.iter().all(|m| m["provider"] == "antigravity"));

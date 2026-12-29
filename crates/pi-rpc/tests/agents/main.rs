@@ -17,6 +17,7 @@ mod profiles;
 mod roles;
 mod session_profile;
 mod sessions;
+mod shell;
 mod stand_in;
 mod tools_host;
 mod trust;

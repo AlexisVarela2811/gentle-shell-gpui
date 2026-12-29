@@ -289,7 +289,7 @@ These tools don't ask for permission: they only show you something, ask you or w
 
 Take your time with a review or a question: after two and a half minutes the agent is told to go on waiting. Your answer also reaches it when its turn ended meanwhile, and it goes on with it by itself. If you answered and stopped the turn before the agent went on, it usually hears it with your next message. A review stays open when you stop the turn: what you decide after that starts a new one. In the app, a surface says **Sent** once your answer was taken. If it wasn't, it says why and you can retry. The phone shows an answer as sent also when the agent had changed that surface meanwhile. The surfaces, designs and questions come from the Gentle Shell on your computer. On a busy computer, an Antigravity tab may have them only from your second message after it opens. If they can't start, the tab says why, the rest works, and your next messages try again, up to three times. A phone you open while the agent already waits for a review shows it once those two and a half minutes pass; one that was open shows it at once.
 
-What only Gentle Shell has isn't shown while a tab runs on one of them: plan limits, review mode, fork, clone, export, `!` commands, `/gentle:*` and automatic titles. **Use in this session** works in every tab. Their models aren't listed where agents run in WSL or a container: these agents run on the computer itself.
+`!` commands run in their tabs too, and what they said goes to the agent with your next message (`!!` keeps it from the agent). A new session of theirs starts in Gentle Shell's default permission mode; one you already had keeps its own. What only Gentle Shell has isn't shown while a tab runs on one of them: review mode, fork, clone, export, `/gentle:*` and automatic titles. **Use in this session** works in every tab. Their models aren't listed where agents run in WSL or a container: these agents run on the computer itself.
 
 <details>
 <summary><kbd>More</kbd> <strong>Known limits of Claude and Antigravity</strong></summary>
@@ -298,8 +298,10 @@ What only Gentle Shell has isn't shown while a tab runs on one of them: plan lim
 
 - **In a terminal**, Gentle Shell doesn't have these providers: a default profile that uses them for its orchestrator doesn't work there.
 - **A folder you don't trust.** Claude works without the project's settings, `CLAUDE.local.md` and the `CLAUDE.md` of the folders above. Antigravity doesn't start, as it can't leave them out, and asks again next time. No screen changes the answer you gave for Claude yet.
-- **Antigravity** doesn't say what a turn cost, can't stop only one of its own subagents, and ends the turn without a word when you deny something. Its cards of read files can be empty. Super YOLO isn't offered in its tabs.
+- **Antigravity** doesn't say what a turn cost, can't stop only one of its own subagents, and ends the turn without a word when you deny something. Its cards of read files can be empty. Super YOLO isn't offered in its tabs: when it is your default, they start in YOLO.
 - **A role keeps the permission mode it started with**, also when you lower the tab's. One that may run commands can write files with a command you approve, and Claude runs a few that only read, such as `cat`, without asking.
+- **Plan limits** show in a Claude tab once Claude tells them, which it does as it answers, and only the windows it tells: 5 hours, week or both. Antigravity doesn't tell its own.
+- **A change of model or profile that waits** is lost if the session starts again or its server stops meanwhile: choose it again.
 - **Network folders** that can't lock files don't start roles that write.
 - **From the phone**, an answer given while the machine takes over 30 seconds to reply shows that it did not answer, but it may have arrived. `/resume` of another machine can list a conversation of another folder that it can't open.
 

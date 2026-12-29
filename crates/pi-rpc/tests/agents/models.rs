@@ -100,7 +100,7 @@ fn antigravity_says_its_models_and_what_it_wrote_goes() {
     let ids: Vec<_> = models.iter().map(|m| m["id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["gemini-big", "claude-small", "solo"]);
     assert_eq!(models[0]["provider"], "antigravity");
-    assert_eq!(models[0]["name"], "The gemini-big (Antigravity)");
+    assert_eq!(models[0]["name"], "The gemini-big");
     // The folders of its sessions, where its login can be.
     let gemini = out.join("gemini").display().to_string();
     let args = folder.read("args");

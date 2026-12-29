@@ -405,7 +405,7 @@ fn models_levels_and_commands_are_claudes() {
 fn a_command_it_does_not_know_is_refused() {
     let folder = with_claude();
     let mut pi = folder.start();
-    for command in ["export_html", "fork", "bash", "made_up"] {
+    for command in ["export_html", "fork", "made_up"] {
         let error = pi.refused(json!({"type": command}));
         assert_eq!(error, format!("{command} isn't available with Claude"));
     }
@@ -1592,6 +1592,68 @@ fn it_starts_and_switches_sessions() {
     let args = folder.read("args");
     assert!(args.contains(&format!("--resume\n{}\n", native.as_str().unwrap())));
     assert!(folder.agent_ends(1) && folder.agent_ends(2));
+}
+
+// ── The plan's limits ─────────────────────────────────────────────────────
+
+/// As 2.1.354 tells them in its own stream, in the records Gentle Shell tells
+/// them with.
+#[test]
+fn the_plan_limits_are_the_ones_claude_tells() {
+    let folder = with_claude();
+    let window = |used: f64, resets: u64| json!({"utilization": used, "resetsAt": resets});
+    let tells = |status: &str, windows: Value| {
+        json!({"say": {"type": "rate_limit_event", "rate_limit_info": {"status": status,
+            "rateLimitType": "seven_day", "unifiedWindows": windows}}})
+    };
+    let another = window(0.75, 1_798_862_400);
+    let all = json!({"five_hour": window(0.5, 1_798_800_000),
+        "seven_day": window(0.25, 1_798_862_400), "another": another});
+    folder.script(
+        1,
+        &[
+            want_user("p"),
+            replay("p"),
+            tells("allowed", all),
+            // None that is known: nothing is told instead of a guess.
+            tells("allowed", json!({"another": another})),
+            tells("rejected", json!({"five_hour": window(1.0, 1_798_800_000)})),
+            done(0.0),
+        ],
+    );
+    let mut pi = folder.start();
+    let offered = pi.desktop("capabilities", json!({}));
+    let events = offered["data"]["events"].as_array().unwrap();
+    assert!(events.contains(&json!("rate_limit")), "{events:?}");
+    pi.prompt("go");
+    pi.settled();
+    let widgets = pi.all("extension_ui_request").into_iter();
+    let widgets = widgets.filter(|it| it["widgetKey"] == "gentle-desktop-rpc");
+    let mut told: Vec<_> = widgets.map(desktop_payload).collect();
+    told.retain(|said| said["event"] == "rate_limit");
+    for said in &mut told {
+        assert_eq!(said["data"]["source"], "response");
+        let snapshot = said["data"]["snapshots"][0].as_object_mut().unwrap();
+        assert!(snapshot.remove("fetchedAt").unwrap().is_u64());
+    }
+    let snapshot = |reached: bool, windows: Value| {
+        json!([{"provider": "claude-code", "status": "ok",
+            "limits": [{"name": "claude", "limitReached": reached, "windows": windows}]}])
+    };
+    let five = |used: f64| {
+        json!({"label": "5h", "usedPercent": used, "windowSeconds": 18_000,
+            "resetAt": 1_798_800_000_000u64})
+    };
+    let week = json!({"label": "7d", "usedPercent": 25.0, "windowSeconds": 604_800,
+        "resetAt": 1_798_862_400_000u64});
+    let told: Vec<_> = told.iter().map(|said| &said["data"]["snapshots"]).collect();
+    assert_eq!(
+        told,
+        [
+            &snapshot(false, json!([five(50.0), week])),
+            &snapshot(true, json!([five(100.0)])),
+        ]
+    );
 }
 
 // ── Claude's own subagents ────────────────────────────────────────────────

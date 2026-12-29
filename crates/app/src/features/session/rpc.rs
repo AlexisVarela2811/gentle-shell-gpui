@@ -826,9 +826,17 @@ impl SessionView {
             return;
         }
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(desktop_timeout(method))
-                .await;
+            let mut left = desktop_timeout(method);
+            while !left.is_zero() {
+                let step = left.min(Duration::from_secs(1));
+                cx.background_executor().timer(step).await;
+                // Its server keeps what is asked while it changes the agent.
+                match this.read_with(cx, |this, cx| this.next_model(cx).is_some()) {
+                    Ok(true) => {}
+                    Ok(false) => left -= step,
+                    Err(_) => return,
+                }
+            }
             let _ = this.update(cx, |this, cx| {
                 // Only its own request: a newer one has another generation.
                 this.expire_desktop(generation, method, cx);

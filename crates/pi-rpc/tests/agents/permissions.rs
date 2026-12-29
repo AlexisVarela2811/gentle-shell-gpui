@@ -4,8 +4,98 @@
 use serde_json::{Value, json};
 
 use crate::agy::{self, allow_or_deny, want_prompt, with_agy};
-use crate::claude::{asks_permission, with_claude};
+use crate::claude::{answers, asks_permission, with_claude};
 use crate::stand_in::*;
+
+/// What the user's Gentle Shell keeps as the mode of new sessions.
+fn default_is(folder: &Folder, text: &str) {
+    let config = folder.dir.join("gentle-ai");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("permission-mode.json"), text).unwrap();
+}
+
+fn mode_file(mode: &str) -> String {
+    json!({"schema": "gentle-pi.permission-mode/v1", "mode": mode}).to_string()
+}
+
+/// Claude's mode in its last start.
+fn started_in(folder: &Folder, pi: &mut Translator) -> String {
+    pi.get(json!({"type": "get_available_models"}));
+    let args = folder.read("args");
+    let mut args = args.lines().skip_while(|arg| *arg != "--permission-mode");
+    args.nth(1).unwrap().into()
+}
+
+#[test]
+fn a_new_session_begins_in_the_users_default_mode() {
+    let folder = with_claude();
+    default_is(&folder, &mode_file("yolo"));
+    let mut pi = folder.start();
+    assert_eq!(started_in(&folder, &mut pi), "acceptEdits");
+    // Whoever starts it again has to know, before anything is said.
+    let mode = pi.desktop("get_permission_mode", json!({}));
+    assert_eq!(mode["data"]["chosen_mode"], "yolo");
+    default_is(&folder, &mode_file("auto"));
+    pi.get(json!({"type": "new_session"}));
+    assert_eq!(started_in(&folder, &mut pi), "auto");
+
+    let folder = with_agy();
+    default_is(&folder, &mode_file("super-yolo"));
+    let mode = folder.start().desktop("get_permission_mode", json!({}));
+    assert_eq!(mode["data"]["mode"], "yolo", "the nearest it has");
+    assert_eq!(mode["data"]["chosen_mode"], "super-yolo");
+}
+
+/// Gentle Shell takes such a file for none too.
+#[test]
+fn a_default_mode_that_cannot_be_read_is_normal() {
+    let extra = json!({"schema": "gentle-pi.permission-mode/v1", "mode": "yolo", "more": 1});
+    let bad = [
+        "{",
+        r#"{"mode":"yolo"}"#,
+        &mode_file("free"),
+        &extra.to_string(),
+    ];
+    for text in bad {
+        let folder = with_claude();
+        default_is(&folder, text);
+        assert_eq!(
+            started_in(&folder, &mut folder.start()),
+            "default",
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn the_default_mode_never_changes_a_session_there_was() {
+    let folder = with_claude();
+    folder.script(1, &answers("Hi"));
+    default_is(&folder, &mode_file("auto"));
+    let mut pi = folder.start();
+    let file = pi.file();
+    pi.prompt("hi");
+    pi.settled();
+    pi.finish();
+    default_is(&folder, &mode_file("super-yolo"));
+    let mut pi = folder.start_with(&["--session", file.to_str().unwrap()]);
+    assert_eq!(started_in(&folder, &mut pi), "auto");
+    // One that doesn't say its own, and one closed before anything was said.
+    let text = std::fs::read_to_string(&file).unwrap();
+    let old = text.replace("gentle-agent.mode", "something.else");
+    assert_ne!(old, text);
+    let before = folder.dir.join("before.jsonl");
+    std::fs::write(&before, old).unwrap();
+    for file in [before, folder.dir.join("none.jsonl")] {
+        pi.get(json!({"type": "switch_session", "sessionPath": file}));
+        assert_eq!(
+            started_in(&folder, &mut pi),
+            "default",
+            "{}",
+            file.display()
+        );
+    }
+}
 
 fn claude_wants(tool: &str, input: Value, suggestions: Value) -> Folder {
     let folder = with_claude();

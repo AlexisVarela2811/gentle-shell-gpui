@@ -22,12 +22,13 @@ const METHODS: [&str; 10] = [
     "get_profile_binding",
     "apply_profile",
 ];
-const EVENTS: [&str; 5] = [
+const EVENTS: [&str; 6] = [
     "agents_update",
     "permission_mode_changed",
     "allowed_for_session",
     "profile_binding_changed",
     "profile_applied",
+    "rate_limit",
 ];
 
 const UNAVAILABLE: &str = "profiles_unavailable";

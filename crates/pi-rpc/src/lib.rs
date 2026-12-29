@@ -628,6 +628,19 @@ fn wait_child(child: &Mutex<Child>) -> Option<i32> {
     }
 }
 
+/// The program of the user's shell.
+pub fn user_shell() -> String {
+    let set = |name: &str| std::env::var(name).ok().filter(|s| !s.is_empty());
+    if cfg!(windows) {
+        return set("COMSPEC").unwrap_or_else(|| "powershell.exe".to_string());
+    }
+    let exists = |program: &String| std::path::Path::new(program).exists();
+    set("SHELL")
+        .filter(exists)
+        .or_else(|| Some("/bin/zsh".to_string()).filter(exists))
+        .unwrap_or_else(|| "/bin/sh".to_string())
+}
+
 /// Kill what is left of a backend (or any child started in its own process
 /// group) and reap it: on Unix its whole process group (the launcher, Pi
 /// and the tool processes still in it; a leader that exited moments ago

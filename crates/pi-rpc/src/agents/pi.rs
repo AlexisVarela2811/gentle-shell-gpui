@@ -121,6 +121,9 @@ pub(super) struct Pi {
     turn: bool,
     open: Option<Open>,
     held: Vec<Held>,
+    /// What the user ran while the agent works: it goes after its turn, as no
+    /// provider takes it between a call and its result.
+    ran: Vec<Value>,
     tools: HashMap<String, Running>,
     /// What we answered to calls of our tools, for their cards: the agent may
     /// not say it, or not all.
@@ -136,6 +139,12 @@ pub(super) struct Pi {
     next_ui: u64,
     /// The Desktop RPC events sent.
     pub events: u64,
+}
+
+/// Writes a record, whole: any thread can.
+pub(super) fn write(record: &Value) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{record}").and_then(|()| out.flush())
 }
 
 impl Running {
@@ -173,6 +182,7 @@ impl Pi {
             turn: false,
             open: None,
             held: Vec::new(),
+            ran: Vec::new(),
             tools: HashMap::new(),
             given: Vec::new(),
             again: HashMap::new(),
@@ -198,12 +208,9 @@ impl Pi {
     // ── Writing ──────────────────────────────────────────────────────────
 
     pub fn emit(&mut self, record: &Value) {
-        if self.silent {
-            return;
+        if !self.silent {
+            self.broken |= write(record).is_err();
         }
-        let mut out = std::io::stdout().lock();
-        let sent = writeln!(out, "{record}").and_then(|()| out.flush());
-        self.broken |= sent.is_err();
     }
 
     pub fn reply(&mut self, reply: Reply, result: Result<Value, String>) {
@@ -496,6 +503,7 @@ impl Pi {
     /// with it. A command can't take one, and leaves it for the next.
     pub fn handover(&mut self, is_command: bool, cwd: &Path) -> Option<String> {
         self.handed = false;
+        self.save_ran();
         if is_command && !self.log.caught_up {
             return None;
         }
@@ -533,6 +541,21 @@ impl Pi {
         };
         let message = json!({"role": "user", "content": content, "timestamp": now_ms()});
         self.whole_message(message);
+    }
+
+    /// The user ran a command, which `message` tells. Who asked for it shows it.
+    pub fn ran(&mut self, message: Value) {
+        self.ran.push(message);
+        if !self.busy() {
+            self.save_ran();
+        }
+    }
+
+    /// Keeps the commands that waited.
+    pub fn save_ran(&mut self) {
+        for message in std::mem::take(&mut self.ran) {
+            self.save("message", json!({"message": message}));
+        }
     }
 
     /// An extension's `message`, which shows as its card.
@@ -865,6 +888,7 @@ impl Pi {
         self.tools.clear();
         self.end_turn();
         self.running = false;
+        self.save_ran();
         self.end_retry(None);
         if aborted {
             self.dialogs.clear();
@@ -886,6 +910,7 @@ impl Pi {
         if self.running {
             self.settle(aborted);
         }
+        self.save_ran();
         self.answer_aborts();
     }
 
@@ -1068,6 +1093,7 @@ impl Pi {
     /// Nothing runs after a compaction: a stop has its answer, and the next
     /// message queued meanwhile goes.
     pub fn idle(&mut self) -> Option<Message> {
+        self.save_ran();
         self.answer_aborts();
         self.take_queued()
     }

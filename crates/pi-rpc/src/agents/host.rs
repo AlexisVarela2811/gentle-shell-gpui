@@ -19,11 +19,12 @@ use super::mcp::{self, Request, Server};
 use super::pi::Pi;
 use super::profile::{self, Profile};
 use super::sessions::{self, Place, Query};
+use super::shell::Shell;
 use super::tools_host::{self, EVENT, Prompt, ToolsHost, Untold, When};
 use super::trust::{self, Trust};
 use super::{Agent, Answer, Image, Link, Message, Options, Reply, now_ms, uuid};
 use crate::StderrTail;
-use crate::desktop_rpc::SessionsScope;
+use crate::desktop_rpc::{PermissionMode, SessionsScope};
 use crate::harness::{self, Harness};
 
 /// How long the agent has to end by itself. Whoever started us waits 3 s
@@ -52,6 +53,8 @@ pub(super) enum Input {
     Tools(tools_host::Event),
     /// The conversations `reply` waits for were read.
     Listed { reply: Reply, page: Value },
+    /// The `number`th command of the user ended.
+    Ran { number: u32 },
 }
 
 /// Gentle's own tools: their server, the agents one of them runs, and the
@@ -85,6 +88,9 @@ struct Host {
     gentle: Option<Gentle>,
     /// What the agent has to know with the next message.
     later: Vec<Message>,
+    /// The commands of the user that run, and how many there were.
+    shells: Vec<(Shell, Reply)>,
+    ran: u32,
 }
 
 struct Asking {
@@ -113,7 +119,7 @@ pub(super) fn run(mut options: Options) -> Result<i32> {
     let spec = options.spec;
     let mut log = match &options.session {
         Some(file) => Log::open(file, spec, &cwd)?,
-        None => Log::create(&sessions, spec, &cwd),
+        None => new_log(&sessions, &options, &cwd),
     };
     for (chosen, given) in [
         (&mut log.chosen_model, &options.model),
@@ -164,6 +170,8 @@ pub(super) fn run(mut options: Options) -> Result<i32> {
         asking: None,
         gentle,
         later: Vec::new(),
+        shells: Vec::new(),
+        ran: 0,
     };
     match host.options.harness.clone() {
         // It can take seconds, and the session has to show meanwhile.
@@ -181,6 +189,8 @@ pub(super) fn run(mut options: Options) -> Result<i32> {
     // All at the same time: whoever started us doesn't wait long.
     let deadline = Instant::now() + GRACE + Duration::from_millis(600);
     let mut tools = None;
+    host.end_shells();
+    host.pi.save_ran();
     if let Some(gentle) = &mut host.gentle {
         gentle.children.end();
         tools = gentle.tools.end(&mut host.pi);
@@ -195,6 +205,31 @@ pub(super) fn run(mut options: Options) -> Result<i32> {
         let _ = tools.join();
     }
     ended
+}
+
+/// A new conversation, in the permission mode that the user's Gentle Shell
+/// begins its own with. One there was keeps its mode, and a role has its
+/// session's.
+fn new_log(sessions: &Path, options: &Options, cwd: &Path) -> Log {
+    let mut log = Log::create(sessions, options.spec, cwd);
+    if options.role_prompt.is_none()
+        && let Some(mode) = default_mode()
+    {
+        // It waits for the first message: nothing is written yet, or fails.
+        let _ = log.mode(&mode);
+    }
+    log
+}
+
+/// The user's default permission mode, as Gentle Shell keeps and reads it
+/// (`lib/permission-mode-policy.ts`): none in a file that isn't just so.
+fn default_mode() -> Option<String> {
+    let file = crate::resolve_homes().config.join("permission-mode.json");
+    let kept: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    let mode = kept["mode"].as_str()?;
+    mode.parse::<PermissionMode>().ok()?;
+    let whole = json!({"schema": "gentle-pi.permission-mode/v1", "mode": mode});
+    (kept == whole).then(|| mode.into())
 }
 
 /// Starts the agent on the conversation of `pi.log`.
@@ -447,6 +482,12 @@ impl Host {
                     }
                 }
                 Input::Listed { reply, page } => self.pi.reply(reply, Ok(page)),
+                Input::Ran { number } => {
+                    let at = self.shells.iter().position(|it| it.0.number == number);
+                    if let Some((shell, reply)) = at.map(|at| self.shells.remove(at)) {
+                        self.ran(shell, reply);
+                    }
+                }
                 Input::Command(command) => self.command(command)?,
                 Input::Closed => return Ok(0),
                 #[cfg(unix)]
@@ -865,6 +906,29 @@ impl Host {
                 }
                 None => Err("A session name can't be empty".into()),
             },
+            // Only the user's: a role does what its agent asks for.
+            "bash" if self.options.role_prompt.is_none() => {
+                self.ran += 1;
+                let (number, input) = (self.ran, self.input.clone());
+                let ended = move || {
+                    let _ = input.send(Input::Ran { number });
+                };
+                let id = match &reply {
+                    Reply::Rpc { id, .. } => id.clone(),
+                    _ => Value::Null,
+                };
+                match Shell::start(command, id, &self.cwd, number, ended) {
+                    Ok(shell) => {
+                        self.shells.push((shell, reply));
+                        return None;
+                    }
+                    Err(error) => Err(format!("{error:#}")),
+                }
+            }
+            "abort_bash" if self.options.role_prompt.is_none() => {
+                self.shells.iter().for_each(|(shell, _)| shell.stop());
+                Ok(Value::Null)
+            }
             "new_session" => return self.change_session(None, reply),
             "switch_session" => {
                 let path = text("sessionPath").into();
@@ -876,6 +940,29 @@ impl Host {
             )),
         };
         Some((reply, result))
+    }
+
+    /// Keeps what `shell` said, and tells it.
+    fn ran(&mut self, shell: Shell, reply: Reply) {
+        let mut message = json!({"role": "bashExecution", "command": shell.command});
+        if shell.hidden {
+            message["excludeFromContext"] = json!(true);
+        }
+        let result = shell.result();
+        for (key, value) in result.as_object().into_iter().flatten() {
+            message[key] = value.clone();
+        }
+        message["timestamp"] = json!(now_ms());
+        self.pi.ran(message);
+        self.pi.reply(reply, Ok(result));
+    }
+
+    /// The user's commands end with the conversation they were run in.
+    fn end_shells(&mut self) {
+        self.shells.iter().for_each(|(shell, _)| shell.stop());
+        for (shell, reply) in std::mem::take(&mut self.shells) {
+            self.ran(shell, reply);
+        }
     }
 
     /// Its answer, when the model there is doesn't take that one.
@@ -1037,7 +1124,7 @@ impl Host {
         let spec = self.options.spec;
         match path {
             Some(path) => Log::open(path, spec, &self.cwd).map_err(|error| format!("{error:#}")),
-            None => Ok(Log::create(&self.sessions, spec, &self.cwd)),
+            None => Ok(new_log(&self.sessions, &self.options, &self.cwd)),
         }
     }
 
@@ -1116,6 +1203,7 @@ impl Host {
             gentle.tools.leave(pi, server);
         }
         self.later.clear();
+        self.end_shells();
         self.pi.cut(true);
         self.start += 1;
         self.pi.replace_log(log);

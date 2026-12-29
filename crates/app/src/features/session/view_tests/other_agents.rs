@@ -2,8 +2,11 @@
 //! what never leaves it. Nothing starts a process, so these run on every
 //! system.
 
+use std::time::Duration;
+
 use gentle_core::agent_help::install_command;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use pi_rpc::desktop_rpc::{ConfigStore, SCHEMA, WIDGET_KEY};
 use pi_rpc::remote::plain;
 use pi_rpc::remote::relay::{self, Agent, SessionInfo};
 use serde_json::json;
@@ -81,8 +84,8 @@ fn the_menu_leaves_out_what_only_gentle_shell_does(cx: &mut TestAppContext) {
     }
 }
 
-/// S7: one of Gentle Shell's commands, or a `!shell` one, written in another
-/// agent's tab is answered there: the agent never gets it as a message.
+/// S7: one of Gentle Shell's commands written in another agent's tab is
+/// answered there: the agent never gets it as a message.
 #[gpui::test]
 fn gentle_shells_commands_never_reach_another_agent(cx: &mut TestAppContext) {
     let (view, mut played, cx) = remote_tab(vec![listed_by(Some(Agent::Claude))], cx);
@@ -93,11 +96,6 @@ fn gentle_shells_commands_never_reach_another_agent(cx: &mut TestAppContext) {
         assert!(said.contains(&expected), "{command}: {said}");
         assert_eq!(composer_text(&view, cx), "");
     }
-    let said = says(&view, cx, "!ls");
-    assert!(
-        said.contains("Commands with ! don't work with Anthropic · subscription"),
-        "{said}"
-    );
     played.settle(&view, cx);
     let asked = played.sent_of("request");
     let prompts = asked
@@ -110,6 +108,84 @@ fn gentle_shells_commands_never_reach_another_agent(cx: &mut TestAppContext) {
     let kinds: Vec<_> = asked.iter().map(|sent| &sent["command"]["type"]).collect();
     assert!(kinds.contains(&&json!("new_session")), "{kinds:?}");
     assert!(!kinds.contains(&&json!("prompt")), "{kinds:?}");
+}
+
+/// S13: a `!command` runs and stops the same in every tab.
+#[gpui::test]
+fn a_shell_command_runs_with_any_agent(cx: &mut TestAppContext) {
+    for agent in [None, Some(Agent::Claude), Some(Agent::Antigravity)] {
+        let (view, mut played, cx) = remote_tab(vec![listed_by(agent)], cx);
+        for (typed, hidden) in [("!ls", false), ("!!ls", true)] {
+            played.sent.clear();
+            says(&view, cx, typed);
+            played.settle(&view, cx);
+            let sent = played.sent_of("request");
+            let bash = sent.iter().find(|sent| sent["command"]["type"] == "bash");
+            let bash = &bash.unwrap_or_else(|| panic!("{agent:?}: {sent:?}"))["command"];
+            assert_eq!(bash["command"], "ls");
+            assert_eq!(bash["excludeFromContext"], hidden);
+            view.update(cx, |view, cx| view.stop(cx));
+            played.settle(&view, cx);
+            answer(&played, "abort_bash", json!({"success": true}));
+            let ended = json!({"output": "a.txt\n", "cancelled": true, "truncated": false});
+            answer(&played, "bash", json!({"success": true, "data": ended}));
+            played.settle(&view, cx);
+            let items = view.read_with(cx, |view, _| format!("{:?}", view.transcript.items));
+            assert!(items.contains("a.txt"), "{items}");
+        }
+    }
+}
+
+/// S13: the limits its program tells show as Gentle Shell's do, and only
+/// those: the app asks nobody.
+#[gpui::test]
+fn the_plan_limits_an_agent_tells_show(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = remote_tab(vec![listed_by(Some(Agent::Claude))], cx);
+    view.update(cx, |view, cx| {
+        view.models.current = Some(model("claude-code", "fable", "Fable"));
+        cx.notify();
+    });
+    played.settle(&view, cx);
+    assert!(!drawn(cx, "plan-limits-chip"));
+    assert!(played.sent_of("desktop").is_empty());
+    let limits = json!([{"name": "claude", "limitReached": false, "windows": [{"label": "7d",
+        "usedPercent": 23, "windowSeconds": 604_800, "resetAt": null}]}]);
+    let snapshot = json!({"provider": "claude-code", "status": "ok", "fetchedAt": 1,
+        "limits": limits});
+    let said = json!({"schema": SCHEMA, "kind": "event", "seq": 2, "event": "rate_limit",
+        "data": {"source": "response", "snapshots": [snapshot]}});
+    let widget = json!({"type": "extension_ui_request", "id": "w", "method": "setWidget",
+        "widgetKey": WIDGET_KEY, "widgetLines": [said.to_string()]});
+    played.session.deliver(&relay::event(SESSION, widget));
+    played.settle(&view, cx);
+    assert!(drawn(cx, "plan-limits-chip"));
+}
+
+/// While its server changes what runs it, a session answers nothing: a
+/// request's time doesn't count then. One that is only slow runs out of it.
+#[gpui::test]
+fn a_change_of_agent_is_no_time_out(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = on_opus(cx);
+    let timed_out = |view: &Entity<SessionView>, cx: &mut VisualTestContext| {
+        let items = view.read_with(cx, |view, _| format!("{:?}", view.transcript.items));
+        items.contains("timed out")
+    };
+    view.update(cx, |view, cx| {
+        view.config_get(ConfigStore::Models, cx).unwrap();
+    });
+    played.settle(&view, cx);
+    let wait = |played: &mut Played, seconds: u64, cx: &mut VisualTestContext| {
+        cx.executor().advance_clock(Duration::from_secs(seconds));
+        played.settle(&view, cx);
+    };
+    list(None, Some("claude-code/fable"), cx);
+    wait(&mut played, 60, cx);
+    assert!(!timed_out(&view, cx), "it changes");
+    list(Some(Agent::Claude), None, cx);
+    wait(&mut played, 8, cx);
+    assert!(!timed_out(&view, cx), "it has its time still");
+    wait(&mut played, 4, cx);
+    assert!(timed_out(&view, cx), "it is only slow");
 }
 
 /// S9: a change of Agent UI reaches every tab of this computer, whoever runs

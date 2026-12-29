@@ -30,6 +30,7 @@ mod profile;
 mod questions;
 mod roles;
 mod sessions;
+mod shell;
 mod subagents;
 mod tools;
 mod tools_host;

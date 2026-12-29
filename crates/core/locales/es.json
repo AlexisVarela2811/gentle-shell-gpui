@@ -1031,7 +1031,6 @@
   "session.submit.coming_soon": "va a llegar pronto a Gentle Desktop.",
   "session.submit.fork_pending": "Espera a que termine el fork de la conversación.",
   "session.agent.no_command": "{command} no funciona con {agent}",
-  "session.agent.no_shell": "Los comandos con ! no funcionan con {agent}. Córrelos en una pestaña de terminal.",
   "session.agent.not_installed": "{agent} necesita su programa, que no está instalado en el equipo donde corre esta sesión.",
   "session.agent.not_signed_in": "{agent} no tiene la sesión iniciada en el equipo donde corre esta sesión.",
   "session.agent.open_terminal": "Abrir una terminal",

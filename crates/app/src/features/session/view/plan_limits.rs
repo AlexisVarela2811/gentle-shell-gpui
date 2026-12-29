@@ -296,10 +296,6 @@ impl SessionView {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> Option<Popover> {
-        // It counts the plans signed in to in Gentle Shell.
-        if self.agent.is_some() {
-            return None;
-        }
         let snapshot = self.subscription_snapshot(cx);
         let chip = plan_chip(
             &snapshot.providers,
@@ -315,7 +311,8 @@ impl SessionView {
             // Hidden without data, so its card can't open to ask for it: once
             // the session has a model, ask here (seeding is idempotent and a
             // no-op on Shells without the method), throttled.
-            if self.models.current.is_some() {
+            // Another agent tells its own when it knows them.
+            if self.models.current.is_some() && self.agent.is_none() {
                 self.ask_plan_usage(cx);
             }
             return None;

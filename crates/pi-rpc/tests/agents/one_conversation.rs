@@ -402,6 +402,53 @@ fn the_note_says_what_was_said_and_never_shows() {
     }
 }
 
+/// What the user ran is told as what was said, but for what they kept out.
+#[test]
+fn the_note_has_the_commands_the_user_ran() {
+    let folder = Folder::of("claude");
+    folder.script(1, &answers("Blue"));
+    let ran = |command: &str, more: Value| {
+        let mut message = json!({"role": "bashExecution", "command": command, "output": "",
+            "exitCode": 0, "cancelled": false, "truncated": false, "timestamp": 3});
+        for (key, value) in more.as_object().unwrap() {
+            message[key] = value.clone();
+        }
+        json!({"type": "message", "message": message})
+    };
+    let [first, second] = talk();
+    let long = json!({"output": "y".repeat(40_000), "truncated": true, "fullOutputPath": "/t/x"});
+    let entries = [
+        first,
+        ran("make red", json!({"output": "no paint\n", "exitCode": 2})),
+        ran(
+            "cat key",
+            json!({"output": "secret", "excludeFromContext": true}),
+        ),
+        ran("sleep 9", json!({"exitCode": null, "cancelled": true})),
+        ran("cat long", long),
+        second,
+    ];
+    let file = gentle_shells(&folder, &entries);
+    turn(&folder, &file, "Paint it blue");
+    let prompt = sent(&folder).remove(0);
+    let said = prompt
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok());
+    let said: Vec<Value> = said.collect();
+    assert_eq!(
+        said,
+        [
+            json!({"user": "Paint it red"}),
+            json!({"user_ran": "make red", "output": "no paint\n", "exit_code": 2}),
+            json!({"user_ran": "sleep 9", "cancelled": true}),
+            json!({"user_ran": "cat long", "output": "(too long to repeat here)",
+                "truncated": true, "full_output": "/t/x"}),
+            json!({"assistant": "It is red"}),
+        ]
+    );
+    assert!(!prompt.contains("cat key"), "{prompt}");
+}
+
 #[test]
 fn a_long_talk_leaves_only_its_last_messages() {
     let folder = Folder::of("claude");

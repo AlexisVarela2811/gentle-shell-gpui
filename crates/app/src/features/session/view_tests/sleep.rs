@@ -275,7 +275,7 @@ fn desktop_answer(message: &Value) -> Vec<Value> {
             let data = match document["method"].as_str() {
                 Some("capabilities") => json!({"schema": SCHEMA, "command": PROMPT_COMMAND,
                     "widget": WIDGET_KEY, "methods": ["get_status", "get_snapshot", "get_config"],
-                    "events": []}),
+                    "events": ["rate_limit"]}),
                 Some("get_snapshot") => json!({"schema": SCHEMA, "sequence": 1, "state": {}}),
                 _ => return vec![handled()],
             };

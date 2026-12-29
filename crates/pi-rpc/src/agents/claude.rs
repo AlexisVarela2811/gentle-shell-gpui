@@ -20,7 +20,7 @@ use super::subagents::Task;
 use super::tools::{ENGRAM, is_memory};
 use super::{
     ALLOW, ALLOW_SESSION, Agent, Answer, DENY, Dialog, Link, Message, Model, Options, Reply, Spec,
-    permission_title, roles, uuid,
+    now_ms, permission_title, roles, uuid,
 };
 
 pub(super) const SPEC: Spec = Spec {
@@ -769,6 +769,7 @@ impl Agent for Claude {
             Some("user") => self.user(record, pi),
             Some("system") => self.system(record, pi, link),
             Some("result") => return Ok(self.result(record, pi)),
+            Some("rate_limit_event") => plan_limits(&record["rate_limit_info"], pi),
             _ => {}
         }
         Ok(None)
@@ -897,6 +898,34 @@ fn initialized(data: &Value, pi: &mut Pi) {
     if let Some(mode) = data["current_permission_mode"].as_str() {
         pi.started_in(pi_mode(mode));
     }
+}
+
+/// What claude tells of the plan's limits, as Gentle Shell tells them.
+/// Nothing when it has none of the two windows the app shows.
+fn plan_limits(told: &Value, pi: &mut Pi) {
+    let windows: Vec<_> = [
+        ("five_hour", "5h", 5 * 3_600),
+        ("seven_day", "7d", 7 * 86_400),
+    ]
+    .into_iter()
+    .filter_map(|(name, label, seconds)| {
+        let window = &told["unifiedWindows"][name];
+        let resets = window["resetsAt"].as_u64().map(|seconds| seconds * 1_000);
+        Some(
+            json!({"label": label, "usedPercent": window["utilization"].as_f64()? * 100.0,
+            "windowSeconds": seconds, "resetAt": resets}),
+        )
+    })
+    .collect();
+    if windows.is_empty() {
+        return;
+    }
+    let limits = json!([{"name": "claude", "limitReached": told["status"] == "rejected",
+        "windows": windows}]);
+    let snapshot = json!({"provider": pi.provider, "status": "ok", "fetchedAt": now_ms(),
+        "limits": limits});
+    let data = json!({"source": "response", "snapshots": [snapshot]});
+    pi.desktop_event("rate_limit", data);
 }
 
 /// Claude's permission mode for one of Gentle Shell's.
