@@ -24,7 +24,7 @@ use super::{
 pub(super) const SPEC: Spec = Spec {
     kind: "claude",
     name: "Claude",
-    provider: "claude-code",
+    provider: crate::remote::relay::Agent::Claude.provider(),
     program: "claude",
     install: "install Claude Code first",
     has_project_settings: project::has_settings,

@@ -293,10 +293,13 @@ impl Pi {
     // ── What the agent offers ────────────────────────────────────────────
 
     /// The current model as Pi describes one. Before the agent names it, the
-    /// one that answered last here, or a stand-in the first message replaces.
+    /// one the user chose, the one that answered last here, or a stand-in the
+    /// first message replaces.
     pub fn model_info(&self) -> Value {
         let known = self.model.as_deref();
-        let id = known.or(self.log.last_model.as_deref());
+        let before = self.log.chosen_model.as_ref();
+        let before = before.or(self.log.last_model.as_ref());
+        let id = known.or(before.map(String::as_str));
         let model = self.models.iter().find(|m| Some(&*m.id) == id);
         let mut info = match (model, id) {
             (Some(model), _) => model.info(self.provider),

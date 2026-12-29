@@ -229,7 +229,9 @@
 //!   `since` (Unix milliseconds the state began), for `error`, `error`,
 //!   `restored` while a session it brought back after a restart hasn't run,
 //!   `closed` while one closed with `undo` waits to stop, and `agent`
-//!   ([`Agent`]) when it doesn't run Gentle Shell.
+//!   ([`Agent`]) when it doesn't run Gentle Shell. `nextModel`, as
+//!   `provider/model`, is the one it goes on with once its work ends: its
+//!   `set_model` asked for a model of another agent, and is answered then.
 //!   For the Command center it adds, all of it bounded and optional:
 //!   `question` ([`Question`]: `id`, `method`, `title`, `message`, `options`,
 //!   when it was `asked`, and `cut` when it is longer than this says), the one
@@ -553,6 +555,22 @@ impl Agent {
 
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|agent| agent.as_str() == name)
+    }
+
+    /// The provider its models are of, in profiles, conversations and lists.
+    /// Gentle Shell has none of that name.
+    pub const fn provider(self) -> &'static str {
+        match self {
+            Self::Claude => "claude-code",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    /// The agent that runs the models of `provider`; `None` is Gentle Shell.
+    pub fn of_provider(provider: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|agent| agent.provider() == provider)
     }
 
     /// The program a machine has it by.

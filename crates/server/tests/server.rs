@@ -12,6 +12,9 @@ use pi_rpc::remote::relay;
 use pi_rpc::remote::{Connection, Stream, plain};
 use serde_json::{Value, json};
 
+#[path = "server/engines.rs"]
+mod engines;
+
 const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 
 /// A stand-in for `gentle-shell --mode rpc`: it answers every command with

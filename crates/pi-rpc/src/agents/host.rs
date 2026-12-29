@@ -110,16 +110,19 @@ pub(super) fn run(mut options: Options) -> Result<i32> {
     let sessions = options.sessions.clone().or_else(beside);
     let sessions = sessions.ok_or_else(|| anyhow!("There is nowhere to keep sessions"))?;
     let spec = options.spec;
-    let log = match &options.session {
+    let mut log = match &options.session {
         Some(file) => Log::open(file, spec, &cwd)?,
-        None => {
-            let mut log = Log::create(&sessions, spec, &cwd);
-            log.chosen_model = options.model.clone();
-            log.chosen_effort = options.effort.clone();
-            log.chosen_mode = options.mode.clone();
-            log
-        }
+        None => Log::create(&sessions, spec, &cwd),
     };
+    for (chosen, given) in [
+        (&mut log.chosen_model, &options.model),
+        (&mut log.chosen_effort, &options.effort),
+        (&mut log.chosen_mode, &options.mode),
+    ] {
+        if given.is_some() {
+            chosen.clone_from(given);
+        }
+    }
     let (input, inputs) = channel();
     #[cfg(unix)]
     on_signal(input.clone())?;

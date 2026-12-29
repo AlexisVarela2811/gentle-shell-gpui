@@ -25,7 +25,7 @@ use super::{
 pub(super) const SPEC: Spec = Spec {
     kind: "agy",
     name: "Antigravity",
-    provider: "antigravity",
+    provider: crate::remote::relay::Agent::Antigravity.provider(),
     program: "agy",
     install: "install Antigravity first",
     has_project_settings: project::has_settings,

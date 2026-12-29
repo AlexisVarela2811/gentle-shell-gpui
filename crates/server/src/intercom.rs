@@ -1508,21 +1508,41 @@ fn turn_off(server: &Server, session: &Hosted, had: Option<&Reached>) -> Result<
 /// Send `session`'s agent one `session_intercom` request: whether it is
 /// reachable then, or the code it refused with.
 fn ask(server: &Server, session: &Hosted, params: Value) -> Result<bool, String> {
-    let (tag, request) = (server.next(), "intercom");
+    let method = "session_intercom";
+    let tag = server.next();
+    let data = ask_desktop(&session.process, tag, method, params, AGENT_DEADLINE)?;
+    Ok(data["on"] == true)
+}
+
+const DESKTOP_REQUEST: &str = "server";
+
+/// The command of the Desktop request `method`, under the server's `tag`.
+pub(crate) fn desktop(tag: u64, method: &str, params: Value) -> Result<Value, String> {
     let payload = json!({
         "schema": pi_rpc::desktop_rpc::SCHEMA,
-        "requestId": request,
-        "method": "session_intercom",
+        "requestId": DESKTOP_REQUEST,
+        "method": method,
         "params": params,
     });
-    let command = relay::desktop_command(&payload.to_string(), tag)?;
+    relay::desktop_command(&payload.to_string(), tag)
+}
+
+/// Send `process` that request and wait for its data, or the code it refused
+/// with.
+pub(crate) fn ask_desktop(
+    process: &PiProcess,
+    tag: u64,
+    method: &str,
+    params: Value,
+    deadline: Duration,
+) -> Result<Value, String> {
+    let command = desktop(tag, method, params)?;
     let (sink, records) = async_channel::unbounded();
-    session.process.tap(sink);
-    session
-        .process
+    process.tap(sink);
+    process
         .relay(command)
         .map_err(|error| format!("{error:#}"))?;
-    let until = Instant::now() + AGENT_DEADLINE;
+    let until = Instant::now() + deadline;
     loop {
         let record = match records.try_recv() {
             Ok(record) => record,
@@ -1540,10 +1560,10 @@ fn ask(server: &Server, session: &Hosted, params: Value) -> Result<bool, String>
             .and_then(|record| {
                 serde_json::from_str::<Value>(record["widgetLines"][0].as_str()?).ok()
             })
-            .filter(|answer| answer["requestId"] == request);
-        if let Some(answer) = answer {
+            .filter(|answer| answer["requestId"] == DESKTOP_REQUEST);
+        if let Some(mut answer) = answer {
             return if answer["ok"] == true {
-                Ok(answer["data"]["on"] == true)
+                Ok(answer["data"].take())
             } else {
                 Err(answer["error"]["code"]
                     .as_str()

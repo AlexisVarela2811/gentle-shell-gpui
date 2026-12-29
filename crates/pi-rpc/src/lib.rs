@@ -288,23 +288,29 @@ impl PiProcess {
     /// error once `deadline` passes without one (the response, if it comes
     /// later, is dropped).
     pub fn request_blocking(&self, command: Value, deadline: Duration) -> Result<Response> {
-        let rx = self.send(command)?;
-        let (tx, waited) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(rx.recv_blocking());
-        });
-        let response = waited
+        self.ask(command)?
             .recv_timeout(deadline)
             .map_err(|_| anyhow!("gentle-shell did not answer within {deadline:?}"))?
-            .map_err(|_| anyhow!("gentle-shell exited before answering"))?;
-        if response.success {
-            Ok(response)
-        } else {
-            Err(anyhow!(
-                "{}",
-                response.error.unwrap_or_else(|| "command failed".into())
-            ))
-        }
+    }
+
+    /// [`Self::request`] for a thread that does something else meanwhile:
+    /// the command is written now, and what `request` resolves to comes in
+    /// the receiver.
+    pub fn ask(&self, command: Value) -> Result<std::sync::mpsc::Receiver<Result<Response>>> {
+        let rx = self.send(command)?;
+        let (tx, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let response = match rx.recv_blocking() {
+                Ok(response) if response.success => Ok(response),
+                Ok(response) => Err(anyhow!(
+                    "{}",
+                    response.error.unwrap_or_else(|| "command failed".into())
+                )),
+                Err(_) => Err(anyhow!("gentle-shell exited before answering")),
+            };
+            let _ = tx.send(response);
+        });
+        Ok(answer)
     }
 
     /// Give `command` a fresh `id`, which it returns.
