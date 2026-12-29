@@ -5,14 +5,16 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use gentle_core::screen::elements::{Listed, Numbering, is_bare, list, list_all, outline, shows};
 use gentle_core::screen::{
-    Mode, Op, Step, Still, Until, Wait, Window, error, matches, may_drive, ok, parse_args,
+    Mode, Op, Step, Still, Until, Wait, Window, error, matches, may_drive, ok, on_top, parse_args,
     parse_keys, pick, picture_size, run_steps,
 };
 use image::RgbImage;
 use serde_json::{Value, json};
 
-use super::native;
+use super::elements::{self, Place};
+use super::{NO_ELEMENTS, native, numbers};
 
 /// `gentle-shell-gpui --screen <args>`: the exit code (1 for an error, 2
 /// for bad arguments, 124 for a timeout).
@@ -36,7 +38,18 @@ pub fn run(args: Vec<String>) -> i32 {
 }
 
 fn answer(op: Op) -> Result<Value, Value> {
+    if op.needs_elements() && !cfg!(target_os = "macos") {
+        return Err(error("unsupported", NO_ELEMENTS));
+    }
     let mut launched = Launched::load();
+    // Not before an input, which has nothing to wait for.
+    if op.input_window().is_none()
+        && let Some(dir) = numbers::dir()
+    {
+        numbers::forget(&dir, |window, pid| {
+            super::owner(window).is_ok_and(|owner| owner != Some(pid))
+        });
+    }
     match op {
         Op::Windows { app, pid } => {
             let list: Vec<Value> = windows()?
@@ -71,12 +84,30 @@ fn answer(op: Op) -> Result<Value, Value> {
             let picture = native::capture_window(&found).map_err(|e| error("failed", e))?;
             save(picture, Some(&found))
         }
+        Op::Elements { window } => {
+            let w = drivable(&launched, window)?;
+            native::input_ready().map_err(|e| error("permission", e))?;
+            let last = numbers(&w).unwrap_or_else(|| Numbering::new(w.pid));
+            let read = number(&w, last)?;
+            let mut text = outline(&read.listed, &read.numbers);
+            if is_bare(&read.listed) {
+                text += "\n(almost nothing in this window is accessible: ask again if it is still loading, else use its screenshot, and x and y)";
+            }
+            let mut answer = json!({ "window": w.id, "elements": text.trim_start() });
+            if read.truncated {
+                answer["truncated"] = true.into();
+            }
+            Ok(ok(answer))
+        }
         Op::Quit { pid } => {
             if !launched.pids.contains(&pid) {
                 return Err(error(
                     "not_allowed",
                     "gentle-screen only quits apps it launched",
                 ));
+            }
+            if let Some(dir) = numbers::dir() {
+                numbers::forget(&dir, |_, of| may_drive(of, &[pid], native::parent));
             }
             stop(pid);
             launched.pids.retain(|p| *p != pid);
@@ -129,7 +160,77 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
         return Ok(ok(answer));
     }
     std::thread::sleep(SETTLE);
-    Ok(ok(with_picture(answer, id)))
+    Ok(ok(with_picture(with_changes(answer, id), id)))
+}
+
+/// The numbers window `w`'s last `elements` gave, if it was asked for them.
+fn numbers(w: &Window) -> Option<Numbering> {
+    numbers::load(&numbers::dir()?, w)
+}
+
+/// A window's elements, numbered.
+struct Numbered {
+    listed: Vec<Listed>,
+    numbers: Vec<u32>,
+    changes: String,
+    truncated: bool,
+}
+
+/// Read window `w`'s elements, number them after `last`, and keep that as
+/// its last answer.
+fn number(w: &Window, mut last: Numbering) -> Result<Numbered, Value> {
+    let reading = elements::read(w).map_err(|e| error("failed", e))?;
+    let (listed, cut) = list(&reading.nodes);
+    let truncated = reading.truncated || cut;
+    let (numbers, changes) = last.number(&listed, truncated);
+    let dir = numbers::dir().ok_or_else(|| error("failed", "no data folder to number them in"))?;
+    numbers::save(&dir, w, &last).map_err(|e| {
+        error(
+            "failed",
+            format!("couldn't keep the elements' numbers: {e}"),
+        )
+    })?;
+    Ok(Numbered {
+        listed,
+        numbers,
+        changes,
+        truncated,
+    })
+}
+
+/// `answer` with what changed in window `id` since its last answer, when
+/// its elements were asked for. As with the picture, the input happened:
+/// what fails here says so beside `done`.
+fn with_changes(mut answer: Value, id: u64) -> Value {
+    if let Ok(Some(w)) = find(id)
+        && let Some(last) = numbers(&w)
+    {
+        match number(&w, last) {
+            Ok(read) => answer["changes"] = read.changes.into(),
+            Err(e) => answer["changes_error"] = e["error"].clone(),
+        }
+    }
+    answer
+}
+
+/// The element of window `w` its last answer numbered `n`, as it is now.
+fn place(w: &Window, n: u32) -> Result<Place, Value> {
+    let stale = |why: &str| error("stale", format!("{why}; nothing was sent"));
+    let last = numbers(w)
+        .ok_or_else(|| stale("this window's elements have no numbers yet: ask `elements` first"))?;
+    let reading = elements::read(w).map_err(|e| error("failed", e))?;
+    if reading.truncated {
+        return Err(stale(&format!(
+            "the window couldn't be read whole, so element {n} can't be told from one like it: try again, or use x and y"
+        )));
+    }
+    last.find(n, &list_all(&reading.nodes))
+        .and_then(|el| reading.place(el.node))
+        .ok_or_else(|| {
+            stale(&format!(
+                "element {n} is gone, or can't be told from another like it: ask `elements` again, or use x and y for one of several alike"
+            ))
+        })
 }
 
 /// `answer` with window `id`'s picture. The input happened: a picture that
@@ -175,7 +276,7 @@ fn plan(launched: &Launched, window: u64, steps: &[Value]) -> Result<Value, Valu
     if let Some(failed) = ran.failed {
         answer["failed"] = failed;
     }
-    Ok(ok(with_picture(answer, ran.window)))
+    Ok(ok(with_picture(with_changes(answer, window), ran.window)))
 }
 
 /// Wait until what `wait` names happens, or fail at its limit. `seen` are
@@ -215,12 +316,22 @@ fn wait_for(
                     return Ok((json!({ "closed": wait.window }), None));
                 }
             }
+            Until::Text => {
+                let w = drivable(launched, wait.window)?;
+                native::input_ready().map_err(|e| error("permission", e))?;
+                let text = wait.text.as_deref().unwrap_or_default();
+                // A window that can't be read now (it's moving) may be later.
+                if elements::read(&w).is_ok_and(|reading| shows(&reading.nodes, text)) {
+                    return Ok((json!({ "text": text }), None));
+                }
+            }
         }
         if Instant::now() >= until {
             let what = match wait.until {
                 Until::Stable => "the window kept changing",
                 Until::Opened => "no such window opened",
                 Until::Closed => "the window is still open",
+                Until::Text => "no element showed the text",
             };
             let limit = wait.limit().as_secs_f64();
             return Err(error("timeout", format!("{what} after {limit} s")));
@@ -250,37 +361,44 @@ fn drivable(launched: &Launched, id: u64) -> Result<Window, Value> {
 fn input(launched: &Launched, op: Op) -> Result<Mode, Value> {
     let w = &drivable(launched, op.input_window().unwrap_or_default())?;
     native::input_ready().map_err(|e| error("permission", e))?;
-    let op = match op {
-        Op::Click { x, y, .. } => {
-            inside(w, x, y)?;
+    let on = op.element().map(|n| place(w, n)).transpose()?;
+    let op = match (&on, op) {
+        (Some(on), op @ (Op::Type { .. } | Op::Key { .. })) => {
+            // Bad keys send nothing, not even the focus.
+            if let Op::Key { keys, .. } = &op {
+                parse_keys(keys).map_err(|e| error("failed", e))?;
+            }
+            on.focus().map_err(|e| error("failed", e))?;
             op
         }
-        Op::Scroll {
-            window,
-            x,
-            y,
-            dy,
-            foreground,
-            screenshot,
-        } => {
-            let (x, y) = (x.unwrap_or(w.width / 2.), y.unwrap_or(w.height / 2.));
-            inside(w, x, y)?;
-            Op::Scroll {
-                window,
-                x: Some(x),
-                y: Some(y),
-                dy,
-                foreground,
-                screenshot,
+        (on, op) => match on
+            .as_ref()
+            .map(Place::point)
+            .or_else(|| op.point(w.width, w.height))
+        {
+            Some((x, y)) => {
+                inside(w, x, y)?;
+                op.at((x, y))
             }
-        }
-        op => op,
+            None => op,
+        },
     };
-    let mode = if !op.foreground_only() && background(w, &op).map_err(|e| error("failed", e))? {
+    let on = on.as_ref();
+    let mode = if !op.foreground_only() && background(w, &op, on).map_err(|e| error("failed", e))? {
         Mode::Background
     } else {
         // The window as it is once in front: bringing it there can move it.
-        let w = &native::focus(w, op.point(w.width, w.height)).map_err(|e| error("failed", e))?;
+        let point = op.point(w.width, w.height);
+        let w = &native::focus(w, point).map_err(|e| error("failed", e))?;
+        // The element is this window's: a click on another one there isn't it.
+        if let (Some(_), Some(point)) = (on, point)
+            && !on_top(&windows()?, w.id, point)
+        {
+            return Err(error(
+                "failed",
+                "another window of the app covers the element; nothing was sent",
+            ));
+        }
         foreground(w, op).map_err(|e| error("failed", e))?;
         Mode::Foreground
     };
@@ -289,13 +407,13 @@ fn input(launched: &Launched, op: Op) -> Result<Mode, Value> {
 
 /// The op without bringing the app forward: whether it was done.
 #[cfg(target_os = "macos")]
-fn background(w: &Window, op: &Op) -> Result<bool, String> {
-    native::background(w, op)
+fn background(w: &Window, op: &Op, on: Option<&Place>) -> Result<bool, String> {
+    native::background(w, op, on)
 }
 
 /// Windows and Linux have no background path.
 #[cfg(not(target_os = "macos"))]
-fn background(_: &Window, _: &Op) -> Result<bool, String> {
+fn background(_: &Window, _: &Op, _: Option<&Place>) -> Result<bool, String> {
     Ok(false)
 }
 
@@ -304,8 +422,8 @@ fn background(_: &Window, _: &Op) -> Result<bool, String> {
 fn foreground(w: &Window, op: Op) -> Result<(), String> {
     match op {
         Op::Click {
-            x,
-            y,
+            x: Some(x),
+            y: Some(y),
             button,
             count,
             ..
