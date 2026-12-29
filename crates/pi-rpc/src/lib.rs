@@ -358,7 +358,12 @@ impl PiProcess {
         let id = self.stamp(&mut command)?;
         let (tx, rx) = async_channel::bounded(1);
         self.pending.lock().unwrap().insert(id.clone(), tx);
-        if let Err(error) = self.write(&command) {
+        // Looked at once it is there: its end fails all it finds.
+        let written = match self.ended() {
+            true => Err(anyhow!("the backend ended")),
+            false => self.write(&command),
+        };
+        if let Err(error) = written {
             self.pending.lock().unwrap().remove(&id);
             return Err(error);
         }
@@ -995,6 +1000,18 @@ done"#;
                 if event["type"] == "tick"),
             "{told:?}"
         );
+    }
+
+    /// Nobody answers it any more, though what it left running takes it.
+    #[cfg(unix)]
+    #[test]
+    fn what_is_asked_after_its_end_fails() {
+        let (process, incoming) = sh("exec 3<&0; sleep 3 <&3 & exit 1");
+        assert!(matches!(
+            incoming.recv_blocking(),
+            Ok(Incoming::Exited(Some(1)))
+        ));
+        assert!(process.ask(json!({"type": "get_state"})).is_err());
     }
 
     /// The next one on a conversation waits for the process, not its output.
