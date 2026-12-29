@@ -4794,6 +4794,11 @@ impl Server {
                                 // file, or another one (`/new`, `/resume`).
                                 self.remember_file_later(id);
                             }
+                            // The agent has no use for that answer any more.
+                            Some("extension_ui_response") => {
+                                let still = |q: &UiRequest| event["id"] != q.id.as_str();
+                                session.questions.retain(|(q, _)| still(q));
+                            }
                             Some("session_info_changed") => {
                                 retitled = event["name"]
                                     .as_str()

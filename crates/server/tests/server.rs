@@ -5980,6 +5980,30 @@ fn phone_access_lists_a_running_sessions_todo_and_gives_the_whole_of_it_when_ask
     assert_eq!(new.get("todo"), None);
 }
 
+/// An agent closes a question it has no use for, as when its call was
+/// cancelled: the session waits only for the others.
+#[test]
+fn a_question_its_agent_closes_is_not_waited_for() {
+    let mut told = Told::new("webclosed");
+    told.emit(&[json!({"type": "agent_start"})]);
+    told.does(json!({"type": "ask", "tag": "q1"}));
+    told.does(json!({"type": "ask", "tag": "q2"}));
+    told.listed(|session| session["state"] == "waiting");
+    let close = |id: &str| json!({"type": "extension_ui_response", "id": id, "cancelled": true});
+    told.emit(&[
+        close("q1"),
+        json!({"type": "session_info_changed", "name": "One"}),
+    ]);
+    let one = told.listed(|session| session["title"] == "One");
+    assert_eq!(one["state"], "waiting");
+    told.emit(&[
+        close("q2"),
+        json!({"type": "session_info_changed", "name": "None"}),
+    ]);
+    let none = told.listed(|session| session["title"] == "None");
+    assert_eq!(none["state"], "working");
+}
+
 /// What was said in a conversation is kept until its agent confirms that it
 /// went to another: asked and refused, or cancelled, it is still there. Once
 /// it did, nothing said before that shows under the new one.
