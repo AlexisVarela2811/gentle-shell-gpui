@@ -248,7 +248,8 @@ fn a_mark_on_the_card_goes_once_seen_and_comes_back(cx: &mut TestAppContext) {
     home.writes_back("s2", "Done");
     assert_eq!(
         home.marked(),
-        "One, working, A, Told 1 · 1 answered · 1 failed"
+        "One, working, A, Told 1 · 1 failed · 1 answered",
+        "a narrow card cuts the answers, not the failure"
     );
     home.target("command-center-target-0");
     home.click("command-center-see-all");

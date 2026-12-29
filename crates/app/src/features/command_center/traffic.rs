@@ -1,8 +1,9 @@
 //! What the sessions, their subagents and the user tell each other, over the
-//! map: a light goes with each message, by the way that joins both ends, what
-//! it says is over who got it, or over who wrote to several, and nothing
-//! stays; the chosen session has a curve to each one it wrote to or
-//! heard from; and the last message is written under it all.
+//! map: a light goes with each message, by the way that joins both ends. What
+//! it says is in the panel beside the map while that has nobody chosen, else
+//! over who got it, or over who wrote to several; and nothing stays. The
+//! chosen session has a curve to each one it wrote to or heard from; and the
+//! last message is written under it all.
 //!
 //! Which ones are messages, their turns and the ways they take are
 //! `gentle_core::command_center`'s. A frame is asked for only while a light
@@ -12,16 +13,17 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use gentle_core::command_center::{
-    At, End, LETTER_MOST, Letter, Light, Message, Note, Party, Place, Said, Site, Spot,
-    arc_between, curve_between, curve_to_box, enters, in_sight, length, one_line, seen_at, stretch,
-    way_from_you, way_to_subagent,
+    At, End, LETTER_MOST, Letter, Light, Message, Note, PANEL_WIDTH, Party, Place, Said, Site,
+    Spot, TRAVEL, arc_between, curve_between, curve_to_box, enters, in_sight, length, one_line,
+    seen_at, shares, stretch, way_from_you, way_to_subagent,
 };
 use gentle_core::intercom::plain_machine;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::map::{placed, unit};
+use super::map::{placed, sessions_text, unit};
+use super::view::PANEL_RIGHT;
 use super::{CommandCenter, Recipient};
 use crate::features::remote;
 use crate::features::session::SessionView;
@@ -51,6 +53,9 @@ const NOTE_OVER: f32 = 4.;
 const NOTE_LINES: usize = 3;
 /// How tall it is as it begins to come out of the card.
 const NOTE_OUT: f32 = 16.;
+/// A note in the panel: the room around its words and over it, px at 100 %.
+const NOTED_PAD: (f32, f32) = (12., 16.);
+const NOTED_GAP: f32 = 12.;
 
 /// The last message under the map and the room over it, and how far its words
 /// come from, px at 100 %.
@@ -105,19 +110,19 @@ fn paint(way: &[At], wide: f32, color: Hsla, origin: Point<Pixels>, window: &mut
     }
 }
 
-/// How many lines the `words` of a note take in one `wide` px at 100 %.
+/// How many lines the `words` of a note take in `wide` px at 100 %, inside the
+/// line around it.
 fn note_lines(words: &str, wide: f32, window: &Window) -> usize {
     let run = window.text_style().to_run(words.len());
     let size = rems(0.75).to_pixels(window.rem_size());
-    // Inside its padding and the line around it.
-    let room = unit(window) * (wide - 2. * NOTE_PAD.0) - px(2.);
+    let room = unit(window) * wide - px(2.);
     let text = window.text_system();
     let lines = text.shape_text(words.to_owned().into(), size, &[run], Some(room), None);
     let lines = lines.map_or(1, |lines| {
         let lines = lines.iter().map(|line| line.wrap_boundaries().len() + 1);
         lines.sum()
     });
-    lines.clamp(1, NOTE_LINES)
+    lines.max(1)
 }
 
 /// Something painted over all the map.
@@ -455,6 +460,18 @@ impl CommandCenter {
         let mut traffic = std::mem::take(&mut self.traffic);
         traffic.step(now, |told| !self.way(told, sight, cx).is_empty());
         self.traffic = traffic;
+        // The ones read where they were don't go on elsewhere: without motion
+        // they were there before they arrive.
+        let beside = self.notes_beside();
+        if std::mem::replace(&mut self.noted_beside, beside) != beside {
+            self.noted_on = None;
+            self.traffic.quiet(now + if calm { TRAVEL } else { 0 });
+        }
+        let mut notes = Vec::new();
+        match beside {
+            true => self.traffic.hold(self.noted_on, now),
+            false => self.render_notes(sight, &mut notes, window, cx),
+        }
         self.lighting = None;
         if self.traffic.moves(now) && !calm {
             window.request_animation_frame();
@@ -473,7 +490,7 @@ impl CommandCenter {
         for (ix, light) in goes.into_iter().chain(stays).enumerate() {
             drawn.extend(self.render_light(ix, light, sight, cx));
         }
-        self.render_notes(sight, &mut drawn, window, cx);
+        drawn.extend(notes);
         drawn
     }
 
@@ -643,6 +660,152 @@ impl CommandCenter {
         drawn
     }
 
+    /// Whether what they say goes in the panel, which shows no session, and not
+    /// over the cards.
+    fn notes_beside(&self) -> bool {
+        self.beside == Some(true) && self.chosen.is_none()
+    }
+
+    /// What each message says, under all the panel has: the newest on top, as
+    /// many as fit. None moves what is over them. A screen reader and the
+    /// keyboard have the last message under the map instead.
+    pub(super) fn render_noted(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.notes_beside() {
+            return None;
+        }
+        let (now, calm) = (self.now(cx), cx.reduce_motion());
+        let wide = PANEL_WIDTH - PANEL_RIGHT - 2. * NOTED_PAD.0;
+        let there = self.traffic.listed().into_iter().filter_map(|note| {
+            let (came, went) = match calm {
+                true => (1., 0.),
+                false => (
+                    ease_out_quint()(note.comes(now)?),
+                    ease_in_out(note.goes(now)),
+                ),
+            };
+            let lines = 1 + note_lines(&note.message.text, wide, window);
+            let tall = lines as f32 * NOTE_LINE + NOTED_PAD.1;
+            Some((note.clone(), (tall, came, went)))
+        });
+        let there: Vec<_> = there.collect();
+        let sizes = there
+            .iter()
+            .map(|(_, (tall, came, went))| (tall + NOTED_GAP, *came, *went));
+        let view = self.panel_scroll.bounds().size.height / unit(window);
+        let shares = shares(&sizes.collect::<Vec<_>>(), view - self.noted_at.get());
+        let shown = there.into_iter().zip(shares).enumerate();
+        let shown = shown.filter(|(_, (_, share))| *share > 0.);
+        let shown = shown.map(|(ix, ((note, (tall, came, went)), share))| {
+            let there = came * (1. - went) * share;
+            self.render_noted_one(ix, note, tall, there, cx)
+        });
+        let shown: Vec<_> = shown.collect();
+        let (at, scroll) = (self.noted_at.clone(), self.panel_scroll.clone());
+        let view = cx.entity().downgrade();
+        let measure = canvas(
+            move |bounds, window, cx| {
+                let top = bounds.top() - scroll.bounds().top() - scroll.offset().y;
+                let top = top / unit(window);
+                if (at.replace(top) - top).abs() >= 0.5 {
+                    let _ = view.update(cx, |_, cx| cx.notify());
+                }
+            },
+            |_, _, _, _| {},
+        );
+        // Each has its own room over it, which comes with it.
+        let notes = v_flex().relative().w_full().min_w_0();
+        let notes = notes.mt(rems(-NOTED_GAP / 16.)).children(shown);
+        Some(notes.child(measure.absolute().top_0().left_0().size_full()))
+    }
+
+    /// A `note` of the panel, `tall` when all of it is `there`.
+    fn render_noted_one(
+        &self,
+        ix: usize,
+        note: Note<SessionKey>,
+        tall: f32,
+        there: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (from, to) = who_words(&note, self.names(&note.message, cx), cx);
+        let color = color(note.message.said);
+        let id = note.id;
+        // From its top, which stays where it is.
+        let shown = (tall + NOTED_GAP) * there;
+        let says = v_flex()
+            .px(rems(NOTED_PAD.0 / 16.))
+            .text_xs()
+            .line_height(rems(NOTE_LINE / 16.))
+            // Inside the line around it.
+            .h(rems((tall - 2.) / 16.))
+            .justify_center()
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .gap_1()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color)
+                    .child(div().min_w_0().truncate().child(from))
+                    .child(div().flex_none().max_w(relative(0.6)).truncate().child(to)),
+            )
+            .child(
+                div()
+                    .debug_selector(move || format!("command-center-noted-text-{ix}"))
+                    .w_full()
+                    .text_color(ui::fg())
+                    .child(note.message.text.clone()),
+            );
+        let card = ui::card()
+            .id(("command-center-noted", id))
+            .debug_selector(move || format!("command-center-noted-{ix}"))
+            .w_full()
+            .h(rems((shown - NOTED_GAP).max(0.) / 16.))
+            .overflow_hidden()
+            .border_color(color.opacity(0.45))
+            .opacity(there)
+            .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                if *over {
+                    this.noted_on = Some(id);
+                } else {
+                    this.noted_on.take_if(|on| *on == id);
+                }
+                cx.notify();
+            }))
+            .on_mouse_exit(cx.listener(|this, _, _, cx| {
+                this.noted_on = None;
+                cx.notify();
+            }))
+            .child(says);
+        let card = match self.told_whole_by(&note, cx) {
+            Some(_) => card
+                .cursor_pointer()
+                .hover(|card| card.bg(ui::surface_hover()))
+                .on_click(self.choose_told(note, cx)),
+            None => card,
+        };
+        div()
+            .w_full()
+            .h(rems(shown / 16.))
+            .overflow_hidden()
+            .pt(rems(NOTED_GAP / 16.))
+            .child(card)
+    }
+
+    /// Choosing a `note` chooses who has its whole message.
+    fn choose_told(
+        &self,
+        note: Note<SessionKey>,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        cx.listener(move |this, _, window, cx| {
+            if this.pressed()
+                && let Some(to) = this.told_whole_by(&note, cx)
+            {
+                this.choose_to(Some(to), window, cx);
+            }
+        })
+    }
+
     /// What each message says, over the lights. The one under the pointer
     /// stays while it is there.
     fn render_notes(
@@ -654,29 +817,30 @@ impl CommandCenter {
     ) {
         let (now, calm) = (sight.now, sight.calm);
         let mut there = Vec::new();
-        for (ix, note) in self.traffic.notes().iter().enumerate() {
-            let came = note.comes(now).or(calm.then_some(1.));
-            let mut after = self.traffic.notes()[ix + 1..].iter();
+        let over_cards = self.traffic.over_cards();
+        for (ix, note) in over_cards.iter().enumerate() {
+            let came = note.comes_over(now).or(calm.then_some(1.));
+            let mut after = over_cards[ix + 1..].iter();
             let replaced = calm && after.any(|after| after.on() == note.on());
             let at = self.stands(note.on(), cx).filter(|at| in_view(at, sight));
             if let Some((came, at)) = came.zip(at).filter(|_| !replaced) {
                 // It grows out of the card, with its words.
                 let came = if calm { 1. } else { ease_out_quint()(came) };
-                there.push((ix, came, note_place(note, &at, sight, window)));
+                let place = note_place(note, &at, sight, window);
+                there.push((ix, (*note).clone(), came, place));
             }
         }
         let pointer = self.map.pointer(sight.top, window);
         let on = pointer.and_then(|(x, y)| {
             let mut there = there.iter().rev();
-            let (ix, ..) = there.find(|(_, _, (at, _))| {
+            let (_, note, ..) = there.find(|(.., (at, _))| {
                 (at.left..at.left + at.width).contains(&x)
                     && (at.top..at.top + at.height).contains(&y)
             })?;
-            Some(self.traffic.notes()[*ix].on().clone())
+            Some(note.id)
         });
-        self.traffic.hold(on.as_ref(), now);
-        for (ix, came, place) in there {
-            let note = self.traffic.notes()[ix].clone();
+        self.traffic.hold(on, now);
+        for (ix, note, came, place) in there {
             drawn.push(self.render_told(ix, note, came, place, sight, cx));
         }
     }
@@ -755,13 +919,7 @@ impl CommandCenter {
         body.cursor_pointer()
             // What is under it, the screen too, doesn't get the press.
             .capture_any_mouse_down(cx.listener(|this, event, _, _| this.on_mouse_press(event)))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if this.pressed()
-                    && let Some(to) = this.told_whole_by(&note, cx)
-                {
-                    this.choose_to(Some(to), window, cx);
-                }
-            }))
+            .on_click(self.choose_told(note, cx))
             .into_any_element()
     }
 
@@ -920,7 +1078,8 @@ fn note_place(
     window: &Window,
 ) -> (Place, bool) {
     let wide = NOTE.min(sight.width);
-    let lines = 1 + note_lines(&note.message.text, wide, window);
+    let lines = 1 + note_lines(&note.message.text, wide - 2. * NOTE_PAD.0, window);
+    let lines = lines.min(1 + NOTE_LINES);
     let tall = lines as f32 * NOTE_LINE + NOTE_PAD.1;
     let over = Some(at.top - tall - NOTE_OVER).filter(|over| *over >= sight.top);
     let middle = at.left + at.width / 2. - wide / 2.;
@@ -960,6 +1119,17 @@ fn from_words(from: &Party<SessionKey>, name: &str, cx: &App) -> String {
     }
 }
 
+/// Who wrote and to whom, of a `note` in the panel, by their `names`: a notice
+/// to many, to how many.
+fn who_words(note: &Note<SessionKey>, (from, to): (String, String), cx: &App) -> (String, String) {
+    let to = match (note.told, note.count) {
+        (1, 1) => to,
+        (1, count) => format!("{to} ({count})"),
+        (told, _) => sessions_text(told, cx),
+    };
+    (from, format!("→ {to}"))
+}
+
 /// What a `note` says over its message: how many got it, or who wrote, called
 /// `name`, and how many came together.
 fn head_words(note: &Note<SessionKey>, name: &str, cx: &App) -> String {
@@ -980,9 +1150,10 @@ mod tests {
 
     use gentle_core::command_center::{Message, Said, Traffic};
 
-    use super::{Party, SessionKey, from_words, head_words, language};
+    use super::{Party, SessionKey, from_words, head_words, language, who_words};
 
-    /// S8: "A 6 sesiones" once it went to several.
+    /// S8, S10: "A 6 sesiones" once it went to several, and "Uno → 6 sesiones"
+    /// in the panel.
     #[gpui::test]
     fn a_note_says_how_many_got_it(cx: &mut TestAppContext) {
         let says = |language: &str, count: usize, cx: &mut TestAppContext| {
@@ -1000,13 +1171,24 @@ mod tests {
             traffic.step(0, |_| true);
             cx.update(|cx| {
                 language::use_for_test(language, cx);
-                head_words(&traffic.notes()[0], "Uno", cx)
+                let note = traffic.over_cards()[0];
+                let (from, to) = who_words(note, note.message.names.clone(), cx);
+                (head_words(note, "Uno", cx), format!("{from} {to}"))
             })
         };
-        assert_eq!(says("es", 1, cx), "De Uno");
-        assert_eq!(says("es", 2, cx), "A 2 sesiones");
-        assert_eq!(says("es", 6, cx), "A 6 sesiones");
-        assert_eq!(says("en", 6, cx), "To 6 sessions");
+        assert_eq!(says("es", 1, cx), ("De Uno".into(), "Uno → 1".into()));
+        assert_eq!(
+            says("es", 2, cx),
+            ("A 2 sesiones".into(), "Uno → 2 sesiones".into())
+        );
+        assert_eq!(
+            says("es", 6, cx),
+            ("A 6 sesiones".into(), "Uno → 6 sesiones".into())
+        );
+        assert_eq!(
+            says("en", 6, cx),
+            ("To 6 sessions".into(), "Uno → 6 sessions".into())
+        );
     }
 
     #[gpui::test]

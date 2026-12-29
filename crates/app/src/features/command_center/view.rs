@@ -68,7 +68,7 @@ const FAILURE_LINES: usize = 6;
 const NEWS_MOST: usize = 3;
 
 /// The room on the panel's right for its scrollbar, px at 100 %.
-const PANEL_RIGHT: f32 = 14.;
+pub(super) const PANEL_RIGHT: f32 = 14.;
 
 /// The line under the field, px at 100 %: as high as its buttons.
 const LINE: f32 = 24.;
@@ -272,6 +272,8 @@ impl Render for CommandCenter {
             self.map_at.set(None);
             let width = available.width - PANEL_WIDTH - 3. * GAP;
             let map = self.render_map(width, None, window, cx);
+            // The map says first what is told now.
+            let panel = panel.children(self.render_noted(window, cx));
             return screen
                 .gap_4()
                 .p_4()
@@ -1090,11 +1092,14 @@ impl CommandCenter {
                 list.child(self.enters(1, quiet("command-center-not-opened", say), cx))
             })
             .children(news)
-            .child(self.enters(
-                2,
-                quiet("command-center-hint", language::text(cx, hint)),
-                cx,
-            ))
+            .child(
+                self.enters(
+                    2,
+                    quiet("command-center-hint", language::text(cx, hint))
+                        .debug_selector(|| "command-center-hint".into()),
+                    cx,
+                ),
+            )
     }
 
     /// The sessions that failed, with why, and the ones that finished and

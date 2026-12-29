@@ -67,12 +67,12 @@ fn joined(parts: impl IntoIterator<Item = Option<String>>) -> String {
     parts.join(" · ")
 }
 
-/// What a card says of a notice.
+/// What a card says of a notice: what a narrow one cuts isn't the failure.
 fn mark(notice: &Notice, cx: &App) -> String {
     let told = notice.told();
     let words = language::text(cx, "command_center.notice.told");
     let told = (told > 0).then(|| words.replace("{}", &told.to_string()));
-    joined([told, answered(notice, cx), failed(notice, cx)])
+    joined([told, failed(notice, cx), answered(notice, cx)])
 }
 
 /// What the panel says of it, when `missed` sessions got nothing.

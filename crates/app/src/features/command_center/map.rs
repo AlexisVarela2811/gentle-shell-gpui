@@ -373,7 +373,7 @@ fn works(state: SessionState) -> bool {
     matches!(state, Working | SubagentsWork | Starting)
 }
 
-fn sessions_text(count: usize, cx: &App) -> String {
+pub(super) fn sessions_text(count: usize, cx: &App) -> String {
     match count {
         1 => language::text(cx, "command_center.map.session"),
         _ => language::text(cx, "command_center.map.sessions").replace("{}", &count.to_string()),

@@ -1829,19 +1829,29 @@ impl<K: PartialEq> Light<K> {
     }
 }
 
-/// What a message says over who got it, or a notice to many over who wrote it.
+/// What a message says over who got it, or a notice to many over who wrote it;
+/// or in a list, with the others there are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note<K> {
+    /// What tells it apart from the others.
+    pub id: u64,
     /// The last one it says.
     pub message: Message<K>,
     /// How many came together.
     pub count: usize,
     /// How many sessions got the notice it is.
     pub told: usize,
+    /// When the last one it says does.
     arrives: u64,
-    /// When it comes in: as it arrives, or before, when it takes the place of
-    /// another one that is there.
+    /// When it comes in, in the list: a notice, with its first one.
     comes: u64,
+    /// The same over the card: as it arrives, or before, when it takes the
+    /// place of another one that is there.
+    over: u64,
+    /// Over the card, until another one takes its place; in the list, unless
+    /// another one says it for it.
+    on_card: bool,
+    in_list: bool,
     /// When it was read, and begins to go.
     read: u64,
     /// The pointer is on it: it doesn't go.
@@ -1860,6 +1870,11 @@ impl<K: PartialEq> Note<K> {
     /// How much of it came in at `now`, from 0 to 1; none until it arrives.
     pub fn comes(&self, now: u64) -> Option<f32> {
         (now >= self.arrives).then(|| passed(self.comes, now))
+    }
+
+    /// The same, over the card.
+    pub fn comes_over(&self, now: u64) -> Option<f32> {
+        (now >= self.arrives).then(|| passed(self.over, now))
     }
 
     /// How much of it went, from 0 to 1, once it was read.
@@ -1940,6 +1955,8 @@ pub struct Traffic<K> {
     lights: Vec<Light<K>>,
     waiting: Vec<Light<K>>,
     notes: Vec<Note<K>>,
+    /// How many there have been.
+    told_notes: u64,
     notices: Vec<Notice<K>>,
 }
 
@@ -1956,6 +1973,7 @@ impl<K> Default for Traffic<K> {
             lights: Vec::new(),
             waiting: Vec::new(),
             notes: Vec::new(),
+            told_notes: 0,
             notices: Vec::new(),
         }
     }
@@ -1976,15 +1994,7 @@ impl<K: Clone + PartialEq> Traffic<K> {
             let old = self.known.len().saturating_sub(REMEMBERED);
             self.known.drain(..old);
         }
-        // Between two sessions nothing else says that one answers the other.
-        if message.said == Said::Message
-            && let Some(tie) = (self.between.iter()).find(|tie| tie.message.along(&message))
-        {
-            let back = tie.message.from != message.from;
-            if back == (tie.message.said != Said::Reply) {
-                message.said = Said::Reply;
-            }
-        }
+        message.said = self.said(&message);
         self.before = self.latest.replace(message.clone());
         self.told = now;
         if message.between_sessions() {
@@ -2034,6 +2044,21 @@ impl<K: Clone + PartialEq> Traffic<K> {
         self.forget(now);
     }
 
+    /// What `message` is: between two sessions nothing else says that one
+    /// answers the other.
+    fn said(&self, message: &Message<K>) -> Said {
+        let mut ties = self.between.iter().map(|tie| &tie.message);
+        let last = ties.find(|last| last.along(message));
+        let replies = last.is_some_and(|last| {
+            let back = last.from != message.from;
+            back == (last.said != Said::Reply)
+        });
+        match message.said {
+            Said::Message if replies => Said::Reply,
+            said => said,
+        }
+    }
+
     /// What a session writes to different ones while what it wrote before is
     /// up is one notice, which a single note over it says; what the user
     /// writes to it begins another.
@@ -2069,22 +2094,52 @@ impl<K: Clone + PartialEq> Traffic<K> {
         if told == 1 {
             return;
         }
-        // The note of the first one, over who got it, goes.
-        self.notes.retain_mut(|note| {
+        // The note of the first one, over who got it, goes: in the list it is
+        // the one of them all.
+        let mut first: Option<(u64, u64)> = None;
+        for note in &mut self.notes {
             let its = note.told == 1 && from(note) && notice.told(&who(&note.message)).is_some();
-            if its {
-                note.leave(now);
+            if !its || !note.in_list {
+                continue;
             }
-            !its || note.arrives <= now
-        });
-        let mut notes = self.notes.iter_mut();
-        match notes.find(|note| note.told > 1 && from(note) && note.up(now)) {
-            Some(note) => {
-                (note.message, note.told) = (message.clone(), told);
-                note.read = read;
+            if note.arrives <= now && note.up(now) {
+                let this = (note.comes, note.id);
+                first = Some(first.map_or(this, |first| first.min(this)));
             }
-            None => self.note(message.clone(), (1, told), (now, read), now),
+            self.told_notes += 1;
+            (note.id, note.in_list) = (self.told_notes, false);
+            note.on_card &= note.arrives <= now;
+            note.leave(now);
         }
+        self.notes.retain(|note| note.in_list || note.on_card);
+        let mut notes = self.notes.iter();
+        let there = notes.position(|note| note.told > 1 && from(note) && note.up(now));
+        let Some(ix) = there else {
+            let note = self.note(message.clone(), (1, told), (now, read), now);
+            if let Some(first) = first {
+                (note.comes, note.id) = first;
+            }
+            return;
+        };
+        if !self.notes[ix].on_card {
+            self.notes[ix].over = self.takes_place(&message.from, now, now);
+        }
+        let note = &mut self.notes[ix];
+        (note.message, note.told) = (message.clone(), told);
+        (note.arrives, note.read, note.on_card) = (now, read, true);
+    }
+
+    /// When what `arrives` over `on` came in: before, with the note that is
+    /// there, which waits for it and only changes.
+    fn takes_place(&mut self, on: &Party<K>, arrives: u64, now: u64) -> u64 {
+        let mut over = arrives;
+        for before in &mut self.notes {
+            if before.on_card && before.on() == on && before.up(now) {
+                before.read = before.read.max(arrives);
+                over = before.over.min(arrives);
+            }
+        }
+        over
     }
 
     /// Whether `message` is of a notice to many: its note is over who wrote.
@@ -2096,38 +2151,39 @@ impl<K: Clone + PartialEq> Traffic<K> {
         })
     }
 
-    /// What `message` says `arrives`, and is there until it is `read`. The
-    /// note that is there waits for it, and only changes.
+    /// What `message` says `arrives`, and is there until it is `read`.
     fn note(
         &mut self,
         message: Message<K>,
         (count, told): (usize, usize),
         (arrives, read): (u64, u64),
         now: u64,
-    ) {
+    ) -> &mut Note<K> {
+        self.told_notes += 1;
         let mut note = Note {
+            id: self.told_notes,
             message,
             count,
             told,
             arrives,
             comes: arrives,
+            over: arrives,
+            on_card: true,
+            in_list: true,
             read,
             held: false,
         };
-        for before in &mut self.notes {
-            if before.on() == note.on() && before.up(now) {
-                before.read = before.read.max(arrives);
-                note.comes = before.comes.min(arrives);
-            }
-        }
+        note.over = self.takes_place(note.on(), arrives, now);
         self.notes.push(note);
+        let last = self.notes.len() - 1;
+        &mut self.notes[last]
     }
 
-    /// The pointer is on the note over `on`, or on none: that one stays until
-    /// it leaves.
-    pub fn hold(&mut self, on: Option<&Party<K>>, now: u64) {
+    /// The pointer is on the note `on`, or on none: that one stays until it
+    /// leaves.
+    pub fn hold(&mut self, on: Option<u64>, now: u64) {
         for note in &mut self.notes {
-            let held = on == Some(note.on()) && note.up(now);
+            let held = on == Some(note.id) && note.up(now);
             if note.held && !held {
                 note.read = note.read.max(now);
             }
@@ -2173,7 +2229,7 @@ impl<K: Clone + PartialEq> Traffic<K> {
     /// it by. With both it is one message, and it goes as any other. Until
     /// then it goes to the machine's box, or is only written without one; it
     /// is lit once.
-    pub fn tell_end(&mut self, end: Message<K>, id: Option<String>, seen: bool, now: u64) {
+    pub fn tell_end(&mut self, mut end: Message<K>, id: Option<String>, seen: bool, now: u64) {
         let lit = seen && end.with_a_machine();
         let Some(id) = id else {
             return self.tell(end, None, lit, now);
@@ -2183,6 +2239,8 @@ impl<K: Clone + PartialEq> Traffic<K> {
         }
         let wrote = |end: &Message<K>| !matches!(end.to, Party::Session(_));
         let Some(ix) = self.halves.iter().position(|(known, ..)| *known == id) else {
+            // As it is remembered: the other end looks for it.
+            end.said = self.said(&end);
             self.halves.push((id, end.clone(), lit));
             let old = self.halves.len().saturating_sub(REMEMBERED);
             self.halves.drain(..old);
@@ -2261,19 +2319,18 @@ impl<K: Clone + PartialEq> Traffic<K> {
     /// gets them (`found`), and the ones read go.
     pub fn step(&mut self, now: u64, found: impl Fn(&Message<K>) -> bool) {
         self.lights.retain(|light| now < light.ends());
+        self.notes.retain(|note| note.goes(now) < 1.);
         // Over each one there is the last one that arrived.
         self.notes.sort_by_key(|note| note.arrives);
-        let mut notes: Vec<Note<K>> = Vec::new();
-        for note in std::mem::take(&mut self.notes) {
-            if note.goes(now) >= 1. {
-                continue;
-            }
+        let mut notes = &mut self.notes[..];
+        while let Some((note, before)) = notes.split_last_mut() {
+            let before_it = before.iter_mut().filter(|before| before.on() == note.on());
             if note.arrives <= now {
-                notes.retain(|before| before.on() != note.on());
+                before_it.for_each(|before| before.on_card = false);
             }
-            notes.push(note);
+            notes = before;
         }
-        self.notes = notes;
+        self.notes.retain(|note| note.in_list || note.on_card);
         self.waiting.retain(|light| now < light.since + WAITS);
         let mut waiting: Vec<Light<K>> = Vec::new();
         for light in std::mem::take(&mut self.waiting) {
@@ -2317,9 +2374,22 @@ impl<K: Clone + PartialEq> Traffic<K> {
         &self.lights
     }
 
-    /// What they say, also the ones still to arrive.
-    pub fn notes(&self) -> &[Note<K>] {
-        &self.notes
+    /// What they say over the cards, also the ones still to arrive.
+    pub fn over_cards(&self) -> Vec<&Note<K>> {
+        self.notes.iter().filter(|note| note.on_card).collect()
+    }
+
+    /// The same in a list, the newest first: none takes the place of another,
+    /// and each stays where it came.
+    pub fn listed(&self) -> Vec<&Note<K>> {
+        let mut notes: Vec<_> = self.notes.iter().filter(|note| note.in_list).collect();
+        notes.sort_by_key(|note| std::cmp::Reverse((note.comes, note.id)));
+        notes
+    }
+
+    /// The ones that arrived by `now` were read where they were: they go.
+    pub fn quiet(&mut self, now: u64) {
+        self.notes.retain(|note| note.arrives > now);
     }
 
     /// The map isn't seen any more: no light waits for it.
@@ -2338,8 +2408,10 @@ impl<K: Clone + PartialEq> Traffic<K> {
         let mut notes = self.notes.iter();
         lights.any(|light| light.moves(now) || clears(light))
             || notes.any(|note| {
-                let comes = note.comes(now).is_some_and(|came| came < 1.);
-                comes || (!note.up(now) && note.goes(now) < 1.)
+                let mut comes = [note.comes(now), note.comes_over(now)]
+                    .into_iter()
+                    .flatten();
+                comes.any(|came| came < 1.) || (!note.up(now) && note.goes(now) < 1.)
             })
             || ties.any(|tie| tie.passed(now) < 1.)
             || (self.latest.is_some() && self.told(now).1 < 1.)
@@ -2364,6 +2436,32 @@ impl<K: Clone + PartialEq> Traffic<K> {
         let next = read.chain(trails).chain(waits).chain(turns).min()?;
         Some(next.saturating_sub(now))
     }
+}
+
+/// How much of each note of a list shows, from 0 to 1, by how tall it is, how
+/// much came and how much went, the newest first: the ones that fit in `room`,
+/// and always that one. One with no room any more goes as the one that takes it
+/// comes, and one that has it again comes as another goes.
+pub fn shares(notes: &[(f32, f32, f32)], room: f32) -> Vec<f32> {
+    let share = |ix: usize| {
+        let (over, tall) = (&notes[..ix], notes[ix].0);
+        let fits = |there: fn(&(f32, f32, f32)) -> bool| {
+            let over = over.iter().filter(|note| there(note)).map(|note| note.0);
+            over.sum::<f32>() + tall <= room
+        };
+        if ix == 0 || fits(|_| true) {
+            1.
+        } else if fits(|(_, came, _)| *came >= 1.) {
+            let coming = over.iter().map(|(_, came, _)| *came);
+            1. - coming.filter(|came| *came < 1.).fold(0., f32::max)
+        } else if fits(|(.., went)| *went <= 0.) {
+            let going = over.iter().map(|(.., went)| *went);
+            going.filter(|went| *went > 0.).fold(1., f32::min)
+        } else {
+            0.
+        }
+    };
+    (0..notes.len()).map(share).collect()
 }
 
 /// A point of the map, px at 100 %.
@@ -3883,8 +3981,8 @@ mod tests {
     /// The notes that are there, or go: over whom, what each says, how many
     /// came together and how many sessions got it.
     fn notes(traffic: &Traffic<u32>, now: u64) -> Vec<(Party<u32>, String, usize, usize)> {
-        let notes = traffic.notes().iter();
-        let notes = notes.filter(|note| note.comes(now).is_some() && note.goes(now) < 1.);
+        let notes = traffic.over_cards().into_iter();
+        let notes = notes.filter(|note| note.comes_over(now).is_some() && note.goes(now) < 1.);
         let says = |note: &Note<u32>| {
             let text = note.message.text.clone();
             (note.on().clone(), text, note.count, note.told)
@@ -4027,7 +4125,7 @@ mod tests {
         let mut traffic = Traffic::default();
         traffic.tell(message(1, 2, "one"), None, true, 0);
         traffic.step(0, ALL);
-        let one = traffic.notes()[0].clone();
+        let one = traffic.over_cards()[0].clone();
         assert_eq!((one.comes(TRAVEL - 1), one.comes(TRAVEL)), (None, Some(0.)));
         let (half, read) = (ARRIVAL / 2, TRAVEL + STAYS);
         assert_eq!(one.comes(TRAVEL + half), Some(0.5));
@@ -4040,12 +4138,12 @@ mod tests {
         let arrives = read - 10 + TRAVEL;
         traffic.step(arrives - 1, ALL);
         assert_eq!(notes(&traffic, arrives - 1), [over_one(2, "one")]);
-        assert_eq!(traffic.notes()[0].goes(arrives - 1), 0.);
+        assert_eq!(traffic.over_cards()[0].goes(arrives - 1), 0.);
         // The frame may come later.
         traffic.step(arrives + 30, ALL);
         assert_eq!(notes(&traffic, arrives + 30), [over_one(2, "two")]);
-        let two = &traffic.notes()[0];
-        assert_eq!((two.comes(arrives), two.goes(arrives)), (Some(1.), 0.));
+        let two = traffic.over_cards()[0];
+        assert_eq!((two.comes_over(arrives), two.goes(arrives)), (Some(1.), 0.));
         let leaves = arrives + STAYS;
         assert_eq!(two.goes(leaves), 0., "read all its time");
 
@@ -4053,11 +4151,14 @@ mod tests {
         let late = leaves + 10;
         traffic.tell(message(3, 2, "three"), None, true, late);
         traffic.step(late, ALL);
-        assert!(traffic.notes()[0].goes(late + half) > 0.5);
+        assert!(traffic.over_cards()[0].goes(late + half) > 0.5);
         traffic.step(late + TRAVEL, ALL);
-        assert_eq!(traffic.notes()[0].comes(late + TRAVEL), Some(0.));
+        assert_eq!(traffic.over_cards()[0].comes(late + TRAVEL), Some(0.));
         traffic.step(late + TRAVEL + STAYS + ARRIVAL, ALL);
-        assert_eq!((traffic.notes().len(), traffic.next(99_999)), (0, None));
+        assert_eq!(
+            (traffic.over_cards().len(), traffic.next(99_999)),
+            (0, None)
+        );
     }
 
     /// S7: with the pointer on it a note stays, and nothing waits for it to
@@ -4067,28 +4168,29 @@ mod tests {
         let mut traffic = Traffic::default();
         traffic.tell(message(1, 2, "one"), None, true, 0);
         traffic.step(0, ALL);
-        let (read, two) = (TRAVEL + STAYS, Party::Session(2));
-        traffic.hold(Some(&two), read - 100);
+        let (read, one) = (TRAVEL + STAYS, traffic.over_cards()[0].id);
+        traffic.hold(Some(one), read - 100);
         traffic.step(read + 9000, ALL);
         assert_eq!(notes(&traffic, read + 9000), [over_one(2, "one")]);
         assert!(!traffic.moves(read + 9000));
         assert_eq!(traffic.next(read + 9000), None);
         traffic.hold(None, read + 9000);
-        assert_eq!(traffic.notes()[0].goes(read + 9000), 0.);
+        assert_eq!(traffic.over_cards()[0].goes(read + 9000), 0.);
         assert!(traffic.moves(read + 9000));
         traffic.step(read + 9000 + ARRIVAL, ALL);
-        assert!(traffic.notes().is_empty());
+        assert!(traffic.over_cards().is_empty());
 
         // Held only for a while, it has the rest of its time.
         traffic.tell(message(1, 2, "two"), None, true, 50_000);
         traffic.step(50_000, ALL);
-        traffic.hold(Some(&two), 52_000);
+        let two = traffic.over_cards()[0].id;
+        traffic.hold(Some(two), 52_000);
         traffic.hold(None, 53_000);
         traffic.step(55_000, ALL);
         assert_eq!(traffic.next(55_000), Some(50_000 + read - 55_000));
         // One that already goes isn't brought back.
-        traffic.hold(Some(&two), 50_000 + read + 10);
-        assert!(traffic.notes()[0].goes(50_000 + read + 110) > 0.);
+        traffic.hold(Some(two), 50_000 + read + 10);
+        assert!(traffic.over_cards()[0].goes(50_000 + read + 110) > 0.);
     }
 
     /// S8: what one session writes to several is one notice: every light
@@ -4169,9 +4271,9 @@ mod tests {
         assert_eq!(notes(&traffic, now), [over_sender(1, "more", 6)]);
         // It stays from the last one, and then what comes is another notice.
         let read = now + TRAVEL + STAYS;
-        assert_eq!(traffic.notes()[0].goes(read), 0.);
+        assert_eq!(traffic.over_cards()[0].goes(read), 0.);
         traffic.step(read + ARRIVAL, ALL);
-        assert!(traffic.notes().is_empty());
+        assert!(traffic.over_cards().is_empty());
         now = read + ARRIVAL;
         traffic.tell(message(1, 3, "new"), None, true, now);
         traffic.step(now, ALL);
@@ -4201,8 +4303,8 @@ mod tests {
             traffic.tell(message(1, 3, "two"), None, true, 1000);
             traffic.step(1000, ALL);
             let two = traffic
-                .notes()
-                .iter()
+                .over_cards()
+                .into_iter()
                 .find(|note| note.message.text == "two");
             assert_eq!(two.unwrap().told, told, "{said:?}");
         }
@@ -4228,8 +4330,8 @@ mod tests {
             traffic.step(now, ALL);
             there = over_one(1, &format!("I am {from}"));
             assert_eq!(notes(&traffic, now), std::slice::from_ref(&there));
-            let note = traffic.notes().last().unwrap();
-            assert_eq!(note.comes(now), Some(1.), "it doesn't blink");
+            let note = traffic.over_cards().pop().unwrap();
+            assert_eq!(note.comes_over(now), Some(1.), "it doesn't blink");
             now += 1000;
         }
         traffic.tell(message(1, 5, "all"), None, true, now);
@@ -4244,6 +4346,134 @@ mod tests {
         traffic.step(now + 1000 + TRAVEL, ALL);
         let answer = [over_one(1, "I am 4")];
         assert_eq!(notes(&traffic, now + 1000 + TRAVEL), answer);
+    }
+
+    /// What the list has at that time, the newest first: what each note says
+    /// and how many sessions got it.
+    fn listed(traffic: &Traffic<u32>, now: u64) -> Vec<(String, usize)> {
+        let notes = traffic.listed().into_iter();
+        let notes = notes.filter(|note| note.comes(now).is_some() && note.goes(now) < 1.);
+        let notes = notes.map(|note| (note.message.text.clone(), note.told));
+        notes.collect()
+    }
+
+    /// S10: a list has them all, the newest first, each for its own time: an
+    /// answer takes nobody's place. The notice is the note of its first one,
+    /// which counts them where it is.
+    #[test]
+    fn a_list_has_every_note() {
+        let mut traffic = Traffic::default();
+        let says = |notes: &[(&str, usize)]| -> Vec<(String, usize)> {
+            let notes = notes.iter();
+            notes
+                .map(|(text, told)| (text.to_string(), *told))
+                .collect()
+        };
+        traffic.tell(message(1, 2, "all"), None, true, 0);
+        traffic.step(0, ALL);
+        let first = traffic.listed()[0].id;
+        traffic.step(1000, ALL);
+        assert_eq!(listed(&traffic, 1000), says(&[("all", 1)]));
+        traffic.tell(message(1, 3, "all"), None, true, 1000);
+        traffic.step(1000, ALL);
+        assert_eq!(listed(&traffic, 1000), says(&[("all", 2)]));
+        let note = traffic.listed()[0];
+        assert_eq!((note.id, note.comes(1000)), (first, Some(1.)), "the same");
+        assert_eq!(note.comes_over(1000), Some(0.), "over who wrote it is new");
+
+        for (from, now) in [(2, 1500), (3, 2000)] {
+            traffic.tell(message(from, 1, &format!("I am {from}")), None, true, now);
+            traffic.step(now, ALL);
+        }
+        traffic.step(2700, ALL);
+        let all = [("I am 3", 1), ("I am 2", 1), ("all", 2)];
+        assert_eq!(listed(&traffic, 2700), says(&all));
+        assert_eq!(notes(&traffic, 2700), [over_one(1, "I am 3")]);
+        let answer = traffic.listed()[0];
+        assert_eq!(answer.comes(2700), Some(0.), "it comes in too");
+        assert_eq!(answer.comes_over(2700), Some(1.));
+        // It grows where it is, and over the cards it is what is said now.
+        traffic.tell(message(1, 4, "all"), None, true, 3000);
+        traffic.step(3000, ALL);
+        let all = [("I am 3", 1), ("I am 2", 1), ("all", 3)];
+        assert_eq!(listed(&traffic, 3000), says(&all));
+        assert_eq!(notes(&traffic, 3000), [over_sender(1, "all", 3)]);
+        assert_eq!(
+            traffic.over_cards().last().unwrap().comes_over(3000),
+            Some(1.)
+        );
+
+        // Each goes in its time.
+        let read = 1500 + TRAVEL + STAYS;
+        traffic.step(read + ARRIVAL, ALL);
+        let left = [("I am 3", 1), ("all", 3)];
+        assert_eq!(listed(&traffic, read + ARRIVAL), says(&left));
+        traffic.step(2000 + TRAVEL + STAYS + ARRIVAL, ALL);
+        let now = 2000 + TRAVEL + STAYS + ARRIVAL;
+        assert_eq!(listed(&traffic, now), says(&[("all", 3)]));
+        traffic.step(3000 + TRAVEL + STAYS + ARRIVAL, ALL);
+        assert!(traffic.listed().is_empty() && traffic.over_cards().is_empty());
+    }
+
+    /// S10: as they go to another place, the ones that were read there aren't
+    /// said again; one on its way is.
+    #[test]
+    fn what_was_there_is_not_said_again() {
+        let mut traffic = Traffic::default();
+        for to in [2, 3] {
+            traffic.tell(message(1, to, "all"), None, true, 0);
+        }
+        traffic.step(0, ALL);
+        traffic.tell(message(5, 6, "other"), None, true, 1000);
+        traffic.step(1000, ALL);
+        traffic.quiet(1100);
+        assert_eq!(notes(&traffic, 1100), []);
+        assert_eq!(notes(&traffic, 1000 + TRAVEL), [over_one(6, "other")]);
+        // The notice goes on, and counts them all.
+        traffic.tell(message(1, 4, "all"), None, true, 2000);
+        traffic.step(2000, ALL);
+        assert!(notes(&traffic, 2000).contains(&over_sender(1, "all", 3)));
+    }
+
+    /// S10: the newest ones there is room for, and always one. What leaves for
+    /// another goes as that one comes, and comes back as one goes.
+    #[test]
+    fn a_list_has_the_ones_that_fit() {
+        let there = (40., 1., 0.);
+        assert_eq!(shares(&[there; 3], 120.), [1., 1., 1.]);
+        assert_eq!(shares(&[there; 3], 119.), [1., 1., 0.]);
+        assert_eq!(shares(&[(90., 1., 0.), there], 60.), [1., 0.]);
+        assert_eq!(shares(&[there], -20.), [1.]);
+        // An older one that would fit doesn't jump over one that doesn't.
+        assert_eq!(shares(&[there, (90., 1., 0.), there], 90.), [1., 0., 0.]);
+        assert_eq!(
+            shares(&[(40., 0.25, 0.), there, there], 100.),
+            [1., 1., 0.75]
+        );
+        assert_eq!(
+            shares(&[(40., 1., 0.25), there, there], 100.),
+            [1., 1., 0.25]
+        );
+        assert!(shares(&[], 100.).is_empty());
+    }
+
+    /// What answers in halves is a reply too, and with both it is one message.
+    #[test]
+    fn an_answer_of_another_machine_is_one_message() {
+        let mut traffic = Traffic::default();
+        let machine = || Party::Machine("box".into());
+        let mut sent = message(1, 7, "question");
+        (sent.to, sent.names.1) = (machine(), "there".into());
+        traffic.tell_end(sent, Some("q".into()), true, 0);
+        let mut ends = [message(7, 1, "answer"), message(7, 1, "answer")];
+        (ends[0].to, ends[1].from) = (machine(), machine());
+        (ends[0].names.1, ends[1].names.0) = ("here".into(), "there".into());
+        let [wrote, got] = ends;
+        traffic.tell_end(got, Some("a".into()), true, 1000);
+        traffic.tell_end(wrote, Some("a".into()), true, 1010);
+        let between = traffic.between.iter();
+        let between: Vec<_> = between.map(|tie| tie.message.names.0.as_str()).collect();
+        assert_eq!(between, ["7"], "only the exact one");
     }
 
     /// S8: the sessions of another machine count once each, whichever end
@@ -4277,10 +4507,14 @@ mod tests {
                 assert_eq!(traffic.lights().len(), 1, "it is lit once");
                 now += 4000;
                 traffic.step(now, ALL);
-                let told: Vec<_> = traffic.notes().iter().map(|note| note.told).collect();
+                let told: Vec<_> = traffic
+                    .over_cards()
+                    .into_iter()
+                    .map(|note| note.told)
+                    .collect();
                 assert_eq!(told, [[1, 2, 2][n]], "{sender_first:?} {n}");
             }
-            assert_eq!(*traffic.notes()[0].on(), Party::Session(1));
+            assert_eq!(*traffic.over_cards()[0].on(), Party::Session(1));
             let mut ssh = message(1, 0, "ssh bee");
             (ssh.to, ssh.names.1) = (Party::Machine("bee".into()), "bee".into());
             traffic.tell(ssh, None, true, now);
@@ -4596,10 +4830,10 @@ mod tests {
         // What it says by who got it goes as one that was read.
         let arrived = 1000 + TRAVEL + ARRIVAL;
         traffic.unsaid(|told| *told == one, arrived);
-        let light = traffic.notes().last().unwrap().clone();
+        let light = traffic.over_cards().pop().unwrap().clone();
         assert_eq!(light.goes(arrived + ARRIVAL / 2), 0.5);
         traffic.step(arrived + ARRIVAL, all);
-        let mut notes = traffic.notes().iter();
+        let mut notes = traffic.over_cards().into_iter();
         assert!(notes.all(|note| note.message.text != "one"));
     }
 

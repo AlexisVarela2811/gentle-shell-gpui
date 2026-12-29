@@ -219,6 +219,12 @@ pub struct CommandCenter {
     /// What the sessions, their subagents and the user tell each other, by
     /// the milliseconds since `began`.
     traffic: Traffic<SessionKey>,
+    /// Whether what it says was last in the panel, the note of the panel under
+    /// the pointer, and where the first one goes there, px at 100 % from the
+    /// top of what the panel says.
+    noted_beside: bool,
+    noted_on: Option<u64>,
+    noted_at: Rc<Cell<f32>>,
     began: Instant,
     /// Whether the screen shows.
     shows: bool,
@@ -540,6 +546,9 @@ impl CommandCenter {
             size: Rc::default(),
             map: Map::new(window, cx),
             traffic: Traffic::default(),
+            noted_beside: false,
+            noted_on: None,
+            noted_at: Rc::default(),
             began: cx.background_executor().now(),
             shows: false,
             lighting: None,
