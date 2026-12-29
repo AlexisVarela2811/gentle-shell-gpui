@@ -9629,6 +9629,42 @@ fn phone_access_has_no_way_to_open_a_terminal() {
     );
 }
 
+/// No other page may show Phone access inside it, whatever it answers.
+#[test]
+fn phone_access_is_never_shown_inside_another_page() {
+    let scratch = Scratch::new("frames");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!(web.error, None);
+    for (path, status) in [("", 200), ("api/themes", 200), ("nothing-here", 404)] {
+        let answer = raw(
+            port,
+            &format!(
+                "GET /{}/{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                 Tailscale-User-Login: me@example.com\r\n\r\n",
+                web.prefix
+            ),
+        );
+        let (head, _) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{head}");
+        assert!(
+            head.contains("\r\nX-Frame-Options: DENY\r\n"),
+            "{path}: {head}"
+        );
+    }
+}
+
 #[test]
 fn phone_theme_presets_are_the_embedded_five_for_the_owner_only() {
     let scratch = Scratch::new("theme");
