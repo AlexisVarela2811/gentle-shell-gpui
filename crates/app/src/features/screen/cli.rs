@@ -210,8 +210,14 @@ const FILL: Duration = Duration::from_secs(4);
 /// `launch`'s answer: the new window `w`, and its elements once it has some
 /// and their count holds. The app did start: what fails here says so beside
 /// the window. `None` when the window went away meanwhile (a splash).
-fn opened(launched: &Launched, pid: u32, mut w: Window) -> Option<Value> {
-    let answer = |w: &Window| json!({ "pid": pid, "window": describe(w, launched) });
+fn opened(launched: &Launched, started: u32, mut w: Window) -> Option<Value> {
+    // The pid as of the answer: a script that started the app may have ended.
+    let answer = |w: &Window| {
+        json!({
+            "pid": app_pid(started, w.pid, native::parent),
+            "window": describe(w, launched),
+        })
+    };
     if !cfg!(target_os = "macos") {
         return Some(answer(&w));
     }
@@ -237,7 +243,11 @@ fn opened(launched: &Launched, pid: u32, mut w: Window) -> Option<Value> {
             .filter(|listed| !is_bare(listed))
             .map(|listed| listed.len());
         if (count.is_some() && count == last) || Instant::now() >= until {
-            return Some(with_elements(answer(&w), &w).unwrap_or_else(|e| unread(&w, e)));
+            return match with_elements(answer(&w), &w) {
+                Ok(answer) => Some(answer),
+                Err(_) if matches!(find(w.id), Ok(None)) => None,
+                Err(e) => Some(unread(&w, e)),
+            };
         }
         last = count;
         std::thread::sleep(Duration::from_millis(200));
@@ -571,9 +581,9 @@ fn launch(
                 && (launched.allows(w.pid) || app.is_some_and(|app| matches(w, Some(app), None)))
         });
         if let Some(w) = found {
-            let pid = app_pid(pid, w.pid, native::parent);
-            if !launched.pids.contains(&pid) {
-                launched.pids.push(pid);
+            // Even a child of the process started, which may end before it.
+            if !launched.pids.contains(&w.pid) {
+                launched.pids.push(w.pid);
                 launched.save();
             }
             if let Some(answer) = opened(launched, pid, w) {
