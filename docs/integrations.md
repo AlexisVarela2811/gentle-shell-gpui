@@ -295,12 +295,12 @@ The server adds one more `--extension` to every Gentle Shell session it starts (
 
 `gentle_ui`, Gentle Design and the questions of a Claude or Antigravity tab are Gentle Shell's own extensions, unchanged. A Node process, `main.mjs`, runs them and stands in for the part of Pi's API they use. Its protocol, JSONL on stdio, is the header of `crates/pi-rpc/tools-host/main.mjs`.
 
-- **Who starts it:** the session's translator (`agent-rpc claude` or `agy`), when the agent first asks which tools there are or the app sends `/gentle-ui:event`. The agent sees them, with `run_agent`, in the MCP server `gentle` (`agents/mcp.rs`). A role that `run_agent` started has neither.
+- **Who starts it:** the session's translator (`agent-rpc claude` or `agy`), when the agent first asks which tools there are or the app sends `/gentle-ui:event` (not for a change of mode). The agent sees them, with `run_agent`, in the MCP server `gentle` (`agents/mcp.rs`). A role that `run_agent` started has neither.
 - **From which files:** `main.mjs`, `hooks.mjs` and `gentle-ui.ts` are inside the program (`include_str!`) and written to a private folder of the session. `gentle-design.ts`, `ask-user-choice.ts` and `ask-user-question.ts` are read from `extensions/` of the user's `gentle-pi`, found as for any tab (`resolve_backend`), and so are the packages all of them import. Node is the bundled install's, else the one on the PATH. Nothing is installed.
-- **What it is given:** the session's JSONL, read once to bring back its surfaces. `GENTLE_DESIGN_OPEN_BROWSER=0`: the app shows the canvas.
-- **How long it lives:** one per session, until the session ends or changes to another conversation. If it can't start or ends before, the tab says why, its tools leave the list and the session goes on.
-- **Long waits:** a call is answered after 150 s with an id, before the clients give up, and `wait_agent` gives its result, as for a role.
-- **Permissions:** the tools of `gentle` never ask. Neither do the 15 of Engram in `MEMORY` (`agents/tools.rs`), the ones that read and save; for `agy` they do when the project has settings of its own, which could name another server `engram`.
+- **What it is given:** the session's JSONL, read once to bring back its surfaces. `GENTLE_DESIGN_OPEN_BROWSER=0`: the app shows the canvas. `GENTLE_UI_MODE` is the Agent UI mode the app last told the session, or the one it started with.
+- **How long it lives:** one per session, until the session ends or changes to another conversation. If it can't start, isn't ready in 10 s or ends before, the tab says why, its tools leave the list and the session goes on. The next message, or what the user does in a surface, starts another, three times at most in a session.
+- **Long waits:** a call is answered after 150 s with an id, before the clients give up, and `wait_agent` gives its result, as for a role. What ends while nobody waits is told to the agent after its turn, or with the user's next message when they stopped it, with a card: `gentle-ui.event` for a surface, the tool's name for the rest. The end of the turn cancels what is still open; a review stays on screen and its decisions come as `gentle-ui.event`.
+- **Permissions:** the tools of `gentle` never ask. Neither do the 15 of Engram in `MEMORY` (`agents/tools.rs`), the ones that read, save and update. For `agy` they do when it loads settings from the project's folders, `~/.agents` too when the home is in the repository: they could name another server `engram`.
 
 ### Subscription usage (`state::desktop::subscription`)
 

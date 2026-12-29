@@ -685,10 +685,10 @@ impl Agy {
                     let cancelled = json!({"outcome": {"outcome": "cancelled"}});
                     return respond(link, &id, no.unwrap_or(cancelled));
                 }
-                // A project with settings of its own could have a server of
-                // that name.
+                // Settings of the project, or the user's own that agy loads as
+                // such, could have a server of that name.
                 if tools::is_memory(call)
-                    && !project::has_settings(&self.cwd)
+                    && !project::loads_settings(&self.cwd)
                     && let Some(yes) = of_kind("allow_once")
                 {
                     return respond(link, &id, choose(yes));

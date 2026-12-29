@@ -407,8 +407,20 @@ fn the_memory_of_the_harness_asks_only_for_what_changes_it() {
     assert!(asked("mcp__engram__mem_consolidate"));
     assert!(asked("mcp__engram2__mem_save"));
 
-    let asked = |call: Value, own_settings: bool| {
-        let folder = with_agy();
+    let asked = |call: Value, whose: &str| {
+        let mut folder = with_agy();
+        let own_settings = whose == "project";
+        if whose == "home" {
+            // agy loads it, as the home is the repository; it needs no trust.
+            let home = folder.dir.join("home");
+            folder.work = home.join("work");
+            for (dir, file) in [(".git", "HEAD"), (".agents", "mcp_config.json")] {
+                std::fs::create_dir_all(home.join(dir)).unwrap();
+                std::fs::write(home.join(dir).join(file), "{}").unwrap();
+            }
+            std::fs::create_dir_all(&folder.work).unwrap();
+            folder.home = Some(home);
+        }
         if own_settings {
             let hooks = folder.work.join(".agents").join("hooks.json");
             std::fs::create_dir_all(hooks.parent().unwrap()).unwrap();
@@ -437,14 +449,15 @@ fn the_memory_of_the_harness_asks_only_for_what_changes_it() {
         asks_or_settles(&mut pi)
     };
     let save = json!({"name": "mcp_engram_mem_save", "rawInput": {}});
-    assert!(!asked(save.clone(), false));
-    assert!(asked(save, true));
+    assert!(!asked(save.clone(), "nobody"));
+    assert!(asked(save.clone(), "project"));
+    assert!(asked(save, "home"));
     let by_name = |tool: &str| {
         json!({"name": "call_mcp_tool",
         "rawInput": {"ServerName": "engram", "ToolName": tool, "Arguments": {}}})
     };
-    assert!(!asked(by_name("mem_context"), false));
-    assert!(asked(by_name("mem_judge"), false));
+    assert!(!asked(by_name("mem_context"), "nobody"));
+    assert!(asked(by_name("mem_judge"), "nobody"));
 }
 
 /// Whether the turn it starts shows a question, which gets a no.

@@ -16,6 +16,7 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use gentle_core::genui::mode;
 use serde_json::{Value, json};
 
 use super::host::Input;
@@ -44,6 +45,8 @@ const EXTENSIONS: [&str; 3] = [
     "ask-user-choice.ts",
     "ask-user-question.ts",
 ];
+/// How often one that fell is started again in a session.
+const AGAIN: u8 = 3;
 /// How long the agent waits for the tools: it takes about a second.
 const TO_START: Duration = Duration::from_secs(10);
 /// Claude cuts a description after 2048 characters.
@@ -87,12 +90,20 @@ struct Running {
     /// It has it: one that asks the user goes when the one before ended.
     sent: bool,
     /// Who waits for it, until when.
-    waiter: Option<(Call, Instant)>,
+    waiters: Vec<(Call, Instant)>,
     /// What it shows meanwhile, and whether its card has it.
     partial: Option<Value>,
     shown: bool,
     /// Its end, when nobody waited then.
     ended: Option<(Value, bool)>,
+}
+
+/// A call that ended while nobody waited, for the agent to hear of.
+pub(super) struct Untold {
+    pub id: String,
+    pub tool: String,
+    pub result: Value,
+    pub is_error: bool,
 }
 
 pub(super) struct ToolsHost {
@@ -117,10 +128,19 @@ pub(super) struct ToolsHost {
     asked: Vec<Call>,
     until: Option<Instant>,
     calls: Vec<Running>,
+    /// The tool of each call that asked the user and was cancelled: they may
+    /// have decided before the process knew.
+    cancelled: HashMap<String, String>,
+    untold: Vec<Untold>,
     /// Its dialogs, by the id they have here.
     dialogs: HashMap<String, String>,
     /// The tools whose rest of the rules the model has.
     explained: HashSet<String>,
+    /// How often it may still start again, and why it last fell.
+    left: u8,
+    fell: String,
+    /// The user's Agent UI, once the app told it.
+    mode: Option<mode::Mode>,
 }
 
 impl ToolsHost {
@@ -141,8 +161,13 @@ impl ToolsHost {
             asked: Vec::new(),
             until: None,
             calls: Vec::new(),
+            cancelled: HashMap::new(),
+            untold: Vec::new(),
             dialogs: HashMap::new(),
             explained: HashSet::new(),
+            left: AGAIN,
+            fell: String::new(),
+            mode: None,
         }
     }
 
@@ -155,11 +180,13 @@ impl ToolsHost {
             return;
         }
         self.state = State::Starting;
+        self.until = Some(Instant::now() + TO_START);
         self.start += 1;
         if !self.idle {
             self.early.push(json!({"op": "idle", "value": false}));
         }
         let (start, input, cwd) = (self.start, self.input.clone(), self.cwd.clone());
+        let mode = self.mode;
         // Pi would write in an empty one.
         let has_any = std::fs::metadata(session).is_ok_and(|file| file.len() > 0);
         let session = has_any.then(|| session.to_path_buf());
@@ -172,7 +199,7 @@ impl ToolsHost {
         // Finding Gentle Shell can take a moment.
         std::thread::spawn(move || {
             let run = || -> Result<String> {
-                let mut child = spawn(&cwd, &dir?, session.as_deref())?;
+                let mut child = spawn(&cwd, &dir?, session.as_deref(), mode)?;
                 let pipe = || anyhow!("Node has no pipes");
                 let stdin = child.stdin.take().ok_or_else(pipe)?;
                 let stdout = child.stdout.take().ok_or_else(pipe)?;
@@ -202,6 +229,41 @@ impl ToolsHost {
         });
     }
 
+    /// Lets one that fell start again.
+    fn again(&mut self) -> bool {
+        let again = matches!(self.state, State::Failed) && self.left > 0;
+        if again {
+            self.left -= 1;
+            self.state = State::Off;
+        }
+        again
+    }
+
+    /// The process is gone, or as good as gone.
+    fn failed(&mut self, why: &str, pi: &mut Pi, server: &mut Server) {
+        self.state = State::Failed;
+        // What it may still say isn't heard.
+        self.start += 1;
+        self.stdin = None;
+        self.kept = None;
+        self.until = None;
+        // What the user did is for the next one.
+        self.early.retain(|line| line["op"] == "command");
+        self.commands.clear();
+        self.cancelled.clear();
+        if self.fell != why {
+            pi.warn(&format!(
+                "gentle_ui, Gentle Design and Gentle Shell's questions aren't available in \
+                 this session; the rest works. {why}"
+            ));
+            self.fell = why.into();
+        }
+        self.stop("The tool's program ended.", pi, server);
+        if !std::mem::take(&mut self.tools).is_empty() {
+            server.tools_changed();
+        }
+    }
+
     /// The conversation is another from here on: it ends with its input, and
     /// starts again when it is needed.
     pub fn leave(&mut self, pi: &mut Pi, server: &mut Server) {
@@ -210,6 +272,7 @@ impl ToolsHost {
         let mut new = Self::new(&cwd, dir, self.wait, self.input.clone());
         // What the one there still says isn't this one's.
         new.start = self.start + 1;
+        new.mode = self.mode;
         *self = new;
     }
 
@@ -231,24 +294,12 @@ impl ToolsHost {
                 return self.says(&record, pi, server);
             }
             Event::Ended { start, why } if start == self.start => {
-                self.state = State::Failed;
-                self.stdin = None;
-                self.kept = None;
-                self.early.clear();
-                self.commands.clear();
                 let why = if why.is_empty() {
                     "no reason given"
                 } else {
                     &why
                 };
-                pi.warn(&format!(
-                    "gentle_ui, Gentle Design and Gentle Shell's questions aren't available in \
-                     this session; the rest works. {why}"
-                ));
-                self.stop("The tool's program ended.", pi, server);
-                if !std::mem::take(&mut self.tools).is_empty() {
-                    server.tools_changed();
-                }
+                self.failed(why, pi, server);
             }
             _ => {}
         }
@@ -263,6 +314,7 @@ impl ToolsHost {
                 self.commands = list("commands");
                 let first = matches!(self.state, State::Starting);
                 self.state = State::Ready;
+                self.until = None;
                 if !first {
                     server.tools_changed();
                     return None;
@@ -289,13 +341,22 @@ impl ToolsHost {
             }
             "result" => {
                 let is_error = record["isError"] == true;
-                self.ended(
-                    record["id"].as_str()?,
-                    record["result"].clone(),
-                    is_error,
-                    server,
-                );
+                let (id, result) = (record["id"].as_str()?, record["result"].clone());
+                if let Some(tool) = self.cancelled.remove(id) {
+                    if record["cancelled"] != true && !is_error {
+                        self.untold.push(Untold {
+                            id: id.into(),
+                            tool,
+                            result,
+                            is_error,
+                        });
+                    }
+                    return None;
+                }
+                self.ended(id, result, is_error, server);
             }
+            // The dialog of a call cancelled meanwhile: it knows by now.
+            "record" if record["call"].is_string() && self.at(&record["call"]).is_none() => {}
             "record" => self.show(&record["record"], pi),
             "prompt" => return Some(prompt(record)),
             _ => {}
@@ -326,16 +387,13 @@ impl ToolsHost {
     pub fn list(&mut self, call: Call, session: &Path) {
         self.begin(session);
         self.asked.push(call);
-        self.until.get_or_insert(Instant::now() + TO_START);
     }
 
-    /// Those calls, once the tools are known or won't come soon.
+    /// Those calls, once the tools are known or won't come.
     pub fn listed(&mut self) -> Vec<Call> {
-        let late = self.until.is_some_and(|until| until <= Instant::now());
-        if matches!(self.state, State::Starting) && !late {
+        if matches!(self.state, State::Starting) {
             return Vec::new();
         }
-        self.until = None;
         std::mem::take(&mut self.asked)
     }
 
@@ -374,7 +432,7 @@ impl ToolsHost {
                 tool: tool.into(),
                 args,
                 sent: false,
-                waiter: Some((call, until)),
+                waiters: vec![(call, until)],
                 partial: None,
                 shown: true,
                 ended: None,
@@ -385,7 +443,7 @@ impl ToolsHost {
         let Some(at) = self.at(&args["id"]) else {
             return;
         };
-        if tool == super::tools::CANCEL_AGENT {
+        if tool == super::tools::CANCEL_AGENT && self.calls[at].ended.is_none() {
             let of_it = |running: &Running| args["id"] == running.id;
             self.drop_calls(of_it, "You cancelled it.", pi, server);
             return server.answer(&call, text("It was cancelled."), false);
@@ -395,7 +453,7 @@ impl ToolsHost {
             // Its card is one more of that call's, with its end.
             (card.tool, card.args) = (running.tool.clone(), running.args.clone());
         }
-        running.waiter = Some((call, until));
+        running.waiters.push((call, until));
         running.shown = running.partial.is_none();
         if let Some((result, is_error)) = running.ended.take() {
             let id = running.id.clone();
@@ -408,7 +466,7 @@ impl ToolsHost {
         let mut asking = self
             .calls
             .iter()
-            .any(|call| call.sent && call.asks_the_user());
+            .any(|call| call.sent && call.ended.is_none() && call.asks_the_user());
         let mut lines = Vec::new();
         for call in self.calls.iter_mut().filter(|call| !call.sent) {
             if call.asks_the_user() && std::mem::replace(&mut asking, true) {
@@ -428,10 +486,11 @@ impl ToolsHost {
             return;
         };
         let running = &mut self.calls[at];
-        let Some((call, _)) = running.waiter.take() else {
+        if running.waiters.is_empty() {
             running.ended = Some((result, is_error));
-            return;
-        };
+            // The next one that asks the user has its turn, as this one had.
+            return self.send_next();
+        }
         let running = self.calls.remove(at);
         let mut note = None;
         if self.explained.insert(running.tool.clone())
@@ -441,22 +500,35 @@ impl ToolsHost {
             note = rest.map(|rest| format!("How to use {}:\n{rest}", running.tool));
         }
         let (content, details) = (result["content"].clone(), result["details"].clone());
-        server.answer_with(&call, content, Some(details), note, is_error);
+        for (call, _) in &running.waiters {
+            let (content, details) = (content.clone(), Some(details.clone()));
+            server.answer_with(call, content, details, note.take(), is_error);
+        }
         self.send_next();
     }
 
     // ── Time, and the end of a call ──────────────────────────────────────
 
     pub fn deadline(&self) -> Option<Instant> {
-        let waiters = self.calls.iter().filter_map(|call| call.waiter.as_ref());
+        let waiters = self.calls.iter().flat_map(|call| &call.waiters);
         waiters.map(|(_, until)| *until).chain(self.until).min()
     }
 
-    /// Answers the calls that waited enough.
+    /// Answers the calls that waited enough, and gives up on a process that
+    /// says nothing.
     pub fn answer_waiting(&mut self, now: Instant, pi: &mut Pi, server: &mut Server) {
+        if self.until.is_some_and(|until| until <= now) {
+            let why = format!("It didn't start in {} s.", TO_START.as_secs());
+            self.failed(&why, pi, server);
+        }
         for running in &mut self.calls {
-            let due = running.waiter.take_if(|(_, until)| *until <= now);
-            let Some((call, _)) = due else { continue };
+            let due: Vec<_> = running
+                .waiters
+                .extract_if(.., |(_, until)| *until <= now)
+                .collect();
+            if due.is_empty() {
+                continue;
+            }
             let id = &running.id;
             let what = match running.sent {
                 true => "The user already sees it and hasn't answered yet",
@@ -469,16 +541,34 @@ impl ToolsHost {
             let again = (running.tool.clone(), running.args.clone());
             pi.again.insert(id.clone(), again);
             let details = running.partial.as_ref().map(|it| it["details"].clone());
-            server.answer_with(&call, text(&said), details, None, false);
+            for (call, _) in &due {
+                server.answer_with(call, text(&said), details.clone(), None, false);
+            }
         }
+    }
+
+    /// The calls that ended and nobody waited for: what the user decided is
+    /// for the agent all the same.
+    pub fn untold(&mut self) -> Vec<Untold> {
+        let mut untold = std::mem::take(&mut self.untold);
+        for running in self.calls.extract_if(.., |call| call.ended.is_some()) {
+            let (result, is_error) = running.ended.unwrap_or_default();
+            untold.push(Untold {
+                id: running.id,
+                tool: running.tool,
+                result,
+                is_error,
+            });
+        }
+        untold
     }
 
     /// Puts in each card what its call shows meanwhile.
     pub fn show_partials(&mut self, pi: &mut Pi) {
         for running in self.calls.iter_mut().filter(|call| !call.shown) {
             let card = running
-                .waiter
-                .as_ref()
+                .waiters
+                .last()
                 .and_then(|(call, _)| call.card.as_ref());
             if let (Some(card), Some(partial)) = (card, &running.partial)
                 && let Some(id) = pi.card(card)
@@ -491,19 +581,21 @@ impl ToolsHost {
 
     /// The agent doesn't wait any more for the calls that `are`.
     pub fn forget(&mut self, are: impl Fn(&Call) -> bool, pi: &mut Pi, server: &mut Server) {
-        let waited = |running: &Running| running.waiter.as_ref().is_some_and(|(call, _)| are(call));
-        for running in self.calls.iter_mut().filter(|running| waited(running)) {
-            running.waiter = None;
-            running.ended = Some((Value::Null, true));
+        let mut given_up = HashSet::new();
+        for running in &mut self.calls {
+            let gone = running.waiters.extract_if(.., |(call, _)| are(call));
+            if gone.count() > 0 && running.waiters.is_empty() {
+                given_up.insert(running.id.clone());
+            }
         }
-        let given_up = |running: &Running| matches!(running.ended, Some((Value::Null, _)));
-        self.drop_calls(given_up, "", pi, server);
+        self.drop_calls(|running| given_up.contains(&running.id), "", pi, server);
     }
 
     /// Nobody will ask for what is still open. A review stays on screen, and
-    /// what the user decides then comes as a message.
+    /// what the user decides then comes as a message. What ended is still to
+    /// be told.
     pub fn stop(&mut self, why: &str, pi: &mut Pi, server: &mut Server) {
-        self.drop_calls(|_| true, why, pi, server);
+        self.drop_calls(|running| running.ended.is_none(), why, pi, server);
     }
 
     fn drop_calls(
@@ -521,11 +613,15 @@ impl ToolsHost {
                 self.send(json!({"id": running.id, "op": "cancel"}));
             }
             if running.asks_the_user() && running.sent {
+                if matches!(self.state, State::Ready) {
+                    let tool = running.tool.clone();
+                    self.cancelled.insert(running.id.clone(), tool);
+                }
                 for (dialog, _) in self.dialogs.drain() {
                     pi.withdraw_dialog(&dialog);
                 }
             }
-            if let Some((call, _)) = &running.waiter {
+            for (call, _) in &running.waiters {
                 server.answer(call, text(why), true);
             }
         }
@@ -538,6 +634,16 @@ impl ToolsHost {
 
     /// Runs `/name args`, one of its commands.
     pub fn command(&mut self, name: &str, args: &str, session: &Path) -> Result<(), String> {
+        if name == EVENT
+            && let Some(mode) = mode_in(args)
+        {
+            self.mode = Some(mode);
+            if !matches!(self.state, State::Starting | State::Ready) {
+                // The next one starts with it.
+                return Ok(());
+            }
+        }
+        self.again();
         self.begin(session);
         if matches!(self.state, State::Failed) {
             return Err(format!("/{name} isn't available in this session"));
@@ -553,6 +659,9 @@ impl ToolsHost {
         }
         if idle {
             self.stop("The turn ended.", pi, server);
+        } else if self.again() {
+            // It hears of the turn as it starts.
+            return self.begin(&pi.log.path);
         }
         self.send(json!({"op": "idle", "value": idle}));
     }
@@ -593,8 +702,20 @@ impl Running {
     }
 }
 
+/// The Agent UI mode that the event `args` sets.
+fn mode_in(args: &str) -> Option<mode::Mode> {
+    let event: Value = serde_json::from_str(args).ok()?;
+    let mode = event["mode"].as_str().filter(|_| event["op"] == "mode")?;
+    mode::Mode::parse(mode)
+}
+
 /// Node with the extensions of the user's own Gentle Shell.
-fn spawn(cwd: &Path, dir: &Path, session: Option<&Path>) -> Result<Child> {
+fn spawn(
+    cwd: &Path,
+    dir: &Path,
+    session: Option<&Path>,
+    mode: Option<mode::Mode>,
+) -> Result<Child> {
     let spec = crate::resolve_backend(cwd)?;
     let package = crate::gentle_pi_root(&spec);
     let package = package.context("Couldn't find the gentle-pi package of your Gentle Shell")?;
@@ -618,6 +739,8 @@ fn spawn(cwd: &Path, dir: &Path, session: Option<&Path>) -> Result<Child> {
     }
     command.arg(dir.join(UI)).args(theirs);
     command.envs(spec.env).current_dir(cwd);
+    // Without one it has the mode this session was started with.
+    command.envs(mode.map(|mode| (mode::ENV, mode.id())));
     let child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

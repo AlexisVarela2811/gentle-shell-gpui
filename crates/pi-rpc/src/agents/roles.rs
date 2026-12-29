@@ -245,10 +245,21 @@ fn read(file: &Path) -> Result<Option<String>, String> {
 }
 
 /// Whether `error`, of opening `path`, says that nothing is there. A link to
-/// nothing is something.
+/// nothing is something, also when it is one of its folders.
 fn is_absent(path: &Path, error: &std::io::Error) -> bool {
     let missing = |error: &std::io::Error| error.kind() == ErrorKind::NotFound;
-    missing(error) && std::fs::symlink_metadata(path).is_err_and(|error| missing(&error))
+    if !missing(error) {
+        return false;
+    }
+    for there in path.ancestors() {
+        match std::fs::symlink_metadata(there) {
+            Err(error) if missing(&error) => {}
+            // The first there is: a folder without the rest, or not.
+            Ok(_) => return there != path && there.is_dir(),
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 fn stem(file: &Path) -> String {

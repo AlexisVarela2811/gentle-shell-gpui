@@ -27,17 +27,27 @@ const TEXT: [&str; 9] = [
 /// Not every `.git` is a repository for it, so this goes on to the last one:
 /// it can ask in vain, but a false `.git` hides nothing.
 pub(in crate::agents) fn has_settings(cwd: &Path) -> bool {
+    // The user's own `.agents` is no project's: it needs no trust.
+    loads(cwd, false)
+}
+
+/// The same, also when they are the user's own: agy loads `~/.agents` as a
+/// project's when the home is in the repository.
+pub(super) fn loads_settings(cwd: &Path) -> bool {
+    loads(cwd, true)
+}
+
+fn loads(cwd: &Path, with_home: bool) -> bool {
     let Ok(cwd) = dunce::canonicalize(cwd) else {
         return true;
     };
     if may_run(&cwd) {
         return true;
     }
-    // The user's own `.agents` is no project's.
     let home = std::env::home_dir().and_then(|home| dunce::canonicalize(home).ok());
     let mut found = false;
     for dir in cwd.ancestors() {
-        found |= Some(dir) != home.as_deref() && may_run(dir);
+        found |= (with_home || Some(dir) != home.as_deref()) && may_run(dir);
         if found && [".git", ".jj"].iter().any(|name| dir.join(name).exists()) {
             return true;
         }

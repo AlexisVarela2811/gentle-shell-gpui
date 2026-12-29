@@ -13,7 +13,8 @@
 // Out: {op:"ready",tools:[{name,description,inputSchema,guidelines}],commands:[{name,description}],failed:[{path,error}]}
 //        again whenever the active tools change
 //      {id,op:"update",result} {id,op:"result",result:{content,details},isError}
-//      {op:"record",record}: a Pi record to pass on as is
+//        with cancelled:true, it ended because it was cancelled
+//      {op:"record",record,call?}: a Pi record to pass on as is; a dialog says the call it is of
 //      {op:"prompt",text,images?,deliverAs?,customType?}: for the agent.
 //        deliverAs: "steer", "followUp" or "nextTurn" (keep it for the next prompt);
 //        absent, start a turn. customType: its card already went out as a record,
@@ -88,18 +89,18 @@ function announce() {
   });
 }
 
-const record = (value) => send({ op: 'record', record: value });
-const uiRequest = (request) => {
+const record = (value, call) => send({ op: 'record', record: value, call });
+const uiRequest = (request, call) => {
   const id = randomUUID();
-  record({ type: 'extension_ui_request', id, ...request });
+  record({ type: 'extension_ui_request', id, ...request }, call);
   return id;
 };
 
 /** Asks the user; a dismissed dialog, or a call cancelled meanwhile, gives undefined. */
-function ask(signal, request) {
+function ask({ signal, id: call } = {}, request) {
   if (signal?.aborted) return Promise.resolve(undefined);
   return new Promise((done) => {
-    const id = uiRequest(request);
+    const id = uiRequest(request, call);
     const cancel = () => finish(undefined);
     const finish = (answer) => {
       dialogs.delete(id);
@@ -111,15 +112,16 @@ function ask(signal, request) {
   });
 }
 
-const context = (signal) => standIn('ctx', {
+/** `call`: the `id` and `signal` of the one it is for, if any. */
+const context = (call) => standIn('ctx', {
   cwd,
   mode: 'rpc',
   hasUI: true,
   sessionManager,
   isIdle: () => idle,
   ui: standIn('ctx.ui', {
-    select: (title, choices) => ask(signal, { method: 'select', title, options: choices }),
-    input: (title, placeholder) => ask(signal, { method: 'input', title, placeholder }),
+    select: (title, choices) => ask(call, { method: 'select', title, options: choices }),
+    input: (title, placeholder) => ask(call, { method: 'input', title, placeholder }),
     notify: (message, notifyType) => { uiRequest({ method: 'notify', message, notifyType }); },
     setWidget: (widgetKey, widgetLines) => { uiRequest({ method: 'setWidget', widgetKey, widgetLines }); },
   }),
@@ -203,13 +205,13 @@ async function call({ id, tool: name, args = {} }) {
     const tool = tools.get(name);
     if (!tool) throw new Error(`Tool "${name}" not found`);
     const params = validateToolArguments(tool, { name, arguments: tool.prepareArguments ? tool.prepareArguments(args) : args });
-    result = await tool.execute(id, params, controller.signal, (partial) => send({ id, op: 'update', result: partial }), context(controller.signal));
+    result = await tool.execute(id, params, controller.signal, (partial) => send({ id, op: 'update', result: partial }), context({ id, signal: controller.signal }));
   } catch (error) {
     result = { content: [{ type: 'text', text: messageOf(error) }], details: {} };
     isError = true;
   }
   calls.delete(id);
-  send({ id, op: 'result', result, isError });
+  send({ id, op: 'result', result, isError, cancelled: controller.signal.aborted || undefined });
 }
 
 async function command({ name, args = '' }) {
@@ -238,7 +240,8 @@ const operations = {
   call,
   command,
   idle: setIdle,
-  cancel: ({ id }) => calls.get(id)?.abort(),
+  // After what came with it: the user may have decided just before.
+  cancel: ({ id }) => { setImmediate(() => calls.get(id)?.abort()); },
   ui_response: (response) => dialogs.get(response.id)?.(response),
 };
 

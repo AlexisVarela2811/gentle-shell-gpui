@@ -174,6 +174,23 @@ fn a_link_to_nothing_is_not_a_missing_file() {
     });
 }
 
+/// Nor is what is under one.
+#[cfg(unix)]
+#[test]
+fn a_file_under_a_link_to_nothing_is_not_missing() {
+    started(|folder, child, mcp| {
+        let config = folder.dir.join("gentle-ai");
+        assert!(!config.exists());
+        std::os::unix::fs::symlink(folder.dir.join("gone"), &config).unwrap();
+        let name = config.display().to_string();
+        refused(mcp, "worker", &["No role can start", &name]);
+        assert_eq!(child.starts(), 0);
+        // One to a folder that has none of them takes nothing from the roles.
+        std::fs::create_dir(folder.dir.join("gone")).unwrap();
+        assert!(tools(mcp, child, "explorer").is_some());
+    });
+}
+
 /// What Windows' editors begin a file with.
 #[test]
 fn what_the_user_took_away_counts_after_a_bom() {

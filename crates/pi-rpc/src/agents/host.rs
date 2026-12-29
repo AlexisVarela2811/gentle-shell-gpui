@@ -18,7 +18,7 @@ use super::log::Log;
 use super::mcp::{self, Request, Server};
 use super::pi::Pi;
 use super::sessions::{self, Place, Query};
-use super::tools_host::{self, Prompt, ToolsHost, When};
+use super::tools_host::{self, Prompt, ToolsHost, Untold, When};
 use super::trust::{self, Trust};
 use super::{Agent, Answer, Image, Link, Message, Options, Reply, now_ms, uuid};
 use crate::StderrTail;
@@ -342,15 +342,37 @@ impl Gentle {
     }
 }
 
-/// The agents that ended while nobody waited: their cards, and what the
-/// session's agent is told.
-fn untold(children: &mut Children, pi: &mut Pi) -> Option<Message> {
+/// The agents and the calls that ended while nobody waited: their cards, and
+/// what the session's agent is told.
+fn untold(children: &mut Children, tools: &mut ToolsHost, pi: &mut Pi) -> Option<Message> {
     let mut told = Vec::new();
     for (id, said) in children.untold() {
         let details = pi.subagents.get(&id).map(|task| task.details());
         pi.custom(
             json!({"role": "custom", "customType": "gentle-agents.result",
             "content": said, "display": true, "details": details, "timestamp": now_ms()}),
+        );
+        told.push(said);
+    }
+    for Untold {
+        id,
+        tool,
+        result,
+        is_error,
+    } in tools.untold()
+    {
+        let blocks = result["content"].as_array().into_iter().flatten();
+        let words: Vec<_> = blocks.filter_map(|block| block["text"].as_str()).collect();
+        let how = if is_error { "failed" } else { "ended" };
+        let said = format!("{tool} {how} ({id}):\n\n{}", words.join("\n"));
+        // A surface comes back from the session as this one left it.
+        let kind = match &*tool {
+            "gentle_ui" => "gentle-ui.event",
+            tool => tool,
+        };
+        pi.custom(
+            json!({"role": "custom", "customType": kind, "content": said,
+            "display": true, "details": result["details"], "timestamp": now_ms()}),
         );
         told.push(said);
     }
@@ -476,7 +498,7 @@ impl Host {
         pi.given.append(&mut server.given);
         if pi.ready && !pi.busy() && self.asking.is_none() {
             // As Gentle Shell: it goes on when an agent it left at work ends.
-            if let Some(message) = untold(children, pi) {
+            if let Some(message) = untold(children, tools, pi) {
                 self.go_on(message);
             }
         }
@@ -736,7 +758,10 @@ impl Host {
                         gentle.children.stop_turn(pi, server);
                         gentle.tools.stop("The user stopped the turn.", pi, server);
                         // The user wants quiet: it hears the rest next time.
-                        self.later.extend(untold(&mut gentle.children, pi));
+                        let Gentle {
+                            children, tools, ..
+                        } = gentle;
+                        self.later.extend(untold(children, tools, pi));
                     }
                     return None;
                 }

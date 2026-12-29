@@ -276,15 +276,31 @@ check('cancel ends a waiting review and an open question', async (t) => {
   const review = host.begin('gentle_ui', { action: 'show', kind: 'review', wait: true, spec: { files: [{ path: 'a.txt', before: 'a\n', after: 'b\n' }] } });
   await host.next((line) => line.op === 'update' && line.id === review);
   host.send({ id: review, op: 'cancel' });
-  assert.match(text(await host.result(review)), /stopped waiting/);
+  const stopped = await host.result(review);
+  assert.match(text(stopped), /stopped waiting/);
+  assert.equal(stopped.cancelled, true);
 
   const choice = host.begin('ask_user_choice', CHOICE);
-  const dialog = await host.dialog('select');
+  const asked = await host.next((line) => line.record?.method === 'select');
+  assert.equal(asked.call, choice);
+  const dialog = asked.record;
   host.send({ id: choice, op: 'cancel' });
   assert.equal((await host.result(choice)).result.details.cancelled, true);
   // The answer that comes too late harms nothing.
   host.answer(dialog.id, { value: 'Redis' });
   assert.equal((await show(host)).isError, false);
+});
+
+check('a decision that came before the cancel counts', async (t) => {
+  const host = await start(t);
+  const choice = host.begin('ask_user_choice', CHOICE);
+  const dialog = await host.dialog('select');
+  // In one piece: both are there when it reads.
+  const both = [{ op: 'ui_response', id: dialog.id, value: dialog.options[0] }, { id: choice, op: 'cancel' }];
+  host.child.stdin.write(both.map((line) => `${JSON.stringify(line)}\n`).join(''));
+  const decided = await host.result(choice);
+  assert.equal(decided.cancelled, undefined);
+  assert.match(text(decided), /Postgres|pg/);
 });
 
 check('the end of stdin ends the host and its canvas server', async (t) => {

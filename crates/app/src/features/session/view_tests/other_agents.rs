@@ -112,6 +112,30 @@ fn gentle_shells_commands_never_reach_another_agent(cx: &mut TestAppContext) {
     assert!(!kinds.contains(&&json!("prompt")), "{kinds:?}");
 }
 
+/// S9: a change of Agent UI reaches every tab of this computer, whoever runs
+/// it.
+#[gpui::test]
+fn a_new_agent_ui_mode_reaches_another_agent(cx: &mut TestAppContext) {
+    use crate::features::genui::mode;
+    use gentle_core::genui::mode::Mode;
+
+    for (agent, now) in [(None, Mode::Off), (Some(Agent::Claude), Mode::WhenAsked)] {
+        let (view, mut played, cx) = remote_tab(vec![listed_by(agent)], cx);
+        view.update(cx, |view, _| {
+            // One of this computer's own, which its server runs.
+            view.remote = None;
+            view.awaiting_workspace_snapshot = false;
+        });
+        cx.update(|_, cx| mode::set_mode(now, cx));
+        played.settle(&view, cx);
+        let sent = played.sent_of("request");
+        let told = sent
+            .iter()
+            .filter(|sent| sent["command"]["message"] == now.command());
+        assert_eq!(told.count(), 1, "{agent:?}: {sent:?}");
+    }
+}
+
 /// L25: another agent only knows its model once its models are there, so the
 /// state is read again then. Gentle Shell's isn't.
 #[gpui::test]

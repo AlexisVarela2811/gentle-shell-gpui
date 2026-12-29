@@ -2215,8 +2215,6 @@ impl SessionView {
             || self.awaiting_workspace_snapshot
             || self.link().is_none()
             || self.remote.is_some()
-            // Its extension is Gentle Shell's.
-            || self.agent.is_some()
         {
             return;
         }

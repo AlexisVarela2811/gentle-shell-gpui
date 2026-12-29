@@ -13,8 +13,9 @@ pub(super) const CANCEL_AGENT: &str = "cancel_agent";
 /// Gentle's own tools, each with the name it shows under. These are the only
 /// ones that need no permission.
 ///
-/// The ones of the tools host show and ask the user by themselves: none runs a
-/// program, and Gentle Design writes only in the project's `design` folder.
+/// The ones of the tools host show and ask the user by themselves. None runs a
+/// program, and Gentle Design writes only under the project's `design`, which
+/// can be a link to elsewhere: gentle-pi follows it.
 const GENTLE: [(&str, &str); 8] = [
     (RUN_AGENT, RUN),
     (WAIT_AGENT, "subagent_result"),
@@ -30,7 +31,8 @@ const GENTLE: [(&str, &str); 8] = [
 pub(super) const ENGRAM: &str = "engram";
 /// Its tools that need no permission: the ones that read, and those that keep
 /// what the agent learns, among the ones `engram setup claude-code` (which
-/// gentle-ai runs) allows. What changes or judges older memories asks.
+/// gentle-ai runs) allows. `mem_update` is one, and rewrites an older memory.
+/// What deletes, joins or judges them asks.
 const MEMORY: [&str; 15] = [
     "mem_capture_passive",
     "mem_context",

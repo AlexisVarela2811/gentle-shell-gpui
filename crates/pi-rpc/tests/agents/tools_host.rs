@@ -47,12 +47,25 @@ impl Shell {
         folder
             .vars
             .push(("GENTLE_SHELL_BIN", launcher.into_os_string()));
-        let steps = [&[ready()], steps].concat();
-        std::fs::write(
-            self.node.join("script-0.json"),
-            Value::from(steps).to_string(),
-        )
-        .unwrap();
+        self.script(0, &[&[ready()], steps].concat());
+    }
+
+    /// What its `start`th process does, or each one with 0.
+    fn script(&self, start: usize, steps: &[Value]) {
+        let file = self.node.join(format!("script-{start}.json"));
+        std::fs::write(file, Value::from(steps).to_string()).unwrap();
+    }
+
+    fn starts(&self) -> usize {
+        let starts = std::fs::read_to_string(self.node.join("starts")).unwrap_or_default();
+        starts.lines().count()
+    }
+
+    /// The Agent UI mode the last one started with.
+    fn mode(&self) -> Option<String> {
+        let vars = std::fs::read_to_string(self.node.join("env")).unwrap();
+        let mut vars = vars.lines();
+        vars.find_map(|var| Some(var.strip_prefix("GENTLE_UI_MODE=")?.to_string()))
     }
 
     fn received(&self) -> Vec<Value> {
@@ -397,6 +410,320 @@ fn a_long_one_gives_an_id_and_its_result_comes_later() {
         assert_eq!(end["toolName"], "gentle_ui");
         assert_eq!(end["result"]["details"]["surface"], "Approved");
     }
+}
+
+/// Says something the test can wait for.
+fn mark(name: &str) -> Value {
+    json!({"say": {"op": "record", "record": {"type": "extension_ui_request", "id": name,
+        "method": "notify", "message": name}}})
+}
+
+/// What the user decided is never lost: the agent hears it in a turn of its
+/// own, or with the next message when the user stopped the turn.
+#[test]
+fn what_ends_while_nobody_waits_reaches_the_agent() {
+    for how in ["turn", "stop", "fall", "late"] {
+        let shell = Shell::new();
+        let mut folder = Folder::of("claude");
+        let mut steps = vec![want_call("gentle_ui", "a")];
+        steps.push(match how {
+            // Decided before it read that nobody waits.
+            "late" => json!({"want": {"op": "cancel"}}),
+            _ => json!({"file": "go"}),
+        });
+        steps.extend([ends("a", "Approved"), mark("over")]);
+        if how == "fall" {
+            steps.push(json!({"exit": 1, "stderr": "Out of memory"}));
+        }
+        shell.plays(&mut folder, &steps);
+        let end = match how {
+            "stop" => vec![
+                claude::want_control("interrupt", "x"),
+                claude::say_ok("x", json!({"still_queued": []})),
+                claude::stopped(),
+            ],
+            _ => vec![json!({"file": "end"}), claude::done(0.0)],
+        };
+        let next = vec![want_user("n"), claude::replay("n"), claude::done(0.0)];
+        folder.script(1, &[vec![want_user("p")], end, next].concat());
+        let mut pi = folder.start_with(&["--wait-ms", "0,0"]);
+        let mut mcp = Mcp::of(&folder, &mut pi);
+        names(&mut mcp);
+        pi.prompt("go");
+        let (said, _) = mcp.run("gentle_ui", json!({}));
+        let (_, id) = said.split_once("with the id ").unwrap();
+        let id = id.split(' ').next().unwrap();
+        if how != "late" {
+            shell.go("go");
+            pi.until(json!({"message": "over"}));
+        }
+        if how == "fall" {
+            pi.until(json!({"notifyType": "warning"}));
+        }
+        if how == "stop" {
+            pi.get(json!({"type": "abort"}));
+            pi.prompt("And now?");
+        } else {
+            std::fs::write(folder.dir.join("end"), "").unwrap();
+            pi.settled();
+        }
+        pi.settled();
+        let told = format!("gentle_ui ended ({id}):\n\nApproved");
+        let sent = folder.received_users();
+        let expected = match how {
+            "stop" => format!("And now?\n\n{told}"),
+            _ => told.clone(),
+        };
+        assert_eq!(sent[1]["content"], expected, "{how}");
+        // The session keeps the surface as the user left it.
+        let cards = pi.messages("custom");
+        assert_eq!(cards.len(), 1, "{how}");
+        assert_eq!(cards[0]["customType"], "gentle-ui.event");
+        assert_eq!(cards[0]["content"], told);
+        assert_eq!(cards[0]["details"]["surface"], "Approved");
+        // Once.
+        let (said, failed) = mcp.run("wait_agent", json!({"id": id}));
+        assert!(failed, "{said}");
+    }
+}
+
+/// What it says of a call that was cancelled is no decision.
+#[test]
+fn a_cancelled_call_wakes_nobody() {
+    let shell = Shell::new();
+    let mut folder = Folder::of("claude");
+    let mut end = ends("a", "Not decided");
+    end["say"]["cancelled"] = json!(true);
+    let steps = [
+        want_call("gentle_ui", "a"),
+        json!({"want": {"op": "cancel"}}),
+        end,
+        mark("over"),
+    ];
+    shell.plays(&mut folder, &steps);
+    folder.script(1, &claude::answers("Hi"));
+    let mut pi = folder.start_with(&["--wait-ms", "0,0"]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    names(&mut mcp);
+    let call = mcp.call("gentle_ui", json!({}));
+    mcp.result(call);
+    pi.prompt("go");
+    pi.settled();
+    pi.until(json!({"message": "over"}));
+    pi.get(json!({"type": "get_state"}));
+    assert_eq!(folder.received_users().len(), 1);
+    assert_eq!(pi.messages("custom").len(), 0);
+}
+
+#[test]
+fn everyone_who_waits_for_a_call_is_answered() {
+    let shell = Shell::new();
+    let mut folder = Folder::of("claude");
+    let steps = [
+        want_call("gentle_ui", "a"),
+        json!({"file": "go"}),
+        ends("a", "Approved"),
+    ];
+    shell.plays(&mut folder, &steps);
+    let mut pi = folder.start_with(&["--wait-ms", "0,3000"]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    names(&mut mcp);
+    let (said, _) = mcp.run("gentle_ui", json!({}));
+    let (_, id) = said.split_once("with the id ").unwrap();
+    let id = id.split(' ').next().unwrap();
+    let waits = [(); 2].map(|()| mcp.call("wait_agent", json!({"id": id})));
+    shell.go("go");
+    for wait in waits {
+        let (said, failed) = mcp.result(wait);
+        assert!(said.starts_with("Approved"), "{said}");
+        assert!(!failed);
+    }
+}
+
+/// Not without end: one that always falls is left after a few.
+#[test]
+fn one_that_fell_starts_again_with_the_next_message() {
+    let shell = Shell::new();
+    let mut folder = Folder::of("claude");
+    shell.plays(&mut folder, &[]);
+    let why = ["One", "Two", "Three", "Four"];
+    for (start, why) in (1..).zip(why) {
+        shell.script(start, &[ready(), json!({"exit": 1, "stderr": why})]);
+    }
+    let turn = [want_user("p"), claude::replay("p"), claude::done(0.0)];
+    folder.script(1, &vec![turn; 5].concat());
+    let mut pi = folder.start();
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    let fell = |pi: &mut Translator, why: &str| {
+        let warned = json!(format!(
+            "gentle_ui, Gentle Design and Gentle Shell's questions aren't available in this \
+             session; the rest works. {why}"
+        ));
+        // It can fall before the turn ends, or after.
+        if pi.seen.iter().all(|record| record["message"] != warned) {
+            pi.until(json!({"message": warned}));
+        }
+    };
+    mcp.ask("tools/list", json!({}));
+    fell(&mut pi, "One");
+    pi.prompt("go");
+    pi.settled();
+    fell(&mut pi, "Two");
+    // Also with what the user does in a surface that stayed.
+    let event = "/gentle-ui:event {\"id\":\"r\"}";
+    assert_eq!(pi.prompt(event), json!({"disposition": "handled"}));
+    fell(&mut pi, "Three");
+    pi.prompt("go");
+    pi.settled();
+    fell(&mut pi, "Four");
+    pi.prompt("go");
+    pi.settled();
+    let error = pi.refused(json!({"type": "prompt", "message": event}));
+    assert!(error.contains("isn't available"), "{error}");
+    assert_eq!(shell.starts(), why.len());
+}
+
+/// What the user did in a surface while it started is for the next one.
+#[test]
+fn what_the_user_did_outlives_one_that_fell() {
+    let shell = Shell::new();
+    let mut folder = Folder::of("claude");
+    shell.plays(&mut folder, &[]);
+    shell.script(1, &[json!({"exit": 1, "stderr": "One"})]);
+    folder.script(1, &claude::answers("Hi"));
+    let mut pi = folder.start();
+    pi.prompt("/gentle-ui:event {\"id\":\"r\"}");
+    pi.until(json!({"notifyType": "warning"}));
+    let event = json!({"op": "command", "args": "{\"id\":\"r\"}"});
+    assert!(shell.received().iter().all(|line| !has(line, &event)));
+    pi.prompt("go");
+    assert!(shell.gets(event));
+}
+
+/// Too late to cancel: the agent hears what the user decided.
+#[test]
+fn a_call_that_ended_is_not_cancelled() {
+    let shell = Shell::new();
+    let mut folder = Folder::of("claude");
+    let steps = [
+        want_call("gentle_ui", "a"),
+        json!({"file": "go"}),
+        ends("a", "Approved"),
+        mark("over"),
+    ];
+    shell.plays(&mut folder, &steps);
+    let mut pi = folder.start_with(&["--wait-ms", "0,0"]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    names(&mut mcp);
+    // While the agent works nothing is told by itself.
+    pi.prompt("go");
+    let (said, _) = mcp.run("gentle_ui", json!({}));
+    let (_, id) = said.split_once("with the id ").unwrap();
+    let id = id.split(' ').next().unwrap();
+    shell.go("go");
+    pi.until(json!({"message": "over"}));
+    let (said, failed) = mcp.run("cancel_agent", json!({"id": id}));
+    assert!(said.starts_with("Approved"), "{said}");
+    assert!(!failed);
+}
+
+/// It says why it doesn't come once, however many times it is the same.
+#[test]
+fn the_same_failure_is_said_once() {
+    let mut folder = Folder::of("claude");
+    let event = json!({"type": "prompt", "message": "/gentle-ui:event {\"id\":\"r\"}"});
+    let nowhere = folder.dir.join("nowhere").into_os_string();
+    folder.vars.push(("GENTLE_SHELL_BIN", nowhere));
+    let mut pi = folder.start();
+    assert!(soon_mut(|| pi.ask(event.clone())["success"] == false));
+    pi.get(json!({"type": "get_state"}));
+    let warned = pi.seen.iter().filter(|r| r["notifyType"] == "warning");
+    assert_eq!(warned.count(), 1);
+}
+
+/// One that never says it is ready is as one that fell: the agent waits for
+/// it once.
+#[test]
+fn one_that_says_nothing_is_given_up_on() {
+    let shell = Shell::new();
+    let mut folder = Folder::of("claude");
+    shell.plays(&mut folder, &[]);
+    shell.script(0, &[]);
+    let mut pi = folder.start();
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    assert_eq!(names(&mut mcp), OURS);
+    let warned = pi.until(json!({"notifyType": "warning"}));
+    let warned = warned["message"].as_str().unwrap();
+    assert!(warned.ends_with("It didn't start in 10 s."), "{warned}");
+    let asked = std::time::Instant::now();
+    assert_eq!(names(&mut mcp), OURS);
+    assert!(asked.elapsed() < std::time::Duration::from_secs(5));
+    let running = std::fs::File::open(shell.node.join("running-1")).unwrap();
+    assert!(soon(|| running.try_lock().is_ok()), "it was left running");
+}
+
+/// The dialog of a call that nobody has any more was asked before it knew.
+#[test]
+fn a_dialog_of_a_cancelled_call_never_shows() {
+    let shell = Shell::new();
+    let mut folder = Folder::of("claude");
+    let mut late = select("theirs");
+    late["say"]["call"] = json!("$a/id");
+    let steps = [
+        want_call("ask_user_choice", "a"),
+        json!({"want": {"op": "cancel"}}),
+        late,
+        mark("over"),
+    ];
+    shell.plays(&mut folder, &steps);
+    let mut pi = folder.start();
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    names(&mut mcp);
+    let call = mcp.call("ask_user_choice", json!({}));
+    assert!(shell.gets(json!({"op": "call"})));
+    // Another one asks meanwhile.
+    mcp.call("ask_user_choice", json!({}));
+    let gives_up = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": {"requestId": call}});
+    mcp.send(&gives_up.to_string());
+    pi.until(json!({"message": "over"}));
+    assert!(pi.seen.iter().all(|record| record["method"] != "select"));
+}
+
+/// Each process has the user's choice, and telling it starts none.
+#[test]
+fn the_agent_ui_mode_holds() {
+    let shell = Shell::new();
+    let mut folder = Folder::of("claude");
+    shell.plays(&mut folder, &[]);
+    let mut pi = folder.start();
+    let mode = |pi: &mut Translator, mode: &str| {
+        let event = format!("/gentle-ui:event {{\"op\":\"mode\",\"mode\":\"{mode}\"}}");
+        assert_eq!(pi.prompt(&event), json!({"disposition": "handled"}));
+    };
+    mode(&mut pi, "off");
+    assert_eq!(shell.starts(), 0);
+    names(&mut Mcp::of(&folder, &mut pi));
+    assert_eq!(shell.mode().as_deref(), Some("off"));
+    mode(&mut pi, "asked");
+    let told = json!({"op": "command", "name": "gentle-ui:event",
+        "args": "{\"op\":\"mode\",\"mode\":\"asked\"}"});
+    assert!(shell.gets(told));
+    pi.get(json!({"type": "new_session"}));
+    names(&mut Mcp::of(&folder, &mut pi));
+    assert_eq!(shell.starts(), 2);
+    assert_eq!(shell.mode().as_deref(), Some("asked"));
+}
+
+fn soon_mut(mut it: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !it() {
+        if std::time::Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    true
 }
 
 fn select(name: &str) -> Value {

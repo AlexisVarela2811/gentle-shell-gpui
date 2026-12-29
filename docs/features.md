@@ -281,9 +281,9 @@ They have Gentle Shell's own tools for working with you, and you see and answer 
 - **Roles.** The agent gives tasks to your profile's roles (see Agents of other providers). One that ends after the turn shows its result as a card and the agent goes on with it. If you stopped the turn, it hears of it with your next message.
 - **Memory.** Both use your Engram.
 
-These tools don't ask for permission: they only show you something, ask you or write in the project's `design` folder, and a role asks for whatever it does. Reading and saving memories doesn't ask either. Deleting or judging older ones does, and in a project with Antigravity settings of its own, Antigravity asks for all of them, because the project could have put another program under Engram's name.
+These tools don't ask for permission: they only show you something, ask you or write in the project's `design` folder, and a role asks for whatever it does. Reading, saving and updating memories doesn't ask either. Deleting, joining or judging them does. Where Antigravity loads settings from the project's folders, it asks for all of them, because those settings could have put another program under Engram's name.
 
-Take your time with a review or a question: after two and a half minutes the agent is told to go on waiting, and your answer still reaches it. The surfaces, designs and questions come from the Gentle Shell on your computer. If they can't start, the tab says why and the rest works.
+Take your time with a review or a question: after two and a half minutes the agent is told to go on waiting. Your answer always reaches it, also when its turn ended meanwhile: it goes on with it, or hears it with your next message if you stopped the turn. The surfaces, designs and questions come from the Gentle Shell on your computer. If they can't start, the tab says why, the rest works, and your next messages try again, up to three times.
 
 What only Gentle Shell has isn't shown in those tabs: profiles, plan limits, review mode, fork, clone, export, `!` commands, `/gentle:*` and automatic titles. Not offered where agents run in WSL or a container: these agents run on the computer itself.
 
