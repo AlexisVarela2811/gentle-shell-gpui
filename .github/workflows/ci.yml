@@ -83,11 +83,11 @@ jobs:
       # install script runs (it brings gentle-ai), none of its dependencies'.
       - name: Tests in the real Gentle Shell
         shell: bash
-        env:
-          GENTLE_PI_VERSION: 5.4.0
         run: |
           set -euo pipefail
-          npm install --prefix "$RUNNER_TEMP/shell" --ignore-scripts --no-audit --no-fund "gentle-pi@$GENTLE_PI_VERSION"
+          # The version, and every dependency by its hash: .github/gentle-shell.
+          cp -R .github/gentle-shell "$RUNNER_TEMP/shell"
+          npm ci --prefix "$RUNNER_TEMP/shell" --ignore-scripts --no-audit --no-fund
           export GENTLE_PI_DIR="$RUNNER_TEMP/shell/node_modules/gentle-pi"
           (cd "$GENTLE_PI_DIR" && node scripts/install-gentle-ai.mjs)
           export GENTLE_SHELL_TEST_ENGINE="$PWD/target/debug/gentle-shell-server"
