@@ -69,6 +69,8 @@ pub struct Told {
     past: Option<Value>,
     /// Why its last turn failed.
     failed: Option<String>,
+    /// What linked machines call it while they reach it.
+    activation: Option<String>,
     /// The ask tool calls under way, by call, with what they were given.
     asks: Vec<(String, Value)>,
     /// The `/resume`s asked of its agent, by the id their answer carries.
@@ -100,6 +102,7 @@ impl Told {
             }
             self.recent.hears(record);
             self.news |= self.hears(record);
+            self.news |= self.is_called(record);
             if self.agents.hears(record) {
                 self.agents_rev += 1;
                 self.news = true;
@@ -179,6 +182,29 @@ impl Told {
         }
     }
 
+    /// Take in what linked machines call it, when `record` is its agent's
+    /// answer to `session_intercom`, whoever asked; whether that changed.
+    fn is_called(&mut self, record: &Value) -> bool {
+        let line = record["widgetLines"][0].as_str().unwrap_or_default();
+        if record["widgetKey"] != WIDGET_KEY || !line.contains("\"activationId\"") {
+            return false;
+        }
+        let answer: Value = serde_json::from_str(line).unwrap_or_default();
+        let activation = answer["data"].get("activationId");
+        let Some(activation) = activation.filter(|_| answer["ok"] == true) else {
+            return false;
+        };
+        let now = activation.as_str().map(str::to_owned);
+        let before = std::mem::replace(&mut self.activation, now);
+        before != self.activation
+    }
+
+    /// Its agent stops, as it goes to sleep: nobody reaches it until the next
+    /// one says what it is called.
+    pub fn sleeps(&mut self) {
+        self.activation = None;
+    }
+
     /// Take in `event`; whether something the list says may have changed.
     fn hears(&mut self, event: &Value) -> bool {
         let call = event["toolCallId"].as_str().unwrap_or_default();
@@ -240,6 +266,7 @@ impl Told {
             self.agents = Agents::default();
             self.recent = Recent::default();
             self.past = None;
+            self.activation = None;
         }
         left
     }
@@ -268,7 +295,8 @@ impl Told {
     }
 
     /// What the list says of it: its to-do while it is `running`, why it
-    /// failed while it is `idle`, and its subagents while it is `awake`.
+    /// failed while it is `idle`, its subagents while it is `awake`, and what
+    /// linked machines call it.
     pub fn listed(&self, running: bool, idle: bool, awake: bool) -> Map<String, Value> {
         let mut listed = Map::new();
         if let Some((summary, _)) = self.todo.as_ref().filter(|_| running) {
@@ -280,6 +308,9 @@ impl Told {
         let agents = self.agents.listed(running, self.agents_rev);
         if let Some(agents) = agents.filter(|_| awake) {
             listed.insert("subagents".into(), agents);
+        }
+        if let Some(activation) = &self.activation {
+            listed.insert("activationId".into(), json!(activation));
         }
         listed
     }

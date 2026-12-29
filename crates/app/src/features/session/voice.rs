@@ -18,6 +18,8 @@ pub(crate) struct Dictated {
     pub(crate) report: Option<String>,
     /// Why it failed.
     pub(crate) error: Option<String>,
+    /// It failed after hearing something: what was recognized stays.
+    pub(crate) keeps: bool,
     /// What was recognized so far, instead of what was before.
     pub(crate) partial: Option<String>,
     /// The final text, once.
@@ -230,10 +232,8 @@ impl SessionView {
         self.composer_len = self.composer.read(cx).value().len();
     }
 
-    /// A composer change: if the provisional region no longer holds exactly
-    /// the text voice wrote (a user edit inside it, or before it shifting
-    /// the offsets), detach the tracking and leave the text as-is. Voice's
-    /// own writes are guarded by `voice_writing`.
+    /// A composer change: keep the provisional region where the user's edit
+    /// left it. Voice's own writes are guarded by `voice_writing`.
     pub(super) fn voice_provisional_check(&mut self, cx: &App) {
         if self.voice_writing {
             return;

@@ -398,9 +398,9 @@ fn the_keyboard_goes_through_the_map(cx: &mut TestAppContext) {
         .map(|id| (id.as_str(), "Look", "running"))
         .collect();
     home.subagents(THREE, &agents);
-    // From the message: who it goes to, Attach, Send, a new session, the search and
-    // the map.
-    home.keys("tab tab tab tab tab tab");
+    // From the message: who it goes to, Attach, Send, a new session, the search,
+    // the one that loads them all, the minimal view and the map.
+    home.keys("tab tab tab tab tab tab tab tab");
     let on = |home: &mut Home, keys: &'static str, name: &str| {
         home.keys(keys);
         home.redraw();
@@ -695,7 +695,7 @@ fn coming_back_to_the_map_shows_where_the_arrows_are(cx: &mut TestAppContext) {
     let mut home = Home::with_quiet(cx, 60);
     home.unfold();
     home.click("command-center-message");
-    home.keys("tab tab tab tab tab tab end");
+    home.keys("tab tab tab tab tab tab tab tab end");
     home.redraw();
     for width in [1500., 700.] {
         home.cx.simulate_resize(size(px(width), px(600.)));
@@ -707,7 +707,7 @@ fn coming_back_to_the_map_shows_where_the_arrows_are(cx: &mut TestAppContext) {
         }
         home.click("command-center-message");
         assert!(!home.in_sight("command-center-pill-61"), "{width}");
-        home.keys("tab tab tab tab tab tab");
+        home.keys("tab tab tab tab tab tab tab tab");
         home.redraw();
         assert!(home.in_sight("command-center-pill-61"), "{width}");
         let (screen, card) = (
@@ -793,7 +793,7 @@ fn the_row_of_the_arrows_does_not_fold(cx: &mut TestAppContext) {
     home.ask(ONE, "o", write("Name it"));
     home.ask(TWO, "t", write("Name it"));
     let _served = home.no_room();
-    home.keys("tab tab tab tab tab tab right");
+    home.keys("tab tab tab tab tab tab tab tab right");
     home.answered_there(TWO, "t", "x");
     assert!(home.active().starts_with("Two, idle"), "{}", home.active());
     home.keys("enter");
@@ -816,7 +816,7 @@ fn the_arrows_reach_every_subagent(cx: &mut TestAppContext) {
         home.cx.simulate_resize(size(px(width), px(700.)));
         home.redraw();
         home.redraw();
-        home.keys("tab tab tab tab tab tab right right down down down down enter");
+        home.keys("tab tab tab tab tab tab tab right right down down down down enter");
         home.redraw();
         for id in ids.iter().rev() {
             home.keys("down");
@@ -853,7 +853,7 @@ fn the_arrows_go_to_what_takes_the_place(cx: &mut TestAppContext) {
     let mut home = Home::with_quiet(cx, 60);
     home.unfold();
     home.click("command-center-message");
-    home.keys("tab tab tab tab tab tab end left left");
+    home.keys("tab tab tab tab tab tab tab tab end left left");
     home.redraw();
     assert_eq!(home.active(), "Quiet 57, not opened yet, A");
     let close = |home: &mut Home, tab: usize| {
@@ -894,7 +894,7 @@ fn the_arrows_stay_on_their_subagent(cx: &mut TestAppContext) {
         home.subagents(ONE, &agents);
     };
     list(&mut home, 0..60, "running");
-    home.keys("tab tab tab tab tab tab down down down down enter end up up up");
+    home.keys("tab tab tab tab tab tab tab tab down down down down enter end up up up");
     assert!(home.active().contains(", s1, "), "{}", home.active());
     // The ones left out stay while they work.
     list(&mut home, 5..60, "running");
@@ -925,7 +925,7 @@ fn a_held_enter_only_folds_the_subagents(cx: &mut TestAppContext) {
         .map(|id| (id.as_str(), "Look", "running"))
         .collect();
     home.subagents(ONE, &agents);
-    home.keys("tab tab tab tab tab tab down down down down enter end up");
+    home.keys("tab tab tab tab tab tab tab tab down down down down enter end up");
     assert_eq!(home.active(), "Show fewer");
     home.cx.simulate_keystrokes("enter");
     home.redraw();
@@ -1000,7 +1000,7 @@ fn the_map_gets_the_keyboard_back(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
     home.all_ask(confirm);
     home.redraw();
-    home.keys("tab tab tab tab tab tab right");
+    home.keys("tab tab tab tab tab tab tab right");
     assert_eq!(home.active(), "2. Two, needs you, A");
     act(&home.workspace, &mut home.cx, |ws, window, cx| {
         ws.open_explorer(window, cx)

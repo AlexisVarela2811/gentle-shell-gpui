@@ -55,6 +55,7 @@ pub mod login_options;
 pub mod markdown;
 pub mod message_queue;
 pub mod music;
+pub mod notices;
 pub mod notifications;
 pub mod panel_borders;
 pub mod paths;

@@ -468,6 +468,24 @@ pub fn may_drive(pid: u32, launched: &[u32], parent: impl Fn(u32) -> Option<u32>
     false
 }
 
+/// Whether new window `w` is from the app (`app` names it) that a launch's
+/// command handed off to (`open -a`). Not when its process was already
+/// `running` before: that copy, and its unsaved work, is the user's.
+pub fn handed_off(w: &Window, app: Option<&str>, running: &[u32]) -> bool {
+    app.is_some() && matches(w, app, None) && !running.contains(&w.pid)
+}
+
+/// The process to quit an app by, when starting `started` showed a window of
+/// `window`: the one started, or the window's when the command only handed
+/// off to it (`open -a`) and ends by itself.
+pub fn app_pid(started: u32, window: u32, parent: impl Fn(u32) -> Option<u32>) -> u32 {
+    if may_drive(window, &[started], parent) {
+        started
+    } else {
+        window
+    }
+}
+
 /// Window `id` from `windows` (frontmost first) once input at `point`
 /// (window-relative) would reach it: no window of another process listed
 /// before it covers that point. An app the OS already calls active still
@@ -1466,6 +1484,34 @@ mod tests {
         let own = w(4, 10, 0., 0., 400., 400.);
         assert_eq!(in_front(&[own, target.clone()], 1, at), Some(&target));
         assert_eq!(in_front(&[target], 9, at), None);
+    }
+
+    #[test]
+    fn a_launch_never_takes_an_app_that_was_already_running() {
+        let w = Window {
+            id: 1,
+            pid: 300,
+            app: "TextEdit".into(),
+            title: "Untitled".into(),
+            x: 0.,
+            y: 0.,
+            width: 100.,
+            height: 100.,
+        };
+        assert!(handed_off(&w, Some("textedit"), &[100, 200]));
+        assert!(!handed_off(&w, Some("textedit"), &[100, 300]));
+        assert!(!handed_off(&w, Some("Calculator"), &[]));
+        assert!(!handed_off(&w, None, &[]));
+    }
+
+    #[test]
+    fn a_launch_answers_the_process_that_quits_the_app() {
+        // 200 is a child of 100, which was started: quitting 100 ends both.
+        let parent = |pid| (pid == 200).then_some(100);
+        assert_eq!(app_pid(100, 100, parent), 100);
+        assert_eq!(app_pid(100, 200, parent), 100);
+        // `open -a` handed off to an app that isn't its child.
+        assert_eq!(app_pid(100, 300, parent), 300);
     }
 
     #[test]

@@ -63,7 +63,9 @@ pub(crate) use machines::{
     retry_first_host, set_sweep_setting, shell_focused, shell_wrote, start_new_assignment,
     submit_assignment, take_bot_delete_refusal, terminal_ended, terminal_machine, terminal_target,
 };
-pub(crate) use machines::{CloseOutcome, after_close, ask_session, listed_session, this_computer};
+pub(crate) use machines::{
+    CloseOutcome, activation, after_close, ask_session, listed_session, this_computer,
+};
 pub use machines::{
     Machine, NOT_CONNECTED, State as MachineState, add as add_machine, asleep, browse,
     close as close_session, engram_folder, engram_machines, files_folder, follow, is_server,

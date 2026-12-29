@@ -228,7 +228,8 @@
 //!   changes. A server's entries also carry `cwd`, `state` ([`Activity`]),
 //!   `since` (Unix milliseconds the state began), for `error`, `error`,
 //!   `restored` while a session it brought back after a restart hasn't run,
-//!   `closed` while one closed with `undo` waits to stop, and `agent`
+//!   `closed` while one closed with `undo` waits to stop, `activationId`,
+//!   what linked machines call it, once its agent said so, and `agent`
 //!   ([`Agent`]) when it doesn't run Gentle Shell. `nextModel`, as
 //!   `provider/model`, is the one it goes on with once its work ends: its
 //!   `set_model` asked for a model of another agent, and is answered then.

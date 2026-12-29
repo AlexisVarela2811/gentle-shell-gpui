@@ -643,7 +643,7 @@ impl Transcript {
                             images: result
                                 .map(|r| content_images(&r["content"]))
                                 .unwrap_or_default(),
-                            details: result.map(|r| r["details"].clone()).unwrap_or_default(),
+                            details: result.map(|r| result_details(r)).unwrap_or_default(),
                             duration_ms: None,
                             call_id: id,
                         });
@@ -663,7 +663,7 @@ impl Transcript {
                         },
                         output: content_text(&message["content"]),
                         images: content_images(&message["content"]),
-                        details: message["details"].clone(),
+                        details: result_details(message),
                         duration_ms: None,
                         call_id: id,
                     });
@@ -837,6 +837,19 @@ impl Transcript {
             .rev()
             .find(|(_, item)| matches!(item, Item::Tool { call_id, .. } if call_id == id))
     }
+}
+
+/// The record a loaded result keeps of the calls its tool made to others: none
+/// of them is a message of the conversation. It goes with its `details`.
+pub(crate) const NESTED_CALLS: &str = "nestedCalls";
+
+fn result_details(message: &Value) -> Value {
+    let mut details = message["details"].clone();
+    let nested = &message[NESTED_CALLS];
+    if nested.is_object() && (details.is_object() || details.is_null()) {
+        details[NESTED_CALLS] = nested.clone();
+    }
+    details
 }
 
 fn parse_blocks(content: &Value) -> Vec<Block> {

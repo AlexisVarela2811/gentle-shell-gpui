@@ -54,7 +54,7 @@ impl Home {
 
     /// The question is answered by `answer`, and gone.
     #[track_caller]
-    fn answered(&mut self, answer: impl FnOnce(&mut Self)) {
+    pub(super) fn answered(&mut self, answer: impl FnOnce(&mut Self)) {
         assert!(self.asking());
         answer(self);
         let executor = self.cx.executor();

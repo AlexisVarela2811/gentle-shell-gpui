@@ -29,6 +29,7 @@ gpui_kit::assets::icon_assets!(
         OctagonX,
         Columns2,
         Rows2,
+        Rows3,
         GripHorizontal,
         Pencil,
         Bot,
@@ -409,6 +410,12 @@ mod tests {
                 "{path} must be embedded for the voice states"
             );
         }
+    }
+
+    #[test]
+    fn minimal_view_icon_is_bundled() {
+        let path = gpui_kit::assets::IconName::Rows3.path();
+        assert!(AppAssets.load(&path).is_ok_and(|svg| svg.is_some()));
     }
 
     #[test]

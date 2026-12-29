@@ -191,6 +191,7 @@ mod tests {
                     node: self.0.join("node"),
                     package,
                     managed,
+                    in_backend: false,
                 }),
             }
         }
