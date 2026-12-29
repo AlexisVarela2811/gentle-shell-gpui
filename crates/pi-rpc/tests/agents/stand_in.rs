@@ -190,12 +190,13 @@ pub fn play(dir: &Path, mut usual_answer: impl FnMut(&Value) -> Option<Vec<Value
             };
             steps.extend(more);
         } else if step == "leave a helper" {
-            // With our stderr, until the test makes `go`.
+            // With our stdout and stderr, until the test makes `go`: on
+            // Windows it has them whatever it is given.
             let program = std::env::current_exe().unwrap();
             let mut helper = Command::new(program);
             helper.arg("helper").stdin(Stdio::null());
             #[expect(clippy::zombie_processes, reason = "it is left on purpose")]
-            helper.stdout(Stdio::null()).spawn().unwrap();
+            helper.spawn().unwrap();
         } else if let Some(code) = step["exit"].as_i64() {
             eprintln!("{}", step["stderr"].as_str().unwrap_or_default());
             std::process::exit(code as i32);

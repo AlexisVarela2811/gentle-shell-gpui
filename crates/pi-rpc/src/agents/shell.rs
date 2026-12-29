@@ -68,6 +68,16 @@ impl Shell {
         std::os::unix::process::CommandExt::process_group(&mut shell, 0);
         let mut child = shell.spawn().context("Couldn't start your shell")?;
         crate::contain(&child);
+        // Stays open when the command ends by itself: what it left running
+        // goes on until we end.
+        #[cfg(windows)]
+        let mut job = std::mem::ManuallyDrop::new(crate::whole_job(&child).ok());
+        let kill = move |child: &mut Child| {
+            crate::kill_tree(child);
+            // It doesn't find what Git Bash started.
+            #[cfg(windows)]
+            drop(job.take());
+        };
         // It has our ends of the pipe.
         drop(shell);
         if let Some((input, mut stdin)) = input.zip(child.stdin.take()) {
@@ -85,7 +95,7 @@ impl Shell {
             let _ = sender.send(Said::End);
         });
         let thread = std::thread::spawn(move || {
-            let result = follow(child, &inputs, &id);
+            let result = follow(child, kill, &inputs, &id);
             ended();
             result
         });
@@ -224,8 +234,13 @@ fn bash_of_git() -> Option<PathBuf> {
     Some(bash.join(r"bin\bash.exe")).filter(|bash| bash.exists())
 }
 
-/// Tells what the command `id` says until it ends or is stopped.
-fn follow(mut child: Child, inputs: &Receiver<Said>, id: &Value) -> Value {
+/// Tells what the command `id` says until it ends or is stopped with `kill`.
+fn follow(
+    mut child: Child,
+    mut kill: impl FnMut(&mut Child),
+    inputs: &Receiver<Said>,
+    id: &Value,
+) -> Value {
     let mut output = Output::default();
     let mut cancelled = false;
     let mut open = true;
@@ -252,12 +267,12 @@ fn follow(mut child: Child, inputs: &Receiver<Said>, id: &Value) -> Value {
             Ok(Said::End) => open = false,
             Ok(Said::Stop) => {
                 cancelled = true;
-                crate::kill_tree(&mut child);
+                kill(&mut child);
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 open = false;
-                crate::kill_tree(&mut child);
+                kill(&mut child);
             }
         }
     }

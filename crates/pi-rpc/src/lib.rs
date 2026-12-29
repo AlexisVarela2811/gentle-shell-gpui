@@ -28,9 +28,9 @@ pub use login::{
     AuthEvent, AuthPrompt, LoginHelper, LoginMessage, LoginRequest, PromptOption, ProviderInfo,
 };
 
-#[cfg(windows)]
-pub use job::child_job;
 pub use job::contain;
+#[cfg(windows)]
+pub use job::{child_job, whole_job};
 #[cfg(windows)]
 pub use launch::neutral_dir;
 pub use launch::{
@@ -53,6 +53,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -70,6 +71,11 @@ pub enum Incoming {
 }
 
 type Pending = Arc<Mutex<HashMap<String, async_channel::Sender<Response>>>>;
+
+/// How often a backend whose stdout is still open is looked at, and how long
+/// nothing has to come once it is gone: what it left running can hold
+/// it open for hours, and on Windows any process it started does.
+const HELD: Duration = Duration::from_millis(500);
 
 /// A running Pi RPC child process.
 pub struct PiProcess {
@@ -94,7 +100,7 @@ struct Taps {
     /// Dialogs asked and not answered, as the backend wrote them, and when
     /// they expire (their `timeout`).
     open: Vec<(String, Option<Instant>, Value)>,
-    /// The backend's stdout closed: nothing more comes.
+    /// The backend's stdout closed, or it is gone: nothing more comes.
     ended: bool,
 }
 
@@ -205,15 +211,38 @@ impl PiProcess {
                 .name("pi-rpc-stderr".into())
                 .spawn(move || read_stderr(stderr, &tx))?;
         }
+        let (reading, read) = std::sync::mpsc::channel::<()>();
         {
             let pending = pending.clone();
             let traffic = traffic.clone();
-            let child = child.clone();
             let taps = taps.clone();
+            let tx = tx.clone();
             std::thread::Builder::new()
                 .name("pi-rpc-stdout".into())
                 .spawn(move || {
                     read_records(stdout, &pending, &traffic, &taps, &tx);
+                    drop(reading);
+                })?;
+        }
+        {
+            let pending = pending.clone();
+            let child = child.clone();
+            let taps = taps.clone();
+            let traffic = traffic.clone();
+            std::thread::Builder::new()
+                .name("pi-rpc-exit".into())
+                .spawn(move || {
+                    // What had been read when it was seen gone, or later.
+                    let mut last = None;
+                    while read.recv_timeout(HELD) == Err(RecvTimeoutError::Timeout) {
+                        let so_far = Some(traffic.bytes.load(Ordering::Relaxed));
+                        if last == so_far {
+                            break;
+                        }
+                        if !matches!(child.lock().unwrap().try_wait(), Ok(None)) {
+                            last = so_far;
+                        }
+                    }
                     {
                         let mut taps = taps.lock().unwrap();
                         taps.ended = true;
@@ -542,6 +571,11 @@ fn read_records(
                 }
                 traffic.bytes.fetch_add(n as u64, Ordering::Relaxed);
             }
+        }
+        if taps.lock().unwrap().ended {
+            // It is gone: this is of what it left running, which would fail
+            // if nobody read it.
+            continue;
         }
         let incoming = match parse_record(&line) {
             Ok(Record::Response(response)) => {
@@ -946,6 +980,21 @@ done"#;
         assert!(first >= sent);
         assert_eq!(process.traffic().0, 1);
         process.shutdown(Duration::from_secs(1));
+    }
+
+    /// What a backend left running holds its output open: its end is told all
+    /// the same, after all it said, and nothing said later is its own.
+    #[cfg(unix)]
+    #[test]
+    fn one_that_exits_is_over_whatever_it_left_running() {
+        let (_process, incoming) =
+            sh(r#"(sleep 3; echo '{"type":"late"}') & echo '{"type":"tick"}'; exit 7"#);
+        let told: Vec<_> = std::iter::from_fn(|| incoming.recv_blocking().ok()).collect();
+        assert!(
+            matches!(&told[..], [Incoming::Event(event), Incoming::Exited(Some(7))]
+                if event["type"] == "tick"),
+            "{told:?}"
+        );
     }
 
     /// The next one on a conversation waits for the process, not its output.

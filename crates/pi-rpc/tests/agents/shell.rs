@@ -50,12 +50,17 @@ fn start_endless(pi: &mut Translator) -> String {
 }
 
 fn is_gone(process: &str) -> bool {
+    // On Windows only Git Bash knows the number it gave.
+    let bash = match std::env::var_os("ProgramFiles") {
+        Some(dir) if cfg!(windows) => std::path::Path::new(&dir).join(r"Git\bin\bash.exe"),
+        _ => "bash".into(),
+    };
     let is_there = || {
-        let mut kill = std::process::Command::new("kill");
-        let kill = kill.args(["-0", process]).output();
+        let mut kill = std::process::Command::new(&bash);
+        let kill = kill.args(["-c", "kill -0 $0", process]).output();
         kill.unwrap().status.success()
     };
-    cfg!(windows) || soon(|| !is_there())
+    soon(|| !is_there())
 }
 
 #[test]

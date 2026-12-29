@@ -179,6 +179,8 @@ impl Server {
                     std::thread::sleep(Duration::from_millis(50));
                     continue;
                 };
+                #[cfg(windows)]
+                keep(&stream);
                 let (token, input) = (token.clone(), input.clone());
                 std::thread::spawn(move || read(conn, stream, &token, &input));
             }
@@ -348,6 +350,19 @@ impl Server {
             self.clients.remove(&conn);
         }
     }
+}
+
+/// Windows gives an accepted socket to every process we start from then on,
+/// and the pipe doesn't hear that we closed it until the last of them ends.
+#[cfg(windows)]
+fn keep(stream: &TcpStream) {
+    use std::os::windows::io::AsRawSocket as _;
+    use windows::Win32::Foundation::{
+        HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
+    };
+    let socket = HANDLE(stream.as_raw_socket() as *mut _);
+    // SAFETY: the socket is open while `stream` is borrowed.
+    let _ = unsafe { SetHandleInformation(socket, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) };
 }
 
 /// Reads one pipe, once it has shown the token.

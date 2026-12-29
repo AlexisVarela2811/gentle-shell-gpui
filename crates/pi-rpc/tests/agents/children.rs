@@ -203,7 +203,7 @@ fn a_failure_says_why() {
 }
 
 /// Whatever it did before it died isn't done again. What it left running can
-/// keep its stderr open for hours.
+/// keep its output open for hours.
 #[test]
 fn one_that_dies_is_over_and_not_started_again() {
     let shell = Folder::of("gentle-shell");

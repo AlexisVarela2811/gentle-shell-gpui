@@ -26,22 +26,28 @@ pub fn contain(child: &Child) {
 }
 
 #[cfg(windows)]
-pub use windows_job::child_job;
+pub use windows_job::{child_job, whole_job};
 
 #[cfg(windows)]
 mod windows_job {
-    use std::os::windows::io::AsRawHandle as _;
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
     use std::process::Child;
     use std::sync::OnceLock;
 
     use windows::Win32::Foundation::{CloseHandle, HANDLE, STILL_ACTIVE};
     use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectExtendedLimitInformation, SetInformationJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT,
+        JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
     };
     use windows::Win32::System::Threading::GetExitCodeProcess;
     use windows::core::PCWSTR;
+
+    /// Breakaway stays allowed: a child may still start something meant to
+    /// outlive the app with `CREATE_BREAKAWAY_FROM_JOB`.
+    const MAY_LEAVE: JOB_OBJECT_LIMIT =
+        JOB_OBJECT_LIMIT(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.0 | JOB_OBJECT_LIMIT_BREAKAWAY_OK.0);
 
     pub(super) fn assign(child: &Child) {
         let Some(job) = job() else { return };
@@ -61,10 +67,18 @@ mod windows_job {
     /// A private job for a single command. Closing the returned handle ends
     /// its descendants even if the command has already exited. Assign before
     /// resuming a suspended child so its very first subprocess is covered.
-    pub fn child_job(child: &Child) -> windows::core::Result<std::os::windows::io::OwnedHandle> {
-        use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+    pub fn child_job(child: &Child) -> windows::core::Result<OwnedHandle> {
+        private(child, MAY_LEAVE)
+    }
 
-        let job = create()?;
+    /// The same, but none of its descendants can leave it: Git Bash takes all
+    /// it starts out of a job that lets it.
+    pub fn whole_job(child: &Child) -> windows::core::Result<OwnedHandle> {
+        private(child, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+    }
+
+    fn private(child: &Child, limits: JOB_OBJECT_LIMIT) -> windows::core::Result<OwnedHandle> {
+        let job = create(limits)?;
         // SAFETY: create returns a fresh handle; `owner` takes sole ownership.
         let owner = unsafe { OwnedHandle::from_raw_handle(job.0) };
         // SAFETY: owner and child keep both handles open for the call.
@@ -84,7 +98,7 @@ mod windows_job {
     fn job() -> Option<HANDLE> {
         // The raw handle value: `HANDLE` itself is not `Sync`.
         static JOB: OnceLock<Option<usize>> = OnceLock::new();
-        let job = JOB.get_or_init(|| match create() {
+        let job = JOB.get_or_init(|| match create(MAY_LEAVE) {
             Ok(job) => Some(job.0 as usize),
             Err(error) => {
                 eprintln!("Couldn't create a job to end child processes with the app: {error}");
@@ -94,12 +108,9 @@ mod windows_job {
         job.map(|job| HANDLE(job as *mut _))
     }
 
-    fn create() -> windows::core::Result<HANDLE> {
+    fn create(limits: JOB_OBJECT_LIMIT) -> windows::core::Result<HANDLE> {
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        // Breakaway stays allowed: a child may still start something meant to
-        // outlive the app with `CREATE_BREAKAWAY_FROM_JOB`.
-        info.BasicLimitInformation.LimitFlags =
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        info.BasicLimitInformation.LimitFlags = limits;
         // SAFETY: `info` outlives the call and its size is passed with it; the
         // handle is closed if it can't be configured.
         unsafe {
