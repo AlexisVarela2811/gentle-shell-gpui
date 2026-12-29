@@ -9071,11 +9071,14 @@ impl Events {
 
     /// The next event called `name`, others skipped.
     fn next_of(&mut self, name: &str) -> Value {
+        // It goes on saying that it is alive, so the socket never times out.
+        let until = std::time::Instant::now() + Duration::from_secs(60);
         loop {
             let (event, data) = self.next();
             if event == name {
                 return data;
             }
+            assert!(std::time::Instant::now() < until, "no {name} came");
         }
     }
 }
@@ -15935,7 +15938,7 @@ fn phone_access_lists_the_agents_of_run_agent_beside_the_sessions_own() {
         subagents_say(json!([subagent("w", "worker", "completed", 1, json!({}))])),
         run_agents_say(&[("agent-1", "reviewer", "running")]),
     ]);
-    told.listed(|session| states(session) == ["w finished", "agent-1 running"]);
+    told.listed(|session| states(session) == ["agent-1 running", "w finished"]);
     // Gentle Shell says all of its own again, and its turn ends.
     told.emit(&[
         subagents_update(&[("w", "worker", "completed")]),
@@ -15945,7 +15948,7 @@ fn phone_access_lists_the_agents_of_run_agent_beside_the_sessions_own() {
     told.does(json!({"type": "settle"}));
     told.emit(&[json!({"type": "session_info_changed", "name": "Settled"})]);
     let settled = told.listed(|session| session["title"] == "Settled");
-    assert_eq!(states(&settled), ["w finished", "agent-1 running"]);
+    assert_eq!(states(&settled), ["agent-1 running", "w finished"]);
     assert_eq!(settled["state"], "working");
     let path = format!(
         "/api/session-details?machine=this&session={}&subagent=agent-1",
@@ -15960,7 +15963,7 @@ fn phone_access_lists_the_agents_of_run_agent_beside_the_sessions_own() {
 
     told.emit(&[run_agents_say(&[("agent-1", "reviewer", "failed")])]);
     let idle = told.listed(|session| session["state"] == "idle");
-    assert_eq!(states(&idle), ["w finished", "agent-1 failed"]);
+    assert_eq!(states(&idle), ["agent-1 failed", "w finished"]);
     // Its engine ended with the conversation.
     let mut cleared = run_agents_say(&[]);
     cleared.as_object_mut().unwrap().remove("widgetLines");
