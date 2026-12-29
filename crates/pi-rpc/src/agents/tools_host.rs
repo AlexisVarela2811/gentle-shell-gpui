@@ -13,6 +13,7 @@ use std::io::{BufRead as _, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::mpsc::{Sender, channel};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -48,6 +49,7 @@ const EXTENSIONS: [&str; 3] = [
 /// How often one that fell is started again in a session.
 const AGAIN: u8 = 3;
 const UNSURE: &str = "The tool's program ended before it answered: the agent may not know.";
+const UNHEARD: &str = "The tool's program couldn't start: the agent doesn't know.";
 const LEFT: &str = "The session was left.";
 /// How long the agent waits for the tools: it takes about a second.
 const TO_START: Duration = Duration::from_secs(10);
@@ -301,10 +303,17 @@ impl ToolsHost {
     }
 
     /// Answers with `why` the commands that have no answer yet.
-    pub fn refuse(&mut self, why: &str, pi: &mut Pi) {
+    fn refuse(&mut self, why: &str, pi: &mut Pi) {
         for (_, reply) in self.commanded.drain() {
             pi.reply(reply, Err(why.into()));
         }
+    }
+
+    /// The session ended, and so does the process; the thread that sees to it.
+    pub fn end(&mut self, pi: &mut Pi) -> Option<JoinHandle<()>> {
+        self.refuse("The session ended.", pi);
+        self.stdin = None;
+        end(self.child.take())
     }
 
     /// Starts the next one for what the user did and none has heard.
@@ -316,7 +325,7 @@ impl ToolsHost {
             return self.begin(&pi.log.path);
         }
         self.early.clear();
-        self.refuse(UNSURE, pi);
+        self.refuse(UNHEARD, pi);
     }
 
     /// The conversation is another from here on: it ends with its input, and
@@ -789,10 +798,8 @@ impl Running {
 }
 
 /// Sees that `child`, whose input ended, ends too.
-fn end(child: Option<Child>) {
-    if let Some(child) = child {
-        std::thread::spawn(move || host::end(child));
-    }
+fn end(child: Option<Child>) -> Option<JoinHandle<()>> {
+    child.map(|child| std::thread::spawn(move || host::end(child)))
 }
 
 /// Writes in `stdin` each line it is given, until there are no more to come.

@@ -176,15 +176,19 @@ pub(super) fn run(mut options: Options) -> Result<i32> {
     let ended = host.serve(&inputs);
     // All at the same time: whoever started us doesn't wait long.
     let deadline = Instant::now() + GRACE + Duration::from_millis(600);
+    let mut tools = None;
     if let Some(gentle) = &mut host.gentle {
         gentle.children.end();
-        gentle.tools.refuse("The session ended.", &mut host.pi);
+        tools = gentle.tools.end(&mut host.pi);
     }
     if let Some(child) = host.child {
         stop(child, host.link);
     }
     if let Some(gentle) = &mut host.gentle {
         gentle.children.wait_ended(&inputs, deadline);
+    }
+    if let Some(tools) = tools {
+        let _ = tools.join();
     }
     ended
 }

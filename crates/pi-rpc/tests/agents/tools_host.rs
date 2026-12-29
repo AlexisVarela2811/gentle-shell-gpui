@@ -700,7 +700,8 @@ fn what_the_user_did_outlives_one_that_fell() {
     shell.script(0, &falls);
     let mut pi = folder.start();
     let error = pi.refused(json!({"type": "prompt", "message": event}));
-    assert_eq!(error, UNSURE);
+    let unheard = "The tool's program couldn't start: the agent doesn't know.";
+    assert_eq!(error, unheard);
     assert_eq!(shell.starts(), 4);
 }
 
@@ -758,6 +759,17 @@ fn one_that_does_not_end_is_ended() {
     let mut pi = folder.start();
     names(&mut Mcp::of(&folder, &mut pi));
     pi.get(json!({"type": "new_session"}));
+    assert!(shell.ended(1), "it was left running");
+}
+
+#[test]
+fn one_that_does_not_end_ends_with_the_session() {
+    let shell = Shell::new();
+    let mut folder = Folder::of("claude");
+    shell.plays(&mut folder, &[json!({"file": "never"})]);
+    let mut pi = folder.start();
+    names(&mut Mcp::of(&folder, &mut pi));
+    pi.finish();
     assert!(shell.ended(1), "it was left running");
 }
 
