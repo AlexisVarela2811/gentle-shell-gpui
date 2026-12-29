@@ -289,7 +289,9 @@ impl CommandCenter {
 
     fn tell(&mut self, message: Told, id: Option<String>, cx: &mut Context<Self>) {
         let now = self.now(cx);
-        self.traffic.tell(message, id, self.shows, now);
+        // The minimal view has no way to a subagent for a light to wait for.
+        let seen = self.shows && !(self.map.minimal && message.with_a_subagent());
+        self.traffic.tell(message, id, seen, now);
         cx.notify();
     }
 

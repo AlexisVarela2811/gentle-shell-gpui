@@ -118,7 +118,7 @@ fn the_menu_and_the_map_choose_the_same_subagent(cx: &mut TestAppContext) {
     assert_eq!(home.talks_to(), "New session in A");
     // By the keys, which stay on it.
     home.click("command-center-message");
-    home.keys("tab tab tab tab tab tab home right right down down enter");
+    home.keys("tab tab tab tab tab tab tab home right right down down enter");
     home.redraw();
     assert_eq!(home.talks_to(), "Three ↳ Explore 8");
     assert!(
@@ -312,7 +312,7 @@ fn a_long_list_of_subagents_shows_five(cx: &mut TestAppContext) {
     assert_eq!(home.listed_agents(), few);
     // By the keys, which stay on the button.
     home.click("command-center-message");
-    home.keys("tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab enter");
+    home.keys("tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab enter");
     home.redraw();
     assert_eq!(home.listed_agents().len(), 12);
     home.keys("space");
@@ -360,9 +360,9 @@ fn a_row_of_the_list_shows_its_subagent(cx: &mut TestAppContext) {
             }
             Some(press) => {
                 // From the field: its menu, Attach, Send, a new session, the search, the
-                // map, then the panel's way back, Open session, Close session and
+                // minimal view, the map, then the panel's way back, Open session, Close session and
                 // what folds the list.
-                home.keys("tab tab tab tab tab tab tab tab tab tab tab");
+                home.keys("tab tab tab tab tab tab tab tab tab tab tab tab");
                 home.redraw();
                 let screen = home.bounds("command-center");
                 let row = home.bounds("command-center-subagent-0");
@@ -472,7 +472,7 @@ fn the_keys_fold_the_subagents_and_a_search_finds_them(cx: &mut TestAppContext) 
     let mut home = Home::new(cx);
     home.cx.simulate_resize(size(px(1500.), px(2000.)));
     home.agents_say(THREE, three());
-    home.keys("tab tab tab tab tab tab home right right down -");
+    home.keys("tab tab tab tab tab tab tab home right right down -");
     home.redraw();
     let map = "command-center-map-agent";
     assert!(home.labels(map).is_empty());
@@ -512,7 +512,7 @@ fn the_button_of_the_rest_comes_in_sight(cx: &mut TestAppContext) {
         home.redraw();
         let more = format!("command-center-{list}-more").leak();
         let screen = home.bounds("command-center");
-        let tabs = 9 + 1 + 5 + usize::from(list == "subagents");
+        let tabs = 9 + 2 + 5 + usize::from(list == "subagents");
         for _ in 0..tabs {
             home.keys("tab");
             home.redraw();

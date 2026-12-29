@@ -3157,6 +3157,7 @@
   "command_center.map.agents": "{} subagentes",
   "command_center.map.hide_agents": "Ocultar sus subagentes",
   "command_center.map.show_agents": "Mostrar sus subagentes",
+  "command_center.map.minimal": "Vista mínima",
   "command_center.state.needs_you": "para ti",
   "command_center.state.need_you": "para ti",
   "command_center.state.failed": "con error",

@@ -77,6 +77,8 @@ The question shows what the agent said about it: what is happening, what was don
 
 Choose a session to read what it last said, its whole to-do and its subagents. Choose a subagent to read what it needs, what it was asked and what it did.
 
+The last button over the map, **Minimal view**, leaves each card with only its name, project and state, without subagents, tasks or notices, so more sessions fit. Press it again to go back, with what you had folded as it was. The app remembers it.
+
 Choosing a session in the Command center starts nothing. When it isn't open yet, or sleeps, its context offers **Load session**: it opens that session's tab in the background, and you stay in the Command center with what you were writing. Its agent starts, or wakes, as when you open the tab; one that its server already runs is only followed. If it can't load, the context says why and lets you try again; for a session that slept when its machine came back, it offers **Load session** again after 30 seconds with no answer. A session on a machine out of reach doesn't offer it.
 
 Next to **Open session**, a button says the [profile](#profiles--model-and-effort-per-agent) the chosen session uses. It opens the same list as the button of the session's composer, with the profiles of the machine where it runs, and uses the one you choose in that session only. You stay in the Command center with what you were writing, unless you open the library of profiles. It shows once the session is loaded, when its composer has that button too.
