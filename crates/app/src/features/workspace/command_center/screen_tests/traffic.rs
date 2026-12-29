@@ -88,6 +88,24 @@ impl Home {
         home
     }
 
+    /// The light goes on until who gets it shines: it is `card`, and the light
+    /// just went into it.
+    #[track_caller]
+    fn shines(&mut self, card: &'static str) {
+        let shine = "command-center-shine-0";
+        for _ in 0..60 {
+            if self.shows(shine) {
+                let card = self.bounds(card);
+                assert_eq!(self.bounds(shine), card);
+                let light = self.bounds("command-center-light-0").center();
+                assert!(card.dilate(px(3.)).contains(&light), "{light:?} {card:?}");
+                return;
+            }
+            self.after(12);
+        }
+        panic!("nobody shines");
+    }
+
     fn writes(&mut self, text: &str, to: &str, id: &str) {
         self.calls(ONE, "orchestrator_send_message", json!({"message": text}));
         let about = json!({"messageId": id, "senderSessionId": "s1", "recipientSessionId": to,
@@ -256,22 +274,24 @@ fn a_light_goes_from_one_machine_to_another(cx: &mut TestAppContext) {
                 }
             }
             let (one, other) = (home.bounds(leaves), home.bounds(arrives));
+            let began = home.cx.executor().now();
             let light = home.bounds("command-center-light-0").center();
             let near =
                 |card: &gpui_kit::Bounds<gpui_kit::Pixels>| card.dilate(px(3.)).contains(&light);
             assert!(near(&one) && !near(&other), "{light:?} {one:?} {other:?}");
             assert!(!home.shows("command-center-light-1"));
-            home.after(680);
+            home.shines(arrives);
+            let went = home.cx.executor().now() - began;
+            home.after(680 - went.as_millis() as u64);
             assert!(home.shows("command-center-light-0"));
             assert!(!home.shows("command-center-told-0"));
             home.after(30);
             assert!(!home.shows("command-center-light-0"));
-            assert_eq!(home.bounds("command-center-shine-0"), other);
             assert!(home.shows("command-center-told-0"));
             let says = format!("{writes} to {gets}: {text}");
             assert_eq!(home.latest(), says);
             assert_eq!(home.labels("command-center-arrow"), [says]);
-            home.after(3000);
+            home.after(6000);
             // Told again, by either end, it is the same one.
             home.writes_away(from, machine, &text, id);
             home.hears_from(to, "other.app", &text, id);
@@ -370,7 +390,7 @@ fn one_end_alone_goes_to_the_box_of_its_machine(cx: &mut TestAppContext) {
         let middle = home.bounds("command-center-arrow-0").center();
         let far = home.bounds(far);
         assert!(middle.y > card.top() && middle.y < far.bottom());
-        home.after(5000);
+        home.after(6500);
         assert!(!home.shows("command-center-told-0"));
         assert_eq!(home.frames(), 0);
     }
@@ -565,7 +585,7 @@ fn a_light_goes_with_what_a_session_tells_its_subagent(cx: &mut TestAppContext) 
     assert!(!home.shows("command-center-shine-0"));
     assert!(home.shows("command-center-told-0"), "to be read");
     assert_eq!(home.frames(), 0, "and nothing moves");
-    home.after(2400);
+    home.after(6000);
     assert!(!home.shows("command-center-told-0"));
     assert_eq!(home.latest(), "Three to Explore: Look at the parser");
     // The last one leads to who got it.
@@ -685,7 +705,7 @@ fn an_arrow_joins_two_sessions_that_wrote(cx: &mut TestAppContext) {
         ["One to Two: The memory code is yours"]
     );
     assert!(home.bounds("command-center-told-0").bottom() <= two.top());
-    home.after(3300);
+    home.after(7000);
     assert!(!home.shows("command-center-told-0"), "it was one message");
     assert!(home.shows("command-center-arrow-0"), "it stays");
     // A new session gets its name later.
@@ -760,8 +780,8 @@ fn a_note_comes_in_and_goes_out(cx: &mut TestAppContext) {
     let whole = home.bounds(note);
     assert!(whole.size.height > grows.size.height);
     assert_eq!(home.frames(), 0, "to be read");
-    // SHOWN after it left.
-    home.after(2000);
+    // The trail is over, and STAYS isn't.
+    home.after(5700);
     assert_eq!((home.bounds(note), home.frames()), (whole, 0));
     home.after(100);
     assert!(home.frames() > 0, "it goes");
@@ -776,7 +796,7 @@ fn a_note_comes_in_and_goes_out(cx: &mut TestAppContext) {
 /// neither goes nor comes again, even when its time was over on the way.
 #[gpui::test]
 fn a_note_that_is_replaced_does_not_blink(cx: &mut TestAppContext) {
-    for wait in [980, 2500] {
+    for wait in [980, 6200] {
         let mut home = Home::pair(cx);
         home.works(ONE);
         home.works(TWO);
@@ -790,9 +810,9 @@ fn a_note_that_is_replaced_does_not_blink(cx: &mut TestAppContext) {
             assert_eq!(home.bounds("command-center-told-0"), note, "{wait}");
             assert!(!home.shows("command-center-told-1"), "{wait}");
         }
-        home.after(1900);
+        home.after(5900);
         assert!(home.shows("command-center-told-0"), "{wait}: to be read");
-        home.after(600);
+        home.after(400);
         assert!(!home.shows("command-center-told-0"), "{wait}");
         assert_eq!(home.frames(), 0);
     }
@@ -850,4 +870,222 @@ fn what_a_message_brings_does_not_jump(cx: &mut TestAppContext) {
         home.after(5000);
         assert_eq!(home.frames(), 0);
     }
+}
+
+/// ONE writes `text` to TWO, to THREE and to one that isn't there.
+fn to_all(home: &mut Home, text: &str) {
+    for to in ["s2", "s3", "s9"] {
+        home.writes(text, to, &format!("{text} {to}"));
+    }
+}
+
+impl Home {
+    /// [`Self::pair`] with THREE as "s3", all at work.
+    fn all(cx: &mut TestAppContext) -> Self {
+        let mut home = Self::pair(cx);
+        home.attached_to(THREE, "s3", json!([]));
+        home.titled(THREE, "Three");
+        for n in [ONE, TWO, THREE] {
+            home.works(n);
+        }
+        home.moving();
+        home
+    }
+
+    /// `n`'s session hears `text` from the one with that id.
+    fn is_told(&mut self, n: usize, from: &str, text: &str) {
+        let about = json!({"senderSessionId": from, "recipientSessionId": "s1",
+            "correlationId": text, "message": text});
+        let kind = "gentle-agents.orchestrator-message";
+        self.hears(n, kind, "Session message", about);
+        self.redraw();
+    }
+
+    /// The first note is over the card `card`.
+    #[track_caller]
+    fn note_over(&mut self, card: &'static str) {
+        let (note, card) = (self.bounds("command-center-told-0"), self.bounds(card));
+        let apart = note.center().x - card.center().x;
+        assert!(apart.abs() < px(1.), "{note:?} {card:?}");
+        assert!(note.bottom() <= card.top() && note.bottom() > card.top() - px(6.));
+    }
+}
+
+/// S6: the trail stays where the light went with nothing moving, and then
+/// clears; with reduced motion it is there and goes at once.
+#[gpui::test]
+fn a_light_leaves_a_trail(cx: &mut TestAppContext) {
+    let mut home = Home::all(cx);
+    let trail = "command-center-trail-0";
+    assert!(!home.shows(trail));
+    home.writes("Hi", "s2", "m1");
+    home.after(400);
+    assert!(home.shows(trail) && home.shows("command-center-light-0"));
+    home.after(600);
+    assert!(home.shows(trail) && !home.shows("command-center-light-0"));
+    assert_eq!(home.frames(), 0, "it only stays");
+    home.after(1050);
+    assert_eq!(home.frames(), 0);
+    home.after(100);
+    assert!(home.frames() > 0 && home.shows(trail), "it clears");
+    home.after(900);
+    assert!(!home.shows(trail));
+    assert_eq!(home.frames(), 0);
+
+    home.cx.update(|_, cx| cx.set_reduce_motion(true));
+    home.after(9000);
+    home.writes("Again", "s2", "m2");
+    assert!(home.shows(trail) && !home.shows("command-center-light-0"));
+    assert_eq!(home.frames(), 0);
+    home.after(2090);
+    assert!(home.shows(trail));
+    home.after(20);
+    assert!(!home.shows(trail) && home.shows("command-center-told-0"));
+    assert_eq!(home.frames(), 0);
+}
+
+/// S7: a note has up to three lines of its message, also with nothing to break
+/// it by.
+#[gpui::test]
+fn a_note_has_three_lines_at_most(cx: &mut TestAppContext) {
+    let mut home = Home::all(cx);
+    let note = "command-center-told-0";
+    let words = "The memory code is yours ".repeat(12);
+    let whole = "x".repeat(400);
+    for (n, (text, tall)) in [("Hi", 40.), (&words, 72.), (&whole, 72.)]
+        .into_iter()
+        .enumerate()
+    {
+        home.writes(text, "s2", &format!("m{n}"));
+        home.after(1000);
+        if tall == 40. {
+            home.note_over("command-center-card-1");
+        } else {
+            // Over the first row there is only room for a line.
+            let card = home.bounds("command-center-card-1");
+            assert_eq!(home.bounds(note).top(), card.bottom() + px(4.));
+        }
+        let (at, says) = (home.bounds(note), home.bounds("command-center-told-text-0"));
+        assert_eq!(at.size, size(px(236.), px(tall)), "{text}");
+        assert!(says.left() >= at.left() && says.right() <= at.right());
+        assert!(says.top() >= at.top() && says.bottom() <= at.bottom());
+        assert_eq!(says.size.height, px(tall - 24.), "{text}");
+        home.after(8000);
+        assert!(!home.shows(note));
+    }
+}
+
+/// S7: the note stays while the pointer is on it, and asks for nothing. The
+/// map under it still turns, and nothing under it is chosen.
+#[gpui::test]
+fn a_note_stays_under_the_pointer(cx: &mut TestAppContext) {
+    let mut home = Home::all(cx);
+    let note = "command-center-told-0";
+    home.writes("Hi", "s2", "m1");
+    home.after(1000);
+    home.point_at(note);
+    home.after(20_000);
+    assert!(home.shows(note));
+    assert_eq!(home.frames(), 0);
+    home.point_at("command-center-message");
+    assert!(home.shows(note) && home.frames() > 0, "it goes");
+    home.after(230);
+    assert!(!home.shows(note));
+    assert_eq!(home.frames(), 0);
+
+    // Over the map's rows, the wheel is still the map's.
+    home.cx.simulate_resize(size(px(1500.), px(330.)));
+    home.after(1000);
+    home.writes("Again", "s2", "m2");
+    home.after(1000);
+    let card = home.bounds("command-center-card-1").top();
+    home.wheel(note, -30.);
+    assert!(home.bounds("command-center-card-1").top() < card);
+}
+
+/// S7: choosing a note chooses whose panel has its whole message: who wrote
+/// it, or who got it when it is an answer.
+#[gpui::test]
+fn a_note_leads_to_its_whole_message(cx: &mut TestAppContext) {
+    let mut home = Home::all(cx);
+    let note = "command-center-told-0";
+    let call = |id: &str, to: &str| {
+        let args = json!({"recipient_session_id": to, "message": "Main is green", "reason": "r"});
+        let about = json!({"messageId": id, "senderSessionId": "s1", "recipientSessionId": to,
+            "message": "Main is green"});
+        [
+            json!({"role": "assistant", "content": [{"type": "toolCall", "id": id,
+                "name": "orchestrator_send_message", "arguments": args}]}),
+            json!({"role": "toolResult", "toolCallId": id,
+                "toolName": "orchestrator_send_message",
+                "content": [{"type": "text", "text": "ok"}],
+                "details": {"gentleAgents": about}}),
+        ]
+    };
+    home.attached_to(ONE, "s1", call("c", "s2").to_vec().into());
+    home.titled(ONE, "One");
+    home.works(ONE);
+    home.writes("Main is green", "s2", "m");
+    home.after(1000);
+    home.note_over("command-center-card-1");
+    home.click(note);
+    home.redraw();
+    assert_eq!(home.talks_to(), "One");
+    home.says("Main is green");
+    home.target("command-center-target-2");
+    home.is_told(ONE, "s2", "On it");
+    home.after(8000);
+    home.is_told(ONE, "s2", "Done");
+    home.after(1000);
+    home.note_over("command-center-card-0");
+    home.click(note);
+    home.redraw();
+    assert_eq!(home.talks_to(), "One");
+    home.says("Done");
+}
+
+/// S8: what goes to many has a light for each one at once, and one note, over
+/// who wrote it, that says how many got it; each answer takes its place.
+#[gpui::test]
+fn a_notice_to_many_has_one_note(cx: &mut TestAppContext) {
+    let mut home = Home::all(cx);
+    let note = "command-center-told-0";
+    to_all(&mut home, "Main is green");
+    for light in ["command-center-light-0", "command-center-light-1"] {
+        assert!(home.shows(light), "{light}");
+    }
+    home.after(100);
+    home.note_over("command-center-card-0");
+    home.after(650);
+    assert!(
+        !home.shows("command-center-told-1"),
+        "the others only shine"
+    );
+    let told = home.bounds(note);
+    home.after(4000);
+    assert_eq!(home.bounds(note), told);
+
+    home.is_told(ONE, "s2", "On it");
+    home.after(1000);
+    home.note_over("command-center-card-0");
+    assert!(!home.shows("command-center-told-1"));
+    assert_eq!(home.latest(), "Two to One: On it");
+    home.after(8000);
+    assert!(!home.shows(note));
+    assert_eq!(home.frames(), 0);
+}
+
+/// S8: seconds apart too: the first one has its note over who gets it, and the
+/// next one takes it to who writes.
+#[gpui::test]
+fn a_note_goes_to_who_writes_with_the_second_one(cx: &mut TestAppContext) {
+    let mut home = Home::all(cx);
+    home.writes("Main is green", "s2", "m1");
+    home.after(3000);
+    home.note_over("command-center-card-1");
+    home.writes("Main is green", "s3", "m2");
+    assert!(home.shows("command-center-light-0"), "it leaves at once");
+    home.after(1000);
+    home.note_over("command-center-card-0");
+    assert!(!home.shows("command-center-told-1"));
 }

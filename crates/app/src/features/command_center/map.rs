@@ -243,18 +243,22 @@ impl Map {
         })
     }
 
-    /// What is under the pointer: the thing it is on, else the last one over
-    /// it.
-    fn pointed(&self, window: &Window) -> Option<&Spot<SessionKey>> {
-        let view = self.scroll.bounds();
-        let pointer = window.mouse_position();
+    /// Where the pointer is in the map, seen from `top`, when it is on it.
+    pub(super) fn pointer(&self, top: f32, window: &Window) -> Option<(f32, f32)> {
+        let (view, pointer) = (self.scroll.bounds(), window.mouse_position());
         if !view.contains(&pointer) || self.pointer_rests(window) {
             return None;
         }
-        let height = self.room - view.size.height / unit(window);
+        let at = pointer - view.origin;
+        Some((at.x / unit(window), at.y / unit(window) + top))
+    }
+
+    /// What is under the pointer: the thing it is on, else the last one over
+    /// it.
+    fn pointed(&self, window: &Window) -> Option<&Spot<SessionKey>> {
+        let height = self.room - self.scroll.bounds().size.height / unit(window);
         let scrolled = (-self.scroll.offset().y / unit(window)).min(height).max(0.);
-        let y = (pointer.y - view.top()) / unit(window) + scrolled - self.lead;
-        let x = (pointer.x - view.left()) / unit(window);
+        let (x, y) = self.pointer(scrolled - self.lead, window)?;
         let on = |row: &&Drawn| {
             let Place {
                 left,

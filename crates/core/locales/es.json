@@ -3135,6 +3135,7 @@
   "command_center.you": "Tú",
   "command_center.from": "De {}",
   "command_center.from_you": "De ti",
+  "command_center.to_many": "A {} sesiones",
   "command_center.told": "{from} a {to}: {text}",
   "command_center.a_subagent": "Un subagente",
   "command_center.agent_on": "Un agente en {}",
