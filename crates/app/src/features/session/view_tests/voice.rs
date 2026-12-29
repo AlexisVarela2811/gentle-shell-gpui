@@ -9,7 +9,7 @@ use super::{
     SessionView, composer_text, drawn, press_enter, response, rooted_tab, type_text, widget,
 };
 use crate::features::session::state::desktop::{Desktop, Send};
-use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use gpui_kit::{Entity, TestAppContext, VisualTestContext, rems, size};
 use pi_rpc::desktop_rpc::{DesktopMethod, PROMPT_COMMAND, SCHEMA, WIDGET_KEY};
 use serde_json::{Value, json};
 
@@ -188,6 +188,31 @@ pub(crate) fn final_event(seq: u64, text: &str) -> pi_rpc::UiRequest {
     let mut idle = status(true, false, false);
     idle["transcript"] = json!({"text": text, "truncated": false});
     event(seq, idle)
+}
+
+/// The mic keeps one full-size place: opening, listening and transcribing
+/// never shrink it or move it.
+#[gpui::test]
+fn the_mic_keeps_its_size_and_place_in_every_state(cx: &mut TestAppContext) {
+    let (view, cx) = voice_tab(true, cx);
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let idle = cx.debug_bounds("voice-button").unwrap();
+    let full = cx.update(|window, _| rems(28. / 16.).to_pixels(window.rem_size()));
+    assert_eq!(idle.size, size(full, full));
+
+    occupy(&view, cx);
+    view.update(cx, |view, cx| view.toggle_voice(cx));
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("voice-starting").unwrap(), idle);
+    let (id, _) = pump(&view, cx);
+    answer(&view, cx, &id, json!({"ok": true}));
+    feed(&view, cx, &event(2, status(true, true, false)));
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("voice-button").unwrap(), idle);
+    feed(&view, cx, &event(3, status(true, false, true)));
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("voice-button").unwrap(), idle);
 }
 
 #[gpui::test]
