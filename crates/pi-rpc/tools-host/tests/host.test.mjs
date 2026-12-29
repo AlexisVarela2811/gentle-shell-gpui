@@ -80,7 +80,14 @@ async function start(t, { extensions, session, env = {} } = {}) {
     call: (tool, args) => host.result(host.begin(tool, args)),
     dialog: async (method) => (await next((line) => line.record?.method === method)).record,
     answer: (id, answer) => send({ op: 'ui_response', type: 'extension_ui_response', id, ...answer }),
-    event: (event) => send({ op: 'command', name: 'gentle-ui:event', args: JSON.stringify(event) }),
+    /** Runs a command and gives its id. */
+    command: (name, args = '') => {
+      const id = `c${++calls}`;
+      send({ id, op: 'command', name, args });
+      return id;
+    },
+    event: (event) => host.command('gentle-ui:event', JSON.stringify(event)),
+    ran: (id) => next((line) => line.op === 'ran' && line.id === id),
     outcome: async () => {
       const shown = await next((line) => line.record?.widgetKey === 'gentle-ui.outcome');
       const cleared = await next((line) => line.record?.widgetKey === 'gentle-ui.outcome');
@@ -160,7 +167,10 @@ check("the user's edit gets its outcome, its card and a prompt for the agent", a
   assert.deepEqual(await host.outcome(), { id: 'flow', version: 1, ok: true, current: 2, reply: 'phone-1' });
 
   // An edit of an old version is refused and changes nothing.
-  host.event({ id: 'flow', version: 1, spec: DIAGRAM, changes: [], summary: [] });
+  const old = host.event({ id: 'flow', version: 1, spec: DIAGRAM, changes: [], summary: [] });
+  // It ends once the surface knows, as in Pi.
+  assert.deepEqual(await host.ran(old), { id: old, op: 'ran' });
+  assert.equal(host.lines.filter((line) => line.record?.widgetKey === 'gentle-ui.outcome').length, 2);
   const refused = await host.outcome();
   assert.equal(refused.ok, false);
   assert.match(refused.error, /now v2/);
@@ -366,12 +376,10 @@ check('an extension that fails is named, and the others work', async (t) => {
   assert.equal((await show(host)).isError, false);
 
   // Something missing that is only used later is named too.
-  host.send({ op: 'command', name: 'late', args: '' });
-  assert.match((await host.next((line) => line.record?.type === 'extension_error')).record.error, /ctx\.ui\.setFooter is not available/);
-  host.send({ op: 'command', name: 'nothing', args: '' });
-  assert.match((await host.next((line) => line.record?.type === 'extension_error')).record.error, /nothing/);
+  assert.match((await host.ran(host.command('late'))).error, /ctx\.ui\.setFooter is not available/);
+  assert.match((await host.ran(host.command('nothing'))).error, /nothing/);
 
   // A message of the user's with a picture.
-  host.send({ op: 'command', name: 'shot', args: '' });
+  host.command('shot');
   assert.deepEqual(await host.next((line) => line.op === 'prompt'), { op: 'prompt', text: 'See', images: [{ type: 'image', data: 'aGk=', mimeType: 'image/png' }], deliverAs: 'followUp' });
 });

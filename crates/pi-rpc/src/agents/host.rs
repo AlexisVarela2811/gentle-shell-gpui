@@ -176,8 +176,9 @@ pub(super) fn run(mut options: Options) -> Result<i32> {
     let ended = host.serve(&inputs);
     // All at the same time: whoever started us doesn't wait long.
     let deadline = Instant::now() + GRACE + Duration::from_millis(600);
-    if let Some(gentle) = &host.gentle {
+    if let Some(gentle) = &mut host.gentle {
         gentle.children.end();
+        gentle.tools.refuse("The session ended.", &mut host.pi);
     }
     if let Some(child) = host.child {
         stop(child, host.link);
@@ -251,6 +252,11 @@ fn stop(mut child: Child, link: Link) {
     {
         let _ = term.wait();
     }
+    end(child);
+}
+
+/// Waits for `child`, which has to end by itself, and kills it if it doesn't.
+pub(super) fn end(mut child: Child) {
     let deadline = Instant::now() + GRACE;
     while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
         std::thread::sleep(Duration::from_millis(20));
@@ -493,6 +499,7 @@ impl Host {
             }
             server.tools(&call, all);
         }
+        tools.go_on(pi);
         tools.show_partials(pi);
         tools.idle(!pi.running, pi, server);
         pi.given.append(&mut server.given);
@@ -825,8 +832,8 @@ impl Host {
             && let Some(name) = word.strip_prefix('/')
             && gentle.tools.has(name)
         {
-            let ran = gentle.tools.command(name, rest, &self.pi.log.path);
-            return Some((reply, ran.map(|()| json!({"disposition": "handled"}))));
+            gentle.tools.command(name, rest, reply, &mut self.pi);
+            return None;
         }
         // Gentle Shell's own commands: none is for the model.
         match word {

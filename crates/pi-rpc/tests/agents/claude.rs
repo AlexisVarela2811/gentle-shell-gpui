@@ -405,7 +405,7 @@ fn a_command_it_does_not_know_is_refused() {
     // Pi's own commands never reach the model.
     let error = pi.refused(json!({"type": "prompt", "message": "/gentle:mode yolo"}));
     assert_eq!(error, "/gentle:mode isn't available with Claude");
-    let taken = pi.prompt("/gentle-ui:event {\"op\":\"mode\",\"mode\":\"auto\"}");
+    let taken = pi.prompt("/gentle-ui:event {\"op\":\"mode\",\"mode\":\"off\"}");
     assert_eq!(taken["disposition"], "handled");
     let error = pi.refused(json!({"type": "prompt", "message": "/clear"}));
     assert_eq!(error, "Start a new session instead of /clear");

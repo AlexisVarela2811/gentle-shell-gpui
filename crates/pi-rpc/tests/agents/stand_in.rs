@@ -527,9 +527,14 @@ impl Translator {
         state["sessionFile"].as_str().unwrap().into()
     }
 
+    /// Ends its input.
+    pub fn close(&mut self) {
+        self.stdin = None;
+    }
+
     /// Ends its input; the exit code and what it wrote to stderr.
     pub fn finish(mut self) -> (Option<i32>, String) {
-        self.stdin = None;
+        self.close();
         self.exit()
     }
 

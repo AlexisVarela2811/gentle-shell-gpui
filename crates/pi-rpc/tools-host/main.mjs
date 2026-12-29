@@ -8,12 +8,13 @@
 //   The working directory is the project's.
 //
 // JSONL on stdio; diagnostics go to stderr.
-// In:  {id,op:"call",tool,args} {id,op:"cancel"} {op:"command",name,args}
+// In:  {id,op:"call",tool,args} {id,op:"cancel"} {id,op:"command",name,args}
 //      {op:"ui_response",id,value|confirmed|cancelled} {op:"idle",value}
 // Out: {op:"ready",tools:[{name,description,inputSchema,guidelines}],commands:[{name,description}],failed:[{path,error}]}
 //        again whenever the active tools change
 //      {id,op:"update",result} {id,op:"result",result:{content,details},isError}
 //        with cancelled:true, it ended because it was cancelled
+//      {id,op:"ran",error?}: the command ended, after all it had to say
 //      {op:"record",record,call?}: a Pi record to pass on as is; a dialog says the call it is of
 //      {op:"prompt",text,images?,deliverAs?,customType?}: for the agent.
 //        deliverAs: "steer", "followUp" or "nextTurn" (keep it for the next prompt);
@@ -214,14 +215,16 @@ async function call({ id, tool: name, args = {} }) {
   send({ id, op: 'result', result, isError, cancelled: controller.signal.aborted || undefined });
 }
 
-async function command({ name, args = '' }) {
+async function command({ id, name, args = '' }) {
+  let error;
   try {
     const found = commands.get(name);
     if (!found) throw new Error(`no command "${name}"`);
     await found.handler(args, context());
-  } catch (error) {
-    record({ type: 'extension_error', event: 'command', error: messageOf(error) });
+  } catch (thrown) {
+    error = messageOf(thrown);
   }
+  send({ id, op: 'ran', error });
 }
 
 async function setIdle({ value }) {

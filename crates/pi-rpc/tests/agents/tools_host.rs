@@ -84,6 +84,13 @@ impl Shell {
         args.unwrap().lines().map(String::from).collect()
     }
 
+    /// Whether its `start`th process ends.
+    fn ended(&self, start: usize) -> bool {
+        let running = self.node.join(format!("running-{start}"));
+        let running = std::fs::File::open(running).unwrap();
+        soon(|| running.try_lock().is_ok())
+    }
+
     fn go(&self, name: &str) {
         std::fs::write(self.node.join(name), "").unwrap();
     }
@@ -114,6 +121,24 @@ fn want_call(tool: &str, name: &str) -> Value {
 fn ends(name: &str, said: &str) -> Value {
     json!({"say": {"op": "result", "id": format!("${name}/id"), "isError": false,
         "result": {"content": [text(said)], "details": {"surface": said}}}})
+}
+
+/// The command wanted as `name` ended.
+fn ran(name: &str) -> Value {
+    json!({"say": {"op": "ran", "id": format!("${name}/id")}})
+}
+
+fn want_event(name: &str) -> Value {
+    json!({"want": {"op": "command", "name": "gentle-ui:event"}, "as": name})
+}
+
+/// Sends the command `text`, whose answer comes later under `id`.
+fn sends(pi: &mut Translator, id: &str, text: &str) {
+    pi.send(json!({"type": "prompt", "id": id, "message": text}));
+}
+
+fn answer_of(pi: &mut Translator, id: &str) -> Value {
+    pi.until(json!({"type": "response", "id": id}))
 }
 
 /// The names of the tools the agent of the session is offered.
@@ -419,16 +444,17 @@ fn mark(name: &str) -> Value {
 }
 
 /// What the user decided is never lost: the agent hears it in a turn of its
-/// own, or with the next message when the user stopped the turn.
+/// own, or with the next message when the user had decided before they stopped
+/// the turn.
 #[test]
 fn what_ends_while_nobody_waits_reaches_the_agent() {
-    for how in ["turn", "stop", "fall", "late"] {
+    for how in ["turn", "stop", "fall", "late", "after a stop"] {
         let shell = Shell::new();
         let mut folder = Folder::of("claude");
         let mut steps = vec![want_call("gentle_ui", "a")];
         steps.push(match how {
             // Decided before it read that nobody waits.
-            "late" => json!({"want": {"op": "cancel"}}),
+            "late" | "after a stop" => json!({"want": {"op": "cancel"}}),
             _ => json!({"file": "go"}),
         });
         steps.extend([ends("a", "Approved"), mark("over")]);
@@ -437,7 +463,7 @@ fn what_ends_while_nobody_waits_reaches_the_agent() {
         }
         shell.plays(&mut folder, &steps);
         let end = match how {
-            "stop" => vec![
+            "stop" | "after a stop" => vec![
                 claude::want_control("interrupt", "x"),
                 claude::say_ok("x", json!({"still_queued": []})),
                 claude::stopped(),
@@ -453,7 +479,7 @@ fn what_ends_while_nobody_waits_reaches_the_agent() {
         let (said, _) = mcp.run("gentle_ui", json!({}));
         let (_, id) = said.split_once("with the id ").unwrap();
         let id = id.split(' ').next().unwrap();
-        if how != "late" {
+        if !["late", "after a stop"].contains(&how) {
             shell.go("go");
             pi.until(json!({"message": "over"}));
         }
@@ -463,6 +489,9 @@ fn what_ends_while_nobody_waits_reaches_the_agent() {
         if how == "stop" {
             pi.get(json!({"type": "abort"}));
             pi.prompt("And now?");
+        } else if how == "after a stop" {
+            pi.get(json!({"type": "abort"}));
+            pi.until(json!({"type": "message_end", "message": {"role": "custom"}}));
         } else {
             std::fs::write(folder.dir.join("end"), "").unwrap();
             pi.settled();
@@ -548,7 +577,12 @@ fn one_that_fell_starts_again_with_the_next_message() {
     shell.plays(&mut folder, &[]);
     let why = ["One", "Two", "Three", "Four"];
     for (start, why) in (1..).zip(why) {
-        shell.script(start, &[ready(), json!({"exit": 1, "stderr": why})]);
+        let falls = json!({"exit": 1, "stderr": why});
+        let steps = match why {
+            "Three" => vec![ready(), want_event("e"), ran("e"), falls],
+            _ => vec![ready(), falls],
+        };
+        shell.script(start, &steps);
     }
     let turn = [want_user("p"), claude::replay("p"), claude::done(0.0)];
     folder.script(1, &vec![turn; 5].concat());
@@ -583,21 +617,148 @@ fn one_that_fell_starts_again_with_the_next_message() {
     assert_eq!(shell.starts(), why.len());
 }
 
-/// What the user did in a surface while it started is for the next one.
+/// As Pi: the surface hears first what became of it, and nobody waits
+/// meanwhile.
+#[test]
+fn a_command_is_answered_when_it_ended() {
+    let shell = Shell::new();
+    let mut folder = Folder::of("claude");
+    let outcome = json!({"say": {"op": "record", "record": {"type": "extension_ui_request",
+        "id": "o", "method": "setWidget", "widgetKey": "gentle-ui.outcome",
+        "widgetLines": ["{\"id\":\"r\",\"version\":1,\"ok\":false}"]}}});
+    let steps = [
+        want_event("a"),
+        json!({"want": {"op": "command", "name": "gentle:design"}, "as": "b"}),
+        json!({"say": {"op": "ran", "id": "$b/id", "error": "No such design"}}),
+        json!({"file": "go"}),
+        outcome,
+        ran("a"),
+    ];
+    shell.plays(&mut folder, &steps);
+    folder.script(
+        1,
+        &[
+            want_user("p"),
+            claude::want_control("interrupt", "x"),
+            claude::say_ok("x", json!({"still_queued": []})),
+            claude::stopped(),
+        ],
+    );
+    let mut pi = folder.start();
+    names(&mut Mcp::of(&folder, &mut pi));
+    sends(
+        &mut pi,
+        "a",
+        "/gentle-ui:event {\"id\":\"r\",\"version\":1}",
+    );
+    let design = json!({"type": "prompt", "message": "/gentle:design x"});
+    assert_eq!(pi.refused(design), "No such design");
+    pi.prompt("go");
+    pi.get(json!({"type": "abort"}));
+    shell.go("go");
+    let answer = answer_of(&mut pi, "a");
+    assert_eq!(answer["data"], json!({"disposition": "handled"}));
+    let told = json!({"widgetKey": "gentle-ui.outcome"});
+    assert!(pi.seen.iter().any(|record| has(record, &told)));
+}
+
+const UNSURE: &str = "The tool's program ended before it answered: the agent may not know.";
+
+/// It may have done it or not: the user hears that it isn't sure.
+#[test]
+fn a_command_of_one_that_fell_is_refused() {
+    let shell = Shell::new();
+    let mut folder = Folder::of("claude");
+    let falls = json!({"exit": 1, "stderr": "Out of memory"});
+    shell.plays(&mut folder, &[want_event("e"), falls]);
+    let mut pi = folder.start();
+    names(&mut Mcp::of(&folder, &mut pi));
+    let event = json!({"type": "prompt", "message": "/gentle-ui:event {\"id\":\"r\"}"});
+    assert_eq!(pi.refused(event), UNSURE);
+    // Nobody does it a second time.
+    pi.get(json!({"type": "get_state"}));
+    assert_eq!(shell.starts(), 1);
+}
+
+/// What the user did while it started is for the next one, while there is one.
 #[test]
 fn what_the_user_did_outlives_one_that_fell() {
     let shell = Shell::new();
     let mut folder = Folder::of("claude");
-    shell.plays(&mut folder, &[]);
-    shell.script(1, &[json!({"exit": 1, "stderr": "One"})]);
-    folder.script(1, &claude::answers("Hi"));
+    shell.plays(&mut folder, &[want_event("e"), ran("e")]);
+    let falls = [json!({"exit": 1, "stderr": "One"})];
+    shell.script(1, &falls);
+    let event = "/gentle-ui:event {\"id\":\"r\"}";
     let mut pi = folder.start();
-    pi.prompt("/gentle-ui:event {\"id\":\"r\"}");
-    pi.until(json!({"notifyType": "warning"}));
-    let event = json!({"op": "command", "args": "{\"id\":\"r\"}"});
-    assert!(shell.received().iter().all(|line| !has(line, &event)));
+    assert_eq!(pi.prompt(event), json!({"disposition": "handled"}));
+    assert_eq!(shell.starts(), 2);
+    drop(pi);
+
+    let shell = Shell::new();
+    let mut folder = Folder::of("claude");
+    shell.plays(&mut folder, &[]);
+    shell.script(0, &falls);
+    let mut pi = folder.start();
+    let error = pi.refused(json!({"type": "prompt", "message": event}));
+    assert_eq!(error, UNSURE);
+    assert_eq!(shell.starts(), 4);
+}
+
+/// The one of the conversation there was has nothing to say in the next.
+#[test]
+fn leaving_the_conversation_answers_its_commands() {
+    let shell = Shell::new();
+    let mut folder = Folder::of("claude");
+    let steps = [
+        want_event("e"),
+        json!({"file": "go"}),
+        ran("e"),
+        json!({"say": {"op": "prompt", "text": "Approved"}}),
+    ];
+    shell.plays(&mut folder, &steps);
+    folder.script(2, &claude::answers("Hi"));
+    let mut pi = folder.start();
+    names(&mut Mcp::of(&folder, &mut pi));
+    sends(&mut pi, "e", "/gentle-ui:event {\"id\":\"r\"}");
+    assert!(shell.gets(json!({"op": "command"})));
+    pi.send(json!({"type": "new_session", "id": "new"}));
+    let answer = answer_of(&mut pi, "e");
+    assert_eq!(answer["error"], "The session was left.");
+    answer_of(&mut pi, "new");
+    shell.go("go");
+    assert!(shell.ended(1));
     pi.prompt("go");
-    assert!(shell.gets(event));
+    pi.settled();
+    let sent = folder.received_users();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["content"], "go");
+    assert!(pi.seen.iter().all(|record| record["id"] != "e"));
+}
+
+#[test]
+fn the_end_of_the_session_answers_its_commands() {
+    let shell = Shell::new();
+    let mut folder = Folder::of("claude");
+    shell.plays(&mut folder, &[want_event("e")]);
+    let mut pi = folder.start();
+    names(&mut Mcp::of(&folder, &mut pi));
+    sends(&mut pi, "e", "/gentle-ui:event {\"id\":\"r\"}");
+    assert!(shell.gets(json!({"op": "command"})));
+    pi.close();
+    let answer = answer_of(&mut pi, "e");
+    assert_eq!(answer["error"], "The session ended.");
+}
+
+/// It is alive and never reads that its input ended.
+#[test]
+fn one_that_does_not_end_is_ended() {
+    let shell = Shell::new();
+    let mut folder = Folder::of("claude");
+    shell.plays(&mut folder, &[json!({"file": "never"})]);
+    let mut pi = folder.start();
+    names(&mut Mcp::of(&folder, &mut pi));
+    pi.get(json!({"type": "new_session"}));
+    assert!(shell.ended(1), "it was left running");
 }
 
 /// Too late to cancel: the agent hears what the user decided.
@@ -658,8 +819,7 @@ fn one_that_says_nothing_is_given_up_on() {
     let asked = std::time::Instant::now();
     assert_eq!(names(&mut mcp), OURS);
     assert!(asked.elapsed() < std::time::Duration::from_secs(5));
-    let running = std::fs::File::open(shell.node.join("running-1")).unwrap();
-    assert!(soon(|| running.try_lock().is_ok()), "it was left running");
+    assert!(shell.ended(1), "it was left running");
 }
 
 /// The dialog of a call that nobody has any more was asked before it knew.
@@ -755,7 +915,7 @@ fn a_cancelled_call_takes_only_its_own_dialog() {
     let mut pi = folder.start();
     let mut mcp = Mcp::of(&folder, &mut pi);
     names(&mut mcp);
-    pi.prompt("/gentle:design x");
+    sends(&mut pi, "x", "/gentle:design x");
     let by_command = pi.until(json!({"method": "select"}));
     let call = mcp.call("ask_user_choice", json!({}));
     let by_call = pi.until(json!({"method": "select"}));
@@ -783,7 +943,7 @@ fn one_that_falls_takes_its_dialogs() {
     shell.plays(&mut folder, &steps);
     let mut pi = folder.start();
     names(&mut Mcp::of(&folder, &mut pi));
-    pi.prompt("/gentle:design x");
+    sends(&mut pi, "x", "/gentle:design x");
     let dialog = pi.until(json!({"method": "select"}));
     shell.go("go");
     pi.until(closed(&dialog));
@@ -810,7 +970,7 @@ fn one_that_stops_reading_does_not_stop_the_session() {
     names(&mut Mcp::of(&folder, &mut pi));
     pi.prompt("go");
     let review = format!("/gentle-ui:event {{\"note\":\"{}\"}}", "x".repeat(1 << 20));
-    pi.prompt(&review);
+    sends(&mut pi, "review", &review);
     pi.get(json!({"type": "abort"}));
     // All of it is there once it reads.
     shell.go("go");
@@ -947,9 +1107,11 @@ fn what_the_user_does_reaches_the_agent() {
             "display": display, "timestamp": 1}}}})
     };
     let steps = [
-        json!({"want": {"op": "command", "name": "gentle-ui:event", "args": "{\"id\":\"r\"}"}}),
+        json!({"want": {"op": "command", "name": "gentle-ui:event", "args": "{\"id\":\"r\"}"},
+            "as": "a"}),
         // Now, as the user's.
         json!({"say": {"op": "prompt", "text": event}}),
+        ran("a"),
         json!({"want": {"op": "idle", "value": true}}),
         // With what they say next.
         shown(true, "A comment"),
@@ -958,11 +1120,12 @@ fn what_the_user_does_reaches_the_agent() {
         json!({"say": {"op": "record", "record": {"type": "extension_ui_request",
             "id": "n", "method": "notify", "message": "kept"}}}),
         json!({"want": {"op": "idle", "value": false}}),
-        json!({"want": {"op": "command", "name": "gentle:design", "args": "x"}}),
+        json!({"want": {"op": "command", "name": "gentle:design", "args": "x"}, "as": "b"}),
         // While it works.
         shown(true, "Another"),
         json!({"say": {"op": "prompt", "text": "Another", "deliverAs": "steer",
             "customType": "gentle-design.comments"}}),
+        ran("b"),
     ];
     shell.plays(&mut folder, &steps);
     let mut turns = claude::answers("Right");
@@ -1017,11 +1180,7 @@ fn it_starts_again_with_the_session() {
     let at = args.iter().position(|arg| arg == "--session").unwrap();
     assert_eq!(Path::new(&args[at + 1]), file);
     // Those of before ended.
-    for start in [1, 2] {
-        let running = shell.node.join(format!("running-{start}"));
-        let running = std::fs::File::open(running).unwrap();
-        assert!(soon(|| running.try_lock().is_ok()));
-    }
+    assert!(shell.ended(1) && shell.ended(2));
 }
 
 /// The real extensions: `GENTLE_PI_DIR=DIR cargo test -- --ignored`.

@@ -19,12 +19,12 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use gentle_core::genui::mode;
 use serde_json::{Value, json};
 
-use super::host::Input;
+use super::host::{self, Input};
 use super::kept::Kept;
 use super::mcp::{Call, Server};
 use super::pi::Pi;
 use super::tools::text;
-use super::{Image, Message, uuid};
+use super::{Image, Message, Reply, uuid};
 use crate::StderrTail;
 use crate::remote::write_private;
 
@@ -47,6 +47,8 @@ const EXTENSIONS: [&str; 3] = [
 ];
 /// How often one that fell is started again in a session.
 const AGAIN: u8 = 3;
+const UNSURE: &str = "The tool's program ended before it answered: the agent may not know.";
+const LEFT: &str = "The session was left.";
 /// How long the agent waits for the tools: it takes about a second.
 const TO_START: Duration = Duration::from_secs(10);
 /// Claude cuts a description after 2048 characters.
@@ -54,9 +56,19 @@ const DESCRIPTION: usize = 2000;
 const MORE: &str = "The rest of how to use it comes with your first call's result.";
 
 pub(super) enum Event {
-    Open { start: u32, stdin: Sender<Value> },
-    Line { start: u32, record: Value },
-    Ended { start: u32, why: String },
+    Open {
+        start: u32,
+        child: Child,
+        stdin: Sender<Value>,
+    },
+    Line {
+        start: u32,
+        record: Value,
+    },
+    Ended {
+        start: u32,
+        why: String,
+    },
 }
 
 /// Something an extension has for the agent.
@@ -125,6 +137,7 @@ pub(super) struct ToolsHost {
     /// Counts the processes, to tell a line of one we left.
     start: u32,
     kept: Option<Kept>,
+    child: Option<Child>,
     /// What it is told: a thread writes it, as it may not be reading.
     stdin: Option<Sender<Value>>,
     tools: Vec<Value>,
@@ -133,6 +146,8 @@ pub(super) struct ToolsHost {
     idle: bool,
     /// What it is told once it is ready.
     early: Vec<Value>,
+    /// Who waits for the end of each command, by its id.
+    commanded: HashMap<String, Reply>,
     /// The agent's questions which tools there are, until when they wait.
     asked: Vec<Call>,
     until: Option<Instant>,
@@ -162,11 +177,13 @@ impl ToolsHost {
             state: State::Off,
             start: 0,
             kept: None,
+            child: None,
             stdin: None,
             tools: Vec::new(),
             commands: Vec::new(),
             idle: true,
             early: Vec::new(),
+            commanded: HashMap::new(),
             asked: Vec::new(),
             until: None,
             calls: Vec::new(),
@@ -224,6 +241,7 @@ impl ToolsHost {
                 });
                 let _ = input.send(Input::Tools(Event::Open {
                     start,
+                    child,
                     stdin: writer(stdin),
                 }));
                 for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
@@ -233,7 +251,6 @@ impl ToolsHost {
                         break;
                     }
                 }
-                let _ = child.wait();
                 Ok(errors.join().unwrap_or_default())
             };
             let why = run().unwrap_or_else(|error| format!("{error:#}"));
@@ -257,10 +274,16 @@ impl ToolsHost {
         // What it may still say isn't heard.
         self.start += 1;
         self.stdin = None;
+        end(self.child.take());
         self.kept = None;
         self.until = None;
-        // What the user did is for the next one.
-        self.early.retain(|line| line["op"] == "command");
+        // What the user did and it never heard is for the next one. The rest
+        // it may have done or not.
+        let (early, commanded) = (&mut self.early, &mut self.commanded);
+        early.retain(|line| commanded.keys().any(|id| line["id"] == *id));
+        for (_, reply) in commanded.extract_if(|id, _| early.iter().all(|line| line["id"] != *id)) {
+            pi.reply(reply, Err(UNSURE.into()));
+        }
         self.commands.clear();
         self.cancelled.clear();
         if self.fell != why {
@@ -277,16 +300,37 @@ impl ToolsHost {
         }
     }
 
+    /// Answers with `why` the commands that have no answer yet.
+    pub fn refuse(&mut self, why: &str, pi: &mut Pi) {
+        for (_, reply) in self.commanded.drain() {
+            pi.reply(reply, Err(why.into()));
+        }
+    }
+
+    /// Starts the next one for what the user did and none has heard.
+    pub fn go_on(&mut self, pi: &mut Pi) {
+        if !matches!(self.state, State::Failed) || self.early.is_empty() {
+            return;
+        }
+        if self.again() {
+            return self.begin(&pi.log.path);
+        }
+        self.early.clear();
+        self.refuse(UNSURE, pi);
+    }
+
     /// The conversation is another from here on: it ends with its input, and
     /// starts again when it is needed.
     pub fn leave(&mut self, pi: &mut Pi, server: &mut Server) {
-        self.stop("The session was left.", pi, server);
+        self.refuse(LEFT, pi);
+        self.stop(LEFT, pi, server);
         self.withdraw_dialogs(|_| true, pi);
         let (cwd, dir) = (self.cwd.clone(), self.dir.clone());
         let mut new = Self::new(&cwd, dir, self.wait, self.input.clone());
         // What the one there still says isn't this one's.
         new.start = self.start + 1;
         new.mode = self.mode;
+        end(self.child.take());
         *self = new;
     }
 
@@ -302,7 +346,17 @@ impl ToolsHost {
 
     pub fn received(&mut self, event: Event, pi: &mut Pi, server: &mut Server) -> Option<Prompt> {
         match event {
-            Event::Open { start, stdin } if start == self.start => self.stdin = Some(stdin),
+            Event::Open {
+                start,
+                child,
+                stdin,
+            } => {
+                if start == self.start {
+                    (self.child, self.stdin) = (Some(child), Some(stdin));
+                } else {
+                    end(Some(child));
+                }
+            }
             Event::Line { start, record } if start == self.start => {
                 return self.says(&record, pi, server);
             }
@@ -351,6 +405,16 @@ impl ToolsHost {
             "update" => {
                 let call = self.calls.iter_mut().find(|call| record["id"] == call.id)?;
                 (call.partial, call.shown) = (Some(record["result"].clone()), false);
+            }
+            "ran" => {
+                let reply = self.commanded.remove(record["id"].as_str()?)?;
+                pi.reply(
+                    reply,
+                    match record["error"].as_str() {
+                        Some(error) => Err(error.into()),
+                        None => handled(),
+                    },
+                );
             }
             "result" => {
                 let is_error = record["isError"] == true;
@@ -651,24 +715,27 @@ impl ToolsHost {
 
     // ── What the user does ───────────────────────────────────────────────
 
-    /// Runs `/name args`, one of its commands.
-    pub fn command(&mut self, name: &str, args: &str, session: &Path) -> Result<(), String> {
+    /// Runs `/name args`, one of its commands. As in Gentle Shell, `reply` has
+    /// its answer when it ended.
+    pub fn command(&mut self, name: &str, args: &str, reply: Reply, pi: &mut Pi) {
+        let id = format!("command-{}", &uuid()[..8]);
+        let line = json!({"id": id, "op": "command", "name": name, "args": args});
         if name == EVENT
             && let Some(mode) = mode_in(args)
         {
+            // Ours to keep: the next one starts with it.
             self.mode = Some(mode);
-            if !matches!(self.state, State::Starting | State::Ready) {
-                // The next one starts with it.
-                return Ok(());
-            }
+            self.send(line);
+            return pi.reply(reply, handled());
         }
         self.again();
-        self.begin(session);
+        self.begin(&pi.log.path);
         if matches!(self.state, State::Failed) {
-            return Err(format!("/{name} isn't available in this session"));
+            let error = format!("/{name} isn't available in this session");
+            return pi.reply(reply, Err(error));
         }
-        self.send(json!({"op": "command", "name": name, "args": args}));
-        Ok(())
+        self.commanded.insert(id, reply);
+        self.send(line);
     }
 
     /// Whether the agent rests now.
@@ -721,6 +788,13 @@ impl Running {
     }
 }
 
+/// Sees that `child`, whose input ended, ends too.
+fn end(child: Option<Child>) {
+    if let Some(child) = child {
+        std::thread::spawn(move || host::end(child));
+    }
+}
+
 /// Writes in `stdin` each line it is given, until there are no more to come.
 fn writer(mut stdin: impl Write + Send + 'static) -> Sender<Value> {
     let (lines, given) = channel::<Value>();
@@ -733,6 +807,10 @@ fn writer(mut stdin: impl Write + Send + 'static) -> Sender<Value> {
         }
     });
     lines
+}
+
+fn handled() -> Result<Value, String> {
+    Ok(json!({"disposition": "handled"}))
 }
 
 /// The Agent UI mode that the event `args` sets.
