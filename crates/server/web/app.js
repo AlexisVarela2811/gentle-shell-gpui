@@ -4067,6 +4067,9 @@ export function renderItem(item, expanded = new Set(), ctx = {}) {
   }
 }
 
+// What only this page shows: no snapshot has it.
+const PAGE_ONLY = new Set(['notice', 'trail', 'worked']);
+
 // A session transcript, built from its snapshot and live records. The
 // conversation screen renders `items` (re-rendering those in `dirty`, or all
 // of them after `reset`); `session()` is its entry in the list and `onLatest(latest)`
@@ -4157,7 +4160,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
   // Its place in the history names it, the same in every snapshot, counted
   // from the snapshot's first item: those of earlier pages are below 0.
   function customItem(m) {
-    return { kind: 'custom', id: `custom-${c.items.length - c.prepended}`, customType: m.customType || '', details: m.details || null, text: textOf(m.content) };
+    return { kind: 'custom', sent: m.timestamp, id: `custom-${c.items.length - c.prepended}`, customType: m.customType || '', details: m.details || null, text: textOf(m.content) };
   }
 
   // The agent's messages are named too, for the thoughts the reader opens in
@@ -4199,11 +4202,11 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
       switch (m?.role) {
         case 'user': {
           const text = userText(m);
-          if (text != null) items.push({ kind: 'user', text, images: imagesOf(m.content) });
+          if (text != null) items.push({ kind: 'user', sent: m.timestamp, text, images: imagesOf(m.content) });
           break;
         }
         case 'assistant': {
-          items.push({ kind: 'assistant', blocks: blocksOf(m.content), streaming: false, error: assistantError(m) });
+          items.push({ kind: 'assistant', sent: m.timestamp, blocks: blocksOf(m.content), streaming: false, error: assistantError(m) });
           for (const block of Array.isArray(m.content) ? m.content : []) {
             if (block?.type !== 'toolCall') continue;
             const result = results.get(block.id);
@@ -4219,7 +4222,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           break;
         }
         case 'bashExecution':
-          items.push({ kind: 'shell', command: m.command || '', output: m.output || '', exitCode: m.exitCode ?? null, status: m.exitCode ? 'failed' : 'done' });
+          items.push({ kind: 'shell', sent: m.timestamp, command: m.command || '', output: m.output || '', exitCode: m.exitCode ?? null, status: m.exitCode ? 'failed' : 'done' });
           break;
         case 'custom':
           if (m.display !== false && textOf(m.content).trim()) items.push(customItem(m));
@@ -4265,9 +4268,27 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     c.page = null;
   }
 
+  // What names a message or a call in every snapshot; null when nothing does.
+  const placeOf = (item) => (item.kind === 'tool' ? item.id : item.sent ? `${item.kind}-${item.sent}` : null);
+
+  // The lines only this page shows, by the item each one follows, '' for those
+  // before the first. The session tells the profile's again itself.
+  function pageLines() {
+    const lines = new Map();
+    let after = '';
+    for (const item of c.items) {
+      if (!PAGE_ONLY.has(item.kind)) after = placeOf(item);
+      else if (after != null && !item.retold) lines.set(after, [...lines.get(after) || [], item]);
+    }
+    return lines;
+  }
+
   function loadSnapshot(snap) {
+    const file = snap?.state?.sessionFile;
+    const lines = file && file === c.state?.sessionFile ? pageLines() : new Map();
+    const { start } = c;
     c.items = [];
-    c.start = `${snap?.state?.sessionFile || ''}-${snap?.historyBefore || ''}`;
+    c.start = `${file || ''}-${snap?.historyBefore || ''}`;
     c.before = snap?.historyBefore || null;
     c.page = null;
     c.older = [];
@@ -4282,11 +4303,14 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     const messages = Array.isArray(snap?.messages) ? snap.messages : [];
     // A call with no result yet is still running while the agent streams.
     const streaming = Boolean(snap?.state?.isStreaming);
+    if (c.start === start) lines.get('')?.forEach(push);
     for (const item of itemsOf(messages, streaming, 0)) {
       push(item);
-      if (item.kind !== 'tool') continue;
-      c.tools.set(item.id, item);
-      noteTool(item);
+      if (item.kind === 'tool') {
+        c.tools.set(item.id, item);
+        noteTool(item);
+      }
+      lines.get(placeOf(item))?.forEach(push);
     }
     c.working = streaming;
     // The host says how many wait, not which: none left is all it can tell.
@@ -4351,10 +4375,10 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         const m = r.message || {};
         if (m.role === 'user') {
           const text = userText(m);
-          if (text != null) push({ kind: 'user', text, images: imagesOf(m.content) });
+          if (text != null) push({ kind: 'user', sent: m.timestamp, text, images: imagesOf(m.content) });
         } else if (m.role === 'assistant') {
           closeStream();
-          push({ kind: 'assistant', id: sayId(), blocks: blocksOf(m.content), streaming: true, error: null });
+          push({ kind: 'assistant', sent: m.timestamp, id: sayId(), blocks: blocksOf(m.content), streaming: true, error: null });
           c.streamIx = c.items.length - 1;
         }
         break;
@@ -4395,6 +4419,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           if (m.display !== false && textOf(m.content).trim()) push(customItem(m));
         } else if (m.role === 'assistant' && c.streamIx != null) {
           const item = c.items[c.streamIx];
+          item.sent = m.timestamp;
           item.blocks = blocksOf(m.content);
           item.streaming = false;
           item.error = assistantError(m);
@@ -4448,7 +4473,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           addQuestion(r);
           remember({ lead: r.title || r.message || 'Asks a question' });
         } else if (r.method === 'notify' && r.message) {
-          push({ kind: 'notice', text: r.id === 'profile' ? withNames(r.message) : r.message, tone: r.notifyType === 'error' ? 'bad' : r.notifyType === 'warning' ? 'warn' : '' });
+          push({ kind: 'notice', retold: r.id === 'profile', text: r.id === 'profile' ? withNames(r.message) : r.message, tone: r.notifyType === 'error' ? 'bad' : r.notifyType === 'warning' ? 'warn' : '' });
         }
         break;
       case 'queue_update':
@@ -4945,6 +4970,14 @@ export function conversation(machineId, sessionId) {
     }
   }
 
+  // Said until there is a message: a notice isn't one.
+  function drawFirst() {
+    const empty = c.loaded && !c.ended && !c.before && c.items.every((item) => PAGE_ONLY.has(item.kind));
+    const line = tx.querySelector(':scope > .line.first');
+    if (!empty) line?.remove();
+    else if (!line) tx.insertBefore(h('p', { class: 'line first' }, 'No messages yet. Write the first one below.'), tx.children[0] ?? null);
+  }
+
   function flush() {
     frame = 0;
     if (c.reset) {
@@ -4956,7 +4989,7 @@ export function conversation(machineId, sessionId) {
       tx.replaceChildren();
       for (const item of c.items) tx.append((item.el = renderItem(item, expanded, rctx)));
       focusThought(tx, focused);
-      if (c.loaded && !c.items.length && !c.ended && !c.before) tx.append(h('p', { class: 'line first' }, 'No messages yet. Write the first one below.'));
+      drawFirst();
       c.reset = false;
       drawEarlier();
       if (!c.stick) {
@@ -4972,7 +5005,7 @@ export function conversation(machineId, sessionId) {
           groupTools();
         });
       }
-      tx.querySelector(':scope > .line.first')?.remove();
+      drawFirst();
       for (const item of c.dirty) {
         const node = renderItem(item, expanded, rctx);
         if (item.el?.isConnected) {
@@ -5500,8 +5533,8 @@ export function conversation(machineId, sessionId) {
       h('div', { class: 'kvs' },
         row(ui('details_machine'), machine?.name),
         row(ui('details_folder'), session?.cwd ? pathView(session.cwd) : ''),
-        row(ui('details_model'), model ? model.name || model.id : ''),
-        row(ui('details_next'), session?.nextModel ? withNames(session.nextModel) : ''),
+        row(ui('details_model'), model ? modelName(model) : ''),
+        row(ui('details_next'), session?.nextModel ? listedName(session.nextModel) || withNames(session.nextModel) : ''),
         row(ui('details_permissions'), bar.mode)),
       c.ended || c.gone ? null
         : h('button', { class: 'btn sec warn', type: 'button', onclick: () => {
@@ -5619,7 +5652,7 @@ export function conversation(machineId, sessionId) {
     const thinking = bar.thinking ?? c.state?.thinkingLevel;
     const items = [];
     if (model && !unknown.has('get_available_models') && !unknown.has('set_model')) {
-      const name = model.name || model.id;
+      const name = modelName(model);
       const { nextModel } = meta().session || {};
       const next = nextModel && nameOf(nextModel);
       items.push(next ? chip('brain', `${name} → ${next}`, ui('model_next', { model: name, next }), showModels, 'next') : chip('brain', name, `Model: ${name}. Change it`, showModels));
@@ -5713,7 +5746,11 @@ export function conversation(machineId, sessionId) {
   // -- the model: one of another provider can wait for the session's work
 
   let models = []; // as last read
-  const nameOf = (route) => models.find((m) => `${m.provider}/${m.id}` === route)?.name || rules.shortModel(route);
+  const readModels = async () => (models = (await command({ type: 'get_available_models' }))?.data?.models || []);
+  const listedName = (route) => models.find((m) => `${m.provider}/${m.id}` === route)?.name;
+  const nameOf = (route) => listedName(route) || rules.shortModel(route);
+  // An agent that starts says only the id.
+  const modelName = (m) => listedName(`${m.provider}/${m.id}`) || m.name || m.id;
   let modelsChanged = null; // draws the open list of models again
   let choosing = null; // the model asked for, and its sheet: {route, sheet}
 
@@ -5742,7 +5779,7 @@ export function conversation(machineId, sessionId) {
     const kept = { text: '' };
     const sheet = openSheet('Model', h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading models…'), { onClose: () => { modelsChanged = null; } });
     const draw = async () => {
-      models = (await command({ type: 'get_available_models' }))?.data?.models || [];
+      await readModels();
       if (!sheet.body.isConnected) return;
       const current = bar.model || c.state?.model;
       const providers = [...new Set(models.map((m) => m.provider))];
@@ -5846,7 +5883,7 @@ export function conversation(machineId, sessionId) {
       machine: meta().machine || { id: machineId },
       session: sessionId,
       ask,
-      readModels: async () => (await command({ type: 'get_available_models' })).data.models,
+      readModels,
       readProfile: () => again().readProfile(),
       applied: (name) => again().usesProfile(name),
       edited: () => onScreen(view?.machine === machineId).drawBar(),

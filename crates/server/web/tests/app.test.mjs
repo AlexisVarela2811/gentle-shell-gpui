@@ -129,6 +129,51 @@ test('a new snapshot keeps each still-asked question\u2019s answer state and dra
 
 const words = (c) => c.items.map((i) => i.text ?? i.output ?? i.blocks?.map((b) => b.text).join('') ?? i.kind);
 
+test('what only the page shows stays after its message in another snapshot of the same conversation', () => {
+  const { c, loadSnapshot, applyRecord, answered } = transcriptModel();
+  const call = { type: 'toolCall', id: 't1', name: 'read', arguments: {} };
+  const user = (timestamp, content) => ({ role: 'user', content, timestamp });
+  const says = (timestamp, ...content) => ({ role: 'assistant', content, timestamp });
+  const text = (value) => ({ type: 'text', text: value });
+  const history = [user(1, 'go'), says(2, text('on it'), call), user(3, 'go'), says(4, text('done'))];
+  const load = (messages, sessionFile = '/a.jsonl', historyBefore = null) => loadSnapshot({ messages, state: { sessionFile }, historyBefore });
+  const notice = (id, message) => applyRecord({ type: 'extension_ui_request', id, method: 'notify', message });
+  const kinds = () => c.items.map((item) => item.kind).join(' ');
+  load([]);
+  notice('n', 'started');
+  notice('profile', 'why it began here');
+  applyRecord({ type: 'agent_start' });
+  applyRecord({ type: 'message_start', message: history[0] });
+  applyRecord({ type: 'message_start', message: { ...history[1], content: [] } });
+  applyRecord({ type: 'message_end', message: history[1] });
+  applyRecord({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'read' });
+  answered({ req: { method: 'confirm', message: 'read' } }, { confirmed: true });
+  applyRecord({ type: 'agent_settled' });
+  applyRecord({ type: 'agent_start' });
+  applyRecord({ type: 'message_start', message: history[2] });
+  applyRecord({ type: 'message_start', message: { ...history[3], content: [] } });
+  applyRecord({ type: 'message_end', message: history[3] });
+  applyRecord({ type: 'agent_settled' });
+  const lines = c.items.filter((item) => item.kind === 'worked');
+  // The session says the profile's again while it is true.
+  for (let i = 0; i < 2; i++) {
+    load(history);
+    assert.equal(kinds(), 'notice user assistant tool trail worked user assistant worked');
+  }
+  assert.deepEqual(c.items.filter((item) => item.kind === 'worked'), lines);
+  // A turn that isn't in it takes its line along, wherever it begins.
+  load(history.slice(2), '/a.jsonl', 'e3');
+  assert.equal(kinds(), 'user assistant worked');
+  load(history.slice(2, 3), '/a.jsonl', 'e3');
+  assert.equal(kinds(), 'user');
+  load(history);
+  applyRecord({ type: 'agent_start' });
+  applyRecord({ type: 'agent_settled' });
+  assert.equal(kinds(), 'user assistant tool user assistant worked');
+  load(history, '/b.jsonl');
+  assert.equal(kinds(), 'user assistant tool user assistant', 'another conversation');
+});
+
 test('an earlier page goes before the snapshot and the message being written goes on', () => {
   const latest = [];
   const { c, loadSnapshot, applyRecord, prepend } = transcriptModel({ onLatest: (l) => latest.push(l) });
@@ -2538,18 +2583,18 @@ test('images in user messages and tool results are kept, live and from a snapsho
   const { c, loadSnapshot, applyRecord } = transcriptModel();
   loadSnapshot({
     messages: [
-      { role: 'user', content: [{ type: 'text', text: 'look' }, pic(), pic('image/svg+xml'), pic('image/jpeg', '')] },
+      { role: 'user', timestamp: 1, content: [{ type: 'text', text: 'look' }, pic(), pic('image/svg+xml'), pic('image/jpeg', '')] },
       { role: 'assistant', content: [{ type: 'toolCall', id: 'r1', name: 'read', arguments: { path: 'shot.png' } }] },
       { role: 'toolResult', toolCallId: 'r1', content: [{ type: 'text', text: 'Read image file [image/png]' }, pic('image/webp')] },
     ],
     state: { isStreaming: true },
   });
-  assert.deepEqual(c.items[0], { kind: 'user', text: 'look', images: [{ mimeType: 'image/png', data: PNG }] });
+  assert.deepEqual(c.items[0], { kind: 'user', sent: 1, text: 'look', images: [{ mimeType: 'image/png', data: PNG }] });
   assert.deepEqual(c.tools.get('r1').images, [{ mimeType: 'image/webp', data: PNG }]);
   assert.equal(c.tools.get('r1').output, 'Read image file [image/png]');
 
-  applyRecord({ type: 'message_start', message: { role: 'user', content: [pic('image/gif')] } });
-  assert.deepEqual(c.items.at(-1), { kind: 'user', text: '', images: [{ mimeType: 'image/gif', data: PNG }] });
+  applyRecord({ type: 'message_start', message: { role: 'user', timestamp: 2, content: [pic('image/gif')] } });
+  assert.deepEqual(c.items.at(-1), { kind: 'user', sent: 2, text: '', images: [{ mimeType: 'image/gif', data: PNG }] });
   applyRecord({ type: 'tool_execution_start', toolCallId: 'r2', toolName: 'read', args: { path: 'b.jpg' } });
   assert.deepEqual(c.tools.get('r2').images, []);
   applyRecord({ type: 'tool_execution_end', toolCallId: 'r2', isError: false, result: { content: [pic('image/jpeg')] } });
@@ -6114,6 +6159,55 @@ test('a model that waits for the work to end closes its sheet, and the session s
   assert.equal(textOf(env.chip('Model')), 'Opus of mine');
   assert.equal(env.composer.value, 'half a thought');
   assert.equal(env.problem(), '');
+});
+
+test('the models have their names while another agent starts, and in what the session goes on with', async (t) => {
+  const env = await modelPage(t);
+  const details = async () => {
+    await buttonNamed(env.root, 'Details: machine, folder, model').click();
+    const said = textOf(env.body());
+    await document.fire('keydown', { key: 'Escape' });
+    return said;
+  };
+  await env.chip('Model').click();
+  await settled();
+  await document.fire('keydown', { key: 'Escape' });
+  // It says only the id until it is ready.
+  await env.says({ model: { provider: 'claude-code', id: 'opus', name: 'opus' } });
+  env.lists({ nextModel: 'antigravity/gemini' });
+  assert.equal(textOf(env.chip('Model')), 'Opus of mine → Gemini of mine');
+  assert.match(await details(), /Opus of mine.*Gemini of mine/s);
+  assert.doesNotMatch(await details(), /antigravity|\/gemini/);
+  // One the list doesn't have says what it can.
+  await env.says({ model: { provider: 'claude-code', id: 'new', name: 'new' } });
+  env.lists({ nextModel: 'claude-code/newer' });
+  assert.equal(textOf(env.chip('Model')), 'new → newer');
+  assert.match(await details(), /Anthropic · subscription · newer/);
+});
+
+test('the profiles’ list of models names them too', async (t) => {
+  const store = { status: 'ok', value: { active: 'work', profiles: { work: {} } } };
+  const env = await modelPage(t, { on: { get_config: () => answer({ ok: true, data: store }) } });
+  await env.chip('Profiles').click();
+  await settled();
+  await document.fire('keydown', { key: 'Escape' });
+  await env.says({ model: { provider: 'claude-code', id: 'opus', name: 'opus' } });
+  assert.equal(textOf(env.chip('Model')), 'Opus of mine');
+});
+
+test('an empty chat says so until there is a message', async (t) => {
+  const env = await modelPage(t);
+  const first = () => ofClass(env.root, 'first').length;
+  assert.equal(first(), 1);
+  const [line] = ofClass(env.root, 'first');
+  await env.hears(desktopEvent('permission_mode_changed', { mode: 'yolo' }));
+  await env.hears({ type: 'extension_ui_request', id: 'n', method: 'notify', message: 'started' });
+  assert.equal(ofClass(env.root, 'first')[0], line);
+  await env.says({ model: nativeModels[3] });
+  await env.hears(desktopEvent('permission_mode_changed', { mode: 'yolo' }));
+  assert.equal(first(), 1);
+  await env.hears({ type: 'message_start', message: { role: 'user', content: 'hi', timestamp: 1 } });
+  assert.equal(first(), 0);
 });
 
 test('a choice of model that fails later says why, by its answer or by the session’s records', async (t) => {
