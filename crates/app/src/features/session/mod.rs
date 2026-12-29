@@ -111,6 +111,9 @@ pub enum SessionEvent {
     /// It wrote to one of its helpers or to another session, or got something
     /// from them, now: nothing its history has says it.
     Wrote(gentle_core::command_center::Letter),
+    /// Its conversation has a new message of the user now, wherever it was
+    /// written: nothing its history has says it.
+    UserWrote,
     /// Its agent runs an `ssh` now, to this destination as written there.
     RanSsh(String),
     /// It is done with the `message` that the Command center gave it

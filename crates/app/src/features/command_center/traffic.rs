@@ -13,9 +13,9 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use gentle_core::command_center::{
-    At, End, LETTER_MOST, Letter, Light, Message, Note, PANEL_WIDTH, Party, Place, Said, Site,
-    Spot, TRAVEL, arc_between, curve_between, curve_to_box, enters, in_sight, length, one_line,
-    seen_at, shares, stretch, way_from_you, way_to_subagent,
+    At, End, LETTER_MOST, Letter, Light, Message, Note, PANEL_WIDTH, Party, Place, Said,
+    SessionEntry, Site, Spot, TRAVEL, arc_between, curve_between, curve_to_box, enters, in_sight,
+    length, one_line, seen_at, shares, stretch, way_from_you, way_to_subagent,
 };
 use gentle_core::intercom::plain_machine;
 use gpui_kit::component::{h_flex, v_flex};
@@ -185,9 +185,19 @@ impl CommandCenter {
                     }
                 }
             }
-            End::Linked { machine, session } => {
+            End::Linked {
+                machine,
+                session,
+                activation,
+            } => {
                 let there = remote::Machine::linked_as(machine, cx);
                 let there = there.filter(|id| self.other_box(key, id).is_some());
+                let exact = activation
+                    .as_ref()
+                    .and_then(|activation| self.activated(key, there.as_deref(), activation, cx));
+                if let Some(entry) = exact {
+                    return (Party::Session(entry.key.clone()), entry.title.clone());
+                }
                 let machine = plain_machine(machine);
                 let name = match session {
                     Some(session) => format!("{session} · {machine}"),
@@ -196,6 +206,29 @@ impl CommandCenter {
                 (there.map_or(Party::Away, Party::Machine), name)
             }
         }
+    }
+
+    /// The session of the map that linked machines call `activation`, as its
+    /// server lists it: on the machine `there`, when that is known, and never
+    /// the session `key`. None unless it is exactly one.
+    fn activated(
+        &self,
+        key: &SessionKey,
+        there: Option<&str>,
+        activation: &str,
+        cx: &App,
+    ) -> Option<&SessionEntry<SessionKey>> {
+        let mut found = self.sessions.iter().filter(|entry| {
+            let machine = entry.machine.as_ref().map(|machine| machine.id.as_str());
+            if entry.key == *key || there.is_some() && there != machine {
+                return false;
+            }
+            self.served_at(&entry.key, cx)
+                .is_some_and(|(machine, session)| {
+                    remote::activation(&machine, &session, cx) == Some(activation)
+                })
+        });
+        found.next().filter(|_| found.next().is_none())
     }
 
     /// The session `key`, of `agent`, wrote or got `letter` now.
@@ -255,7 +288,17 @@ impl CommandCenter {
         own.is_none_or(|own| own.id != id).then_some(found)
     }
 
-    /// The user's `text` reached the session `key`.
+    /// The conversation of the session `key` has a new message of the user,
+    /// wherever it was written: another exchange begins. The map doesn't say
+    /// it: one sent from here was told then ([`Self::you_said`]).
+    pub fn user_wrote(&mut self, key: &SessionKey, cx: &mut Context<Self>) {
+        let now = self.now(cx);
+        self.traffic.turn(&Party::Session(key.clone()), now);
+        cx.notify();
+    }
+
+    /// The session `key` was given the user's `text`. It may wait there for its
+    /// turn, or be no message: by itself it begins no exchange.
     pub(super) fn you_said(
         &mut self,
         key: &SessionKey,
@@ -323,9 +366,14 @@ impl CommandCenter {
             .replacen("{text}", &told.text, 1)
     }
 
-    /// The sessions of the map that wrote to each other, or to a machine.
-    pub(super) fn tied(&self) -> Vec<SessionKey> {
-        let between = self.traffic.between.iter().map(|tie| &tie.message);
+    /// The last sessions of the map that wrote to each other, or to a machine,
+    /// and all the ones the `chosen` one has an arrow with.
+    pub(super) fn tied(&self, chosen: Option<&SessionKey>) -> Vec<SessionKey> {
+        let chosen = chosen.map(|chosen| Party::Session(chosen.clone()));
+        let its = chosen
+            .iter()
+            .flat_map(|chosen| self.traffic.exchange(chosen));
+        let between = self.traffic.last_pairs().chain(its).map(|tie| &tie.message);
         let ends = between.map(|told| [&told.from, &told.to]);
         let here = ends.filter(|ends| {
             ends.iter().all(|party| match party {
@@ -345,7 +393,7 @@ impl CommandCenter {
         cx: &App,
     ) -> HashMap<SessionKey, String> {
         let mut words = HashMap::new();
-        for told in self.traffic.between.iter().map(|tie| &tie.message) {
+        for told in self.traffic.last_pairs().map(|tie| &tie.message) {
             let (writes, gets) = self.names(told, cx);
             for (me, other, way, name) in [
                 (&told.from, &told.to, "→", gets),
@@ -496,13 +544,14 @@ impl CommandCenter {
         drawn
     }
 
-    /// The curves between the `chosen` session and the ones it wrote to or heard
-    /// from, or the box of their machine, as they come in, and the ones that
-    /// go: under the cards. With none chosen the map has none.
+    /// The curves of the last exchange of the `chosen` session, between it and
+    /// the others, or the box of their machine, as they grow from who wrote, and
+    /// the ones that go: under the cards. With none chosen the map has none.
     pub(super) fn render_curves(
         &self,
         chosen: Option<&SessionKey>,
         sight: &Sight,
+        window: &Window,
         cx: &App,
     ) -> Vec<AnyElement> {
         let (now, calm) = (sight.now, sight.calm);
@@ -510,19 +559,26 @@ impl CommandCenter {
         let Some(chosen) = chosen.filter(|_| sight.across > 1) else {
             return drawn;
         };
-        let gone = self.traffic.gone.iter().filter(|_| !calm);
-        let gone = gone.map(|tie| (tie, 1. - tie.passed(now), true));
-        let stay = self.traffic.ties().into_iter().map(|tie| {
-            let came = if calm { 1. } else { tie.passed(now) };
-            (tie, ease_out_quint()(came), false)
+        let chosen = Party::Session(chosen.clone());
+        let gone = self.traffic.leaves(&chosen, now).into_iter();
+        let gone = gone.filter(|_| !calm);
+        let gone = gone.map(|(tie, gone)| (tie, 1., 1. - gone, true));
+        let stay = self.traffic.exchange(&chosen).into_iter().map(|tie| {
+            let grown = if calm {
+                1.
+            } else {
+                tie.grown(&chosen, self.map.chosen_at, now)
+            };
+            (tie, grown, 1., false)
         });
         let mut ix = 0_usize;
-        for (tie, strong, goes) in gone.chain(stay) {
+        let mut moves = false;
+        for (tie, grown, strong, goes) in gone.chain(stay) {
             let told = &tie.message;
-            let its = [&told.from, &told.to].map(session).contains(&Some(chosen));
-            let Some(way) = self.way_between(told, sight).filter(|_| its) else {
+            let Some(way) = self.way_between(told, sight) else {
                 continue;
             };
+            moves |= goes || grown < 1.;
             let (x, y) = way[way.len() / 2];
             let middle = Place {
                 left: x - SAYS / 2.,
@@ -530,11 +586,10 @@ impl CommandCenter {
                 width: SAYS,
                 height: SAYS,
             };
-            drawn.push(render_curve(
-                way,
-                CURVE.0,
-                color(told.said).opacity(CURVE.1 * strong),
-            ));
+            let way = stretch(&way, 0., ease_out_quint()(grown));
+            let tip = way.last().copied();
+            let color = color(told.said).opacity(CURVE.1 * strong);
+            drawn.push(render_curve(way, CURVE.0, color));
             let middle = placed(div(), middle);
             if goes {
                 let gone = middle.debug_selector(|| "command-center-arrow-gone".into());
@@ -549,7 +604,16 @@ impl CommandCenter {
                 .aria_label(says.clone())
                 .tooltip(move |window, cx| ui::tooltip(says.clone()).build(window, cx));
             drawn.push(says.into_any_element());
+            // Where its head is, for the tests.
+            drawn.extend(tip.map(|(left, top)| {
+                let tip = div().absolute().left(rems(left / 16.)).top(rems(top / 16.));
+                let tip = tip.debug_selector(move || format!("command-center-arrow-tip-{ix}"));
+                tip.size(px(1.)).into_any_element()
+            }));
             ix += 1;
+        }
+        if moves {
+            window.request_animation_frame();
         }
         drawn
     }
@@ -1049,14 +1113,19 @@ impl CommandCenter {
 fn render_curve(way: Vec<At>, wide: f32, color: Hsla) -> AnyElement {
     painted(move |origin, window| {
         let whole = length(&way);
-        let line = stretch(&way, 0., 1. - ARROW / whole);
+        if whole <= 0. {
+            return;
+        }
+        // One that just began is all head.
+        let arrow = ARROW.min(whole);
+        let line = stretch(&way, 0., 1. - arrow / whole);
         paint(&line, wide, color, origin, window);
         let (Some(&end), Some(&neck)) = (way.last(), line.last()) else {
             return;
         };
         let unit = unit(window);
-        let (x, y) = ((end.0 - neck.0) / ARROW, (end.1 - neck.1) / ARROW);
-        let side = ARROW / 2.;
+        let (x, y) = ((end.0 - neck.0) / arrow, (end.1 - neck.1) / arrow);
+        let side = arrow / 2.;
         let ends = [
             end,
             (neck.0 - y * side, neck.1 + x * side),

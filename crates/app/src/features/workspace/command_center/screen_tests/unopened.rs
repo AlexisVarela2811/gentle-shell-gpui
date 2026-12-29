@@ -215,6 +215,12 @@ impl Home {
     /// The machine lists `info`, read with nothing drawn.
     #[track_caller]
     fn lists(&mut self, server: &Connection, info: SessionInfo) {
+        self.gets_list(server, &relay::sessions(&[info]));
+    }
+
+    /// The same, with the `list` as its server sends it.
+    #[track_caller]
+    pub(super) fn gets_list(&mut self, server: &Connection, list: &Value) {
         let read = |home: &mut Self| -> u64 {
             home.cx.run_until_parked();
             home.cx.update(|_, cx| {
@@ -223,7 +229,7 @@ impl Home {
             })
         };
         let before = read(self);
-        server.send(&relay::sessions(&[info])).unwrap();
+        server.send(list).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while read(self) == before {
             assert!(Instant::now() < deadline, "the list was never read");

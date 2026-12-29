@@ -100,19 +100,18 @@ impl CommandCenter {
         to: &Recipient,
         cx: &App,
     ) -> (Option<SessionKey>, String) {
-        // One of another machine heard there what that machine calls it.
-        let linked = to.activation().and_then(|activation| {
+        let (party, name) = self.party(key, agent, &to.to, cx);
+        let here = session(&party).and_then(|key| self.entry(key));
+        // One whose server doesn't say what linked machines call it may have
+        // heard it from one of them.
+        let linked = || {
+            let activation = to.activation()?;
             self.sessions.iter().find(|entry| {
                 let agent = self.agent(&entry.key).filter(|_| entry.key != *key);
                 agent.is_some_and(|agent| agent.read(cx).activation() == Some(activation))
             })
-        });
-        if let Some(entry) = linked {
-            return (Some(entry.key.clone()), self.called(entry));
-        }
-        let (party, name) = self.party(key, agent, &to.to, cx);
-        let here = session(&party).and_then(|key| self.entry(key));
-        match (here, &to.to) {
+        };
+        match (here.or_else(linked), &to.to) {
             (Some(entry), _) => (Some(entry.key.clone()), self.called(entry)),
             (None, End::Other { id, name: None }) => {
                 let id: String = id.chars().take(ID_LETTERS).collect();
@@ -150,22 +149,37 @@ impl CommandCenter {
 
     /// What each card says of its session's last notice, when it went to
     /// several and has something the user didn't see. Choosing the session is
-    /// seeing it, while the panel shows its conversation.
+    /// seeing it, while the panel shows its conversation; its card gets or loses
+    /// that line only once the user leaves it, so the map doesn't move under its
+    /// arrows: with no such notice any more, it says the last one.
     pub(super) fn notices_on_cards(&mut self, cx: &App) -> HashMap<SessionKey, String> {
         let chosen = self.recipient().filter(|to| to.subagent.is_none());
         let chosen = chosen.filter(|to| self.place(&to.talk, cx) == Place::Here);
         let chosen = chosen.map(|to| to.talk.key);
+        self.marked.take_if(|(key, _)| chosen.as_ref() != Some(key));
         let mut marks = HashMap::new();
         for entry in &self.sessions {
             let agent = self.agent(&entry.key);
             let notice = agent.and_then(|agent| agent.read(cx).notice());
-            let Some(notice) = notice.filter(Notice::to_many) else {
-                continue;
-            };
+            let notice = notice.filter(Notice::to_many);
+            let seen = self.seen_notices.get(&entry.key);
+            let news = notice.as_ref().is_some_and(|notice| notice.is_news(seen));
+            let mut says = notice.as_ref().map(|notice| mark(notice, cx));
             if chosen.as_ref() == Some(&entry.key) {
-                self.seen_notices.insert(entry.key.clone(), notice.seen());
-            } else if notice.is_news(self.seen_notices.get(&entry.key)) {
-                marks.insert(entry.key.clone(), mark(&notice, cx));
+                let first = says.clone().filter(|_| news);
+                let (_, held) = self.marked.get_or_insert((entry.key.clone(), first));
+                if held.is_some() && says.is_some() {
+                    *held = says;
+                }
+                says = held.clone();
+                if let Some(notice) = notice {
+                    self.seen_notices.insert(entry.key.clone(), notice.seen());
+                }
+            } else {
+                says = says.filter(|_| news);
+            }
+            if let Some(says) = says {
+                marks.insert(entry.key.clone(), says);
             }
         }
         marks

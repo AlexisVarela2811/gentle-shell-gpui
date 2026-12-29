@@ -83,6 +83,8 @@ pub(super) struct Map {
     /// the pointer is on the map: each stays a card, or a pill, until it goes.
     chosen: Option<SessionKey>,
     passed: Vec<SessionKey>,
+    /// Since when that one is: its arrows grow from then.
+    pub(super) chosen_at: u64,
     /// Where the pointer was when it left the window, which goes on saying it
     /// is there, when the screen came back, or when it chose from the menu
     /// over the map.
@@ -168,6 +170,7 @@ impl Map {
             had_focus: false,
             chosen: None,
             passed: Vec::new(),
+            chosen_at: 0,
             left_at: None,
             scroll: ScrollHandle::new(),
             lead: 0.,
@@ -607,6 +610,7 @@ impl CommandCenter {
         // A card that folds or comes over what the pointer is on would push
         // the rest of the map.
         if self.map.chosen != chosen {
+            self.map.chosen_at = self.now(cx);
             let before = std::mem::replace(&mut self.map.chosen, chosen.clone());
             self.map
                 .passed
@@ -652,7 +656,7 @@ impl CommandCenter {
         let minimal = self.map.minimal;
         let mut notices = self.notices_on_cards(cx);
         let mut folds = std::mem::take(&mut self.map.folds);
-        folds.tie(self.tied());
+        folds.tie(self.tied(chosen.as_ref()));
         let boxes = folds.boxes(&self.sessions, &query, chosen.as_ref(), &held);
         let cards = boxes
             .iter()
@@ -836,7 +840,7 @@ impl CommandCenter {
             now,
             calm: cx.reduce_motion(),
         };
-        drawn.extend(self.render_curves(chosen.as_ref(), &sight_of, cx));
+        drawn.extend(self.render_curves(chosen.as_ref(), &sight_of, window, cx));
         for (ix, item) in items.iter().enumerate() {
             // The session's card and what hangs from it, as one.
             let all = Place {

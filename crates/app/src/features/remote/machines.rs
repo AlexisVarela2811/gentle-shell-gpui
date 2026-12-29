@@ -115,6 +115,9 @@ pub struct Machine {
     /// Its sessions as it last listed them. They stay while it is
     /// unreachable, as last seen then.
     pub sessions: Vec<SessionInfo>,
+    /// What linked machines call each of its sessions, by its id, as it last
+    /// listed them: an older server says nothing.
+    activations: HashMap<String, String>,
     /// Session ids hidden during the close-with-undo window, with their
     /// last listed hibernation flag. They never appear in the visible list.
     closed: Vec<(String, bool)>,
@@ -879,6 +882,7 @@ impl Machine {
             saved,
             state,
             sessions: Vec::new(),
+            activations: HashMap::new(),
             closed: Vec::new(),
             close_undo: false,
             answers_listed: false,
@@ -987,6 +991,16 @@ impl Machine {
             .filter_map(|follower| follower.session.upgrade())
             .collect()
     }
+}
+
+/// What linked machines call each session of a `sessions` message that says it.
+fn activations(message: &Value) -> HashMap<String, String> {
+    let sessions = message["sessions"].as_array().into_iter().flatten();
+    let named = sessions.filter_map(|entry| {
+        let part = |name: &str| entry[name].as_str().map(str::to_owned);
+        Some((part("id")?, part("activationId")?))
+    });
+    named.collect()
 }
 
 /// Whether this session's server last listed it asleep.
@@ -2445,6 +2459,7 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
     }
     match message["type"].as_str() {
         Some("sessions") => {
+            machine.activations = activations(message);
             machine.list(pi_rpc::remote::relay::parse_sessions(message));
             cx.refresh_windows();
             return;
@@ -3058,6 +3073,19 @@ pub(crate) fn listed_session<'a>(
     sessions.find(|listed| listed.id == session)
 }
 
+/// What linked machines call `session`, as the machine whose key is
+/// `fingerprint` last listed it.
+pub(crate) fn activation<'a>(fingerprint: &str, session: &str, cx: &'a App) -> Option<&'a str> {
+    let machine = match fingerprint == remote_machines::THIS_MACHINE {
+        true => this_computer(cx)?,
+        false => {
+            let mut machines = cx.try_global::<Remote>()?.machines.list.iter();
+            machines.find(|machine| machine.saved.fingerprint == fingerprint)?
+        }
+    };
+    machine.activations.get(session).map(String::as_str)
+}
+
 /// Send `message`, whose id is `id`, to the server of `session`, which isn't
 /// followed for it. What answers it comes on the receiver, which closes with
 /// none when the connection drops; `None` when it couldn't be sent.
@@ -3432,6 +3460,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         saved,
         state,
         sessions: Vec::new(),
+        activations: HashMap::new(),
         closed: Vec::new(),
         close_undo: false,
         answers_listed: false,
