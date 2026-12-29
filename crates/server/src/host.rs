@@ -38,6 +38,7 @@
 //! ([`crate::web`]).
 
 mod engines;
+mod models;
 
 use std::collections::{HashMap, HashSet};
 use std::net::TcpListener;
@@ -70,6 +71,7 @@ use crate::saved::{self, Saved};
 use crate::tailnet::{self, Tailscale};
 use crate::web;
 use engines::Change;
+use models::Models;
 
 /// How the server listens besides its socket.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -346,6 +348,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         #[cfg(unix)]
         terminals,
         logins: Arc::default(),
+        models: Mutex::default(),
         intercom: crate::intercom::Intercom::load(&paths.dir),
         web: Mutex::new(Web {
             switch: web_switch,
@@ -549,6 +552,8 @@ pub(crate) struct Server {
     terminals: Option<crate::terminal::Terminals>,
     /// Sign-in helpers ([`crate::login`]), for the same clients.
     logins: Arc<crate::login::Logins>,
+    /// What each agent offers, for the lists of every session.
+    models: Mutex<Models>,
     /// Its agents and other machines' writing to each other.
     pub(crate) intercom: crate::intercom::Intercom,
     // Drop last: detached client workers and other fields may still write.
@@ -5639,6 +5644,9 @@ impl Forwarder {
                     }
                 }
                 drop(state);
+                if record["command"] == "get_available_models" {
+                    server.add_models(&self.session, &mut record);
+                }
                 if let Some(serial) = request.history
                     && record["success"] == true
                 {
@@ -6074,6 +6082,7 @@ mod tests {
             #[cfg(unix)]
             terminals,
             logins: Arc::default(),
+            models: Mutex::default(),
             intercom: crate::intercom::Intercom::load(&paths.dir),
             web: Mutex::new(Web {
                 switch: tailnet::Switch::read(&paths.dir.join("web.json"), web::DEFAULT_PORT),

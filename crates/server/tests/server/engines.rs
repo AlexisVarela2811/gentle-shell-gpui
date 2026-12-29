@@ -11,7 +11,7 @@ use super::*;
 /// `refuses-MODEL`; `asks-NAME`, ask for trust before it takes a model;
 /// `unsaid`, nothing was said yet, so there is no conversation file;
 /// `mode-NAME`, its permission mode; `emit`, what the `emit` command prints.
-const ENGINE: &str = r#"#!/bin/sh
+pub(super) const ENGINE: &str = r#"#!/bin/sh
 who=$2
 [ "$1" = --mode ] && who=gentle-shell
 file= model= prev=
@@ -69,6 +69,8 @@ while IFS= read -r line; do
       [ -f "mode-$who" ] && mode=$(cat "mode-$who")
       desktop "$mode" ;;
     *gentle:desktop*) desktop normal ;;
+    *'"type":"get_available_models"'*)
+      answer "$id" get_available_models "{\"models\":[{\"id\":\"own\",\"provider\":\"$provider\",\"name\":\"Own\"}]}" ;;
     *'"type":"emit"'*) cat emit; answer "$id" emit '{}' ;;
     *) answer "$id" x '{"disposition":"handled"}' ;;
   esac
@@ -181,7 +183,7 @@ impl Engines {
     }
 }
 
-fn set_model(model: &str) -> Value {
+pub(super) fn set_model(model: &str) -> Value {
     let (provider, id) = model.split_once('/').unwrap();
     json!({"type": "set_model", "provider": provider, "modelId": id})
 }

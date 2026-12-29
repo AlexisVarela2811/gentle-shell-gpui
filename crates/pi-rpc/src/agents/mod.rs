@@ -9,7 +9,8 @@
 //! Gentle's own tools reach the agent through `mcp`, whose other end the agent
 //! starts as `agent-rpc mcp`. One of them runs other agents (`children`), each
 //! with one of Pi's definitions (`roles`); gentle_ui, Gentle Design and the
-//! questions run in a Node process (`tools_host`). A Gentle Shell session, which has no
+//! questions run in a Node process (`tools_host`). `models` only says what an
+//! agent offers. A Gentle Shell session, which has no
 //! translator, gets the same from `engine`.
 
 mod agy;
@@ -22,6 +23,7 @@ mod host;
 mod kept;
 mod log;
 mod mcp;
+mod models;
 mod pi;
 mod profile;
 mod questions;
@@ -47,7 +49,7 @@ use pi::Pi;
 use roles::Tools;
 
 const USAGE: &str = "usage: agent-rpc claude|agy --mode rpc (--sessions DIR | --session FILE) \
-[--harness ROOT] [--program FILE], or agent-rpc claude|agy --version; in place of the harness's: \
+[--harness ROOT] [--program FILE], or agent-rpc claude|agy --version, or agent-rpc claude|agy --models --harness ROOT; in place of the harness's: \
 claude [--mcp-config FILE] [--settings FILE] [--plugin-dir DIR] [--append-system-prompt-file FILE], \
 agy [--gemini-dir DIR] [--app-data-dir DIR]; for one that run_agent starts: --role-prompt FILE \
 [--role-tools NAME,...] [--model ID] [--effort LEVEL] [--permission-mode MODE]; for the agents \
@@ -114,6 +116,8 @@ struct Options {
     /// Relative to `gemini_dir`.
     app_data_dir: Option<PathBuf>,
     version: bool,
+    /// Only say which models there are.
+    models: bool,
 }
 
 impl Options {
@@ -139,6 +143,7 @@ impl Options {
             gemini_dir: None,
             app_data_dir: None,
             version: false,
+            models: false,
         }
     }
 
@@ -243,6 +248,8 @@ pub fn run(args: Vec<String>) -> i32 {
     };
     let ended = if options.version {
         version(&options).map(|()| 0)
+    } else if options.models {
+        models::print(options).map(|()| 0)
     } else if options.spec.kind == engine::SPEC.kind {
         engine::run(options)
     } else {
@@ -275,6 +282,10 @@ fn parse(args: Vec<String>) -> Result<Options, String> {
                 options.version = true;
                 continue;
             }
+            "--models" => {
+                options.models = true;
+                continue;
+            }
             "--mode" => {
                 if args.next().as_deref() != Some("rpc") {
                     return Err("--mode takes rpc".into());
@@ -304,6 +315,12 @@ fn parse(args: Vec<String>) -> Result<Options, String> {
     }
     if options.version {
         return Ok(options);
+    }
+    if options.models {
+        let has_harness = options.harness.is_some();
+        return has_harness
+            .then_some(options)
+            .ok_or("--harness ROOT is needed".into());
     }
     if options.sessions.is_none() && options.session.is_none() {
         return Err("--sessions DIR or --session FILE is needed".into());

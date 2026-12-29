@@ -106,6 +106,8 @@ pub(super) struct Pi {
     pub subagents: Subagents,
     /// The output is gone: nobody reads any more.
     pub broken: bool,
+    /// Nobody reads records: the output is for something else.
+    pub silent: bool,
     aborts: Vec<Reply>,
     /// The turn's message carries the note of what the agent missed, and the
     /// model hasn't said anything yet.
@@ -157,6 +159,7 @@ impl Pi {
             compacting: false,
             subagents: Subagents::default(),
             broken: false,
+            silent: false,
             aborts: Vec::new(),
             handed: false,
             turn: false,
@@ -187,6 +190,9 @@ impl Pi {
     // ── Writing ──────────────────────────────────────────────────────────
 
     pub fn emit(&mut self, record: &Value) {
+        if self.silent {
+            return;
+        }
         let mut out = std::io::stdout().lock();
         let sent = writeln!(out, "{record}").and_then(|()| out.flush());
         self.broken |= sent.is_err();

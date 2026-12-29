@@ -60,6 +60,11 @@ extern "C" fn before_main() {
         std::process::exit(0);
     }
     let dir = program.parent().unwrap();
+    if args == ["auth", "status"] {
+        let signed_in = !dir.join("signed-out").exists();
+        println!("{}", json!({"loggedIn": signed_in}));
+        std::process::exit(i32::from(!signed_in));
+    }
     let save = |name: &str, lines: String| std::fs::write(dir.join(name), lines).unwrap();
     // Several can start at once: each takes a number of its own. The system
     // lets go of the file when this process ends, however it ends.

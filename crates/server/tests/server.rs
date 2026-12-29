@@ -14,6 +14,8 @@ use serde_json::{Value, json};
 
 #[path = "server/engines.rs"]
 mod engines;
+#[path = "server/models.rs"]
+mod models;
 
 const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 

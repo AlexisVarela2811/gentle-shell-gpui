@@ -8,7 +8,8 @@ mod tools;
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -681,6 +682,9 @@ impl Agent for Claude {
         if let Some(effort) = &pi.log.chosen_effort {
             command.args(["--effort", effort]);
         }
+        if options.models {
+            command.arg("--no-session-persistence");
+        }
         // We say who we are, not Anthropic's own client nor its SDK.
         command.env("CLAUDE_CODE_ENTRYPOINT", "gentle-shell");
         command.env_remove("CLAUDE_AGENT_SDK_VERSION");
@@ -809,6 +813,16 @@ impl Agent for Claude {
     fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
     }
+}
+
+/// Whether somebody is, as `program` says it. It lists models either way.
+pub(super) fn signed_in(program: &Path) -> bool {
+    let mut command = crate::command(program);
+    command.args(["auth", "status"]).stdin(Stdio::null());
+    let said = crate::output_within(&mut command, Duration::from_secs(20));
+    let status = said.and_then(|(_, said)| serde_json::from_str::<Value>(&said).ok());
+    // One that can't say it may be.
+    status.is_none_or(|status| status["loggedIn"] != false)
 }
 
 /// Claude's first answer: what it offers.

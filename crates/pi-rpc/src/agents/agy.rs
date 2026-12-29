@@ -911,6 +911,22 @@ impl Agent for Agy {
     }
 }
 
+/// Deletes what agy keeps of its conversation `id`, which nobody spoke in.
+pub(super) fn forget(options: &Options, id: &str) {
+    let (Some(gemini), Some(data)) = (&options.gemini_dir, &options.app_data_dir) else {
+        return;
+    };
+    // It is part of the paths deleted.
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return;
+    }
+    let data = gemini.join(data);
+    let _ = std::fs::remove_dir_all(data.join("brain").join(id));
+    for file in ["db", "db-wal", "db-shm"] {
+        let _ = std::fs::remove_file(data.join("conversations").join(format!("{id}.{file}")));
+    }
+}
+
 /// agy's permission mode for one of Gentle Shell's. There is none for
 /// `super-yolo`: only a flag it starts with never asks.
 fn agy_mode(mode: &str) -> Option<&'static str> {

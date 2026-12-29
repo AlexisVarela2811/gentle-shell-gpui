@@ -197,7 +197,7 @@ pub(super) fn run(mut options: Options) -> Result<i32> {
 }
 
 /// Starts the agent on the conversation of `pi.log`.
-fn start(
+pub(super) fn start(
     agent: &mut dyn Agent,
     pi: &mut Pi,
     cwd: &Path,
@@ -252,7 +252,7 @@ fn start(
 
 /// Ends the agent: asked first, so that it stops what it runs, then killed.
 #[cfg_attr(not(unix), allow(unused_mut))]
-fn stop(mut child: Child, link: Link) {
+pub(super) fn stop(mut child: Child, link: Link) {
     drop(link);
     #[cfg(unix)]
     if matches!(child.try_wait(), Ok(None))

@@ -1,0 +1,232 @@
+//! `get_available_models` of any session has the models of all: Gentle Shell's,
+//! and those of each other agent this machine has. What runs the session says
+//! its own; the rest is what this server last heard, and no answer waits for
+//! it: a thread looks whether it is still so, and tells the clients when it
+//! isn't.
+
+use std::process::Stdio;
+
+use super::*;
+
+/// How long one may take to say what it offers.
+const WAIT: Duration = Duration::from_secs(60);
+
+/// How long after it failed it may be asked again.
+const AGAIN: Duration = Duration::from_secs(60);
+
+/// A program, and the version it says it has.
+type Program = (PathBuf, String);
+
+/// What an agent offers.
+#[derive(Default)]
+struct Offer {
+    /// The one that was asked; `None` when the machine had none.
+    program: Option<Program>,
+    models: Vec<Value>,
+    failed: Option<Instant>,
+}
+
+impl Offer {
+    /// Whether `program`, there is now, has to be asked.
+    fn is_due(&self, program: &Option<Program>, now: Instant) -> bool {
+        self.program != *program || may_ask(self.failed.as_ref(), now)
+    }
+}
+
+/// Whether one that `failed` then can be asked again.
+fn may_ask(failed: Option<&Instant>, now: Instant) -> bool {
+    failed.is_some_and(|at| now.duration_since(*at) >= AGAIN)
+}
+
+#[derive(Default)]
+pub(super) struct Models {
+    /// As [`Agent::ALL`].
+    agents: [Offer; Agent::ALL.len()],
+    /// As a session of it last said; `None` until one did.
+    gentle_shell: Option<Vec<Value>>,
+    /// When asking one just for this failed.
+    failed: Option<Instant>,
+    /// A thread is looking.
+    looking: bool,
+}
+
+impl Server {
+    /// Put in `answer`, where what runs session `id` says its models, the
+    /// others'.
+    pub(super) fn add_models(self: &Arc<Self>, id: &str, answer: &mut Value) {
+        let Some(own) = answer["data"]["models"].as_array().cloned() else {
+            return;
+        };
+        let (agent, launch) = {
+            let mut state = self.state.lock().unwrap();
+            let Some(session) = state.session(id) else {
+                return;
+            };
+            (session.agent, session.launch.clone())
+        };
+        let mut models = self.models.lock().unwrap();
+        if agent.is_none() {
+            models.gentle_shell = Some(own.clone());
+        }
+        let mut all = models.gentle_shell.clone().unwrap_or_default();
+        for (which, offer) in Agent::ALL.into_iter().zip(&models.agents) {
+            let own = (agent == Some(which)).then_some(&own);
+            all.extend_from_slice(own.unwrap_or(&offer.models));
+        }
+        answer["data"]["models"] = all.into();
+        if std::mem::replace(&mut models.looking, true) {
+            return;
+        }
+        drop(models);
+        let server = self.clone();
+        let started = std::thread::Builder::new()
+            .name("models".into())
+            .spawn(move || {
+                let changed = server.look_for_models(launch.as_ref());
+                server.models.lock().unwrap().looking = false;
+                if changed {
+                    server.tell_models_changed();
+                }
+            });
+        if let Err(error) = started {
+            eprintln!("could not look for models: {error}");
+            self.models.lock().unwrap().looking = false;
+        }
+    }
+
+    /// Ask who has to be asked; whether anything changed. `launch` is how the
+    /// session that wanted them was started.
+    fn look_for_models(&self, launch: Option<&Launch>) -> bool {
+        let mut changed = false;
+        for (at, agent) in Agent::ALL.into_iter().enumerate() {
+            let program = pi_rpc::find_program(agent.program());
+            let program = program.map(|program| {
+                let version = version(&program);
+                (program, version)
+            });
+            if !self.models.lock().unwrap().agents[at].is_due(&program, Instant::now()) {
+                continue;
+            }
+            let said = program
+                .as_ref()
+                .map(|(file, _)| self.ask_agent(agent, file));
+            let said = said.unwrap_or_else(|| Ok(Vec::new()));
+            if let Err(why) = &said {
+                eprintln!("no models of {}: {why}", agent.as_str());
+            }
+            let offer = Offer {
+                program,
+                failed: said.is_err().then(Instant::now),
+                models: said.unwrap_or_default(),
+            };
+            let known = &mut self.models.lock().unwrap().agents[at];
+            changed |= known.models != offer.models;
+            *known = offer;
+        }
+        let ask = {
+            let models = self.models.lock().unwrap();
+            let failed = models.failed.as_ref();
+            let may = failed.is_none() || may_ask(failed, Instant::now());
+            models.gentle_shell.is_none() && may
+        };
+        if ask {
+            let said = self.ask_gentle_shell(launch);
+            let mut models = self.models.lock().unwrap();
+            match said {
+                Ok(said) => {
+                    // A session may have said them meanwhile.
+                    models.gentle_shell.get_or_insert(said);
+                    changed = true;
+                }
+                Err(why) => {
+                    eprintln!("no models of gentle-shell: {why}");
+                    models.failed = Some(Instant::now());
+                }
+            }
+        }
+        changed
+    }
+
+    /// The models `agent`, which is `program`, offers.
+    fn ask_agent(&self, agent: Agent, program: &Path) -> Result<Vec<Value>, String> {
+        let translator = translator().map_err(|error| format!("{error:#}"))?;
+        let mut command = pi_rpc::command(translator);
+        command
+            .args(["agent-rpc", agent.program(), "--models", "--harness"])
+            .arg(self.paths.dir.join("harness"))
+            .arg("--program")
+            .arg(program)
+            .current_dir(&self.paths.dir)
+            .envs([("PATH", pi_rpc::child_path())])
+            .stdin(Stdio::null());
+        // Why not is in its stderr, which is our log.
+        let said = pi_rpc::output_within(&mut command, WAIT);
+        let (true, said) = said.ok_or("it took too long")? else {
+            return Err("it did not say them".into());
+        };
+        let said: Value = serde_json::from_str(&said).map_err(|error| error.to_string())?;
+        let models = said["models"].as_array().cloned();
+        models.ok_or_else(|| "it said something else".into())
+    }
+
+    /// The models of a Gentle Shell started only to say them, in no project.
+    fn ask_gentle_shell(&self, launch: Option<&Launch>) -> Result<Vec<Value>, String> {
+        let (process, _incoming) = self.spawn_agent(&self.paths.dir, launch, None, None, None)?;
+        let ask = json!({"type": "get_available_models"});
+        let said = process.request_blocking(ask, WAIT);
+        engines::stop_and_wait(Some(process));
+        let said = said.map_err(|error| format!("{error:#}"))?;
+        let models = said.data["models"].as_array().cloned();
+        models.ok_or_else(|| "it said something else".into())
+    }
+
+    /// Whoever has a list asks for it again.
+    fn tell_models_changed(&self) {
+        let state = self.state.lock().unwrap();
+        for client in &state.clients {
+            for attached in &client.attached {
+                let changed = json!({"type": "available_models_changed"});
+                let _ = client
+                    .connection
+                    .send(&wire::event(&attached.session, changed));
+            }
+        }
+    }
+}
+
+/// What `program` says its version is; nothing when it doesn't.
+fn version(program: &Path) -> String {
+    let mut command = pi_rpc::command(program);
+    command
+        .arg("--version")
+        .envs([("PATH", pi_rpc::child_path())])
+        .stdin(Stdio::null());
+    let said = pi_rpc::output_within(&mut command, Duration::from_secs(20));
+    said.map(|(_, said)| said).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_that_failed_is_asked_again_a_minute_later_or_when_it_changes() {
+        let now = Instant::now();
+        let program = |version: &str| Some((PathBuf::from("claude"), version.to_string()));
+        let failed = Offer {
+            program: program("1"),
+            failed: Some(now),
+            ..Offer::default()
+        };
+        assert!(!failed.is_due(&program("1"), now + AGAIN / 2));
+        assert!(failed.is_due(&program("1"), now + AGAIN));
+        assert!(failed.is_due(&program("2"), now));
+        let said = Offer {
+            failed: None,
+            ..failed
+        };
+        assert!(!said.is_due(&program("1"), now + AGAIN * 1000));
+        assert!(said.is_due(&None, now));
+        assert!(!Offer::default().is_due(&None, now));
+    }
+}
