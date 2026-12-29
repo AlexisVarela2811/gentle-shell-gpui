@@ -506,7 +506,8 @@ impl Server {
     fn change_engine(self: &Arc<Self>, id: &str, mut begun: Option<mpsc::Sender<()>>) {
         while let Ok(gate) = self.wake_gate(id) {
             let held = gate.lock().unwrap();
-            drop(begun.take());
+            // Only a new session has one: no agent ran it yet.
+            let begins = begun.take().is_some();
             match self.at_rest(id) {
                 Rest::Ready => {}
                 Rest::Working => {
@@ -542,7 +543,7 @@ impl Server {
                     agent: Agent::of_provider(&choice.model.0),
                     model: Some(choice.model.clone()),
                 };
-                let started = self.start_engine(id, &engine, Some(&choice));
+                let started = self.start_engine(id, &engine, Some(&choice), begins);
                 let (outcome, generation) = match started {
                     Ok(trial) => {
                         let model = json!({"type": "set_model", "provider": choice.model.0,
@@ -758,12 +759,14 @@ impl Server {
 
     /// Start `engine` on session `id`'s conversation, `trying` a choice or
     /// going back. Without a file of it, nothing was said yet, and the name
-    /// has to be told too.
+    /// has to be told too. One that `begins` does so in the user's default mode,
+    /// which its agent knows.
     fn start_engine(
         self: &Arc<Self>,
         id: &str,
         engine: &Engine,
         trying: Option<&Choice>,
+        begins: bool,
     ) -> Result<Trial, String> {
         let (cwd, launch, file, name, mut permissions, profile) = {
             let mut state = self.state.lock().unwrap();
@@ -789,7 +792,7 @@ impl Server {
         if let Some(name) = name.filter(|_| resume.is_none()) {
             first.push(json!({"type": "set_session_name", "name": name}));
         }
-        if trying.is_some() {
+        if trying.is_some() && !begins {
             // The one that asks, when it isn't known.
             permissions.mode.get_or_insert_with(|| ASKS.into());
         }
@@ -879,7 +882,9 @@ impl Server {
             if let Some(response) = took.take_if(|_| mode.is_some()) {
                 change.trying = None;
                 session.notice = None;
-                session.permissions.mode.get_or_insert_with(|| ASKS.into());
+                if trial.told.is_some() {
+                    session.permissions.mode.get_or_insert_with(|| ASKS.into());
+                }
                 let more = change.next.is_some();
                 let record = json!({"type": "response", "command": "set_model",
                     "success": true, "data": response.data});
@@ -976,7 +981,7 @@ impl Server {
                 Some(attached.pending.clone())
             })
         };
-        let started = self.start_engine(id, back, None);
+        let started = self.start_engine(id, back, None, false);
         let mut back_again = None;
         let mut state = self.state.lock().unwrap();
         // Told already when it ended as it started.

@@ -353,3 +353,25 @@ fn a_rule_is_not_enough_for_a_command_that_also_needs_a_folder() {
     outside.script(0, &steps);
     assert!(turn(&outside, &grants, None).is_some());
 }
+
+/// Whoever runs the session waits for the answer: a server doesn't change what
+/// runs it, nor lets it sleep, until it comes.
+#[test]
+fn a_mode_asked_right_before_another_conversation_is_answered() {
+    let answers = [with_claude(), with_agy()].map(|folder| {
+        let mut pi = folder.start();
+        pi.get(json!({"type": "get_available_models"}));
+        // Neither stand-in answers this by itself.
+        let request = json!({"schema": "gentle-shell.desktop-rpc/v1", "requestId": "mode",
+            "method": "set_permission_mode", "params": {"mode": "auto"}});
+        let message = format!("/gentle:desktop {request}");
+        pi.send(json!({"type": "prompt", "id": "p", "message": message}));
+        pi.get(json!({"type": "new_session"}));
+        pi.get(json!({"type": "get_available_models"}));
+        let widgets = pi.all("extension_ui_request").into_iter();
+        let widgets = widgets.filter(|it| it["widgetKey"] == "gentle-desktop-rpc");
+        let answers = widgets.map(desktop_payload);
+        answers.filter(|it| it["requestId"] == "mode").count()
+    });
+    assert_eq!(answers, [1, 1], "Claude's and Antigravity's");
+}

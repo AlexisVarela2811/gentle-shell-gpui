@@ -1202,6 +1202,7 @@ impl Host {
             gentle.children.stop_all(pi, server);
             gentle.tools.leave(pi, server);
         }
+        self.agent.left(&mut self.pi);
         self.later.clear();
         self.end_shells();
         self.pi.cut(true);

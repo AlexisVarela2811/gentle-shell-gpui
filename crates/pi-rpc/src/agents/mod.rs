@@ -404,6 +404,10 @@ trait Agent {
     /// The user answered the dialog `pi.ask` gave the id `dialog`.
     fn answered(&mut self, dialog: &str, answer: Answer, pi: &mut Pi, link: &mut Link);
 
+    /// It is left for another conversation: what it was asked is refused, as
+    /// its answers are read no more.
+    fn left(&mut self, pi: &mut Pi);
+
     /// Why it died, when it said so on stdout.
     fn last_error(&self) -> Option<&str> {
         None

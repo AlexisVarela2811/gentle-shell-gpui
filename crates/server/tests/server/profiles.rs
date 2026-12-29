@@ -858,3 +858,21 @@ fn a_profile_that_the_agent_does_not_know_keeps_nothing_waiting() {
     assert_eq!(engines.answer("p")["success"], false);
     engines.sleep();
 }
+
+/// What runs a new session of its profile reads the user's default permission
+/// mode by itself: the server, which doesn't know it, says no other.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_new_session_of_a_profile_begins_in_the_mode_its_agent_says() {
+    for (active, who) in [("claude", "claude"), ("gemini", "agy")] {
+        let (mode, chosen) = (format!("mode-{who}"), format!("chosen-{who}"));
+        let with = [(&*mode, "yolo"), (&*chosen, r#"\"yolo\""#), ("unsaid", "")];
+        let engines = new_session(&format!("prof-mode-{who}"), &with, active, json!({}));
+        next(&engines.client, "snapshot");
+        let agent = if who == "agy" { "antigravity" } else { who };
+        engines.runs_on(json!(agent));
+        assert_eq!(engines.heard("set_permission_mode"), [""; 0]);
+        let now = engines.desktop("get_permission_mode", json!({}));
+        assert_eq!(now["mode"], "yolo", "{now}");
+    }
+}

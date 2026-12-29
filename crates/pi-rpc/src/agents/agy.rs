@@ -900,6 +900,18 @@ impl Agent for Agy {
         pi.reply(reply, Err(error.into()));
     }
 
+    fn left(&mut self, pi: &mut Pi) {
+        for (_, asked) in self.asked.drain() {
+            if let Asked::Model(reply)
+            | Asked::Effort { reply, .. }
+            | Asked::Mode { reply, .. }
+            | Asked::Compact(reply) = asked
+            {
+                pi.reply(reply, Err("Another conversation was opened".into()));
+            }
+        }
+    }
+
     fn answered(&mut self, dialog: &str, answer: Answer, pi: &mut Pi, link: &mut Link) {
         let Some(Request { id, waiting }) = self.requests.remove(dialog) else {
             return;
