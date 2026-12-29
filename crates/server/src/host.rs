@@ -5187,6 +5187,7 @@ impl Server {
                             let allows =
                                 session.note_permissions(&request) | session.note_profile(&request);
                             let needs = session.needs_another(&request);
+                            let took = session.took_profile(&request);
                             let told = session.told.changed();
                             let run = note_run_agents(&mut session.background, &request);
                             if note_agents_ended(&mut session.background, &request) || told || run {
@@ -5194,6 +5195,9 @@ impl Server {
                             }
                             if allows {
                                 state.persist(&self.saved_path());
+                            }
+                            if let Some(has_model) = took.filter(|_| needs.is_none()) {
+                                state.drop_choice(id, has_model);
                             }
                             drop(state);
                             if let Some((request, model)) = needs {

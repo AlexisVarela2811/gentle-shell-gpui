@@ -13,7 +13,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use gentle_core::profiles::{
-    Drops, PinRead, PinStatus, ProfilesFile, RouteEntry, Routing, inherited_profile,
+    Drops, ORCHESTRATOR, PinRead, PinStatus, ProfilesFile, RouteEntry, Routing, inherited_profile,
     is_valid_profile_name, normalize_routing, parse_model_ref, parse_pin, parse_profiles,
 };
 use serde_json::{Value, json};
@@ -163,8 +163,20 @@ pub(super) fn recorded(record: &(String, Value)) -> Result<Option<Profile>, Stri
 pub fn starting_model(cwd: &Path, sessions: &Path) -> Result<Option<(String, String)>, String> {
     let config = crate::resolve_homes().config;
     let profile = active(cwd, &config, trust::is_trusted(cwd, sessions))?;
-    let own = profile.as_ref().and_then(Profile::orchestrator);
-    Ok(own.map(|(model, _)| model))
+    let Some(profile) = profile else {
+        return Ok(None);
+    };
+    // An error when it can't be read.
+    profile.of(ORCHESTRATOR)?;
+    let named = profile.routing.orchestrator();
+    let named = named.and_then(|own| own.model.as_ref());
+    match (profile.orchestrator(), named) {
+        (Some((model, _)), _) => Ok(Some(model)),
+        (None, Some(named)) => Err(format!(
+            "the model of its orchestrator, {named:?}, doesn't say its provider and its id"
+        )),
+        (None, None) => Ok(None),
+    }
 }
 
 /// The one that counts in `cwd`: the clone's pin, what the repository

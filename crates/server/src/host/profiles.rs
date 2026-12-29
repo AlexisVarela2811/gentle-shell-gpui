@@ -30,6 +30,10 @@ fn needs(agent: Option<Agent>, answer: &Value) -> Option<(usize, (String, String
     })
 }
 
+/// What Gentle Shell, and the translator after it, says of the model of a
+/// profile that it takes.
+const RUNS_ON: &str = "This session now runs on ";
+
 fn name(agent: Option<Agent>) -> &'static str {
     match agent {
         None => "Gentle Shell",
@@ -62,6 +66,19 @@ impl Session {
         }
         let (_, model) = needs(self.agent, &said)?;
         Some((said["requestId"].as_str()?.into(), model))
+    }
+
+    /// Whether the profile that its agent, in `request`, says was applied has a
+    /// model, which it took; None when it says something else.
+    pub(super) fn took_profile(&self, request: &UiRequest) -> Option<bool> {
+        let said = desktop_line(request)?;
+        let is = said["ok"] == true && said["data"]["status"] == "applied";
+        if !is || self.bot_id.is_some() || crate::intercom::is_ours(&said) {
+            return None;
+        }
+        let mut notes = said["data"]["notes"].as_array().into_iter().flatten();
+        let took = |note: &Value| note["text"].as_str().is_some_and(|it| it.contains(RUNS_ON));
+        Some(notes.any(took))
     }
 
     /// Hears in `request` which profile the user chose in it. Whether that

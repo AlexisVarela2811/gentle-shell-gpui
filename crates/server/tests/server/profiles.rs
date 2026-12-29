@@ -186,6 +186,29 @@ fn profiles_that_cannot_be_read_open_gentle_shell_and_say_so() {
     assert_eq!(engines.started(), ["--mode rpc"]);
 }
 
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn an_orchestrator_that_cannot_be_read_opens_gentle_shell_and_says_so() {
+    for (name, model, why) in [
+        ("prof-odd", json!(42), "\"orchestrator\""),
+        ("prof-bare", json!("claude-code"), "\"claude-code\""),
+    ] {
+        let engines = Engines::opened(name, &[], &[], |scratch, client| {
+            has_profiles(scratch, "claude");
+            let file = scratch.0.join("gentle-ai/profiles.json");
+            let saved = std::fs::read(&file).unwrap();
+            let mut saved: Value = serde_json::from_slice(&saved).unwrap();
+            saved["profiles"]["claude"]["orchestrator"]["model"] = model;
+            std::fs::write(&file, saved.to_string()).unwrap();
+            open(scratch, client, json!({}))
+        });
+        let said = notice(&engines.client);
+        let began = "The profile of this session can't be used, so it began in Gentle Shell: ";
+        assert!(said.starts_with(began) && said.contains(why), "{said}");
+        assert_eq!(engines.started(), ["--mode rpc"]);
+    }
+}
+
 /// What a project declares says which program runs, so it needs the user's
 /// trust in its folder.
 #[test]
@@ -466,4 +489,42 @@ fn a_conversation_that_is_resumed_goes_on_in_what_ran_it_last() {
             engines.runs_on(agent);
         }
     }
+}
+
+/// The user thinks better of it before the work ends, as with a model
+/// (`a_second_choice_takes_the_place_of_the_one_that_waits`).
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_profile_of_what_runs_it_drops_the_change_that_waits() {
+    let engines = Engines::new("prof-better", &[]);
+    engines.emit("s", &[json!({"type": "agent_start"})]);
+    let note = format!("\nclaude-code/opus {NOT_THERE}");
+    engines.file("applies", &applied("claude", &note));
+    engines.use_profile("claude");
+    engines.entry(|entry| entry["nextModel"] == "claude-code/opus");
+    // Gentle Shell has this one's model: it takes it by itself.
+    engines.file(
+        "applies",
+        &applied("shell", "\nThis session now runs on openai/gpt-9."),
+    );
+    engines.use_profile("shell");
+    engines.emit("e", &[json!({"type": "agent_settled"})]);
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    engines.runs_on(Value::Null);
+    assert_eq!(engines.started().len(), 1);
+}
+
+/// It has no model: the one the user chose still comes.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_profile_without_a_model_leaves_the_one_that_was_chosen() {
+    let engines = Engines::new("prof-keeps", &[]);
+    engines.emit("s", &[json!({"type": "agent_start"})]);
+    engines.choose("m", "claude-code/opus");
+    engines.entry(|entry| entry["nextModel"] == "claude-code/opus");
+    engines.file("applies", &applied("roles", ""));
+    engines.use_profile("roles");
+    engines.emit("e", &[json!({"type": "agent_settled"})]);
+    assert_eq!(engines.answer("m")["success"], true);
+    engines.runs_on(json!("claude"));
 }

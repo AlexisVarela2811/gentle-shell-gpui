@@ -267,13 +267,16 @@ impl Claude {
         let about = request["description"].as_str();
         let args = tools::args(tool, &input);
         let title = permission_title(name, &args, about);
-        let always = for_session(&request["permission_suggestions"]);
+        let suggested = &request["permission_suggestions"];
+        let always = for_session(suggested);
+        // A rule that comes with a folder isn't enough by itself.
+        let is_all = suggested.as_array().map_or(0, Vec::len) == always.len();
         // Out of claude's sandbox it is another thing.
         let is_plain = input["dangerouslyDisableSandbox"] != true;
         let blocked = request["blocked_path"].as_str().map(String::from);
         let is_guarded = blocked.is_some() || request["decision_reason_type"] == "safetyCheck";
         let guards = is_guarded.then_some(Guard(blocked));
-        if is_plain && !is_guarded && pi.grants.has(&always) {
+        if is_plain && !is_guarded && is_all && pi.grants.has(&always) {
             allow(link, id, &input, &always);
             return;
         }

@@ -311,6 +311,18 @@ impl State {
         held.unwrap_or_default()
     }
 
+    /// Session `id` took another profile, with a model of what runs it or
+    /// none: the change that waits for the profile before isn't wanted any
+    /// more, nor, when it `has_model`, the one the user chose.
+    pub(super) fn drop_choice(&mut self, id: &str, has_model: bool) {
+        let change = self.session(id).and_then(|found| found.change.as_mut());
+        let dropped = |choice: &mut Choice| has_model || choice.by.is_none();
+        if let Some(choice) = change.and_then(|change| change.next.take_if(dropped)) {
+            self.answer_choice(id, &choice, replaced());
+            self.touched(id);
+        }
+    }
+
     /// Session `id` starts again as it is: what was chosen in it, and what
     /// waited for that, is refused.
     pub(super) fn cancel_change(&mut self, id: &str) {

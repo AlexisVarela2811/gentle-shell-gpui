@@ -891,7 +891,7 @@ impl Engines {
     }
 
     /// Its agent prints `records`.
-    fn emit(&self, id: &str, records: &[Value]) {
+    pub(super) fn emit(&self, id: &str, records: &[Value]) {
         let lines = records.iter().map(|record| format!("{record}\n"));
         self.file("emit", &lines.collect::<String>());
         self.send(id, json!({"type": "emit"}));

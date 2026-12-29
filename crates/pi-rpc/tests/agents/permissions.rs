@@ -240,3 +240,26 @@ fn what_claude_guards_is_allowed_only_with_the_same_path() {
         assert_eq!(is, asked, "{now} after {grants}");
     }
 }
+
+/// Real claude 2.1.354 on `npm run other | tee ../t3`: no `blocked_path` nor
+/// `safetyCheck`, only one more folder suggested with the same rule.
+#[test]
+fn a_rule_is_not_enough_for_a_command_that_also_needs_a_folder() {
+    let none = json!([]);
+    let run = |command: &str| json!({"command": command});
+    let build = claude_wants("Bash", run("npm run build"), rule("npm run *"));
+    let grants = turn(&build, &none, None).unwrap();
+    let mut both = rule("npm run *");
+    both.as_array_mut().unwrap().extend([
+        json!({"type": "addDirectories", "directories": ["/w"], "destination": "session"}),
+        json!({"type": "setMode", "mode": "acceptEdits", "destination": "session"}),
+    ]);
+    let mut steps = asks_permission("Bash", run("npm run other | tee ../t3"), both);
+    because(
+        &mut steps,
+        &json!({"decision_reason_type": "subcommandResults"}),
+    );
+    let outside = with_claude();
+    outside.script(0, &steps);
+    assert!(turn(&outside, &grants, None).is_some());
+}
