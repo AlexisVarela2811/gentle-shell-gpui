@@ -609,6 +609,36 @@ fn a_narrow_map_comes_after_the_answers(cx: &mut TestAppContext) {
     assert!(panel.top() > screen.top(), "{panel:?} in {screen:?}");
 }
 
+/// #1781: the panel is a box around what it says, beside the map and over it,
+/// with a session chosen and without one.
+#[gpui::test]
+fn the_panel_is_a_box_around_what_it_says(cx: &mut TestAppContext) {
+    let mut home = Home::with_quiet(cx, 3);
+    for (width, scale) in [(1400., 1.), (1400., 0.8), (1500., 1.5), (700., 1.)] {
+        home.cx.simulate_resize(size(px(width), px(900.)));
+        home.cx
+            .update(|_, cx| gpui_kit::component::Theme::global_mut(cx).font_size = px(16. * scale));
+        let inside = |home: &mut Home, part: &'static str| {
+            for _ in 0..3 {
+                home.redraw();
+            }
+            let (panel, part_at) = (home.bounds("command-center-panel"), home.bounds(part));
+            let room = px(12. * scale);
+            assert!(
+                part_at.left() >= panel.left() + room
+                    && part_at.right() <= panel.right() - room
+                    && part_at.top() >= panel.top() + room
+                    && part_at.bottom() <= panel.bottom() - room,
+                "{width} px at {scale}: {part} {part_at:?} in {panel:?}"
+            );
+        };
+        inside(&mut home, "command-center-hint");
+        home.click("command-center-card-0");
+        inside(&mut home, "command-center-open");
+        home.click("command-center-see-all");
+    }
+}
+
 /// In one column, what the panel over the map comes to say moves nothing
 /// under the pointer either.
 #[gpui::test]
@@ -1054,11 +1084,11 @@ fn a_double_click_on_a_card_chooses_once(cx: &mut TestAppContext) {
         home.redraw();
     }
     home.wheel("command-center-panel", -100.);
-    let at = home.bounds("command-center-pill-13").center();
-    home.double_click("command-center-pill-13");
+    let at = home.bounds("command-center-pill-15").center();
+    home.double_click("command-center-pill-15");
     home.redraw();
-    assert_eq!(home.talks_to(), "Quiet 11");
-    let others = (0..32).filter(|ix| *ix != 13).map(|ix| {
+    assert_eq!(home.talks_to(), "Quiet 13");
+    let others = (0..32).filter(|ix| *ix != 15).map(|ix| {
         let pill: &'static str = format!("command-center-pill-{ix}").leak();
         home.cx.debug_bounds(pill)
     });

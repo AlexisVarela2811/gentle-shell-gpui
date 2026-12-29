@@ -1132,9 +1132,10 @@ fn notes_go_to_the_panel_with_nobody_chosen(cx: &mut TestAppContext) {
     assert_eq!(comes.top(), first.top());
     assert!(first.top() >= before[1].bottom());
     let panel = home.bounds("command-center-panel");
+    assert!(first.bottom() < panel.bottom(), "inside its box");
     assert_eq!(
         (first.left(), first.right()),
-        (panel.left(), panel.right() - px(14.))
+        (panel.left() + px(13.), panel.right() - px(15.))
     );
 
     home.writes("Main is green", "s3", "m2");
@@ -1247,7 +1248,7 @@ fn in_one_column_a_note_is_over_its_card(cx: &mut TestAppContext) {
 fn the_panel_has_the_notes_that_fit(cx: &mut TestAppContext) {
     let mut home = Home::all(cx);
     home.cx.update(|_, cx| cx.set_reduce_motion(true));
-    home.cx.simulate_resize(size(px(1500.), px(480.)));
+    home.cx.simulate_resize(size(px(1500.), px(506.)));
     home.redraw();
     home.redraw();
     let hint = home.bounds("command-center-hint");
