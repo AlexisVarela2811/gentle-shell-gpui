@@ -78,6 +78,23 @@ jobs:
       # feature: check it too, so a Kit bump can't break it unnoticed.
       - run: cargo clippy -p gentle-shell-gpui --all-targets --locked --features driver -- -D warnings
       - run: cargo test --workspace --locked
+      # What the app adds to the agents runs in Node, inside the real Gentle
+      # Shell: without one these tests skip themselves. Only gentle-pi's own
+      # install script runs (it brings gentle-ai), none of its dependencies'.
+      - name: Tests in the real Gentle Shell
+        shell: bash
+        env:
+          GENTLE_PI_VERSION: 5.4.0
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/shell" --ignore-scripts --no-audit --no-fund "gentle-pi@$GENTLE_PI_VERSION"
+          export GENTLE_PI_DIR="$RUNNER_TEMP/shell/node_modules/gentle-pi"
+          (cd "$GENTLE_PI_DIR" && node scripts/install-gentle-ai.mjs)
+          export GENTLE_SHELL_TEST_ENGINE="$PWD/target/debug/gentle-shell-server"
+          if [ "$RUNNER_OS" = Windows ]; then GENTLE_SHELL_TEST_ENGINE+=.exe; fi
+          test -f "$GENTLE_PI_DIR/package.json" && test -f "$GENTLE_SHELL_TEST_ENGINE"
+          node --test crates/pi-rpc/src/extensions/run-agent.test.mjs \
+            crates/pi-rpc/tests/agents/asks.test.mjs crates/pi-rpc/tools-host/tests/host.test.mjs
 
   # Each Cargo.lock change on main saves a new ~1 GB Rust cache per OS while the
   # previous ones stay, which pushed the repository past the 10 GB cache quota;
