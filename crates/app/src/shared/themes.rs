@@ -216,6 +216,22 @@ fn write_settings(path: &Path, object: serde_json::Map<String, Value>) -> std::i
     written
 }
 
+/// One write at a time to the app's settings file: a read-modify-write by
+/// two writers at once would let one revert the other's key.
+static SETTINGS_WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Read the settings object, apply `change`, and write it back while holding
+/// the settings lock, so concurrent writes of different keys all persist.
+fn update_settings(
+    path: &Path,
+    change: impl FnOnce(&mut serde_json::Map<String, Value>),
+) -> std::io::Result<()> {
+    let _guard = SETTINGS_WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut object = settings_to_update(path)?;
+    change(&mut object);
+    write_settings(path, object)
+}
+
 /// Set `key` in the app's settings file, keeping every other key.
 pub(crate) fn write_key(path: &Path, key: &str, new: Value) -> std::io::Result<()> {
     write_keys(path, [(key, new)])
@@ -227,11 +243,14 @@ fn write_keys<'a>(
     path: &Path,
     keys: impl IntoIterator<Item = (&'a str, Value)>,
 ) -> std::io::Result<()> {
-    let mut object = settings_to_update(path)?;
-    for (key, new) in keys {
-        object.insert(key.to_string(), new);
-    }
-    write_settings(path, object)
+    // Resolve the iterator before taking the lock: caller code never runs
+    // under it.
+    let keys: Vec<_> = keys.into_iter().collect();
+    update_settings(path, |object| {
+        for (key, new) in keys {
+            object.insert(key.to_string(), new);
+        }
+    })
 }
 
 /// Set `theme` in the app's settings file, keeping every other key.
@@ -344,21 +363,21 @@ pub fn read_fonts(path: &Path) -> Fonts {
 /// other key. Defaults remove their keys, and so does the interface's
 /// legacy size (it has no size of its own).
 pub fn write_fonts(path: &Path, fonts: &Fonts) -> std::io::Result<()> {
-    let mut object = settings_to_update(path)?;
-    for slot in FontSlot::ALL {
-        match fonts.get(slot).and_then(|f| fonts::normalize(f)) {
-            Some(name) => object.insert(slot.key().to_string(), Value::String(name)),
-            None => object.remove(slot.key()),
-        };
-        match fonts
-            .size_ref(slot)
-            .and_then(|s| fonts::normalize_size(f64::from(s)))
-        {
-            Some(size) => object.insert(slot.size_key().to_string(), Value::from(size)),
-            None => object.remove(slot.size_key()),
-        };
-    }
-    write_settings(path, object)
+    update_settings(path, |object| {
+        for slot in FontSlot::ALL {
+            match fonts.get(slot).and_then(|f| fonts::normalize(f)) {
+                Some(name) => object.insert(slot.key().to_string(), Value::String(name)),
+                None => object.remove(slot.key()),
+            };
+            match fonts
+                .size_ref(slot)
+                .and_then(|s| fonts::normalize_size(f64::from(s)))
+            {
+                Some(size) => object.insert(slot.size_key().to_string(), Value::from(size)),
+                None => object.remove(slot.size_key()),
+            };
+        }
+    })
 }
 
 // ── Active theme ───────────────────────────────────────────────────────────
@@ -1040,6 +1059,60 @@ mod tests {
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
+        assert_eq!(names, ["settings.json"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Overlapping saves of different keys all persist: each write holds the
+    /// settings lock across its read, change and rename.
+    #[test]
+    fn concurrent_saves_of_different_keys_all_persist() {
+        const WRITERS: usize = 8;
+        const ROUNDS: usize = 60;
+        let dir = scratch("concurrent");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"keep": 1}"#).unwrap();
+
+        let start = std::sync::Arc::new(std::sync::Barrier::new(WRITERS));
+        let mut handles = Vec::new();
+        for writer in 0..WRITERS {
+            let path = path.clone();
+            let start = start.clone();
+            handles.push(std::thread::spawn(move || -> std::io::Result<()> {
+                start.wait();
+                for round in 0..ROUNDS {
+                    if writer == WRITERS - 1 {
+                        let mut fonts = Fonts::default();
+                        fonts.set_size(FontSlot::Code, 13. + (round % 5) as f32);
+                        write_fonts(&path, &fonts)?;
+                    } else {
+                        write_key(&path, &format!("key{writer}"), Value::from(round as u64))?;
+                    }
+                }
+                Ok(())
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["keep"], 1);
+        for writer in 0..WRITERS - 1 {
+            assert_eq!(
+                value.get(format!("key{writer}")),
+                Some(&Value::from((ROUNDS - 1) as u64)),
+                "key{writer}"
+            );
+        }
+        let last_size = 13. + ((ROUNDS - 1) % 5) as f32;
+        assert_eq!(read_fonts(&path).size(FontSlot::Code), last_size);
+
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
         assert_eq!(names, ["settings.json"]);
         let _ = std::fs::remove_dir_all(dir);
     }
