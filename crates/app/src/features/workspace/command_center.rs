@@ -68,8 +68,6 @@ impl Workspace {
         }
         // One selection: the Command center, not a machine.
         self.selected_machine = None;
-        // A web page may own the keyboard.
-        crate::features::browser::reclaim_keyboard(window);
         self.focus_active(window, cx);
         cx.notify();
     }

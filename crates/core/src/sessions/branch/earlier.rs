@@ -8,9 +8,10 @@ use std::collections::HashMap;
 use std::io::{self, BufRead as _, BufReader, Read, Seek, SeekFrom};
 
 use serde::Deserialize;
+use serde::de::{Deserializer, IgnoredAny};
 use serde_json::Value;
 
-use super::{active_path, edited, entry_messages, is_header, stamp};
+use super::{active_path, edited, entry_messages, is_header, stamp, truthy};
 
 /// The active branch of a session file, read back message by message.
 pub struct Earlier<R> {
@@ -32,6 +33,12 @@ struct Entry {
     timestamp: Option<Value>,
     first_kept_entry_id: Option<String>,
     target_id: Option<String>,
+    /// Whether a `context_edit` removes its target (a `null` replacement).
+    #[serde(default, rename = "replacement", deserialize_with = "is_null")]
+    removes: bool,
+    /// Whether it has a summary: a branch left without one says nothing.
+    #[serde(default, rename = "summary", deserialize_with = "is_truthy")]
+    summarized: bool,
     message: Option<Head>,
     #[serde(skip)]
     start: u64,
@@ -47,6 +54,14 @@ struct Head {
     tool_call_id: Option<String>,
 }
 
+fn is_null<'de, D: Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
+    Ok(Option::<IgnoredAny>::deserialize(value)?.is_none())
+}
+
+fn is_truthy<'de, D: Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
+    Ok(truthy(&Value::deserialize(value)?))
+}
+
 impl Entry {
     /// Whether it is something said. A compaction isn't: what it summarized
     /// is on the branch before it.
@@ -57,7 +72,8 @@ impl Entry {
                 .as_ref()
                 .and_then(|message| message.role.as_deref())
                 .is_some_and(|role| role != "system"),
-            "custom_message" | "branch_summary" => true,
+            "custom_message" => true,
+            "branch_summary" => self.summarized,
             _ => false,
         }
     }
@@ -177,10 +193,23 @@ impl<R: Read + Seek> Earlier<R> {
         self.path[at].id.as_deref().filter(|_| earlier)
     }
 
+    /// How many messages [`Self::previous`] reads back from the entry at
+    /// `at`, told without reading them.
+    pub fn count(&self, at: usize) -> usize {
+        (0..at).filter(|ix| self.says(*ix)).count()
+    }
+
+    /// Whether the entry at `ix` is something said and not deleted since.
+    fn says(&self, ix: usize) -> bool {
+        let entry = &self.path[ix];
+        let edit = self.edits.get(entry.id.as_deref().unwrap_or_default());
+        entry.speaks() && !edit.is_some_and(|edit| self.path[*edit].removes)
+    }
+
     /// The last message said before the entry at `at`, and where it is.
     pub fn previous(&mut self, at: usize) -> io::Result<Option<(usize, Value)>> {
         for ix in (0..at).rev() {
-            if !self.path[ix].speaks() {
+            if !self.says(ix) {
                 continue;
             }
             let id = self.path[ix].id.as_deref().unwrap_or_default();
@@ -329,6 +358,7 @@ mod tests {
         assert_eq!(earlier.position("e3"), None, "on the branch left behind");
         let cursor = earlier.start_of(&shown).unwrap().to_string();
         assert_eq!(before(&mut earlier, &cursor), ["e1", "", "e5"]);
+        assert_eq!(earlier.count(earlier.position(&cursor).unwrap()), 3);
         assert_eq!(earlier.cursor(1), Some("e4"));
         assert_eq!(earlier.cursor(0), None, "nothing before the first");
     }
@@ -368,10 +398,12 @@ mod tests {
             said(3, Some(2)),
             json!({"type": "context_edit", "id": "e4", "parentId": "e3", "targetId": "e1", "replacement": {"content": [{"type": "text", "text": "short"}]}}),
             json!({"type": "context_edit", "id": "e5", "parentId": "e4", "targetId": "e2", "replacement": null}),
-            compaction(6, 6),
+            json!({"type": "branch_summary", "id": "e6", "parentId": "e5", "summary": ""}),
+            compaction(7, 7),
         ]);
         let mut earlier = open(&text);
-        assert_eq!(before(&mut earlier, "e6"), ["short", "e3"]);
+        assert_eq!(before(&mut earlier, "e7"), ["short", "e3"]);
+        assert_eq!(earlier.count(earlier.position("e7").unwrap()), 2);
         assert_eq!(earlier.cursor(1), None, "a system prompt is not shown");
     }
 

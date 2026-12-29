@@ -375,8 +375,8 @@ impl Render for Workspace {
             cx,
         );
         let overlay_width = self.files_sidebar_width.min(floating_width);
-        // Native web views would cover a screen or a dialog opened over
-        // them, and swallow the pointer while a pane is dragged over them;
+        // Native web views hide under a screen or a dialog opened over them,
+        // and would swallow the pointer while a pane is dragged over them;
         // device cards stop capturing while covered.
         if !at_home || self.selected_machine.is_some() {
             // Left open, it went with the Command center.
@@ -385,9 +385,6 @@ impl Render for Workspace {
             }
         }
         let covered = self.covered(agents_session.is_some(), window, cx);
-        // Toasts draw over the pages as well; they don't end pane mode or
-        // the leader guide, so they only count for the native views.
-        let pages_covered = covered || !window.notifications(cx).is_empty();
         let home_hides_devices = self.home_hides_devices(cx);
         // A sidebar floating over the panes covers them too, so pane mode
         // ends when one opens.
@@ -440,7 +437,7 @@ impl Render for Workspace {
         self.sync_tab_list(tabs_listed, window, cx);
         let maximized_id = maximized.as_ref().map(|panel| panel.entity_id());
         self.devices.update(cx, |panel, cx| {
-            let concealed = pages_covered
+            let concealed = covered
                 || home_hides_devices
                 || maximized_id.is_some()
                 || panel.responsive_suspended()
@@ -449,7 +446,7 @@ impl Render for Workspace {
         });
         let workspace = cx.entity().downgrade();
         self.sync_web_views(
-            pages_covered || active_overlay.is_some() || maximized_id.is_some(),
+            covered || active_overlay.is_some() || maximized_id.is_some(),
             cx,
         );
         let (devices_docked, devices_floating, devices_overlay) = {
@@ -506,8 +503,8 @@ impl Render for Workspace {
             })
             // A click in a web page (a device, the browser card) takes the
             // keyboard away from GPUI; any click that reaches GPUI takes it back.
-            .capture_any_mouse_down(|_, window, _| {
-                crate::features::browser::reclaim_keyboard(window)
+            .capture_any_mouse_down(|_, window, cx| {
+                crate::features::browser::reclaim_keyboard(window, cx)
             })
             .on_action(cx.listener(Self::behind_screen(Self::on_new_tab)))
             .on_action(cx.listener(Self::on_open_remote_session))
@@ -663,7 +660,7 @@ impl Render for Workspace {
                         move |_, _, _, cx| {
                             let _ = workspace.update(cx, |this, cx| {
                                 this.set_stages_covered(
-                                    pages_covered,
+                                    covered,
                                     active_overlay,
                                     maximized_id,
                                     browser_pane_zoom,

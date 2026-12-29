@@ -8,6 +8,7 @@ use gentle_core::command_center::{
     OWN_WORDS, PANEL_WIDTH, SessionEntry, SessionState, Site, one_line, panel_beside,
     subagents_listed, totals, waited, without_marks,
 };
+use gentle_core::resources::Kind;
 use gentle_core::tools::TodoTask;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::A11yDisabledExt as _;
@@ -82,6 +83,7 @@ const GAP: f32 = 16.;
 
 /// The tasks of a long list shown around the one under way.
 const TASKS_MOST: usize = 7;
+const RESOURCES_MOST: usize = 5;
 
 /// The subagents of a long list shown at first.
 const SUBAGENTS_MOST: usize = 5;
@@ -1672,8 +1674,8 @@ impl CommandCenter {
             })
     }
 
-    /// What `agent`'s session is at: what it last `said`, its tasks and its
-    /// subagents.
+    /// What `agent`'s session is at: what it last `said`, its tasks, its
+    /// subagents and its resources.
     fn render_state(
         &mut self,
         talk: &Talk,
@@ -1684,7 +1686,9 @@ impl CommandCenter {
         let tasks = self.render_tasks(agent, cx);
         let subagents = agent.read(cx).subagents();
         let subagents = (!subagents.is_empty()).then(|| self.render_agents(talk, subagents, cx));
-        let quiet_now = said.is_none() && tasks.is_none() && subagents.is_none();
+        let resources = self.render_resources(agent, cx);
+        let quiet_now =
+            said.is_none() && tasks.is_none() && subagents.is_none() && resources.is_none();
         // Until its agent says which session it has, nothing is known of it.
         // One that stopped has its reason in the place of that.
         let nothing = match agent.read(cx) {
@@ -1704,6 +1708,7 @@ impl CommandCenter {
             }))
             .children(tasks)
             .children(subagents)
+            .children(resources)
             .children(nothing.map(|says| quiet("command-center-nothing", language::text(cx, says))))
     }
 
@@ -1805,6 +1810,76 @@ impl CommandCenter {
         });
         list.children(rest)
             .child(self.part(Part::Subagents, h_flex(), cx).child(toggle))
+    }
+
+    /// The pages `agent`'s conversation names and the files it wrote: the last
+    /// ones, or all of them.
+    fn render_resources(
+        &mut self,
+        agent: &Entity<SessionView>,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let resources = agent.read(cx).points();
+        let count = resources.len();
+        let shown = match self.all_resources {
+            true => count,
+            false => RESOURCES_MOST,
+        };
+        let rows = resources.into_iter().take(shown).enumerate();
+        let rows: Vec<_> = rows
+            .map(|(ix, resource)| {
+                let (icon, kind) = match resource.kind {
+                    Kind::PullRequest => {
+                        (IconName::GitBranch, "command_center.resource.pull_request")
+                    }
+                    Kind::Issue => (IconName::CircleDot, "command_center.resource.issue"),
+                    Kind::Local => (IconName::Server, "command_center.resource.local"),
+                    Kind::Page => (IconName::Globe, "command_center.resource.page"),
+                    Kind::File => (IconName::FileText, "command_center.resource.file"),
+                };
+                let kind = language::text(cx, kind);
+                let focus = self.agent_focus.entry(resource.at.clone());
+                let focus = focus.or_insert_with(|| cx.focus_handle()).clone();
+                let name = one_line(&resource.name, LINE_MOST);
+                let id = SharedString::from(format!("command-center-resource-{}", resource.at));
+                let row = choice(id, format!("{kind}, {name}"))
+                    .debug_selector(move || format!("command-center-resource-{ix}"));
+                let (whole, agent) = (resource.at.clone(), agent.clone());
+                self.follows(row, &focus, cx)
+                    .track_focus(&focus.tab_index(0).tab_stop(true))
+                    .tooltip(move |window, cx| ui::tooltip(whole.clone()).build(window, cx))
+                    .child(Icon::new(icon).small().text_color(ui::muted()))
+                    .child(div().flex_1().min_w_0().truncate().child(name))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.pressed() {
+                            agent.update(cx, |agent, cx| agent.open_resource(&resource, cx));
+                        }
+                    }))
+                    .test_support()
+            })
+            .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        let title = language::text(cx, "command_center.resources");
+        let list = section("command-center-resources", title).children(rows);
+        Some(list.when(count > RESOURCES_MOST, |list| {
+            let label = match self.all_resources {
+                true => language::text(cx, "command_center.map.fewer"),
+                false => language::text(cx, "command_center.tasks.more")
+                    .replace("{}", &(count - RESOURCES_MOST).to_string()),
+            };
+            let toggle = button("command-center-resources-more", label);
+            let toggle = toggle.xsmall().ghost();
+            list.child(
+                h_flex().child(toggle.on_click(cx.listener(|this, _, _, cx| {
+                    if this.pressed() {
+                        this.all_resources = !this.all_resources;
+                        cx.notify();
+                    }
+                }))),
+            )
+        }))
     }
 
     /// The tasks of `agent`'s session, in the order of its list: around the

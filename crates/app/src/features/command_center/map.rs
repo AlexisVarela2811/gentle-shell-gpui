@@ -15,9 +15,9 @@ use std::ops::Range;
 
 use gentle_core::command_center::{
     Before, CARD_HEAD, CARD_SAYS, Carries, Folds, HANG_GAP, HANG_TURN, Holds, Item, Layout, MORE,
-    Place, SPINE, SPINE_IN, SPINE_LINE, SUBAGENT, SessionEntry, SessionState, Site, Spot, ToDo,
-    columns, finds, keep_in_place, lay_out, next_row, one_line, subagent_line, subagent_lines,
-    subagent_place, subagents_fold, subagents_shown,
+    Party, Place, SPINE, SPINE_IN, SPINE_LINE, SUBAGENT, SessionEntry, SessionState, Site, Spot,
+    ToDo, columns, finds, keep_in_place, lay_out, next_row, one_line, subagent_line,
+    subagent_lines, subagent_place, subagents_fold, subagents_shown,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown};
@@ -226,6 +226,20 @@ impl Map {
         Some(line.map_or(row.place, |line| {
             subagent_place(row.place, line, row.folds_at(line))
         }))
+    }
+
+    /// The box of the machine `id`, under the `lead`.
+    pub(super) fn box_of(&self, id: &str) -> Option<Place> {
+        let mut heads = self.drawn.iter().filter_map(|row| match &row.spot {
+            Spot::Machine(machine) => Some(machine),
+            _ => None,
+        });
+        let ix = heads.position(|machine| machine.as_deref() == Some(id))?;
+        let within = self.boxes.get(ix)?;
+        Some(Place {
+            top: within.top + self.lead,
+            ..*within
+        })
     }
 
     /// What is under the pointer: the thing it is on, else the last one over
@@ -608,7 +622,15 @@ impl CommandCenter {
             .iter()
             .flat_map(|within| within.cards.iter().flatten());
         let cards: HashSet<_> = cards.map(|entry| &entry.key).collect();
-        let told = self.told_in_words(across, |key| cards.contains(key), cx);
+        let has = |party: &Party<SessionKey>| match party {
+            Party::Session(key) => cards.contains(key),
+            Party::Machine(id) => {
+                let mut sites = boxes.iter().filter_map(|within| within.site);
+                sites.any(|site| site.id == *id)
+            }
+            _ => false,
+        };
+        let told = self.told_in_words(across, has, cx);
         let mut map = lay_out(&boxes, width, |entry| Carries {
             tasks: self
                 .agent(&entry.key)
@@ -762,6 +784,16 @@ impl CommandCenter {
                 drawn.push(machine.into_any_element());
             }
         }
+        let sight_of = Sight {
+            boxes: boxes.iter().copied().map(place).collect(),
+            across,
+            width,
+            top,
+            bottom: top + tall,
+            now,
+            calm: cx.reduce_motion(),
+        };
+        drawn.extend(self.render_curves(chosen.as_ref(), &sight_of, cx));
         for (ix, item) in items.iter().enumerate() {
             // The session's card and what hangs from it, as one.
             let all = Place {
@@ -812,17 +844,7 @@ impl CommandCenter {
         }
         drop(items);
         self.map.folds = folds;
-        let boxes = boxes.into_iter().map(place).collect();
-        let sight = Sight {
-            boxes,
-            across,
-            width,
-            top,
-            bottom: top + tall,
-            now,
-            calm: cx.reduce_motion(),
-        };
-        drawn.extend(self.render_traffic(&sight, window, cx));
+        drawn.extend(self.render_traffic(&sight_of, window, cx));
 
         let area = div()
             .id("command-center-map-rows")
