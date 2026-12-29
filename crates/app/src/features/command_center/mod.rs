@@ -191,6 +191,9 @@ pub struct CommandCenter {
     /// What the user saw of the last notice of each session, by choosing it,
     /// while the app is open.
     seen_notices: HashMap<SessionKey, Seen>,
+    /// The chosen session, and whether its card said its last notice as it was
+    /// chosen: it stays so until the user leaves it.
+    marked: Option<(SessionKey, bool)>,
     /// And every subagent; the ones past the first take this height, px at
     /// 100 %, once their list unfolds.
     all_subagents: bool,
@@ -534,6 +537,7 @@ impl CommandCenter {
             notice_texts: HashMap::new(),
             notice_read: None,
             seen_notices: HashMap::new(),
+            marked: None,
             all_subagents: false,
             unfolding: None,
             rest_tall: Rc::default(),
