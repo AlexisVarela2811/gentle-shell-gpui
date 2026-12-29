@@ -1215,6 +1215,7 @@
   "session.review.turn_on": "Turn on",
   "session.review.waiting": "Waiting for Gentle Shell…",
   "session.voice.tooltip": "Voice dictation",
+  "session.voice.hold_tooltip": "Voice dictation. Hold the keys to talk",
   "session.voice.stop_tooltip": "Stop and transcribe",
   "session.voice.transcribing": "Transcribing…",
   "session.voice.starting": "Starting microphone…",

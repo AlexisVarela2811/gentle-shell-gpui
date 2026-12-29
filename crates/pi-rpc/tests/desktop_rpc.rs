@@ -2163,6 +2163,7 @@ fn voice_update_verifies_the_exact_event_name_and_carries_the_one_shot_transcrip
                 truncated: false,
             }),
             partial: None,
+            level: None,
         }
     );
 
@@ -2190,6 +2191,32 @@ fn voice_update_verifies_the_exact_event_name_and_carries_the_one_shot_transcrip
     assert_eq!(decoded.partial.as_deref(), Some("hola"));
     assert!(decoded.status.recording);
     assert_eq!(decoded.transcript, None);
+
+    // So does how loud the voice is, from 0 to 10; anything else is refused.
+    for (level, expected) in [
+        (json!(7), Some(7)),
+        (json!(0), Some(0)),
+        (json!(null), None),
+    ] {
+        let mut heard = voice_status_data();
+        heard["level"] = level;
+        let heard = record_event(
+            decode_widget(&widget(&event_line(7, "voice_update", heard)))
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(heard.voice_update().unwrap().level, expected);
+    }
+    for level in [json!(11), json!(-1), json!("7")] {
+        let mut heard = voice_status_data();
+        heard["level"] = level;
+        let heard = record_event(
+            decode_widget(&widget(&event_line(8, "voice_update", heard)))
+                .unwrap()
+                .unwrap(),
+        );
+        assert!(heard.voice_update().is_err());
+    }
 
     // An explicit null is absence, like the transcript's optional fields.
     let mut null_partial = voice_status_data();
