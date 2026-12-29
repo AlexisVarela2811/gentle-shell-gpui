@@ -1884,7 +1884,8 @@ impl TerminalView {
 
     /// [`Self::show_link_menu`] for where the pointer is now: off the links,
     /// an open menu stays while the pointer is on it or within a row of it,
-    /// and its link is still there.
+    /// and its link is still shown. A pointer the pane no longer knows is on
+    /// the menu: leaving the pane any other way closed it.
     fn show_hovered_link_menu(
         &mut self,
         hovered: Option<(usize, Bounds<Pixels>)>,
@@ -1892,15 +1893,21 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         let held = hovered.is_none()
-            && self.pointer.get().is_some_and(|position| {
-                self.link_menu.as_ref().is_some_and(|open| {
-                    open.holds(position)
-                        && self
-                            .links
-                            .borrow()
-                            .span(open.link)
-                            .is_some_and(|span| span.target() == open.target)
-                })
+            && self.link_menu.as_ref().is_some_and(|open| {
+                self.pointer
+                    .get()
+                    .is_none_or(|position| open.holds(position))
+                    // A concealed link keeps its span and has no bounds.
+                    && self
+                        .link_bounds
+                        .borrow()
+                        .iter()
+                        .any(|(_, link)| *link == open.link)
+                    && self
+                        .links
+                        .borrow()
+                        .span(open.link)
+                        .is_some_and(|span| span.target() == open.target)
             });
         if !held {
             self.show_link_menu(hovered, window, cx);
@@ -3140,6 +3147,7 @@ impl Render for TerminalView {
         let link_bounds = self.link_bounds.clone();
         let link_hovered = self.hovered_link.clone();
         let selecting = self.selecting;
+        let menu_open = self.link_menu.is_some();
         // A remote shell's paths are on another computer: never links.
         let link_cwd = if !self.is_remote() {
             self.link_folders()
@@ -3201,10 +3209,13 @@ impl Render for TerminalView {
                 // S12, S23 (PR #1310): the menu follows a link that moves under
                 // a resting pointer, and opens for one the disk just made
                 // under it, once this frame says where the links are. A
-                // pointer the pane no longer knows moves nothing.
+                // pointer the pane no longer knows moves nothing. An open menu
+                // is checked on every frame: its link may be gone while the
+                // pointer rests off it or on the menu.
                 let hovered_link = frame.hovered_link;
                 let moved_link = link_hovered.replace(hovered_link) != hovered_link;
-                if pointer.get().is_some() && !selecting && (moved_link || hovered_link.is_some()) {
+                let pointed = pointer.get().is_some() && (moved_link || hovered_link.is_some());
+                if !selecting && (menu_open || pointed) {
                     _window.defer(_cx, move |window, cx| {
                         let _ = menu_owner.update(cx, |this, cx| {
                             if moved_link {
@@ -8076,6 +8087,69 @@ bind '"\C-v": "handed\n"'
         program_wrote(&view, &mut cx, b"\x1b[2J");
         in_folder(&view, &mut cx, &dir);
         assert!(!open(&cx), "its link is gone");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A pane with a web link on row 1, its menu open under the pointer.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn open_web_menu(
+        cx: &mut gpui::TestAppContext,
+        dir: &std::path::Path,
+    ) -> (Entity<super::TerminalView>, VisualTestContext) {
+        let (view, mut cx, _rx, _events) = linked_pane(cx, dir);
+        program_wrote(&view, &mut cx, b"\r\nsee https://e.com/a now");
+        in_folder(&view, &mut cx, dir);
+        let at = cell_point(&view, &cx, 1, 10);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        assert!(view.read_with(&cx, |view, _| view.link_menu.is_some()));
+        (view, cx)
+    }
+
+    /// With the pointer resting off the link, beside its menu or on it, a
+    /// link the program cleared takes its menu with it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_cleared_link_closes_the_menu_the_pointer_rests_by(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        for on_menu in [false, true] {
+            let (view, mut cx) = open_web_menu(cx, &dir);
+            let drawn = cx
+                .debug_bounds("terminal-link-menu")
+                .expect("the menu is drawn");
+            let at = if on_menu {
+                drawn.center()
+            } else {
+                point(drawn.center().x, drawn.bottom() + px(6.))
+            };
+            cx.simulate_mouse_move(at, None, Modifiers::none());
+            cx.run_until_parked();
+            let open =
+                |cx: &VisualTestContext| view.read_with(cx, |view, _| view.link_menu.is_some());
+            // Redrawn as it was, the menu stays.
+            in_folder(&view, &mut cx, &dir);
+            assert!(open(&cx), "on the menu: {on_menu}");
+            program_wrote(&view, &mut cx, b"\x1b[2J");
+            in_folder(&view, &mut cx, &dir);
+            assert!(!open(&cx), "on the menu: {on_menu}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A link redrawn concealed (SGR 8) has nothing to see or point at: its
+    /// menu closes.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_concealed_link_closes_its_menu(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        let (view, mut cx) = open_web_menu(cx, &dir);
+        program_wrote(
+            &view,
+            &mut cx,
+            b"\x1b[2;1H\x1b[8msee https://e.com/a now\x1b[0m",
+        );
+        in_folder(&view, &mut cx, &dir);
+        assert!(view.read_with(&cx, |view, _| view.link_menu.is_none()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
