@@ -316,7 +316,9 @@ static FONT: LazyLock<Option<(String, PathBuf)>> = LazyLock::new(|| {
 });
 
 /// `source` with the app's `init` directive. Mermaid only reads a front
-/// matter (a title, a config) that comes first, so it goes after one.
+/// matter (a title, a config) that comes first, so it goes after one. It ends
+/// where a `---` is as far in as the one that opens it: another one may be
+/// part of a value.
 fn with_init(source: &str, init: &str) -> String {
     let directive = format!("%%{{init: {{{init}}}}}%%");
     let lines = source.split_inclusive('\n');
@@ -324,15 +326,17 @@ fn with_init(source: &str, init: &str) -> String {
     let blank = |line: &&str| line.trim().is_empty();
     let start: usize = lines.clone().take_while(blank).map(str::len).sum();
     let mut end = start;
-    let mut open = false;
+    let mut opening = None;
     for line in lines.skip_while(blank) {
         end += line.len();
-        match (open, line.trim() == "---") {
-            (false, false) => break,
-            (true, true) => {
+        let line = line.trim_end();
+        match opening {
+            None if line.trim_start() == "---" => opening = Some(line),
+            None => break,
+            Some(opening) if line == opening => {
                 return format!("{}{directive}\n{}", &source[start..end], &source[end..]);
             }
-            _ => open = true,
+            Some(_) => {}
         }
     }
     format!("{directive}\n{source}")
@@ -445,6 +449,16 @@ mod tests {
             with(&format!("\n{front}   {plain}")),
             format!("{front}{init}   {plain}")
         );
+        // A `---` further in is part of a value, not its end.
+        for (indent, line_end) in [("", "\n"), ("", "  \r\n"), ("   ", "\n")] {
+            let front: String = ["---", "title: |", "  ---", "  Checkout", "---"]
+                .map(|line| format!("{indent}{line}{line_end}"))
+                .concat();
+            assert_eq!(
+                with(&format!("{front}{indent}{plain}")),
+                format!("{front}{init}{indent}{plain}")
+            );
+        }
         // One that never closes isn't a front matter.
         let open = "---\ntitle: Buy\n";
         assert_eq!(with(open), format!("{init}{open}"));
