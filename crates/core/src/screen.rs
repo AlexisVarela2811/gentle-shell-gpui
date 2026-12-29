@@ -9,6 +9,8 @@
 //! Input only reaches apps `gentle-screen launch` started (and their child
 //! processes), never an app the user is using: see [`may_drive`].
 
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -96,6 +98,9 @@ pub enum Op {
         #[serde(default)]
         screenshot: bool,
     },
+    /// Do `steps` in order without going back to the agent between them,
+    /// stopping at the first that fails: see [`run_steps`].
+    Plan { window: u64, steps: Vec<Value> },
     /// Stop an app `launch` started.
     Quit { pid: u32 },
 }
@@ -157,6 +162,146 @@ impl Op {
             | Op::Key { screenshot, .. }
             | Op::Scroll { screenshot, .. } => *screenshot,
             _ => false,
+        }
+    }
+}
+
+// ── Plans ───────────────────────────────────────────────────────────────────
+
+/// One step of a plan: an input op, or a wait. Its `window` may be left out
+/// (the plan's, or the one the last `opened` wait found).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    Input(Op),
+    Wait(Wait),
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Wait {
+    pub window: u64,
+    pub until: Until,
+    /// `opened`: part of the new window's title (case-insensitive).
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Seconds before the step fails (5 by default, 60 at most).
+    #[serde(default)]
+    timeout: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Until {
+    /// The window's picture stopped changing.
+    Stable,
+    /// A launched app showed a window that wasn't there when the plan began.
+    Opened,
+    /// The window is no longer on screen.
+    Closed,
+}
+
+impl Wait {
+    pub fn limit(&self) -> Duration {
+        Duration::from_secs_f64(self.timeout.unwrap_or(5.).clamp(0., 60.))
+    }
+}
+
+/// How a plan went.
+#[derive(Debug, PartialEq)]
+pub struct Ran {
+    /// The answer of each step done.
+    pub done: Vec<Value>,
+    /// The window the next step would have used.
+    pub window: u64,
+    /// The step that stopped it: `{step (from 1), kind, message}`.
+    pub failed: Option<Value>,
+}
+
+/// Run a plan on `window`: `act` does each step, answering its result and
+/// the window it found when it waited for one to open; the steps after it
+/// use that window, until a wait sees it closed. The first error (`{"error":
+/// …}`) stops the plan. Every step is read before the first one runs, so a
+/// malformed plan (`Err`) has sent nothing.
+pub fn run_steps(
+    window: u64,
+    steps: &[Value],
+    mut act: impl FnMut(Step) -> Result<(Value, Option<u64>), Value>,
+) -> Result<Ran, String> {
+    if steps.is_empty() {
+        return Err("a plan needs steps".into());
+    }
+    let read = |n: usize, window| {
+        parse_step(&steps[n], window).map_err(|e| format!("step {}: {e}", n + 1))
+    };
+    for n in 0..steps.len() {
+        read(n, window)?;
+    }
+    let mut ran = Ran {
+        done: Vec::new(),
+        window,
+        failed: None,
+    };
+    for n in 0..steps.len() {
+        let step = read(n, ran.window)?;
+        let closes =
+            matches!(&step, Step::Wait(w) if w.until == Until::Closed && w.window == ran.window);
+        match act(step) {
+            Ok((answer, opened)) => {
+                ran.done.push(answer);
+                if closes {
+                    ran.window = window;
+                }
+                ran.window = opened.unwrap_or(ran.window);
+            }
+            Err(answer) => {
+                let mut failed = answer["error"].clone();
+                failed["step"] = json!(n + 1);
+                ran.failed = Some(failed);
+                break;
+            }
+        }
+    }
+    Ok(ran)
+}
+
+fn parse_step(step: &Value, window: u64) -> Result<Step, String> {
+    let mut step = step.as_object().ok_or("a step is an object")?.clone();
+    step.entry("window").or_insert(window.into());
+    if step.get("op").is_some_and(|op| op == "wait") {
+        return serde_json::from_value(step.into())
+            .map(Step::Wait)
+            .map_err(|e| e.to_string());
+    }
+    let op: Op = serde_json::from_value(step.into()).map_err(|e| e.to_string())?;
+    if op.input_window().is_none() {
+        return Err("a step is click, type, key, scroll or wait".into());
+    }
+    if let Op::Key { keys, .. } = &op {
+        parse_keys(keys)?;
+    }
+    Ok(Step::Input(op))
+}
+
+/// Whether what it sees has stayed the same for [`Still::FOR`].
+pub struct Still<T>(Option<(T, Instant)>);
+
+impl<T> Default for Still<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T: PartialEq> Still<T> {
+    /// Longer than the gaps between the frames of an animation, shorter
+    /// than a caret's blink (about 500 ms), which never stops.
+    const FOR: Duration = Duration::from_millis(200);
+
+    pub fn see(&mut self, picture: T, now: Instant) -> bool {
+        match &self.0 {
+            Some((last, since)) if *last == picture => now.duration_since(*since) >= Self::FOR,
+            _ => {
+                self.0 = Some((picture, now));
+                false
+            }
         }
     }
 }
@@ -519,6 +664,12 @@ gentle-screen: launch desktop apps, look at their windows and use them
   gentle-screen scroll <window> <dy> [--at X,Y] [--foreground] [--screenshot]
   gentle-screen quit <pid>
   gentle-screen --json '<op>'
+  gentle-screen --json '{\"op\":\"plan\",\"window\":ID,\"steps\":[…]}'
+
+A plan does its steps in order (click, type, key, scroll, as the ops above,
+or {\"op\":\"wait\",\"until\":\"stable\"|\"opened\"|\"closed\",\"title\",\"timeout\"}),
+stops at the first that fails (\"done\": false, exit 1) and answers one
+picture at the end.
 
 x and y are pixels of that window's screenshot. Input only reaches apps
 `launch` started. On macOS input reaches the app in the background when it
@@ -1206,5 +1357,130 @@ mod tests {
         assert_eq!(pick(&list, Some("calc"), None).map(|w| w.id), Some(2));
         assert_eq!(pick(&list, None, Some(10)).map(|w| w.id), Some(1));
         assert_eq!(pick(&list, Some("finder"), Some(20)), None);
+    }
+
+    fn steps(json: &str) -> Vec<Value> {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn a_plan_reads_from_json() {
+        let json = r#"{"op":"plan","window":7,"steps":[{"op":"key","keys":"enter"}]}"#;
+        let op = parse_args(&["--json".into(), json.into()]).unwrap();
+        assert_eq!(
+            op,
+            Op::Plan {
+                window: 7,
+                steps: steps(r#"[{"op":"key","keys":"enter"}]"#),
+            }
+        );
+        assert!(USAGE.contains(r#""op":"plan""#));
+    }
+
+    #[test]
+    fn a_plan_runs_in_order_and_stops_at_the_first_failure() {
+        let plan = steps(
+            r#"[{"op":"click","x":1,"y":2},{"op":"wait","until":"stable"},{"op":"type","text":"never"}]"#,
+        );
+        let mut acted = Vec::new();
+        let ran = run_steps(7, &plan, |step| {
+            acted.push(step.clone());
+            match step {
+                Step::Input(_) => Ok((json!({ "mode": "background" }), None)),
+                Step::Wait(_) => Err(json!({ "error": { "kind": "timeout", "message": "busy" } })),
+            }
+        })
+        .unwrap();
+        assert_eq!(acted.len(), 2, "nothing runs after the failure");
+        assert_eq!(
+            acted[0],
+            Step::Input(parse_args(&args("click 7 1 2")).unwrap())
+        );
+        assert_eq!(ran.done, [json!({ "mode": "background" })]);
+        assert_eq!(
+            ran.failed,
+            Some(json!({ "step": 2, "kind": "timeout", "message": "busy" }))
+        );
+    }
+
+    #[test]
+    fn a_bad_step_anywhere_refuses_the_plan_before_any_input() {
+        for (bad, why) in [
+            (r#"{"op":"click","x":1}"#, "step 2: missing field `y`"),
+            (
+                r#"{"op":"key","keys":"hyper+a"}"#,
+                "step 2: not a key: hyper+a",
+            ),
+            (
+                r#"{"op":"wait","until":"later"}"#,
+                "step 2: unknown variant `later`",
+            ),
+            (
+                r#"{"op":"quit","pid":3}"#,
+                "step 2: a step is click, type, key, scroll or wait",
+            ),
+            (
+                r#"{"op":"plan","window":7,"steps":[]}"#,
+                "step 2: a step is click, type, key, scroll or wait",
+            ),
+            (r#""enter""#, "step 2: a step is an object"),
+        ] {
+            let plan = steps(&format!(r#"[{{"op":"key","keys":"enter"}},{bad}]"#));
+            let error = run_steps(7, &plan, |_| panic!("a step ran")).unwrap_err();
+            assert!(error.starts_with(why), "{error}");
+        }
+        assert!(run_steps(7, &[], |_| panic!("a step ran")).is_err());
+    }
+
+    #[test]
+    fn steps_follow_the_window_that_opened_until_it_closes() {
+        let plan = steps(
+            r#"[{"op":"key","keys":"a"},{"op":"wait","until":"opened","title":"Save"},{"op":"key","keys":"b"},
+                {"op":"key","keys":"c","window":7},{"op":"wait","until":"closed"},{"op":"key","keys":"d"}]"#,
+        );
+        let mut windows = Vec::new();
+        let ran = run_steps(7, &plan, |step| {
+            windows.push(match &step {
+                Step::Input(op) => op.input_window().unwrap(),
+                Step::Wait(wait) => wait.window,
+            });
+            let opened = matches!(&step, Step::Wait(w) if w.until == Until::Opened).then_some(9);
+            Ok((json!({}), opened))
+        })
+        .unwrap();
+        assert_eq!(windows, [7, 7, 9, 7, 9, 7]);
+        assert_eq!((ran.window, ran.failed), (7, None));
+    }
+
+    #[test]
+    fn a_wait_is_bounded() {
+        let wait = |json: &str| serde_json::from_str::<Wait>(json).unwrap().limit();
+        let secs = std::time::Duration::from_secs;
+        assert_eq!(wait(r#"{"window":1,"until":"stable"}"#), secs(5));
+        assert_eq!(
+            wait(r#"{"window":1,"until":"closed","timeout":12}"#),
+            secs(12)
+        );
+        assert_eq!(
+            wait(r#"{"window":1,"until":"closed","timeout":1e300}"#),
+            secs(60)
+        );
+        assert_eq!(
+            wait(r#"{"window":1,"until":"closed","timeout":-3}"#),
+            secs(0)
+        );
+    }
+
+    #[test]
+    fn a_picture_is_still_once_unchanged_for_long_enough() {
+        let start = std::time::Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        let mut still = Still::default();
+        assert!(!still.see("a", at(0)));
+        assert!(!still.see("a", at(150)));
+        // A change starts the count again.
+        assert!(!still.see("b", at(190)));
+        assert!(!still.see("b", at(380)));
+        assert!(still.see("b", at(390)));
     }
 }

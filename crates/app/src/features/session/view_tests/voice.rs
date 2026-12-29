@@ -8,34 +8,50 @@
 use super::{
     SessionView, composer_text, drawn, press_enter, response, rooted_tab, type_text, widget,
 };
+use crate::features::session::state::desktop::{Desktop, Send};
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 use pi_rpc::desktop_rpc::{DesktopMethod, PROMPT_COMMAND, SCHEMA, WIDGET_KEY};
 use serde_json::{Value, json};
 
-fn status(installed: bool, recording: bool, transcribing: bool) -> Value {
+pub(crate) fn status(installed: bool, recording: bool, transcribing: bool) -> Value {
     json!({
         "installed": installed, "installing": false, "download": null,
         "recording": recording, "transcribing": transcribing, "error": null,
     })
 }
 
-fn event(seq: u64, data: Value) -> pi_rpc::UiRequest {
+/// Gentle Shell takes the request `id`.
+#[cfg(unix)]
+pub(crate) fn accepted(id: &str) -> pi_rpc::UiRequest {
+    answered(id, json!({"ok": true}))
+}
+
+/// Gentle Shell answers the request `id` with `data`.
+#[cfg(unix)]
+pub(crate) fn answered(id: &str, data: Value) -> pi_rpc::UiRequest {
+    response(id, data)
+}
+
+/// Gentle Shell refuses the request `id`.
+#[cfg(unix)]
+pub(crate) fn refused(id: &str, code: &str) -> pi_rpc::UiRequest {
+    widget(json!({
+        "schema": SCHEMA, "kind": "response", "requestId": id, "ok": false,
+        "error": {"code": code, "message": "no"},
+    }))
+}
+
+pub(crate) fn event(seq: u64, data: Value) -> pi_rpc::UiRequest {
     widget(json!({
         "schema": SCHEMA, "kind": "event", "seq": seq, "event": "voice_update", "data": data,
     }))
 }
 
-/// A tab whose channel advertises the voice domain and whose first status
-/// read has landed.
-fn voice_tab(
-    installed: bool,
-    cx: &mut TestAppContext,
-) -> (Entity<SessionView>, &mut VisualTestContext) {
-    let (view, cx) = rooted_tab(cx);
-    view.update(cx, |view, _| {
-        let desktop = &mut view.desktop;
-        let probe = desktop.ready(true).sends.remove(0);
-        let snapshot = desktop
+impl Desktop {
+    /// It offers dictation: the first status it is asked, not answered yet.
+    fn ask_voice(&mut self) -> Send {
+        let probe = self.ready(true).sends.remove(0);
+        let snapshot = self
             .ui(&response(
                 probe.request.request_id(),
                 json!({
@@ -47,17 +63,42 @@ fn voice_tab(
             ))
             .sends
             .remove(0);
-        desktop.ui(&response(
+        self.ui(&response(
             snapshot.request.request_id(),
             json!({"schema": SCHEMA, "sequence": 1, "state": {}}),
         ));
-        let seed = desktop.voice_pump().sends.remove(0);
+        let seed = self.voice_pump().sends.remove(0);
         assert_eq!(seed.request.method().as_str(), "voice_status");
-        desktop.voice_apply(&response(
+        seed
+    }
+}
+
+impl SessionView {
+    /// Its channel offers dictation, and its first status was read.
+    pub(crate) fn offer_voice(&mut self, installed: bool) {
+        let seed = self.desktop.ask_voice();
+        self.desktop.voice_apply(&response(
             seed.request.request_id(),
             status(installed, false, false),
         ));
-    });
+    }
+
+    /// The request of its channel that waits for an answer: id and method.
+    #[cfg(unix)]
+    pub(crate) fn asked_desktop(&mut self) -> Option<(String, &'static str)> {
+        let (id, method) = self.desktop.session().pending()?;
+        Some((id.to_string(), method.as_str()))
+    }
+}
+
+/// A tab whose channel advertises the voice domain and whose first status
+/// read has landed.
+fn voice_tab(
+    installed: bool,
+    cx: &mut TestAppContext,
+) -> (Entity<SessionView>, &mut VisualTestContext) {
+    let (view, cx) = rooted_tab(cx);
+    view.update(cx, |view, _| view.offer_voice(installed));
     (view, cx)
 }
 
@@ -137,13 +178,13 @@ fn stop(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
     answer(view, cx, &id, json!({"ok": true}));
 }
 
-fn partial_event(seq: u64, text: &str) -> pi_rpc::UiRequest {
+pub(crate) fn partial_event(seq: u64, text: &str) -> pi_rpc::UiRequest {
     let mut speaking = status(true, true, false);
     speaking["partial"] = json!(text);
     event(seq, speaking)
 }
 
-fn final_event(seq: u64, text: &str) -> pi_rpc::UiRequest {
+pub(crate) fn final_event(seq: u64, text: &str) -> pi_rpc::UiRequest {
     let mut idle = status(true, false, false);
     idle["transcript"] = json!({"text": text, "truncated": false});
     event(seq, idle)
@@ -377,28 +418,36 @@ fn a_peer_without_voice_or_before_the_seed_shows_no_mic(cx: &mut TestAppContext)
     // The domain offered, but the first status not answered yet.
     let (view, cx) = rooted_tab(cx);
     view.update(cx, |view, _| {
-        let desktop = &mut view.desktop;
-        let probe = desktop.ready(true).sends.remove(0);
-        let snapshot = desktop
-            .ui(&response(
-                probe.request.request_id(),
-                json!({
-                    "schema": SCHEMA, "command": PROMPT_COMMAND, "widget": WIDGET_KEY,
-                    "methods": ["capabilities", "get_snapshot", "voice_status",
-                                "voice_install", "voice_start", "voice_stop", "voice_cancel"],
-                    "events": ["voice_update"],
-                }),
-            ))
-            .sends
-            .remove(0);
-        desktop.ui(&response(
-            snapshot.request.request_id(),
-            json!({"schema": SCHEMA, "sequence": 1, "state": {}}),
-        ));
-        assert!(!desktop.voice().available(), "no mic before the seed");
-        let seed = desktop.voice_pump().sends.remove(0);
-        assert_eq!(seed.request.method().as_str(), "voice_status");
+        view.desktop.ask_voice();
+        assert!(!view.desktop.voice().available(), "no mic before the seed");
     });
+}
+
+/// The first status that comes after its deadline still brings the button,
+/// also while the channel waits for something else.
+#[gpui::test]
+fn a_late_first_status_shows_the_button(cx: &mut TestAppContext) {
+    for busy in [false, true] {
+        let (view, cx) = rooted_tab(cx);
+        let id = view.update(cx, |view, cx| {
+            let seed = view.desktop.ask_voice();
+            let applied = view.desktop.voice_expire(seed.generation);
+            view.apply_voice(applied, cx);
+            view.sync_voice(cx);
+            assert!(view.desktop.session().pending().is_none(), "asked again");
+            seed.request.request_id().to_string()
+        });
+        assert!(!drawn(cx, "voice-button"));
+        if busy {
+            occupy(&view, cx);
+        }
+        answer(&view, cx, &id, status(true, false, false));
+        assert!(drawn(cx, "voice-button"), "{busy}");
+        view.update(cx, |view, _| {
+            let waits = view.desktop.session().pending().map(|(_, method)| method);
+            assert_eq!(waits, busy.then_some(DesktopMethod::GetSnapshot));
+        });
+    }
 }
 
 #[gpui::test]

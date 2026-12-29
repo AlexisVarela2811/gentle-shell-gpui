@@ -306,6 +306,8 @@ impl Intercom {
         let _closing = self.closing.lock().unwrap();
         let daemon = std::mem::take(&mut self.inner.lock().unwrap().daemon);
         if let Daemon::Ours { stop, stopped, .. } = daemon {
+            // Every session's reach ends with it.
+            self.inner.lock().unwrap().ends += 1;
             stop.store(true, Ordering::SeqCst);
             if stopped.recv_timeout(STOP_GRACE * 2).is_ok() {
                 self.inner.lock().unwrap().process = None;
@@ -665,6 +667,11 @@ fn undo(server: &Arc<Server>, address: IpAddr) -> Result<(), Failed> {
                 .unwrap()
                 .machines
                 .retain(|machine| machine.address != address);
+        }
+        if forgotten.is_err() {
+            // It may still have access: cut off now, not once the sessions are
+            // off.
+            close_unneeded(server);
         }
         rest(server);
         changed(server);
@@ -1336,12 +1343,23 @@ fn reach(server: &Arc<Server>) -> bool {
                         turn_off(server, session, had).map(|()| None)
                     }
                 };
-                (session, scope.spawn(ask))
+                // `scope.spawn` would panic without a thread for it, and end
+                // the settling for good.
+                (
+                    session,
+                    std::thread::Builder::new().spawn_scoped(scope, ask),
+                )
             })
             .collect();
         asked
             .into_iter()
-            .map(|(session, asked)| (session, asked.join().unwrap_or(Err("panicked".into()))))
+            .map(|(session, asked)| {
+                let answer = match asked {
+                    Ok(asked) => asked.join().unwrap_or(Err("panicked".into())),
+                    Err(error) => Err(error.to_string()),
+                };
+                (session, answer)
+            })
             .collect()
     });
     let (mut settled, mut gone) = (true, false);

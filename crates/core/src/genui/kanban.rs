@@ -397,6 +397,34 @@ impl Editable for Board {
         changes
     }
 
+    /// Each card added, removed, edited or moved to another column is one,
+    /// and so is a column whose cards only changed order.
+    fn count(old: &Self, new: &Self) -> usize {
+        if Self::diff(old, new).is_empty() {
+            return 0;
+        }
+        let gone = old.cards.iter().filter(|c| new.card(&c.id).is_none());
+        // By what `diff` compares: the agent sets the other fields.
+        let touched = new.cards.iter().filter(|card| {
+            old.card(&card.id).is_none_or(|was| {
+                was.column != card.column
+                    || was.title != card.title
+                    || was.description != card.description
+                    || was.tags != card.tags
+                    || was.assignee != card.assignee
+            })
+        });
+        let reordered = new.columns.iter().filter(|column| {
+            let stayed = |board: &Self, other: &Self| -> Vec<String> {
+                let mut ids = board.ids(&column.id);
+                ids.retain(|id| other.card(id).is_some_and(|c| c.column == column.id));
+                ids
+            };
+            stayed(old, new) != stayed(new, old)
+        });
+        gone.count() + touched.count() + reordered.count()
+    }
+
     fn apply(&mut self, change: &Change) -> Result<(), String> {
         let unknown = |id: &str| format!("unknown card \"{id}\"");
         match change {
@@ -874,5 +902,61 @@ mod tests {
             "asked the agent to dispatch a subagent for “Tests” (In progress)"
         );
         assert!(Board::dispatches(&working, &working).is_empty());
+    }
+
+    /// The bar counts what the user did, not the columns it touched.
+    #[test]
+    fn pending_counts_each_card() {
+        let card = |id: &str, column: &str| json!({"id": id, "title": id, "column": column});
+        let cards = ["a", "b", "c", "d", "e"].map(|id| card(id, "todo"));
+        let columns = ["todo", "doing", "done"];
+        let board = Board::parse(&json!({"columns": columns, "cards": cards})).unwrap();
+        let column = |b: &Board, i: usize| b.columns[i].id.clone();
+        let (todo, doing, done) = (column(&board, 0), column(&board, 1), column(&board, 2));
+        let mut edits = Edits::new(board);
+        let mut order = |column: &str, cards: &[&str]| {
+            let change = Change::Order {
+                column: column.to_string(),
+                cards: cards.iter().map(ToString::to_string).collect(),
+            };
+            edits.edit(&change).unwrap();
+            edits.pending()
+        };
+        assert_eq!(order(&doing, &["a"]), 1);
+        assert_eq!(order(&doing, &["b", "a"]), 2);
+        assert_eq!(order(&done, &["c"]), 3);
+        // The same card again, and home: one change, then none.
+        assert_eq!(order(&done, &["c", "a"]), 3);
+        assert_eq!(order(&todo, &["a", "d", "e"]), 2);
+        // Another order in a column is one change.
+        assert_eq!(order(&todo, &["d", "a", "e"]), 3);
+
+        // Edited and moved is one card; added and removed ones count.
+        let patch = CardPatch {
+            title: Some("B".into()),
+            ..CardPatch::default()
+        };
+        let update = Change::UpdateCard {
+            card: "b".into(),
+            patch,
+        };
+        edits.edit(&update).unwrap();
+        assert_eq!(edits.pending(), 3);
+        edits
+            .edit(&Change::RemoveCard { card: "c".into() })
+            .unwrap();
+        assert_eq!(edits.pending(), 3);
+        // A field only the agent sets is no change of the user's.
+        let (mut old, mut new) = (edits.base().clone(), edits.working().clone());
+        old.cards[0].agent_id = Some("sub-1".into());
+        new.cards.retain(|c| c.id != "e");
+        old.cards.retain(|c| c.id != "e");
+        let counted = Board::count(&old, &new);
+        new.cards
+            .iter_mut()
+            .for_each(|c| c.agent_id = Some("sub-2".into()));
+        assert_eq!(Board::count(&old, &new), counted);
+        // What goes to the agent is the same list as ever.
+        assert_eq!(edits.changes().len(), 4);
     }
 }

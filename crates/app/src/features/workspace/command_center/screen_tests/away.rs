@@ -57,10 +57,8 @@ fn a_machine_out_of_reach_keeps_its_sessions(cx: &mut TestAppContext) {
     home.says("3 idle · 2 not reachable");
     home.quiet_about("not opened yet");
     home.quiet_about("aren't open");
-    home.click("command-center-fold-box");
-    home.redraw();
     home.says("asks, not reachable, ");
-    home.click("command-center-pill-3");
+    home.click("command-center-card-3");
     home.types("for far away");
     home.keys("enter");
     home.redraw();
@@ -167,11 +165,21 @@ impl Home {
         instance: Option<&str>,
         sessions: &[SessionInfo],
     ) -> Connection {
+        let mut hello = plain::hello();
+        hello["instance"] = json!(instance);
+        self.answers_as(machine, hello, sessions)
+    }
+
+    /// The same, its `hello` saying what else it does.
+    pub(super) fn answers_as(
+        &mut self,
+        machine: &str,
+        mut hello: Value,
+        sessions: &[SessionInfo],
+    ) -> Connection {
         let (app, server) = std::os::unix::net::UnixStream::pair().unwrap();
         let app = Connection::plain(Stream::Unix(app), "server".into()).unwrap();
         let server = Connection::plain(Stream::Unix(server), "app".into()).unwrap();
-        let mut hello = plain::hello();
-        hello["instance"] = json!(instance);
         hello["answerListed"] = json!(true);
         self.cx
             .update(|_, cx| remote::reconnect(machine, Some(app), &hello, cx));

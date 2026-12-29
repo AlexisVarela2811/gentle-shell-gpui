@@ -1,7 +1,7 @@
 //! What the sessions, their subagents and the user tell each other, over the
-//! map: a light goes with each message, by the line that joins both ends;
-//! arrows stay between the sessions that wrote to each other; and the last
-//! message is written under it all.
+//! map: a light goes with each message, by the way that joins both ends, and
+//! nothing stays; the chosen session has a curve to each one it wrote to or
+//! heard from; and the last message is written under it all.
 //!
 //! Which ones are messages, their turns and the ways they take are
 //! `gentle_core::command_center`'s. A frame is asked for only while a light
@@ -11,23 +11,29 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use gentle_core::command_center::{
-    At, End, LETTER_MOST, Letter, Light, Message, Party, Place, Said, Spot, Tie, in_sight, length,
-    one_line, stretch, two_lines, way_between, way_from_you, way_to_subagent, words_of,
+    At, End, LETTER_MOST, Letter, Light, Message, Party, Place, Said, Site, Spot, arc_between,
+    curve_between, curve_to_box, in_sight, length, one_line, stretch, way_from_you,
+    way_to_subagent,
 };
+use gentle_core::intercom::plain_machine;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::map::{placed, unit};
 use super::{CommandCenter, Recipient};
+use crate::features::remote;
 use crate::features::session::SessionView;
 use crate::features::workspace::SessionKey;
 use crate::shared::{language, ui};
 
-/// The light's head and what it leaves behind: how long, how wide and how
-/// strong each part is, px at 100 %.
-const HEAD: f32 = 7.;
-const TRAIL: [(f32, f32, f32); 3] = [(70., 2., 0.25), (40., 3., 0.5), (16., 4., 0.85)];
+/// The light's head, px at 100 %, and what it leaves behind: how much of the
+/// way, in how many parts, and how wide and strong the one by the head is. The
+/// ones before are less and less.
+const HEAD: f32 = 8.;
+const TRAIL: f32 = 0.45;
+const PARTS: usize = 14;
+const TAPER: (f32, f32) = (3.5, 0.85);
 
 /// The size of what a message says by who gets it, and how far over them, px
 /// at 100 %: over the first row it fits in the box's head.
@@ -42,17 +48,13 @@ const LATEST: f32 = 24.;
 const LATEST_OVER: f32 = 16.;
 const RISES: f32 = 6.;
 
-/// The size of what an arrow says, in the room between two columns.
-const LABEL: (f32, f32) = (52., 26.);
-const LABEL_LETTERS: usize = 9;
-
-/// An arrow's dashes and the room between them, and its head.
-const DASH: (f32, f32) = (6., 5.);
+/// How wide and how strong a curve is.
+const CURVE: (f32, f32) = (2., 0.9);
+/// A curve's head, and the room around its middle that says its message.
 const ARROW: f32 = 8.;
+const SAYS: f32 = 24.;
 
 type Told = Message<SessionKey>;
-/// An arrow and its way.
-type Arrow<'a> = (&'a Tie<SessionKey>, Vec<At>);
 
 /// Where the map is while its lights are drawn.
 pub(super) struct Sight {
@@ -79,14 +81,17 @@ fn color(said: Said) -> Hsla {
 /// Paints `way` as wide as `wide`; px at 100 % from `origin`.
 fn paint(way: &[At], wide: f32, color: Hsla, origin: Point<Pixels>, window: &mut Window) {
     let unit = unit(window);
-    for ends in way.windows(2) {
-        let (one, other) = (ends[0], ends[1]);
-        let from = point(one.0.min(other.0), one.1.min(other.1));
-        let long = size((one.0 - other.0).abs(), (one.1 - other.1).abs());
-        let at = point(from.x - wide / 2., from.y - wide / 2.).map(|at| at * unit);
-        let size = long.map(|side| (side + wide) * unit);
-        window
-            .paint_quad(fill(Bounds::new(origin + at, size), color).corner_radii(unit * wide / 2.));
+    let mut points = way
+        .iter()
+        .map(|(x, y)| origin + point(unit * *x, unit * *y));
+    let (Some(first), true) = (points.next(), way.len() > 1) else {
+        return;
+    };
+    let mut line = PathBuilder::stroke(unit * wide);
+    line.move_to(first);
+    points.for_each(|at| line.line_to(at));
+    if let Ok(line) = line.build() {
+        window.paint_path(line, color);
     }
 }
 
@@ -150,11 +155,14 @@ impl CommandCenter {
                 }
             }
             End::Linked { machine, session } => {
+                let there = remote::Machine::linked_as(machine, cx);
+                let there = there.filter(|id| self.other_box(key, id).is_some());
+                let machine = plain_machine(machine);
                 let name = match session {
                     Some(session) => format!("{session} · {machine}"),
                     None => language::text(cx, "command_center.agent_on").replace("{}", machine),
                 };
-                (Party::Away, name)
+                (there.map_or(Party::Away, Party::Machine), name)
             }
         };
         let linked = [&letter.from, &letter.to];
@@ -173,6 +181,36 @@ impl CommandCenter {
         let (seen, now) = (self.shows, self.now(cx));
         self.traffic.tell_end(message, letter.id.clone(), seen, now);
         cx.notify();
+    }
+
+    /// The session `key` runs an `ssh` to `destination` now. Only one to
+    /// another machine of the map is told.
+    pub fn ran_ssh(&mut self, key: &SessionKey, destination: &str, cx: &mut Context<Self>) {
+        let Some(entry) = self.entry(key) else {
+            return;
+        };
+        let here = entry.machine.is_none();
+        let machine = remote::Machine::reached_by_ssh(destination, here, cx);
+        let Some(machine) = machine.and_then(|id| self.other_box(key, &id)) else {
+            return;
+        };
+        let message = Message {
+            from: Party::Session(key.clone()),
+            to: Party::Machine(machine.id.clone()),
+            names: (entry.title.clone(), machine.name.clone()),
+            said: Said::Message,
+            text: one_line(&format!("ssh {destination}"), LETTER_MOST),
+        };
+        self.tell(message, None, cx);
+    }
+
+    /// The machine `id` when the map has a box for it, and it isn't the one
+    /// where the session `key` is.
+    fn other_box(&self, key: &SessionKey, id: &str) -> Option<&Site> {
+        let own = self.entry(key)?.machine.as_ref();
+        let mut machines = self.sessions.iter().filter_map(|on| on.machine.as_ref());
+        let found = machines.find(|machine| machine.id == id)?;
+        own.is_none_or(|own| own.id != id).then_some(found)
     }
 
     /// The user's `text` reached the session `key`.
@@ -224,7 +262,7 @@ impl CommandCenter {
                     let subagent = subagents.find(|subagent| subagent.id == *id);
                     subagent.map(|subagent| subagent.name)
                 }),
-                Party::You | Party::Away => None,
+                Party::You | Party::Machine(_) | Party::Away => None,
             };
             now.unwrap_or_else(|| then.clone())
         };
@@ -241,12 +279,17 @@ impl CommandCenter {
             .replacen("{text}", &told.text, 1)
     }
 
-    /// The sessions of the map that wrote to each other.
+    /// The sessions of the map that wrote to each other, or to a machine.
     pub(super) fn tied(&self) -> Vec<SessionKey> {
         let between = self.traffic.between.iter().map(|tie| &tie.message);
-        let ends = between.filter_map(|told| Some([session(&told.from)?, session(&told.to)?]));
-        let here = ends.filter(|ends| ends.iter().all(|key| self.entry(key).is_some()));
-        here.flatten().cloned().collect()
+        let ends = between.map(|told| [&told.from, &told.to]);
+        let here = ends.filter(|ends| {
+            ends.iter().all(|party| match party {
+                Party::Session(key) => self.entry(key).is_some(),
+                party => matches!(party, Party::Machine(_)),
+            })
+        });
+        here.flatten().filter_map(session).cloned().collect()
     }
 
     /// What each session's card says of who it wrote to, or who wrote to it,
@@ -254,7 +297,7 @@ impl CommandCenter {
     pub(super) fn told_in_words(
         &self,
         across: usize,
-        on_map: impl Fn(&SessionKey) -> bool,
+        on_map: impl Fn(&Party<SessionKey>) -> bool,
         cx: &App,
     ) -> HashMap<SessionKey, String> {
         let mut words = HashMap::new();
@@ -264,7 +307,7 @@ impl CommandCenter {
                 (&told.from, &told.to, "→", gets),
                 (&told.to, &told.from, "←", writes),
             ] {
-                let arrow = across > 1 && session(other).is_some_and(&on_map);
+                let arrow = across > 1 && on_map(other);
                 if let Some(key) = session(me).filter(|_| !arrow) {
                     words.insert(key.clone(), format!("{way} {name}: {}", told.text));
                 }
@@ -273,49 +316,47 @@ impl CommandCenter {
         words
     }
 
-    /// The arrows of the map and the way of each, the first ones joined first:
-    /// writing again moves none.
-    fn arrows(&self, sight: &Sight) -> Vec<Arrow<'_>> {
-        let mut ways: Vec<Vec<At>> = Vec::new();
-        let mut arrows = Vec::new();
-        for tie in self.traffic.ties().into_iter().filter(|_| sight.across > 1) {
-            if let Some(way) = self.way_between(&tie.message, sight, &ways) {
-                ways.push(way.clone());
-                arrows.push((tie, way));
-            }
-        }
-        arrows
+    /// Where the card of the session `key` is, under the map's `lead`.
+    fn card_of(&self, key: &SessionKey) -> Option<Place> {
+        let row = self.map.row(&Spot::Session(key.clone()))?;
+        let place = row.place;
+        row.card.then_some(Place {
+            top: place.top + self.map.lead,
+            ..place
+        })
     }
 
-    fn way_between(&self, told: &Told, sight: &Sight, others: &[Vec<At>]) -> Option<Vec<At>> {
-        let card = |party| {
-            let row = self.map.row(&Spot::Session(session(party)?.clone()))?;
-            let place = row.place;
-            row.card.then_some(Place {
-                top: place.top + self.map.lead,
-                ..place
-            })
-        };
-        let (from, to) = (card(&told.from)?, card(&told.to)?);
-        let within = |at: &Place| sight.boxes.iter().position(|within| holds(within, at));
-        let apart = within(&from) != within(&to);
-        Some(way_between(from, to, apart, sight.width, others))
+    /// The curve that joins both ends of `told`.
+    fn way_between(&self, told: &Told, sight: &Sight) -> Option<Vec<At>> {
+        let card = |key| self.card_of(key);
+        let to_box = |key, id| Some(curve_to_box(card(key)?, self.map.box_of(id)?, sight.width));
+        match (&told.from, &told.to) {
+            (Party::Session(from), Party::Session(to)) => {
+                Some(curve_between(card(from)?, card(to)?, sight.width))
+            }
+            (Party::Session(key), Party::Machine(id)) => to_box(key, id),
+            (Party::Machine(id), Party::Session(key)) => {
+                let mut way = to_box(key, id)?;
+                way.reverse();
+                Some(way)
+            }
+            _ => None,
+        }
     }
 
     /// The way of a message on the map, when both ends are there.
-    fn way(&self, told: &Told, sight: &Sight, arrows: &[Arrow], cx: &App) -> Vec<At> {
+    fn way(&self, told: &Told, sight: &Sight, cx: &App) -> Vec<At> {
         let way = match (&told.from, &told.to) {
             (Party::You, to @ Party::Session(_)) => self.stands(to, cx).and_then(|to| {
                 let within = sight.boxes.iter().find(|within| holds(within, &to))?;
                 Some(way_from_you(*within, to))
             }),
-            (Party::Session(_), Party::Session(_)) => {
-                let arrow = arrows.iter().find(|(tie, _)| tie.message.along(told));
-                match arrow {
-                    Some((tie, way)) if tie.message.from == told.from => Some(way.clone()),
-                    Some((_, way)) => Some(way.iter().rev().copied().collect()),
-                    None => self.way_between(told, sight, &[]),
-                }
+            (Party::Session(from), Party::Session(to)) => {
+                let ends = self.card_of(from).zip(self.card_of(to));
+                ends.map(|(from, to)| arc_between(from, to, sight.width))
+            }
+            (Party::Session(_), Party::Machine(_)) | (Party::Machine(_), Party::Session(_)) => {
+                self.way_between(told, sight)
             }
             (Party::Session(_), to @ Party::Subagent(..)) => self.way_to(to, cx),
             (from @ Party::Subagent(..), Party::Session(_)) => {
@@ -358,6 +399,7 @@ impl CommandCenter {
                 let line = self.line_of(key, id, cx)?;
                 (Spot::Session(key.clone()), Some(line))
             }
+            Party::Machine(id) => return self.map.box_of(id),
             Party::You | Party::Away => return None,
         };
         let mut place = self.map.place_of(&at)?;
@@ -365,7 +407,7 @@ impl CommandCenter {
         Some(place)
     }
 
-    /// The arrows and the lights, over the map.
+    /// The lights, over the map.
     pub(super) fn render_traffic(
         &mut self,
         sight: &Sight,
@@ -374,7 +416,7 @@ impl CommandCenter {
     ) -> Vec<AnyElement> {
         let (now, calm) = (sight.now, sight.calm);
         let mut traffic = std::mem::take(&mut self.traffic);
-        traffic.step(now, |told| !self.way(told, sight, &[], cx).is_empty());
+        traffic.step(now, |told| !self.way(told, sight, cx).is_empty());
         self.traffic = traffic;
         self.lighting = None;
         if self.traffic.moves(now) && !calm {
@@ -386,55 +428,68 @@ impl CommandCenter {
                 let _ = this.update(cx, |_, cx| cx.notify());
             }));
         }
-        let arrows = self.arrows(sight);
-        let mut drawn = self.render_arrows(&arrows, sight, cx);
+        let mut drawn = Vec::new();
         for (ix, light) in self.traffic.lights().iter().enumerate() {
-            let way = self.way(&light.message, sight, &arrows, cx);
+            let way = self.way(&light.message, sight, cx);
             drawn.extend(self.render_light(ix, light, &way, sight, cx));
         }
         drawn
     }
 
-    /// The arrows as they come in and, under them, the ones that go.
-    fn render_arrows(&self, arrows: &[Arrow], sight: &Sight, cx: &App) -> Vec<AnyElement> {
+    /// The curves between the `chosen` session and the ones it wrote to or heard
+    /// from, or the box of their machine, as they come in, and the ones that
+    /// go: under the cards. With none chosen the map has none.
+    pub(super) fn render_curves(
+        &self,
+        chosen: Option<&SessionKey>,
+        sight: &Sight,
+        cx: &App,
+    ) -> Vec<AnyElement> {
         let (now, calm) = (sight.now, sight.calm);
         let mut drawn = Vec::new();
-        let gone = self.traffic.gone.iter();
-        for tie in gone.filter(|_| !calm && sight.across > 1) {
+        let Some(chosen) = chosen.filter(|_| sight.across > 1) else {
+            return drawn;
+        };
+        let gone = self.traffic.gone.iter().filter(|_| !calm);
+        let gone = gone.map(|tie| (tie, 1. - tie.passed(now), true));
+        let stay = self.traffic.ties().into_iter().map(|tie| {
+            let came = if calm { 1. } else { tie.passed(now) };
+            (tie, ease_out_quint()(came), false)
+        });
+        let mut ix = 0_usize;
+        for (tie, strong, goes) in gone.chain(stay) {
             let told = &tie.message;
-            // Where it was: the one that takes its place isn't beside it.
-            let others = arrows.iter().filter(|(tie, _)| !tie.message.along(told));
-            let mut ways: Vec<_> = others.map(|(_, way)| way.clone()).collect();
-            let Some(way) = self.way_between(told, sight, &ways) else {
+            let its = [&told.from, &told.to].map(session).contains(&Some(chosen));
+            let Some(way) = self.way_between(told, sight).filter(|_| its) else {
                 continue;
             };
-            let color = color(told.said).opacity(1. - tie.passed(now));
-            drawn.extend(render_arrow(&way, color));
-            ways.push(way);
-            let label = words_of(&ways, ways.len() - 1, LABEL, &[]);
-            drawn.extend(label.map(|label| {
-                arrow_words(told, label, ways.last(), color)
-                    .debug_selector(|| "command-center-arrow-gone".into())
-                    .into_any_element()
-            }));
-        }
-        let mut labels: Vec<Place> = Vec::new();
-        let ways: Vec<Vec<At>> = arrows.iter().map(|(_, way)| way.clone()).collect();
-        for (at, (tie, way)) in arrows.iter().enumerate() {
-            let told = &tie.message;
-            let came = if calm { 1. } else { tie.passed(now) };
-            let color = color(told.said).opacity(ease_out_quint()(came));
-            drawn.extend(render_arrow(way, color));
-            if let Some(label) = words_of(&ways, at, LABEL, &labels) {
-                labels.push(label);
-                let ix = labels.len() - 1;
-                let label = arrow_words(told, label, Some(way), color)
-                    .id(("command-center-arrow", ix))
-                    .debug_selector(move || format!("command-center-arrow-{ix}"))
-                    .role(Role::Label)
-                    .aria_label(self.says(told, cx));
-                drawn.push(label.into_any_element());
+            let (x, y) = way[way.len() / 2];
+            let middle = Place {
+                left: x - SAYS / 2.,
+                top: y - SAYS / 2.,
+                width: SAYS,
+                height: SAYS,
+            };
+            drawn.push(render_curve(
+                way,
+                CURVE.0,
+                color(told.said).opacity(CURVE.1 * strong),
+            ));
+            let middle = placed(div(), middle);
+            if goes {
+                let gone = middle.debug_selector(|| "command-center-arrow-gone".into());
+                drawn.push(gone.into_any_element());
+                continue;
             }
+            let says = self.says(told, cx);
+            let says = middle
+                .id(("command-center-arrow", ix))
+                .debug_selector(move || format!("command-center-arrow-{ix}"))
+                .role(Role::Label)
+                .aria_label(says.clone())
+                .tooltip(move |window, cx| ui::tooltip(says.clone()).build(window, cx));
+            drawn.push(says.into_any_element());
+            ix += 1;
         }
         drawn
     }
@@ -455,20 +510,27 @@ impl CommandCenter {
         let travelled = light.travelled(now);
         let way = in_sight(way, sight.top, sight.bottom);
         let whole = length(&way);
-        let goes = travelled < 1. && whole > 0.;
-        if goes {
-            let head = ease_in_out(travelled) * whole;
-            let at = stretch(&way, 0., head / whole).last().copied();
-            let line = if calm { (2.5, 0.9) } else { (1.5, 0.35) };
+        // Once it is there, what it left behind goes in after it.
+        let left = light.shine(now).filter(|_| travelled >= 1.);
+        if calm && travelled < 1. && whole > 0. {
             drawn.push(painted(move |origin, window| {
-                paint(&way, line.0, color.opacity(line.1), origin, window);
-                for (long, wide, strong) in TRAIL.into_iter().filter(|_| !calm) {
-                    let from = (head - long).max(0.);
-                    let part = stretch(&way, from / whole, head / whole);
-                    paint(&part, wide, color.opacity(strong), origin, window);
+                paint(&way, 2.5, color.opacity(0.9), origin, window);
+            }));
+        } else if !calm && whole > 0. && (travelled < 1. || left.is_some()) {
+            let head = ease_in_out(travelled);
+            let long = TRAIL * left.unwrap_or(1.);
+            let at = stretch(&way, 0., head).last().copied();
+            drawn.push(painted(move |origin, window| {
+                for part in 0..PARTS {
+                    let on =
+                        |part: usize| (head - long * (1. - part as f32 / PARTS as f32)).max(0.);
+                    let strong = (part + 1) as f32 / PARTS as f32;
+                    let piece = stretch(&way, on(part), on(part + 1));
+                    let color = color.opacity(TAPER.1 * strong * strong * left.unwrap_or(1.));
+                    paint(&piece, TAPER.0 * strong, color, origin, window);
                 }
             }));
-            if let Some((x, y)) = at.filter(|_| !calm) {
+            if let Some((x, y)) = at.filter(|_| travelled < 1.) {
                 let head = Place {
                     left: x - HEAD / 2.,
                     top: y - HEAD / 2.,
@@ -479,7 +541,7 @@ impl CommandCenter {
                     .debug_selector(move || format!("command-center-light-{ix}"))
                     .rounded_full()
                     .bg(color)
-                    .shadow(vec![shine(color, 10., 2., false)]);
+                    .shadow(vec![shine(color, 16., 3., false)]);
                 drawn.push(head.into_any_element());
             }
         }
@@ -508,7 +570,8 @@ impl CommandCenter {
         let middle = at.left + at.width / 2. - wide / 2.;
         let note = Place {
             left: middle.min(sight.width - wide).max(0.),
-            top: over.unwrap_or(at.top + at.height + NOTE_OVER),
+            // A box may go on past the end.
+            top: over.unwrap_or((at.top + at.height + NOTE_OVER).min(sight.bottom - NOTE.1)),
             width: wide,
             height: NOTE.1,
         };
@@ -585,7 +648,7 @@ impl CommandCenter {
             let (key, id) = match party {
                 Party::Session(key) => (key, None),
                 Party::Subagent(key, id) => (key, Some(id)),
-                Party::You | Party::Away => return None,
+                Party::You | Party::Machine(_) | Party::Away => return None,
             };
             self.entry(key)?;
             let mut agents = self.agent(key).map(|agent| agent.read(cx).subagents());
@@ -672,54 +735,30 @@ impl CommandCenter {
     }
 }
 
-/// The dashes and the head of the arrow that goes by `way`.
-fn render_arrow(way: &[At], color: Hsla) -> Option<AnyElement> {
-    let (&end, &before) = (way.last()?, way.iter().rev().nth(1)?);
-    // It enters by a side of the card, from the room between columns.
-    let sign = if end.0 > before.0 { 1. } else { -1. };
-    let whole = length(way);
-    let way = way.to_vec();
-    Some(painted(move |origin, window| {
-        let mut at = 0.;
-        while at < whole - ARROW {
-            let to = (at + DASH.0).min(whole - ARROW);
-            let dash = stretch(&way, at / whole, to / whole);
-            paint(&dash, 2., color, origin, window);
-            at += DASH.0 + DASH.1;
-        }
+/// The curve that goes by `way` and its head, on the side of who got it.
+fn render_curve(way: Vec<At>, wide: f32, color: Hsla) -> AnyElement {
+    painted(move |origin, window| {
+        let whole = length(&way);
+        let line = stretch(&way, 0., 1. - ARROW / whole);
+        paint(&line, wide, color, origin, window);
+        let (Some(&end), Some(&neck)) = (way.last(), line.last()) else {
+            return;
+        };
         let unit = unit(window);
-        let corner =
-            |x: f32, y: f32| origin + point(end.0 - sign * x, end.1 + y).map(|at| at * unit);
-        let ends = [(0., 0.), (ARROW, -ARROW / 2.), (ARROW, ARROW / 2.)];
+        let (x, y) = ((end.0 - neck.0) / ARROW, (end.1 - neck.1) / ARROW);
+        let side = ARROW / 2.;
+        let ends = [
+            end,
+            (neck.0 - y * side, neck.1 + x * side),
+            (neck.0 + y * side, neck.1 - x * side),
+        ];
+        let ends = ends.map(|(x, y)| origin + point(unit * x, unit * y));
         let mut head = PathBuilder::fill();
-        head.add_polygon(&ends.map(|(x, y)| corner(x, y)), true);
+        head.add_polygon(&ends, true);
         if let Ok(head) = head.build() {
             window.paint_path(head, color);
         }
-    }))
-}
-
-/// The start of what an arrow says, at `label`: next to its end, over it or
-/// under it.
-fn arrow_words(told: &Told, label: Place, way: Option<&Vec<At>>, color: Hsla) -> Div {
-    let end = way.and_then(|way| way.last());
-    let over = end.is_some_and(|end| label.top < end.1);
-    placed(div(), label)
-        .flex()
-        .flex_col()
-        .when(over, |label| label.justify_end())
-        .overflow_hidden()
-        .text_center()
-        .text_size(rems(10. / 16.))
-        .line_height(rems(13. / 16.))
-        .text_color(color)
-        .children(two_lines(&told.text, LABEL_LETTERS).map(|line| {
-            // One line over the arrow when it is enough.
-            div()
-                .whitespace_nowrap()
-                .when(line.is_empty(), |line| line.hidden())
-                .child(line)
-        }))
+    })
 }
 
 fn holds(within: &Place, at: &Place) -> bool {

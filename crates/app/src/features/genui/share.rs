@@ -303,7 +303,11 @@ pub fn tools<V: EventEmitter<DiagramEvent>>(
                 .debug_selector(|| "genui-pin".into())
                 .ghost()
                 .xsmall()
-                .text_color(if pinned { ui::accent() } else { ui::muted() })
+                .text_color(if pinned {
+                    ui::accent_icon()
+                } else {
+                    ui::muted()
+                })
                 .icon(Icon::new(if pinned {
                     IconName::PinOff
                 } else {

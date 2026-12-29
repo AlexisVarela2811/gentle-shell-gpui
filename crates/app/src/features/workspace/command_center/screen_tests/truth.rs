@@ -206,18 +206,19 @@ fn a_session_whose_agent_died_restarts_from_here(cx: &mut TestAppContext) {
     assert!(at_home(&home.workspace, &mut home.cx));
 }
 
-/// S10: a tab not opened since the launch says so, in its card, in the folded
-/// counts and in its panel, and the list doesn't say that nobody needs the
+/// S10: a tab not opened since the launch says so, in its card, its pill, the
+/// folded counts and its panel, and the list doesn't say that nobody needs the
 /// user.
 #[gpui::test]
 fn a_tab_not_opened_yet_says_so(cx: &mut TestAppContext) {
-    let mut home = Home::with_quiet(cx, 3);
+    let mut home = Home::with_quiet(cx, 15);
     home.quiet_about("No session needs you");
-    home.says("3 sessions aren't open yet");
-    home.says("3 not opened yet");
-    home.click("command-center-fold-here");
+    home.says("15 sessions aren't open yet");
     home.says("Quiet 0, not opened yet");
-    home.click("command-center-pill-2");
+    home.says("Show 6 not opened yet");
+    home.click("command-center-fold-here");
+    home.says("Quiet 14, not opened yet");
+    home.click("command-center-card-2");
     home.says("\"not opened yet\"");
     assert_eq!(home.started.get(), 0);
 }

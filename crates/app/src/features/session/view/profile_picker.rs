@@ -1,20 +1,31 @@
 //! The composer's profile chip: the profile the session uses, and the quick
-//! switch it opens ([`ProfileSwitch`]).
+//! switch it opens ([`ProfileSwitch`]), which the Command center opens too.
+
+use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::{Icon, Selectable, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::features::profiles::ProfileSwitch;
+use crate::features::profiles::{CloseSwitch, ProfileSwitch};
 use crate::features::session::SessionView;
 use crate::features::session::state::desktop::config::RoutedProfile;
 use crate::shared::language;
 use crate::shared::ui;
 
 struct Kept(Entity<ProfileSwitch>);
+
+/// What the button of a session's profile says.
+pub(crate) struct ProfileWords {
+    /// The profile's name, or that there is none.
+    pub(crate) name: String,
+    pub(crate) tip: String,
+    /// Nobody chose it for this session.
+    inherited: bool,
+}
 
 impl SessionView {
     /// The profile this session uses, chosen for it or inherited.
@@ -25,31 +36,18 @@ impl SessionView {
         }
     }
 
-    pub(in crate::features::session) fn open_profile_picker(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_profile_picker(&mut self, cx: &mut Context<Self>) {
         self.live.model_picker = false;
         self.live.effort_picker = false;
         self.usage.context_details_open = false;
         self.usage.session_details_expanded = false;
         self.live.profile_picker = true;
-        self.profile_search.update(cx, |state, cx| {
-            state.set_value("", window, cx);
-            state.focus(window, cx);
-        });
         cx.notify();
     }
 
     /// Close the quick switch; `refocus` gives the keyboard back to the
     /// composer (not when something else already took it).
-    pub(crate) fn close_profile_picker(
-        &mut self,
-        refocus: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn close_profile_picker(&mut self, refocus: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.live.profile_picker {
             return;
         }
@@ -62,13 +60,9 @@ impl SessionView {
     }
 
     /// `None` while Gentle Shell can't tell the session's profile, or there
-    /// are none. A `narrow` pane keeps the icon, and the tooltip the rest.
-    pub(super) fn render_profile_picker(
-        &self,
-        narrow: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
-        let (label, tip, inherited) = match self.desktop.routed_profile()? {
+    /// are none.
+    pub(crate) fn profile_words(&self, cx: &App) -> Option<ProfileWords> {
+        let (name, tip, inherited) = match self.desktop.routed_profile()? {
             RoutedProfile::Chosen(name) => (
                 name.to_string(),
                 language::text(cx, "session.picker.profile.tip").replace("{profile}", name),
@@ -86,6 +80,24 @@ impl SessionView {
                 false,
             ),
         };
+        Some(ProfileWords {
+            name,
+            tip,
+            inherited,
+        })
+    }
+
+    /// A `narrow` pane keeps the icon, and the tooltip the rest.
+    pub(super) fn render_profile_picker(
+        &self,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let ProfileWords {
+            name: label,
+            tip,
+            inherited,
+        } = self.profile_words(cx)?;
         let trigger = Button::new("profile")
             .ghost()
             .xsmall()
@@ -115,34 +127,64 @@ impl SessionView {
                     })
                     .dropdown_caret(true)
             });
-        let (toggle, session) = (cx.entity().downgrade(), cx.entity().downgrade());
-        let search = self.profile_search.clone();
+        let session = cx.entity().downgrade();
+        let (opens, closes) = (session.clone(), session.clone());
+        let open = move |_: &mut Window, cx: &mut App| {
+            let _ = opens.update(cx, |this, cx| this.open_profile_picker(cx));
+        };
+        let close = move |refocus: bool, window: &mut Window, cx: &mut App| {
+            let _ = closes.update(cx, |this, cx| {
+                this.close_profile_picker(refocus, window, cx)
+            });
+        };
+        let shows = self.live.profile_picker;
         Some(
-            Popover::new("profile-picker")
-                .anchor(Anchor::BottomLeft)
-                .trigger(trigger)
-                .open(self.live.profile_picker)
-                .track_focus(&self.profile_search.focus_handle(cx))
-                .on_open_change(move |open, window, cx| {
-                    let _ = toggle.update(cx, |this, cx| match open {
-                        true => this.open_profile_picker(window, cx),
-                        false => this.close_profile_picker(true, window, cx),
-                    });
-                })
-                .w(rems(380. / 16.))
-                .appearance(false)
-                .content(move |_, window, cx| {
-                    // Kept by the window while it draws, not by the tab: it
-                    // holds the tab. In a cell of its own, since the window
-                    // redraws the tab when a keyed state notifies, the switch
-                    // follows the tab, and the two would never settle.
-                    let (session, search) = (session.clone(), search.clone());
-                    let kept = window.use_keyed_state("profile-switch", cx, |window, cx| {
-                        Kept(cx.new(|cx| ProfileSwitch::new(session, search, window, cx)))
-                    });
-                    let switch = kept.read(cx).0.clone();
-                    ui::popover_in("profile-switch-in", div().w_full().child(switch))
-                }),
+            self.profile_popover(session, trigger, shows, open, Rc::new(close), cx)
+                .anchor(Anchor::BottomLeft),
         )
+    }
+
+    /// The quick switch of this session, `session`, under `trigger`, for the
+    /// screen that keeps whether it `shows`, and is told to `open` and to
+    /// `close` it.
+    pub(crate) fn profile_popover(
+        &self,
+        session: WeakEntity<Self>,
+        trigger: impl Selectable + IntoElement + 'static,
+        shows: bool,
+        open: impl Fn(&mut Window, &mut App) + 'static,
+        close: CloseSwitch,
+        cx: &App,
+    ) -> Popover {
+        let search = self.profile_search.clone();
+        let (cleared, closed) = (search.clone(), close.clone());
+        Popover::new("profile-picker")
+            .trigger(trigger)
+            .open(shows)
+            .track_focus(&search.focus_handle(cx))
+            .on_open_change(move |opens, window, cx| {
+                if !opens {
+                    return closed(true, window, cx);
+                }
+                open(window, cx);
+                cleared.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                    state.focus(window, cx);
+                });
+            })
+            .w(rems(380. / 16.))
+            .appearance(false)
+            .content(move |_, window, cx| {
+                // Kept by the window while it draws, not by the screen: it
+                // holds the tab. In a cell of its own, since the window
+                // redraws the screen when a keyed state notifies, the switch
+                // follows the tab, and the two would never settle.
+                let (session, search, close) = (session.clone(), search.clone(), close.clone());
+                let kept = window.use_keyed_state("profile-switch", cx, |window, cx| {
+                    Kept(cx.new(|cx| ProfileSwitch::new(session, search, close, window, cx)))
+                });
+                let switch = kept.read(cx).0.clone();
+                ui::popover_in("profile-switch-in", div().w_full().child(switch))
+            })
     }
 }

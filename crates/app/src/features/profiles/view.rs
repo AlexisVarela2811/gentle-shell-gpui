@@ -261,7 +261,7 @@ impl Render for ProfilesView {
                 .py_8()
                 .text_sm()
                 .text_color(ui::muted())
-                .child(Spinner::new().small().color(ui::accent()))
+                .child(Spinner::new().small().color(ui::accent_icon()))
                 .child(language::text(cx, "profiles.loading"))
                 .into_any_element()
         } else if let Some(error) = &self.error {

@@ -13,11 +13,12 @@ pub(super) const TOLD: &str = "Its agent didn't take your message, which is stil
 /// Writes down what it reads, as [`Home::back`]'s, and answers each message
 /// and `!command`:
 /// the ones that have what `$1.no` says are refused with `$2`, and while
-/// `$1.hold` is there it answers none. One that says "exit" ends it.
+/// `$1.hold` is there, and the test runs, it answers none. One that says
+/// "exit" ends it.
 const ANSWERS: &str = r#"while IFS= read -r l; do printf '%s\n' "$l" >> "$1"
 case "$l" in *'"type":"prompt"'*|*'"type":"bash"'*) ;; *) continue ;; esac
 id=$(printf '%s' "$l" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-while [ -e "$1.hold" ]; do sleep 0.01; done
+while [ -e "$1.hold" ] && kill -0 $PPID 2>/dev/null; do sleep 0.01; done
 no=$(cat "$1.no" 2>/dev/null || echo 'nothing at all')
 case "$l" in
 *'"message":"exit"'*) exit 3 ;;
@@ -49,6 +50,11 @@ impl Home {
             agent.update(cx, |agent, cx| agent.start_stand_in(&spec, window, cx))
         });
         self.cx.run_until_parked();
+    }
+
+    /// What `n`'s own composer holds.
+    fn written(&self, n: usize) -> String {
+        self.agents[n].read_with(&self.cx, |agent, cx| agent.written(cx))
     }
 
     fn refuses(&mut self, n: usize, no: &str) {
@@ -134,6 +140,17 @@ fn a_new_session_that_refuses_gives_the_message_back(cx: &mut TestAppContext) {
     home.quiet_about("No API key");
 }
 
+/// A prompt the session started with (`-p`) wasn't written in the Command
+/// center: refused, it goes to its tab's composer.
+#[gpui::test]
+fn a_first_prompt_that_is_refused_goes_to_its_tab(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.agents[ONE].update(&mut home.cx, |agent, _| agent.starts_with("go on"));
+    home.answering(ONE, "go on");
+    home.until("its tab has it", |home| home.written(ONE) == "go on");
+    assert_eq!(home.message(), "");
+}
+
 /// A session that was open gives it back as the user wrote it, also when the
 /// message named one of its subagents.
 #[gpui::test]
@@ -150,6 +167,7 @@ fn a_session_that_refuses_gives_the_message_back(cx: &mut TestAppContext) {
     );
     home.quiet_about("Sent to “One”");
     assert!(!home.shows("command-center-latest"));
+    assert_eq!(home.written(ONE), "", "it comes back to one place");
 
     let mut home = Home::new(cx);
     home.answering(ONE, "About your subagent");
@@ -222,6 +240,45 @@ fn only_the_refused_one_comes_back_and_the_draft_stays(cx: &mut TestAppContext) 
     home.keys("enter");
     assert_eq!(home.sent(new, 2).len(), 2);
     assert_eq!(home.tabs(), 4);
+}
+
+/// A refusal takes from the map only the message it is of, not another one with
+/// the same words that arrived: before it, or right after.
+#[gpui::test]
+fn a_refusal_takes_no_other_message_from_the_map(cx: &mut TestAppContext) {
+    use base64::Engine as _;
+    let mut home = Home::new(cx);
+    home.answering(ONE, "nothing at all");
+    home.target("command-center-target-0");
+    home.types("go on");
+    home.keys("enter");
+    home.settles();
+    home.redraw();
+    assert!(home.shows("command-center-latest"));
+    home.types("go on");
+    home.attaches("notes.txt");
+    std::fs::remove_file(home.dir.0.join("notes.txt")).unwrap();
+    home.keys("enter");
+    home.comes_to_say("notes.txt is no longer there");
+    assert!(home.shows("command-center-latest"), "the first one arrived");
+
+    let mut home = Home::new(cx);
+    let first = base64::engine::general_purpose::STANDARD.encode(super::attaching::png(1));
+    home.answering(ONE, &first);
+    home.holds(ONE, true);
+    home.target("command-center-target-0");
+    for n in [1, 2] {
+        home.pastes_image(n);
+        home.keys("enter");
+    }
+    home.holds(ONE, false);
+    home.comes_to_say(TOLD);
+    home.settles();
+    home.redraw();
+    assert!(
+        home.shows("command-center-latest"),
+        "the second one arrived"
+    );
 }
 
 /// Its session closed since: put back, it is still for that one, and sent it
@@ -323,6 +380,10 @@ fn what_was_not_answered_does_not_come_back(cx: &mut TestAppContext) {
         home.settles();
         home.quiet_about("still here");
         assert_eq!(home.message(), "");
+        if !closed {
+            let back = |home: &mut Home| home.written(ONE) == "exit";
+            home.until("its own tab has it", back);
+        }
         assert_eq!(home.heard_of("command-center-put-back").len(), 0);
     }
 }

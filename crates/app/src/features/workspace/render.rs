@@ -1,6 +1,8 @@
 //! `Render` for the workspace window.
 
 use super::*;
+use crate::features::browser::popover_open;
+use crate::features::command_center::{NEW_MENU, PROFILE_MENU, TARGET_MENU};
 use crate::shared::button::ActionButton;
 use crate::shared::language;
 
@@ -103,8 +105,8 @@ impl Workspace {
     }
 
     /// Something over the window holds the keyboard and the pointer: a
-    /// screen, the agents panel, a dialog or sheet, a drag or a browser
-    /// popover. `agents_session` is whether the agents panel is open.
+    /// screen, the agents panel, a dialog or sheet, a drag, a browser popover
+    /// or a link's menu. `agents_session` is whether the agents panel is open.
     pub(super) fn covered(&self, agents_session: bool, window: &mut Window, cx: &mut App) -> bool {
         self.floating_terminal_visible()
             || self.overlay.is_some()
@@ -113,6 +115,10 @@ impl Workspace {
             || window.has_active_sheet(cx)
             || cx.has_active_drag()
             || crate::features::browser::popovers_open(cx)
+            || self.panes.keys().any(|id| {
+                let agent = self.pane_agent(*id, cx);
+                agent.is_some_and(|agent| agent.read(cx).link_menu_shows(window, cx))
+            })
     }
 
     fn sidebar_handle(&self, side: Side, cx: &mut Context<Self>) -> impl IntoElement {
@@ -328,16 +334,12 @@ impl Render for Workspace {
             motion.settled_at = motion.requested_at;
             motion.turned_on = false;
         }
-        // The Command center hides the web pages, and the tools not asked for
-        // there (the plan leaves them out).
+        // The Command center shares the web pages with the tabs, and hides the
+        // tools not asked for there (the plan leaves them out).
         let at_home = self.home.is_some();
-        let maximized = if at_home {
-            None
-        } else {
-            self.maximized_browser(cx)
-        };
+        let maximized = self.maximized_browser(cx);
         let browser_pane_zoom = self.browser_pane_zoom();
-        let show_other_cards = !at_home && maximized.is_none() && browser_pane_zoom.is_none();
+        let show_other_cards = maximized.is_none() && browser_pane_zoom.is_none();
         let active_overlay = plan.overlay.filter(|kind| match kind {
             responsive::Auxiliary::Right => self.sidebar_visible,
             responsive::Auxiliary::Browser => show_other_cards,
@@ -373,14 +375,16 @@ impl Render for Workspace {
             cx,
         );
         let overlay_width = self.files_sidebar_width.min(floating_width);
-        // Native web views would cover a screen or a dialog opened over
-        // them, and swallow the pointer while a pane is dragged over them;
+        // Native web views hide under a screen or a dialog opened over them,
+        // and would swallow the pointer while a pane is dragged over them;
         // device cards stop capturing while covered.
+        if !at_home || self.selected_machine.is_some() {
+            // Left open, it went with the Command center.
+            for menu in [TARGET_MENU, NEW_MENU, PROFILE_MENU] {
+                popover_open(menu, false, window, cx);
+            }
+        }
         let covered = self.covered(agents_session.is_some(), window, cx);
-        // Toasts draw over the pages as well; they don't end pane mode or
-        // the leader guide, so they only count for the native views.
-        let devices_covered = covered || !window.notifications(cx).is_empty();
-        let pages_covered = devices_covered || at_home;
         let home_hides_devices = self.home_hides_devices(cx);
         // A sidebar floating over the panes covers them too, so pane mode
         // ends when one opens.
@@ -390,7 +394,7 @@ impl Render for Workspace {
         // under a card that fills the window). Read before the bell draws,
         // so its count is already right this frame.
         if !away
-            && !self.card_maximized(cx)
+            && maximized.is_none()
             && let Some(id) = self.focused_pane()
         {
             self.read_notices_of(id, cx);
@@ -399,7 +403,7 @@ impl Render for Workspace {
             view.update(cx, |view, cx| view.hidden(cx));
         }
         crate::features::session::command_center::command_center_shows(
-            at_home && self.overlay.is_none(),
+            at_home && self.overlay.is_none() && maximized.is_none(),
             window,
             cx,
         );
@@ -409,7 +413,7 @@ impl Render for Workspace {
         // card covers it: the mark waits until it shows again. Every run it
         // ended is seen too, so a later read doesn't mark it again.
         if !away
-            && !self.card_maximized(cx)
+            && maximized.is_none()
             && let Some(pane) = self
                 .seen_pane(window, cx)
                 .and_then(|id| self.panes.get_mut(&id))
@@ -433,7 +437,7 @@ impl Render for Workspace {
         self.sync_tab_list(tabs_listed, window, cx);
         let maximized_id = maximized.as_ref().map(|panel| panel.entity_id());
         self.devices.update(cx, |panel, cx| {
-            let concealed = devices_covered
+            let concealed = covered
                 || home_hides_devices
                 || maximized_id.is_some()
                 || panel.responsive_suspended()
@@ -442,7 +446,7 @@ impl Render for Workspace {
         });
         let workspace = cx.entity().downgrade();
         self.sync_web_views(
-            pages_covered || active_overlay.is_some() || maximized_id.is_some(),
+            covered || active_overlay.is_some() || maximized_id.is_some(),
             cx,
         );
         let (devices_docked, devices_floating, devices_overlay) = {
@@ -499,8 +503,8 @@ impl Render for Workspace {
             })
             // A click in a web page (a device, the browser card) takes the
             // keyboard away from GPUI; any click that reaches GPUI takes it back.
-            .capture_any_mouse_down(|_, window, _| {
-                crate::features::browser::reclaim_keyboard(window)
+            .capture_any_mouse_down(|_, window, cx| {
+                crate::features::browser::reclaim_keyboard(window, cx)
             })
             .on_action(cx.listener(Self::behind_screen(Self::on_new_tab)))
             .on_action(cx.listener(Self::on_open_remote_session))
@@ -656,7 +660,7 @@ impl Render for Workspace {
                         move |_, _, _, cx| {
                             let _ = workspace.update(cx, |this, cx| {
                                 this.set_stages_covered(
-                                    pages_covered,
+                                    covered,
                                     active_overlay,
                                     maximized_id,
                                     browser_pane_zoom,
@@ -1278,7 +1282,7 @@ impl Workspace {
                         .ghost()
                         .xsmall()
                         .icon(Icon::new(IconName::Smartphone))
-                        .when(open, |b| b.text_color(ui::petal()))
+                        .when(open, |b| b.text_color(ui::accent_icon()))
                         .tooltip(language::text(cx, "workspace.devices.tooltip"))
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_devices(cx))),
                 )

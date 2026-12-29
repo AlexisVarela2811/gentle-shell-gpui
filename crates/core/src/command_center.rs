@@ -2,10 +2,10 @@
 //! list of the ones that need the user, and the map: a box per machine with
 //! its open sessions as cards, what it folds, and where each thing goes.
 
+use crate::remote_machines::SshAddress;
 use crate::tab_attention::{RowStatus, TabStatus, row_status};
 use crate::tools::TodoTask;
 use serde_json::Value;
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::ops::Range;
@@ -33,10 +33,10 @@ pub fn panel_beside(width: f32) -> bool {
     width >= PANEL_WIDTH + MAP_MIN_WIDTH
 }
 
-/// The cards side by side in a box at most, and how many rows of them it may
-/// take before the sessions that need nobody fold.
+/// The cards side by side in a box at most, and how many it may have before
+/// the sessions that need nobody fold: as many in a narrow window.
 const COLUMNS_MOST: usize = 3;
-const ROWS_MOST: usize = 2;
+const CARDS_MOST: usize = 12;
 
 /// The map's measures, px at 100 %. Where everything goes is known without
 /// drawing it, so only what is in sight is.
@@ -473,10 +473,15 @@ pub fn one_line(text: &str, most: usize) -> String {
     line
 }
 
-/// Whether nothing goes on in a session in this state, and it has no news.
-fn quiet(state: SessionState) -> bool {
-    use SessionState::{Asleep, Idle, Unopened};
-    matches!(state, Idle | Unopened | Asleep)
+/// Which sessions with nothing going on take the room for cards first; `None`
+/// for the ones that always have one, and the ones that never do.
+fn turn(state: SessionState) -> Option<u8> {
+    match state {
+        SessionState::DoneUnseen => Some(0),
+        SessionState::Idle => Some(1),
+        SessionState::Unopened => Some(2),
+        _ => None,
+    }
 }
 
 /// `text` without its Markdown marks, to read it in a line. An underscore
@@ -532,6 +537,8 @@ pub struct Folds<K> {
 struct Slots<K> {
     cards: Vec<Option<K>>,
     pills: Vec<Option<K>>,
+    /// The cards past [`CARDS_MOST`], wherever they show.
+    past: Vec<K>,
 }
 
 impl<K> Default for Slots<K> {
@@ -539,6 +546,7 @@ impl<K> Default for Slots<K> {
         Self {
             cards: Vec::new(),
             pills: Vec::new(),
+            past: Vec::new(),
         }
     }
 }
@@ -583,13 +591,15 @@ impl<K: Clone + Eq + Hash> Folds<K> {
         self.every_subagent.contains(key)
     }
 
-    /// The boxes of the map, with `columns` cards side by side: this computer
-    /// first, then the machines by name. The sessions that need the user,
-    /// failed, wrote to each other or are `chosen` have a card; the ones at work or finished
-    /// unseen too, while they fit in two rows, the ones there already first;
-    /// the quiet ones fold. A `held` one stays where it is, card or pill,
-    /// whatever it does, and so do the others of its box: the place one
-    /// leaves goes to the next one that comes, or closes once none is held.
+    /// The boxes of the map: this computer first, then the machines by name.
+    /// The sessions that need the user, failed, are at work, wrote to each
+    /// other or are `chosen` have a card. The ones finished unseen, the idle
+    /// ones and the ones not opened yet too, in that order, up to
+    /// [`CARDS_MOST`] in all, the ones there already first. Being chosen takes
+    /// no other's card; loading may take one not opened yet's. The ones asleep
+    /// fold. A `held` one stays where it is, card or pill, whatever it does,
+    /// and so do the others of its box: the place one leaves goes to the next
+    /// one that comes, or closes once none is held.
     ///
     /// A `query` shows the sessions it finds as cards, and nothing else; it
     /// leaves the map as it was. A blank one is none.
@@ -597,7 +607,6 @@ impl<K: Clone + Eq + Hash> Folds<K> {
         &mut self,
         sessions: &'a [SessionEntry<K>],
         query: &str,
-        columns: usize,
         chosen: Option<&K>,
         held: &[K],
     ) -> Vec<MachineBox<'a, K>> {
@@ -623,7 +632,7 @@ impl<K: Clone + Eq + Hash> Folds<K> {
             .sort_by_cached_key(|(site, _)| site.map(|site| (site.name.to_lowercase(), &site.id)));
         let boxes = machines.into_iter().map(|(site, sessions)| {
             if query.is_empty() {
-                return self.machine_box(site, sessions, columns, chosen, held);
+                return self.machine_box(site, sessions, chosen, held);
             }
             MachineBox {
                 site,
@@ -641,7 +650,6 @@ impl<K: Clone + Eq + Hash> Folds<K> {
         &mut self,
         site: Option<&'a Site>,
         sessions: Vec<&'a SessionEntry<K>>,
-        columns: usize,
         chosen: Option<&K>,
         held: &[K],
     ) -> MachineBox<'a, K> {
@@ -653,33 +661,44 @@ impl<K: Clone + Eq + Hash> Folds<K> {
             let mut slots = slots.iter();
             slots.position(|slot| slot.as_ref() == Some(key))
         };
+        // Past the most cards there may be, these have one more.
+        let stays = |cards: &[Option<K>], key: &K| {
+            chosen == Some(key) || held.contains(key) && slot(cards, key).is_some()
+        };
         let (mut cards, mut alone, mut folded) = (Vec::new(), Vec::new(), Vec::new());
         for (ix, session) in sessions.into_iter().enumerate() {
             let key = &session.key;
-            let stays = |slots: &[Option<K>]| held.contains(key) && slot(slots, key).is_some();
-            if stays(&slots.pills) {
+            let asleep = session.state == SessionState::Asleep;
+            if held.contains(key) && slot(&slots.pills, key).is_some() {
                 folded.push(session);
-            } else if chosen == Some(key)
-                || self.tied.contains(key)
-                || matches!(session.state, SessionState::NeedsYou | SessionState::Failed)
-                || stays(&slots.cards)
-            {
+            } else if self.tied.contains(key) || !(asleep || turn(session.state).is_some()) {
                 cards.push((ix, session));
-            } else if quiet(session.state) {
+            } else if asleep && !stays(&slots.cards, key) {
                 folded.push(session);
             } else {
                 alone.push((ix, session));
             }
         }
         alone.sort_by_cached_key(|(_, session)| {
-            let place = slot(&slots.cards, &session.key);
-            place.unwrap_or(usize::MAX)
+            // One past the most may be in the place another left.
+            let place =
+                slot(&slots.cards, &session.key).filter(|_| !slots.past.contains(&session.key));
+            let turn = turn(session.state).unwrap_or(u8::MAX);
+            (turn, place.unwrap_or(usize::MAX))
         });
-        let room = (ROWS_MOST * columns).saturating_sub(cards.len());
+        let room = CARDS_MOST.saturating_sub(cards.len());
         let past = alone.split_off(room.min(alone.len()));
-        folded.extend(past.into_iter().map(|(_, session)| session));
-        folded.sort_by_key(|session| session.state);
         cards.extend(alone);
+        slots.past.clear();
+        for (ix, session) in past {
+            if stays(&slots.cards, &session.key) {
+                slots.past.push(session.key.clone());
+                cards.push((ix, session));
+            } else {
+                folded.push(session);
+            }
+        }
+        folded.sort_by_key(|session| session.state);
         // The new ones come in the order the app has them.
         cards.sort_by_key(|(ix, _)| *ix);
         let cards = cards.into_iter().map(|(_, session)| session).collect();
@@ -1183,8 +1202,10 @@ pub enum End {
     Subagent(String),
     /// Another session, by its Pi id, and what it is called when it says so.
     Other { id: String, name: Option<String> },
-    /// A session of a linked machine, by what each is called there. Which one
-    /// it is, only the message's id says, once that end tells it too.
+    /// A session of a linked machine, by what each is called there; the
+    /// machine as the intercom names it ([`crate::intercom::plain_machine`]
+    /// is what people read). Which session it is, only the message's id says,
+    /// once that end tells it too.
     Linked {
         machine: String,
         session: Option<String>,
@@ -1275,7 +1296,7 @@ fn linked(about: &Value) -> Option<End> {
     // Without a name there, it is called by its id.
     let session = session.filter(|session| Some(*session) != remote["activationId"].as_str());
     Some(End::Linked {
-        machine: crate::intercom::plain_machine(machine).to_owned(),
+        machine: machine.to_owned(),
         session: session.map(str::to_owned),
     })
 }
@@ -1317,6 +1338,135 @@ pub fn writes(tool: &str) -> bool {
                 | "subagent_reply"
                 | "orchestrator_send_message"
         )
+}
+
+/// Where each `ssh` that a shell `command` runs goes, once each and as
+/// written there: nothing else of the command. Only a plain `ssh`, or
+/// `tailscale ssh`, that begins a command counts, and one that doesn't say plainly where it goes is left
+/// out.
+pub fn ssh_destinations(command: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for words in shell_commands(command) {
+        found.extend(ssh_destination(&words).filter(|to| !found.contains(to)));
+    }
+    found
+}
+
+/// A word of a shell command. One that isn't `plain` has quotes, or something
+/// the shell puts there.
+#[derive(Default)]
+struct Word {
+    text: String,
+    plain: bool,
+}
+
+/// The words of each command of `text`, as far as they can be told without a
+/// shell: up to a text that goes with a command (`<<`) or a quote left open.
+/// What a command runs to write another one (`$(…)`) ends it.
+fn shell_commands(text: &str) -> Vec<Vec<Word>> {
+    let mut commands = vec![Vec::new()];
+    let mut word: Option<Word> = None;
+    let (mut cut, mut here_text) = (false, false);
+    let mut letters = text.chars().peekable();
+    while let Some(letter) = letters.next() {
+        if letter == '\\' && letters.next_if_eq(&'\n').is_some() {
+            continue;
+        }
+        let ends = matches!(letter, '\n' | ';' | '&' | '|');
+        if ends || letter.is_whitespace() {
+            let words = commands.last_mut().expect("there is one");
+            words.extend(word.take().filter(|_| !cut));
+            if letter == '\n' && here_text {
+                return commands;
+            }
+            if ends {
+                commands.push(Vec::new());
+                cut = false;
+            }
+            continue;
+        }
+        if letter == '#' && word.is_none() {
+            while letters.next_if(|letter| *letter != '\n').is_some() {}
+            continue;
+        }
+        let word = word.get_or_insert(Word {
+            text: String::new(),
+            plain: true,
+        });
+        word.plain &= !"\\'\"$`(){*?~<>".contains(letter);
+        match letter {
+            '\\' => word.text.extend(letters.next()),
+            '\'' | '"' => loop {
+                match letters.next() {
+                    // Left open: it isn't known what it runs.
+                    None => return commands,
+                    Some(end) if end == letter => break,
+                    Some('\\') if letter == '"' => word.text.extend(letters.next()),
+                    Some(inside) => word.text.push(inside),
+                }
+            },
+            '(' | ')' | '`' => {
+                let words = commands.last_mut().expect("there is one");
+                words.extend((!cut).then(|| std::mem::take(word)));
+                cut = true;
+            }
+            _ => {
+                here_text |= letter == '<' && letters.peek() == Some(&'<');
+                word.text.push(letter);
+            }
+        }
+    }
+    let words = commands.last_mut().expect("there is one");
+    words.extend(word.filter(|_| !cut));
+    commands
+}
+
+/// Where the command of these `words` goes, when it is an `ssh` that connects.
+fn ssh_destination(words: &[Word]) -> Option<String> {
+    let mut words = words.iter();
+    let plain = |word: &Word| word.plain.then(|| word.text.clone());
+    let mut runs = plain(words.next()?)?;
+    if runs == "tailscale" {
+        runs = plain(words.next()?)?;
+    }
+    if runs != "ssh" {
+        return None;
+    }
+    let to = loop {
+        let word = plain(words.next()?)?;
+        if word == "--" {
+            break plain(words.next()?)?;
+        }
+        let Some(flags) = word.strip_prefix('-') else {
+            break word;
+        };
+        let mut flags = flags.chars();
+        while let Some(flag) = flags.next() {
+            match flag {
+                '4' | '6' | 'A' | 'a' | 'C' | 'f' | 'g' | 'K' | 'k' | 'M' | 'N' | 'n' | 'q'
+                | 's' | 'T' | 't' | 'v' | 'X' | 'x' | 'Y' | 'y' => {}
+                'B' | 'b' | 'c' | 'D' | 'E' | 'e' | 'I' | 'i' | 'J' | 'L' | 'l' | 'm' | 'o'
+                | 'P' | 'p' | 'R' | 'S' | 'W' | 'w' => {
+                    let value = match flags.as_str() {
+                        "" => &words.next()?.text,
+                        rest => rest,
+                    };
+                    let value = value.trim_start().to_ascii_lowercase();
+                    // With this one it goes somewhere else.
+                    if flag == 'o' && (value.starts_with("hostname") || value.contains('$')) {
+                        return None;
+                    }
+                    break;
+                }
+                // It doesn't connect, or isn't known.
+                _ => return None,
+            }
+        }
+    };
+    let address = SshAddress::parse(&to).ok()?;
+    let user = address.destination.strip_suffix(address.host())?;
+    // A password may come with the user.
+    (!user.contains(':')).then_some(to)
 }
 
 fn launches(tool: &str) -> bool {
@@ -1461,6 +1611,9 @@ pub enum Party<K> {
     You,
     Session(K),
     Subagent(K, String),
+    /// A session of the machine with this [`Site::id`], which one isn't known:
+    /// its box stands for it.
+    Machine(String),
     /// A session that isn't on the map.
     Away,
 }
@@ -1479,9 +1632,9 @@ pub struct Message<K> {
 /// How long a light travels, how long who gets it shines and what the traffic
 /// brings takes to come in or to go, and how long what a light says is read
 /// from when it leaves, in milliseconds.
-pub const TRAVEL: u64 = 420;
+pub const TRAVEL: u64 = 700;
 pub const ARRIVAL: u64 = 220;
-pub const SHOWN: u64 = 2700;
+pub const SHOWN: u64 = 2980;
 /// How many lights go at once, and how long one waits for its turn, or for
 /// who gets it to be on the map, before it is only written.
 const AT_ONCE: usize = 4;
@@ -1512,11 +1665,16 @@ impl<K: PartialEq> Message<K> {
 
     /// Between two sessions, one of them on the map.
     fn between_sessions(&self) -> bool {
-        use Party::{Away, Session};
+        use Party::{Away, Machine, Session};
         matches!(
             (&self.from, &self.to),
-            (Session(_), Session(_) | Away) | (Away, Session(_))
+            (Session(_), Session(_) | Machine(_) | Away) | (Machine(_) | Away, Session(_))
         )
+    }
+
+    /// Whether a machine's box stands for one of them.
+    fn with_a_machine(&self) -> bool {
+        matches!(self.from, Party::Machine(_)) || matches!(self.to, Party::Machine(_))
     }
 }
 
@@ -1610,8 +1768,9 @@ pub struct Traffic<K> {
     /// The ones that go away.
     pub gone: Vec<Tie<K>>,
     known: Vec<String>,
-    /// The messages between two machines that only one end told, by their id.
-    halves: Vec<(String, Message<K>)>,
+    /// The messages between two machines that only one end told, by their id,
+    /// and whether it was lit.
+    halves: Vec<(String, Message<K>, bool)>,
     lights: Vec<Light<K>>,
     waiting: Vec<Light<K>>,
 }
@@ -1725,27 +1884,34 @@ impl<K: Clone + PartialEq> Traffic<K> {
     }
 
     /// One end, on the map, told a message between two machines, whose other
-    /// end is away; `id` is what that one tells it by. With both it is one
-    /// message, and it goes as any other; until then it is only written.
+    /// end is away, or only its machine is known; `id` is what that one tells
+    /// it by. With both it is one message, and it goes as any other. Until
+    /// then it goes to the machine's box, or is only written without one; it
+    /// is lit once.
     pub fn tell_end(&mut self, end: Message<K>, id: Option<String>, seen: bool, now: u64) {
+        let lit = seen && end.with_a_machine();
         let Some(id) = id else {
-            return self.tell(end, None, false, now);
+            return self.tell(end, None, lit, now);
         };
         if self.known.contains(&id) {
             return;
         }
-        let wrote = |end: &Message<K>| end.to == Party::Away;
-        let Some(ix) = self.halves.iter().position(|(known, _)| *known == id) else {
-            self.halves.push((id, end.clone()));
+        let wrote = |end: &Message<K>| !matches!(end.to, Party::Session(_));
+        let Some(ix) = self.halves.iter().position(|(known, ..)| *known == id) else {
+            self.halves.push((id, end.clone(), lit));
             let old = self.halves.len().saturating_sub(REMEMBERED);
             self.halves.drain(..old);
-            return self.tell(end, None, false, now);
+            return self.tell(end, None, lit, now);
         };
         if wrote(&self.halves[ix].1) == wrote(&end) {
             return;
         }
-        let (_, before) = self.halves.remove(ix);
-        self.between.retain(|tie| tie.message != before);
+        let (_, before, lit) = self.halves.remove(ix);
+        let seen = seen && !lit;
+        if let Some(ix) = self.between.iter().position(|tie| tie.message == before) {
+            let tie = self.between.remove(ix);
+            self.goes_away(tie, now);
+        }
         let (from, to) = if wrote(&end) {
             (end, before)
         } else {
@@ -1767,7 +1933,7 @@ impl<K: Clone + PartialEq> Traffic<K> {
         let last = self.between.last();
         let half = last.is_some_and(|last| {
             let mut halves = self.halves.iter();
-            halves.any(|(_, half)| *half == last.message)
+            halves.any(|(_, half, _)| *half == last.message)
         });
         let most = PAIRS + usize::from(half);
         let mut over = self.between.len().saturating_sub(most);
@@ -1878,10 +2044,6 @@ impl<K: Clone + PartialEq> Traffic<K> {
 /// A point of the map, px at 100 %.
 pub type At = (f32, f32);
 
-/// How far apart two lines that would go over each other are.
-const LANE: f32 = 6.;
-const LANES: [f32; 7] = [0., 1., -1., 2., -2., 3., -3.];
-
 /// How far over something a way goes along it: in the middle of the room over
 /// a card, or over a pill.
 fn over(to: &Place) -> f32 {
@@ -1917,122 +2079,120 @@ pub fn way_to_subagent(card: Place, line: usize, folds: bool) -> Vec<At> {
     ]
 }
 
-/// The way between two cards of a map `width` wide, by the room between the
-/// columns and the rows, over no card; when their boxes are `apart`, by the left
-/// of them. `others` are the ways it goes beside.
-pub fn way_between(from: Place, to: Place, apart: bool, width: f32, others: &[Vec<At>]) -> Vec<At> {
-    let columns = columns(width);
-    let left = if columns > 1 { SPINE } else { 0. };
-    let across = from.width + COLUMN_GAP;
-    let column = |at: &Place| ((at.left - left - BOX_PAD) / across).round() as usize;
-    let (one, other) = (column(&from), column(&to));
-    let beside = from.top == to.top && one.abs_diff(other) == 1;
-    // The room on the left of a column; before the first, only the box's own.
-    let room = |column: usize, lane: f32| match column {
-        0 => left + BOX_PAD / 2. + lane / 4.,
-        _ => left + BOX_PAD + column as f32 * across - COLUMN_GAP / 2. + lane,
-    };
-    let (leaves, comes) = match one.cmp(&other) {
-        // It gets there from the room between the columns, which has more.
-        _ if apart && columns > 1 => (one, other.max(1)),
-        _ if apart => (one, other),
-        Ordering::Less => (one + 1, other),
-        Ordering::Greater => (one, other + 1),
-        Ordering::Equal if one + 1 < columns => (one + 1, one + 1),
-        Ordering::Equal => (one, one),
-    };
-    let side = |at: &Place, column: usize, room: usize| match room == column {
-        true => at.left,
-        false => at.left + at.width,
-    };
-    let way = |lane: f32| {
-        let lane = lane * LANE;
-        let middle = |at: &Place| at.top + CARD_HEAD / 2. + lane;
-        let above = |at: &Place| over(at) + lane / 3.;
-        let mut way = vec![(side(&from, one, leaves), middle(&from))];
-        if !beside {
-            let (down, up) = (room(leaves, lane), room(comes, lane));
-            way.push((down, middle(&from)));
-            if apart && leaves > 0 {
-                way.extend([(down, above(&from)), (room(0, lane), above(&from))]);
-            }
-            if apart && comes > 0 {
-                way.extend([(room(0, lane), above(&to)), (up, above(&to))]);
-            }
-            if !apart && leaves != comes {
-                way.extend([(down, above(&to)), (up, above(&to))]);
-            }
-            way.push((up, middle(&to)));
-        }
-        way.push((side(&to, other, comes), middle(&to)));
-        way
-    };
-    let free = |way: &Vec<At>| !others.iter().any(|other| over_each_other(way, other));
-    LANES
-        .map(way)
-        .into_iter()
-        .find(free)
-        .unwrap_or_else(|| way(0.))
-}
+/// How many straight pieces a curve is drawn with.
+const CURVE: usize = 32;
 
-/// Where the words of the arrow that goes by `ways[ix]` are, `wide` and
-/// `high`: over its end or under it, in the room between two columns, where no
-/// line goes through them. None when there is no room there, nor beside the
-/// `taken` ones.
-pub fn words_of(
-    ways: &[Vec<At>],
-    ix: usize,
-    (wide, high): (f32, f32),
-    taken: &[Place],
-) -> Option<Place> {
-    let way = &ways[ix];
-    let (&end, &before) = (way.last()?, way.iter().rev().nth(1)?);
-    // It enters by a side of the card.
-    let sign = if end.0 > before.0 { 1. } else { -1. };
-    let words = |top: f32| Place {
-        left: end.0 - sign * COLUMN_GAP / 2. - wide / 2.,
-        top,
-        width: wide,
-        height: high,
-    };
-    let free = |words: &Place| {
-        let beside = |other: &Place| {
-            (other.left - words.left).abs() >= wide || (other.top - words.top).abs() >= high
+/// The curve between two cards of a map `width` wide, the same one both ways.
+/// In the same column, or between two that are side by side, it stays in the
+/// room between the columns; farther, it rises over what is in between.
+pub fn curve_between(from: Place, to: Place, width: f32) -> Vec<At> {
+    let middle = |at: &Place| at.top + CARD_HEAD / 2.;
+    let right = |at: &Place| at.left + at.width;
+    let (start, end, one, other) = if (from.left - to.left).abs() < 1. {
+        let tall = (middle(&to) - middle(&from)).abs();
+        // By the right of the column, or by the left of the last one.
+        let last = right(&from) + COLUMN_GAP > width;
+        let (x, sign) = match last {
+            true => (from.left, -1.),
+            false => (right(&from), 1.),
         };
-        taken.iter().all(beside) && !ways.iter().any(|way| goes_through(way, words))
+        // The farther they are, the farther out: one goes around the other.
+        let room = if x < COLUMN_GAP { x } else { COLUMN_GAP - 6. };
+        let out = x + sign * (tall / 10.).clamp(room.min(20.), room) / 0.75;
+        let (start, end) = ((x, middle(&from)), (x, middle(&to)));
+        (start, end, (out, start.1), (out, end.1))
+    } else {
+        let ahead = to.left > from.left;
+        let (start, end) = match ahead {
+            true => (right(&from), to.left),
+            false => (from.left, right(&to)),
+        };
+        let far = (end - start).abs();
+        let rises = if far > COLUMN_GAP + 1. {
+            CARD_HEAD * 1.5
+        } else {
+            0.
+        };
+        let half = (end - start) / 2.;
+        let (start, end) = ((start, middle(&from)), (end, middle(&to)));
+        (
+            start,
+            end,
+            (start.0 + half, start.1 - rises),
+            (end.0 - half, end.1 - rises),
+        )
     };
-    // Past the ends of the ways that go beside it.
-    let past = (0..=LANES.len()).map(|lane| 5. + lane as f32 * LANE);
-    past.flat_map(|past| [words(end.1 - high - past), words(end.1 + past)])
-        .find(free)
+    bend([start, one, other, end])
 }
 
-/// Whether a line of `way`, as wide as it is drawn, goes over `place`.
-fn goes_through(way: &[At], place: &Place) -> bool {
-    way.windows(2).any(|ends| {
-        let (one, other) = (ends[0], ends[1]);
-        one.0.max(other.0) > place.left - 1.
-            && one.0.min(other.0) < place.left + place.width + 1.
-            && one.1.max(other.1) > place.top - 1.
-            && one.1.min(other.1) < place.top + place.height + 1.
-    })
+/// How far an arc goes out of the straight line, at most.
+const ARC: f32 = 90.;
+
+/// The way of a light between two cards of a map `width` wide: an arc from one
+/// to the other over whatever is in between, upwards, or to the side with more
+/// room when one is under the other.
+pub fn arc_between(from: Place, to: Place, width: f32) -> Vec<At> {
+    let middle = |at: &Place| (at.left + at.width / 2., at.top + CARD_HEAD / 2.);
+    let (start, end) = (middle(&from), middle(&to));
+    let long = far(start, end).max(1.);
+    let (x, y) = ((end.1 - start.1) / long, (start.0 - end.0) / long);
+    let side = match y.abs() < 0.01 {
+        true => x * (width / 2. - start.0),
+        false => -y,
+    };
+    let sign = if side < 0. { -1. } else { 1. };
+    let out = sign * (long * 0.25).min(ARC).min(start.1.min(end.1));
+    let at = |ix: usize| {
+        let on = ix as f32 / CURVE as f32;
+        let bends = (on * std::f32::consts::PI).sin() * out;
+        let along = |one: f32, other: f32| one + (other - one) * on;
+        (
+            (along(start.0, end.0) + x * bends).clamp(0., width),
+            along(start.1, end.1) + y * bends,
+        )
+    };
+    (0..=CURVE).map(at).collect()
 }
 
-/// Whether two ways go over each other somewhere, instead of only crossing.
-fn over_each_other(one: &[At], other: &[At]) -> bool {
-    let near = |one: f32, other: f32| (one - other).abs() < 0.5;
-    let common = |one: (f32, f32), other: (f32, f32)| {
-        one.0.max(one.1).min(other.0.max(other.1)) - one.0.min(one.1).max(other.0.min(other.1))
+/// The curve from a session's `card` to the edge of another machine's box,
+/// `within`, over or under its own, in a map `width` wide: down, or up, the
+/// room beside its column.
+pub fn curve_to_box(card: Place, within: Place, width: f32) -> Vec<At> {
+    let right = card.left + card.width;
+    // The same side as between two of a column.
+    let (x, sign) = match right + COLUMN_GAP > width {
+        true => (card.left, -1.),
+        false => (right, 1.),
     };
-    let share = |a: &[At], b: &[At]| {
-        let ((a, to_a), (b, to_b)) = ((a[0], a[1]), (b[0], b[1]));
-        let level = near(a.1, to_a.1) && near(b.1, to_b.1) && near(a.1, b.1);
-        let plumb = near(a.0, to_a.0) && near(b.0, to_b.0) && near(a.0, b.0);
-        level && common((a.0, to_a.0), (b.0, to_b.0)) > 0.5
-            || plumb && common((a.1, to_a.1), (b.1, to_b.1)) > 0.5
+    // Not in the middle: the ones from the next column have the other side.
+    let room = if x < COLUMN_GAP {
+        x / 2.
+    } else {
+        COLUMN_GAP / 3.
     };
-    one.windows(2)
-        .any(|a| other.windows(2).any(|b| share(a, b)))
+    let (out, from) = (x + sign * room, card.top + CARD_HEAD / 2.);
+    let to = match within.top > card.top {
+        true => within.top,
+        false => within.top + within.height,
+    };
+    bend([(x, from), (out, from), (out, (from + to) / 2.), (out, to)])
+}
+
+/// The curve from the first point to the last one, that the other two draw to
+/// them.
+fn bend([start, one, other, end]: [At; 4]) -> Vec<At> {
+    let at = |ix: usize| {
+        let t = ix as f32 / CURVE as f32;
+        let u = 1. - t;
+        let along = |a: f32, b: f32, c: f32, d: f32| {
+            u * u * u * a + 3. * u * u * t * b + 3. * u * t * t * c + t * t * t * d
+        };
+        (
+            along(start.0, one.0, other.0, end.0),
+            along(start.1, one.1, other.1, end.1),
+        )
+    };
+    (0..=CURVE).map(at).collect()
 }
 
 /// The part of a `way` from `from` to `to`, from 0 to 1.
@@ -2085,31 +2245,6 @@ pub fn in_sight(way: &[At], top: f32, bottom: f32) -> Vec<At> {
     let mut part: Vec<At> = ends.map(|(x, y)| (*x, y.clamp(top, bottom))).collect();
     part.dedup();
     part
-}
-
-/// The start of `text` in two lines of `most` letters: what an arrow has room
-/// to say.
-pub fn two_lines(text: &str, most: usize) -> [String; 2] {
-    let mut lines = [String::new(), String::new()];
-    let mut at = 0;
-    for word in text.split_whitespace() {
-        let line = &mut lines[at];
-        let long = line.chars().count() + word.chars().count();
-        if line.is_empty() {
-            *line = one_line(word, most - usize::from(word.chars().count() > most));
-        } else if long < most {
-            line.push(' ');
-            line.push_str(word);
-        } else if at == 0 {
-            at = 1;
-            lines[at] = one_line(word, most - usize::from(word.chars().count() > most));
-        } else {
-            // What doesn't fit is cut there.
-            line.extend((!line.ends_with('…')).then_some('…'));
-            break;
-        }
-    }
-    lines
 }
 
 /// How to keep something `at` its place on screen once its top is at `top` of
@@ -2183,7 +2318,7 @@ mod tests {
         chosen: Option<u32>,
         held: &[u32],
     ) -> Vec<String> {
-        let boxes = folds.boxes(sessions, "", 3, chosen.as_ref(), held);
+        let boxes = folds.boxes(sessions, "", chosen.as_ref(), held);
         boxes.iter().map(said).collect()
     }
 
@@ -2213,7 +2348,7 @@ mod tests {
     }
 
     fn found(sessions: &[SessionEntry<u32>], query: &str) -> Vec<String> {
-        let boxes = Folds::default().boxes(sessions, query, 3, None, &[]);
+        let boxes = Folds::default().boxes(sessions, query, None, &[]);
         boxes.iter().map(said).collect()
     }
 
@@ -2302,7 +2437,7 @@ mod tests {
         let sessions: Vec<_> = (1..=4)
             .map(|key| SessionEntry {
                 machine: Some(box_at(if key < 3 { "one" } else { "two" })),
-                ..session(key, SessionState::Idle)
+                ..session(key, SessionState::Asleep)
             })
             .collect();
         let mut folds = Folds::default();
@@ -2472,19 +2607,16 @@ mod tests {
             drawn(&mut folds, &sessions, None, &[]),
             ["here: 2 5", "Laptop: 3", "studio: 1 6", "Tower: 4"]
         );
-        let boxes = folds.boxes(&sessions, "", 3, None, &[]);
+        let boxes = folds.boxes(&sessions, "", None, &[]);
         assert_eq!(
             (boxes[2].site, boxes[2].sessions),
             (Some(&site("studio")), 2)
         );
-        assert!(
-            folds.boxes(&[], "", 3, None, &[]).is_empty(),
-            "no empty map"
-        );
+        assert!(folds.boxes(&[], "", None, &[]).is_empty(), "no empty map");
     }
 
     #[test]
-    fn quiet_sessions_always_fold_and_the_others_have_a_card() {
+    fn the_ones_asleep_always_fold_and_the_others_have_a_card() {
         use SessionState::*;
         let states = [
             Idle, NeedsYou, Working, Failed, Unopened, DoneUnseen, Asleep,
@@ -2494,64 +2626,173 @@ mod tests {
             .map(|(key, state)| session(key, state))
             .collect();
         let boxes = Folds::default()
-            .boxes(&sessions, "", 3, None, &[])
+            .boxes(&sessions, "", None, &[])
             .iter()
             .map(|machine| (said(machine), machine.folded.clone()))
             .collect::<Vec<_>>();
-        let folded = BTreeMap::from([(Idle, 1), (Unopened, 1), (Asleep, 1)]);
-        assert_eq!(boxes, [("here: 2 3 4 6 +3".into(), folded)]);
+        let folded = BTreeMap::from([(Asleep, 1)]);
+        assert_eq!(boxes, [("here: 1 2 3 4 5 6 +1".into(), folded)]);
         assert_eq!(
             totals(&sessions),
             BTreeMap::from(states.map(|state| (state, 1)))
         );
         // Also when they are all it has, unless one is chosen.
-        let idle = all::<2>(Idle);
+        let asleep = all::<2>(Asleep);
         let mut folds = Folds::default();
-        assert_eq!(drawn(&mut folds, &idle, None, &[]), ["here: +2"]);
-        assert_eq!(drawn(&mut folds, &idle, Some(2), &[]), ["here: 2 +1"]);
+        assert_eq!(drawn(&mut folds, &asleep, None, &[]), ["here: +2"]);
+        assert_eq!(drawn(&mut folds, &asleep, Some(2), &[]), ["here: 2 +1"]);
+    }
+
+    /// They don't take turns at one card as another is chosen, and an app just
+    /// opened, where none is loaded, shows them.
+    #[test]
+    fn an_open_session_has_its_card_loaded_or_not_chosen_or_not() {
+        use SessionState::*;
+        let mut sessions = all::<6>(Unopened);
+        sessions[5].state = Asleep;
+        let mut folds = Folds::default();
+        for loaded in [None, Some(2), Some(4)] {
+            if let Some(ix) = loaded {
+                sessions[ix].state = Idle;
+            }
+            for chosen in [None, Some(3), Some(5)] {
+                assert_eq!(
+                    drawn(&mut folds, &sessions, chosen, &[]),
+                    ["here: 1 2 3 4 5 +1"]
+                );
+            }
+        }
+        // With no room for all: first the ones with news, then the loaded ones.
+        let mut sessions = all::<14>(Unopened);
+        let mut folds = Folds::default();
+        assert_eq!(
+            drawn(&mut folds, &sessions, None, &[]),
+            ["here: 1 2 3 4 5 6 7 8 9 10 11 12 +2"]
+        );
+        sessions[12].state = Idle;
+        assert_eq!(
+            drawn(&mut folds, &sessions, None, &[]),
+            ["here: 1 2 3 4 5 6 7 8 9 10 11 13 +2"]
+        );
+        for session in &mut sessions[..13] {
+            session.state = Idle;
+        }
+        sessions[13].state = DoneUnseen;
+        assert_eq!(
+            drawn(&mut folds, &sessions, None, &[]),
+            ["here: 1 2 3 4 5 6 7 8 9 10 11 14 +2"]
+        );
+    }
+
+    /// With many open, the chosen one takes nobody's card.
+    #[test]
+    fn a_folded_one_that_is_chosen_has_one_card_more() {
+        let mut sessions = all::<26>(SessionState::Unopened);
+        sessions[25].state = SessionState::Asleep;
+        let mut folds = Folds::default();
+        let twelve = "here: 1 2 3 4 5 6 7 8 9 10 11 12";
+        for (chosen, held, shown) in [
+            (None, &[][..], " +14"),
+            (Some(20), &[], " 20 +13"),
+            (Some(20), &[20], " 20 +13"),
+            (Some(26), &[], " 26 +13"),
+            (Some(3), &[], " +14"),
+        ] {
+            let shown = format!("{twelve}{shown}");
+            assert_eq!(drawn(&mut folds, &sessions, chosen, held), [shown]);
+        }
+    }
+
+    /// Nor later, in a place another left: it is still one more.
+    #[test]
+    fn a_folded_one_that_is_chosen_takes_no_card_from_a_free_place() {
+        use SessionState::*;
+        let mut sessions = all::<14>(Unopened);
+        let mut folds = Folds::default();
+        drawn(&mut folds, &sessions, None, &[]);
+        sessions[0].state = Asleep;
+        assert_eq!(
+            drawn(&mut folds, &sessions, None, &[1]),
+            ["here: 1 2 3 4 5 6 7 8 9 10 11 12 13 +1"]
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                drawn(&mut folds, &sessions, Some(14), &[]),
+                ["here: 14 2 3 4 5 6 7 8 9 10 11 12 13 +1"]
+            );
+        }
+        // Chosen no more, it is the one that folds.
+        assert_eq!(
+            drawn(&mut folds, &sessions, None, &[]),
+            ["here: 2 3 4 5 6 7 8 9 10 11 12 13 +2"]
+        );
     }
 
     #[test]
-    fn past_two_rows_the_ones_that_need_nobody_fold_the_newest_first() {
+    fn one_at_work_has_a_card_however_many_there_are() {
         use SessionState::*;
-        let mut sessions = all::<8>(Working);
+        for state in [Working, SubagentsWork, Starting] {
+            let mut sessions = all::<13>(DoneUnseen);
+            let mut folds = Folds::default();
+            assert_eq!(
+                drawn(&mut folds, &sessions, None, &[]),
+                ["here: 1 2 3 4 5 6 7 8 9 10 11 12 +1"]
+            );
+            // It takes the place of one that is over, which folds.
+            sessions[12].state = state;
+            assert_eq!(
+                drawn(&mut folds, &sessions, None, &[]),
+                ["here: 1 2 3 4 5 6 7 8 9 10 11 13 +1"]
+            );
+            assert_eq!(
+                found(&all::<14>(state), ""),
+                ["here: 1 2 3 4 5 6 7 8 9 10 11 12 13 14"]
+            );
+        }
+    }
+
+    #[test]
+    fn past_twelve_the_ones_that_are_over_fold_the_newest_first() {
+        use SessionState::*;
+        let mut sessions = all::<14>(DoneUnseen);
         let mut folds = Folds::default();
         assert_eq!(
             drawn(&mut folds, &sessions, None, &[]),
-            ["here: 1 2 3 4 5 6 +2"]
+            ["here: 1 2 3 4 5 6 7 8 9 10 11 12 +2"]
         );
-        let two = folds.boxes(&sessions, "", 2, None, &[]);
-        assert_eq!(said(&two[0]), "here: 1 2 3 4 +4", "fewer side by side");
         // One that comes back in finds the room taken; the ones there stay.
         assert_eq!(
             drawn(&mut folds, &sessions, None, &[]),
-            ["here: 1 2 3 4 5 6 +2"]
+            ["here: 1 2 3 4 5 6 7 8 9 10 11 12 +2"]
         );
         sessions[0].state = Idle;
         assert_eq!(
             drawn(&mut folds, &sessions, None, &[]),
-            ["here: 7 2 3 4 5 6 +2"]
+            ["here: 13 2 3 4 5 6 7 8 9 10 11 12 +2"]
         );
-        sessions[0].state = Working;
+        sessions[0].state = DoneUnseen;
         assert_eq!(
             drawn(&mut folds, &sessions, None, &[]),
-            ["here: 7 2 3 4 5 6 +2"]
+            ["here: 13 2 3 4 5 6 7 8 9 10 11 12 +2"]
         );
         // One that needs the user takes the place of the newest, and only that.
-        sessions[7].state = NeedsYou;
+        sessions[13].state = NeedsYou;
         assert_eq!(
             drawn(&mut folds, &sessions, None, &[]),
-            ["here: 7 2 3 4 5 8 +2"]
+            ["here: 13 2 3 4 5 6 7 8 9 10 11 14 +2"]
         );
         // They never fold, however many there are.
-        assert_eq!(found(&all::<9>(Failed), ""), ["here: 1 2 3 4 5 6 7 8 9"]);
+        assert_eq!(
+            found(&all::<15>(Failed), ""),
+            ["here: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15"]
+        );
     }
 
     #[test]
     fn a_card_keeps_its_place_whatever_the_others_do() {
         use SessionState::*;
         let mut sessions = all::<5>(Working);
-        sessions[1].state = Idle;
+        sessions[1].state = Asleep;
         let mut folds = Folds::default();
         assert_eq!(
             drawn(&mut folds, &sessions, None, &[]),
@@ -2568,7 +2809,7 @@ mod tests {
         sessions[1].state = NeedsYou;
         assert_eq!(drawn(&mut folds, &sessions, None, &[]), ["here: 1 3 4 5 2"]);
         // One leaves: the others close the gap, but not under the pointer.
-        sessions[0].state = Idle;
+        sessions[0].state = Asleep;
         assert_eq!(
             drawn(&mut folds, &sessions, None, &[4]),
             ["here: _ 3 4 5 2 +1"]
@@ -2578,7 +2819,7 @@ mod tests {
             ["here: 3 4 5 2 +1"]
         );
         // The held one stays itself, quiet or not.
-        sessions[3].state = Idle;
+        sessions[3].state = Asleep;
         assert_eq!(
             drawn(&mut folds, &sessions, None, &[4]),
             ["here: 3 4 5 2 +1"]
@@ -2620,33 +2861,35 @@ mod tests {
     #[test]
     fn what_folds_opens_in_pills_and_stays_so() {
         use SessionState::*;
-        let mut sessions = all::<5>(Idle);
-        sessions[2].state = Failed;
-        sessions[3].state = Unopened;
+        // By what they do: the one with no room, and then the one asleep.
+        let mut sessions = all::<14>(Idle);
+        sessions[0].state = Asleep;
         let mut folds = Folds::default();
         folds.toggle(&None);
-        // By what they do when it opens; then each one keeps its place.
         assert_eq!(
             drawn(&mut folds, &sessions, None, &[]),
-            ["here: 3 +4: 1 2 5 4"]
+            ["here: 2 3 4 5 6 7 8 9 10 11 12 13 +2: 14 1"]
         );
-        sessions[0].state = Unopened;
+        let mut sessions = all::<5>(Asleep);
+        sessions[2].state = Failed;
+        let mut folds = Folds::default();
+        folds.toggle(&None);
         assert_eq!(
             drawn(&mut folds, &sessions, None, &[]),
-            ["here: 3 +4: 1 2 5 4"]
+            ["here: 3 +4: 1 2 4 5"]
         );
         // The one under the pointer stays a pill, chosen or not, and in place.
         sessions[1].state = Working;
         assert_eq!(
             drawn(&mut folds, &sessions, Some(5), &[5]),
-            ["here: 3 2 +3: 1 _ 5 4"]
+            ["here: 3 2 +3: 1 _ 4 5"]
         );
         assert_eq!(
             drawn(&mut folds, &sessions, Some(5), &[]),
             ["here: 3 2 5 +2: 1 4"]
         );
         // A search only looks: after it all is as it was.
-        folds.boxes(&sessions, "session 4", 3, None, &[]);
+        folds.boxes(&sessions, "session 4", None, &[]);
         assert_eq!(
             drawn(&mut folds, &sessions, Some(5), &[]),
             ["here: 3 2 5 +2: 1 4"]
@@ -2668,7 +2911,7 @@ mod tests {
     fn a_map_has_a_place_for_each_thing() {
         let mut sessions = all::<9>(SessionState::NeedsYou);
         for session in &mut sessions[5..] {
-            session.state = SessionState::Idle;
+            session.state = SessionState::Asleep;
         }
         sessions[1].subagents = 2;
         sessions[3].subagents = 4;
@@ -2676,7 +2919,7 @@ mod tests {
         let mut folds = Folds::default();
         folds.toggle(&None);
         let width = 800.;
-        let boxes = folds.boxes(&sessions, "", columns(width), None, &[]);
+        let boxes = folds.boxes(&sessions, "", None, &[]);
         let map = lay_out(&boxes, width, |session| Carries {
             tasks: session.key == 3,
             lines: session.subagents,
@@ -2933,12 +3176,15 @@ mod tests {
     #[test]
     fn a_search_finds_folded_sessions_by_what_they_are_about() {
         let mut sessions: Vec<_> = (1..=6)
-            .map(|key| session(key, SessionState::Idle))
+            .map(|key| session(key, SessionState::Asleep))
             .collect();
         for session in &mut sessions[..4] {
             session.title = format!("Fix the Ícono {}", session.key);
         }
-        sessions.push(at(7, None, "web"));
+        sessions.push(SessionEntry {
+            state: SessionState::Asleep,
+            ..at(7, None, "web")
+        });
         for query in ["  íCONO ", "icono", "I\u{301}cono"] {
             assert_eq!(found(&sessions, query), ["here: 1 2 3 4"]);
         }
@@ -2997,11 +3243,11 @@ mod tests {
         let sent = |to| letter(End::Itself, to, Said::Message, "Hi");
         assert_eq!(
             wrote("studio.app / Backend", json!("m")),
-            known(sent(to("studio", Some("Backend"))), "m")
+            known(sent(to("studio.app", Some("Backend"))), "m")
         );
         assert_eq!(
             wrote("studio.app / act-1", Value::Null),
-            sent(to("studio", None))
+            sent(to("studio.app", None))
         );
         // One linked by hand is called as its person called it.
         let about =
@@ -3279,40 +3525,40 @@ mod tests {
         // The way back is the same line.
         traffic.tell(message(2, 1, "back"), None, true, 0);
         traffic.step(0, all);
-        assert_eq!(traffic.next(0), Some(640), "the turn of the next one");
+        assert_eq!(traffic.next(0), Some(920), "the turn of the next one");
         let line = |to: &str, text: &str, count| (to.to_owned(), text.to_owned(), count);
         assert_eq!(going(&traffic), [line("2", "one", 1)]);
         assert_eq!(traffic.latest.as_ref().unwrap().text, "back");
         let light = traffic.lights()[0].clone();
-        assert_eq!((light.travelled(210), light.shine(419)), (0.5, None));
-        assert_eq!((light.travelled(420), light.shine(420)), (1., Some(1.)));
-        assert_eq!((light.shine(530), light.shine(640)), (Some(0.5), None));
-        traffic.step(639, all);
+        assert_eq!((light.travelled(350), light.shine(699)), (0.5, None));
+        assert_eq!((light.travelled(700), light.shine(700)), (1., Some(1.)));
+        assert_eq!((light.shine(810), light.shine(920)), (Some(0.5), None));
+        traffic.step(919, all);
         assert_eq!(going(&traffic).len(), 1);
-        traffic.step(640, all);
+        traffic.step(920, all);
         assert_eq!(
             going(&traffic),
             [line("2", "one", 1), line("2", "three", 2)],
             "what 2 reads stays until the next one arrives"
         );
-        traffic.step(1059, all);
+        traffic.step(1619, all);
         assert_eq!(going(&traffic).len(), 2);
-        traffic.step(1060, all);
+        traffic.step(1620, all);
         assert_eq!(going(&traffic), [line("2", "three", 2)]);
-        traffic.step(1280, all);
+        traffic.step(1840, all);
         assert_eq!(
             going(&traffic),
             [line("2", "three", 2), line("1", "back", 1)]
         );
-        assert!(traffic.moves(1919) && !traffic.moves(1920));
+        assert!(traffic.moves(2759) && !traffic.moves(2760));
         // What it says is read a while, with nothing moving, and goes.
-        assert_eq!(traffic.next(1920), Some(640 + SHOWN - 1920));
-        traffic.step(640 + SHOWN, all);
+        assert_eq!(traffic.next(2760), Some(920 + SHOWN - 2760));
+        traffic.step(920 + SHOWN, all);
         assert_eq!(going(&traffic).len(), 2, "it leaves little by little");
-        assert!(traffic.moves(640 + SHOWN));
-        traffic.step(640 + SHOWN + ARRIVAL, all);
+        assert!(traffic.moves(920 + SHOWN));
+        traffic.step(920 + SHOWN + ARRIVAL, all);
         assert_eq!(going(&traffic), [line("1", "back", 1)]);
-        traffic.step(1280 + SHOWN + ARRIVAL, all);
+        traffic.step(1840 + SHOWN + ARRIVAL, all);
         assert_eq!((going(&traffic).len(), traffic.next(9000)), (0, None));
 
         for to in 1..=6 {
@@ -3320,7 +3566,7 @@ mod tests {
         }
         traffic.step(9000, all);
         assert_eq!(going(&traffic).len(), 4);
-        traffic.step(9640, all);
+        traffic.step(9920, all);
         assert_eq!(going(&traffic).len(), 6);
     }
 
@@ -3421,6 +3667,122 @@ mod tests {
         assert_eq!(tied, [2, 3, 4, 5, 6, 7].map(Party::Session));
     }
 
+    /// One end whose other machine is known goes to its box, with its light.
+    /// The other end only says which card it was: nothing is lit again.
+    #[test]
+    fn the_end_that_comes_later_only_moves_the_line() {
+        let ends = || {
+            let mut ends = [message(1, 7, "now"), message(1, 7, "now")];
+            (ends[0].to, ends[1].from) = (Party::Machine("box".into()), Party::Away);
+            ends
+        };
+        let id = || Some("m".to_owned());
+        let ties = |traffic: &Traffic<u32>| -> Vec<_> {
+            let ties = traffic.ties().into_iter();
+            ties.map(|tie| tie.message.clone()).collect()
+        };
+        let [sent, got] = ends();
+        let mut traffic = Traffic::default();
+        traffic.tell_end(sent.clone(), id(), true, 0);
+        traffic.step(0, |_| true);
+        assert_eq!(traffic.lights().len(), 1);
+        assert_eq!(ties(&traffic), std::slice::from_ref(&sent));
+        traffic.tell_end(got.clone(), id(), true, 10);
+        assert_eq!(ties(&traffic), [message(1, 7, "now")]);
+        assert_eq!(
+            traffic.gone[0].message, sent,
+            "it goes as the exact one comes"
+        );
+        let later = TRAVEL + ARRIVAL;
+        traffic.step(later, |_| true);
+        assert_eq!(traffic.lights().len(), 1, "the same message");
+        assert!(traffic.lights()[0].message == sent && !traffic.moves(later));
+
+        // The end that knows it comes last: that is its first light.
+        let mut traffic = Traffic::default();
+        traffic.tell_end(got, id(), true, 0);
+        traffic.step(0, |_| true);
+        assert!(traffic.lights().is_empty());
+        traffic.tell_end(sent.clone(), id(), true, 0);
+        traffic.step(0, |_| true);
+        assert_eq!(traffic.lights()[0].message, message(1, 7, "now"));
+
+        // Nor is it lit yet when the map wasn't seen as the first one came.
+        let [_, got] = ends();
+        let mut traffic = Traffic::default();
+        traffic.tell_end(sent.clone(), id(), false, 0);
+        traffic.tell_end(got, id(), true, 0);
+        traffic.step(0, |_| true);
+        assert_eq!(traffic.lights()[0].message, message(1, 7, "now"));
+
+        // Off the map nothing is lit, and one with no id has its light too.
+        let mut traffic = Traffic::default();
+        traffic.tell_end(sent.clone(), id(), false, 0);
+        traffic.tell_end(sent.clone(), None, true, 0);
+        traffic.step(0, |_| true);
+        assert_eq!((traffic.lights().len(), ties(&traffic)), (1, vec![sent]));
+    }
+
+    /// Only a plain `ssh` with a plain destination says where it goes, and
+    /// nothing else of the command comes with it.
+    #[test]
+    fn an_ssh_says_only_where_it_goes() {
+        let goes = |command: &str| ssh_destinations(command).join(" ");
+        for (command, to) in [
+            ("ssh box", "box"),
+            ("ssh me@box 'cat secret'", "me@box"),
+            ("cd /srv && ssh box ls; ssh me@bee | wc", "box me@bee"),
+            ("ls\nssh box\nssh box uptime", "box"),
+            ("false || ssh box", "box"),
+            ("tailscale ssh me@box 'bash -s' <<'EOF'\nls\nEOF", "me@box"),
+            ("ssh -p 22 -i key -tt -o BatchMode=yes box ls -l", "box"),
+            ("ssh -p2222 -vNL 80:web:80 -l me box", "box"),
+            ("ssh -o \"ConnectTimeout 5\" -i \"$KEY\" box", "box"),
+            ("ssh -4 \\\n  -- box", "box"),
+            ("ssh ssh://me@box:2222 ls", "ssh://me@box:2222"),
+            ("ssh fd7a::1", "fd7a::1"),
+            ("ssh box <<EOF\nssh other\nEOF", "box"),
+            ("ssh box echo $(date) 2>&1 # ; ssh other", "box"),
+        ] {
+            assert_eq!(goes(command), to, "{command}");
+        }
+        for command in [
+            "",
+            "ssh",
+            "ssh -p 22",
+            "ssh \"box\"",
+            "ssh 'box'",
+            "ssh $HOST",
+            "ssh me@$HOST ls",
+            "ssh `cat host` box",
+            "ssh -p $(port of box) box",
+            "ssh box-{1,2}",
+            "ssh me:secret@box",
+            "ssh -z box",
+            // Where these go, if anywhere, isn't what they say.
+            "ssh -o HostName=other box",
+            "ssh -oHostName=other box",
+            "ssh -o 'hostname other' box",
+            "ssh -o \"$OPTION\" box",
+            "ssh -G box",
+            "ssh -O exit box",
+            // Another configuration may call another one that.
+            "ssh -F other box",
+            "ssh -Fother box",
+            // Not a command.
+            "echo ssh box",
+            "echo 'a; ssh box'",
+            "echo \"a\nssh box\"",
+            "# ssh box",
+            "cat <<EOF\nssh box\nEOF",
+            "ssh-add box",
+            "tailscale status ssh box",
+            "echo 'open; ssh box",
+        ] {
+            assert_eq!(goes(command), "", "{command}");
+        }
+    }
+
     /// Only the last few that wrote to each other stay tied: the oldest leaves
     /// first, but never while its light is on the way.
     #[test]
@@ -3456,14 +3818,14 @@ mod tests {
     /// room on the same way, from wherever it was.
     #[test]
     fn what_unfolds_comes_out_of_its_line() {
-        use SessionState::{Idle, Working};
-        let mut sessions = vec![session(1, Working), session(2, Idle)];
+        use SessionState::{Asleep, Working};
+        let mut sessions = vec![session(1, Working), session(2, Asleep)];
         let mut other = session(3, Working);
         other.machine = Some(site("bee"));
         sessions.push(other);
         let mut folds = Folds::default();
         let laid = |folds: &mut Folds<u32>| {
-            let boxes = folds.boxes(&sessions, "", 3, None, &[]);
+            let boxes = folds.boxes(&sessions, "", None, &[]);
             let map = lay_out(&boxes, 900., |_| Carries::default());
             let items = map.items.iter();
             let items = items.map(|item| (item.spot.clone(), item.place, item.hangs));
@@ -3487,7 +3849,7 @@ mod tests {
         folds.toggle(&None);
         let after = laid(&mut folds);
         let on_the_way = |part: f32, folds: &mut Folds<u32>| {
-            let boxes = folds.boxes(&sessions, "", 3, None, &[]);
+            let boxes = folds.boxes(&sessions, "", None, &[]);
             let mut map = lay_out(&boxes, 900., |_| Carries::default());
             before.on_the_way(&mut map, part);
             let at = |spot| {
@@ -3609,7 +3971,6 @@ mod tests {
     fn over(way: &[At], card: &Place) -> bool {
         way.windows(2).any(|ends| {
             let (one, other) = (ends[0], ends[1]);
-            assert!(one.0 == other.0 || one.1 == other.1, "{way:?}");
             one.0.max(other.0) > card.left + 1.
                 && one.0.min(other.0) < card.left + card.width - 1.
                 && one.1.max(other.1) > card.top + 1.
@@ -3617,8 +3978,8 @@ mod tests {
         })
     }
 
-    /// A light and an arrow go from one card to the other over none of the
-    /// map, whichever they are, and two arrows never go over each other.
+    /// A light goes from one card to the other over none of the map, unless
+    /// there is a column between them.
     #[test]
     fn the_ways_cross_no_card() {
         let sessions: Vec<_> = (0..14)
@@ -3632,7 +3993,7 @@ mod tests {
             })
             .collect();
         for width in [300., 500., 900.] {
-            let boxes = Folds::default().boxes(&sessions, "", columns(width), None, &[]);
+            let boxes = Folds::default().boxes(&sessions, "", None, &[]);
             let carries = |entry: &SessionEntry<u32>| Carries {
                 lines: subagent_lines(entry.subagents, false),
                 folds: subagents_fold(entry.subagents),
@@ -3678,71 +4039,72 @@ mod tests {
                         clear(&way) && edge(way[0], from) && edge(*way.last().unwrap(), &agent)
                     );
                 }
+                // To the edge of the other machine's box, by the room beside
+                // its column.
+                let other = map.boxes[usize::from(one.machine.is_none())];
+                let way = curve_to_box(*from, other, width);
+                assert!(clear(&way) && edge(way[0], from), "{width} {way:?}");
+                let (x, y) = *way.last().unwrap();
+                let side = match other.top > from.top {
+                    true => other.top,
+                    false => other.top + other.height,
+                };
+                assert!((y - side).abs() < 0.1);
+                assert!(x > other.left && x < other.left + other.width);
                 for (to, other, _) in cards.iter().filter(|(_, other, _)| other.key != one.key) {
-                    let apart = one.machine != other.machine;
-                    let way = way_between(*from, *to, apart, width, &[]);
+                    let way = curve_between(*from, *to, width);
+                    let near = (from.left - to.left).abs() <= from.width + COLUMN_GAP + 1.;
                     assert!(
-                        clear(&way),
+                        !near || clear(&way),
                         "{width}: {} to {}: {way:?}",
                         one.key,
                         other.key
                     );
                     assert!(edge(way[0], from) && edge(*way.last().unwrap(), to));
                     assert!(way.iter().all(|(x, _)| (0. ..=width).contains(x)));
+                    let back = curve_between(*to, *from, width);
+                    let same = way.iter().zip(back.iter().rev());
+                    let same = same.map(|(one, other)| far(*one, *other));
+                    assert!(same.fold(0., f32::max) < 0.1, "the same one both ways");
+                    // It doesn't look like two that stop at the one between.
+                    if !near && from.top == to.top {
+                        assert!(way.iter().any(|(_, y)| *y < from.top));
+                    }
                 }
-            }
-            // No line goes through what an arrow says, its own neither, which
-            // is over no card.
-            let two = |from: Place, to: Place, apart| {
-                let way = way_between(from, to, apart, width, &[]);
-                let back = way_between(to, from, apart, width, std::slice::from_ref(&way));
-                let ways = [way, back];
-                for ix in 0..2 {
-                    let words = words_of(&ways, ix, (52., 26.), &[]).expect("room for them");
-                    assert!(
-                        !ways.iter().any(|way| over(way, &words)),
-                        "{ways:?} {words:?}"
-                    );
-                    let meets = |card: &Place| {
-                        card.left < words.left + words.width
-                            && words.left < card.left + card.width
-                            && card.top < words.top + words.height
-                            && words.top < card.top + card.height
-                    };
-                    assert!(!solid.iter().any(meets), "{words:?}");
-                }
-            };
-            for (from, one, _) in cards.iter().filter(|_| columns(width) > 1) {
-                for (to, other, _) in cards.iter().filter(|(_, other, _)| other.key != one.key) {
-                    two(*from, *to, one.machine != other.machine);
-                }
-            }
-            // Three that share their way.
-            let mut ways: Vec<Vec<At>> = Vec::new();
-            for (one, other) in [(0, 1), (0, 4), (3, 1)] {
-                let way = way_between(cards[one].0, cards[other].0, false, width, &ways);
-                assert!(
-                    clear(&way) && ways.iter().all(|before| !over_each_other(before, &way)),
-                    "{width}"
-                );
-                ways.push(way);
             }
         }
     }
 
-    /// An arrow says the start of its message by whole words.
+    /// A light goes in an arc from the middle of one card to the other's.
     #[test]
-    fn an_arrow_says_the_start_in_two_lines() {
-        assert_eq!(
-            two_lines("The memory code is yours", 10),
-            ["The memory", "code is…"]
-        );
-        assert_eq!(two_lines("Passed #2531", 10), ["Passed", "#2531"]);
-        assert_eq!(two_lines("Go on", 10), ["Go on", ""]);
-        assert_eq!(
-            two_lines("waiting_on_forever and", 10),
-            ["waiting_o…", "and"]
-        );
+    fn a_light_goes_in_an_arc() {
+        let card = |left: f32, top: f32| Place {
+            left,
+            top,
+            width: 200.,
+            height: CARD_HEAD,
+        };
+        let middle = |card: Place| (card.left + 100., card.top + CARD_HEAD / 2.);
+        let cards = [
+            card(30., 40.),
+            card(290., 40.),
+            card(550., 40.),
+            card(30., 400.),
+        ];
+        for (from, to) in [(0, 1), (2, 0), (0, 3), (3, 0), (2, 3), (3, 2)] {
+            let way = arc_between(cards[from], cards[to], 780.);
+            let (start, end) = (middle(cards[from]), middle(cards[to]));
+            assert!(far(way[0], start) < 0.1 && far(way[CURVE], end) < 0.1);
+            assert!(length(&way) > far(start, end) + 5., "it bends");
+            let inside = |(x, y): &At| (0. ..=780.).contains(x) && *y >= 0.;
+            assert!(way.iter().all(inside), "{way:?}");
+            let straight = (start.1 + end.1) / 2.;
+            let (x, y) = way[CURVE / 2];
+            match start.0 == end.0 {
+                true => assert!(x > start.0, "to where there is room"),
+                false => assert!(y < straight, "upwards"),
+            }
+        }
     }
 
     /// A light whose ends are out of sight goes from edge to edge.
@@ -3771,13 +4133,13 @@ mod tests {
     #[test]
     fn sessions_that_write_to_each_other_show() {
         let sessions = [
-            session(1, SessionState::Idle),
-            session(2, SessionState::Idle),
+            session(1, SessionState::Asleep),
+            session(2, SessionState::Asleep),
         ];
         let mut folds = Folds::default();
         folds.tie([1]);
         let shown = |folds: &mut Folds<u32>| {
-            let boxes = folds.boxes(&sessions, "", 3, None, &[]);
+            let boxes = folds.boxes(&sessions, "", None, &[]);
             boxes[0]
                 .cards
                 .iter()
@@ -3789,7 +4151,7 @@ mod tests {
         folds.tie([]);
         assert!(shown(&mut folds).is_empty());
         folds.tie([1, 2]);
-        let boxes = folds.boxes(&sessions, "", 3, None, &[]);
+        let boxes = folds.boxes(&sessions, "", None, &[]);
         let tall = |says| {
             let carries = |entry: &SessionEntry<u32>| Carries {
                 says: says && entry.key == 1,

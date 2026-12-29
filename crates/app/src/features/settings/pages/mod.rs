@@ -104,7 +104,7 @@ fn reading_configuration(cx: &App) -> AnyElement {
         .justify_center()
         .text_sm()
         .text_color(ui::muted())
-        .child(Spinner::new().small().color(ui::accent()))
+        .child(Spinner::new().small().color(ui::accent_icon()))
         .child(language::text(cx, "settings.reading"))
         .into_any_element()
 }

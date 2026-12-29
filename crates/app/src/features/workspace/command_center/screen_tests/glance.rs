@@ -8,7 +8,7 @@ use gpui_kit::component::notification::Notification;
 use super::*;
 
 impl Home {
-    fn resized(&mut self, width: f32, height: f32, scale: f32) {
+    pub(super) fn resized(&mut self, width: f32, height: f32, scale: f32) {
         self.cx.simulate_resize(size(px(width), px(height)));
         self.cx
             .update(|_, cx| gpui_kit::component::Theme::global_mut(cx).font_size = px(16. * scale));
@@ -24,11 +24,11 @@ impl Home {
         self.cx.run_until_parked();
     }
 
-    fn toasts(&mut self) -> usize {
+    pub(super) fn toasts(&mut self) -> usize {
         self.cx.update(|window, cx| window.notifications(cx).len())
     }
 
-    fn unseen(&self, tab: usize) -> bool {
+    pub(super) fn unseen(&self, tab: usize) -> bool {
         self.workspace.read_with(&self.cx, |ws, _| {
             let mut tabs = ws.spaces.iter().flat_map(|space| &space.tabs);
             let tab = tabs.find(|found| found.id == tab).unwrap();
@@ -37,17 +37,19 @@ impl Home {
     }
 }
 
-/// S24: what works, failed or finished unseen has its card while there is room,
-/// however many quiet ones there are.
+/// S24: what works, failed or finished unseen has its card however many quiet
+/// ones there are, which take the room that is left.
 #[gpui::test]
 fn what_goes_on_has_its_card(cx: &mut TestAppContext) {
     let mut home = Home::with_quiet(cx, 40);
     home.turn(TWO, "stop");
     home.works(ONE);
-    let cards = home.labels("command-center-card");
-    assert_eq!(cards, ["One, working, A", "Two, finished, A"]);
+    let mut cards = vec!["One, working, A".to_string()];
+    cards.extend((0..9).map(|n| format!("Quiet {n}, not opened yet, A")));
+    cards.extend(["Three, idle, B".into(), "Two, finished, A".into()]);
+    assert_eq!(home.labels("command-center-card"), cards);
     let fold = home.labels("command-center-fold");
-    assert_eq!(fold, ["Show 1 idle, 40 not opened yet"]);
+    assert_eq!(fold, ["Show 31 not opened yet"]);
 }
 
 /// S14: under the ones that need the user go the ones that failed, with why,

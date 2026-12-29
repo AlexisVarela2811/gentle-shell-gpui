@@ -259,14 +259,17 @@ impl PiProcess {
     /// `command` must be a JSON object with a `type`; an `id` is assigned
     /// here. The command is written now and the future holds only the
     /// response channel, so a request still waiting (a quiet `bash`, a
-    /// compaction) never keeps the process alive.
+    /// compaction) never keeps the process alive. One the process left
+    /// unanswered fails as [`std::io::ErrorKind::ConnectionAborted`].
     pub fn request(&self, command: Value) -> impl Future<Output = Result<Response>> + use<> {
         let sent = self.send(command);
         async move {
-            let response = sent?
-                .recv()
-                .await
-                .map_err(|_| anyhow!("gentle-shell exited before answering"))?;
+            let response = sent?.recv().await.map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "gentle-shell exited before answering",
+                )
+            })?;
             if response.success {
                 Ok(response)
             } else {

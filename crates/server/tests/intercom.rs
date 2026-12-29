@@ -19,7 +19,8 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// what `session_intercom` asked them to `asked` and keep their alias in
 /// `alias-<pid>`; `by-hand` makes an agent start already reachable. Files
 /// named `old`, `slow-help`, `fail-serve`, `dies`, `theirs`, `stuck`, `check`,
-/// `slow-on`, `fail-off` and `old-agent` change how it answers.
+/// `slow-on`, `hold-on`, `fail-off` and `old-agent` change how it answers. An
+/// agent asked to turn on empties `hold-on` and answers once it is gone.
 const STAND_IN: &str = r#"#!/bin/sh
 folder=${PWD%/project}; folder=${folder##*/}
 cd "$GS_HOME"
@@ -94,6 +95,7 @@ while IFS= read -r line; do
       case "$line" in
         *'\"action\":\"on\"'*)
           if [ -s slow-on ]; then wait=$(cat slow-on); : > slow-on; sleep "$wait"; fi
+          if [ -s hold-on ]; then : > hold-on; while [ -f hold-on ]; do sleep .1; done; fi
           if [ -s "alias-$$" ] && [ "$(cat "alias-$$")" != "$alias" ]; then
             ok=false; error=session_intercom_refused
           else
@@ -826,6 +828,125 @@ fn a_session_still_turning_on_is_turned_off() {
     done(&on_a, Ask::Stop { address: b.address });
     until("turned off", || a.read("asked") == "on project\noff\n");
     until("stopped", || a.read("serve.log") == "stopped\n");
+}
+
+/// A session whose turning off got no thread is asked again, and the intercom
+/// stops after it. Root has no such limit.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_the_system_gave_no_thread_is_asked_again() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let (a, b) = two("thread");
+    let (on_a, on_b) = (a.client(), b.client());
+    a.open(&on_a);
+    a.put("hold-on", "yes");
+    turn_on((&a, &on_a), (&b, &on_b));
+    until("asking", || a.read("hold-on").is_empty());
+    done(&on_a, Ask::Stop { address: b.address });
+    let limit = NoThreads::for_server(&a);
+    a.take("hold-on");
+    let log = a.dir.join("state/server.log");
+    until("got no thread", || {
+        std::fs::read_to_string(&log).is_ok_and(|log| log.contains("intercom: session"))
+    });
+    drop(limit);
+    until("turned off", || a.read("asked") == "on project\noff\n");
+    until("stopped", || a.read("serve.log") == "stopped\n");
+}
+
+/// While it lives, a server can't start a thread or a process.
+#[cfg(target_os = "linux")]
+struct NoThreads {
+    server: i32,
+    had: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl NoThreads {
+    fn for_server(machine: &Machine) -> Self {
+        let server = machine.read("server.pid").trim().parse().unwrap();
+        let had = limit_threads(server, 0).unwrap();
+        Self { server, had }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for NoThreads {
+    fn drop(&mut self) {
+        let _ = limit_threads(self.server, self.had);
+    }
+}
+
+/// Let `pid` start no thread or process past `most` of its user's; what it
+/// had.
+#[cfg(target_os = "linux")]
+fn limit_threads(pid: i32, most: u64) -> std::io::Result<u64> {
+    let mut limit = libc::rlimit64 {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let kind = libc::RLIMIT_NPROC;
+    // SAFETY: `limit` outlives both calls, which only fill or read it.
+    let failed = unsafe {
+        libc::prlimit64(pid, kind, std::ptr::null(), &mut limit) != 0 || {
+            let had = std::mem::replace(&mut limit.rlim_cur, most);
+            let failed = libc::prlimit64(pid, kind, &limit, std::ptr::null_mut()) != 0;
+            limit.rlim_cur = had;
+            failed
+        }
+    };
+    if failed {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(limit.rlim_cur)
+}
+
+/// A machine whose access couldn't be taken away is cut off at once, without
+/// waiting for a session that is still turning on.
+#[test]
+fn a_machine_that_may_still_have_access_is_cut_off_at_once() {
+    let (a, b) = two("access");
+    let (on_a, on_b) = (a.client(), b.client());
+    a.open(&on_a);
+    a.put("slow-on", "5");
+    turn_on((&a, &on_a), (&b, &on_b));
+    until("asking", || a.read("slow-on").is_empty());
+    a.put("stuck", "");
+    let stop = || ask(&on_a, Ask::Stop { address: b.address });
+    let failed = intercom::failure(&stop()).map(|(code, _)| code.to_string());
+    assert_eq!(failed.as_deref(), Some("broken"));
+    assert_eq!(a.read("serve.log"), "stopped\n");
+    assert_eq!(a.read("asked"), "", "the session is still turning on");
+    until("turned off", || a.read("asked") == "on project\noff\n");
+    // Asking again takes the rest away.
+    a.take("stuck");
+    assert_eq!(State::parse(&stop()).unwrap().links, []);
+    assert!(a.kept().is_empty());
+}
+
+/// Turned on again before its agent turned off, a session is asked again: the
+/// intercom it was in was cut off.
+#[test]
+fn a_session_of_an_intercom_cut_off_is_asked_again() {
+    let (a, b) = two("again");
+    let (on_a, on_b) = (a.client(), b.client());
+    a.open(&on_a);
+    turn_on((&a, &on_a), (&b, &on_b));
+    until("reached", || a.read("asked") == "on project\n");
+    a.put("stuck", "");
+    a.put("fail-off", "");
+    let stopped = ask(&on_a, Ask::Stop { address: b.address });
+    assert!(intercom::failure(&stopped).is_some(), "{stopped}");
+    assert_eq!(a.read("serve.log"), "stopped\n");
+    until("refused", || !a.dir.join("home/fail-off").exists());
+    a.take("stuck");
+    turn_on((&a, &on_a), (&b, &on_b));
+    until("asked again", || {
+        let asked = a.read("asked");
+        asked.lines().filter(|line| *line == "on project").count() == 2
+    });
 }
 
 /// An off that couldn't be saved is saved by the next one: a restart would

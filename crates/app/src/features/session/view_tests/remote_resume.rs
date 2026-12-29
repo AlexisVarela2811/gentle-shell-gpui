@@ -179,7 +179,7 @@ fn workspace_startup_waits_out_a_disconnect(cx: &mut TestAppContext) {
         tab.read_with(cx, |view, _| view.reconnecting)
     });
     tab.read_with(cx, |view, _| {
-        assert_eq!(view.backend.pending_prompt.as_deref(), Some("!echo queued"));
+        assert_eq!(view.waiting_text(), Some("!echo queued"));
         assert!(view.transcript.items.is_empty());
         assert!(view.backend_booting());
     });
@@ -208,7 +208,7 @@ fn workspace_startup_waits_out_a_disconnect(cx: &mut TestAppContext) {
     played.session.deliver(&snapshot);
     tab.update_in(cx, |view, window, cx| {
         view.handle_batch([played.items.try_recv().unwrap()], window, cx);
-        assert_eq!(view.backend.pending_prompt.as_deref(), Some("!echo queued"));
+        assert_eq!(view.waiting_text(), Some("!echo queued"));
         assert!(view.session_file().is_none());
     });
     let answer = |message: &Value| {
@@ -261,6 +261,55 @@ fn workspace_startup_waits_out_a_disconnect(cx: &mut TestAppContext) {
         commands,
         [&json!({"type": "bash", "command": "echo queued", "excludeFromContext": false})]
     );
+}
+
+/// The session to resume isn't opened after all: a message with images that
+/// waited for its model comes back, and the blank one there is gets nothing.
+#[gpui::test]
+fn images_for_a_session_not_resumed_come_back(cx: &mut TestAppContext) {
+    use super::super::SessionEvent;
+    use super::super::attachments::Attachment;
+    use super::super::command_center::{Refused, Taken};
+    use super::super::message::{Attached, Message};
+
+    let (tab, cx) = super::tab(cx);
+    let mut played = Played::attach(&tab, cx);
+    let settled = Rc::new(RefCell::new(Vec::new()));
+    let told = settled.clone();
+    let _telling = cx.update(|_, cx| {
+        cx.subscribe(&tab, move |_, event, _| {
+            if let SessionEvent::Settled { refused, .. } = event {
+                told.borrow_mut().push(refused.clone());
+            }
+        })
+    });
+    tab.update_in(cx, |view, window, cx| {
+        view.workspace_linked(cx);
+        view.backend.pending_session = Some("saved.jsonl".into());
+        let image = Attachment::from_bytes("a.png", super::PNG.to_vec()).unwrap();
+        let attached = Attached {
+            images: vec![image],
+            ..Attached::default()
+        };
+        let message = Message::new("[Image #1]", attached);
+        assert_eq!(view.send_message(message, window, cx), Ok(Taken::OnceUp));
+    });
+    let answer = |message: &Value| match message["command"]["type"].as_str() {
+        Some("switch_session") => vec![relay::response(
+            "7",
+            message["id"].as_str().unwrap(),
+            json!({"type": "response", "command": "switch_session", "success": true,
+                "data": {"cancelled": true}}),
+        )],
+        _ => studio(message),
+    };
+    played.play(&tab, cx, &answer, |cx| {
+        tab.read_with(cx, |view, _| !view.holds_message()) && !settled.borrow().is_empty()
+    });
+    let mut sent = played.sent.iter();
+    assert!(!sent.any(|it| it["command"]["message"] == "[Image #1]"));
+    let moved = "Its tab shows another conversation now. Choose it again to write to that one.";
+    assert_eq!(*settled.borrow(), [Some(Refused::Unfit(moved.into()))]);
 }
 
 /// One of [`MACHINE`]'s saved sessions, as its Gentle Shell lists it.

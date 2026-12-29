@@ -170,7 +170,7 @@ impl SettingsView {
                     .gap_2()
                     .text_xs()
                     .text_color(ui::muted())
-                    .child(Spinner::new().xsmall().color(ui::accent()))
+                    .child(Spinner::new().xsmall().color(ui::accent_icon()))
                     .child(language::text(cx, "settings.devices.looking")),
             );
         };
@@ -272,7 +272,7 @@ impl SettingsView {
                         .gap_2()
                         .text_xs()
                         .text_color(ui::muted())
-                        .child(Spinner::new().xsmall().color(ui::accent()))
+                        .child(Spinner::new().xsmall().color(ui::accent_icon()))
                         .child(format!("{job}…")),
                 )
             })

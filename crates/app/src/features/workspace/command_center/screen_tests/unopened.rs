@@ -104,8 +104,12 @@ fn a_question_shows_and_is_answered_before_its_tab_is_built(cx: &mut TestAppCont
     home.says("1. Deploy: Where to?");
     home.click("command-center-row-1");
     home.redraw();
-    home.quiet_about("Open it to read it and answer");
+    home.quiet_about("Load it to read it here");
     assert!(home.shows("command-center-option-1"));
+    assert!(
+        home.shows("command-center-load"),
+        "the rest of it loads too"
+    );
 
     let details = home.asked(&server, "request");
     assert_eq!(details["command"]["type"], "get_session_details");
@@ -146,7 +150,7 @@ fn own_words_reach_a_session_of_another_machine(cx: &mut TestAppContext) {
     // Its server doesn't say yet that it takes an answer from here: as before.
     home.click("command-center-row-1");
     home.redraw();
-    home.says("Open it to read it and answer");
+    home.says("Load it to read it here");
     home.click("command-center-see-all");
     let server = home.answers(&there, None, &[asks("far", choice("q1"))]);
     home.click("command-center-row-1");

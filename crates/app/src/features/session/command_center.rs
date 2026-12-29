@@ -6,11 +6,12 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use gentle_core::activity::ThreadItem;
-use gentle_core::command_center::{AgentNumbers, Letter, ToDo, writes};
+use gentle_core::command_center::{AgentNumbers, Letter, ToDo, ssh_destinations, writes};
 use gentle_core::questionnaire;
+use gentle_core::resources::{self, Kind, Resource};
 use gentle_core::text::first_line;
 use gentle_core::tools;
-use gentle_core::transcript::{Block, Dirty, Item};
+use gentle_core::transcript::{Block, Dirty, Item, ToolStatus};
 use gpui_kit::*;
 use pi_rpc::UiMethod;
 use pi_rpc::desktop_rpc::SessionQuestionContext;
@@ -18,10 +19,12 @@ use pi_rpc::remote::relay::{Question, SessionInfo};
 use serde_json::Value;
 
 use super::events::{content_text, tool_output};
-use super::state::BackendStatus;
+use super::message::Message;
+use super::state::{BackendStatus, Preload};
 use super::submit::shell_command;
 pub(crate) use super::view::{checkbox_box, checkbox_option};
 use super::{SessionEvent, SessionView};
+use crate::features::browser::external;
 use crate::shared::language;
 
 /// The windows that show the Command center now.
@@ -250,7 +253,7 @@ pub(crate) enum Taken {
 }
 
 /// Why a session didn't take a message: nothing was sent or kept.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NotTaken {
     /// It says nothing: blank, or a `!` with no command.
     Empty,
@@ -262,6 +265,28 @@ pub(crate) enum NotTaken {
     Away,
     /// Its agent stopped or couldn't start.
     Stopped,
+    /// What goes with it can't go to this session, and why.
+    Unfit(String),
+}
+
+/// Why a message a session took didn't go after all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// What its agent said.
+    Agent(String),
+    /// What goes with it can't, as [`NotTaken::Unfit`] says.
+    Unfit(String),
+}
+
+/// What the tab holds of its session's conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Loaded {
+    /// Nothing, and nothing is on its way ([`SessionView::load`]).
+    No,
+    Loading,
+    /// Its agent stopped or couldn't start before it told it, and why.
+    Failed(String),
+    Yes,
 }
 
 impl SubagentState {
@@ -437,7 +462,8 @@ impl SessionView {
         self.identity.session_id()
     }
 
-    /// Tell who wrote to whom with this `event` of the agent, if somebody did.
+    /// Tell who wrote to whom with this `event` of the agent, if somebody did,
+    /// and where the `ssh` it runs goes: nothing else of its command.
     pub(super) fn tell_letters(&mut self, event: &Value, cx: &mut Context<Self>) {
         let part = |key: &str| event[key].as_str().unwrap_or_default();
         let (call, tool) = (part("toolCallId"), part("toolName"));
@@ -447,6 +473,13 @@ impl SessionView {
                 let launches = &mut self.activity.launches;
                 launches.started(call, tool, &event["args"], &now);
                 Vec::new()
+            }
+            "tool_execution_start" if matches!(tool, "bash" | "bash_background") => {
+                let command = event["args"]["command"].as_str();
+                for to in ssh_destinations(command.unwrap_or_default()) {
+                    cx.emit(SessionEvent::RanSsh(to));
+                }
+                return;
             }
             "tool_execution_end" if writes(tool) => {
                 let args = self.tool_args(call).cloned().unwrap_or_default();
@@ -496,6 +529,59 @@ impl SessionView {
         )
     }
 
+    /// Whether its agent was ever asked to start, or its session followed.
+    pub(crate) fn started(&self) -> bool {
+        self.backend.started
+    }
+
+    /// Whether its conversation is still to come: before it does, not even
+    /// whether a turn runs is known.
+    fn conversation_due(&self) -> bool {
+        matches!(self.backend.status, BackendStatus::Starting)
+            || self.awaiting_workspace_snapshot
+            || (self.remote.is_some() && self.remote_shown.is_none())
+    }
+
+    /// What it holds of its session, to be read without its tab. One that
+    /// starts with a message for it says so instead of loading.
+    pub(crate) fn loaded(&self, cx: &App) -> Loaded {
+        if !self.started() {
+            return Loaded::No;
+        }
+        // What the tab says of an exit is no conversation.
+        let mut items = self.transcript.items.iter();
+        let holds = items.any(|item| !matches!(item, Item::Notice { .. }));
+        if self.stopped() {
+            if self.remote_shown.is_some() || (holds && !self.follows_a_server()) {
+                return Loaded::Yes;
+            }
+            let why = self.failure(cx);
+            let why = why.or_else(|| Some(self.stopped_card_text(cx)?.1));
+            return Loaded::Failed(why.unwrap_or_default());
+        }
+        let due = self.conversation_due() || self.backend.preload == Preload::Reading;
+        // What was read stays to be read while its agent starts again.
+        if self.holds_message() || holds || !due {
+            return Loaded::Yes;
+        }
+        // Asleep when its machine came back, awake by now or not: nothing
+        // attached it again, or nothing answered.
+        if self.reconnecting && self.attaches_when_asked(cx) {
+            return Loaded::No;
+        }
+        Loaded::Loading
+    }
+
+    /// Bring its conversation, as showing its tab does: its agent starts
+    /// unless a server runs it already, and one asleep wakes.
+    pub(crate) fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reconnecting {
+            self.attach_deferred(true, cx);
+        } else {
+            self.ensure_started(window, cx);
+        }
+    }
+
     /// Whether a message it took waits for its agent to be up.
     pub(crate) fn message_waits(&self) -> bool {
         self.holds_message() && !self.stopped()
@@ -506,8 +592,14 @@ impl SessionView {
         self.backend.pending_prompt.is_some()
     }
 
+    #[cfg(test)]
+    pub(super) fn waiting_text(&self) -> Option<&str> {
+        let waiting = self.backend.pending_prompt.as_ref();
+        waiting.map(|message| message.text.as_str())
+    }
+
     /// Take back the message that waits for its agent: it gets it no more.
-    pub(crate) fn take_waiting_message(&mut self) -> Option<String> {
+    pub(crate) fn take_waiting_message(&mut self) -> Option<Message> {
         self.backend.pending_prompt.take()
     }
 
@@ -686,8 +778,35 @@ impl SessionView {
         at.and_then(said).or_else(|| self.history.last_said())
     }
 
-    /// Bring [`Self::last_said`] up to date with what changed in the
-    /// conversation: `dirty` on screen, or in the live end while older pages
+    /// The pages its conversation names and the files it wrote, as far as it is
+    /// loaded.
+    pub(crate) fn points(&self) -> Vec<Resource> {
+        resources::latest(self.points.iter().map(|(_, resource)| resource))
+    }
+
+    /// Open `resource` where the links of its conversation do. A file or a
+    /// local page of another machine isn't here: its address is copied.
+    pub(crate) fn open_resource(&mut self, resource: &Resource, cx: &mut Context<Self>) {
+        let at = resource.at.clone();
+        match resource.kind {
+            Kind::File | Kind::Local if self.is_remote() => self.copy_text(at, cx),
+            Kind::File => {
+                if let Some(found) = self.paths.of_tool(&at) {
+                    cx.emit(SessionEvent::OpenFile {
+                        path: found.path,
+                        line: found.line,
+                    });
+                }
+            }
+            _ if self.is_remote() || external::agent_pages(cx).outside() => {
+                external::open(&at, cx);
+            }
+            _ => cx.emit(SessionEvent::OpenWeb(at)),
+        }
+    }
+
+    /// Bring [`Self::last_said`] and [`Self::points`] up to date with what
+    /// changed in the conversation: `dirty` on screen, or in the live end while older pages
     /// are.
     pub(super) fn sync_last_said(&mut self, dirty: Option<Dirty>) {
         let (transcript, dirty) = match self.history.detached() {
@@ -703,6 +822,11 @@ impl SessionView {
         let find = |items: &[Item]| items.iter().rposition(|item| said(item).is_some());
         let from = dirty.from.min(transcript.items.len());
         let (before, changed) = transcript.items.split_at(from);
+        self.points.retain(|(ix, _)| *ix < from);
+        for (ix, item) in changed.iter().enumerate() {
+            let points = points_to(item).into_iter();
+            self.points.extend(points.map(|to| (from + ix, to)));
+        }
         self.said_at = match (find(changed), self.said_at) {
             (Some(ix), _) => Some(from + ix),
             (None, Some(ix)) if ix < from => Some(ix),
@@ -712,19 +836,21 @@ impl SessionView {
         };
     }
 
-    /// Send `text` as typing it in the composer would (a steer while a turn
+    /// Send `message` as typing it in the composer would (a steer while a turn
     /// runs, a `!command`, a native command), leaving the composer as it is.
     /// A session not up yet starts, or attaches again, and gets it then.
-    /// An error says why it can't take it: nothing was sent or kept.
+    /// An error says why it can't take it: nothing was sent or kept. What only
+    /// the disk or its agent can tell comes with [`SessionEvent::Settled`].
     pub(crate) fn send_message(
         &mut self,
-        text: &str,
+        message: impl Into<Message>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Taken, NotTaken> {
-        let text = text.trim();
+        let mut message = message.into();
+        message.text = message.text.trim().to_string();
         let no_command = |command| shell_command(command).is_none();
-        if text.is_empty() || text.strip_prefix('!').is_some_and(no_command) {
+        if message.is_blank() || message.text.strip_prefix('!').is_some_and(no_command) {
             return Err(NotTaken::Empty);
         }
         let switching = self.conversation() != self.conversation_shown();
@@ -734,28 +860,26 @@ impl SessionView {
         if self.backend.pending_prompt.is_some() {
             return Err(NotTaken::OneWaits);
         }
-        if self.reconnecting && !self.attach_deferred(cx) {
+        if let Some(why) = self.unfit(&message, cx) {
+            return Err(NotTaken::Unfit(why));
+        }
+        if self.reconnecting && !self.attach_deferred(false, cx) {
             return Err(NotTaken::Away);
         }
         let waits = self.reconnecting
             || match self.backend.status {
                 _ if !self.backend.started => true,
-                BackendStatus::Starting => true,
-                // Before its first snapshot the tab can't tell whether a turn
-                // runs.
-                BackendStatus::Ready(_) => {
-                    self.awaiting_workspace_snapshot
-                        || (self.remote.is_some() && self.remote_shown.is_none())
-                }
+                BackendStatus::Starting | BackendStatus::Ready(_) => self.conversation_due(),
                 BackendStatus::Failed(_)
                 | BackendStatus::Exited(_)
                 | BackendStatus::FolderMissing => return Err(NotTaken::Stopped),
             };
+        self.backend.pending_prompt = Some(message);
+        self.backend.prompt_for = self.conversation();
         if !waits {
-            self.run_from_outside(text.to_string(), cx);
+            self.run_pending_prompt(cx);
             return Ok(Taken::Now);
         }
-        self.backend.pending_prompt = Some(text.to_string());
         self.ensure_started(window, cx);
         if matches!(
             self.backend.status,
@@ -799,6 +923,32 @@ fn step(item: &ThreadItem) -> Option<Step> {
 pub(crate) fn listed_failure(info: &SessionInfo, cx: &App) -> String {
     let stopped = || language::text(cx, "session.view.stopped");
     info.error.clone().unwrap_or_else(stopped)
+}
+
+/// The pages that `item` names, when somebody wrote it, or the file it wrote.
+/// What a command prints or a file holds isn't the session's.
+fn points_to(item: &Item) -> Vec<Resource> {
+    match item {
+        Item::User { text, .. } | Item::Custom { text, .. } => resources::links(text),
+        Item::Assistant { blocks, .. } => {
+            let texts = blocks.iter().filter_map(|block| match block {
+                Block::Text(text) => Some(resources::links(text)),
+                _ => None,
+            });
+            texts.flatten().collect()
+        }
+        Item::Tool {
+            name,
+            args,
+            status: ToolStatus::Done,
+            ..
+        } if matches!(name.as_str(), "edit" | "write") => {
+            let path = args["path"].as_str().map(str::trim);
+            let path = path.filter(|path| !path.is_empty());
+            path.map(Resource::file).into_iter().collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// What an assistant message says: its last text that isn't blank.

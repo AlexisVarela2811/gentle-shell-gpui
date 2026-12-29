@@ -24,6 +24,7 @@ Generated from the git history by `scripts/credits.sh` (bots left out; `.mailmap
 - FrankiNarvaez (@FrankiNarvaez)
 - FranklinF25 (@FranklinF25)
 - frodrd00 (@frodrd00)
+- gonzalobuassodev (@gonzalobuassodev)
 - Héctor Martínez Resendiz (@hectormr206)
 - Ismael Osuna (@ismaelosuna7824)
 - Ividni (@Ividni)

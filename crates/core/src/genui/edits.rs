@@ -23,6 +23,11 @@ pub trait Editable: Clone + PartialEq {
     fn describe(change: &Self::Change, before: &Self, after: &Self) -> String;
     /// The spec as the wire JSON.
     fn to_value(&self) -> Value;
+    /// How many changes the user sees between `old` and `new`: zero only when
+    /// [`Editable::diff`] has none.
+    fn count(old: &Self, new: &Self) -> usize {
+        Self::diff(old, new).len()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -59,7 +64,7 @@ impl<S: Editable> Edits<S> {
     }
 
     pub fn pending(&self) -> usize {
-        self.changes().len()
+        S::count(&self.base, &self.working)
     }
 
     /// Apply one user edit; a refused one leaves everything as it was.

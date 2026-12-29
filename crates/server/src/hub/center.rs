@@ -123,8 +123,7 @@ fn word(state: SessionState) -> &'static str {
 /// session, `center`: its state, its project's name, told apart from another
 /// one called the same, and, when it needs the user, its number. To each
 /// machine, `center`: its place among the boxes, its name, the sessions with a
-/// card, in order, and the folded ones by state. In one column every session
-/// that isn't quiet has its card.
+/// card, in order, and the folded ones by state: the same as on the desktop.
 pub fn arrange(machines: &mut [Value]) {
     let (mut entries, mut sites) = (Vec::new(), Vec::new());
     for (at, machine) in machines.iter().enumerate() {
@@ -185,7 +184,7 @@ pub fn arrange(machines: &mut [Value]) {
         // Unfolded, to name what each one folds.
         folds.toggle(&(site.id != THIS).then(|| site.id.clone()));
     }
-    let boxes = folds.boxes(&entries, "", entries.len(), None, &[]);
+    let boxes = folds.boxes(&entries, "", None, &[]);
     let ids: Vec<Vec<Value>> = machines
         .iter()
         .map(|machine| {
@@ -276,7 +275,7 @@ mod tests {
     }
 
     #[test]
-    fn each_machine_has_its_cards_in_order_and_folds_only_the_quiet_ones() {
+    fn each_machine_has_its_cards_in_order_and_folds_only_the_ones_asleep() {
         let machines = arranged(json!([
             machine(
                 "this",
@@ -297,8 +296,7 @@ mod tests {
         ]));
         assert_eq!(
             machines[0]["center"],
-            json!({"place": 0, "name": "mac", "cards": ["b", "d", "e", "f"], "folded": [
-                {"state": "idle", "sessions": ["c", "g"]},
+            json!({"place": 0, "name": "mac", "cards": ["b", "c", "d", "e", "f", "g"], "folded": [
                 {"state": "asleep", "sessions": ["a"]},
             ]})
         );
@@ -318,11 +316,8 @@ mod tests {
         );
         gone["sessionsKnown"] = json!(false);
         let machines = arranged(json!([gone]));
-        assert_eq!(machines[0]["center"]["cards"], json!([]));
-        assert_eq!(
-            machines[0]["center"]["folded"],
-            json!([{"state": "unknown", "sessions": ["a", "b"]}])
-        );
+        assert_eq!(machines[0]["center"]["cards"], json!(["a", "b"]));
+        assert_eq!(machines[0]["center"]["folded"], json!([]));
         assert_eq!(
             machines[0]["sessions"][0]["center"],
             json!({"state": "unknown", "project": ""})

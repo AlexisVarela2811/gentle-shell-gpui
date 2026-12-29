@@ -569,7 +569,7 @@ fn nav_row(
                 })
                 .children(icon.map(|icon| {
                     Icon::new(icon).small().text_color(if active {
-                        ui::accent()
+                        ui::accent_icon_tinted()
                     } else {
                         ui::muted()
                     })
