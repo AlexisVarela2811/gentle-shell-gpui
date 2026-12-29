@@ -1967,7 +1967,7 @@ pub const PAIRS: usize = 6;
 impl<K: Clone + PartialEq> Traffic<K> {
     /// A `message` went at `now`, known by `id` when both ends tell it: once
     /// is enough. A light goes with it when the map is `seen`.
-    pub fn tell(&mut self, message: Message<K>, id: Option<String>, seen: bool, now: u64) {
+    pub fn tell(&mut self, mut message: Message<K>, id: Option<String>, seen: bool, now: u64) {
         if let Some(id) = id {
             if self.known.contains(&id) {
                 return;
@@ -1975,6 +1975,15 @@ impl<K: Clone + PartialEq> Traffic<K> {
             self.known.push(id);
             let old = self.known.len().saturating_sub(REMEMBERED);
             self.known.drain(..old);
+        }
+        // Between two sessions nothing else says that one answers the other.
+        if message.said == Said::Message
+            && let Some(tie) = (self.between.iter()).find(|tie| tie.message.along(&message))
+        {
+            let back = tie.message.from != message.from;
+            if back == (tie.message.said != Said::Reply) {
+                message.said = Said::Reply;
+            }
         }
         self.before = self.latest.replace(message.clone());
         self.told = now;
@@ -4116,6 +4125,23 @@ mod tests {
         traffic.tell(message(8, 9, "other"), None, true, 0);
         traffic.step(0, ALL);
         assert_eq!(traffic.lights().len(), 7);
+    }
+
+    /// What answers the last message of the other one is a reply, and what
+    /// comes after it isn't.
+    #[test]
+    fn who_writes_back_replies() {
+        let mut traffic = Traffic::default();
+        let mut said = |from, to| {
+            traffic.tell(message(from, to, "text"), None, true, 0);
+            traffic.latest.as_ref().unwrap().said
+        };
+        assert_eq!(said(1, 2), Said::Message);
+        assert_eq!(said(1, 2), Said::Message);
+        assert_eq!(said(3, 1), Said::Message);
+        assert_eq!(said(2, 1), Said::Reply);
+        assert_eq!(said(2, 1), Said::Reply);
+        assert_eq!(said(1, 2), Said::Message);
     }
 
     /// S8: a notice grows as it is sent, seconds apart. The note of the first
