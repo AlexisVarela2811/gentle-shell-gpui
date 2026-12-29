@@ -1592,7 +1592,6 @@
   "genui.panel.hint.run_plan": "Salta o reordena los pasos y después usa Ejecutar (todo) o Ejecutar el siguiente · el agente reporta cada paso",
   "genui.panel.hint.kanban_bot": "Arrastra una tarjeta a una columna marcada con un bot: el agente inicia un subagente para ella",
   "genui.pinned.unpin": "Desfijar",
-  "genui.pinned.expanded": "Abierta en la vista ampliada",
   "genui.share.pin": "Fijar al panel lateral",
   "genui.share.unpin": "Desfijar del panel lateral",
   "genui.share.export": "Exportar",

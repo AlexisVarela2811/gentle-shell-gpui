@@ -1592,7 +1592,6 @@
   "genui.panel.hint.run_plan": "Skip or reorder steps, then Run (all) or Run next · the agent reports each step",
   "genui.panel.hint.kanban_bot": "Drag a card into a column marked with a bot: the agent starts a subagent on it",
   "genui.pinned.unpin": "Unpin",
-  "genui.pinned.expanded": "Open in the expanded view",
   "genui.share.pin": "Pin to the side panel",
   "genui.share.unpin": "Unpin from the side panel",
   "genui.share.export": "Export",
