@@ -1596,9 +1596,14 @@ fn the_session_feed_drives_the_todo_list_and_the_command_menu(cx: &mut TestAppCo
     assert!(drawn(cx, "slash-command-0"));
     assert!(drawn(cx, "slash-command-chip-soon-0"));
     assert!(!drawn(cx, "slash-command-chip-unavailable-0"));
+    let before_enter_soon = view.read_with(cx, |view, _| view.transcript.items.len());
     press_enter(&view, cx);
     cx.run_until_parked();
     assert_eq!(composer_text(&view, cx), "/tree");
+    assert_eq!(
+        view.read_with(cx, |view, _| view.transcript.items.len()),
+        before_enter_soon + 1
+    );
     assert!(matches!(
         view.read_with(cx, |view, _| view.transcript.items.last().cloned()),
         Some(gentle_core::transcript::Item::Notice { text, .. })
@@ -1608,26 +1613,41 @@ fn the_session_feed_drives_the_todo_list_and_the_command_menu(cx: &mut TestAppCo
     assert!(drawn(cx, "slash-command-0"));
     assert!(drawn(cx, "slash-command-chip-unavailable-0"));
     assert!(!drawn(cx, "slash-command-chip-soon-0"));
+    let before_enter = view.read_with(cx, |view, _| view.transcript.items.len());
     cx.simulate_keystrokes("tab");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!(composer_text(&view, cx), "/gentle:future-terminal");
+    assert_eq!(
+        view.read_with(cx, |view, _| view.transcript.items.len()),
+        before_enter + 1
+    );
     assert!(matches!(
         view.read_with(cx, |view, _| view.transcript.items.last().cloned()),
         Some(gentle_core::transcript::Item::Notice { text, .. })
             if text == "/gentle:future-terminal is not available on this agent's backend."
     ));
+    let before_click = view.read_with(cx, |view, _| view.transcript.items.len());
     click(cx, "slash-command-0");
     assert_eq!(composer_text(&view, cx), "/gentle:future-terminal");
+    assert_eq!(
+        view.read_with(cx, |view, _| view.transcript.items.len()),
+        before_click + 1
+    );
     assert!(matches!(
         view.read_with(cx, |view, _| view.transcript.items.last().cloned()),
         Some(gentle_core::transcript::Item::Notice { text, .. })
             if text == "/gentle:future-terminal is not available on this agent's backend."
     ));
+    let before_submit = view.read_with(cx, |view, _| view.transcript.items.len());
     type_in_composer(&view, cx, "/gentle:future-terminal args");
-    cx.simulate_keystrokes("enter");
+    press_enter(&view, cx);
     cx.run_until_parked();
     assert_eq!(sent_prompts(&view, cx), 0);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.transcript.items.len()),
+        before_submit + 1
+    );
     assert!(matches!(
         view.read_with(cx, |view, _| view.transcript.items.last().cloned()),
         Some(gentle_core::transcript::Item::Notice { text, .. })
