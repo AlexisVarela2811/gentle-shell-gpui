@@ -7,10 +7,24 @@
 //! asked for while recording auto-submits, and only the recognized text they
 //! saw.
 
+use std::time::{Duration, Instant};
+
 use gentle_core::voice::{VoiceError, VoicePhase, VoiceTranscript};
 use gpui_kit::*;
 
 use super::{SessionView, ToggleVoice};
+
+/// Keys down this long are held to talk: letting go ends the dictation. Less
+/// is a tap, which leaves it listening.
+const HOLD: Duration = Duration::from_millis(500);
+
+/// The dictation keys, from going down until they come up.
+#[derive(Debug)]
+pub(super) struct VoiceKeys {
+    down: Instant,
+    /// This press started a dictation, so letting go of it may end it.
+    started: bool,
+}
 
 /// What came of the voice a session lends, in the order it is to be taken.
 pub(crate) struct Dictated {
@@ -137,7 +151,57 @@ impl SessionView {
             cx.propagate();
             return;
         }
+        // Held keys repeat the action: it is still the same press.
+        if self.voice_keys.is_some() {
+            return;
+        }
+        let was_idle = self.desktop.voice().machine().phase() == VoicePhase::Idle;
         self.toggle_voice(cx);
+        self.voice_keys = Some(VoiceKeys {
+            down: cx.background_executor().now(),
+            started: was_idle && self.dictating(),
+        });
+    }
+
+    /// Whether `key` is the last key of a shortcut for dictation.
+    pub(super) fn is_voice_key(&self, key: &str, cx: &App) -> bool {
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        keymap.bindings_for_action(&ToggleVoice).any(|binding| {
+            binding
+                .keystrokes()
+                .last()
+                .is_some_and(|stroke| stroke.key() == key)
+        })
+    }
+
+    /// With the modifiers released first, the key still down would type.
+    pub(super) fn on_voice_key_repeat(
+        &mut self,
+        event: &KeyDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.is_held && self.voice_keys.is_some() && self.is_voice_key(&event.keystroke.key, cx)
+        {
+            cx.stop_propagation();
+        }
+    }
+
+    /// The dictation keys came up: held to talk, the dictation ends there and
+    /// is transcribed, or is dropped if the mic had not opened yet.
+    pub(super) fn release_voice_keys(&mut self, cx: &mut Context<Self>) {
+        let Some(keys) = self.voice_keys.take() else {
+            return;
+        };
+        if !keys.started || cx.background_executor().now().duration_since(keys.down) < HOLD {
+            return;
+        }
+        match self.desktop.voice().machine().phase() {
+            VoicePhase::Recording => self.toggle_voice(cx),
+            VoicePhase::Starting => self.cancel_voice(cx),
+            VoicePhase::Idle | VoicePhase::Transcribing => {}
+        }
     }
 
     /// The mic toggle: start when idle, stop and transcribe when the mic is

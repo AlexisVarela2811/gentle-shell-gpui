@@ -124,6 +124,9 @@ pub struct VoiceUpdate {
     pub status: VoiceStatus,
     pub transcript: Option<VoiceTranscript>,
     pub partial: Option<String>,
+    /// How loud the voice is while the mic is open, from 0 (none) to 10; sent
+    /// when it changes.
+    pub level: Option<u8>,
 }
 
 impl VoiceUpdate {
@@ -137,10 +140,25 @@ impl VoiceUpdate {
                 "partial must be a non-empty string".into(),
             ));
         }
+        let level = match data.get("level") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_u64()
+                    .and_then(|level| u8::try_from(level).ok())
+                    .filter(|level| *level <= 10)
+                    .ok_or_else(|| {
+                        DesktopRpcError::MalformedPayload(
+                            "level must be a whole number from 0 to 10".into(),
+                        )
+                    })?,
+            ),
+        };
         Ok(Self {
             status: VoiceStatus::from_data(data)?,
             transcript,
             partial,
+            level,
         })
     }
 }

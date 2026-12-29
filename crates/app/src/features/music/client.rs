@@ -1,7 +1,7 @@
-//! Runs gentle-stream's `ctl --json` CLI to control the background player.
-//! Blocking; callers run it off the main thread. Every request is one short
-//! process (no socket, no key), started with `pi_rpc::command` and the app's
-//! combined PATH.
+//! Runs gentle-stream's `ctl --json` CLI for what the player's socket can't do
+//! (`super::socket`): starting it, moods, and a player in a backend. Blocking;
+//! callers run it off the main thread. Every request is one short process,
+//! started with `pi_rpc::command` and the app's combined PATH.
 
 use std::ffi::OsString;
 use std::io::Read;

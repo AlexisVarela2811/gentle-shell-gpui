@@ -4,17 +4,20 @@
 //! you hear, play/pause, next, volume and a mood field ("rainy night in a
 //! small café") that recomposes the music at the next bar.
 //!
-//! Every control is one `gentle-stream ctl <action> --json` process
-//! ([`client`]): `start` attaches to or starts the player, `status` polls it,
-//! `volume` and `mood` steer it, `toggle`/`next`/`stop` control it. Starting
-//! and reading a mood are gentle-stream's own job (its `start` may open
-//! audio, its `mood` may invoke Gentle Shell's model), so the app never
-//! re-implements startup or the model prompt.
+//! Following and controlling a running player goes over its Unix socket
+//! ([`socket`]), without starting a process. `start` and `mood` are one
+//! `gentle-stream ctl <action> --json` process each ([`client`]): they are
+//! gentle-stream's own job (`start` may open audio, `mood` may invoke Gentle
+//! Shell's model), so the app never re-implements startup or the model prompt.
+//! A player in a backend (WSL) has no socket here: everything goes through the
+//! CLI.
 //!
 //! Cheap when idle: the state is polled every few seconds (to follow a player
 //! started elsewhere); the popover polls a little faster while it is open.
 
 mod client;
+#[cfg(unix)]
+mod socket;
 mod view;
 
 pub use view::title_button;
@@ -22,6 +25,7 @@ pub use view::title_button;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use gentle_core::backend::Backend;
 use gentle_core::music::MusicState;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
@@ -39,6 +43,16 @@ const SLOW_TIMEOUT: Duration = Duration::from_secs(120);
 /// After the user moves the volume, the player's reported value is ignored
 /// this long so an older poll can't snap the slider back.
 const VOLUME_SETTLE: Duration = Duration::from_millis(1500);
+
+/// What to send over the player's socket for `action`; `None` when it takes
+/// the CLI: `start`, `mood`, and anything for a player in a backend.
+#[cfg(unix)]
+fn socket_request(backend: &Backend, action: &str, value: Option<&str>) -> Option<Vec<u8>> {
+    if *backend != Backend::Local {
+        return None;
+    }
+    gentle_core::music::wire::request(action, value)
+}
 
 /// One ctl request to run off the main thread.
 struct Request {
@@ -59,8 +73,9 @@ impl Request {
     }
 }
 
-/// Run one ctl request against the resolved player. `Ok(None)` means nothing
-/// is playing (or the player is gone), which callers take as cleanly stopped.
+/// Run one request against the resolved player, over its socket or the CLI.
+/// `Ok(None)` means nothing is playing (or the player is gone), which callers
+/// take as cleanly stopped.
 fn run_request(
     action: &str,
     value: Option<&str>,
@@ -70,7 +85,19 @@ fn run_request(
     let Some(player) = setup::player() else {
         return Ok(None);
     };
-    match client::run(&player, action, value, shell, timeout) {
+    #[cfg(unix)]
+    let direct = socket_request(&crate::features::backend::saved(), action, value);
+    #[cfg(unix)]
+    if let Some(request) = direct {
+        return answered(socket::send(&request));
+    }
+    answered(client::run(&player, action, value, shell, timeout))
+}
+
+fn answered(
+    result: Result<Option<MusicState>, client::Error>,
+) -> Result<Option<MusicState>, String> {
+    match result {
         Ok(state) => Ok(state),
         Err(client::Error::NoPlayer) => Ok(None),
         Err(client::Error::Failed(error)) => Err(error),
@@ -350,9 +377,10 @@ impl Music {
         .detach();
     }
 
-    /// The user moved the volume. Each request is a whole process (about half
-    /// a second), so a drag never queues one per step: one request runs at a
-    /// time and, when it ends, the latest value (if it changed) goes next.
+    /// The user moved the volume. Through the CLI each request is a whole
+    /// process (about half a second), so a drag never queues one per step: one
+    /// request runs at a time and, when it ends, the latest value (if it
+    /// changed) goes next.
     fn set_volume(&mut self, percent: u32, cx: &mut Context<Self>) {
         self.volume_touched = Some(Instant::now());
         self.volume_pending = Some(percent);
@@ -431,7 +459,7 @@ impl Music {
     pub fn set_mood(&mut self, mood: String, cx: &mut Context<Self>) {
         // In a backend the player runs there, with its login PATH: its
         // `gentle-shell` reads the mood.
-        let shell = if crate::features::backend::saved() != gentle_core::backend::Backend::Local {
+        let shell = if crate::features::backend::saved() != Backend::Local {
             PathBuf::from("gentle-shell")
         } else {
             let Ok(spec) = pi_rpc::resolve_backend(&std::env::temp_dir()) else {
@@ -512,5 +540,24 @@ impl Music {
                 cx.notify();
             });
         });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{Backend, socket_request};
+
+    #[test]
+    fn only_a_local_player_is_reached_over_its_socket() {
+        let wsl = Backend::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        for (action, value) in [("status", None), ("toggle", None), ("volume", Some("60"))] {
+            let local = socket_request(&Backend::Local, action, value);
+            assert!(local.is_some(), "{action}");
+            assert_eq!(socket_request(&wsl, action, value), None, "{action}");
+        }
+        assert_eq!(socket_request(&Backend::Local, "start", None), None);
+        assert_eq!(socket_request(&Backend::Local, "mood", Some("rain")), None);
     }
 }
