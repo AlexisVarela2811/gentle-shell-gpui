@@ -145,11 +145,16 @@ fn known(cwd: &Path, answers: &Path) -> Result<Option<bool>> {
     Ok(ours.or((default.as_deref() == Some("never")).then_some(false)))
 }
 
-/// Pi's `defaultProjectTrust`. A file that can't be read says nothing.
+/// Pi's `defaultProjectTrust`.
 fn default_trust(agent: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(agent.join("settings.json")).ok()?;
-    let settings: Value = serde_json::from_str(without_bom(&text)).ok()?;
+    let settings = settings(agent)?;
     settings["defaultProjectTrust"].as_str().map(Into::into)
+}
+
+/// The user's own settings of Pi. A file that can't be read says nothing.
+pub(super) fn settings(agent: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(agent.join("settings.json")).ok()?;
+    serde_json::from_str(without_bom(&text)).ok()
 }
 
 /// The folders in `file`, whole or not at all; none when there is no file.

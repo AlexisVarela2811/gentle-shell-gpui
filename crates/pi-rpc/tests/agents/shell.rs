@@ -8,14 +8,7 @@ use crate::claude::{answers, done, message, replay, want_user, with_claude};
 use crate::stand_in::*;
 
 fn both() -> [Folder; 2] {
-    [with_claude(), with_agy()].map(with_shell)
-}
-
-fn with_shell(mut folder: Folder) -> Folder {
-    if cfg!(unix) {
-        folder.vars.push(("SHELL", "/bin/sh".into()));
-    }
-    folder
+    [with_claude(), with_agy()]
 }
 
 fn bash(command: &str) -> Value {
@@ -45,11 +38,7 @@ fn saved(pi: &mut Translator) -> Vec<Value> {
 }
 
 /// A command that doesn't end, and says the process it waits for.
-const ENDLESS: &str = if cfg!(windows) {
-    "echo 1& ping -n 100 127.0.0.1 >NUL"
-} else {
-    "sleep 100 & echo $!; wait"
-};
+const ENDLESS: &str = "sleep 100 & echo $!; wait";
 
 /// Runs [`ENDLESS`] without waiting for it; the process it said.
 fn start_endless(pi: &mut Translator) -> String {
@@ -71,15 +60,14 @@ fn is_gone(process: &str) -> bool {
 
 #[test]
 fn a_command_runs_in_the_folder_and_is_kept() {
-    let command = if cfg!(windows) {
-        "cd& echo bad>&2& exit 3"
-    } else {
-        "pwd; printf '\\033[31mbad\\033[0m\\n' >&2; exit 3"
-    };
+    // Git Bash names the folders of Windows its own way, unless asked.
+    let pwd = if cfg!(windows) { "pwd -W" } else { "pwd" };
+    let command = format!("{pwd}; printf '\\033[31mbad\\033[0m\\n' >&2; exit 3");
     for folder in both() {
         let mut pi = folder.start();
-        let ran = pi.get(bash(command));
-        let output = format!("{}\nbad\n", folder.work.display());
+        let ran = pi.get(bash(&command));
+        let work = folder.work.display().to_string().replace('\\', "/");
+        let output = format!("{work}\nbad\n");
         let result = json!({"output": output, "exitCode": 3, "cancelled": false,
             "truncated": false});
         assert_eq!(ran, result);
@@ -96,16 +84,47 @@ fn a_command_runs_in_the_folder_and_is_kept() {
     }
 }
 
-/// `$0` is the program that runs it.
+/// As Gentle Shell, whatever shell the user has in their terminal. `$0` is
+/// the program that runs it.
 #[cfg(unix)]
 #[test]
-fn it_is_the_users_own_shell() {
+fn it_is_bash_with_the_programs_of_gentle_shell() {
     let mut folder = with_claude();
+    folder.vars.push(("SHELL", "/bin/sh".into()));
+    let ran = folder.start().get(bash("echo \"$0 ${PATH%%:*}\""));
+    let bin = folder.dir.join("gentle-shell").join("bin");
+    assert_eq!(ran["output"], format!("/bin/bash {}\n", bin.display()));
+}
+
+/// The user's own settings, never a project's.
+#[cfg(unix)]
+#[test]
+fn it_is_the_shell_of_the_users_settings() {
+    let folder = with_claude();
     let shell = folder.dir.join("my shell");
     std::os::unix::fs::symlink("/bin/sh", &shell).unwrap();
-    folder.vars.push(("SHELL", shell.clone().into()));
-    let ran = folder.start().get(bash("echo \"$0\""));
-    assert_eq!(ran["output"], format!("{}\n", shell.display()));
+    let settings = json!({"shellPath": shell, "shellCommandPrefix": "word=plum"});
+    folder.gentle_shell("settings.json", &settings.to_string());
+    let project = folder.work.join(".pi");
+    std::fs::create_dir(&project).unwrap();
+    let theirs = json!({"shellPath": "/none", "shellCommandPrefix": "word=red"});
+    std::fs::write(project.join("settings.json"), theirs.to_string()).unwrap();
+    let mut pi = folder.start();
+    let command = "echo \"$0 $word\"";
+    let ran = pi.get(bash(command));
+    assert_eq!(ran["output"], format!("{} plum\n", shell.display()));
+    assert_eq!(saved(&mut pi)[0]["command"], command, "as they wrote it");
+}
+
+#[test]
+fn a_shell_of_the_settings_that_is_not_there_is_said() {
+    let folder = with_claude();
+    folder.gentle_shell("settings.json", r#"{"shellPath": "/none/bash"}"#);
+    let mut pi = folder.start();
+    let error = pi.refused(bash("echo plum"));
+    assert_eq!(error, "Custom shell path not found: /none/bash");
+    let shown = pi.get(json!({"type": "get_messages"}));
+    assert_eq!(shown["messages"], json!([]));
 }
 
 #[test]
@@ -147,7 +166,7 @@ fn what_it_said_goes_with_the_next_message_once() {
 /// Between a call and its result, no provider would take it.
 #[test]
 fn one_run_while_the_agent_works_is_kept_after_its_turn() {
-    let folder = with_shell(with_claude());
+    let folder = with_claude();
     let mut steps = vec![want_user("p"), replay("p"), json!({"file": "go"})];
     steps.extend(message("m", &[text("Done")]));
     steps.push(done(0.0));
@@ -171,7 +190,7 @@ fn one_run_while_the_agent_works_is_kept_after_its_turn() {
 
 #[test]
 fn it_stops_when_asked() {
-    let folder = with_shell(with_claude());
+    let folder = with_claude();
     let mut pi = folder.start();
     let process = start_endless(&mut pi);
     assert_eq!(pi.get(json!({"type": "abort_bash"})), Value::Null);
@@ -186,7 +205,7 @@ fn it_stops_when_asked() {
 
 #[test]
 fn it_ends_with_its_session() {
-    let folder = with_shell(with_claude());
+    let folder = with_claude();
     let mut pi = folder.start();
     let first = pi.file();
     let process = start_endless(&mut pi);
@@ -209,7 +228,7 @@ fn it_ends_with_its_session() {
 /// A role's process does only what its agent asks for.
 #[test]
 fn a_role_runs_none() {
-    let folder = with_shell(with_claude());
+    let folder = with_claude();
     let role = folder.dir.join("role.md");
     std::fs::write(&role, "Look").unwrap();
     let mut pi = folder.start_with(&["--role-prompt", role.to_str().unwrap()]);
@@ -221,13 +240,9 @@ fn a_role_runs_none() {
 /// Pi's: the last 2000 lines or 50 KB, and all of it in a file.
 #[test]
 fn a_long_output_keeps_its_end() {
-    let folder = with_shell(with_claude());
+    let folder = with_claude();
     let mut pi = folder.start();
-    let count = if cfg!(windows) {
-        "for /L %i in (1,1,3000) do @echo line %i"
-    } else {
-        "i=0; while [ $i -lt 3000 ]; do i=$((i+1)); echo line $i; done"
-    };
+    let count = "i=0; while [ $i -lt 3000 ]; do i=$((i+1)); echo line $i; done";
     let lines = |from: usize| {
         let lines = (from..=3000).map(|n| format!("line {n}"));
         lines.collect::<Vec<_>>().join("\n")
@@ -243,10 +258,8 @@ fn a_long_output_keeps_its_end() {
     assert_eq!(ran["output"], lines(1001));
     assert_eq!(whole(&ran), lines(1) + "\n");
     assert_eq!(saved(&mut pi)[0]["fullOutputPath"], ran["fullOutputPath"]);
-    if cfg!(unix) {
-        // One line longer than the limit, with a letter of two bytes.
-        let ran = pi.get(bash("yes é | tr -d '\\n' | head -c 300000"));
-        assert_eq!(ran["output"], "é".repeat(25 * 1024));
-        assert_eq!(whole(&ran).len(), 300_000);
-    }
+    // One line longer than the limit, with a letter of two bytes.
+    let ran = pi.get(bash("yes é | tr -d '\\n' | head -c 300000"));
+    assert_eq!(ran["output"], "é".repeat(25 * 1024));
+    assert_eq!(whole(&ran).len(), 300_000);
 }

@@ -360,13 +360,26 @@ impl Drop for TerminalView {
 /// The local login shell: its program and arguments.
 #[cfg(unix)]
 fn login_shell() -> (String, Vec<String>) {
-    (pi_rpc::user_shell(), vec!["-l".to_string()])
+    let program = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty() && Path::new(s).exists())
+        .or_else(|| {
+            Path::new("/bin/zsh")
+                .exists()
+                .then(|| "/bin/zsh".to_string())
+        })
+        .unwrap_or_else(|| "/bin/sh".to_string());
+    (program, vec!["-l".to_string()])
 }
 
 /// The local login shell: its program and arguments.
 #[cfg(windows)]
 fn login_shell() -> (String, Vec<String>) {
-    (pi_rpc::user_shell(), Vec::new())
+    let program = std::env::var("COMSPEC")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "powershell.exe".to_string());
+    (program, Vec::new())
 }
 
 /// The syntax the shell a `program` of this computer starts as reads.

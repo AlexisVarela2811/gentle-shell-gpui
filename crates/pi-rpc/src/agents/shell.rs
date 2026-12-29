@@ -1,10 +1,10 @@
 //! The commands the user runs with `!`, as Gentle Shell runs them (Pi's
-//! `bash`): in the session's folder, with the user's shell. Pi decides what is
+//! `bash`): in the session's folder, with the same shell. Pi decides what is
 //! kept of the output (`core/bash-executor.js`).
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use serde_json::{Value, json};
 
-use super::{pi, uuid};
+use super::{pi, trust, uuid};
 
 /// The most that is kept of an output: its end.
 const MAX_BYTES: usize = 50 * 1024;
@@ -20,6 +20,10 @@ const MAX_LINES: usize = 2000;
 /// How long the output can be quiet once the command ended: what it left
 /// running can hold it open.
 const QUIET: Duration = Duration::from_millis(100);
+
+/// Bash for Windows gets the command in this variable, and runs it without it.
+const COMMAND: &str = "PI_BASH_COMMAND";
+const RUN_COMMAND: &str = r#": "${PI_BASH_COMMAND?pi: the command was not passed in PI_BASH_COMMAND}"; eval -- "unset PI_BASH_COMMAND; $PI_BASH_COMMAND""#;
 
 /// A command that runs.
 pub(super) struct Shell {
@@ -50,18 +54,25 @@ impl Shell {
         let command = request["command"].as_str().unwrap_or_default().to_string();
         // One pipe for both, so that what it says keeps its order.
         let (mut output, writer) = std::io::pipe()?;
-        let mut shell = shell_command(&command);
+        let (mut shell, input) = shell_command(&command)?;
         shell
             .current_dir(cwd)
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(writer.try_clone()?)
             .stderr(writer);
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut shell, 0);
-        let child = shell.spawn().context("Couldn't start your shell")?;
+        let mut child = shell.spawn().context("Couldn't start your shell")?;
         crate::contain(&child);
         // It has our ends of the pipe.
         drop(shell);
+        if let Some((input, mut stdin)) = input.zip(child.stdin.take()) {
+            std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+        }
         let (said, inputs) = sync_channel(16);
         let sender = said.clone();
         std::thread::spawn(move || {
@@ -98,22 +109,119 @@ impl Shell {
     }
 }
 
-/// Where the user's shell takes `command` as if they had written it.
-fn shell_command(command: &str) -> std::process::Command {
-    let program = crate::user_shell();
-    let mut shell = crate::command(&program);
-    #[cfg(windows)]
-    if Path::new(&program)
-        .file_stem()
-        .is_some_and(|name| name.eq_ignore_ascii_case("cmd"))
-    {
-        // Its own quoting isn't the one of other programs.
-        let line = format!("/D /S /C \"{command}\"");
-        std::os::windows::process::CommandExt::raw_arg(&mut shell, line);
-        return shell;
+/// The shell that runs `command`, chosen and told as Pi does
+/// (`utils/shell.js`), and what it reads from its input, if anything.
+fn shell_command(command: &str) -> anyhow::Result<(Command, Option<String>)> {
+    let agent = crate::resolve_homes().agent;
+    // The user's own: a project's could run something else.
+    let settings = trust::settings(&agent).unwrap_or_default();
+    let set = |key: &str| settings[key].as_str().filter(|value| !value.is_empty());
+    let command = match set("shellCommandPrefix") {
+        Some(prefix) => format!("{prefix}\n{command}"),
+        None => command.into(),
+    };
+    let bash = match set("shellPath") {
+        Some(path) => chosen(path)?,
+        None => bash()?,
+    };
+    let mut shell = crate::command(&bash);
+    // Gentle Shell's own programs.
+    let bin = agent.join("bin");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs: Vec<_> = std::env::split_paths(&path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .collect();
+    if !dirs.contains(&bin) {
+        dirs.insert(0, bin);
+        shell.env("PATH", std::env::join_paths(dirs)?);
     }
-    shell.args([if cfg!(windows) { "-Command" } else { "-c" }, command]);
-    shell
+    if cfg!(windows) {
+        let place = bash.to_string_lossy().to_lowercase().replace('/', "\\");
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let root = root.to_lowercase();
+        if ["system32", "sysnative"]
+            .map(|dir| format!(r"{root}\{dir}\bash.exe"))
+            .contains(&place)
+        {
+            // The one that starts WSL, which gets no variables of ours.
+            shell.arg("-s");
+            return Ok((shell, Some(command)));
+        }
+        let mut names = place.rsplit('\\');
+        if matches!(names.next(), Some("bash" | "bash.exe")) && names.all(|it| it != "windowsapps")
+        {
+            // It would cut a long command in its arguments, without a word.
+            shell.env(COMMAND, command).args(["-c", RUN_COMMAND]);
+            return Ok((shell, None));
+        }
+    }
+    shell.args(["-c", &command]);
+    Ok((shell, None))
+}
+
+/// The `shellPath` of the user's settings.
+fn chosen(path: &str) -> anyhow::Result<PathBuf> {
+    let home = path.strip_prefix('~').filter(|rest| {
+        rest.is_empty() || rest.starts_with('/') || cfg!(windows) && rest.starts_with('\\')
+    });
+    let shell = match home {
+        Some(rest) => crate::home::home_dir().join(rest.trim_start_matches(['/', '\\'])),
+        None => path.into(),
+    };
+    anyhow::ensure!(
+        shell.exists(),
+        "Custom shell path not found: {}",
+        shell.display()
+    );
+    Ok(shell)
+}
+
+fn bash() -> anyhow::Result<PathBuf> {
+    if !cfg!(windows) {
+        let usual = PathBuf::from("/bin/bash");
+        let found = Some(usual).filter(|bash| bash.exists());
+        return Ok(found
+            .or_else(|| which::which("bash").ok())
+            .unwrap_or_else(|| "sh".into()));
+    }
+    let folders = ["ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(std::env::var_os);
+    let usual: Vec<_> = folders
+        .map(|dir| Path::new(&dir).join(r"Git\bin\bash.exe"))
+        .collect();
+    let found = usual.iter().find(|bash| bash.exists()).cloned();
+    // The last can be the one that starts WSL.
+    let found = found
+        .or_else(bash_of_git)
+        .or_else(|| which::which("bash.exe").ok());
+    let looked = || {
+        let usual: String = usual
+            .iter()
+            .map(|bash| format!("  {}\n", bash.display()))
+            .collect();
+        anyhow::anyhow!(
+            "No bash shell found. Options:\n  \
+             1. Install Git for Windows: https://git-scm.com/download/win\n  \
+             2. Add your bash to PATH (Cygwin, MSYS2, etc.)\n  \
+             3. Set shellPath in settings.json\n\n\
+             Searched Git Bash in:\n{usual}  \
+             the Git for Windows installation of git.exe on PATH"
+        )
+    };
+    found.ok_or_else(looked)
+}
+
+/// Git Bash of the git on the PATH, which says where it is: its launcher, as
+/// the shell itself doesn't find `ls`.
+fn bash_of_git() -> Option<PathBuf> {
+    let mut git = crate::command(which::which("git.exe").ok()?);
+    git.args(["var", "GIT_SHELL_PATH"]);
+    let (_, said) = crate::output_within(&mut git, Duration::from_secs(5)).filter(|(ok, _)| *ok)?;
+    let shell = Path::new(said.trim());
+    let root = shell.ancestors().nth(3);
+    let bash = root.filter(|_| shell.ends_with("usr/bin/sh.exe"))?;
+    Some(bash.join(r"bin\bash.exe")).filter(|bash| bash.exists())
 }
 
 /// Tells what the command `id` says until it ends or is stopped.
