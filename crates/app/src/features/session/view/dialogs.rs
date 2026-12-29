@@ -140,7 +140,7 @@ impl SessionView {
                     .justify_center()
                     .rounded_lg()
                     .bg(ui::accent().opacity(0.12))
-                    .child(Icon::new(icon).small().text_color(ui::accent())),
+                    .child(Icon::new(icon).small().text_color(ui::accent_icon_tinted())),
             )
             .child(
                 div()
@@ -230,7 +230,9 @@ impl SessionView {
                             .child(div().flex_1().min_w_0().child(label))
                             .when(is_current, |this| {
                                 this.child(
-                                    Icon::new(IconName::Check).xsmall().text_color(ui::accent()),
+                                    Icon::new(IconName::Check)
+                                        .xsmall()
+                                        .text_color(ui::accent_icon()),
                                 )
                             })
                             .when(i < 9, |this| this.child(ui::kbd(format!("{}", i + 1))))

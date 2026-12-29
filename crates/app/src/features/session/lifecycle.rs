@@ -1278,9 +1278,10 @@ mod tests {
             ["docker", "exec", "-i", "workspace"],
         ] {
             let launch = prefix.map(str::to_string);
-            let spec =
-                pi_rpc::remote_backend(&launch, None, &[], |file| Some(file.display().to_string()))
-                    .unwrap();
+            let spec = pi_rpc::remote_backend(&launch, None, None, &[], |file| {
+                Some(file.display().to_string())
+            })
+            .unwrap();
             let child = super::direct_agent_spec(&spec);
             let owner = "GENTLE_SHELL_GPUI_GIT_OWNER=1";
             assert!(!spec.args.iter().any(|arg| arg == owner));
@@ -1301,6 +1302,14 @@ mod tests {
             );
             assert_eq!(vars.iter().filter(|arg| *arg == owner).count(), 1);
         }
+        // gentle-ai's managed install names no `gentle-shell`.
+        let managed = crate::features::backend::managed_at("/i");
+        let launch = ["wsl.exe".to_string()];
+        let spec = pi_rpc::remote_backend(&launch, Some(&managed), None, &[], |_| None).unwrap();
+        let child = super::direct_agent_spec(&spec);
+        let at = |wanted: &str| child.args.iter().position(|arg| arg == wanted).unwrap();
+        assert!(at("env") < at("GENTLE_SHELL_GPUI_GIT_OWNER=1"));
+        assert!(at("GENTLE_SHELL_GPUI_GIT_OWNER=1") < at("/i/runtime/node/bin/node"));
     }
 
     fn reloaded(reloaded: bool, aborted: bool) -> ReadOutcome {

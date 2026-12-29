@@ -240,7 +240,11 @@ impl ProfilesView {
                                 .child(label),
                         )
                         .when(chosen, |d| {
-                            d.child(Icon::new(IconName::Check).xsmall().text_color(ui::accent()))
+                            d.child(
+                                Icon::new(IconName::Check)
+                                    .xsmall()
+                                    .text_color(ui::accent_icon()),
+                            )
                         })
                         .on_click(move |_, _, cx| {
                             let _ = weak.update(cx, |this, cx| {

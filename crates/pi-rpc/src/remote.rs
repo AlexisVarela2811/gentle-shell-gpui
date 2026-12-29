@@ -57,6 +57,7 @@ pub mod tailnet;
 #[cfg(test)]
 mod tests;
 mod tls;
+pub mod wsl;
 
 pub use client::{Unreachable, connect, pair};
 pub use connection::{Connection, Stream};

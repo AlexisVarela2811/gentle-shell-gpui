@@ -35,7 +35,7 @@ use std::time::Duration;
 #[path = "macos_background.rs"]
 mod background;
 
-pub use background::input as background;
+pub use background::{elements, input as background};
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
@@ -137,15 +137,7 @@ pub fn windows() -> Result<Vec<Window>, String> {
 /// Window `id` as `windows` would list it, asking the window server for
 /// that one window only; `None` when it isn't an on-screen app window.
 pub fn window(id: u64) -> Result<Option<Window>, String> {
-    let Ok(number) = u32::try_from(id) else {
-        return Ok(None);
-    };
-    let list = copy_window_info(kCGWindowListOptionIncludingWindow, number)
-        .ok_or("the window server gave no window list")?;
-    // SAFETY: the window list holds dictionaries.
-    let list: CFArray<CFDictionary<CFString, CFType>> =
-        unsafe { CFArray::wrap_under_get_rule(list.as_concrete_TypeRef()) };
-    Ok(list.iter().find_map(|info| {
+    Ok(info(id)?.iter().find_map(|info| {
         // SAFETY: the key is the window server's own constant.
         let onscreen = info
             .find(unsafe { CFString::wrap_under_get_rule(kCGWindowIsOnscreen) })
@@ -153,6 +145,27 @@ pub fn window(id: u64) -> Result<Option<Window>, String> {
             .is_some_and(bool::from);
         describe(&info).filter(|w| onscreen && w.id == id)
     }))
+}
+
+/// The process whose window `id` is, also while it isn't on screen
+/// (minimized, on another Space); `None` when there is no such window.
+pub fn owner(id: u64) -> Result<Option<u32>, String> {
+    // SAFETY: the key is the window server's own constant.
+    let pid = unsafe { CFString::wrap_under_get_rule(kCGWindowOwnerPID) };
+    Ok(info(id)?.iter().find_map(|info| {
+        let pid = info.find(&pid)?.downcast::<CFNumber>()?.to_i64()?;
+        u32::try_from(pid).ok()
+    }))
+}
+
+/// What the window server says of window `id` alone: one entry, or none.
+fn info(id: u64) -> Result<CFArray<CFDictionary<CFString, CFType>>, String> {
+    // No window has an id past `u32`; 0 (`kCGNullWindowID`) is none either.
+    let number = u32::try_from(id).unwrap_or(kCGNullWindowID);
+    let list = copy_window_info(kCGWindowListOptionIncludingWindow, number)
+        .ok_or("the window server gave no window list")?;
+    // SAFETY: the window list holds dictionaries.
+    Ok(unsafe { CFArray::wrap_under_get_rule(list.as_concrete_TypeRef()) })
 }
 
 /// One window server entry as a `Window`, unless it isn't an app's window.

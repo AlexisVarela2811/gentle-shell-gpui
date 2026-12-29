@@ -3136,9 +3136,106 @@ fn an_attached_phone_reads_a_twice_compacted_conversation_back_to_its_start() {
         assert!(refused["error"].is_string());
     }
 
-    // The desktop pages what the agent holds, as before.
-    let desktop = history_attach(&scratch.client(), &session);
-    assert!(desktop.get("historyBefore").is_none());
+    // The desktop reads the same back through its pages.
+    let desktop = scratch.client();
+    let snapshot = history_attach(&desktop, &session);
+    assert!(snapshot.get("historyBefore").is_none());
+    assert_eq!(snapshot["messages"].as_array().unwrap().len(), 2);
+    let generation = snapshot["historyPage"]["generation"].as_str().unwrap();
+    for page in ["2", "99", "-1", "x"] {
+        let command = json!({"type":"get_history_page","cursor":format!("{generation}:{page}")});
+        assert_eq!(
+            history_request(&desktop, &session, command)["success"],
+            false
+        );
+    }
+    let (starts, read) = pages_back(&desktop, &session, &snapshot);
+    assert_eq!(starts, [120, 70, 20, 0]);
+    assert_eq!(texts(&read), told_back(121));
+
+    // A renewal reads on from the same place, and expires the cursors.
+    let renewed = history_request(&desktop, &session, json!({"type":"get_messages"}));
+    assert_ne!(renewed["data"]["historyPage"]["generation"], generation);
+    let (starts, read) = pages_back(&desktop, &session, &renewed["data"]);
+    assert_eq!(starts, [120, 70, 20, 0]);
+    assert_eq!(texts(&read), told_back(121));
+    let old = json!({"type":"get_history_page","cursor":snapshot["historyPage"]["before"]});
+    assert_eq!(history_request(&desktop, &session, old)["success"], false);
+}
+
+/// Every message `newest`, a paged history, reads back to, oldest first, and
+/// where each page starts, newest first. Read forward again, each page is the
+/// same.
+fn pages_back(client: &Connection, session: &str, newest: &Value) -> (Vec<u64>, Vec<Value>) {
+    let part = |data: &Value| json!([data["historyPage"], data["messages"]]);
+    let read = |cursor: &Value| {
+        let command = json!({"type":"get_history_page","cursor":cursor});
+        let page = history_request(client, session, command);
+        assert_eq!(page["success"], true, "{page}");
+        part(&page["data"])
+    };
+    let mut pages = vec![part(newest)];
+    loop {
+        let page = &pages.last().unwrap()[0];
+        assert_eq!(page["before"].is_string(), page["start"] != 0, "{page}");
+        if page["before"].is_null() {
+            break;
+        }
+        pages.push(read(&page["before"]));
+    }
+    let mut starts = Vec::new();
+    let mut messages = Vec::new();
+    let mut end = newest["historyPage"]["total"].as_u64().unwrap();
+    for (at, page) in pages.iter().enumerate() {
+        let held = page[1].as_array().unwrap();
+        let start = page[0]["start"].as_u64().unwrap();
+        assert_eq!(page[0]["total"], newest["historyPage"]["total"]);
+        assert_eq!(start + held.len() as u64, end);
+        match at.checked_sub(1) {
+            Some(newer) => assert_eq!(read(&page[0]["after"]), pages[newer]),
+            None => assert_eq!(page[0]["after"], Value::Null),
+        }
+        messages.splice(0..0, held.iter().cloned());
+        starts.push(start);
+        end = start;
+    }
+    (starts, messages)
+}
+
+fn texts(messages: &[Value]) -> Vec<&str> {
+    messages
+        .iter()
+        .map(|m| m["content"].as_str().or(m["summary"].as_str()).unwrap())
+        .collect()
+}
+
+/// What [`compacted_conversation`] with `count` numbered messages tells from
+/// its start: the last compaction's summary goes before what it kept.
+fn told_back(count: usize) -> Vec<String> {
+    let mut told: Vec<_> = (0..count).map(|n| n.to_string()).collect();
+    told.insert(count - 1, "most".into());
+    told
+}
+
+#[test]
+fn a_desktops_pages_count_no_deleted_message() {
+    let (scratch, client, session, _) = oversized_fixture("earlier-edit");
+    let project = scratch.project().join("project");
+    compacted_conversation(&project, 4, |n| json!(n.to_string()));
+    let file = project.join("conversation.jsonl");
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    for entry in [
+        json!({"type":"context_edit","id":"x1","parentId":"last","targetId":"m0","replacement":null}),
+        json!({"type":"context_edit","id":"x2","parentId":"x1","targetId":"m1","replacement":{"content":"short"}}),
+    ] {
+        text.push_str(&format!("{entry}\n"));
+    }
+    std::fs::write(&file, text).unwrap();
+    let snapshot = history_attach(&client, &session);
+    assert_eq!(snapshot["historyPage"]["total"], 4);
+    let (starts, read) = pages_back(&client, &session, &snapshot);
+    assert_eq!(starts, [2, 0]);
+    assert_eq!(texts(&read), ["short", "2", "most", "3"]);
 }
 
 #[test]
@@ -3152,6 +3249,14 @@ fn a_snapshot_says_nothing_of_earlier_messages_when_there_are_none() {
     let snapshot = attach_for_sweep(&scratch.client(), &session);
     assert!(snapshot.get("historyBefore").is_none(), "not in its file");
     assert_eq!(snapshot["messages"].as_array().unwrap().len(), 2);
+    let desktop = history_attach(&scratch.client(), &session);
+    assert!(desktop.get("historyPage").is_none(), "nor for the desktop");
+    assert!(desktop.get("historyError").is_none());
+    assert_eq!(desktop["messages"], snapshot["messages"]);
+    std::fs::remove_file(project.join("conversation.jsonl")).unwrap();
+    let unread = history_attach(&scratch.client(), &session);
+    assert!(unread.get("historyPage").is_none(), "without its file");
+    assert_eq!(unread["messages"], snapshot["messages"]);
 }
 
 #[test]
@@ -3181,6 +3286,24 @@ fn earlier_messages_over_a_page_are_cut_and_their_images_fetched() {
     let first = earlier_page(&client, &session, &big["historyBefore"]);
     assert_eq!(first["messages"][0]["content"], "0");
     assert_eq!(first["historyBefore"], Value::Null);
+
+    // The desktop reads the one over a page in parts, whole.
+    let desktop = scratch.client();
+    let snapshot = history_attach(&desktop, &session);
+    let (starts, read) = pages_back(&desktop, &session, &snapshot);
+    assert_eq!(starts, [4, 2, 1, 0]);
+    let mut text = String::new();
+    while text.len() < 3_000_000 {
+        let command =
+            json!({"type":"get_history_chunk","ref":read[1]["historyRef"],"offset":text.len()});
+        let part = history_request(&desktop, &session, command);
+        assert_eq!(part["success"], true, "{part}");
+        text.push_str(part["data"]["text"].as_str().unwrap());
+    }
+    assert!(text == "ñ".repeat(1_500_000));
+    let command = json!({"type":"get_image","ref":read[2]["content"][1]["ref"]});
+    let fetched = history_request(&desktop, &session, command);
+    assert_eq!(fetched["data"]["data"], image["data"]);
 }
 
 #[test]
@@ -6215,14 +6338,17 @@ fn phone_access_lists_a_sessions_subagents_and_says_what_one_is_about_when_asked
     );
     let second = entry("w2", "Worker 2", "gentle-ai-worker 2", "Task w2", "running");
     let explore = entry("f", "Explore", "gentle-ai-explore", "Task f", "failed");
+    let label = format!("{}…", "x".repeat(80));
+    let verify = entry("v", "Verify", "verify", &label, "finished");
     assert_eq!(
         listed["subagents"],
-        json!({"shown": [first, second, explore], "more": 1, "rev": 1})
+        json!({"shown": [explore, verify, second], "more": 1, "rev": 1}),
+        "the last launched first"
     );
     let whole = told.details()["subagents"].clone();
     assert_eq!(whole.as_array().unwrap().len(), 4);
     assert_eq!(whole[2]["name"], "Verify", "as launched");
-    assert_eq!(whole[2]["task"], format!("{}…", "x".repeat(80)));
+    assert_eq!(whole[2]["task"], label);
 
     let about = |told: &Told, id: &str| {
         let path = format!(
@@ -6269,7 +6395,7 @@ fn phone_access_lists_a_sessions_subagents_and_says_what_one_is_about_when_asked
         subagents_say(tasks("cancelled")),
     ]);
     let listed = told.listed(|session| session["subagents"]["rev"] == 2);
-    assert_eq!(listed["subagents"]["shown"][1]["state"], "stopped");
+    assert_eq!(listed["subagents"]["shown"][2]["state"], "stopped");
     // Another conversation has its own.
     told.does(json!({"type": "new_session"}));
     told.emit(&[json!({"type": "agent_start"})]);
@@ -6310,7 +6436,7 @@ fn phone_access_says_a_subagent_its_widget_dropped_at_work_was_stopped() {
         subagents_update(&[("w", "worker", "running"), ("d", "docs", "completed")]),
         subagents_say(both),
     ]);
-    told.listed(|session| states(session) == ["running", "finished"]);
+    told.listed(|session| states(session) == ["finished", "running"]);
     // One the event told first isn't in the widget yet: it works.
     told.emit(&[
         subagents_update(&[
@@ -6322,7 +6448,7 @@ fn phone_access_says_a_subagent_its_widget_dropped_at_work_was_stopped() {
         json!({"type": "session_info_changed", "name": "Reloaded"}),
     ]);
     let session = told.listed(|session| session["title"] == "Reloaded");
-    assert_eq!(states(&session), ["stopped", "finished", "running"]);
+    assert_eq!(states(&session), ["running", "finished", "stopped"]);
 }
 
 /// The end one told with the event stays when the widget drops it at work:
@@ -6501,14 +6627,14 @@ fn phone_access_numbers_restored_subagents_and_lists_none_of_a_session_asleep() 
         subagents_update(&[("old", "worker", "completed"), ("new", "worker", "running")]),
         subagents_say(json!([subagent("new", "worker", "running", 5, json!({}))])),
     ]);
-    let listed = told.listed(|session| session["subagents"]["shown"][1]["task"] == "Task new");
+    let listed = told.listed(|session| session["subagents"]["shown"][0]["task"] == "Task new");
     let names: Vec<&Value> = listed["subagents"]["shown"]
         .as_array()
         .unwrap()
         .iter()
         .map(|one| &one["name"])
         .collect();
-    assert_eq!(names, ["Worker 1", "Worker 2"]);
+    assert_eq!(names, ["Worker 2", "Worker 1"]);
     let path = format!(
         "/api/session-details?machine=this&session={}&subagent=old",
         told.session
@@ -9529,6 +9655,42 @@ fn phone_access_has_no_way_to_open_a_terminal() {
         next(&client, "terminals"),
         json!({"type": "terminals", "id": "l1", "terminals": []})
     );
+}
+
+/// No other page may show Phone access inside it, whatever it answers.
+#[test]
+fn phone_access_is_never_shown_inside_another_page() {
+    let scratch = Scratch::new("frames");
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!(web.error, None);
+    for (path, status) in [("", 200), ("api/themes", 200), ("nothing-here", 404)] {
+        let answer = raw(
+            port,
+            &format!(
+                "GET /{}/{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                 Tailscale-User-Login: me@example.com\r\n\r\n",
+                web.prefix
+            ),
+        );
+        let (head, _) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{head}");
+        assert!(
+            head.contains("\r\nX-Frame-Options: DENY\r\n"),
+            "{path}: {head}"
+        );
+    }
 }
 
 #[test]

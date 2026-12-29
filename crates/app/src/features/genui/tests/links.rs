@@ -285,6 +285,34 @@ fn pins_show_in_the_side_panel_and_come_back_with_the_session(cx: &mut TestAppCo
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// The expanded surface isn't in the side panel, which shows the others and
+/// goes when there is none, so nothing empty takes the conversation's width.
+#[gpui::test]
+fn the_side_panel_leaves_out_the_expanded_surface(cx: &mut TestAppContext) {
+    let root = temp("pin-hides");
+    init(cx, &root);
+    let items = vec![
+        tool_item("plan", "checklist", json!({"items": ["One"]})),
+        tool_item("list", "checklist", json!({"items": ["Two"]})),
+    ];
+    cx.update(|cx| {
+        let mut genui = GenUi::default();
+        genui.set_root(&root, cx);
+        genui.sync(&items, 0, true, cx);
+        genui.pin("plan", true, None, cx);
+        genui.set_expanded(Some("plan".into()), cx);
+        assert!(genui.render_pinned(cx).is_none(), "an empty panel");
+        genui.set_expanded(None, cx);
+        assert!(genui.render_pinned(cx).is_some(), "back with its surface");
+
+        genui.pin("list", true, None, cx);
+        genui.set_expanded(Some("list".into()), cx);
+        assert!(genui.render_pinned(cx).is_some(), "the other one stays");
+        assert_eq!(genui.pins(), ["plan", "list"], "both still pinned");
+    });
+    let _ = std::fs::remove_dir_all(root);
+}
+
 fn table_spec() -> Value {
     json!({
         "columns": [{"key": "name", "label": "Name"}, {"key": "fails", "label": "Fails", "type": "number"}],

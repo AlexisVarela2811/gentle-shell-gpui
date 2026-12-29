@@ -23,6 +23,9 @@ use gentle_core::screen::{
     parse_keys, text_chunks,
 };
 
+#[path = "macos_elements.rs"]
+pub mod elements;
+
 type EventRef = *mut c_void;
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -31,6 +34,12 @@ unsafe extern "C" {
     fn AXUIElementCopyElementAtPosition(app: CFTypeRef, x: f32, y: f32, out: *mut CFTypeRef)
     -> i32;
     fn AXUIElementCopyAttributeValue(el: CFTypeRef, attr: CFStringRef, out: *mut CFTypeRef) -> i32;
+    fn AXUIElementCopyMultipleAttributeValues(
+        el: CFTypeRef,
+        attrs: CFArrayRef,
+        options: u32,
+        out: *mut CFArrayRef,
+    ) -> i32;
     fn AXUIElementSetAttributeValue(el: CFTypeRef, attr: CFStringRef, value: CFTypeRef) -> i32;
     fn AXUIElementIsAttributeSettable(el: CFTypeRef, attr: CFStringRef, out: *mut u8) -> i32;
     fn AXUIElementCopyActionNames(el: CFTypeRef, out: *mut CFArrayRef) -> i32;
@@ -51,6 +60,8 @@ unsafe extern "C" {
 const AX_POINT: u32 = 1;
 const AX_SIZE: u32 = 2;
 const AX_RANGE: u32 = 4;
+/// `kAXValueAXErrorType`: an attribute that couldn't be read, among several.
+const AX_ERROR: u32 = 5;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -222,15 +233,7 @@ impl Element {
 
     /// Its frame on screen (x, y, width, height), top-left origin.
     fn frame(&self) -> Option<(f64, f64, f64, f64)> {
-        let mut at = CGPoint::new(0., 0.);
-        let mut size = core_graphics::geometry::CGSize::new(0., 0.);
-        let (p, s) = (self.get("AXPosition")?, self.get("AXSize")?);
-        // SAFETY: AXPosition/AXSize are AXValues of these types.
-        let ok = unsafe {
-            AXValueGetValue(p.as_CFTypeRef(), AX_POINT, (&raw mut at).cast())
-                && AXValueGetValue(s.as_CFTypeRef(), AX_SIZE, (&raw mut size).cast())
-        };
-        ok.then_some((at.x, at.y, size.width, size.height))
+        frame_of(&self.get("AXPosition")?, &self.get("AXSize")?)
     }
 
     fn contains(&self, at: CGPoint) -> bool {
@@ -267,6 +270,19 @@ impl Element {
     }
 }
 
+/// The frame an element's `AXPosition` and `AXSize` give.
+fn frame_of(position: &CFType, size: &CFType) -> Option<(f64, f64, f64, f64)> {
+    let mut at = CGPoint::new(0., 0.);
+    let mut area = core_graphics::geometry::CGSize::new(0., 0.);
+    // SAFETY: AXPosition/AXSize are AXValues of these types; a value of
+    // another type answers false.
+    let ok = unsafe {
+        AXValueGetValue(position.as_CFTypeRef(), AX_POINT, (&raw mut at).cast())
+            && AXValueGetValue(size.as_CFTypeRef(), AX_SIZE, (&raw mut area).cast())
+    };
+    ok.then_some((at.x, at.y, area.width, area.height))
+}
+
 /// What an Accessibility attempt did.
 #[derive(Clone, Copy, PartialEq)]
 enum Outcome {
@@ -292,15 +308,18 @@ fn sent(code: i32) -> Outcome {
 
 /// Runs input `op` in window `w` without the foreground: `Ok(false)` when
 /// this path can't (the caller takes the foreground one; nothing was sent).
-pub fn input(w: &Window, op: &Op) -> Result<bool, String> {
+/// A click or scroll acts on element `on` when the op named one, else on
+/// what is at its point.
+pub fn input(w: &Window, op: &Op, on: Option<&elements::Place>) -> Result<bool, String> {
+    let on = on.map(elements::Place::element);
     match op {
         Op::Click {
-            x,
-            y,
+            x: Some(x),
+            y: Some(y),
             button,
             count,
             ..
-        } => Ok(may_click_in_background(*button, *count) && click(w, *x, *y)),
+        } => Ok(may_click_in_background(*button, *count) && click(w, *x, *y, on)),
         Op::Type { text, per_key, .. } => type_text(w, text, *per_key).map(|()| true),
         Op::Key { keys, .. } => {
             let chords = parse_keys(keys)?;
@@ -315,7 +334,7 @@ pub fn input(w: &Window, op: &Op) -> Result<bool, String> {
             y: Some(y),
             dy,
             ..
-        } => Ok(scroll(w, *x, *y, *dy)),
+        } => Ok(scroll(w, *x, *y, *dy, on)),
         _ => Ok(false),
     }
 }
@@ -327,16 +346,18 @@ pub fn input(w: &Window, op: &Op) -> Result<bool, String> {
 /// something was sent.
 fn with_web_tree(app: &Element, attempt: impl Fn() -> Outcome) -> bool {
     let mut outcome = attempt();
-    if outcome == Outcome::Nothing {
-        let asked = app.set(
-            "AXManualAccessibility",
-            &CFBoolean::true_value().as_CFType(),
-        );
-        if asked == 0 {
-            outcome = attempt();
-        }
+    if outcome == Outcome::Nothing && ask_for_tree(app) {
+        outcome = attempt();
     }
     outcome == Outcome::Sent
+}
+
+/// Ask a web app to build its Accessibility tree: whether it takes that.
+fn ask_for_tree(app: &Element) -> bool {
+    app.set(
+        "AXManualAccessibility",
+        &CFBoolean::true_value().as_CFType(),
+    ) == 0
 }
 
 /// The element of window `w` at `at`: the app's own hit-test when it lands
@@ -388,13 +409,14 @@ fn walk(from: Element, at: CGPoint) -> Option<Element> {
     deepest
 }
 
-/// A single left click at `x`, `y` through Accessibility: whether it was
-/// done (a control pressed, or a text input focused).
-fn click(w: &Window, x: f64, y: f64) -> bool {
+/// A single left click at `x`, `y` (on element `on`, if given) through
+/// Accessibility: whether it was done (a control pressed, or a text input
+/// focused).
+fn click(w: &Window, x: f64, y: f64, on: Option<&Element>) -> bool {
     let at = CGPoint::new(w.x + x, w.y + y);
     let app = Element::app(w.pid);
     with_web_tree(&app, || {
-        let Some(hit) = element_at(&app, w, at) else {
+        let Some(hit) = on.cloned().or_else(|| element_at(&app, w, at)) else {
             return Outcome::Nothing;
         };
         let mut chain = vec![hit];
@@ -454,6 +476,9 @@ fn focus_at(el: &Element, at: CGPoint) -> Outcome {
 /// As the foreground path types (`super::type_text`): up to `CHUNK` UTF-16
 /// units per key event, or one character per event, paced, with `per_key`.
 fn type_text(w: &Window, text: &str, per_key: bool) -> Result<(), String> {
+    // Electron (the apps that answer this) drops an event with several
+    // characters whole.
+    let per_key = per_key || Element::app(w.pid).get("AXManualAccessibility").is_some();
     for chunk in text_chunks(text, if per_key { 1 } else { super::CHUNK }) {
         let units: Vec<u16> = chunk.encode_utf16().collect();
         for down in [true, false] {
@@ -515,12 +540,12 @@ fn key_event(w: &Window, key: u16, down: bool, flags: u64) -> Result<(), String>
 
 /// A scroll through Accessibility: the scroll area at the point, its
 /// vertical scroll bar's value (0 top, 1 bottom) moved by `dy` points of
-/// its content. Whether it moved.
-fn scroll(w: &Window, x: f64, y: f64, dy: f64) -> bool {
+/// its content. Whether it moved. The area is the one holding `on`, if given.
+fn scroll(w: &Window, x: f64, y: f64, dy: f64, on: Option<&Element>) -> bool {
     let at = CGPoint::new(w.x + x, w.y + y);
     let app = Element::app(w.pid);
     with_web_tree(&app, || {
-        let Some(hit) = element_at(&app, w, at) else {
+        let Some(hit) = on.cloned().or_else(|| element_at(&app, w, at)) else {
             return Outcome::Nothing;
         };
         // The scroll area holding it, within the click chain's depth.

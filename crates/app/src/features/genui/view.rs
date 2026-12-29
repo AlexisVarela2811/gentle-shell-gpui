@@ -846,7 +846,11 @@ impl DiagramView {
                         .justify_center()
                         .rounded(px(5. * s))
                         .cursor_pointer()
-                        .text_color(if found { ui::accent() } else { ui::faint() })
+                        .text_color(if found {
+                            ui::accent_icon_card()
+                        } else {
+                            ui::faint()
+                        })
                         .hover(|d| d.bg(ui::surface_hover()))
                         .child(
                             Icon::new(if found {
@@ -941,7 +945,7 @@ impl DiagramView {
                         language::text(cx, "genui.diagram.lock")
                     },
                 )
-                .when(self.locked, |b| b.text_color(ui::accent()))
+                .when(self.locked, |b| b.text_color(ui::accent_icon()))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_lock(cx))),
             )
     }

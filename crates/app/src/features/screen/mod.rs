@@ -20,9 +20,14 @@
 //!   coordinates: the foreground path.
 //! - `background(&Window, &Op)` (macOS only): the input op without bringing
 //!   its app forward or moving the pointer, or `false` when it can't.
+//! - `elements` (macOS; elsewhere what stands in for it here): a window's
+//!   Accessibility elements, for `gentle_core::screen::elements`, and
+//!   `owner(id)`, whose window it is even while it's off screen. `numbers`
+//!   keeps the elements' numbers between commands.
 //! - Windows only: `close(pid)`, what `quit` does there (Unix signals it).
 
 pub mod cli;
+mod numbers;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const FOCUS_FAILED: &str = "couldn't bring the launched app to the front; no input was sent. Retry only when its window is in front";
@@ -56,6 +61,49 @@ mod native;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod native;
+
+#[cfg(target_os = "macos")]
+use native::{elements, owner};
+/// Windows and Linux don't read elements yet: `cli` refuses what needs them
+/// before it gets here, so there is never a place nor a kept number.
+#[cfg(not(target_os = "macos"))]
+mod elements {
+    use gentle_core::screen::{Window, elements::Node};
+
+    pub struct Reading {
+        pub nodes: Vec<Node>,
+        pub truncated: bool,
+    }
+
+    pub enum Place {}
+
+    impl Reading {
+        pub fn place(&self, _: usize) -> Option<Place> {
+            None
+        }
+    }
+
+    impl Place {
+        pub fn point(&self) -> (f64, f64) {
+            match *self {}
+        }
+
+        pub fn focus(&self) -> Result<(), String> {
+            match *self {}
+        }
+    }
+
+    pub fn read(_: &Window) -> Result<Reading, String> {
+        Err(super::NO_ELEMENTS.into())
+    }
+}
+#[cfg(not(target_os = "macos"))]
+fn owner(_: u64) -> Result<Option<u32>, String> {
+    Ok(None)
+}
+
+const NO_ELEMENTS: &str =
+    "elements are only read on macOS for now; nothing was sent. Use screenshots and x, y here";
 
 /// Whether process `pid` is still running on this machine.
 pub(crate) fn process_alive(pid: u32) -> bool {

@@ -822,7 +822,7 @@ fn hunk_bar(bar: &HunkBar, view: &WeakEntity<PanelView>, text: &BarText) -> AnyE
                 .child(
                     Icon::new(IconName::MessageSquareText)
                         .xsmall()
-                        .text_color(ui::accent()),
+                        .text_color(ui::accent_icon()),
                 )
                 .child(div().min_w_0().whitespace_normal().child(comment.clone()))
                 .into_any_element(),
