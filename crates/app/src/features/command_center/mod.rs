@@ -162,6 +162,9 @@ pub struct CommandCenter {
     /// The messages taken by sessions whose agent didn't say yet whether it
     /// takes them.
     on_the_way: Vec<OnTheWay>,
+    /// What was sent from here that the conversation of its session didn't say
+    /// yet: it was already told as it was sent.
+    unheard: Vec<(SessionKey, String)>,
     /// What came of the last message or answer, under the field.
     note: Option<Note>,
     /// Takes away what says that something was sent.
@@ -517,6 +520,7 @@ impl CommandCenter {
             first: None,
             picks: false,
             on_the_way: Vec::new(),
+            unheard: Vec::new(),
             note: None,
             fading: None,
             counting: None,
@@ -1854,7 +1858,7 @@ impl CommandCenter {
         });
         if waits.is_none() {
             let to = to.as_ref().map_or(&key, |to| &to.talk.key);
-            self.you_said(to, What::Message, &message.summary(), cx);
+            self.you_sent(to, message, cx);
         }
         self.on_the_way.push(OnTheWay {
             to,
@@ -1874,10 +1878,10 @@ impl CommandCenter {
             return;
         };
         way.waits = None;
-        let (to, key, text) = (way.to.clone(), way.key.clone(), way.message.summary());
+        let (to, key, message) = (way.to.clone(), way.key.clone(), way.message.clone());
         self.arrived(to.as_ref(), cx);
         let key = to.map_or(key, |to| to.talk.key);
-        self.you_said(&key, What::Message, &text, cx);
+        self.you_sent(&key, &message, cx);
     }
 
     /// The session `key`, of `agent`, is done with the `message` with that id.
@@ -1910,6 +1914,7 @@ impl CommandCenter {
         };
         // The map knows it by its words. One that still waited was never told
         // there, and with the same words sent again after it, those stay.
+        self.hears_of(key, &way.message.words());
         let words = way.message.summary();
         let told = self.on_the_way[at..].iter().filter(|it| it.waits.is_none());
         let mut told = told.filter(|it| it.key == *key);

@@ -733,6 +733,133 @@ fn an_arrow_joins_two_sessions_that_wrote(cx: &mut TestAppContext) {
     home.says("Two, idle, A, ← One: The memory code is yours");
 }
 
+/// The head of an arrow, where it is drawn up to.
+const TIPS: [&str; 2] = ["command-center-arrow-tip-0", "command-center-arrow-tip-1"];
+
+impl Home {
+    /// The head of the arrow `n` is at the edge of the card `card`.
+    #[track_caller]
+    fn tip_at(&mut self, n: usize, card: &'static str) {
+        let (tip, card) = (self.bounds(TIPS[n]).origin, self.bounds(card));
+        assert!(card.dilate(px(3.)).contains(&tip), "{tip:?} {card:?}");
+    }
+}
+
+/// S2: as a session is chosen its arrows grow together from who wrote to who
+/// got it, and then nothing asks for a frame. Drawing the map again, or
+/// choosing that one again, begins nothing; choosing another one does.
+#[gpui::test]
+fn arrows_grow_as_their_session_is_chosen(cx: &mut TestAppContext) {
+    let mut home = Home::all(cx);
+    let (one, two) = ("command-center-card-0", "command-center-card-1");
+    home.writes("Main is green", "s2", "m1");
+    home.writes("Main is green", "s3", "m2");
+    home.after(9000);
+    home.target("command-center-target-0");
+    home.tip_at(0, one);
+    home.tip_at(1, one);
+    let mut says = home.labels("command-center-arrow");
+    says.sort();
+    let all = ["One to Three: Main is green", "One to Two: Main is green"];
+    assert_eq!(says, all, "from the start");
+    let mut was = TIPS.map(|tip| home.bounds(tip).left());
+    for _ in 0..3 {
+        home.after(40);
+        let now = TIPS.map(|tip| home.bounds(tip).left());
+        assert!(now[0] > was[0] && now[1] > was[1], "{was:?} {now:?}");
+        was = now;
+    }
+    home.after(200);
+    home.tip_at(0, two);
+    home.tip_at(1, "command-center-card-2");
+    home.after(500);
+    assert_eq!(home.frames(), 0);
+
+    home.target("command-center-target-0");
+    home.tip_at(0, two);
+    home.wheel("command-center-map-rows", -30.);
+    home.tip_at(0, two);
+    home.target("command-center-target-1");
+    home.tip_at(0, one);
+    assert!(!home.shows(TIPS[1]));
+    home.after(330);
+    home.tip_at(0, two);
+    home.after(500);
+    assert_eq!(home.frames(), 0);
+}
+
+/// S2: one that comes while its session is chosen grows the same way, and
+/// another message that way leaves it as it is.
+#[gpui::test]
+fn an_arrow_grows_as_its_message_comes(cx: &mut TestAppContext) {
+    let mut home = Home::all(cx).with_one_chosen("command-center-target-0");
+    let (one, two) = ("command-center-card-0", "command-center-card-1");
+    home.is_told(ONE, "s2", "Ready?");
+    home.tip_at(0, two);
+    home.after(60);
+    let tip = home.bounds(TIPS[0]).left();
+    assert!(tip > home.bounds(one).right() && tip < home.bounds(two).left());
+    home.after(270);
+    home.tip_at(0, one);
+    home.writes("Yes", "s2", "m1");
+    home.tip_at(0, one);
+    home.after(330);
+    home.tip_at(0, two);
+    home.writes("Go on", "s2", "m2");
+    home.tip_at(0, two);
+    home.after(9000);
+    home.after(500);
+    assert_eq!(home.frames(), 0);
+}
+
+/// S2: with reduced motion they are whole at once.
+#[gpui::test]
+fn arrows_are_whole_at_once_without_motion(cx: &mut TestAppContext) {
+    let mut home = Home::pair(cx);
+    home.writes("Hi", "s2", "m1");
+    home.target("command-center-target-0");
+    home.tip_at(0, "command-center-card-1");
+    assert_eq!(home.frames(), 0);
+}
+
+/// S3: what the user writes in the session's own tab begins another exchange,
+/// which only its arrows say. What was sent from here is already told: its
+/// conversation says it later, also once the session wrote to others.
+#[gpui::test]
+fn a_message_in_its_own_tab_begins_another_exchange(cx: &mut TestAppContext) {
+    let mut home = Home::pair(cx);
+    let hears = |home: &mut Home, text: &str| {
+        let message = json!({"role": "user", "content": [{"type": "text", "text": text}]});
+        home.feed(
+            ONE,
+            [event(json!({"type": "message_end", "message": message}))],
+        );
+        home.redraw();
+    };
+    let arrow = "command-center-arrow-0";
+    home.target("command-center-target-0");
+    home.types("tell Two");
+    home.keys("enter");
+    home.writes("Hi", "s2", "m1");
+    hears(&mut home, "tell Two");
+    assert!(home.shows(arrow), "it was told as it was sent");
+    // It wakes itself, and its history comes again.
+    let wakes = "[System-generated Gentle Agents notification, not written by the user] \
+        Subagent output was delivered to this session above. Review it and continue.";
+    assert!(gentle_core::transcript::is_agent_wake(wakes));
+    hears(&mut home, wakes);
+    let past = json!([{"role": "user", "content": "before"}]);
+    home.attached_to(ONE, "s1", past);
+    home.redraw();
+    assert!(home.shows(arrow));
+
+    hears(&mut home, "tell Two");
+    assert!(!home.shows(arrow), "the same words, there");
+    assert_eq!(home.latest(), "One to Two: Hi");
+    home.target("command-center-target-1");
+    assert!(home.shows(arrow), "it is still the last one of Two");
+}
+
 /// Who isn't on the map gets no arrow and no light: the one that is says it.
 #[gpui::test]
 fn a_session_says_what_it_told_one_that_is_not_here(cx: &mut TestAppContext) {

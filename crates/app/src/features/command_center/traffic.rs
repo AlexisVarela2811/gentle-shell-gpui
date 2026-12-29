@@ -27,6 +27,7 @@ use super::view::PANEL_RIGHT;
 use super::{CommandCenter, Recipient};
 use crate::features::remote;
 use crate::features::session::SessionView;
+use crate::features::session::message::Message as Sent;
 use crate::features::workspace::SessionKey;
 use crate::shared::{language, ui};
 
@@ -253,6 +254,34 @@ impl CommandCenter {
         let mut machines = self.sessions.iter().filter_map(|on| on.machine.as_ref());
         let found = machines.find(|machine| machine.id == id)?;
         own.is_none_or(|own| own.id != id).then_some(found)
+    }
+
+    /// The session `key` was given the user's `message`.
+    pub(super) fn you_sent(&mut self, key: &SessionKey, message: &Sent, cx: &mut Context<Self>) {
+        // What a `!command` runs is no message of its conversation.
+        if !message.text.trim_start().starts_with('!') {
+            self.unheard.push((key.clone(), message.words()));
+        }
+        self.you_said(key, Said::Message, &message.summary(), cx);
+    }
+
+    /// Whether `text` has a message sent from here to the session `key` that
+    /// was still to be heard of. The agent may get more with it.
+    pub(super) fn hears_of(&mut self, key: &SessionKey, text: &str) -> bool {
+        let mut unheard = self.unheard.iter();
+        let ix = unheard.position(|(to, words)| to == key && text.contains(words.trim()));
+        ix.map(|ix| self.unheard.remove(ix)).is_some()
+    }
+
+    /// The conversation of the session `key` has a new message of the user,
+    /// with this `text`. One not sent from here begins another exchange, and
+    /// the map doesn't say it.
+    pub fn user_wrote(&mut self, key: &SessionKey, text: &str, cx: &mut Context<Self>) {
+        if !self.hears_of(key, text) {
+            let now = self.now(cx);
+            self.traffic.turn(&Party::Session(key.clone()), now);
+            cx.notify();
+        }
     }
 
     /// The user's `text` reached the session `key`.
@@ -494,13 +523,14 @@ impl CommandCenter {
         drawn
     }
 
-    /// The curves between the `chosen` session and the ones it wrote to or heard
-    /// from, or the box of their machine, as they come in, and the ones that
-    /// go: under the cards. With none chosen the map has none.
+    /// The curves of the last exchange of the `chosen` session, between it and
+    /// the others, or the box of their machine, as they grow from who wrote, and
+    /// the ones that go: under the cards. With none chosen the map has none.
     pub(super) fn render_curves(
         &self,
         chosen: Option<&SessionKey>,
         sight: &Sight,
+        window: &Window,
         cx: &App,
     ) -> Vec<AnyElement> {
         let (now, calm) = (sight.now, sight.calm);
@@ -508,19 +538,26 @@ impl CommandCenter {
         let Some(chosen) = chosen.filter(|_| sight.across > 1) else {
             return drawn;
         };
-        let gone = self.traffic.gone.iter().filter(|_| !calm);
-        let gone = gone.map(|tie| (tie, 1. - tie.passed(now), true));
-        let stay = self.traffic.ties().into_iter().map(|tie| {
-            let came = if calm { 1. } else { tie.passed(now) };
-            (tie, ease_out_quint()(came), false)
+        let chosen = Party::Session(chosen.clone());
+        let gone = self.traffic.leaves(&chosen, now).into_iter();
+        let gone = gone.filter(|_| !calm);
+        let gone = gone.map(|(tie, gone)| (tie, 1., 1. - gone, true));
+        let stay = self.traffic.exchange(&chosen).into_iter().map(|tie| {
+            let grown = if calm {
+                1.
+            } else {
+                tie.grown(&chosen, self.map.chosen_at, now)
+            };
+            (tie, grown, 1., false)
         });
         let mut ix = 0_usize;
-        for (tie, strong, goes) in gone.chain(stay) {
+        let mut moves = false;
+        for (tie, grown, strong, goes) in gone.chain(stay) {
             let told = &tie.message;
-            let its = [&told.from, &told.to].map(session).contains(&Some(chosen));
-            let Some(way) = self.way_between(told, sight).filter(|_| its) else {
+            let Some(way) = self.way_between(told, sight) else {
                 continue;
             };
+            moves |= goes || grown < 1.;
             let (x, y) = way[way.len() / 2];
             let middle = Place {
                 left: x - SAYS / 2.,
@@ -528,11 +565,10 @@ impl CommandCenter {
                 width: SAYS,
                 height: SAYS,
             };
-            drawn.push(render_curve(
-                way,
-                CURVE.0,
-                color(told.said).opacity(CURVE.1 * strong),
-            ));
+            let way = stretch(&way, 0., ease_out_quint()(grown));
+            let tip = way.last().copied();
+            let color = color(told.said).opacity(CURVE.1 * strong);
+            drawn.push(render_curve(way, CURVE.0, color));
             let middle = placed(div(), middle);
             if goes {
                 let gone = middle.debug_selector(|| "command-center-arrow-gone".into());
@@ -547,7 +583,16 @@ impl CommandCenter {
                 .aria_label(says.clone())
                 .tooltip(move |window, cx| ui::tooltip(says.clone()).build(window, cx));
             drawn.push(says.into_any_element());
+            // Where its head is, for the tests.
+            drawn.extend(tip.map(|(left, top)| {
+                let tip = div().absolute().left(rems(left / 16.)).top(rems(top / 16.));
+                let tip = tip.debug_selector(move || format!("command-center-arrow-tip-{ix}"));
+                tip.size(px(1.)).into_any_element()
+            }));
             ix += 1;
+        }
+        if moves {
+            window.request_animation_frame();
         }
         drawn
     }
@@ -1047,14 +1092,19 @@ impl CommandCenter {
 fn render_curve(way: Vec<At>, wide: f32, color: Hsla) -> AnyElement {
     painted(move |origin, window| {
         let whole = length(&way);
-        let line = stretch(&way, 0., 1. - ARROW / whole);
+        if whole <= 0. {
+            return;
+        }
+        // One that just began is all head.
+        let arrow = ARROW.min(whole);
+        let line = stretch(&way, 0., 1. - arrow / whole);
         paint(&line, wide, color, origin, window);
         let (Some(&end), Some(&neck)) = (way.last(), line.last()) else {
             return;
         };
         let unit = unit(window);
-        let (x, y) = ((end.0 - neck.0) / ARROW, (end.1 - neck.1) / ARROW);
-        let side = ARROW / 2.;
+        let (x, y) = ((end.0 - neck.0) / arrow, (end.1 - neck.1) / arrow);
+        let side = arrow / 2.;
         let ends = [
             end,
             (neck.0 - y * side, neck.1 + x * side),

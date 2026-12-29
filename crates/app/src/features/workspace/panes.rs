@@ -348,6 +348,12 @@ impl Workspace {
                     view.update(cx, |view, cx| view.heard(&key, session, letter, cx));
                 }
             }
+            SessionEvent::UserWrote(text) => {
+                if let Some((view, _)) = &self.command_center {
+                    let key = SessionKey::Pane(id);
+                    view.update(cx, |view, cx| view.user_wrote(&key, text, cx));
+                }
+            }
             SessionEvent::RanSsh(to) => {
                 if let Some((view, _)) = &self.command_center {
                     let key = SessionKey::Pane(id);
