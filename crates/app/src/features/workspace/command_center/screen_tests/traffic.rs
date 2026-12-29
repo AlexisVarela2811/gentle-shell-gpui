@@ -1063,6 +1063,62 @@ fn a_notice_to_nine_has_nine_arrows(cx: &mut TestAppContext) {
     assert!(!home.shows("command-center-arrow-0"));
 }
 
+/// S3: what was sent from here to a session is known in its next tab too, when
+/// the one it had closed with its agent running: its conversation says it then,
+/// once.
+#[gpui::test]
+fn a_message_is_known_in_the_next_tab_of_its_session(cx: &mut TestAppContext) {
+    let (mut home, served) = Home::apart(cx);
+    home.works(ONE);
+    home.back(FAR);
+    home.attached_to(FAR, "s4", json!([]));
+    home.chooses("far");
+    home.types("tell One");
+    home.keys("enter");
+    home.redraw();
+    home.writes_away(FAR, "laptop.app", "Hi", Some("m"));
+    home.hears_from(ONE, "box.app", "Hi", Some("m"));
+    let arrow = "command-center-arrow-0";
+    assert!(home.shows(arrow));
+
+    home.click("command-center-close-session");
+    home.answered(|home| home.click("remote-close-leave"));
+    home.agents.pop();
+    home.opens_far(&served);
+    home.chooses("far");
+    assert!(home.shows(arrow));
+    home.user_says(FAR, "tell One");
+    assert!(home.shows(arrow), "it was told as it was sent");
+    home.user_says(FAR, "tell One");
+    assert!(!home.shows(arrow), "the same words, there");
+}
+
+/// S3: a message that comes back refused takes with it no other one whose
+/// words it has: that one was taken, and is still told once.
+#[gpui::test]
+fn a_refused_message_leaves_the_others_to_be_heard(cx: &mut TestAppContext) {
+    let mut home = Home::pair(cx);
+    home.answering(ONE, "go on with the tests");
+    home.target("command-center-target-0");
+    home.types("go on");
+    home.keys("enter");
+    home.settles();
+    home.holds(ONE, true);
+    home.types("go on with the tests");
+    home.keys("enter");
+    home.writes("Hi", "s2", "m1");
+    let arrow = "command-center-arrow-0";
+    assert!(home.shows(arrow));
+    home.holds(ONE, false);
+    home.settles();
+    assert_eq!(home.message(), "go on with the tests", "it came back");
+
+    home.user_says(ONE, "go on");
+    assert!(home.shows(arrow), "it was told as it was sent");
+    home.user_says(ONE, "go on");
+    assert!(!home.shows(arrow), "the same words, there");
+}
+
 /// Who isn't on the map gets no arrow and no light: the one that is says it.
 #[gpui::test]
 fn a_session_says_what_it_told_one_that_is_not_here(cx: &mut TestAppContext) {

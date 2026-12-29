@@ -878,6 +878,10 @@ impl CommandCenter {
         self.for_you.rekey(&from.key, &to.key);
         self.traffic
             .rekey(|key| (*key == from.key).then(|| to.key.clone()));
+        let unheard = self.unheard.iter_mut().map(|(key, _)| key);
+        for key in unheard.filter(|key| **key == from.key) {
+            *key = to.key.clone();
+        }
         let chosen = self.chosen.iter_mut().map(|chosen| &mut chosen.to);
         let returned = self.returned.iter_mut().filter_map(|back| back.to.as_mut());
         let voice = self.voice.as_mut();
@@ -1932,7 +1936,11 @@ impl CommandCenter {
         };
         // The map knows it by its words. One that still waited was never told
         // there, and with the same words sent again after it, those stay.
-        self.hears_of(key, &way.message.words());
+        if way.waits.is_none() {
+            let sent = (key.clone(), way.message.words());
+            let at = self.unheard.iter().position(|unheard| *unheard == sent);
+            at.map(|at| self.unheard.remove(at));
+        }
         let words = way.message.summary();
         let told = self.on_the_way[at..].iter().filter(|it| it.waits.is_none());
         let mut told = told.filter(|it| it.key == *key);
