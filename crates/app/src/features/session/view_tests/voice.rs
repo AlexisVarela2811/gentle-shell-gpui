@@ -290,32 +290,6 @@ fn a_failed_start_check_offers_status_not_a_second_start(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn a_long_transcript_becomes_a_paste_chip(cx: &mut TestAppContext) {
-    let (view, cx) = voice_tab(true, cx);
-    occupy(&view, cx);
-    view.update(cx, |view, cx| view.toggle_voice(cx));
-    let (id, _) = pump(&view, cx);
-    answer(&view, cx, &id, json!({"ok": true}));
-    feed(&view, cx, &event(2, status(true, true, false)));
-    occupy(&view, cx);
-    view.update(cx, |view, cx| view.toggle_voice(cx));
-    let (id, _) = pump(&view, cx);
-    answer(&view, cx, &id, json!({"ok": true}));
-
-    let long = "dictated line\n".repeat(8);
-    let mut idle = status(true, false, false);
-    idle["transcript"] = json!({"text": long, "truncated": true});
-    feed(&view, cx, &event(3, idle));
-    // The paste path's own semantics: the token chip at the cursor, the
-    // text kept for the send, nothing auto-sent.
-    assert!(composer_text(&view, cx).contains("[Pasted text #1]"));
-    view.read_with(cx, |view, _| {
-        assert_eq!(view.pasted.len(), 1);
-        assert_eq!(view.pasted[0].text, long);
-    });
-}
-
-#[gpui::test]
 fn first_use_confirms_the_download_before_any_install(cx: &mut TestAppContext) {
     let (view, cx) = voice_tab(false, cx);
     // The toggle opens the app's confirmation; nothing is sent.
@@ -491,9 +465,9 @@ fn partials_live_inside_the_draft_as_a_provisional_region(cx: &mut TestAppContex
     // The first partial inserts at the cursor; each later one replaces
     // exactly that region, never appending.
     feed(&view, cx, &partial_event(3, "hola"));
-    assert_eq!(composer_text(&view, cx), "draft texthola");
+    assert_eq!(composer_text(&view, cx), "draft text hola");
     feed(&view, cx, &partial_event(4, "hola mundo"));
-    assert_eq!(composer_text(&view, cx), "draft texthola mundo");
+    assert_eq!(composer_text(&view, cx), "draft text hola mundo");
 
     // Text the user types after the region survives the next replacement.
     view.update_in(cx, |view, window, cx| {
@@ -502,14 +476,14 @@ fn partials_live_inside_the_draft_as_a_provisional_region(cx: &mut TestAppContex
         });
     });
     feed(&view, cx, &partial_event(5, "hola mundo cruel"));
-    assert_eq!(composer_text(&view, cx), "draft texthola mundo cruel tail");
+    assert_eq!(composer_text(&view, cx), "draft text hola mundo cruel tail");
 
     // Stop: the pulse leaves, the provisional stays until the final commit.
     stop(&view, cx);
     assert!(!drawn(cx, "voice-recording-pulse"));
-    assert_eq!(composer_text(&view, cx), "draft texthola mundo cruel tail");
+    assert_eq!(composer_text(&view, cx), "draft text hola mundo cruel tail");
     feed(&view, cx, &final_event(6, "final text"));
-    assert_eq!(composer_text(&view, cx), "draft textfinal text tail");
+    assert_eq!(composer_text(&view, cx), "draft text final text tail");
     view.read_with(cx, |view, _| {
         assert!(view.voice_provisional.is_none(), "committed, tracking gone");
     });
@@ -606,7 +580,7 @@ fn a_no_speech_send_keeps_the_draft_and_does_not_submit(cx: &mut TestAppContext)
     caret_to_end(&view, cx);
     recording(&view, cx);
     feed(&view, cx, &partial_event(3, "hola"));
-    assert_eq!(composer_text(&view, cx), "keep mehola");
+    assert_eq!(composer_text(&view, cx), "keep me hola");
 
     occupy(&view, cx);
     press_enter(&view, cx);
@@ -636,7 +610,7 @@ fn esc_removes_the_provisional_and_preserves_the_draft(cx: &mut TestAppContext) 
     caret_to_end(&view, cx);
     recording(&view, cx);
     feed(&view, cx, &partial_event(3, "hola"));
-    assert_eq!(composer_text(&view, cx), "draft texthola");
+    assert_eq!(composer_text(&view, cx), "draft text hola");
 
     occupy(&view, cx);
     view.update_in(cx, |view, window, cx| {
@@ -651,7 +625,7 @@ fn esc_removes_the_provisional_and_preserves_the_draft(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
-fn a_long_final_replaces_the_region_with_a_paste_chip(cx: &mut TestAppContext) {
+fn a_long_dictation_stays_as_text_the_user_can_edit(cx: &mut TestAppContext) {
     let (view, cx) = voice_tab(true, cx);
     type_text(&view, cx, "keep ");
     caret_to_end(&view, cx);
@@ -659,39 +633,165 @@ fn a_long_final_replaces_the_region_with_a_paste_chip(cx: &mut TestAppContext) {
     feed(&view, cx, &partial_event(3, "short"));
     stop(&view, cx);
 
-    let long = "dictated line\n".repeat(8);
+    let long = "dictated words ".repeat(80).trim_end().to_string();
+    assert!(gentle_core::attachments::is_long_paste(&long));
     feed(&view, cx, &final_event(4, &long));
-    let text = composer_text(&view, cx);
-    assert!(text.contains("[Pasted text #1]"), "{text}");
-    assert!(text.starts_with("keep "), "{text}");
-    assert!(!text.contains("short"), "{text}");
+    assert_eq!(composer_text(&view, cx), format!("keep {long}"));
     view.read_with(cx, |view, _| {
-        assert_eq!(view.pasted.len(), 1);
-        assert_eq!(view.pasted[0].text, long);
+        assert!(view.pasted.is_empty());
         assert!(view.voice_provisional.is_none());
     });
 }
 
-#[gpui::test]
-fn a_user_edit_inside_the_region_detaches_without_clobbering(cx: &mut TestAppContext) {
-    let (view, cx) = voice_tab(true, cx);
-    caret_to_end(&view, cx);
-    recording(&view, cx);
-    feed(&view, cx, &partial_event(3, "hola"));
-    assert_eq!(composer_text(&view, cx), "hola");
-
-    // The user edits inside the provisional region: tracking detaches and
-    // their text is never clobbered by the next partial.
+/// Edit the draft as the user would: replace `range`, caret after `text`.
+fn edit(
+    view: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+    range: std::ops::Range<usize>,
+    text: &str,
+) {
     view.update_in(cx, |view, window, cx| {
         view.composer.update(cx, |state, cx| {
-            state.set_selected_range(0..4, cx);
-            state.replace("X", window, cx);
+            state.set_selected_range(range, cx);
+            state.replace(text.to_string(), window, cx);
         });
     });
     cx.run_until_parked();
-    view.read_with(cx, |view, _| assert!(view.voice_provisional.is_none()));
-    feed(&view, cx, &partial_event(4, "nuevo"));
-    let text = composer_text(&view, cx);
-    assert!(text.contains('X'), "{text}");
-    assert!(text.contains("nuevo"), "{text}");
+}
+
+#[gpui::test]
+fn editing_the_live_text_keeps_the_edit_and_adds_only_new_words(cx: &mut TestAppContext) {
+    let (view, cx) = voice_tab(true, cx);
+    recording(&view, cx);
+    feed(&view, cx, &partial_event(3, "hola mundo"));
+    edit(&view, cx, 0..4, "Buenas");
+    assert_eq!(composer_text(&view, cx), "Buenas mundo");
+
+    feed(&view, cx, &partial_event(4, "hola mundo cruel"));
+    assert_eq!(composer_text(&view, cx), "Buenas mundo cruel");
+    feed(&view, cx, &partial_event(5, "hola mundo cruel y frío"));
+    assert_eq!(composer_text(&view, cx), "Buenas mundo cruel y frío");
+    stop(&view, cx);
+    feed(&view, cx, &final_event(6, "hola mundo cruel y frío."));
+    assert_eq!(composer_text(&view, cx), "Buenas mundo cruel y frío.");
+}
+
+#[gpui::test]
+fn esc_after_an_edit_removes_only_what_voice_still_owns(cx: &mut TestAppContext) {
+    let (view, cx) = voice_tab(true, cx);
+    recording(&view, cx);
+    feed(&view, cx, &partial_event(3, "hola mundo"));
+    // The edit replaces the end of the live text and the user types on.
+    edit(&view, cx, 5..10, "a todos,");
+    feed(&view, cx, &partial_event(4, "hola mundo cruel"));
+    assert_eq!(composer_text(&view, cx), "hola a todos, cruel");
+
+    occupy(&view, cx);
+    view.update_in(cx, |view, window, cx| {
+        view.abort(&super::super::Abort, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "hola a todos,");
+}
+
+#[gpui::test]
+fn editing_before_the_live_text_keeps_replacing_it_in_place(cx: &mut TestAppContext) {
+    let (view, cx) = voice_tab(true, cx);
+    type_text(&view, cx, "uno");
+    caret_to_end(&view, cx);
+    recording(&view, cx);
+    feed(&view, cx, &partial_event(3, "hola"));
+    edit(&view, cx, 0..3, "primero");
+    feed(&view, cx, &partial_event(4, "hola mundo"));
+    assert_eq!(composer_text(&view, cx), "primero hola mundo");
+
+    // The caret stays where the user is typing instead of jumping to the end.
+    view.read_with(cx, |view, cx| {
+        assert_eq!(view.composer.read(cx).cursor(), "primero".len());
+    });
+}
+
+#[gpui::test]
+fn dictation_inside_a_sentence_is_spaced_on_both_sides(cx: &mut TestAppContext) {
+    let (view, cx) = voice_tab(true, cx);
+    type_text(&view, cx, "abre archivo");
+    edit(&view, cx, 4..5, "");
+    recording(&view, cx);
+    feed(&view, cx, &partial_event(3, "el"));
+    assert_eq!(composer_text(&view, cx), "abre el archivo");
+}
+
+#[gpui::test]
+fn a_failed_decode_keeps_the_text_already_shown_and_never_submits(cx: &mut TestAppContext) {
+    let (view, cx) = voice_tab(true, cx);
+    type_text(&view, cx, "draft");
+    caret_to_end(&view, cx);
+    recording(&view, cx);
+    feed(&view, cx, &partial_event(3, "hola mundo"));
+    occupy(&view, cx);
+    press_enter(&view, cx);
+    let (id, _) = pump(&view, cx);
+    answer(&view, cx, &id, json!({"ok": true}));
+
+    let mut failed = status(true, false, false);
+    failed["error"] = json!("decode_failed");
+    feed(&view, cx, &event(4, failed));
+    assert_eq!(composer_text(&view, cx), "draft hola mundo");
+    view.read_with(cx, |view, _| {
+        assert!(!view.voice_send_pending);
+        assert!(view.voice_provisional.is_none());
+    });
+}
+
+/// Text an input method is still composing (a dead key, pinyin) is never
+/// written over: live text waits, and the final text keeps it.
+#[gpui::test]
+fn dictation_never_overwrites_text_being_composed(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler as _;
+    let (view, cx) = voice_tab(true, cx);
+    recording(&view, cx);
+    feed(&view, cx, &partial_event(3, "ok"));
+    view.update_in(cx, |view, window, cx| {
+        view.composer.update(cx, |state, cx| {
+            // A tab without a backend keeps the keyboard out of its composer.
+            state.set_disabled(false, cx);
+            state.set_selected_range(0..0, cx);
+            state.replace_and_mark_text_in_range(None, "zhongwen", None, window, cx);
+            assert!(state.is_composing());
+        });
+    });
+    cx.run_until_parked();
+    feed(&view, cx, &partial_event(4, "ok ya"));
+    feed(&view, cx, &partial_event(5, "ok ya mas"));
+    assert_eq!(composer_text(&view, cx), "zhongwenok");
+    stop(&view, cx);
+    feed(&view, cx, &final_event(6, "ok ya mas"));
+    assert_eq!(composer_text(&view, cx), "zhongwen ok ya mas");
+}
+
+#[gpui::test]
+fn dictation_does_not_join_the_selection_it_started_with(cx: &mut TestAppContext) {
+    let (view, cx) = voice_tab(true, cx);
+    type_text(&view, cx, "foo");
+    view.update(cx, |view, cx| {
+        view.composer
+            .update(cx, |state, cx| state.set_selected_range(0..3, cx));
+    });
+    recording(&view, cx);
+    feed(&view, cx, &partial_event(3, "hola"));
+    assert_eq!(composer_text(&view, cx), "foo hola");
+    view.read_with(cx, |view, cx| {
+        assert_eq!(view.composer.read(cx).selected_range(), 8..8);
+    });
+}
+
+#[gpui::test]
+fn repeating_the_live_text_after_it_keeps_what_was_typed(cx: &mut TestAppContext) {
+    let (view, cx) = voice_tab(true, cx);
+    recording(&view, cx);
+    feed(&view, cx, &partial_event(3, "no"));
+    edit(&view, cx, 2..2, " no");
+    edit(&view, cx, 5..5, "!");
+    feed(&view, cx, &partial_event(4, "no puedo"));
+    assert_eq!(composer_text(&view, cx), "no puedo no!");
 }

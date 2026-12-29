@@ -33,7 +33,7 @@ use crate::features::profiles::{
 };
 use crate::shared::language;
 use gentle_core::transcript::NoticeLevel;
-use gentle_core::voice::VoicePhase;
+use gentle_core::voice::{VoiceError, VoicePhase};
 
 /// How long a Desktop request may stay unanswered before the tab drops it.
 /// The extension answers from the same session, so this only fires when
@@ -447,7 +447,8 @@ impl SessionView {
     /// live partial into the draft's provisional region, and commit the
     /// one-shot transcript over that region. A send the user asked for while
     /// recording submits once the commit lands; an empty or failed outcome
-    /// removes the provisional, keeps the draft and never submits.
+    /// never submits. No speech removes the provisional; any other failure
+    /// keeps the text already recognized.
     pub(super) fn apply_voice(&mut self, applied: VoiceApplied, cx: &mut Context<Self>) {
         let report = applied.report.map(|report| {
             let words = desktop::voice::Words::read(cx);
@@ -471,6 +472,9 @@ impl SessionView {
             let error = applied.error.map(super::voice::error_key);
             cx.emit(SessionEvent::Dictated(super::voice::Dictated {
                 report,
+                keeps: applied
+                    .error
+                    .is_some_and(|error| error != VoiceError::NoSpeech),
                 error: error.map(|error| language::text(cx, error)),
                 partial: applied.partial,
                 transcript: applied.transcript,
@@ -482,14 +486,18 @@ impl SessionView {
         if let Some(code) = applied.error {
             let message = language::text(cx, super::voice::error_key(code));
             self.toast(Notification::warning(message), cx);
-            // A failed outcome never submits: the provisional leaves and the
-            // user's draft stays as it was.
-            if self.voice_send_pending || !self.voice_provisional.is_none() {
-                self.voice_send_pending = false;
-                self.in_window(cx, |this, window, cx| {
+            // A failed outcome never submits.
+            self.voice_send_pending = false;
+            let idle = self.desktop.voice().machine().phase() == VoicePhase::Idle;
+            self.in_window(cx, move |this, window, cx| {
+                if code == VoiceError::NoSpeech {
                     this.voice_remove_provisional(window, cx);
-                });
-            }
+                } else if idle {
+                    // The recording is over: what was recognized is all
+                    // there will be, and it is the user's now.
+                    this.voice_detach();
+                }
+            });
         }
         if let Some(partial) = applied.partial {
             self.in_window(cx, move |this, window, cx| {
