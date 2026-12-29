@@ -591,15 +591,20 @@ impl CommandCenter {
             let _ = weak.update(cx, |this, cx| this.toggle_voice(window, cx));
         };
         let lender = self.lender(cx);
-        let why = match lender.map(|agent| agent.read(cx).voice_button(dressed, toggle, cx)) {
+        let button = lender.map(|agent| {
+            let agent = agent.read(cx);
+            agent.voice_button("session.voice.tooltip", dressed, toggle, cx)
+        });
+        let why = match button {
             Ok(Some(button)) => return button,
             Ok(None) => "command_center.voice.none",
             Err(why) => why,
         };
         ActionButton::new("voice")
-            .ghost()
             .small()
+            .rounded_full()
             .icon(Icon::new(IconName::Mic))
+            .large_icon()
             .tooltip(language::text(cx, why))
             .disabled(true)
             .debug_selector(|| "voice-button".into())
