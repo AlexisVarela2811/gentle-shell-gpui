@@ -208,6 +208,20 @@ test('an earlier page changes neither the plan nor the latest state of a surface
   assert.equal(board.snap.version, 4);
 });
 
+test('a review the agent waits for is drawn before its call ends', () => {
+  const { c, applyRecord } = transcriptModel();
+  const review = (version) => ({ content: [], details: { id: 'r', version, kind: 'review', spec: { files: [] } } });
+  applyRecord({ type: 'tool_execution_start', toolCallId: 'g', toolName: 'gentle_ui', args: {} });
+  applyRecord({ type: 'tool_execution_update', toolCallId: 'g', partialResult: { content: [] } });
+  assert.equal(c.surfaces.size, 0, 'nothing to draw yet');
+  applyRecord({ type: 'tool_execution_update', toolCallId: 'g', partialResult: review(1) });
+  assert.equal(c.surfaces.get('r').snap.version, 1);
+  assert.equal(c.tools.get('g').surface, 'r');
+  assert.equal(c.tools.get('g').status, 'running');
+  applyRecord({ type: 'tool_execution_end', toolCallId: 'g', isError: false, result: review(2) });
+  assert.equal(c.surfaces.get('r').snap.version, 2);
+});
+
 test('parentPath and joinPath handle POSIX and Windows paths', () => {
   assert.equal(parentPath('/'), null);
   assert.equal(parentPath(''), null);

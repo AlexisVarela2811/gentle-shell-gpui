@@ -4147,10 +4147,10 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     if (latest) onLatest(latest);
   }
 
-  // What a finished call changes beyond its own line: a surface drawn or
-  // updated, the plan.
+  // What a call changes beyond its own line: a surface drawn or updated, also
+  // while it waits for the user's decisions, and the plan once it is done.
   function noteTool(tool) {
-    if (tool.status !== 'done') return;
+    if (tool.status === 'failed') return;
     if (tool.name === 'gentle_ui') {
       const snap = snapshotOf(tool.details);
       if (snap) {
@@ -4164,7 +4164,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         }
       }
     }
-    const tasks = todoTasks(tool);
+    const tasks = tool.status === 'done' && todoTasks(tool);
     if (tasks) c.todo = tasks;
   }
 
@@ -4441,7 +4441,9 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         const tool = c.tools.get(r.toolCallId);
         if (tool) {
           tool.output = textOf(r.partialResult?.content);
+          tool.details = r.partialResult?.details || null;
           touch(tool);
+          noteTool(tool);
         }
         break;
       }
