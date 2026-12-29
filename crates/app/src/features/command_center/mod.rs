@@ -1803,7 +1803,11 @@ impl CommandCenter {
     /// conversation of each one. Who is chosen stays.
     pub fn load_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.note = None;
-        for key in self.to_load(cx) {
+        let left = self.to_load(cx);
+        if self.target().is_some_and(|talk| left.contains(&talk.key)) {
+            self.loads(window);
+        }
+        for key in left {
             match self.agent(&key) {
                 Some(agent) => agent.update(cx, |agent, cx| agent.load(window, cx)),
                 None => self.not_loaded(cx),

@@ -79,9 +79,12 @@ impl Home {
 
     /// The session that was loading, called `name`, has its conversation.
     fn arrives(&mut self, name: &str) -> usize {
-        let loading = self.workspace.read_with(&self.cx, |ws, _| {
-            let mut built = ws.panes.values().filter_map(|pane| pane.session.clone());
-            built.find(|agent| !self.agents.contains(agent)).unwrap()
+        let loading = self.workspace.read_with(&self.cx, |ws, cx| {
+            let built = ws.panes.values().filter_map(|pane| pane.session.as_ref());
+            let new: Vec<_> = built.filter(|agent| !self.agents.contains(agent)).collect();
+            // Several may load at once.
+            let mut called = new.iter().filter(|agent| agent.read(cx).title() == name);
+            (*called.next().unwrap_or(&new[0])).clone()
         });
         self.agents.push(loading);
         let new = self.agents.len() - 1;
@@ -171,6 +174,12 @@ fn the_message_keeps_the_keyboard(cx: &mut TestAppContext) {
 /// box, with the pointer left on the button or gone to the map.
 #[gpui::test]
 fn the_page_does_not_scroll_when_it_loads(cx: &mut TestAppContext) {
+    the_page_stays(LOAD, cx);
+}
+
+/// In one column, loading the chosen session with the `button` doesn't move
+/// the message box.
+pub(super) fn the_page_stays(button: &'static str, cx: &mut TestAppContext) {
     for (width, height, scale) in [(900., 900., 1.), (760., 1100., 1.5)] {
         for to_the_map in [true, false] {
             let mut home = Home::with_quiet(cx, 30);
@@ -182,7 +191,7 @@ fn the_page_does_not_scroll_when_it_loads(cx: &mut TestAppContext) {
             home.redraw();
             let at = |home: &mut Home| home.bounds("command-center-message").top();
             let before = at(&mut home);
-            home.click(LOAD);
+            home.click(button);
             home.redraw();
             assert_eq!(at(&mut home), before, "while it loads");
             if to_the_map {

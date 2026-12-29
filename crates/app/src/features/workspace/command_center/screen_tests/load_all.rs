@@ -5,7 +5,7 @@ use pi_rpc::remote::relay::{self, Activity};
 use super::super::super::all_sessions::tests::{listed, serve};
 use super::super::super::{PaneKind, TabState};
 use super::super::tests::change_saved;
-use super::loading::asleep;
+use super::loading::{asleep, the_page_stays};
 use super::*;
 use crate::features::workspaces::{SavedPane, SavedTab};
 use crate::shared::pane::{PaneTree, SplitAxis};
@@ -277,4 +277,10 @@ fn it_fits_in_the_header(cx: &mut TestAppContext) {
         }
     }
     assert!(named.contains(&true) && named.contains(&false), "{named:?}");
+}
+
+/// S5: nor does it move the page, with the chosen session among them.
+#[gpui::test]
+fn the_page_does_not_scroll_when_all_load(cx: &mut TestAppContext) {
+    the_page_stays(ALL, cx);
 }
