@@ -2,12 +2,14 @@
 //! events, seeds the prompt picker or changes the live agent's context.
 use std::collections::{HashSet, VecDeque};
 
+use gentle_core::resources::Resource;
 use gentle_core::transcript::{Item, Transcript};
 use gpui_kit::{Context, SharedString};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{SessionView, command_center::said, state::Link};
+use super::command_center::{points_to, said};
+use super::{SessionView, state::Link};
 use crate::shared::language;
 
 const WINDOW: usize = 3;
@@ -218,8 +220,9 @@ pub(super) struct History {
     // When the newest page leaves the window the event reducer keeps going
     // here, not in the older rows the reader is looking at.
     detached: Option<Transcript>,
-    // What was last said by then.
+    // What was last said by then, and what it pointed to.
     last_said: Option<String>,
+    points: Vec<Resource>,
     status: Option<SharedString>,
     retry: Option<(Side, Fetch)>,
 }
@@ -378,6 +381,7 @@ impl History {
                 // What the live end keeps is read there, as it changes.
                 let goes = &live.items[..old_len.min(live.items.len())];
                 self.last_said = goes.iter().rev().find_map(said).map(str::to_string);
+                self.points = goes.iter().flat_map(points_to).collect();
                 live.replace_history(old_len, Transcript::default());
                 self.detached = Some(live);
             }
@@ -390,6 +394,15 @@ impl History {
     /// Whether the rows on screen are older pages, not the live end.
     pub(super) fn is_detached(&self) -> bool {
         self.detached.is_some()
+    }
+
+    /// What the pages the live end was left without point to, while the rows on
+    /// screen are older ones.
+    pub(super) fn points(&self) -> &[Resource] {
+        match self.is_detached() {
+            true => &self.points,
+            false => &[],
+        }
     }
 
     /// What was last said in the pages the live end was left without, while

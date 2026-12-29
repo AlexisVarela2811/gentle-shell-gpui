@@ -1,9 +1,11 @@
 //! What a session's conversation points to: its web pages, told apart by what
 //! they are, and the files it wrote, once each and the last one first.
 
-use crate::web::{http_url, loadable_url, loopback_url, same_page};
+use std::collections::HashSet;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+use crate::web::{http_url, loadable_url, loopback_url, page_key};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     PullRequest,
     Issue,
@@ -57,13 +59,14 @@ impl Resource {
         }
     }
 
-    /// Whether both lead to the same: any page of a pull request is it.
-    fn same(&self, other: &Self) -> bool {
-        match self.kind {
-            Kind::PullRequest | Kind::Issue => (self.kind, &self.name) == (other.kind, &other.name),
-            Kind::File => self == other,
-            Kind::Local | Kind::Page => other.kind == self.kind && same_page(&self.at, &other.at),
-        }
+    /// What the ones that lead to the same have in common: any page of a pull
+    /// request is it.
+    fn key(&self) -> (Kind, String, &str) {
+        let (site, page) = match self.kind {
+            Kind::PullRequest | Kind::Issue | Kind::File => (String::new(), &self.name[..]),
+            Kind::Local | Kind::Page => page_key(&self.at),
+        };
+        (self.kind, site, page)
     }
 }
 
@@ -74,30 +77,55 @@ pub fn links(text: &str) -> Vec<Resource> {
     let mut at = 0;
     while let Some(next) = lower[at..].find("http") {
         let start = at + next;
-        let rest = &text[start..];
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let starts = |scheme| lower[start..].starts_with(scheme);
-        let url = (starts("http://") || starts("https://"))
-            .then(|| http_url(&rest[..end]))
-            .flatten();
-        at = start + url.as_ref().map_or("http".len(), String::len);
-        found.extend(
-            url.filter(|url| loadable_url(url).is_some())
-                .map(Resource::page),
-        );
+        if !starts("http://") && !starts("https://") {
+            at = start + "http".len();
+            continue;
+        }
+        let url = address(&text[start..]);
+        at = start + url.len().max("http".len());
+        if !has_user(&text[start..]) && http_url(url).is_some() && loadable_url(url).is_some() {
+            found.push(Resource::page(url.to_owned()));
+        }
     }
     found
+}
+
+/// Whether the address `text` starts with has a user in it, who may have a
+/// password: up to its path, whatever [`address`] would leave out. What
+/// follows the words of a Markdown link isn't of it.
+fn has_user(text: &str) -> bool {
+    let host = text.split_once("://").map_or("", |(_, rest)| rest);
+    let ends = |c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#');
+    let host = host.split(ends).next().unwrap_or_default();
+    host.split("](").next().unwrap_or_default().contains('@')
+}
+
+/// The address `text` starts with: up to what closes around it or can't be in
+/// one, without the punctuation of the sentence. Brackets that close in it are
+/// its own, as in `/wiki/Rust_(language)`.
+fn address(text: &str) -> &str {
+    let mut open = Vec::new();
+    let ends = |(_, c): &(usize, char)| {
+        match c {
+            '(' => open.push(')'),
+            '[' => open.push(']'),
+            ')' | ']' => return open.pop() != Some(*c),
+            _ => {}
+        }
+        c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '{' | '}')
+    };
+    let end = text.char_indices().find(ends);
+    let end = end.map_or(text.len(), |(end, _)| end);
+    text[..end].trim_end_matches(['.', ',', ':', ';', '!', '?'])
 }
 
 /// The resources of a conversation once each, the last one first, and the files
 /// after the pages.
 pub fn latest<'a>(all: impl DoubleEndedIterator<Item = &'a Resource>) -> Vec<Resource> {
-    let mut latest: Vec<Resource> = Vec::new();
-    for one in all.rev() {
-        if !latest.iter().any(|known| known.same(one)) {
-            latest.push(one.clone());
-        }
-    }
+    let mut known = HashSet::new();
+    let once = all.rev().filter(|one| known.insert(one.key()));
+    let mut latest: Vec<Resource> = once.cloned().collect();
     latest.sort_by_key(|one| one.kind == Kind::File);
     latest
 }
@@ -124,6 +152,40 @@ mod tests {
         ];
         assert_eq!(found, expected.map(|(kind, name)| (kind, name.to_owned())));
         assert!(links("¿ñandú? nada").is_empty());
+    }
+
+    #[test]
+    fn an_address_with_a_user_is_left_out() {
+        for user in [
+            "user:pw",
+            "user,x:pw",
+            "user(x):pw",
+            "user:12)3",
+            "user:12'3",
+        ] {
+            let text = format!("https://{user}@example.com/a https://ok.dev/@me");
+            let at: Vec<_> = links(&text).into_iter().map(|link| link.at).collect();
+            assert_eq!(at, ["https://ok.dev/@me"], "{user}");
+        }
+    }
+
+    #[test]
+    fn an_address_keeps_the_brackets_and_commas_it_has() {
+        let text = "[Rust](https://en.wikipedia.org/wiki/Rust_(language)), \
+            [https://a.dev/x](https://b.dev/y,z;w). (See https://c.dev/v.) http://[::1]:80/ \
+            [https://d.dev](mailto:me@d.dev)";
+        let at: Vec<_> = links(text).into_iter().map(|link| link.at).collect();
+        assert_eq!(
+            at,
+            [
+                "https://en.wikipedia.org/wiki/Rust_(language)",
+                "https://a.dev/x",
+                "https://b.dev/y,z;w",
+                "https://c.dev/v",
+                "http://[::1]:80/",
+                "https://d.dev"
+            ]
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use gentle_core::command_center::{
-    OWN_WORDS, PANEL_WIDTH, SessionEntry, SessionState, Site, one_line, panel_beside,
+    OWN_WORDS, PANEL_WIDTH, SessionEntry, SessionState, Site, Subagents, one_line, panel_beside,
     subagents_listed, totals, waited, without_marks,
 };
 use gentle_core::resources::Kind;
@@ -21,7 +21,10 @@ use gpui_kit::*;
 use pi_rpc::UiAnswer;
 use pi_rpc::desktop_rpc::SessionQuestionContext;
 
-use super::map::{count_words, entry_words, number_badge, state_words, tasks_done, unreached};
+use super::map::{
+    count_words, entry_words, fold_icon, fold_label, number_badge, state_words, tasks_done,
+    unreached,
+};
 use super::{
     CONTEXT, Chosen, CommandCenter, CommandCenterEvent, KEYS, LINE_MOST, Note, Part, Place,
     Recipient, Standing, Talk,
@@ -1721,6 +1724,35 @@ impl CommandCenter {
         cx: &mut Context<Self>,
     ) -> Div {
         use SubagentState::{Running, Waiting};
+        let title = language::text(cx, "command_center.subagents");
+        let hidden = self.map.folds.subagents(&talk.key) == Subagents::Hidden;
+        let of = talk.key.clone();
+        let label = language::text(cx, fold_label(hidden));
+        // Folded, how many there are says what is in there.
+        let count = hidden.then(|| {
+            let count = div().text_xs().text_color(ui::muted());
+            count.child(subagents.len().to_string())
+        });
+        // The same button, which keeps the keyboard.
+        let fold = reached(ActionButton::new("command-center-subagents-fold"))
+            .debug_selector(|| "command-center-subagents-fold".into())
+            .xsmall()
+            .ghost()
+            .icon(fold_icon(hidden))
+            .aria_label(label.clone())
+            .tooltip(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.pressed() {
+                    this.hide_subagents(&of, cx);
+                }
+            }));
+        let fold = self.part(Part::Fold, h_flex(), cx).child(fold);
+        let head = section("command-center-subagents", title);
+        let head = h_flex().gap_2().child(head).children(count).child(fold);
+        let list = v_flex().min_w_0().gap_1().child(head);
+        if hidden {
+            return list;
+        }
         let active = subagents.iter();
         let active: Vec<_> = active
             .map(|subagent| matches!(subagent.state, Running | Waiting))
@@ -1770,8 +1802,7 @@ impl CommandCenter {
         });
         let mut rows: Vec<_> = rows.collect();
         let rest = rows.split_off(rows.len().min(SUBAGENTS_MOST));
-        let title = language::text(cx, "command_center.subagents");
-        let list = section("command-center-subagents", title).children(rows);
+        let list = list.children(rows);
         if subagents.len() <= SUBAGENTS_MOST {
             return list;
         }

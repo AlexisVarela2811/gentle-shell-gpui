@@ -9358,7 +9358,7 @@ test('Command center: subagents hang under their session as agents of their own,
   assert.deepEqual(c.reads, ['w']);
   const listed = () => classed(c.panel(), 'subagent').map(textOf);
   assert.equal(listed().length, 5);
-  assert.deepEqual(listed().slice(3), ['DocsTask dfinished', 'ScoutTask sstopped']);
+  assert.deepEqual(listed().slice(0, 2), ['ScoutTask sstopped', 'DocsTask dfinished']);
   // Another change of theirs is read again, though none of the shown changed.
   c.details.w = { subagents: all.slice(0, 4) };
   c.feed(boxed([doing('w', 'working', { todo: plan, ...crew(three, { more: 1, rev: 2 }) })]));
@@ -9539,7 +9539,7 @@ test('Command center: the open panel’s subagents agree with the list when thei
   c.details.rest = { subagents: all };
   await c.tap(c.row('rest'));
   const states = () => classed(c.panel(), 'subagent').map((one) => textOf(classed(one, 'center-state')[0]));
-  assert.deepEqual(states(), ['finished', 'finished', 'finished', 'finished', 'working']);
+  assert.deepEqual(states(), ['working', 'finished', 'finished', 'finished', 'finished']);
   // It rests, and the read of that is on its way, then it fails.
   const fetched = globalThis.fetch;
   let fail;
@@ -9552,7 +9552,7 @@ test('Command center: the open panel’s subagents agree with the list when thei
   globalThis.fetch = fetched;
   c.feed(working);
   await settled();
-  assert.equal(states().at(-1), 'working');
+  assert.equal(states()[0], 'working');
 });
 
 test('Command center: a chosen subagent at work is read again every 30 s, until it ends or is dropped, and not by a hidden page', async (t) => {
@@ -9593,7 +9593,7 @@ test('Command center: a chosen subagent the list only counts keeps what was read
   const fetched = globalThis.fetch;
   const hang = () => { globalThis.fetch = (path, options) => (path.startsWith('api/session-details?') ? new Promise(() => {}) : fetched(path, options)); };
   c.details['count/d'] = { subagent: { ...all[3], needs: 'nothing', said: 'The guide is ready' } };
-  await pick(3);
+  await pick(1);
   assert.match(textOf(c.panel()), /The guide is ready/);
   hang();
   c.feed(listed('working', 2));
@@ -9602,7 +9602,7 @@ test('Command center: a chosen subagent the list only counts keeps what was read
   globalThis.fetch = fetched;
   await c.tap('Close');
   c.details['count/w4'] = { subagent: { ...all[4], needs: 'nothing', said: 'Half way' } };
-  await pick(4);
+  await pick(0);
   assert.match(textOf(c.panel()), /Half way/);
   hang();
   c.feed(listed('idle', 3));

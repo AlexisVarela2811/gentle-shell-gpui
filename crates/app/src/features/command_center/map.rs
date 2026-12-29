@@ -16,12 +16,13 @@ use std::ops::Range;
 use gentle_core::command_center::{
     Before, CARD_HEAD, CARD_SAYS, Carries, Folds, HANG_GAP, HANG_TURN, Holds, Item, Layout, MORE,
     Party, Place, SPINE, SPINE_IN, SPINE_LINE, SUBAGENT, SessionEntry, SessionState, Site, Spot,
-    ToDo, columns, finds, keep_in_place, lay_out, next_row, one_line, subagent_line,
+    Subagents, ToDo, columns, finds, keep_in_place, lay_out, next_row, one_line, subagent_line,
     subagent_lines, subagent_place, subagents_fold, subagents_shown,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -385,10 +386,25 @@ fn system(os: &str) -> Option<&'static str> {
     }
 }
 
-/// Whether a subagent shows before the others: it works, asks or failed.
+/// Whether a subagent shows however old it is: it works or asks.
 fn matters(subagent: &SessionSubagent) -> bool {
-    use SubagentState::{Failed, Running, Waiting};
-    matches!(subagent.state, Running | Waiting | Failed)
+    use SubagentState::{Running, Waiting};
+    matches!(subagent.state, Running | Waiting)
+}
+
+/// What the button that hides a session's subagents, or shows them, says.
+pub(super) fn fold_label(hidden: bool) -> &'static str {
+    match hidden {
+        true => "command_center.map.show_agents",
+        false => "command_center.map.hide_agents",
+    }
+}
+
+pub(super) fn fold_icon(hidden: bool) -> IconName {
+    match hidden {
+        true => IconName::ChevronRight,
+        false => IconName::ChevronDown,
+    }
 }
 
 /// The app's robot, an agent's, in the `color` of what it does; `size` in px
@@ -636,8 +652,8 @@ impl CommandCenter {
                 .agent(&entry.key)
                 .is_some_and(|agent| agent.read(cx).to_do().is_some()),
             says: told.contains_key(&entry.key),
-            lines: subagent_lines(entry.subagents, folds.every_subagent(&entry.key)),
-            folds: subagents_fold(entry.subagents),
+            lines: subagent_lines(entry.subagents, self.showing(&folds, &entry.key, cx)),
+            folds: subagents_fold(entry.subagents, self.showing(&folds, &entry.key, cx)),
         });
         let items = map.items.iter();
         let rests: Vec<_> = items.map(|item| (item.place, item.hangs)).collect();
@@ -664,8 +680,9 @@ impl CommandCenter {
         } = map;
         let stops = |holds: &Holds<SessionKey>| match holds {
             Holds::Card(entry) => {
-                let lines = subagent_lines(entry.subagents, folds.every_subagent(&entry.key));
-                (0..lines, subagents_fold(entry.subagents))
+                let showing = self.showing(&folds, &entry.key, cx);
+                let lines = subagent_lines(entry.subagents, showing);
+                (0..lines, subagents_fold(entry.subagents, showing))
             }
             _ => (0..0, false),
         };
@@ -811,9 +828,9 @@ impl CommandCenter {
             };
             let body = match (&item.holds, &item.spot) {
                 (Holds::Card(entry), _) => {
-                    let every = folds.every_subagent(&entry.key);
+                    let showing = self.showing(&folds, &entry.key, cx);
                     let told = told.get(&entry.key).map(String::as_str);
-                    self.render_card(entry, told, every, on, item, cx)
+                    self.render_card(entry, told, showing, on, item, cx)
                 }
                 (Holds::Pill(entry), _) => self.render_pill(entry, on, cx),
                 (Holds::Folded { counts, expanded }, Spot::Folded(machine)) => {
@@ -950,12 +967,12 @@ impl CommandCenter {
                 let Spot::Session(key) = &old.spot else {
                     return None;
                 };
-                let agents = self.subagents_on(key, folds.every_subagent(key), cx);
+                let agents = self.subagents_on(key, self.showing(folds, key, cx), cx);
                 let row = &rows[at];
                 let line = row.stops.clone().last().map(|last| {
                     let on = self.map.on_agent.as_ref();
                     let now = on.and_then(|on| agents.iter().position(|agent| agent.id == *on));
-                    let agents = last - usize::from(row.folds);
+                    let agents = last.saturating_sub(usize::from(row.folds));
                     match old.folds_at(line) && row.folds {
                         true => last,
                         false => now.unwrap_or(line.min(agents)),
@@ -1009,8 +1026,8 @@ impl CommandCenter {
         if query.trim().is_empty() || !self.pressed() {
             return;
         }
-        let every = self.map.folds.every_subagent(&key);
-        let mut agents = self.subagents_on(&key, every, cx).into_iter();
+        let showing = self.showing(&self.map.folds, &key, cx);
+        let mut agents = self.subagents_on(&key, showing, cx).into_iter();
         let asks = self.asks(&key, cx).map(|question| question.title);
         let alone = self.entry(&key).map(|entry| SessionEntry {
             about: asks.into_iter().collect(),
@@ -1024,12 +1041,30 @@ impl CommandCenter {
         self.choose_to(Some(to), window, cx);
     }
 
-    /// The subagents that hang from the card of `key`: `every` one, or the
-    /// ones that matter first. In a search, the ones it finds are those.
+    /// How much of the subagents of `key` the map shows. A search looks for
+    /// them, so it hides none.
+    pub(super) fn showing(
+        &self,
+        folds: &Folds<SessionKey>,
+        key: &SessionKey,
+        cx: &App,
+    ) -> Subagents {
+        match folds.subagents(key) {
+            Subagents::Hidden if self.searches(cx) => Subagents::Few,
+            showing => showing,
+        }
+    }
+
+    fn searches(&self, cx: &App) -> bool {
+        !self.map.search.read(cx).value().trim().is_empty()
+    }
+
+    /// The subagents that hang from the card of `key`, the last launched
+    /// first. In a search, the ones that matter are the ones it finds.
     pub(super) fn subagents_on(
         &self,
         key: &SessionKey,
-        every: bool,
+        showing: Subagents,
         cx: &App,
     ) -> Vec<SessionSubagent> {
         let agent = self.agent(key);
@@ -1040,7 +1075,7 @@ impl CommandCenter {
             true => found,
             false => agents.iter().flatten().map(matters).collect(),
         };
-        let shown = subagents_shown(&matter, every).into_iter();
+        let shown = subagents_shown(&matter, showing).into_iter();
         shown.filter_map(|at| agents[at].take()).collect()
     }
 
@@ -1052,15 +1087,18 @@ impl CommandCenter {
         };
         let key = &to.talk.key;
         let line = to.subagent.and_then(|chosen| {
-            let every = self.map.folds.every_subagent(key);
-            let [now, all] = [every, true].map(|every| {
-                let mut agents = self.subagents_on(key, every, cx).into_iter();
+            let line = |this: &Self, showing| {
+                let mut agents = this.subagents_on(key, showing, cx).into_iter();
                 agents.position(|agent| agent.id == chosen.id)
-            });
-            if now.is_none() && all.is_some() {
-                self.map.folds.toggle_subagents(key);
+            };
+            line(self, Subagents::All)?;
+            // Out of what hides them, and then of the count.
+            for _ in 0..2 {
+                if line(self, self.map.folds.subagents(key)).is_none() {
+                    self.map.folds.toggle_subagents(key);
+                }
             }
-            now.or(all)
+            line(self, self.map.folds.subagents(key))
         });
         self.map.reveal(key, line);
     }
@@ -1256,7 +1294,7 @@ impl CommandCenter {
         &self,
         entry: &SessionEntry<SessionKey>,
         told: Option<&str>,
-        every: bool,
+        showing: Subagents,
         on: Cursor,
         item: &Item<SessionKey>,
         cx: &mut Context<Self>,
@@ -1319,6 +1357,37 @@ impl CommandCenter {
             .child(project.child(entry.workspace.name.clone()))
             .child("·")
             .child(div().flex_none().text_color(color).child(state));
+        let count = agent.map_or(0, |agent| agent.read(cx).subagents().len());
+        let fold = (count > 0 && !self.searches(cx)).then(|| {
+            let of = key.clone();
+            let hidden = showing == Subagents::Hidden;
+            let label = language::text(cx, fold_label(hidden));
+            let tip = label.clone();
+            h_flex()
+                .id(SharedString::from(format!(
+                    "command-center-agents-fold-{key:?}"
+                )))
+                .debug_selector(move || format!("command-center-agents-fold-{ix}"))
+                .role(Role::Button)
+                .aria_label(label)
+                .aria_expanded(!hidden)
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .flex_none()
+                .size(rems(24. / 16.))
+                .justify_center()
+                .rounded_md()
+                .cursor_pointer()
+                .text_color(ui::muted())
+                .hover(|fold| fold.bg(ui::raised()).text_color(ui::fg()))
+                .child(Icon::new(fold_icon(hidden)).xsmall())
+                // The card under it finds no press left, so it isn't chosen.
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.pressed() {
+                        this.hide_subagents(&of, cx);
+                    }
+                }))
+                .test_support()
+        });
         let head = h_flex()
             .flex_none()
             .h(rems((CARD_HEAD - 1.) / 16.))
@@ -1326,10 +1395,10 @@ impl CommandCenter {
             .px(rems(10. / 16.))
             .gap_2()
             .child(robot(30., color))
-            .child(v_flex().flex_1().min_w_0().child(title).child(about));
+            .child(v_flex().flex_1().min_w_0().child(title).child(about))
+            .children(fold);
 
-        let count = agent.map_or(0, |agent| agent.read(cx).subagents().len());
-        let shown = self.subagents_on(&key, every, cx);
+        let shown = self.subagents_on(&key, showing, cx);
         let chosen = self.recipient().filter(|to| to.talk.key == key);
         let chosen = chosen.and_then(|to| to.subagent);
         let card = Place {
@@ -1340,7 +1409,7 @@ impl CommandCenter {
         // What hangs from the session at that line, and the way to it.
         let (folding, spot) = (self.map.folding.as_ref(), Spot::Session(key.clone()));
         let unfolds = folding.map(|folding| folding.at(self.now(cx)));
-        let rest = subagents_fold(count);
+        let rest = subagents_fold(count, showing);
         let hung = |line: usize, folds: bool, body: AnyElement| {
             let (mut way, mut place) = (
                 subagent_line(card, line, folds),
@@ -1419,6 +1488,11 @@ impl CommandCenter {
         if rest {
             let line = count - hidden;
             let label = match hidden {
+                1 if showing == Subagents::Hidden => language::text(cx, "command_center.map.agent"),
+                _ if showing == Subagents::Hidden => {
+                    language::text(cx, "command_center.map.agents")
+                        .replace("{}", &hidden.to_string())
+                }
                 0 => language::text(cx, "command_center.map.fewer"),
                 1 => language::text(cx, "command_center.map.more_one"),
                 _ => {
@@ -1431,7 +1505,7 @@ impl CommandCenter {
                 .debug_selector(move || format!("command-center-agents-more-{ix}"))
                 .role(Role::Button)
                 .aria_label(label.clone())
-                .aria_expanded(every)
+                .aria_expanded(showing == Subagents::All)
                 .text_color(ui::muted())
                 .hover(|more| more.text_color(ui::fg()))
                 .child(div().truncate().child(label))
@@ -1505,16 +1579,26 @@ impl CommandCenter {
     }
 
     fn toggle_subagents(&mut self, key: &SessionKey, cx: &mut Context<Self>) {
-        let unfolds = !self.map.folds.every_subagent(key);
+        let unfolds = self.map.folds.subagents(key) != Subagents::All;
         self.folds(Spot::Session(key.clone()), unfolds, cx);
         self.map.folds.toggle_subagents(key);
+        cx.notify();
+    }
+
+    /// Hide the subagents of a session, in the map and in its panel, or show
+    /// them again.
+    pub(super) fn hide_subagents(&mut self, key: &SessionKey, cx: &mut Context<Self>) {
+        let hidden = self.map.folds.subagents(key) == Subagents::Hidden;
+        self.folds(Spot::Session(key.clone()), hidden, cx);
+        self.map.folds.hide_subagents(key);
         cx.notify();
     }
 
     /// Up and down go to the nearest card, pill or line of the next row, and
     /// through the subagents of a card; right and left, to the one beside it,
     /// on to the next row at the end of one. Enter and Space choose a session
-    /// or a subagent, or unfold a line, which right and left do too.
+    /// or a subagent, or unfold a line, which right and left do too. Minus
+    /// hides the subagents of a card, or shows them again.
     fn on_map_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.modifiers.modified() {
             return;
@@ -1555,6 +1639,18 @@ impl CommandCenter {
                 "right" => row(here + 1).map(on),
                 _ => here.checked_sub(1).and_then(row).map(on),
             },
+            "-" => {
+                if let Spot::Session(session) = &spot
+                    && !stops.is_empty()
+                    && !self.searches(cx)
+                    && self.pressed()
+                {
+                    self.hide_subagents(session, cx);
+                    self.map.cursor = Some((spot.clone(), None));
+                    self.map.reveal = self.map.cursor.clone();
+                }
+                None
+            }
             "enter" | "space" | "right" | "left" => {
                 match &spot {
                     // The last line shows the rest of them, or folds them.
@@ -1567,8 +1663,8 @@ impl CommandCenter {
                         }
                     }
                     Spot::Session(session) => {
-                        let every = self.map.folds.every_subagent(session);
-                        let agents = || self.subagents_on(session, every, cx).into_iter();
+                        let showing = self.showing(&self.map.folds, session, cx);
+                        let agents = || self.subagents_on(session, showing, cx).into_iter();
                         match line.and_then(|line| Some((line, agents().nth(line)?))) {
                             Some((line, agent)) => {
                                 self.choose_agent(session, line, &agent, window, cx)
