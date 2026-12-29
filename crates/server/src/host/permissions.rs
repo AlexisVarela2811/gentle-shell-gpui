@@ -14,6 +14,7 @@ use super::*;
 use pi_rpc::agents::grants;
 
 const ALLOW_SESSION: &str = "Allow for this session";
+const ALLOW_ONCE: &str = "Allow once";
 
 /// What an agent is told as it starts.
 #[derive(Default)]
@@ -200,7 +201,8 @@ impl Session {
         let Some(command) = self.asked_command(question) else {
             return false;
         };
-        let answer = UiAnswer::Value(ALLOW_SESSION.into());
+        // For the session, Gentle Shell allows every push of the same kind.
+        let answer = UiAnswer::Value(ALLOW_ONCE.into());
         self.permissions
             .allowed
             .contains(&json!({"command": command}))

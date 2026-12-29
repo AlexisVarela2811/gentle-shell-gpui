@@ -135,6 +135,12 @@ fn edits_allowed_in_one_stay_edits_in_the_others() {
     ] {
         assert!(asks(agy_wants(tool, input.clone()), None), "{input}");
     }
+    // Nor does claude's own mode say more than that, given again to claude.
+    for (name, asked) in [("b.txt", false), (".git/hooks/pre-commit", true)] {
+        let folder = claude_wants("Edit", edit(name), mode.clone());
+        std::fs::create_dir_all(folder.work.join(".git/hooks")).unwrap();
+        assert_eq!(turn(&folder, &grants, None).is_some(), asked, "{name}");
+    }
     // It ends as claude's own would, when the user chooses a mode.
     assert!(asks(
         agy_wants("write_file", write("b.txt")),

@@ -983,7 +983,8 @@ fn what_was_allowed_for_the_session_goes_on_as_that() {
     // Gentle Shell can only ask: it is answered for the user, to the letter.
     engines.guards("q3", "git push  origin main");
     let answered = engines.heard("extension_ui_response").pop().unwrap();
-    assert!(answered.contains("q3") && answered.contains("Allow for this session"));
+    // Its own "for this session" would allow others like it.
+    assert!(answered.contains("q3") && answered.contains("Allow once"));
     engines.ran("q3");
     assert!(engines.entry(|_| true)["question"].is_null());
     for (id, other) in [

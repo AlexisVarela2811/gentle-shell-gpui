@@ -35,9 +35,12 @@ impl Grants {
         self.0.retain(|grant| !is_of_a_mode(grant));
     }
 
-    /// Whether claude was given all of `updates` already.
+    /// Whether claude was given all of `updates` already, and they are about
+    /// this call. A mode isn't: claude suggests the same for any file.
     pub fn has(&self, updates: &[Value]) -> bool {
-        !updates.is_empty() && self.0.contains(&json!({"claude": updates}))
+        !updates.is_empty()
+            && updates.iter().all(|update| update["type"] != "setMode")
+            && self.0.contains(&json!({"claude": updates}))
     }
 
     /// Whether the user allowed the tool `name`, under Pi's name and
