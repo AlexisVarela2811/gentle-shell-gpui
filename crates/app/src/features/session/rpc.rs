@@ -1297,8 +1297,12 @@ impl SessionView {
             // A command still in flight is answered after the snapshot (the
             // agent that woke for it): its output still goes to its card.
             let capture = self.capture.take();
+            // A long one can come back without its first prompt.
+            let is_same = session.is_string() && session.as_str() == self.identity.session_id();
+            let title = self.named_title().filter(|_| is_same);
             self.reset_conversation();
             self.capture = capture;
+            self.restored_title = title;
         }
         let asked = self.extension.dialogs.drain(..);
         let asked = asked.map(|dialog| (dialog.id, (dialog.asked_at, dialog.known)));

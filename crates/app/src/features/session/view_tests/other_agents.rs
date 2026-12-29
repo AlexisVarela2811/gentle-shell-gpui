@@ -467,6 +467,33 @@ fn another_agent_goes_on_in_the_same_view(cx: &mut TestAppContext) {
     });
 }
 
+/// S14: a long conversation can come back without its first prompt: the tab is
+/// still called by it.
+#[gpui::test]
+fn a_long_conversation_keeps_its_title_with_another_agent(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = on_opus(cx);
+    let says = |id: &str, prompt: &str| {
+        let mut snapshot = relay::snapshot(
+            SESSION,
+            json!([{"role": "user", "content": prompt}, {"role": "user", "content": "more"}]),
+            json!({"isStreaming": false, "sessionId": id}),
+            Vec::new(),
+        );
+        snapshot["omittedMessages"] = json!(prompt.len());
+        snapshot
+    };
+    let title = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.named_title());
+    played.session.deliver(&says("one", "tea or coffee"));
+    played.settle(&view, cx);
+    assert_eq!(title(cx).as_deref(), Some("tea or coffee"));
+    played.session.deliver(&says("one", "A"));
+    played.settle(&view, cx);
+    assert_eq!(title(cx).as_deref(), Some("tea or coffee"));
+    played.session.deliver(&says("another", "A"));
+    played.settle(&view, cx);
+    assert_eq!(title(cx).as_deref(), Some("A"));
+}
+
 /// S14: its server says when the models it offers changed.
 #[gpui::test]
 fn the_models_are_asked_again_when_they_changed(cx: &mut TestAppContext) {
