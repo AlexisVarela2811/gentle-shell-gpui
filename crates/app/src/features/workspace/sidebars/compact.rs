@@ -10,6 +10,7 @@
 //! A session's row opens it; only the current workspace has the button to
 //! add one.
 
+use super::super::command_center::Entry;
 use super::super::menu::WorkspaceMenuSource;
 use super::*;
 use crate::shared::language;
@@ -222,7 +223,9 @@ impl Workspace {
                             .leaves()
                             .iter()
                             .map(|pane| {
-                                (None, saved_title(pane, cx), pane.kind, false, false, false)
+                                let needs_you = saved_needs_you(pane, cx);
+                                let title = saved_title(pane, cx);
+                                (None, title, pane.kind, false, needs_you, false)
                             })
                             .collect(),
                     };
@@ -238,6 +241,7 @@ impl Workspace {
                             Some(TabStatus::NeedsYou) => ui::warning(),
                             Some(TabStatus::Running) => ui::accent(),
                             Some(TabStatus::DoneUnseen) => ui::success(),
+                            None if pane.is_some_and(|id| self.pane_failed(id, cx)) => ui::danger(),
                             None if asleep => ui::faint(),
                             None if selected => ui::fg(),
                             None => ui::muted(),
@@ -407,6 +411,7 @@ impl Workspace {
             .when(can_expand, |d| {
                 d.child(self.sidebar_compact_button(true, cx).test_support())
             })
+            .child(self.command_center_entry(Entry::Tile { width: TILE_WIDTH }, cx))
             .child(list)
             .child(Self::new_workspace_button(
                 "compact-new-workspace",

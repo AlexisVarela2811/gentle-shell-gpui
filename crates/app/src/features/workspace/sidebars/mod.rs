@@ -2,6 +2,7 @@
 //! in place with its tabs (`accordion`), built from the shared pieces in
 //! `parts`. It acts through the same operations as the horizontal strip.
 
+use super::all_sessions::saved_needs_you;
 use super::badge::Mark;
 use super::tab_panel::TabMenu;
 use super::*;
@@ -15,7 +16,7 @@ mod compact;
 mod keys;
 mod machine_spaces;
 mod machines;
-mod parts;
+pub(super) mod parts;
 
 pub use keys::bind_keys;
 pub(super) use keys::{TabList, TabListKind};
@@ -54,15 +55,17 @@ pub(super) struct TabEntry {
 
 impl TabEntry {
     /// The kind icon carries the tab's state, like the horizontal strip:
-    /// amber when an agent needs you, the accent while one works, success
-    /// when a run ended unseen (unless the agent then stopped failing, which
-    /// its red dot reports), faint while it sleeps (calm, never a warning).
+    /// amber when an agent needs you, the accent while one works, red when it
+    /// failed, success when a run ended unseen, faint while it sleeps (calm,
+    /// never a warning).
     pub fn tone(&self) -> Hsla {
         if self.needs_you {
             ui::warning()
         } else if self.running {
             ui::accent()
-        } else if self.done_unseen && !self.failed {
+        } else if self.failed {
+            ui::danger()
+        } else if self.done_unseen {
             ui::success()
         } else if self.asleep {
             ui::faint()
@@ -316,9 +319,13 @@ impl Workspace {
         }
     }
 
-    /// The workspaces as the sidebar lists them. While a machine is
-    /// selected none shows as current: there is one selection, and the
-    /// shortcuts act on it.
+    /// Whether workspace `index` is the selection. While a machine is
+    /// selected, or the Command center shows, none is: there is one.
+    pub(super) fn workspace_selected(&self, index: usize) -> bool {
+        index == self.current && self.selected_machine.is_none() && self.home.is_none()
+    }
+
+    /// The workspaces as the sidebar lists them.
     pub(super) fn sidebar_spaces(&self, cx: &App) -> Vec<SpaceEntry> {
         self.spaces
             .iter()
@@ -327,8 +334,8 @@ impl Workspace {
                 index,
                 name: space.name.clone().into(),
                 mark: Mark::of(space),
-                current: index == self.current && self.selected_machine.is_none(),
-                activity: self.space_activity(space),
+                current: self.workspace_selected(index),
+                activity: self.space_activity(space, cx),
                 tabs: space
                     .tabs
                     .iter()
@@ -542,14 +549,15 @@ impl Workspace {
     }
 
     /// The tabs of workspace `index`: built ones with their panes' titles and
-    /// state, unbuilt ones from what was saved (idle, no live pane). Tabs
+    /// state, unbuilt ones from what was saved (no live pane; idle, unless
+    /// their server lists them waiting for the user, or failed). Tabs
     /// following another machine's session list under that machine.
     /// They come in the order they are drawn ([`tab_order`]).
     pub(super) fn sidebar_tabs(&self, index: usize, cx: &App) -> Vec<TabEntry> {
         let Some(space) = self.spaces.get(index) else {
             return Vec::new();
         };
-        let current = index == self.current && self.selected_machine.is_none();
+        let current = self.workspace_selected(index);
         let mut entries: Vec<Option<TabEntry>> = space
             .tabs
             .iter()
@@ -571,9 +579,13 @@ impl Workspace {
                             shown,
                             pinned: tab.pinned,
                             running: false,
-                            needs_you: false,
+                            needs_you: saved
+                                .layout
+                                .leaves()
+                                .iter()
+                                .any(|pane| saved_needs_you(pane, cx)),
                             done_unseen: false,
-                            failed: false,
+                            failed: self.tab_failed(tab, cx),
                             asleep: self.tab_asleep(tab, cx),
                             panes: saved.layout.len(),
                             todo: None,
@@ -600,7 +612,7 @@ impl Workspace {
                             done_unseen: leaves
                                 .iter()
                                 .any(|pane| self.panes.get(pane).is_some_and(|p| p.done_unseen)),
-                            failed: leaves.iter().any(|pane| self.pane_failed(*pane, cx)),
+                            failed: self.tab_failed(tab, cx),
                             asleep: self.tab_asleep(tab, cx),
                             panes: leaves.len(),
                             todo: self.tab_todo(tab),

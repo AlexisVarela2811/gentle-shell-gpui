@@ -11,6 +11,7 @@ use pi_rpc::remote::RemoteSession;
 use pi_rpc::{PiProcess, Response, UiAnswer, UiMethod};
 use serde_json::Value;
 
+use super::message::Message;
 use super::view;
 use crate::features::git::Observation;
 use gentle_core::tools::TodoTask;
@@ -126,12 +127,17 @@ pub(super) struct Backend {
     /// Its last stderr lines, shown when it exits.
     pub(super) stderr: VecDeque<String>,
     /// Sent once the backend is up (`--prompt`).
-    pub(super) pending_prompt: Option<String>,
+    pub(super) pending_prompt: Option<Message>,
+    /// The conversation it is for ([`super::SessionView::conversation`]).
+    pub(super) prompt_for: u64,
     /// Resumed once the backend is up (a session opened from another project).
     pub(super) pending_session: Option<PathBuf>,
     /// The file the current start is resuming, kept after `pending_session` is
     /// taken until the launch succeeds (`session_file` takes over) or fails.
     pub(super) launching_session: Option<PathBuf>,
+    /// This computer's server was asked to run its agent, and hasn't said in
+    /// which session yet ([`super::SessionView::opening_here`]).
+    pub(super) opening: bool,
     /// A new Gentle Shell was installed mid-turn: restart on it once idle.
     pub(super) restart_pending: bool,
     /// How far its last start got, for the diagnostics.
@@ -179,9 +185,11 @@ impl Backend {
             after_setup: false,
             version: None,
             stderr: VecDeque::new(),
-            pending_prompt: prompt,
+            pending_prompt: prompt.map(Message::from),
+            prompt_for: 0,
             pending_session: None,
             launching_session: None,
+            opening: false,
             restart_pending: false,
             startup: Default::default(),
             preload: Preload::Off,
@@ -372,6 +380,11 @@ impl Usage {
 pub(super) struct Dialog {
     pub(super) id: String,
     pub(super) method: UiMethod,
+    /// In Unix milliseconds, as a server says when a question came: an
+    /// `Instant` stops while the computer sleeps.
+    pub(super) asked_at: u64,
+    /// Whether `asked_at` is when it came, not when this tab got to it.
+    pub(super) known: bool,
 }
 
 /// What extensions put on screen through UI requests.
@@ -379,6 +392,12 @@ pub(super) struct Dialog {
 pub(super) struct ExtensionUi {
     /// Dialogs waiting for an answer; the front one shows.
     pub(super) dialogs: VecDeque<Dialog>,
+    /// When the ones a reconnection took away came, by id, and whether that is
+    /// known: it asks again those still open.
+    pub(super) asked_before: HashMap<String, (u64, bool)>,
+    /// Something came after what the tab attached to: a question from here
+    /// on is a new one. Until then it was already waiting there.
+    pub(super) live: bool,
     pub(super) statuses: BTreeMap<String, String>,
     pub(super) widgets: BTreeMap<String, Vec<String>>,
     /// Rate-limit usage extensions reported, by window (`seven_day`).
@@ -398,6 +417,8 @@ pub(super) struct TurnActivity {
     pub(super) jobs: Vec<gentle_core::gentle_state::Job>,
     /// `bash_background`/`monitor` commands by tool call, to label their jobs.
     pub(super) job_commands: HashMap<String, String>,
+    /// The helpers being launched, until they are listed.
+    pub(super) launches: gentle_core::command_center::Launches,
     /// Helpers (`gentle-agents` widget).
     pub(super) agents: Option<gentle_core::activity::Activity>,
 }
@@ -1539,6 +1560,10 @@ pub(in crate::features::session) mod desktop {
         /// them; `None`-filled until a read carried them.
         pub(in crate::features::session) fn sections(&self) -> &sections::Sections {
             &self.sections
+        }
+
+        pub(in crate::features::session) fn sections_mut(&mut self) -> &mut sections::Sections {
+            &mut self.sections
         }
 
         /// Whether the session sections moved since the last call.

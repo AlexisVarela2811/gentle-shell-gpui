@@ -65,7 +65,15 @@ impl Workspace {
         };
         match choice(cx) {
             RemoteTabClose::Ask => {
-                self.ask_remote_close_question(space, id, title, machine, window, cx);
+                let answered = move |this: &mut Self,
+                                     answer,
+                                     remember,
+                                     window: &mut Window,
+                                     cx: &mut Context<Self>| {
+                    this.answer_remote_tab_close(space, id, answer, remember, window, cx);
+                };
+                let says = String::new();
+                self.ask_remote_close_question(title, machine, says, window, cx, answered);
                 true
             }
             answer => {
@@ -156,22 +164,29 @@ impl Workspace {
 
     /// "Close “<tab>”?" over the workspace: leave the agent running on its
     /// machine (the safe primary), end it there (destructive), or cancel.
-    /// The checkbox remembers the answer for other machines.
-    fn ask_remote_close_question(
+    /// It `says` what else there is to know. The checkbox remembers the answer
+    /// for other machines, as `answered` is told with it.
+    pub(super) fn ask_remote_close_question(
         &mut self,
-        space: usize,
-        id: usize,
         title: String,
         machine: String,
+        says: String,
         window: &mut Window,
         cx: &mut Context<Self>,
+        answered: impl Fn(&mut Self, RemoteTabClose, bool, &mut Window, &mut Context<Self>) + 'static,
     ) {
+        let answered = Rc::new(answered);
         let remember = Rc::new(Cell::new(false));
         let this = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, cx| {
             let title = language::text(cx, "workspace.remote_close.title").replace("{}", &title);
             let description =
                 language::text(cx, "workspace.remote_close.why").replace("{}", &machine);
+            let description = match says.is_empty() {
+                true => description,
+                false => format!("{description} {says}"),
+            };
+            let (left, ended) = (answered.clone(), answered.clone());
             let leave = language::text(cx, "workspace.remote_close.leave").replace("{}", &machine);
             let end = language::text(cx, "workspace.remote_close.end").replace("{}", &machine);
             let cancel = language::text(cx, "workspace.remote_close.cancel");
@@ -207,39 +222,27 @@ impl Workspace {
                         .justify_center()
                         .child(
                             Button::new("remote-close-leave")
+                                .debug_selector(|| "remote-close-leave".into())
                                 .primary()
                                 .label(leave)
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
                                     let remembered = leave_remember.get();
                                     let _ = leaving.update(cx, |this, cx| {
-                                        this.answer_remote_tab_close(
-                                            space,
-                                            id,
-                                            RemoteTabClose::Leave,
-                                            remembered,
-                                            window,
-                                            cx,
-                                        );
+                                        left(this, RemoteTabClose::Leave, remembered, window, cx);
                                     });
                                 }),
                         )
                         .child(
                             Button::new("remote-close-end")
+                                .debug_selector(|| "remote-close-end".into())
                                 .danger()
                                 .label(end)
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
                                     let remembered = end_remember.get();
                                     let _ = ending.update(cx, |this, cx| {
-                                        this.answer_remote_tab_close(
-                                            space,
-                                            id,
-                                            RemoteTabClose::End,
-                                            remembered,
-                                            window,
-                                            cx,
-                                        );
+                                        ended(this, RemoteTabClose::End, remembered, window, cx);
                                     });
                                 }),
                         )

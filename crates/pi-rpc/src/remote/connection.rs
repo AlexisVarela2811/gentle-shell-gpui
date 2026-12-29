@@ -335,11 +335,17 @@ impl Connection {
             drained: Mutex::default(),
         });
 
-        {
+        let writing = {
             let wire = wire.clone();
             std::thread::Builder::new()
                 .name("remote-write".into())
-                .spawn(move || write_bytes(sink, &wire, &to_write, limits.ping_interval))?;
+                .spawn(move || write_bytes(sink, &wire, &to_write, limits.ping_interval))
+        };
+        if let Err(error) = writing {
+            // Nothing runs yet: close the stream (a child is killed and
+            // reaped) rather than leave it to whoever had none.
+            wire.closer.close();
+            return Err(error.into());
         }
         let reading = {
             let wire = wire.clone();

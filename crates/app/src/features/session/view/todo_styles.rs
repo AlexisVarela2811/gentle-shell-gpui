@@ -492,7 +492,7 @@ impl SessionView {
         if self.todo.drawing() {
             self.repaint_for(super::super::state::TODO_FRESH, cx);
         }
-        if changes.is_empty() || !todo_style::toasts(cx) {
+        if changes.is_empty() || !todo_style::toasts(cx) || self.told_by_command_center(cx) {
             return;
         }
         let progress = Progress::of(&self.todo.tasks);

@@ -13,7 +13,7 @@
 //! channels it notifies through besides Web Push ([`set_ntfy`],
 //! [`test_notify`]). The server keeps
 //! listening after the app quits, so a paired device reaches the agents
-//! running here. The title bar shows a Host chip while it listens.
+//! running here. The title bar shows a Listening chip while it listens.
 //!
 //! The other way round, this computer reaches machines it paired with
 //! (`machines.rs`): each is added from its pairing link, saved next to this
@@ -35,6 +35,7 @@ use serde_json::Value;
 
 use crate::shared::{data_dir, qr::Qr, themes};
 
+mod agents;
 mod login;
 mod machines;
 mod runner;
@@ -42,29 +43,35 @@ mod terminals;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use agents::{
+    Again, Row as AgentsRow, Trouble, Why, Work, own as own_agents, port as agents_port,
+    row as agents_row, still_allowed, try_again, turn_off as turn_agents_off,
+    turn_on as turn_agents_on,
+};
 pub use gentle_core::remote_machines::Machine as SavedMachine;
 #[cfg(test)]
 pub(crate) use login::TestLoginConnections;
 pub(crate) use login::{RemoteLogin, open_login};
 pub(crate) use machines::AddMachineError;
-pub(crate) use machines::attach_deferred;
 #[cfg(test)]
 pub(crate) use machines::set_terminal_list;
 pub(crate) use machines::{
     AssignmentDelivery, AssignmentHistory, AssignmentRun, BotCreateError, IdleTimeout,
-    close_detached_terminal, create_bot, follow_shell_folders, login_target, refresh_assignments,
-    refresh_bots, refresh_idle_timeouts, refresh_terminals, refuse_bot_delete,
-    request_assignment_run, request_bot_daily, request_bot_delete, retry_first_host,
-    set_idle_timeout, shell_focused, shell_wrote, start_new_assignment, submit_assignment,
-    take_bot_delete_refusal, terminal_ended, terminal_machine, terminal_target,
+    SweepSetting, close_detached_terminal, create_bot, follow_shell_folders, login_target,
+    refresh_assignments, refresh_bots, refresh_sweep_settings, refresh_terminals,
+    refuse_bot_delete, request_assignment_run, request_bot_daily, request_bot_delete,
+    retry_first_host, set_sweep_setting, shell_focused, shell_wrote, start_new_assignment,
+    submit_assignment, take_bot_delete_refusal, terminal_ended, terminal_machine, terminal_target,
 };
+pub(crate) use machines::{CloseOutcome, after_close, ask_session, listed_session, this_computer};
 pub use machines::{
     Machine, NOT_CONNECTED, State as MachineState, add as add_machine, asleep, browse,
     close as close_session, engram_folder, engram_machines, files_folder, follow, is_server,
     make_host, offers_close_undo, offers_engram, offers_exec, offers_files, open_session,
-    opening as opening_session, remove as remove_machine, rename as rename_machine, serves,
-    session_cwd, session_folder, start_here, terminal_folder, this_machine,
+    opening as opening_session, out_of_reach, remove as remove_machine, rename as rename_machine,
+    serves, session_cwd, session_folder, start_here, start_there, terminal_folder, this_machine,
 };
+pub(crate) use machines::{WAKE_WAIT, attach_deferred, attaches_when_asked};
 #[cfg(test)]
 pub(crate) use machines::{reconnect, serve_machine};
 #[cfg(all(test, unix))]

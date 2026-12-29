@@ -69,6 +69,8 @@ impl ProfilesView {
         tags.extend(Self::account(&marks, cx));
         let unused = !(marks.in_session || marks.active || marks.pinned);
         let unsaved = self.change_count() > 0;
+        // None at the Command center: there is nothing to apply it to.
+        let in_front = self.session.is_some();
         let session = if self.applied_in_session() {
             ActionButton::new("use-session")
                 .small()
@@ -84,8 +86,13 @@ impl ProfilesView {
                     .when(!unsaved, |b| b.primary())
                     .icon(Icon::new(IconName::CircleCheck))
                     .label(language::text(cx, "profiles.footer.use_session"))
-                    .tooltip(language::text(cx, "profiles.footer.use_session_tip"))
-                    .disabled(self.busy)
+                    .tooltip(if in_front {
+                        language::text(cx, "profiles.footer.use_session_tip")
+                    } else {
+                        language::text(cx, "profiles.footer.use_session_needs_tab")
+                    })
+                    .debug_selector(|| "use-session".into())
+                    .disabled(self.busy || !in_front)
                     .on_click(cx.listener(|this, _, _, cx| this.use_in_session(cx))),
             )
         };
