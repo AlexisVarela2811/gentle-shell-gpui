@@ -112,7 +112,7 @@ fn failure(error: &io::Error) -> Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
@@ -120,7 +120,7 @@ mod tests {
     use std::sync::mpsc::{Receiver, channel};
     use std::time::Instant;
 
-    const KEY: [u8; 32] = [7; 32];
+    pub const KEY: [u8; 32] = [7; 32];
     const SHORT: Duration = Duration::from_millis(200);
     const STATE: &[u8] = br#"{"ok": true, "state": {"playing": true, "volume": 0.8,
         "style": {"name": "Cafe Rain", "genre": "jazz", "mood": "rainy cafe"}}}"#;
@@ -155,7 +155,7 @@ mod tests {
 
     /// The player's side of the handshake. It is the client's with the turns
     /// swapped: challenge first, then answer.
-    fn accept(listener: &UnixListener, key: &[u8]) -> Option<UnixStream> {
+    pub fn accept(listener: &UnixListener, key: &[u8]) -> Option<UnixStream> {
         let (mut stream, _) = listener.accept().unwrap();
         let challenge = [&b"{sha256}"[..], &[1; wire::NONCE]].concat();
         wire::write_frame(&mut stream, &[b"#CHALLENGE#", &challenge[..]].concat()).unwrap();
