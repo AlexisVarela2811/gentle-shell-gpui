@@ -99,7 +99,11 @@ test('anything but a yes is a no', async () => {
 async function model(t) {
   const server = createServer(async (request, response) => {
     let body = '';
-    for await (const piece of request) body += piece;
+    try {
+      for await (const piece of request) body += piece;
+    } catch {
+      return; // The test ended while Gentle Shell was still asking.
+    }
     const { messages = [] } = JSON.parse(body || '{}');
     const last = messages.at(-1);
     const text = typeof last?.content === 'string' ? last.content : last?.content?.map((part) => part.text).join('');

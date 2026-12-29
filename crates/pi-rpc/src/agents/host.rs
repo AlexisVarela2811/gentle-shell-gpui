@@ -244,6 +244,7 @@ fn start(
 }
 
 /// Ends the agent: asked first, so that it stops what it runs, then killed.
+#[cfg_attr(not(unix), allow(unused_mut))]
 fn stop(mut child: Child, link: Link) {
     drop(link);
     #[cfg(unix)]

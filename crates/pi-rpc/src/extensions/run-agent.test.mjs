@@ -417,7 +417,11 @@ async function model(t) {
   const requests = [];
   const server = createServer(async (request, response) => {
     let body = '';
-    for await (const piece of request) body += piece;
+    try {
+      for await (const piece of request) body += piece;
+    } catch {
+      return; // The test ended while Gentle Shell was still asking.
+    }
     const { messages = [], tools = [] } = JSON.parse(body || '{}');
     requests.push(tools.map((tool) => tool.function.name));
     const last = messages.at(-1);
