@@ -1267,6 +1267,27 @@ fn a_stop_closes_the_open_dialog() {
     assert!(lines.iter().all(|l| l["type"] != "control_response"));
 }
 
+/// The turn goes on, so nothing else tells the app to take it away.
+#[test]
+fn a_request_claude_takes_back_closes_its_dialog() {
+    let folder = with_claude();
+    let input = json!({"command": "touch b"});
+    let mut steps = vec![want_user("p")];
+    steps.extend(message("m", &[tool("t1", "Bash", input.clone())]));
+    steps.push(can_use("r1", "t1", "Bash", input, Value::Null));
+    steps.push(json!({"file": "shown"}));
+    steps.push(json!({"say": {"type": "control_cancel_request", "request_id": "r1"}}));
+    steps.push(done(0.0));
+    folder.script(1, &steps);
+    let mut pi = folder.start();
+    pi.prompt("go");
+    let dialog = pi.until(json!({"method": "select"}));
+    std::fs::write(folder.dir.join("shown"), "").unwrap();
+    pi.settled();
+    let closed = json!({"type": "extension_ui_response", "id": dialog["id"], "cancelled": true});
+    assert_eq!(pi.all("extension_ui_response"), [&closed]);
+}
+
 #[test]
 fn messages_sent_while_it_works_queue() {
     let folder = with_claude();

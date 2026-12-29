@@ -76,7 +76,7 @@ use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::children::Children;
 #[cfg(unix)]
@@ -135,8 +135,6 @@ pub(super) fn run(options: Options) -> Result<i32> {
             Some(at) => inputs.recv_timeout(at.saturating_duration_since(Instant::now())),
             None => inputs.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
-        let before = engine.pi.dialogs().clone();
-        let mut answered = None;
         let Engine {
             pi,
             server,
@@ -144,7 +142,7 @@ pub(super) fn run(options: Options) -> Result<i32> {
         } = &mut engine;
         match next {
             Ok(Input::Command(line)) if line["type"].is_string() => {
-                answered = engine.command(line);
+                engine.command(line);
             }
             Ok(Input::Command(record)) => {
                 if let Some(request) = server.received(mcp::Event::Line { conn: 0, record }) {
@@ -161,13 +159,6 @@ pub(super) fn run(options: Options) -> Result<i32> {
             // Only an agent it drove would send these.
             Ok(_) => {}
         }
-        let open = engine.pi.dialogs().clone();
-        for id in before.difference(&open) {
-            if answered.as_ref() != Some(id) {
-                let closed = json!({"type": "extension_ui_response", "id": id, "cancelled": true});
-                engine.pi.emit(&closed);
-            }
-        }
         if engine.pi.broken {
             // Nobody reads us.
             break 0;
@@ -180,13 +171,14 @@ pub(super) fn run(options: Options) -> Result<i32> {
 }
 
 impl Engine {
-    /// Does what `command` says. The dialog it answered, if it did.
-    fn command(&mut self, mut command: Value) -> Option<String> {
+    /// Does what `command` says.
+    fn command(&mut self, mut command: Value) {
         let kind = command["type"].as_str().unwrap_or_default().to_string();
         if kind == "extension_ui_response" {
-            let (dialog, _) = self.pi.answered(&command)?;
-            self.children.answered(&dialog, &command, &mut self.pi);
-            return Some(dialog);
+            if let Some((dialog, _)) = self.pi.answered(&command) {
+                self.children.answered(&dialog, &command, &mut self.pi);
+            }
+            return;
         }
         let text = |key: &str| command[key].as_str().unwrap_or_default();
         let result = match &*kind {
@@ -216,7 +208,9 @@ impl Engine {
             }
             "abort" => {
                 self.children.stop_turn(&mut self.pi, &mut self.server);
-                self.pi.close_dialogs();
+                for dialog in self.pi.dialogs().clone() {
+                    self.pi.withdraw_dialog(&dialog);
+                }
                 self.children.close_dialogs(&mut self.pi);
                 Ok(Value::Null)
             }
@@ -230,6 +224,5 @@ impl Engine {
         };
         let id = command["id"].take();
         self.pi.reply(Reply::Rpc { id, command: kind }, result);
-        None
     }
 }

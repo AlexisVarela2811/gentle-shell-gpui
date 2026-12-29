@@ -442,6 +442,23 @@ fn the_user_can_stop_one_and_the_end_of_a_turn_does_not() {
 }
 
 #[test]
+fn one_that_ends_closes_its_question() {
+    let child = Folder::of("claude");
+    let mut steps = Vec::new();
+    asks(&mut steps, "Bash", json!({"command": "ls"}));
+    child.script(0, &steps);
+    let folder = session("claude", &[&child]);
+    let mut pi = folder.start_with(&["--wait-ms", NONE]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    let id = id_in(&mcp.run("run_agent", task("explorer", "Look")).0);
+    let asked = question(&mut pi);
+    pi.desktop("cancel_subagent", json!({"id": id}));
+    pi.get(json!({"type": "get_state"}));
+    let closed = json!({"type": "extension_ui_response", "id": asked["id"], "cancelled": true});
+    assert_eq!(pi.all("extension_ui_response"), [&closed]);
+}
+
+#[test]
 fn questions_show_with_the_role_and_each_answer_goes_to_its_agent() {
     let child = Folder::of("claude");
     let mut steps = Vec::new();

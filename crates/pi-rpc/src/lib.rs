@@ -347,8 +347,9 @@ impl PiProcess {
     /// the responses to [`Self::relay`] requests, and each
     /// `extension_ui_response` [`Self::respond_ui`] writes. A dialog that
     /// ends unanswered comes as a cancel too, as Pi resolves it: when its
-    /// `timeout` passes ([`Self::expire_ui`], or noticed here first), and
-    /// when a run is aborted (an `agent_settled` with `aborted`: Pi writes
+    /// `timeout` passes ([`Self::expire_ui`], or noticed here first), when
+    /// the backend writes that cancel itself (our agents do), and when a run
+    /// is aborted (an `agent_settled` with `aborted`: Pi writes
     /// nothing for the dialog itself). That last is a deliberate
     /// approximation: the record does not tell whether a dialog was asked
     /// with the run's abort signal, so every dialog open then is taken as
@@ -577,7 +578,11 @@ fn read_records(
             }
             Ok(Record::Event(event)) => {
                 let mut taps = taps.lock().unwrap();
-                if !taps.sinks.is_empty() {
+                // One we wrote never comes this way: the backend closes a
+                // dialog of its own. The taps hear each end once.
+                let ended_before = event["type"] == "extension_ui_response"
+                    && !event["id"].as_str().is_some_and(|id| taps.close(id));
+                if !taps.sinks.is_empty() && !ended_before {
                     taps.publish(&event);
                 }
                 // Taken as ending every open dialog, though one asked
@@ -694,7 +699,7 @@ mod tests {
     /// A stand-in backend: `ask` raises dialog `q1` and an event,
     /// `ask_timed` dialog `q2` with a 50 ms timeout, `fail` also writes a
     /// failed response nobody asked for, `abort` writes the aborted run's
-    /// `agent_settled`; every command but an
+    /// `agent_settled`, `close` closes `q1` itself; every command but an
     /// `extension_ui_response` is answered with success.
     #[cfg(unix)]
     fn stand_in() -> (Arc<PiProcess>, async_channel::Receiver<Incoming>) {
@@ -705,6 +710,7 @@ mod tests {
     *'"type":"ask"'*) printf '{"type":"extension_ui_request","id":"q1","method":"confirm","title":"Go?"}\n{"type":"tick"}\n' ;;
     *'"type":"ask_timed"'*) printf '{"type":"extension_ui_request","id":"q2","method":"confirm","title":"Go?","timeout":50}\n' ;;
     *'"type":"fail"'*) printf '{"type":"response","id":"nobody","command":"fail","success":false,"error":"no"}\n' ;;
+    *'"type":"close"'*) printf '{"type":"extension_ui_response","id":"q1","cancelled":true}\n' ;;
     *'"type":"abort"'*) printf '{"type":"agent_settled","aborted":true}\n' ;;
   esac
   printf '{"type":"response","id":"%s","command":"x","success":true,"data":{}}\n' "$id"
@@ -801,6 +807,41 @@ done"#;
         let id = process.relay(json!({"type": "noop"})).unwrap();
         assert_eq!(next(&late)["id"], id);
         process.shutdown(Duration::ZERO);
+    }
+
+    /// A backend can close its own dialog. The taps get that once, and a
+    /// later tap doesn't get the dialog. An answer we write does the same, and
+    /// what the backend closes after it reaches no tap.
+    #[cfg(unix)]
+    #[test]
+    fn a_dialog_ends_when_the_backend_closes_it_or_we_answer_it() {
+        let closed = json!({"type": "extension_ui_response", "id": "q1", "cancelled": true});
+        for answered in [false, true] {
+            let (process, rx) = stand_in();
+            let (sink, tapped) = async_channel::bounded(16);
+            process.tap(sink);
+            pollster::block_on(process.request(json!({"type": "ask"}))).unwrap();
+            assert_eq!(next(&tapped)["id"], "q1");
+            assert_eq!(next(&tapped)["type"], "tick");
+            if answered {
+                process.respond_ui("q1", UiAnswer::Confirmed(true)).unwrap();
+                assert_eq!(next(&tapped)["confirmed"], true);
+            }
+            pollster::block_on(process.request(json!({"type": "close"}))).unwrap();
+            if !answered {
+                assert_eq!(next(&tapped), closed);
+            }
+            let (later, late) = async_channel::bounded(16);
+            process.tap(later);
+            let id = process.relay(json!({"type": "noop"})).unwrap();
+            assert_eq!(next(&late)["id"], id, "answered: {answered}");
+            assert_eq!(next(&tapped)["id"], id, "answered: {answered}");
+            // The tab's own stream has all the backend wrote.
+            let tab = std::iter::from_fn(|| rx.try_recv().ok());
+            let told = |item| matches!(item, Incoming::Event(event) if event == closed);
+            assert_eq!(tab.map(told).filter(|told| *told).count(), 1);
+            process.shutdown(Duration::ZERO);
+        }
     }
 
     /// The next record a tap gets within 10 s, or `Null`.

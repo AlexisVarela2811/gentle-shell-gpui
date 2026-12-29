@@ -984,15 +984,14 @@ impl Pi {
         &self.dialogs
     }
 
-    /// Closes them all without one.
-    pub fn close_dialogs(&mut self) {
-        self.dialogs.clear();
-    }
-
-    /// The dialog `id` needs no answer any more.
+    /// The dialog `id` needs no answer any more: whoever shows it takes it
+    /// away. Nothing for one that was answered, closed or never shown.
     pub fn withdraw_dialog(&mut self, id: &str) {
-        self.dialogs.remove(id);
+        let held = self.held.len();
         self.held
             .retain(|held| !matches!(held, Held::Dialog(record) if record["id"] == id));
+        if self.dialogs.remove(id) && self.held.len() == held {
+            self.emit(&json!({"type": "extension_ui_response", "id": id, "cancelled": true}));
+        }
     }
 }

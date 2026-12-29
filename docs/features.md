@@ -274,6 +274,17 @@ When your computer has `claude` or `agy` besides Gentle Shell, the **+** menus, 
 
 It uses your own program and your own sign-in. When either is missing, the tab says so, shows the command for the system that session runs on (macOS, Linux or Windows) and **Open a terminal** types it there for you to run.
 
+They have Gentle Shell's own tools for working with you, and you see and answer them as in any other tab, also from the Command center and the phone:
+
+- **Surfaces and designs.** Diagrams, tables, forms, reviews and the rest of `gentle_ui`, and the Gentle Design canvas, which the agent opens. Agent UI (Configuration) counts here too.
+- **Questions.** The agent asks you with options to choose from, or you type your answer. When a question isn't needed any more, it closes by itself.
+- **Roles.** The agent gives tasks to your profile's roles (see Agents of other providers). One that ends after the turn shows its result as a card and the agent goes on with it. If you stopped the turn, it hears of it with your next message.
+- **Memory.** Both use your Engram.
+
+These tools don't ask for permission: they only show you something, ask you or write in the project's `design` folder, and a role asks for whatever it does. Reading and saving memories doesn't ask either. Deleting or judging older ones does, and in a project with Antigravity settings of its own, Antigravity asks for all of them, because the project could have put another program under Engram's name.
+
+Take your time with a review or a question: after two and a half minutes the agent is told to go on waiting, and your answer still reaches it. The surfaces, designs and questions come from the Gentle Shell on your computer. If they can't start, the tab says why and the rest works.
+
 What only Gentle Shell has isn't shown in those tabs: profiles, plan limits, review mode, fork, clone, export, `!` commands, `/gentle:*` and automatic titles. Not offered where agents run in WSL or a container: these agents run on the computer itself.
 
 ### Sessions (⌘⇧O) — Pick up any conversation

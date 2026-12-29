@@ -224,6 +224,7 @@ Any feature that reads Gentle Shell configuration starts from `pi_rpc::resolve_h
 | `type: "response"` with a pending `id` | `Response` | The waiting `request` |
 | `type: "response"` with no owner and failed | `Response` | `Incoming::Stderr("<command> failed: …")` |
 | `type: "extension_ui_request"` | `UiRequest` | `Incoming::Ui` |
+| `type: "extension_ui_response"` with `cancelled: true`, which only `agent-rpc` writes | `Event(Value)` | `Incoming::Event`. The dialog `id` needs no answer any more: the taps hear it once and later ones don't get the dialog |
 | Any other `type` | `Event(Value)` | `Incoming::Event` (kept as JSON: Pi adds events over time) |
 | Empty line | `Empty` | Ignored |
 | Invalid JSON | — | `Incoming::Stderr("unparseable RPC record: …")` |
@@ -289,6 +290,17 @@ The server adds one more `--extension` to every Gentle Shell session it starts (
 - **`subagent_run`** is blocked for a role whose model is of `claude-code` or `antigravity`, with a reason that names `run_agent`: Gentle Shell knows neither provider and would only say `Model "claude-code/ID" not found`.
 - **What the app, the server and the phone read:** the `gentle-run-agents` widget, with two lines: a `gentle-agents.activity/v1` document and a Desktop `agents_update` record. Each joins them after the session's own helpers, since Gentle Shell sends its whole list each time. The prompt `/gentle-run-agents:stop ID` stops one.
 - **Profiles:** the editor offers both providers only when the session lists that command. What it saves is Gentle Shell's own format. Gentle Shell's native reviews (`review-*`) and the orchestrator resolve their model in its own catalog, so there these providers don't work: the review is refused with "No model matches selection…" and the session keeps its model.
+
+### The tools host of Claude and Antigravity (`agents/tools_host.rs`, `crates/pi-rpc/tools-host/`)
+
+`gentle_ui`, Gentle Design and the questions of a Claude or Antigravity tab are Gentle Shell's own extensions, unchanged. A Node process, `main.mjs`, runs them and stands in for the part of Pi's API they use. Its protocol, JSONL on stdio, is the header of `crates/pi-rpc/tools-host/main.mjs`.
+
+- **Who starts it:** the session's translator (`agent-rpc claude` or `agy`), when the agent first asks which tools there are or the app sends `/gentle-ui:event`. The agent sees them, with `run_agent`, in the MCP server `gentle` (`agents/mcp.rs`). A role that `run_agent` started has neither.
+- **From which files:** `main.mjs`, `hooks.mjs` and `gentle-ui.ts` are inside the program (`include_str!`) and written to a private folder of the session. `gentle-design.ts`, `ask-user-choice.ts` and `ask-user-question.ts` are read from `extensions/` of the user's `gentle-pi`, found as for any tab (`resolve_backend`), and so are the packages all of them import. Node is the bundled install's, else the one on the PATH. Nothing is installed.
+- **What it is given:** the session's JSONL, read once to bring back its surfaces. `GENTLE_DESIGN_OPEN_BROWSER=0`: the app shows the canvas.
+- **How long it lives:** one per session, until the session ends or changes to another conversation. If it can't start or ends before, the tab says why, its tools leave the list and the session goes on.
+- **Long waits:** a call is answered after 150 s with an id, before the clients give up, and `wait_agent` gives its result, as for a role.
+- **Permissions:** the tools of `gentle` never ask. Neither do the 15 of Engram in `MEMORY` (`agents/tools.rs`), the ones that read and save; for `agy` they do when the project has settings of its own, which could name another server `engram`.
 
 ### Subscription usage (`state::desktop::subscription`)
 
@@ -736,8 +748,9 @@ App paths: `dirs::data_dir()/gentle-shell-gpui/` (on macOS, `~/Library/Applicati
 | What `gentle-shell-server install` writes: `~/.config/systemd/user/gentle-shell-server.service` (or under `$XDG_CONFIG_HOME`) on Linux, `~/Library/LaunchAgents/dev.gentle-shell.server.plist` on macOS, the `Gentle Shell Server` value of `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows. The systemd unit carries, as `Environment="PATH=…"`, and the launchd agent, as `EnvironmentVariables` `GENTLE_SHELL_SERVER_PATH`, the search PATH `install` found (login shell's and its own), only its absolute folders that exist; a launcher moved to a folder outside it needs `install` again. The agent's is searched only in place of a login PATH the server can't read, never for the Tailscale CLI | Server | W (`install` writes it, `uninstall` removes it) | `crates/server/src/service.rs` |
 | `~/.local/bin/gentle-shell-server` (or `--prefix`, `/usr/local/bin` with `--system`); on Windows `%LOCALAPPDATA%\Programs\gentle-shell-server\gentle-shell-server.exe`, added to the user `Path` | Install scripts | W | `packaging/server/install.sh`, `install.ps1` |
 | `<data>/gentle-shell-gpui/toolchain/` | App | W | `features/setup/` |
-| `<data>/gentle-shell-gpui/harness/` (the contained Gentle AI harness; the caller passes the folder and nothing does yet): `versions/<id>/` (`base`, gentle-ai's own output, never edited; `out`, what the clients read; `made-with.json`, what it was made with: another gentle-ai, Engram, overlay or app version makes a new one), `active` and `previous` (text, the id of a version; atomic write; any other version is removed) and `lock` (exclusive system lock held while it is checked, made or restored) | App and server | R/W | `pi-rpc/harness/` (`ready`, `restore_previous`) |
-| `<data>/gentle-shell-gpui/harness/antigravity/` (agy's conversations and state, outside `versions/` so they outlive them) | agy | Neither: passed to it with `--app-data-dir` | `pi-rpc/harness/ready.rs` |
+| `<server state>/tools-host/<id>/` (what the tools host runs: `main.mjs`, `hooks.mjs`, `gentle-ui.ts`, and `lock`, held while the session lives; the folder goes with the session, and one of a killed session with the next start) | Server (its translator, `agent-rpc`) | W | `pi-rpc/agents/tools_host.rs`, `kept.rs` |
+| `<server state>/harness/` (the contained Gentle AI harness of the Claude and Antigravity sessions, passed with `--harness`): `versions/<id>/` (`base`, gentle-ai's own output, never edited; `out`, what the clients read; `made-with.json`, what it was made with: another gentle-ai, Engram, overlay or app version makes a new one), `active` and `previous` (text, the id of a version; atomic write; any other version is removed) and `lock` (exclusive system lock held while it is checked, made or restored) | Server (its translator, `agent-rpc`) | R/W | `pi-rpc/harness/` (`ready`, `restore_previous`) |
+| `<server state>/harness/antigravity/` (agy's conversations and state, outside `versions/` so they outlive them) | agy | Neither: passed to it with `--app-data-dir` | `pi-rpc/harness/ready.rs` |
 | `<data>/gentle-shell-gpui/extensions/gentle-ui.ts` (the generative UI Pi extension, loaded with `--extension`) | App | W | `features/genui/extension.rs` |
 | `<data>/gentle-shell-gpui/genui-templates/*.json` (saved generative UI templates) | App | R/W | `features/genui/store.rs` |
 | `<data>/gentle-shell-gpui/genui-pins.json` (surfaces pinned per conversation) | App | R/W | `features/genui/store.rs` |

@@ -523,9 +523,6 @@ impl ToolsHost {
             if running.asks_the_user() && running.sent {
                 for (dialog, _) in self.dialogs.drain() {
                     pi.withdraw_dialog(&dialog);
-                    // A turn that goes on closes none by itself.
-                    pi.emit(&json!({"type": "extension_ui_response", "id": dialog,
-                        "cancelled": true}));
                 }
             }
             if let Some((call, _)) = &running.waiter {
