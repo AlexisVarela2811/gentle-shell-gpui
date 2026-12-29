@@ -7,17 +7,21 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use gentle_core::backend::Backend;
 
 use super::probe::run_logged;
 use super::{Log, Words, fetch, refresh_paths, toolchain_dir, user_home};
 use crate::features::backend;
+use crate::features::music::client;
 
 /// The gentle-stream commit the app installs, as a GitHub archive (no git
 /// needed): v0.3.0, the first with a library, exports and grooves.
 const ARCHIVE: &str = "https://github.com/Gentleman-Programming/gentle-stream/archive/879016b3242530ceaae2d27fd0e9e0edee0aeb2a.tar.gz";
 const PYTHON: &str = "3.13";
+/// gentle-stream waits up to 10 s for the player to leave.
+const STOP_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// gentle-stream needs POSIX (Unix sockets, `fcntl` locks).
 pub const SUPPORTED: bool = cfg!(unix);
@@ -127,7 +131,7 @@ fn samples_installed() -> bool {
 /// rejects `--json` on stderr and prints nothing parseable.
 fn speaks_json_ctl(player: &Path) -> bool {
     use std::io::Read as _;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
     let Ok(mut child) = player_command(player)
         .args(["ctl", "status", "--json"])
         .stdin(std::process::Stdio::null())
@@ -259,9 +263,6 @@ fn remote_install(choice: &Backend, log: &Log, words: &Words) -> Result<(), Stri
             words,
         )
     };
-    if remote_player(choice).is_some_and(|p| p.starts_with(&music)) {
-        stop_remote_player(choice, &music, log, words);
-    }
     if install(true).is_err() {
         log(words.music_samples_need_fluidsynth.clone());
         install(false)?;
@@ -272,9 +273,9 @@ fn remote_install(choice: &Backend, log: &Log, words: &Words) -> Result<(), Stri
         &|_| {},
         words,
     );
-    if remote_player(choice).is_none() {
-        return Err(format!("{} {music}/bin.", words.music_no_player_remote));
-    }
+    let player = remote_player(choice)
+        .ok_or_else(|| format!("{} {music}/bin.", words.music_no_player_remote))?;
+    stop_replaced(&player, words)?;
     log(words.music_done.clone());
     Ok(())
 }
@@ -341,8 +342,6 @@ pub fn install(log: &Log, words: &Words) -> Result<(), String> {
         ]);
         run_logged(command, "uv tool install", log, words)
     };
-    // A player left running would keep the version it started with.
-    stop_app_player(log, words);
     if install(true).is_err() {
         log(words.music_samples_need_fluidsynth.clone());
         install(false)?;
@@ -351,9 +350,8 @@ pub fn install(log: &Log, words: &Words) -> Result<(), String> {
     clean.args(["cache", "clean"]);
     let _ = run_logged(clean, "uv cache clean", &|_| {}, words);
     refresh_paths();
-    if app_player().is_none() {
-        return Err(words.music_no_player_local.clone());
-    }
+    let player = app_player().ok_or_else(|| words.music_no_player_local.clone())?;
+    stop_replaced(&player, words)?;
     log(words.music_done.clone());
     Ok(())
 }
@@ -370,22 +368,14 @@ pub fn install_samples(log: &Log, words: &Words) -> Result<(), String> {
     Ok(())
 }
 
-/// Stop the music when the app's own player is there to be replaced or deleted.
-fn stop_app_player(log: &Log, words: &Words) {
-    if let Some(player) = app_player() {
-        log(words.music_stopping.clone());
-        let mut stop = pi_rpc::command(&player);
-        stop.args(["ctl", "stop"]);
-        let _ = run_logged(stop, "gentle-stream ctl stop", &|_| {}, words);
-    }
-}
-
-/// [`stop_app_player`] in a backend, whose app folder for music is `music`.
-fn stop_remote_player(choice: &Backend, music: &str, log: &Log, words: &Words) {
-    let player = format!("{music}/bin/gentle-stream");
-    log(words.music_stopping.clone());
-    if let Some(stop) = backend::in_root(choice, &[&player, "ctl", "stop"]) {
-        let _ = run_logged(stop, "gentle-stream ctl stop", &|_| {}, words);
+/// Stop the player that was running when `player` replaced it: left alone, it
+/// would keep the version it started with.
+fn stop_replaced(player: &Path, words: &Words) -> Result<(), String> {
+    match client::run(player, "stop", None, None, STOP_TIMEOUT) {
+        Ok(_) | Err(client::Error::NoPlayer) => Ok(()),
+        Err(client::Error::Failed(error) | client::Error::Unknown(error)) => {
+            Err(format!("{} {error}", words.music_old_still_running))
+        }
     }
 }
 
@@ -395,7 +385,12 @@ pub fn remove(log: &Log, words: &Words) -> Result<(), String> {
     if let Some(choice) = super::remote::backend() {
         return remote_remove(&choice, log, words);
     }
-    stop_app_player(log, words);
+    if let Some(player) = app_player() {
+        log(words.music_stopping.clone());
+        let mut stop = pi_rpc::command(&player);
+        stop.args(["ctl", "stop"]);
+        let _ = run_logged(stop, "gentle-stream ctl stop", &|_| {}, words);
+    }
     let music = music_dir().ok_or_else(|| words.no_data_dir.clone())?;
     if music.exists() {
         log(format!("{} {}…", words.music_deleting, music.display()));
@@ -417,7 +412,11 @@ fn remote_remove(choice: &Backend, log: &Log, words: &Words) -> Result<(), Strin
             choice.label()
         ))?
     );
-    stop_remote_player(choice, &music, log, words);
+    let player = format!("{music}/bin/gentle-stream");
+    log(words.music_stopping.clone());
+    if let Some(stop) = backend::in_root(choice, &[&player, "ctl", "stop"]) {
+        let _ = run_logged(stop, "gentle-stream ctl stop", &|_| {}, words);
+    }
     log(format!(
         "{} {music} {} {}…",
         words.music_deleting,
@@ -482,6 +481,29 @@ mod tests {
         let bundled = dir.join("gentle-stream");
         std::fs::write(&bundled, b"#!/bin/sh\n").unwrap();
         assert_eq!(pick_player(None, None, bundled.clone()), Some(bundled));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Install ends well when nothing played or it stopped, and says so when
+    /// the old player is still there.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_player_that_stays_is_an_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("gentle-stream-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let player = dir.join("gentle-stream");
+        let words = Words::english();
+        let stop = |answer: &str| {
+            std::fs::write(&player, format!("#!/bin/sh\necho '{answer}'\n")).unwrap();
+            std::fs::set_permissions(&player, std::fs::Permissions::from_mode(0o755)).unwrap();
+            stop_replaced(&player, &words)
+        };
+        assert_eq!(stop(r#"{"ok": true, "running": false}"#), Ok(()));
+        let idle = r#"{"ok": false, "error": {"code": "nothing_playing", "message": "no"}}"#;
+        assert_eq!(stop(idle), Ok(()));
+        let stuck = r#"{"ok": false, "error": {"code": "unavailable", "message": "stuck"}}"#;
+        assert!(stop(stuck).unwrap_err().ends_with("stuck"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -4231,6 +4231,7 @@
   "setup.music.downloading_soundfont": "Descargando la soundfont FluidR3_GM (unos 120 MB)…",
   "setup.music.samples_in_place": "Los instrumentos muestreados ya están; la próxima pieza los usa.",
   "setup.music.stopping": "Deteniendo la música…",
+  "setup.music.old_still_running": "Instalado, pero el reproductor que estaba sonando no se detuvo. Detén la música para usar la versión nueva:",
   "setup.music.deleting": "Borrando",
   "setup.maestro.install_shell_first": "Instala Gentle Shell primero.",
   "setup.maestro.shell_didnt_start": "gentle-shell no arrancó:",

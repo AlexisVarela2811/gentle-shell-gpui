@@ -455,6 +455,9 @@ impl Music {
                 // Cancelled.
                 _ => return,
             };
+            // The dialog already asked about a file that is there now; one that
+            // shows up later is refused.
+            let replace = path.symlink_metadata().is_ok();
             let started = this.update(cx, |this, cx| {
                 this.shelf.exporting = Some(name);
                 this.note = None;
@@ -478,8 +481,7 @@ impl Music {
                     let shown = path.display().to_string();
                     let file = backend::saved().path(&shown).ok_or(unreachable)?;
                     let mut options = vec!["-o", &file];
-                    // The dialog already asked about a file that is there.
-                    if path.symlink_metadata().is_ok() {
+                    if replace {
                         options.push("--force");
                     }
                     let values: Vec<&str> = id.as_deref().into_iter().collect();

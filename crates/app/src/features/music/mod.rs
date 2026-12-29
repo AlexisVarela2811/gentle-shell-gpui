@@ -18,7 +18,7 @@
 //! Cheap when idle: the state is polled every few seconds (to follow a player
 //! started elsewhere); the popover polls a little faster while it is open.
 
-mod client;
+pub mod client;
 mod library;
 mod library_view;
 #[cfg(unix)]
@@ -367,6 +367,10 @@ impl Music {
         }
         if before != (self.state.is_some(), self.playing()) {
             cx.emit(MusicChanged);
+        }
+        // Listing them needs a player.
+        if !before.0 {
+            self.read_cli_grooves(cx);
         }
         // Polls mostly bring the same state: redraw only for news.
         if changed {

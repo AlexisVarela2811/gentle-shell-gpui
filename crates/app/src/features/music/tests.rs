@@ -594,7 +594,7 @@ fn a_player_in_a_backend_keeps_pieces_over_the_cli(cx: &mut TestAppContext) {
     .unwrap();
     let playing = json!({"ok": true, "running": true, "playing": true, "volume": 80,
         "name": "Late café", "genre": "lofi", "mood": "rain"});
-    engine.answer("status", playing);
+    engine.answer("status", playing.clone());
     engine.keeps(&library(&[piece("a", "Late café", 7)], json!([])));
     let grooves = |current: &str| {
         let choices = &state(7, "")["now"]["grooves"];
@@ -636,6 +636,17 @@ fn a_player_in_a_backend_keeps_pieces_over_the_cli(cx: &mut TestAppContext) {
     cx.simulate_new_path_selection(|_| Some(target.clone()));
     draw(&mut cx);
     assert_eq!(engine.ran(), [format!("ctl export --json -o {file} -- a")]);
+
+    // A player that starts with the popover open tells its grooves too.
+    let answers = |state: Value, cx: &mut VisualTestContext| {
+        engine.answer("status", state);
+        music.update(cx, |music, cx| music.send_status(cx));
+        draw(cx);
+    };
+    answers(json!({"ok": true, "running": false}), &mut cx);
+    engine.ran();
+    answers(playing, &mut cx);
+    assert_eq!(engine.ran(), ["ctl grooves --json"]);
 }
 
 /// Every size: the player stays in the window, its controls in the player,
