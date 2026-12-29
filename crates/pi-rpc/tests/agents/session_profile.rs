@@ -306,10 +306,11 @@ fn a_model_that_is_refused_leaves_the_one_there_is() {
     let mut steps = answers("Hello");
     steps.extend([want_control("set_model", "m"), refusal]);
     folder.script(0, &steps);
+    folder.script(2, &answers("Hello again"));
     has_profiles(
         &folder,
         "plain",
-        json!({"plain": {}, "nope": {"orchestrator": {"model": "claude-code/nope"}}}),
+        json!({"plain": {}, "nope": {"orchestrator": {"model": "claude-code/nope", "thinking": "max"}}}),
     );
     let mut pi = folder.start();
     say(&mut pi, "hi");
@@ -317,6 +318,16 @@ fn a_model_that_is_refused_leaves_the_one_there_is() {
     assert_eq!(apply(&mut pi, "nope"), applied("nope", note));
     let state = pi.get(json!({"type": "get_state"}));
     assert_eq!(state["model"]["id"], "claude-big-9");
+
+    // Nor does it come back when the conversation goes on later.
+    let file = pi.file();
+    pi.finish();
+    let mut pi = folder.start_with(&["--session", file.to_str().unwrap()]);
+    say(&mut pi, "again");
+    let args = folder.read("args");
+    assert!(args.contains("--resume\n"), "{args}");
+    assert!(args.contains("--model\nclaude-big-9\n"), "{args}");
+    assert!(!args.contains("max"), "{args}");
 }
 
 /// Gentle Shell chose it, and another agent goes on.

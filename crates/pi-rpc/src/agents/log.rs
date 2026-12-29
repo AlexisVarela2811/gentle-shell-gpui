@@ -184,7 +184,9 @@ impl Log {
             Some("model_change") => self.caught_up &= !self.resumes,
             // Gentle Shell's don't say whose they are.
             Some("thinking_level_change") if self.is_own(entry) => {
-                self.chosen_effort = text(&entry["thinkingLevel"]);
+                // Claude has no such level: it is how having none shows.
+                let is_none = |level: &String| self.kind == claude::SPEC.kind && level == "off";
+                self.chosen_effort = text(&entry["thinkingLevel"]).filter(|it| !is_none(it));
             }
             Some("compaction") => self.totals.context = entry["tokensAfter"].as_u64(),
             Some("custom") if entry["customType"] == COST => {

@@ -265,6 +265,9 @@ impl Pi {
                         "{runs}, but its thinking level could not be set to {level}: {why}."
                     ),
                     (Err(why), _, None) => {
+                        // The conversation says the profile's: it keeps these.
+                        self.save_model();
+                        self.save_effort();
                         format!("This session could not switch to {label}: {why}.")
                     }
                 };
@@ -393,17 +396,25 @@ impl Pi {
 
     /// The model is now the one the user chose with `reply`.
     pub fn model_chosen(&mut self, reply: Reply) {
+        self.save_model();
         let info = self.model_info();
-        let change = json!({"provider": self.provider, "modelId": info["id"]});
-        self.save("model_change", change);
         self.reply(reply, Ok(info));
+    }
+
+    fn save_model(&mut self) {
+        let change = json!({"provider": self.provider, "modelId": self.model_info()["id"]});
+        self.save("model_change", change);
+    }
+
+    fn save_effort(&mut self) {
+        let change = json!({"provider": self.provider, "thinkingLevel": self.thinking_level()});
+        self.save("thinking_level_change", change);
     }
 
     /// The effort is now the one the user chose with `reply`.
     pub fn effort_chosen(&mut self, level: &str, reply: Reply) {
         self.effort_is(Some(level));
-        let change = json!({"provider": self.provider, "thinkingLevel": level});
-        self.save("thinking_level_change", change);
+        self.save_effort();
         self.reply(reply, Ok(Value::Null));
     }
 
