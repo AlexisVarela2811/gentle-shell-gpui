@@ -7,8 +7,6 @@ use pi_rpc::remote::relay::{self, Activity, SessionInfo};
 use super::super::super::all_sessions::tests::{Served, listed, serve};
 use super::super::tests::change_saved;
 use super::*;
-use crate::features::workspaces::{SavedPane, SavedTab};
-use crate::shared::pane::{PaneTree, SplitAxis};
 
 const LOAD: &str = "command-center-load";
 
@@ -518,32 +516,7 @@ fn without_a_workspace_it_says_why(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_other_session_of_its_tab_loads_on_its_own(cx: &mut TestAppContext) {
     let mut home = Home::with_quiet(cx, 1);
-    act(&home.workspace, &mut home.cx, |ws, _, cx| {
-        let pane = |title: &str| {
-            Box::new(PaneTree::Leaf(SavedPane {
-                kind: super::super::super::PaneKind::Agent,
-                cwd: std::env::temp_dir(),
-                path: None,
-                session: None,
-                title: Some(title.into()),
-                served: None,
-            }))
-        };
-        let layout = PaneTree::Split {
-            axis: SplitAxis::Horizontal,
-            ratio: 0.5,
-            first: pane("Left"),
-            second: pane("Right"),
-        };
-        let tab = ws.spaces[0].tabs.last_mut().unwrap();
-        tab.state = super::super::super::TabState::Unbuilt(SavedTab {
-            stamps: Default::default(),
-            layout,
-            pinned: false,
-            focused: 0,
-        });
-        cx.notify();
-    });
+    home.splits_the_last();
     home.chooses("Left");
     home.click(LOAD);
     home.redraw();

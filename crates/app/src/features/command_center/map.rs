@@ -30,7 +30,7 @@ use gpui_kit::*;
 use super::motion::Folding;
 use super::traffic::Sight;
 use super::view::{button, quiet, reached, subagent_words, text, waits};
-use super::{CommandCenter, KEYS, LINE_MOST, Recipient};
+use super::{CommandCenter, CommandCenterEvent, KEYS, LINE_MOST, Recipient};
 use crate::features::remote;
 use crate::features::session::command_center::{SessionSubagent, SubagentState};
 use crate::features::workspace::SessionKey;
@@ -57,6 +57,10 @@ const COLUMN_MIN_HEIGHT: f32 = 240.;
 
 /// The search and its line over the rows, px at 100 %.
 const TOOLS: f32 = 44.;
+
+/// Narrowest boxes (px at 100 %) under a button to load every session with its
+/// words: below it, only its icon.
+const LOAD_ALL_NAMED_MIN_WIDTH: f32 = 640.;
 
 /// Key of the app's `settings.json`: whether the map is in its minimal view.
 const MINIMAL: &str = "commandCenterMinimal";
@@ -954,7 +958,7 @@ impl CommandCenter {
                 )
             })
             .child(
-                self.render_find(summary, window, cx)
+                self.render_find(summary, width, window, cx)
                     .when(across > 1, |find| find.pl(rems(SPINE / 16.)))
                     .pr(rems(RIGHT / 16.)),
             )
@@ -1155,9 +1159,43 @@ impl CommandCenter {
         cx.notify();
     }
 
+    /// Loads every session left to load, and says how many; none when there
+    /// is none. `named`, with its words.
+    fn load_all_button(&self, named: bool, cx: &mut Context<Self>) -> Option<ActionButton> {
+        let count = self.to_load(cx).len();
+        if count == 0 {
+            return None;
+        }
+        let says = language::text(cx, "command_center.map.load_all");
+        let says = says.replace("{}", &count.to_string());
+        let button = reached(ActionButton::new("command-center-map-load"))
+            .debug_selector(|| "command-center-map-load".into())
+            .small()
+            .ghost()
+            .icon(IconName::Download)
+            // Pressed with the mouse, whatever has the keyboard keeps it.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.pressed() {
+                    cx.emit(CommandCenterEvent::LoadAll);
+                }
+            }));
+        Some(match named {
+            true => button.label(says),
+            false => button.tooltip(says),
+        })
+    }
+
     /// The search over the rows, with how many sessions there are, which is
-    /// what yields, and the button of the minimal view.
-    fn render_find(&self, summary: String, window: &Window, cx: &mut Context<Self>) -> Div {
+    /// what yields, and the buttons that load them all and of the minimal
+    /// view. The boxes are `width` px wide at 100 %.
+    fn render_find(
+        &self,
+        summary: String,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let writes = self.map.search.read(cx).focus_handle(cx).is_focused(window);
         h_flex()
             .flex_none()
@@ -1195,6 +1233,7 @@ impl CommandCenter {
                             .aria_label(language::text(cx, "command_center.find")),
                     ),
             )
+            .children(self.load_all_button(width >= LOAD_ALL_NAMED_MIN_WIDTH, cx))
             .child(
                 reached(ActionButton::new("command-center-minimal"))
                     .debug_selector(|| "command-center-minimal".into())

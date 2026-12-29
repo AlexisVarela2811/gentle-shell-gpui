@@ -9,6 +9,7 @@ mod away;
 mod closing;
 mod glance;
 mod keyboard;
+mod load_all;
 mod loading;
 mod map;
 mod minimal;
