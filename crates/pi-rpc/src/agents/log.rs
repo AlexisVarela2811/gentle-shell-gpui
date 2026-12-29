@@ -1,8 +1,9 @@
 //! The conversation as a session file in Pi's format (version 3), so that
-//! whatever lists, previews and resumes Pi's sessions reads it. What the
-//! agent itself remembers is in its own files; the header names them.
+//! whatever lists, previews and resumes Pi's sessions reads it. Gentle Shell,
+//! Claude and Antigravity can go on with the same file in turn: each also
+//! remembers it in files of its own, which an `ENGINE` entry names.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -12,9 +13,14 @@ use gentle_core::sessions::{branch, session_dir_name};
 use gentle_core::usage::time::format_iso_ms;
 use serde_json::{Value, json};
 
-use super::{now_ms, uuid};
+use super::{Spec, claude, handover, now_ms, uuid};
 
-/// Where the running cost is kept: an entry Pi's readers skip.
+/// An agent's own id for the conversation (`kind`, `session`): an entry Pi's
+/// readers skip. The agent has read all that is before it in the file; its
+/// `parentId` is the last of it.
+const ENGINE: &str = "gentle-agent.engine";
+/// The running cost: of the whole conversation (`total`), and the part that
+/// claude counts in its own (`own`). The same way.
 const COST: &str = "gentle-agent.cost";
 /// The tokens in the context, when the messages don't tell; the same way.
 const CONTEXT: &str = "gentle-agent.context";
@@ -43,6 +49,15 @@ pub(super) struct Log {
     pub id: String,
     /// The agent's own id for this conversation.
     pub native: Option<String>,
+    /// The file has that id: the agent can be asked for that conversation.
+    pub resumes: bool,
+    /// The agent has read everything that was said here.
+    pub caught_up: bool,
+    /// The last entry it had read when another agent went on.
+    read: Option<String>,
+    /// Its id is in the header, as before there were `ENGINE` entries. Then
+    /// claude's provider was `anthropic`.
+    old: bool,
     pub name: Option<String>,
     /// The model, effort and permission mode the user chose here.
     pub chosen_model: Option<String>,
@@ -51,7 +66,10 @@ pub(super) struct Log {
     /// The model that last answered.
     pub last_model: Option<String>,
     pub totals: Totals,
+    /// The part of the cost that is of the conversation `native`.
+    own_cost: f64,
     kind: &'static str,
+    provider: &'static str,
     cwd: PathBuf,
     leaf: Option<String>,
     ids: HashSet<String>,
@@ -61,18 +79,24 @@ pub(super) struct Log {
 }
 
 impl Log {
-    fn empty(path: PathBuf, id: String, kind: &'static str, cwd: &Path) -> Self {
+    fn empty(path: PathBuf, id: String, spec: &Spec, cwd: &Path) -> Self {
         Self {
             path,
             id,
             native: None,
+            resumes: false,
+            caught_up: true,
+            read: None,
+            old: false,
             name: None,
             chosen_model: None,
             chosen_effort: None,
             chosen_mode: None,
             last_model: None,
             totals: Totals::default(),
-            kind,
+            own_cost: 0.0,
+            kind: spec.kind,
+            provider: spec.provider,
             cwd: cwd.into(),
             leaf: None,
             ids: HashSet::new(),
@@ -80,42 +104,47 @@ impl Log {
         }
     }
 
-    /// A new session of the agent `kind` in `sessions`, in its project's folder.
-    pub fn create(sessions: &Path, kind: &'static str, cwd: &Path) -> Self {
+    /// A new session of `spec`'s agent in `sessions`, in its project's folder.
+    pub fn create(sessions: &Path, spec: &Spec, cwd: &Path) -> Self {
         let id = uuid();
         let stamp = format_iso_ms(now_ms()).replace([':', '.'], "-");
         let path = sessions
             .join(session_dir_name(cwd))
             .join(format!("{stamp}_{id}.jsonl"));
-        Self::empty(path, id, kind, cwd)
+        Self::empty(path, id, spec, cwd)
     }
 
-    /// The session in `path`; a new one there when there is no such file, as
-    /// one closed before anything was said has none. `name` is the agent's,
-    /// for the error when the file is another's.
-    pub fn open(path: &Path, kind: &'static str, name: &str, cwd: &Path) -> Result<Self> {
+    /// The session in `path`, whichever agent wrote it; a new one there when
+    /// there is no such file, as one closed before anything was said has none.
+    pub fn open(path: &Path, spec: &Spec, cwd: &Path) -> Result<Self> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::empty(path.into(), uuid(), kind, cwd));
+                return Ok(Self::empty(path.into(), uuid(), spec, cwd));
             }
             Err(error) => {
                 return Err(error).with_context(|| format!("Couldn't read {}", path.display()));
             }
         };
-        let mut lines = text
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok());
-        let header = lines.next().unwrap_or_default();
-        let id = header["id"].as_str().map(str::to_string);
-        let ours = header["type"] == "session" && header["gentleAgent"]["kind"] == kind;
-        let Some(id) = id.filter(|_| ours) else {
-            bail!("{} isn't a {name} conversation", path.display());
+        let (header, entries) = parse(&text);
+        // The second: whether its messages can be read.
+        let id = header["id"].as_str().filter(|_| header["version"] == 3);
+        let Some(id) = id.filter(|_| branch::messages(&text).is_some()) else {
+            bail!(
+                "{} isn't a conversation that can go on here",
+                path.display()
+            );
         };
-        let mut log = Self::empty(path.into(), id, kind, cwd);
+        let mut log = Self::empty(path.into(), id.into(), spec, cwd);
         log.unwritten = None;
-        log.native = header["gentleAgent"]["session"].as_str().map(Into::into);
-        for entry in lines {
+        let old = &header["gentleAgent"];
+        if let Some(native) = old["session"].as_str().filter(|_| old["kind"] == spec.kind) {
+            log.native = Some(native.into());
+            (log.resumes, log.old) = (true, true);
+        }
+        let ids = entries.iter().filter_map(|entry| entry["id"].as_str());
+        log.ids = ids.map(Into::into).collect();
+        for entry in active(entries) {
             log.read(&entry);
         }
         if !text.ends_with('\n') {
@@ -133,13 +162,44 @@ impl Log {
             self.leaf = Some(id.into());
         }
         match entry["type"].as_str() {
-            Some("message") => self.count(&entry["message"]),
+            Some("message") => {
+                let message = &entry["message"];
+                self.count(message);
+                let answer = message["role"] == "assistant";
+                if !self.resumes || answer && !self.is_own(message) {
+                    self.caught_up = false;
+                } else if self.caught_up && answer && message["stopReason"] != "error" {
+                    self.read = text(&entry["id"]);
+                }
+            }
             Some("session_info") => self.name = text(&entry["name"]),
-            Some("model_change") => self.chosen_model = text(&entry["modelId"]),
-            Some("thinking_level_change") => self.chosen_effort = text(&entry["thinkingLevel"]),
+            Some("model_change") if self.is_own(entry) => {
+                self.chosen_model = text(&entry["modelId"]);
+            }
+            // Another agent is about to go on.
+            Some("model_change") => self.caught_up &= !self.resumes,
+            // Gentle Shell's don't say whose they are.
+            Some("thinking_level_change") if self.is_own(entry) => {
+                self.chosen_effort = text(&entry["thinkingLevel"]);
+            }
             Some("compaction") => self.totals.context = entry["tokensAfter"].as_u64(),
             Some("custom") if entry["customType"] == COST => {
-                self.totals.cost = entry["data"]["total"].as_f64().unwrap_or_default();
+                let cost = |key: &str| entry["data"][key].as_f64();
+                self.totals.cost = cost("total").unwrap_or_default();
+                self.own_cost = cost("own").unwrap_or(self.totals.cost);
+            }
+            Some("custom") if entry["customType"] == ENGINE => {
+                let native = text(&entry["data"]["session"]);
+                if entry["data"]["kind"] != self.kind {
+                    self.caught_up &= !self.resumes;
+                    return;
+                }
+                if self.native != native {
+                    self.own_cost = 0.0;
+                }
+                self.native = native;
+                self.read = text(&entry["id"]);
+                (self.resumes, self.caught_up, self.old) = (true, true, false);
             }
             Some("custom") if entry["customType"] == CONTEXT => {
                 self.totals.context = entry["data"]["tokens"].as_u64();
@@ -151,7 +211,21 @@ impl Log {
         }
     }
 
+    /// Whether `said`, a message or an entry, is of this agent.
+    fn is_own(&self, said: &Value) -> bool {
+        match said["provider"].as_str() {
+            Some(provider) if provider == self.provider => true,
+            // Gentle Shell says which API it used.
+            Some("anthropic") => {
+                self.old && self.kind == claude::SPEC.kind && said["api"].is_null()
+            }
+            Some(_) => false,
+            None => self.old,
+        }
+    }
+
     fn count(&mut self, message: &Value) {
+        let own = self.is_own(message);
         let totals = &mut self.totals;
         totals.messages += 1;
         match message["role"].as_str() {
@@ -169,7 +243,12 @@ impl Log {
                 if usage("totalTokens") > 0 {
                     totals.context = Some(usage("totalTokens"));
                 }
-                self.last_model = message["model"].as_str().map(Into::into);
+                totals.cost += message["usage"]["cost"]["total"]
+                    .as_f64()
+                    .unwrap_or_default();
+                if own {
+                    self.last_model = message["model"].as_str().map(Into::into);
+                }
             }
             _ => {}
         }
@@ -198,7 +277,7 @@ impl Log {
         }
         let header = json!({"type": "session", "version": 3, "id": self.id,
             "timestamp": format_iso_ms(now_ms()), "cwd": self.cwd,
-            "gentleAgent": {"kind": self.kind, "session": self.native}});
+            "gentleAgent": {"kind": self.kind}});
         let lines = std::iter::once(&header).chain(&*waiting);
         let text: String = lines.map(|line| format!("{line}\n")).collect();
         self.write(&text)?;
@@ -206,12 +285,40 @@ impl Log {
         Ok(())
     }
 
-    /// What the conversation has cost so far.
-    pub fn cost(&mut self, total: f64) -> Result<()> {
-        if total == self.totals.cost {
+    /// What the agent's own conversation has cost so far.
+    pub fn cost(&mut self, own: f64) -> Result<()> {
+        if own == self.own_cost {
             return Ok(());
         }
-        self.custom(COST, json!({"total": total}))
+        let others = self.totals.cost - self.own_cost;
+        self.custom(COST, json!({"total": others + own, "own": own}))
+    }
+
+    /// The agent has read all there is, in its conversation `native`.
+    pub fn catch_up(&mut self) -> Result<()> {
+        if self.caught_up && self.resumes {
+            return Ok(());
+        }
+        let engine = json!({"kind": self.kind, "session": self.native});
+        self.custom(ENGINE, engine)
+    }
+
+    /// What the agent has to be told of the conversation, where it runs in
+    /// `cwd`; None when it has read it all.
+    pub fn handover(&self, cwd: &Path) -> Result<Option<String>> {
+        if self.caught_up {
+            return Ok(None);
+        }
+        let entries = active(parse(&self.text()?).1);
+        Ok(handover::note(&entries, self.read.as_deref(), cwd))
+    }
+
+    /// The agent doesn't have its conversation any more, and needs a new one.
+    /// False when it was new already.
+    pub fn forget(&mut self) -> bool {
+        (self.native, self.read) = (None, None);
+        (self.caught_up, self.own_cost) = (false, 0.0);
+        std::mem::take(&mut self.resumes)
     }
 
     /// How many tokens the context has.
@@ -220,6 +327,11 @@ impl Log {
             return Ok(());
         }
         self.custom(CONTEXT, json!({"tokens": tokens}))
+    }
+
+    /// The agent made its context smaller, and doesn't say how.
+    pub fn context_unknown(&mut self) -> Result<()> {
+        self.custom(CONTEXT, json!({"tokens": null}))
     }
 
     /// The user chose the permission mode `mode`.
@@ -254,8 +366,41 @@ impl Log {
         if self.unwritten.is_some() {
             return Ok(Vec::new());
         }
-        let text = std::fs::read_to_string(&self.path)
-            .with_context(|| format!("Couldn't read {}", self.path.display()))?;
-        branch::messages(&text).ok_or_else(|| anyhow!("{} is damaged", self.path.display()))
+        let messages = branch::messages(&self.text()?);
+        messages.ok_or_else(|| anyhow!("{} is damaged", self.path.display()))
     }
+
+    fn text(&self) -> Result<String> {
+        std::fs::read_to_string(&self.path)
+            .with_context(|| format!("Couldn't read {}", self.path.display()))
+    }
+}
+
+/// The header of a session file and its entries.
+fn parse(text: &str) -> (Value, Vec<Value>) {
+    let mut lines = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok());
+    (lines.next().unwrap_or_default(), lines.collect())
+}
+
+/// The entries of the conversation as it is now, which ends in the last one:
+/// Gentle Shell keeps in the file what the user left when they went back.
+/// `branch::messages` gave its messages, so the parents don't loop.
+fn active(mut entries: Vec<Value>) -> Vec<Value> {
+    let ids = entries.iter().enumerate();
+    let ids = ids.filter_map(|(at, entry)| Some((entry["id"].as_str()?.to_string(), at)));
+    let ids: HashMap<_, _> = ids.collect();
+    let mut path = Vec::new();
+    let mut next = entries.len().checked_sub(1);
+    while let Some(at) = next {
+        let entry = entries[at].take();
+        next = entry["parentId"]
+            .as_str()
+            .and_then(|id| ids.get(id))
+            .copied();
+        path.push(entry);
+    }
+    path.reverse();
+    path
 }

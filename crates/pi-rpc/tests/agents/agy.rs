@@ -285,6 +285,17 @@ fn refuses_to_open(method: &str, code: i64, message: &str) -> [Value; 5] {
     ]
 }
 
+/// The rest of it, where agy takes a new conversation.
+fn takes_new() -> [Value; 3] {
+    let (model, level, mode) = (json!("solo"), json!("high"), json!("default"));
+    let result = json!({"sessionId": "s-2", "configOptions": options(&model, &level, &mode)});
+    [
+        json!({"want": {"method": "session/new"}, "as": "n"}),
+        json!({"say": {"id": "$n/id", "result": result}}),
+        json!({"say": commands()}),
+    ]
+}
+
 #[test]
 fn not_being_signed_in_ends_with_what_to_run() {
     let folder = with_agy();
@@ -453,9 +464,11 @@ fn a_prompt_streams_and_is_saved() {
 
     let messages = pi.get(json!({"type": "get_messages"}));
     assert_eq!(messages["messages"][1], reply);
-    let header = &entries(&file)[0];
+    let entries = entries(&file);
+    assert_eq!(entries[0]["gentleAgent"], json!({"kind": "agy"}));
+    let own = entries.iter().find(|entry| entry["type"] == "custom");
     assert_eq!(
-        header["gentleAgent"],
+        own.unwrap()["data"],
         json!({"kind": "agy", "session": SESSION})
     );
     let stats = pi.get(json!({"type": "get_session_stats"}));
@@ -1057,23 +1070,23 @@ fn a_saved_session_goes_on_where_it_was() {
 }
 
 #[test]
-fn a_conversation_agy_does_not_have_says_so() {
+fn a_conversation_agy_does_not_have_starts_again_with_what_was_said() {
     let folder = with_agy();
     folder.script(1, &answers("Hi"));
     let steps = refuses_to_open("session/resume", -32603, "Failed to read session");
-    folder.script(2, &steps);
+    folder.script(2, &[&steps[..], &takes_new(), &answers("PLUM")].concat());
     let mut pi = folder.start();
     let file = pi.file();
-    pi.prompt("hi");
+    pi.prompt("remember PLUM");
     pi.settled();
     pi.finish();
     let mut pi = folder.start_with(&["--session", file.to_str().unwrap()]);
-    let (code, stderr) = pi.exit();
-    assert_eq!(code, Some(1));
-    assert_eq!(
-        stderr.trim(),
-        "agent-rpc: Antigravity couldn't open the conversation: Failed to read session"
-    );
+    pi.prompt("which word?");
+    pi.settled();
+    assert_eq!(folder.sent("session/new").len(), 2);
+    let prompt = folder.prompts().pop().unwrap();
+    assert!(prompt.starts_with("which word?\n\n"), "{prompt}");
+    assert!(prompt.contains(r#"{"user":"remember PLUM"}"#), "{prompt}");
 }
 
 #[test]

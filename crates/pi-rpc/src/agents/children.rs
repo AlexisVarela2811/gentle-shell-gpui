@@ -186,7 +186,7 @@ pub(super) struct Children {
 
 impl Children {
     pub fn new(options: Options, cwd: &Path, sessions: &Path, input: Sender<Input>) -> Self {
-        let provider = options.spec.profile;
+        let provider = options.spec.provider;
         Self {
             provider: (!provider.is_empty()).then(|| provider.into()),
             profile: None,
@@ -242,7 +242,7 @@ impl Children {
             };
             let role = roles::resolve(name, Choice::default(), session, &profile, &places).ok()?;
             let (provider, model) = match (role.runner, &role.model) {
-                (Runner::Agent(spec), model) => (spec.profile, model.as_deref()),
+                (Runner::Agent(spec), model) => (spec.provider, model.as_deref()),
                 (Runner::GentleShell, model) => {
                     let (provider, model) = model.as_ref()?.split_once('/')?;
                     (provider, Some(model))
@@ -270,7 +270,7 @@ impl Children {
             }
             Err(why) => why,
         };
-        let own = match self.options.spec.profile {
+        let own = match self.options.spec.provider {
             "" => String::new(),
             own => format!("One that {own} runs can also be a subagent of your own. "),
         };

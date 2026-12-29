@@ -10,6 +10,7 @@ mod claude;
 mod engine;
 mod harness;
 mod mcp;
+mod one_conversation;
 mod profiles;
 mod roles;
 mod sessions;

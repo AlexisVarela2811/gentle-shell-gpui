@@ -17,6 +17,7 @@ mod children;
 mod claude;
 mod desktop;
 mod engine;
+mod handover;
 mod host;
 mod kept;
 mod log;
@@ -61,10 +62,10 @@ struct Spec {
     kind: &'static str,
     /// Its name, for the user.
     name: &'static str,
-    /// Who its models come through.
+    /// Who its models come through, as the user's profiles and the session
+    /// files name it: never a provider of Gentle Shell's, which would go on
+    /// with the user's API key.
     provider: &'static str,
-    /// Its name as a provider in the user's profiles.
-    profile: &'static str,
     /// Its program, and what to do when there is none.
     program: &'static str,
     install: &'static str,

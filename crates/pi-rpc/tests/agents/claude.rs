@@ -288,7 +288,7 @@ fn state_and_messages_do_not_wait_for_claude() {
     let mut pi = folder.start();
     let state = pi.get(json!({"type": "get_state"}));
     assert!(state["sessionId"].is_string());
-    assert_eq!(state["model"]["provider"], "anthropic");
+    assert_eq!(state["model"]["provider"], "claude-code");
     assert_eq!(state["isStreaming"], false);
     assert_eq!(state["isCompacting"], false);
     let name = state["sessionFile"].as_str().unwrap();
@@ -375,7 +375,7 @@ fn models_levels_and_commands_are_claudes() {
     let ids: Vec<_> = models.iter().map(|m| m["id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["claude-big-9", "claude-small-9"], "each model once");
     assert_eq!(models[0]["name"], "Big 9");
-    assert_eq!(models[0]["provider"], "anthropic");
+    assert_eq!(models[0]["provider"], "claude-code");
     assert_eq!(models[0]["input"], json!(["text", "image"]));
     let levels = gentle_core::profiles::thinking_levels(&models[0]);
     assert_eq!(levels, ["low", "high", "max"]);
@@ -523,7 +523,10 @@ fn a_prompt_streams_and_is_saved() {
     assert_eq!(entries[0]["cwd"], work.to_str().unwrap());
     assert_eq!(entries[0]["gentleAgent"]["kind"], "claude");
     let args = folder.read("args");
-    let native = entries[0]["gentleAgent"]["session"].as_str().unwrap();
+    let own = entries.iter().find(|entry| entry["type"] == "custom");
+    let own = &own.unwrap()["data"];
+    assert_eq!(own["kind"], "claude");
+    let native = own["session"].as_str().unwrap();
     assert!(args.contains(&format!("--session-id\n{native}\n")));
     let text = std::fs::read_to_string(&file).unwrap();
     let read = gentle_core::sessions::branch::messages(&text).unwrap();
@@ -1068,7 +1071,7 @@ fn the_model_and_effort_change_live() {
         ],
     );
     let mut pi = folder.start();
-    let set = |id: &str| json!({"type": "set_model", "provider": "anthropic", "modelId": id});
+    let set = |id: &str| json!({"type": "set_model", "provider": "claude-code", "modelId": id});
     let model = pi.get(set("claude-small-9"));
     assert_eq!(model["id"], "claude-small-9");
     assert_eq!(model["name"], "Small 9");
@@ -1454,7 +1457,7 @@ fn a_saved_session_goes_on_where_it_was() {
     folder.script(2, &answers("PLUM"));
     let mut pi = folder.start();
     let file = pi.file();
-    pi.get(json!({"type": "set_model", "provider": "anthropic", "modelId": "claude-big-9"}));
+    pi.get(json!({"type": "set_model", "provider": "claude-code", "modelId": "claude-big-9"}));
     pi.get(json!({"type": "set_thinking_level", "level": "low"}));
     pi.get(json!({"type": "set_session_name", "name": "Plums"}));
     pi.prompt("remember PLUM");
@@ -1462,7 +1465,7 @@ fn a_saved_session_goes_on_where_it_was() {
     let id = pi.get(json!({"type": "get_state"}))["sessionId"].clone();
     let before = pi.get(json!({"type": "get_messages"}));
     assert_eq!(pi.finish().0, Some(0));
-    let native = entries(&file)[0]["gentleAgent"]["session"].clone();
+    let native = entries(&file)[4]["data"]["session"].clone();
 
     let mut pi = folder.start_with(&["--session", file.to_str().unwrap()]);
     let state = pi.get(json!({"type": "get_state"}));
@@ -1516,22 +1519,33 @@ fn a_saved_session_keeps_the_permission_mode_the_user_chose() {
 }
 
 #[test]
-fn another_agents_session_is_refused() {
+fn what_is_not_a_conversation_of_today_is_refused_untouched() {
     let folder = with_claude();
     let pis = folder.dir.join("pi.jsonl");
-    let header = json!({"type": "session", "version": 3, "id": "s", "cwd": "/"});
-    std::fs::write(&pis, format!("{header}\n")).unwrap();
     let pis = pis.to_str().unwrap();
-    let (code, stderr) = folder.start_with(&["--session", pis]).finish();
-    assert_eq!(code, Some(1));
-    let reason = format!("{pis} isn't a Claude conversation");
-    assert!(stderr.contains(&reason), "{stderr}");
+    let reason = format!("{pis} isn't a conversation that can go on here");
+    let header = json!({"type": "session", "version": 2, "id": "s", "cwd": "/"});
+    let looping = json!({"type": "session", "version": 3, "id": "s", "cwd": "/"});
+    let one = json!({"type": "custom", "id": "a", "parentId": "a"});
+    // The last without the end of its line, which would be added.
+    for text in [
+        String::new(),
+        "not one".into(),
+        format!("{looping}\n{one}\n"),
+        header.to_string(),
+    ] {
+        std::fs::write(pis, &text).unwrap();
+        let (code, stderr) = folder.start_with(&["--session", pis]).finish();
+        assert_eq!(code, Some(1));
+        assert!(stderr.contains(&reason), "{stderr}");
+        assert_eq!(std::fs::read_to_string(pis).unwrap(), text);
+    }
     let mut pi = folder.start();
     let id = pi.get(json!({"type": "get_state"}))["sessionId"].clone();
     let error = pi.refused(json!({"type": "switch_session", "sessionPath": pis}));
     assert_eq!(error, reason);
     assert_eq!(pi.get(json!({"type": "get_state"}))["sessionId"], id);
-    assert_eq!(std::fs::read_to_string(pis).unwrap(), format!("{header}\n"));
+    assert_eq!(std::fs::read_to_string(pis).unwrap(), header.to_string());
 }
 
 #[test]
@@ -1562,7 +1576,7 @@ fn it_starts_and_switches_sessions() {
     assert_eq!(messages["messages"][0]["content"], "one");
     pi.prompt("three");
     pi.settled();
-    let native = entries(&first)[0]["gentleAgent"]["session"].clone();
+    let native = entries(&first)[1]["data"]["session"].clone();
     let args = folder.read("args");
     assert!(args.contains(&format!("--resume\n{}\n", native.as_str().unwrap())));
     assert!(folder.agent_ends(1) && folder.agent_ends(2));

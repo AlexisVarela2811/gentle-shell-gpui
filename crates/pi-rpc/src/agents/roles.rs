@@ -162,7 +162,7 @@ pub(super) fn resolve(
             "The role {name:?} has no model here. Give one in \"model\", as provider/id."
         ));
     };
-    let agent = AGENTS.into_iter().find(|spec| spec.profile == provider);
+    let agent = AGENTS.into_iter().find(|spec| spec.provider == provider);
     let (runner, model) = match (agent, chosen.model) {
         (Some(spec), model) => (Runner::Agent(spec), model),
         (None, Some(id)) => (Runner::GentleShell, Some(format!("{provider}/{id}"))),

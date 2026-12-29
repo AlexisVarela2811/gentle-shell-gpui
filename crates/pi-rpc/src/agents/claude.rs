@@ -24,8 +24,7 @@ use super::{
 pub(super) const SPEC: Spec = Spec {
     kind: "claude",
     name: "Claude",
-    provider: "anthropic",
-    profile: "claude-code",
+    provider: "claude-code",
     program: "claude",
     install: "install Claude Code first",
     has_project_settings: project::has_settings,
@@ -134,11 +133,15 @@ impl Claude {
 
     // ── What claude answers ──────────────────────────────────────────────
 
-    fn control_response(&mut self, response: &Value, pi: &mut Pi, link: &mut Link) {
+    /// The next message for claude, when the one before was taken back.
+    fn control_response(
+        &mut self,
+        response: &Value,
+        pi: &mut Pi,
+        link: &mut Link,
+    ) -> Option<Message> {
         let id = response["request_id"].as_str().unwrap_or_default();
-        let Some(asked) = self.asked.remove(id) else {
-            return;
-        };
+        let asked = self.asked.remove(id)?;
         let data = &response["response"];
         let result = if response["subtype"] == "success" {
             Ok(data)
@@ -197,13 +200,10 @@ impl Claude {
             }
             Asked::CancelPrompt => {
                 if data["cancelled"] == true {
-                    if let Some(next) = pi.turn_over(true) {
-                        self.go_on(&next, pi, link);
-                    }
-                } else {
-                    // It began meanwhile.
-                    self.interrupt(link);
+                    return pi.turn_over(true);
                 }
+                // It began meanwhile.
+                self.interrupt(link);
             }
             Asked::Withdraw(id) => pi.withdrawn(&id, data["cancelled"] == true),
             Asked::StopTask { id, reply } => {
@@ -214,12 +214,7 @@ impl Claude {
                 pi.reply(reply, result);
             }
         }
-    }
-
-    /// Sends a message that waited in the queue.
-    fn go_on(&mut self, message: &Message, pi: &mut Pi, link: &mut Link) {
-        pi.user(message);
-        self.prompt(message, link);
+        None
     }
 
     // ── What claude asks ─────────────────────────────────────────────────
@@ -712,7 +707,9 @@ impl Agent for Claude {
             return Ok(None);
         }
         match record["type"].as_str() {
-            Some("control_response") => self.control_response(&record["response"], pi, link),
+            Some("control_response") => {
+                return Ok(self.control_response(&record["response"], pi, link));
+            }
             Some("control_request") => {
                 self.close_unstreamed(pi);
                 self.control_request(record, pi, link);
@@ -921,5 +918,6 @@ fn usage(usage: &Value) -> Usage {
         output: count("output_tokens"),
         cache_read: count("cache_read_input_tokens"),
         cache_write: count("cache_creation_input_tokens"),
+        context: None,
     }
 }

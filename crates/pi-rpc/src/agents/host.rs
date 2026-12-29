@@ -111,9 +111,9 @@ pub(super) fn run(mut options: Options) -> Result<i32> {
     let sessions = sessions.ok_or_else(|| anyhow!("There is nowhere to keep sessions"))?;
     let spec = options.spec;
     let log = match &options.session {
-        Some(file) => Log::open(file, spec.kind, spec.name, &cwd)?,
+        Some(file) => Log::open(file, spec, &cwd)?,
         None => {
-            let mut log = Log::create(&sessions, spec.kind, &cwd);
+            let mut log = Log::create(&sessions, spec, &cwd);
             log.chosen_model = options.model.clone();
             log.chosen_effort = options.effort.clone();
             log.chosen_mode = options.mode.clone();
@@ -461,6 +461,16 @@ impl Host {
                 Input::Agent { start, record } if start == self.start => {
                     self.agent_says(&record)?;
                 }
+                Input::Ended { start, .. }
+                    if start == self.start && !self.pi.ready && self.pi.log.forget() =>
+                {
+                    // It couldn't open its conversation, which it may have
+                    // lost: a new one hears what was said.
+                    if let Some(child) = self.child.take() {
+                        end(child);
+                    }
+                    self.start_agent(self.options.project_settings, None)?;
+                }
                 Input::Ended { start, stderr } if start == self.start => {
                     let said = self.agent.last_error().unwrap_or("no reason given");
                     let why = if stderr.is_empty() { said } else { &stderr };
@@ -661,12 +671,18 @@ impl Host {
         }
     }
 
-    /// Shows `message` and gives it to the agent, with what waited for it.
+    /// Shows `message` and gives it to the agent, with what it missed and what
+    /// waited for it.
     fn begin(&mut self, message: &Message) {
+        // A command would take them for its arguments.
+        let is_command = message.text.starts_with('/');
+        let note = self.pi.handover(is_command, &self.cwd);
         self.pi.user(message);
         let mut message = message.clone();
-        // A command would take it for its arguments.
-        if !message.text.starts_with('/') {
+        if let Some(note) = note {
+            message.text += &format!("\n\n{note}");
+        }
+        if !is_command {
             for later in std::mem::take(&mut self.later) {
                 message.text += &format!("\n\n{}", later.text);
                 message.images.extend(later.images);
@@ -967,9 +983,8 @@ impl Host {
     fn log_of(&self, path: Option<&Path>) -> Result<Log, String> {
         let spec = self.options.spec;
         match path {
-            Some(path) => Log::open(path, spec.kind, spec.name, &self.cwd)
-                .map_err(|error| format!("{error:#}")),
-            None => Ok(Log::create(&self.sessions, spec.kind, &self.cwd)),
+            Some(path) => Log::open(path, spec, &self.cwd).map_err(|error| format!("{error:#}")),
+            None => Ok(Log::create(&self.sessions, spec, &self.cwd)),
         }
     }
 

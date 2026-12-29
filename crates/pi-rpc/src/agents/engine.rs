@@ -97,9 +97,8 @@ pub(super) const OPTIONS: [&str; 4] = ["--mode", "--sessions", "--harness", "--w
 pub(super) const SPEC: Spec = Spec {
     kind: "gentle-shell",
     name: "Gentle Shell",
-    provider: "",
     // Its models have their own.
-    profile: "",
+    provider: "",
     program: "gentle-shell",
     install: "install Gentle Shell first",
     has_project_settings: |_: &Path| false,
@@ -123,7 +122,7 @@ pub(super) fn run(options: Options) -> Result<i32> {
     #[cfg(unix)]
     on_signal(input.clone())?;
     // Nothing is ever written in this one.
-    let log = Log::create(&sessions, SPEC.kind, &cwd);
+    let log = Log::create(&sessions, &SPEC, &cwd);
     let mut engine = Engine {
         pi: Pi::new(log, SPEC.provider),
         server: Server::on_stdout(),

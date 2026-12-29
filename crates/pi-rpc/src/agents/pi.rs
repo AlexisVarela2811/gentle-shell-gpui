@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
+use std::path::Path;
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -21,6 +22,8 @@ pub(super) struct Usage {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    /// The tokens in the context then, when they aren't the sum of these.
+    pub context: Option<u64>,
 }
 
 /// How a model message ended.
@@ -104,6 +107,9 @@ pub(super) struct Pi {
     /// The output is gone: nobody reads any more.
     pub broken: bool,
     aborts: Vec<Reply>,
+    /// The turn's message carries the note of what the agent missed, and the
+    /// model hasn't said anything yet.
+    handed: bool,
     turn: bool,
     open: Option<Open>,
     held: Vec<Held>,
@@ -152,6 +158,7 @@ impl Pi {
             subagents: Subagents::default(),
             broken: false,
             aborts: Vec::new(),
+            handed: false,
             turn: false,
             open: None,
             held: Vec::new(),
@@ -336,7 +343,8 @@ impl Pi {
     /// The effort is now the one the user chose with `reply`.
     pub fn effort_chosen(&mut self, level: &str, reply: Reply) {
         self.effort_is(Some(level));
-        self.save("thinking_level_change", json!({"thinkingLevel": level}));
+        let change = json!({"provider": self.provider, "thinkingLevel": level});
+        self.save("thinking_level_change", change);
         self.reply(reply, Ok(Value::Null));
     }
 
@@ -397,6 +405,29 @@ impl Pi {
         }
     }
 
+    /// Before a message goes to the agent: the note of what it missed, to go
+    /// with it. A command can't take one, and leaves it for the next.
+    pub fn handover(&mut self, is_command: bool, cwd: &Path) -> Option<String> {
+        self.handed = false;
+        if is_command && !self.log.caught_up {
+            return None;
+        }
+        let note = match self.log.handover(cwd) {
+            Ok(Some(note)) => note,
+            Ok(None) => {
+                let saved = self.log.catch_up();
+                self.saved(saved);
+                return None;
+            }
+            Err(error) => {
+                self.warn(&format!("{error:#}"));
+                return None;
+            }
+        };
+        self.handed = true;
+        Some(note)
+    }
+
     /// The user said `message`, which starts a run or joins the one going.
     pub fn user(&mut self, message: &Message) {
         self.begin_run();
@@ -447,6 +478,11 @@ impl Pi {
             return;
         }
         self.begin_run();
+        if std::mem::take(&mut self.handed) {
+            // The model answers: it has read the note.
+            let saved = self.log.catch_up();
+            self.saved(saved);
+        }
         self.end_retry(None);
         let timestamp = now_ms();
         let message = self.assistant(json!([]), &Usage::default(), "pending", timestamp);
@@ -460,6 +496,8 @@ impl Pi {
 
     fn assistant(&self, content: Value, usage: &Usage, stop: &str, timestamp: i64) -> Value {
         let total = usage.input + usage.output + usage.cache_read + usage.cache_write;
+        // Pi takes it for the size of the context.
+        let total = usage.context.unwrap_or(total);
         let model = self.model_info();
         json!({"role": "assistant", "content": content, "provider": self.provider,
             "model": model["id"], "usage": {"input": usage.input, "output": usage.output,
@@ -694,6 +732,7 @@ impl Pi {
     /// The run failed for `error`, which the talk shows.
     pub fn fail(&mut self, error: String) {
         self.end_retry(Some(&error));
+        self.handed = false;
         self.begin_message();
         self.end_message(End::Error(error), &Usage::default());
     }
@@ -905,11 +944,23 @@ impl Pi {
     /// The context became `summary`, from `before` tokens to `after`. The
     /// result, as Pi gives it.
     pub fn compacted(&mut self, summary: &str, before: u64, after: Option<u64>) -> Value {
-        self.compacting = false;
         self.save(
             "compaction",
             json!({"summary": summary, "tokensBefore": before, "tokensAfter": after}),
         );
+        self.compaction_end(summary, before, after)
+    }
+
+    /// The agent compacted its context into something it doesn't show. The
+    /// file keeps every message, for another agent that goes on.
+    pub fn compacted_unseen(&mut self, about: &str, before: u64) -> Value {
+        let saved = self.log.context_unknown();
+        self.saved(saved);
+        self.compaction_end(about, before, None)
+    }
+
+    fn compaction_end(&mut self, summary: &str, before: u64, after: Option<u64>) -> Value {
+        self.compacting = false;
         let result = json!({"summary": summary, "tokensBefore": before,
             "estimatedTokensAfter": after});
         self.emit(&json!({"type": "compaction_end", "result": result, "aborted": false}));

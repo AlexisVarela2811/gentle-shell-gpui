@@ -4,8 +4,12 @@
 // gentle-shell`; its protocol is in crates/pi-rpc/src/agents/engine.rs): one for
 // each session, started at its first message. Its agents are shown in a widget
 // of their own, because Gentle Shell's always has its whole list.
+// It also tells the session's model, once and unseen, that another agent went on
+// with the conversation meanwhile (`handover`).
 // Written by the server at each start: changes made here are lost.
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { resolve as resolvePath } from 'node:path';
 
 const {
   GENTLE_SHELL_AGENTS_PROGRAM: PROGRAM,
@@ -33,6 +37,27 @@ const UNAVAILABLE = {
     required: ['role', 'task'],
   },
 };
+
+const HANDOVER = 'gentle-agent.handover';
+
+/** The last ODD document that the texts of `value` name, of those there are: as
+ * `named_in` in crates/pi-rpc/src/agents/handover.rs. */
+function oddDocument(value, cwd) {
+  if (value && typeof value === 'object') {
+    for (const item of Object.values(value).reverse()) {
+      const found = oddDocument(item, cwd);
+      if (found) return found;
+    }
+  }
+  if (typeof value !== 'string') return;
+  const text = value.replaceAll('\\', '/');
+  for (const { 0: path, index } of [...text.matchAll(/odd\/tasks\/[\p{L}\p{N}._-]*\.md/gu)].reverse()) {
+    // It can be in another folder than this one.
+    const folder = text.slice(0, index).split(/[\s"'`()[\]<>=,;]/).pop();
+    const found = [folder + path, path].find((path) => existsSync(resolvePath(cwd, path)));
+    if (found) return found;
+  }
+}
 
 class Engine {
   /** It answered something: it isn't mute, only late. */
@@ -255,6 +280,20 @@ export default function runAgent(pi) {
     engine.command({ type: 'set_profile', profile: JSON.parse(own) });
   }
 
+  /** Gentle Shell sends its model the whole conversation: only what isn't in it
+   * is left to say, once for each time another agent went on with it. */
+  function handover() {
+    const entries = session.sessionManager.getBranch();
+    const last = entries.findLast(({ customType, message }) => customType === HANDOVER || message?.role === 'assistant');
+    if (!OTHERS.includes(last?.message?.provider)) return;
+    const said = entries.filter(({ message }) => ['user', 'assistant'].includes(message?.role)).map(({ message }) => message.content);
+    const document = oddDocument(said, session.cwd);
+    const content = `[A note from Gentle Shell. The user doesn't see it: don't mention it.]
+You go on with this same conversation. Before you answer, read what Engram has about this work, with mem_context and mem_search.${document ? `\nThe work follows the ODD document ${document}: read it too.` : ''}`;
+    // Not a turn of its own: it goes before the message that starts this one.
+    pi.sendMessage({ customType: HANDOVER, content, display: false }, { triggerTurn: false });
+  }
+
   const register = ({ name, description, inputSchema }) => pi.registerTool({
     name,
     label: name,
@@ -316,6 +355,7 @@ export default function runAgent(pi) {
   pi.on('session_start', (_event, context) => { session = context; });
   pi.on('before_agent_start', async (_event, context) => {
     session = context;
+    handover();
     await offer();
   });
   pi.on('model_select', ({ model }) => tellModel(model));

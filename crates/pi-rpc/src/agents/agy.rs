@@ -26,7 +26,6 @@ pub(super) const SPEC: Spec = Spec {
     kind: "agy",
     name: "Antigravity",
     provider: "antigravity",
-    profile: "antigravity",
     program: "agy",
     install: "install Antigravity first",
     has_project_settings: project::has_settings,
@@ -264,6 +263,10 @@ impl Agy {
                 result.map_err(|error| anyhow!("Antigravity didn't start: {error}"))?;
                 self.open(pi, link);
             }
+            // It lost the conversation: another one hears what was said.
+            Asked::Open if result.is_err() && error["code"] != NOT_SIGNED_IN && pi.log.forget() => {
+                self.open(pi, link);
+            }
             Asked::Open => {
                 let opened = result.map_err(|why| match error["code"] == NOT_SIGNED_IN {
                     true => anyhow!(why),
@@ -290,7 +293,7 @@ impl Agy {
                         // Neither is told.
                         let summary = "Antigravity made a summary of the conversation, which it \
                             doesn't show.";
-                        let result = pi.compacted(summary, before, None);
+                        let result = pi.compacted_unseen(summary, before);
                         pi.reply(reply, Ok(result));
                     }
                     result => {
@@ -352,11 +355,13 @@ impl Agy {
         self.variants = variants.map(String::from).collect();
         self.configured(&result["configOptions"], pi);
         let log = &pi.log;
+        // For the one claude has and agy doesn't, the nearest that asks.
+        let mode = agy_mode(pi.starting_mode()).unwrap_or("accept-edits");
         let chosen = [
             ("model", log.chosen_model.clone()),
             ("thought_level", log.chosen_effort.clone()),
             // Always one, so that no setting starts it in a freer one.
-            ("mode", agy_mode(pi.starting_mode()).map(String::from)),
+            ("mode", Some(mode.into())),
         ];
         let chosen = chosen.into_iter();
         self.setup = chosen
@@ -487,6 +492,7 @@ impl Agy {
 
     fn end_message(&mut self, end: End, pi: &mut Pi) {
         if std::mem::take(&mut self.writing) {
+            self.usage.context = (self.context > 0).then_some(self.context);
             pi.end_message(end, &std::mem::take(&mut self.usage));
             // What the turn used isn't what the context has.
             self.tell_context(pi);
@@ -829,8 +835,9 @@ impl Agent for Agy {
     fn compact(&mut self, instructions: &str, reply: Reply, pi: &mut Pi, link: &mut Link) {
         let refused = if !self.compacts {
             Some("Antigravity can't compact this conversation")
-        } else if pi.log.totals.messages == 0 {
-            // It would be an ordinary message for the model.
+        } else if !pi.log.resumes {
+            // Nothing in its own conversation: it would be an ordinary message
+            // for the model.
             Some("There is nothing to compact yet")
         } else if !instructions.trim().is_empty() {
             Some("Antigravity takes no instructions to compact")

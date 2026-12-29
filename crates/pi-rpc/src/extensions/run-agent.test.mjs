@@ -94,20 +94,21 @@ async function until(is, what) {
 
 let loads = 0;
 /** The extension in a session that is only what it uses of one. */
-async function session(t, { env = {}, ui = {}, mode, cwd } = {}) {
+async function session(t, { env = {}, ui = {}, mode, cwd, branch = [] } = {}) {
   // Nothing of the extension keeps this process open.
   const open = setInterval(() => {}, 1000);
   const work = join(folder(t), 'work');
   Object.assign(process.env, { GENTLE_SHELL_AGENTS_PROGRAM: process.execPath, GENTLE_SHELL_AGENTS_SESSIONS: '/s', GENTLE_SHELL_AGENTS_HARNESS: '/h', GENTLE_PI_AGENTS_CHILD: '' }, env);
   const { default: extension } = await import(`${EXTENSION}?${loads += 1}`);
-  const [hooks, tools, commands, widgets] = [new Map(), new Map(), new Map(), []];
+  const [hooks, tools, commands, widgets, told] = [new Map(), new Map(), new Map(), [], []];
   const adapter = mode && { readMode: async () => mode.now, observe: (told) => { mode.changed = told; }, dispose: () => { mode.disposed = true; } };
-  const context = { cwd: cwd ?? work, model: { provider: 'openai', id: 'gpt-5' }, sessionManager: { getSessionId: () => 'here' },
+  const context = { cwd: cwd ?? work, model: { provider: 'openai', id: 'gpt-5' }, sessionManager: { getSessionId: () => 'here', getBranch: () => branch },
     ui: { setWidget: (key, lines) => widgets.push({ key, lines }), ...ui } };
   extension({
     on: (event, run) => hooks.set(event, run),
     registerTool: (tool) => tools.set(tool.name, tool),
     registerCommand: (name, { handler }) => commands.set(name, handler),
+    sendMessage: (message, options) => told.push({ message, options }),
     events: { emit: (channel, { respond }) => { if (adapter && channel === 'gentle:yolo:host-ui') respond(adapter); } },
   });
   const tell = (event, more = {}) => hooks.get(event)?.({ type: event, ...more }, context);
@@ -118,7 +119,7 @@ async function session(t, { env = {}, ui = {}, mode, cwd } = {}) {
     clearInterval(open);
   });
   await tell('session_start', { reason: 'startup' });
-  return { work, tools, commands, widgets, hooks, tell, call, tasks, seen: () => seenIn(work) };
+  return { work, tools, commands, widgets, told, hooks, tell, call, tasks, seen: () => seenIn(work) };
 }
 
 const alone = { timeout: 90_000 };
@@ -410,11 +411,49 @@ test('who runs a role with a new profile is asked until the engine says it', alo
   assert.equal(await blocked(), true);
 });
 
+const by = (provider, content = [{ type: 'text', text: 'Done' }]) => ({ type: 'message', message: { role: 'assistant', provider, content } });
+const from = (content) => ({ type: 'message', message: { role: 'user', content } });
+
+test('it is told once that another agent went on with the conversation', alone, async (t) => {
+  const branch = [from('hi'), by('openai')];
+  const pi = await session(t, { branch });
+  await pi.tell('before_agent_start');
+  assert.deepEqual(pi.told, [], 'all of it was its own');
+  branch.push(from('and now?'), by('claude-code'));
+  await pi.tell('before_agent_start');
+  const [{ message, options }] = pi.told;
+  assert.deepEqual([message.customType, message.display, options], ['gentle-agent.handover', false, { triggerTurn: false }]);
+  assert.match(message.content, /mem_context and mem_search/);
+  assert.doesNotMatch(message.content, /ODD/);
+  // The turn failed: it is in the conversation already.
+  branch.push({ type: 'custom_message', ...message }, from('again'));
+  await pi.tell('before_agent_start');
+  branch.push(by('openai'));
+  await pi.tell('before_agent_start');
+  assert.equal(pi.told.length, 1);
+  branch.push(from('you?'), by('antigravity'));
+  await pi.tell('before_agent_start');
+  assert.equal(pi.told.length, 2);
+});
+
+test('it is told the ODD document the conversation named or touched last', alone, async (t) => {
+  const branch = [];
+  const pi = await session(t, { branch });
+  const odd = join(pi.work, 'odd', 'tasks');
+  mkdirSync(odd, { recursive: true });
+  for (const name of ['old.md', 'paint.md']) writeFileSync(join(odd, name), '# Task');
+  const path = join(odd, 'paint.md');
+  const listed = { type: 'message', message: { role: 'toolResult', content: [{ type: 'text', text: 'odd/tasks/old.md' }] } };
+  branch.push(from('See odd/tasks/old.md.'), by('claude-code', [{ type: 'toolCall', id: 't', name: 'read', arguments: { path } }]), listed, from('Like odd/tasks/gone.md'));
+  await pi.tell('before_agent_start');
+  assert.ok(pi.told[0].message.content.includes(`the ODD document ${path.replaceAll('\\', '/')}:`), pi.told[0].message.content);
+});
+
 // ── The real Gentle Shell ─────────────────────────────────────────────────
 
 /** A model that calls what the user's message says, then says what it got. */
 async function model(t) {
-  const requests = [];
+  const [requests, talks] = [[], []];
   const server = createServer(async (request, response) => {
     let body = '';
     try {
@@ -424,6 +463,7 @@ async function model(t) {
     }
     const { messages = [], tools = [] } = JSON.parse(body || '{}');
     requests.push(tools.map((tool) => tool.function.name));
+    talks.push(messages);
     const last = messages.at(-1);
     const text = typeof last?.content === 'string' ? last.content : last?.content?.map((part) => part.text).join('');
     const say = (delta, finish_reason = null) => response.write(`data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', created: 1, model: 'm', choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
@@ -435,16 +475,16 @@ async function model(t) {
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => server.closeAllConnections() ?? server.close());
-  return { url: `http://127.0.0.1:${server.address().port}/v1`, requests };
+  return { url: `http://127.0.0.1:${server.address().port}/v1`, requests, talks };
 }
 
 /** A tab's Gentle Shell, with nothing of the user's. */
-async function shell(t, { program = process.execPath, env = {}, before = () => {}, extension = true } = {}) {
+async function shell(t, { program = process.execPath, env = {}, before = () => {}, extension = true, saved } = {}) {
   const dir = folder(t);
   const [work, home] = [join(dir, 'work'), join(dir, 'home')];
   mkdirSync(join(home, 'agent', 'agents'), { recursive: true });
   mkdirSync(join(home, 'config'), { recursive: true });
-  const { url, requests } = await model(t);
+  const { url, requests, talks } = await model(t);
   const provider = { baseUrl: url, api: 'openai-completions', apiKey: 'none', models: [{ id: 'm' }] };
   writeFileSync(join(home, 'agent', 'models.json'), JSON.stringify({ providers: { fake: provider } }));
   writeFileSync(join(home, 'agent', 'agents', 'reviewer.md'), '---\nname: reviewer\ndescription: Reads.\ntools: read\n---\nYou review.');
@@ -452,7 +492,7 @@ async function shell(t, { program = process.execPath, env = {}, before = () => {
   writeFileSync(join(home, 'config', 'profiles.json'), JSON.stringify(profiles));
   const found = before({ dir, work, home });
   const args = [SHELL, '--mode', 'rpc', '--session-dir', join(dir, 'sessions'), '--model', 'fake/m',
-    ...(extension ? ['--extension', fileURLToPath(EXTENSION)] : [])];
+    ...(saved ? ['--session', join(dir, saved)] : []), ...(extension ? ['--extension', fileURLToPath(EXTENSION)] : [])];
   const child = spawn(process.execPath, args, { cwd: work, env: {
     PATH: [dirname(process.execPath), '/usr/bin', '/bin'].join(':'), HOME: home, TMPDIR: dir,
     GENTLE_SHELL_HOME: join(home, 'agent'), GENTLE_PI_CONFIG_HOME: join(home, 'config'), PI_OFFLINE: '1',
@@ -482,7 +522,7 @@ async function shell(t, { program = process.execPath, env = {}, before = () => {
     return (await next(({ type, toolName }) => type === 'tool_execution_end' && toolName === name, `the end of ${name}`));
   };
   const settled = () => next(({ type }) => type === 'agent_settled', 'the end of the turn');
-  return { dir, work, home, child, send, next, run, settled, exited, requests, seen, stderr: () => stderr };
+  return { dir, work, home, child, send, next, run, settled, exited, requests, talks, seen, stderr: () => stderr };
 }
 
 const real = { skip: SHELL ? false : 'no gentle-pi installed', timeout: 120_000 };
@@ -550,8 +590,69 @@ test('Gentle Shell works as before when the engine cannot start', real, async (t
   assert.match(result.content[0].text, /nowhere/);
 });
 
-// The real engine starts the user's Claude, here one that speaks its protocol
-// as far as it needs to answer.
+/** What a model is sent of `messages`, each as its text. */
+const texts = (messages) => messages.filter(({ role }) => role !== 'system').map(({ role, content }) => `${role}: ${typeof content === 'string' ? content : (content ?? []).map(({ text }) => text).join('')}`);
+
+test('Gentle Shell goes on with a conversation that Claude had', real, async (t) => {
+  const pi = await shell(t, { saved: 'conversation.jsonl', before: ({ dir, work }) => {
+    const usage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+    const claude = (content, stopReason = 'stop') => ({ type: 'message', message: { role: 'assistant', content, provider: 'claude-code', model: 'claude-big-9', usage, stopReason, timestamp: 2 } });
+    const entries = [
+      { type: 'model_change', provider: 'claude-code', modelId: 'claude-big-9' },
+      { type: 'thinking_level_change', provider: 'claude-code', thinkingLevel: 'max' },
+      { type: 'custom', customType: 'gentle-agent.engine', data: { kind: 'claude', session: 'n' } },
+      { type: 'message', message: { role: 'user', content: 'Paint it red', timestamp: 1 } },
+      claude([{ type: 'thinking', thinking: 'Secret' }, { type: 'text', text: 'On it' }, { type: 'toolCall', id: 't1', name: 'bash', arguments: { command: 'make red' } }], 'toolUse'),
+      { type: 'message', message: { role: 'toolResult', toolCallId: 't1', toolName: 'bash', content: [{ type: 'text', text: 'made' }], details: {}, isError: false, timestamp: 3 } },
+      claude([{ type: 'text', text: 'It is red' }]),
+      { type: 'custom', customType: 'gentle-agent.cost', data: { total: 0.5, own: 0.5 } },
+    ];
+    const chained = entries.map((entry, at) => ({ ...entry, id: `e${at}`, parentId: at ? `e${at - 1}` : null, timestamp: '2026-01-01T00:00:00.000Z' }));
+    const header = { type: 'session', version: 3, id: 's-9', timestamp: '2026-01-01T00:00:00.000Z', cwd: work, gentleAgent: { kind: 'claude' } };
+    writeFileSync(join(dir, 'conversation.jsonl'), [header, ...chained].map((line) => `${JSON.stringify(line)}\n`).join(''));
+  } });
+  const file = join(pi.dir, 'conversation.jsonl');
+  const before = readFileSync(file, 'utf8');
+  pi.send({ type: 'get_state', id: 's' });
+  const { data } = await pi.next(({ id }) => id === 's', 'its state');
+  assert.deepEqual([data.sessionId, data.sessionFile, data.messageCount, data.model.provider], ['s-9', file, 4, 'fake']);
+  for (const message of ['And now blue', 'And bright']) {
+    pi.send({ type: 'prompt', id: 'p', message });
+    await pi.settled();
+  }
+  const asked = pi.talks.map(texts).filter((said) => said.some((text) => text === 'user: And now blue'));
+  const [note, ...others] = asked.at(-1).filter((text) => text.includes('mem_context'));
+  assert.ok(note, JSON.stringify(asked));
+  assert.deepEqual(others, [], 'told once');
+  assert.deepEqual(asked.at(-1).filter((text) => text !== note), ['user: Paint it red', 'assistant: On it', 'tool: made', 'assistant: It is red', 'user: And now blue', 'assistant: done', 'user: And bright']);
+  assert.ok(asked[0].indexOf(note) >= 0, 'with the first message');
+  const after = readFileSync(file, 'utf8');
+  assert.ok(after.startsWith(before));
+  const added = after.slice(before.length).trim().split('\n').map((line) => JSON.parse(line));
+  assert.deepEqual(added.filter(({ type }) => type === 'custom_message').map(({ customType, display }) => [customType, display]).filter(([type]) => type === 'gentle-agent.handover'), [['gentle-agent.handover', false]]);
+});
+
+/** A Claude that speaks its protocol as far as it needs to answer. */
+const CLAUDE = `#!${process.execPath}
+if (process.argv.includes('--version')) { console.log('9.9.9 (Claude Code)'); process.exit(0); }
+const say = (record) => console.log(JSON.stringify(record));
+let rest = '';
+process.stdin.on('data', (data) => {
+  const lines = (rest + data).split('\\n');
+  rest = lines.pop();
+  for (const { type, request_id, request, message } of lines.map((line) => JSON.parse(line))) {
+    if (type === 'control_request') say({ type: 'control_response', response: { subtype: 'success', request_id, response: request.subtype === 'initialize' ? { commands: [], models: [{ value: 'opus', displayName: 'Opus' }], account: {} } : {} } });
+    if (type !== 'user') continue;
+    require('node:fs').appendFileSync('heard', JSON.stringify(message.content) + '\\n');
+    say({ type: 'system', subtype: 'init', session_id: '00000000-0000-4000-8000-000000000001', model: 'opus', tools: [], slash_commands: [], permissionMode: 'default' });
+    say({ type: 'assistant', parent_tool_use_id: null, message: { id: 'm1', role: 'assistant', model: 'opus', content: [{ type: 'text', text: 'It looks good.' }], stop_reason: 'end_turn', usage: { input_tokens: 3, output_tokens: 4 } } });
+    say({ type: 'result', subtype: 'success', is_error: false, result: 'It looks good.', usage: { input_tokens: 3, output_tokens: 4 }, session_id: '00000000-0000-4000-8000-000000000001' });
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+`;
+
+// The real engine starts the user's Claude, here that one.
 test('with the real engine a role of Claude answers in Gentle Shell', { ...real, skip: real.skip || (ENGINE ? process.platform === 'win32' : 'no engine given') }, async (t) => {
   const pi = await shell(t, { program: ENGINE, before: ({ dir, work }) => {
     // It asks git which profile the project has.
@@ -560,23 +661,7 @@ test('with the real engine a role of Claude answers in Gentle Shell', { ...real,
     writeFileSync(join(dir, 'home', 'agent', 'agents', 'own.md'), '---\nname: own\ndescription: Reads.\ntools: read\nmodel: claude-code/haiku\n---\nYou read.');
     mkdirSync(join(dir, 'bin'));
     const claude = join(dir, 'bin', 'claude');
-    writeFileSync(claude, `#!${process.execPath}
-if (process.argv.includes('--version')) { console.log('9.9.9 (Claude Code)'); process.exit(0); }
-const say = (record) => console.log(JSON.stringify(record));
-let rest = '';
-process.stdin.on('data', (data) => {
-  const lines = (rest + data).split('\\n');
-  rest = lines.pop();
-  for (const { type, request_id, request } of lines.map((line) => JSON.parse(line))) {
-    if (type === 'control_request') say({ type: 'control_response', response: { subtype: 'success', request_id, response: request.subtype === 'initialize' ? { commands: [], models: [{ value: 'opus', displayName: 'Opus' }], account: {} } : {} } });
-    if (type !== 'user') continue;
-    say({ type: 'system', subtype: 'init', session_id: '00000000-0000-4000-8000-000000000001', model: 'opus', tools: [], slash_commands: [], permissionMode: 'default' });
-    say({ type: 'assistant', parent_tool_use_id: null, message: { id: 'm1', role: 'assistant', model: 'opus', content: [{ type: 'text', text: 'It looks good.' }], stop_reason: 'end_turn', usage: { input_tokens: 3, output_tokens: 4 } } });
-    say({ type: 'result', subtype: 'success', is_error: false, result: 'It looks good.', usage: { input_tokens: 3, output_tokens: 4 }, session_id: '00000000-0000-4000-8000-000000000001' });
-  }
-});
-process.stdin.on('end', () => process.exit(0));
-`);
+    writeFileSync(claude, CLAUDE);
     chmodSync(claude, 0o755);
     // The harness is written for an Engram, which only says its version here.
     writeFileSync(join(dir, 'bin', 'engram'), '#!/bin/sh\necho engram 9.9.9\n', { mode: 0o755 });
@@ -591,4 +676,37 @@ process.stdin.on('end', () => process.exit(0));
   await pi.settled();
   const refused = await pi.run('subagent_run', { agent: 'own', task: 'x' });
   assert.match(refused.result.content[0].text, /run_agent instead, with role "own", provider "claude-code" and model "haiku"/);
+});
+
+test('the real engine and Gentle Shell go on with one file in turn', { ...real, skip: real.skip || (ENGINE ? process.platform === 'win32' : 'no engine given') }, async (t) => {
+  const claude = async (dir, work, message, ...where) => {
+    writeFileSync(join(dir, 'claude'), CLAUDE, { mode: 0o755 });
+    const child = spawn(ENGINE, ['agent-rpc', 'claude', '--mode', 'rpc', '--program', join(dir, 'claude'), ...where], { cwd: work, stdio: ['pipe', 'pipe', 'inherit'],
+      env: { PATH: '/usr/bin:/bin', HOME: dir, GENTLE_SHELL_HOME: join(dir, 'none'), GENTLE_PI_CONFIG_HOME: join(dir, 'none'), GENTLE_SHELL_BIN: join(dir, 'none') } });
+    let said = '';
+    child.stdout.setEncoding('utf8').on('data', (text) => { said += text; });
+    for (const record of [{ type: 'get_state', id: 's' }, { type: 'prompt', id: 'p', message }]) child.stdin.write(`${JSON.stringify(record)}\n`);
+    await until(() => said.includes('"agent_settled"'), 'the end of the turn');
+    child.stdin.end();
+    await new Promise((resolve) => child.on('close', resolve));
+    return JSON.parse(said.split('\n').find((line) => line.includes('"sessionFile"'))).data.sessionFile;
+  };
+  const dir = folder(t);
+  const work = join(dir, 'work');
+  const file = await claude(dir, work, 'one', '--sessions', join(dir, 's'));
+  const pi = await shell(t, { program: join(tmpdir(), 'nowhere'), before: ({ dir }) => { writeFileSync(join(dir, 'c.jsonl'), readFileSync(file)); }, saved: 'c.jsonl' });
+  pi.send({ type: 'prompt', id: 'p', message: 'two' });
+  await pi.settled();
+  const asked = pi.talks.map(texts).findLast((said) => said.at(-1) === 'user: two');
+  assert.deepEqual(asked.filter((text) => !text.includes('mem_context')), ['user: one', 'assistant: It looks good.', 'user: two']);
+  assert.equal(asked.length, 4);
+  pi.child.stdin.end();
+  await pi.exited;
+  await claude(dir, work, 'three', '--session', join(pi.dir, 'c.jsonl'));
+  const messages = readFileSync(join(pi.dir, 'c.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line)).filter(({ type }) => type === 'message').map(({ message }) => message);
+  assert.deepEqual(texts(messages), ['user: one', 'assistant: It looks good.', 'user: two', 'assistant: done', 'user: three', 'assistant: It looks good.']);
+  // What Claude read with the third: only what it had missed, unseen.
+  const [, third] = readFileSync(join(work, 'heard'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.match(third, /^three\n\n/);
+  assert.ok(third.includes('{"user":"two"}\n{"assistant":"done"}') && !third.includes('"one"'), third);
 });
