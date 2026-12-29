@@ -46,6 +46,36 @@ fn apply(pi: &mut Translator, name: &str) -> Value {
     answer["data"].clone()
 }
 
+fn clear(pi: &mut Translator) -> Value {
+    let answer = pi.desktop("clear_profile_binding", json!({}));
+    assert_eq!(answer["ok"], true, "{answer}");
+    answer["data"].clone()
+}
+
+/// The entry of a conversation whose user chose `name`, and began with none.
+fn bind(name: &str) -> Value {
+    json!({"type": "custom", "customType": RECORD, "data": {"kind": "bind",
+        "origin": "user", "name": name, "modelProfiles": profiles()[name],
+        "startup": "none"}})
+}
+
+/// A conversation of Gentle Shell with `entries`.
+fn conversation(folder: &Folder, entries: &[Value]) -> std::path::PathBuf {
+    let mut text = json!({"type": "session", "version": 3, "id": "s-9",
+        "timestamp": "2026-01-01T00:00:00.000Z", "cwd": "/w"})
+    .to_string();
+    for (at, entry) in entries.iter().enumerate() {
+        let mut entry = entry.clone();
+        entry["id"] = json!(format!("e{at}"));
+        let before = at.checked_sub(1).map(|at| format!("e{at}"));
+        entry["parentId"] = json!(before);
+        text += &format!("\n{entry}");
+    }
+    let file = folder.dir.join("conversation.jsonl");
+    std::fs::write(&file, text + "\n").unwrap();
+    file
+}
+
 fn applied(name: &str, note: &str) -> Value {
     json!({"profile": name, "mode": "session", "status": "applied", "notes": [
         {"level": "info", "text": format!("This session now uses \"{name}\".{note}")}]})
@@ -176,6 +206,8 @@ fn a_profile_that_cannot_be_read_is_not_kept() {
     let mut pi = folder.start();
     let answer = pi.desktop("get_profile_binding", json!({}));
     assert_eq!(answer["error"]["code"], "profiles_unavailable", "{answer}");
+    let answer = pi.desktop("clear_profile_binding", json!({}));
+    assert_eq!(answer["error"]["code"], "profiles_unavailable", "{answer}");
     let answer = apply(&mut pi, "big");
     assert_eq!(answer["status"], "not_applied");
     assert_eq!(answer["notes"][0]["level"], "warning");
@@ -284,6 +316,7 @@ fn what_it_cannot_apply_is_refused_and_changes_nothing() {
     let draft = json!({"config": {}});
     for (method, params, code) in [
         ("get_profile_binding", json!({"x": 1}), "invalid_request"),
+        ("clear_profile_binding", json!({"x": 1}), "invalid_request"),
         ("apply_profile", json!({}), "invalid_request"),
         (
             "apply_profile",
@@ -323,6 +356,120 @@ fn what_it_cannot_apply_is_refused_and_changes_nothing() {
     assert_eq!(std::fs::read(&file).unwrap(), before);
 }
 
+/// As Gentle Shell's: only the roles go back, and the model stays.
+#[test]
+fn clearing_goes_back_to_the_profile_it_began_with() {
+    let (folder, child) = with_child();
+    let takes = |what: &str| [want_control(what, "c"), say_ok("c", json!({}))];
+    let mut steps = answers("Hello");
+    steps.extend(takes("set_model"));
+    steps.extend(takes("apply_flag_settings"));
+    folder.script(0, &steps);
+    has_profiles(&folder, "small", profiles());
+    let mut pi = folder.start_with(&["--wait-ms", LONG]);
+    let methods = pi.desktop("capabilities", json!({}))["data"]["methods"].take();
+    let methods = methods.as_array().unwrap();
+    assert!(methods.contains(&json!("clear_profile_binding")));
+    say(&mut pi, "hi");
+    let file = pi.file();
+    let small = json!({"kind": "inherited", "profile": "small", "origin": "global"});
+    let nothing = json!({"status": "unchanged", "changed": false, "binding": small});
+    assert_eq!(clear(&mut pi), nothing);
+    assert_eq!(records(&file).len(), 1);
+
+    apply(&mut pi, "big");
+    let done = json!({"status": "cleared", "changed": true, "binding": small});
+    assert_eq!(clear(&mut pi), done);
+    assert_eq!(binding(&mut pi), small);
+    let widgets = pi.all("extension_ui_request").into_iter();
+    let widgets = widgets.filter(|record| record["widgetKey"] == "gentle-desktop-rpc");
+    let told = widgets.map(desktop_payload);
+    let mut told = told.filter(|told| told["event"] == "profile_binding_changed");
+    let mut changed = small.clone();
+    changed["source"] = json!("desktop");
+    assert_eq!(told.next_back().unwrap()["data"], changed);
+    let state = pi.get(json!({"type": "get_state"}));
+    assert_eq!(state["model"]["id"], "claude-big-9");
+    assert_eq!(state["thinkingLevel"], "max");
+    assert_eq!(worker(&folder, &mut pi, &child), "worker-small");
+    let kept = records(&file);
+    assert_eq!((kept.len(), &kept[2]), (3, &kept[0]));
+    assert_eq!(clear(&mut pi), nothing);
+    assert_eq!(records(&file).len(), 3);
+    pi.finish();
+
+    let mut pi = folder.start_with(&["--wait-ms", LONG, "--session", file.to_str().unwrap()]);
+    assert_eq!(binding(&mut pi), small);
+    let args = folder.read("args");
+    assert!(args.contains("--model\nclaude-big-9\n"), "{args}");
+    assert!(args.contains("--effort\nmax\n"), "{args}");
+}
+
+#[test]
+fn clearing_one_that_began_with_none_leaves_it_with_none() {
+    let (folder, _child) = with_child();
+    let mut pi = folder.start();
+    say(&mut pi, "hi");
+    let file = pi.file();
+    has_profiles(&folder, "small", profiles());
+    apply(&mut pi, "roles");
+    let none = json!({"kind": "inherited", "profile": null, "origin": null});
+    let done = json!({"status": "cleared", "changed": true, "binding": none});
+    assert_eq!(clear(&mut pi), done);
+    let last = records(&file).pop().unwrap();
+    assert_eq!(last, json!({"kind": "clear", "startup": "none"}));
+}
+
+/// It never runs with a default instead, however often its profile changes.
+#[test]
+fn a_role_that_cannot_be_read_is_refused_after_a_clear_too() {
+    let (folder, _child) = with_child();
+    let mut given = profiles();
+    given["small"]["worker"] = json!({"thinking": "enormous"});
+    has_profiles(&folder, "small", given);
+    let mut pi = folder.start_with(&["--wait-ms", LONG]);
+    apply(&mut pi, "roles");
+    assert_eq!(clear(&mut pi)["binding"]["profile"], "small");
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    let (said, failed) = mcp.run("run_agent", json!({"role": "worker", "task": "x"}));
+    assert!(failed && said.contains("can't be read"), "{said}");
+}
+
+/// Where nothing says what it began with, the one that counts in the folder
+/// now does. What a repository declares never does in a folder nobody trusts,
+/// though Gentle Shell began with it.
+#[test]
+fn clearing_without_knowing_what_it_began_with_takes_the_one_that_counts_now() {
+    let (folder, _child) = with_child();
+    has_profiles(&folder, "small", profiles());
+    let mut unknown = bind("roles");
+    unknown["data"].as_object_mut().unwrap().remove("startup");
+    let mut odd = bind("roles");
+    odd["data"]["origin"] = json!("someone");
+    let mut declared = bind("roles");
+    declared["data"]["startup"] =
+        json!({"origin": "repo", "name": "big", "modelProfiles": profiles()["big"]});
+    let small = json!({"kind": "inherited", "profile": "small", "origin": "global"});
+    for entry in [unknown, odd, declared.clone()] {
+        let file = conversation(&folder, &[entry]);
+        let session = ["--session", file.to_str().unwrap()];
+        let mut pi = folder.start_with(&session);
+        let done = json!({"status": "cleared", "changed": true, "binding": small});
+        assert_eq!(clear(&mut pi), done);
+        assert_eq!(records(&file).pop().unwrap(), json!({"kind": "clear"}));
+        assert_eq!(clear(&mut pi)["status"], "unchanged");
+        pi.finish();
+        let mut pi = folder.start_with(&session);
+        assert_eq!(binding(&mut pi), small);
+    }
+    let trusted = json!({folder.work.to_str().unwrap(): true});
+    folder.gentle_shell("trust.json", &trusted.to_string());
+    let file = conversation(&folder, &[declared]);
+    let mut pi = folder.start_with(&["--session", file.to_str().unwrap()]);
+    let repo = json!({"kind": "inherited", "profile": "big", "origin": "repo"});
+    assert_eq!(clear(&mut pi)["binding"], repo);
+}
+
 /// A model that isn't offered leaves the one there is, and says why.
 #[test]
 fn a_model_that_is_refused_leaves_the_one_there_is() {
@@ -359,26 +506,6 @@ fn a_model_that_is_refused_leaves_the_one_there_is() {
 /// Gentle Shell chose it, and another agent goes on.
 #[test]
 fn the_profile_of_gentle_shell_goes_on_in_the_others() {
-    let bind = |name: &str| {
-        json!({"type": "custom", "customType": RECORD, "data": {"kind": "bind",
-            "origin": "user", "name": name, "modelProfiles": profiles()[name],
-            "startup": "none"}})
-    };
-    let conversation = |folder: &Folder, entries: &[Value]| {
-        let mut text = json!({"type": "session", "version": 3, "id": "s-9",
-            "timestamp": "2026-01-01T00:00:00.000Z", "cwd": "/w"})
-        .to_string();
-        for (at, entry) in entries.iter().enumerate() {
-            let mut entry = entry.clone();
-            entry["id"] = json!(format!("e{at}"));
-            let before = at.checked_sub(1).map(|at| format!("e{at}"));
-            entry["parentId"] = json!(before);
-            text += &format!("\n{entry}");
-        }
-        let file = folder.dir.join("conversation.jsonl");
-        std::fs::write(&file, text + "\n").unwrap();
-        file
-    };
     let (folder, child) = with_child();
     let own = json!({"type": "model_change", "provider": "claude-code",
         "modelId": "claude-big-9"});

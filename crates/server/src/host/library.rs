@@ -18,7 +18,11 @@ const METHODS: [&str; 4] = [
     "save_profile",
 ];
 
-/// The config stores a screen of profiles shows.
+/// The config stores a screen of profiles writes: the user's profiles with
+/// their fallbacks, and which one the clone and the repository use.
+const WRITTEN: [&str; 3] = ["profiles", "profile_fallbacks", "pins"];
+
+/// The ones it shows.
 const SHOWN: [&str; 6] = [
     "profiles",
     "profile_fallbacks",
@@ -124,7 +128,8 @@ impl Server {
             request: asked["requestId"].clone(),
             command: wire::desktop_command(payload, attachment)?,
         };
-        if asked["method"] == "set_config" && asked["params"]["store"] != "profiles" {
+        let is_written = || WRITTEN.iter().any(|it| asked["params"]["store"] == **it);
+        if asked["method"] == "set_config" && !is_written() {
             self.refuse_store(&ask);
             return Ok(true);
         }
@@ -236,10 +241,10 @@ impl Server {
         Ok(true)
     }
 
-    /// Refuse `ask`, which saves a store that isn't the profiles, as Gentle
+    /// Refuse `ask`, which saves a store that isn't in [`WRITTEN`], as Gentle
     /// Shell refuses one that is only read.
     fn refuse_store(&self, ask: &Ask) {
-        let why = "A session on Claude or Antigravity saves only the profiles, no other setting";
+        let why = "A session on Claude or Antigravity saves only what its Profiles screen does";
         let said = json!({"schema": pi_rpc::desktop_rpc::SCHEMA, "kind": "response",
             "requestId": ask.request, "ok": false,
             "error": {"code": "read_only", "message": why}});

@@ -421,7 +421,7 @@ Profiles on a tab of another machine shows and changes that machine's profiles o
 
 When that machine's Gentle Shell can't serve its configuration (no Desktop extension, a gentle-pi without `get_config`, the channel failed, or the session's connection is down), the screen says so, naming the machine, and shows nothing else. An older Gentle Shell there without `apply_profile` can't Make default from here either: run `/gentle:profiles` in a terminal on that machine.
 
-In a session there on Claude or Antigravity the screen works the same, but only the profiles are saved: Use in this repo, Publish and the fallbacks of a profile that is renamed or deleted need a session on Gentle Shell, and the screen says so.
+In a session there on Claude or Antigravity the screen works the same, through a Gentle Shell that machine's server starts for it ([`integrations.md`](integrations.md), "The user's profiles, read and saved in one of theirs"). A change made elsewhere meanwhile shows when the screen is opened again. The screen opens from the palette and from Configuration as always; typing `/gentle:profiles` there says that it doesn't work with that agent.
 
 The phone does the same: its Profiles sheet asks the session's own machine (`POST /api/desktop` goes through `hub.rs` to that machine's server and agent), and always names it, also when it can't show them.
 

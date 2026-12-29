@@ -97,8 +97,14 @@ impl Profile {
             // What it began with, which Gentle Shell can go back to.
             let began = match before["origin"].as_str() {
                 Some(CHOSEN) | None => before["startup"].clone(),
-                Some(origin) => json!({"origin": origin, "name": before["name"],
-                    "modelProfiles": before["modelProfiles"]}),
+                Some(origin) => {
+                    let mut began = json!({"origin": origin, "name": before["name"],
+                        "modelProfiles": before["modelProfiles"]});
+                    if !before["unread"].is_null() {
+                        began["unread"] = before["unread"].clone();
+                    }
+                    began
+                }
             };
             if !began.is_null() {
                 record["startup"] = began;
@@ -156,6 +162,33 @@ pub(super) fn recorded(record: &(String, Value)) -> Result<Option<Profile>, Stri
         _ => None,
     }
     .ok_or_else(|| "what the conversation says of this session's profile can't be read".to_string())
+}
+
+/// Whether the session of `record`, the last of its conversation, is on another
+/// profile than the one it began with. One that can't be read may be.
+pub(super) fn is_chosen(record: &(String, Value)) -> bool {
+    match recorded(record) {
+        Ok(own) => own.is_some_and(|own| own.origin == Some(CHOSEN)),
+        Err(_) => true,
+    }
+}
+
+/// The profile that the session of `record` began with, before the user chose
+/// another; None when that isn't known. What the repository declared is only
+/// where the folder is `trusted`: Gentle Shell takes it without that.
+pub(super) fn began(record: &(String, Value), trusted: bool) -> Option<Profile> {
+    recorded(record).ok()??;
+    let mut startup = record.1["startup"].clone();
+    if startup == "none" {
+        return Some(Profile::none());
+    }
+    if startup["origin"] == CHOSEN || startup["origin"] == "repo" && !trusted {
+        return None;
+    }
+    startup
+        .as_object_mut()?
+        .insert("kind".into(), json!("bind"));
+    recorded(&(RECORD.into(), startup)).ok()?
 }
 
 /// The model that begins a new session in `cwd`, by its profile: its provider

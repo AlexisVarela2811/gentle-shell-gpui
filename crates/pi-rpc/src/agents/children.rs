@@ -170,7 +170,7 @@ impl Child {
 
 pub(super) struct Children {
     options: Options,
-    cwd: PathBuf,
+    pub cwd: PathBuf,
     /// The folder of the session's conversations; ours go beside it, where
     /// they aren't listed as the user's, with the same answers on trust.
     sessions: PathBuf,

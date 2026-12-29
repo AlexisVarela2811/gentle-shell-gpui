@@ -1781,6 +1781,11 @@ mod tests {
         );
         for (method, params) in [
             ("set_config", json!({})),
+            ("set_config", json!({"store": "pins", "data": {}})),
+            (
+                "set_config",
+                json!({"store": "profile_fallbacks", "data": {}}),
+            ),
             ("set_telemetry", json!({})),
             ("reload_credentials", json!({})),
             ("switch_session", json!({})),

@@ -112,6 +112,21 @@ fn a_session_of_another_agent_reads_and_saves_the_profiles() {
                 store("profiles"),
             ),
             (
+                "set_config",
+                json!({"store": "profile_fallbacks", "data": {}}),
+                store("profile_fallbacks"),
+            ),
+            (
+                "set_config",
+                json!({"store": "pins", "data": {"source": "local", "profile": "work"}}),
+                store("pins"),
+            ),
+            (
+                "set_config",
+                json!({"store": "pins", "data": {"source": "repo", "profile": null}}),
+                store("pins"),
+            ),
+            (
                 "list_agent_definitions",
                 json!({}),
                 json!({"ok": true, "data": {"agents": [{"name": "worker"}]}}),
@@ -171,6 +186,18 @@ fn a_profile_is_made_the_default_and_the_session_stays_as_it_is() {
     assert_eq!(said["data"]["status"], "applied", "{said}");
     assert_eq!(said["data"]["notes"][0]["text"], format!("bound.{note}"));
     assert_eq!(engines.asked_last("apply_profile"), "gentle-shell");
+    // What Gentle Shell asks before it goes to who asked, and its answer back.
+    let asks = json!({"ok": true, "data": {"profile": "work", "mode": "default",
+        "status": "confirmation_required", "title": "Sure?", "message": "It writes.",
+        "confirmation": "9b07"}});
+    engines.file("applies", &in_a_line(&asks));
+    let said = engines.says(
+        "apply_profile",
+        json!({"profile": "work", "mode": "default", "confirmation": "0000"}),
+    );
+    assert_eq!(said["data"], asks["data"]);
+    let heard = engines.heard("apply_profile");
+    assert!(heard.last().unwrap().contains("0000"), "{heard:?}");
     engines.runs_on(json!("claude"));
     assert_eq!(engines.started().len(), 2);
     let kept = json!({"ok": true, "data": {"kind": "inherited", "profile": "before"}});
@@ -191,6 +218,21 @@ fn a_profile_is_made_the_default_and_the_session_stays_as_it_is() {
     }
 }
 
+/// The conversation has it, so its agent clears it: only the roles change.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn clearing_the_profile_of_a_session_is_its_agents() {
+    let engines = on("claude", "lib-clear", &[]);
+    let done = json!({"ok": true, "data": {"status": "cleared", "changed": true,
+        "binding": {"kind": "inherited", "profile": "shell", "origin": "global"}}});
+    engines.file("says-claude-clear_profile_binding", &in_a_line(&done));
+    let said = engines.says("clear_profile_binding", json!({}));
+    assert_eq!(said["data"], done["data"]);
+    assert_eq!(engines.asked_last("clear_profile_binding"), "claude");
+    engines.runs_on(json!("claude"));
+    assert_eq!(engines.started().len(), 1);
+}
+
 #[test]
 #[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
 fn no_other_setting_is_read_nor_saved() {
@@ -202,13 +244,13 @@ fn no_other_setting_is_read_nor_saved() {
     let said = engines.says("get_config", json!({"store": "persona"}));
     assert_eq!(said["error"]["code"], "unsupported_method");
     assert_eq!(engines.asked_last("get_config"), "claude");
-    for store in ["pins", "persona"] {
+    for store in ["models", "persona"] {
         let said = engines.says("set_config", json!({"store": store, "data": {}}));
         assert_eq!(said["ok"], false);
         assert_eq!(
             said["error"],
             json!({"code": "read_only", "message":
-                "A session on Claude or Antigravity saves only the profiles, no other setting"})
+                "A session on Claude or Antigravity saves only what its Profiles screen does"})
         );
     }
     assert_eq!(engines.heard("set_config"), [] as [&str; 0]);

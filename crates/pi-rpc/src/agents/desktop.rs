@@ -5,12 +5,12 @@ use serde_json::{Value, json};
 
 use super::host::Gentle;
 use super::pi::Pi;
-use super::profile::{self, CHOSEN, Profile};
+use super::profile::{self, CHOSEN, Profile, RECORD};
 use super::sessions::{self, Query};
 use super::{Agent, Link, Reply};
 use crate::desktop_rpc::{PermissionMode, SCHEMA, SessionsScope};
 
-const METHODS: [&str; 10] = [
+const METHODS: [&str; 11] = [
     "capabilities",
     "get_snapshot",
     "get_permission_mode",
@@ -20,6 +20,7 @@ const METHODS: [&str; 10] = [
     "list_sessions",
     "switch_session",
     "get_profile_binding",
+    "clear_profile_binding",
     "apply_profile",
 ];
 const EVENTS: [&str; 6] = [
@@ -32,6 +33,7 @@ const EVENTS: [&str; 6] = [
 ];
 
 const UNAVAILABLE: &str = "profiles_unavailable";
+const NO_PROFILE: &str = "The session profile is not available in this session";
 /// The longest name of a profile Gentle Shell takes here.
 const MAX_NAME: usize = 128;
 /// What Gentle Shell says of a model it doesn't have. Whoever runs the session
@@ -85,8 +87,7 @@ pub(super) fn apply(
         children, server, ..
     }) = gentle
     else {
-        let error = "The session profile is not available in this session";
-        return pi.reply(refuse(UNAVAILABLE), Err(error.into()));
+        return pi.reply(refuse(UNAVAILABLE), Err(NO_PROFILE.into()));
     };
     let profile = match profile::named(name, &children.places().config) {
         Ok(Some(profile)) => profile,
@@ -127,6 +128,62 @@ pub(super) fn apply(
         pi.save("thinking_level_change", change);
     }
     pi.profile_applied(request, name, &format!("\n{label} {NOT_OURS}"));
+}
+
+/// The session goes back to the profile it began with, or, when nothing says
+/// which, to the one that counts in its folder now. As in Gentle Shell, only
+/// who runs each role changes: the session's model and effort stay.
+fn clear(gentle: &mut Gentle, pi: &mut Pi) -> Result<Value, String> {
+    let children = &mut gentle.children;
+    let now = match &children.profile {
+        Some(Ok(profile)) => Some(binding(profile)),
+        _ => None,
+    };
+    let chosen = pi.log.profile.clone().filter(profile::is_chosen);
+    let Some(record) = chosen else {
+        let now = now.ok_or(NO_PROFILE)?;
+        return Ok(json!({"status": "unchanged", "changed": false, "binding": now}));
+    };
+    let places = children.places();
+    let trusted = places.project.is_some();
+    let before = (
+        pi.log.chosen_model.clone(),
+        pi.log.chosen_effort.clone(),
+        pi.model_info()["id"].take(),
+        pi.thinking_level().to_string(),
+    );
+    let profile = match profile::began(&record, trusted) {
+        Some(profile) => {
+            pi.profile_is(&profile);
+            profile
+        }
+        None => {
+            let active = profile::active(&children.cwd, &places.config, trusted)?;
+            let clear = json!({"customType": RECORD, "data": {"kind": "clear"}});
+            pi.save("custom", clear);
+            active.unwrap_or_else(Profile::none)
+        }
+    };
+    // The conversation says the profile's model now: it keeps these.
+    let (model, effort, id, level) = before;
+    if pi.log.chosen_model != model {
+        let change = json!({"provider": pi.provider, "modelId": id});
+        pi.save("model_change", change);
+    }
+    if pi.log.chosen_effort != effort {
+        let change = json!({"provider": pi.provider, "thinkingLevel": level});
+        pi.save("thinking_level_change", change);
+    }
+    let after = binding(&profile);
+    children.profile = Some(Ok(profile));
+    gentle.server.tools_changed();
+    let changed = now.as_ref() != Some(&after);
+    if changed {
+        let mut said = after.clone();
+        said["source"] = json!("desktop");
+        pi.desktop_event("profile_binding_changed", said);
+    }
+    Ok(json!({"status": "cleared", "changed": changed, "binding": after}))
 }
 
 fn not_applied(name: &str, mode: &str, why: &str) -> Value {
@@ -208,12 +265,19 @@ pub(super) fn request(
                     invalid("Invalid profile binding parameters")
                 }
                 Some(Ok(profile)) => (reply(""), Ok(binding(profile))),
-                _ => {
-                    let error = "The session profile is not available in this session";
-                    (reply(UNAVAILABLE), Err(error.into()))
-                }
+                _ => (reply(UNAVAILABLE), Err(NO_PROFILE.into())),
             }
         }
+        Some("clear_profile_binding") => match gentle {
+            _ if params.as_object().is_some_and(|given| !given.is_empty()) => {
+                invalid("Invalid profile binding parameters")
+            }
+            Some(gentle) => match clear(gentle, pi) {
+                Ok(data) => (reply(""), Ok(data)),
+                Err(why) => (reply(UNAVAILABLE), Err(why)),
+            },
+            None => (reply(UNAVAILABLE), Err(NO_PROFILE.into())),
+        },
         Some("apply_profile") => {
             let known = ["profile", "mode", "confirmation"];
             let given = params.as_object().into_iter().flatten();
