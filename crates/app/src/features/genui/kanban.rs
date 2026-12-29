@@ -741,7 +741,7 @@ impl PanelView {
                                             "genui-column-starts-{}",
                                             column.id
                                         )))
-                                        .text_color(ui::accent())
+                                        .text_color(ui::accent_icon())
                                         .child(Icon::new(IconName::Bot).xsmall())
                                         .tooltip(move |window, cx| {
                                             gpui_kit::component::tooltip::Tooltip::new(tip.clone())

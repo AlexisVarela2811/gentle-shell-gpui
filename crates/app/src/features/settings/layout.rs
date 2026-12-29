@@ -154,7 +154,7 @@ fn section_head(icon: IconName, title: SharedString, description: Option<SharedS
                         .justify_center()
                         .rounded_lg()
                         .bg(ui::accent().opacity(0.12))
-                        .child(Icon::new(icon).small().text_color(ui::accent())),
+                        .child(Icon::new(icon).small().text_color(ui::accent_icon_tinted())),
                 )
                 .child(
                     v_flex()

@@ -983,7 +983,7 @@ impl HtmlView {
             .justify_center()
             .gap_3()
             .p_4()
-            .child(Icon::new(IconName::ExternalLink).text_color(ui::accent()))
+            .child(Icon::new(IconName::ExternalLink).text_color(ui::accent_icon()))
             .child(
                 div()
                     .text_size(rems(13. / 16.))

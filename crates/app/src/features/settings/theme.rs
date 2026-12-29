@@ -1767,7 +1767,11 @@ fn theme_card(
                         .child(theme.name.clone()),
                 )
                 .when(selected, |d| {
-                    d.child(Icon::new(IconName::Check).xsmall().text_color(ui::accent()))
+                    d.child(
+                        Icon::new(IconName::Check)
+                            .xsmall()
+                            .text_color(ui::accent_icon_tinted()),
+                    )
                 })
                 .when(shareable, |d| d.child(share_button(index, cx))),
         )

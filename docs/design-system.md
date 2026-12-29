@@ -77,6 +77,9 @@ All are argument-less functions in `crate::shared::ui` that return `Hsla`.
 | `muted()` | `muted` | Secondary text, subtitles, header icons, card bodies, loading states. |
 | `faint()` | `faint` | Metadata, hints, icons inside fields, `section_label`, "N more" counters. |
 | `accent()` | `accent` | Interactive things: links, focus, selection, the current session, running jobs. |
+| `accent_icon()` | `accent` | The accent on an icon or a spinner, never on text: it only has to reach 3:1, so a deep accent keeps its own color. |
+| `accent_icon_tinted()` | `accent` | The same icon over a wash of the accent, up to `ACCENT_WASH` (16 %): a selected button or row, an icon's tile. |
+| `accent_icon_card()` | `accent` | The same icon on a diagram card (`genui/look.rs`), over its tone's wash. |
 | `petal()` | `accent` (the same color) | The brand: live dot, `✿`, focused panel, glows, effects. |
 | `petal_active()` | `accent_active` | Stronger variant of `petal`. |
 | `champagne()` | `heading` | Tool card titles, highlighted code. |
@@ -111,12 +114,13 @@ Every theme — built-in, installed, the user's own — reads at **WCAG AA** on 
 | Role | Target | Why |
 | --- | --- | --- |
 | `fg`, `muted`, `accent` (links) | 4.5:1 (`AA_TEXT`) | Body text. |
+| `accent_icon`, `accent_icon_tinted`, `accent_icon_card` (icons and spinners in the accent) | 3:1 (`AA_UI`) | Graphics, not text (WCAG 1.4.11). |
 | `faint` (hints, timestamps, placeholders), `info`, `success`, `warning`, `danger` (status icons, dots, counts) | 3:1 (`AA_UI`) | De-emphasized text and status marks that sit next to a label or icon. |
 | `input` (input borders, `c.input`), focus (`ring` = `accent`) | 3:1 | The boundary of a control. |
 | `on_accent` on `accent` | 4.5:1 | Labels of accent buttons. |
 | `border`, `border_strong`, `selection`, dividers, scrollbars | — | Decorative: separation comes from space and surface changes. |
 
-**Ink**: in `Palette::new`, each color above is nudged toward white or black, whichever gets there with less, by the least amount, until it meets its target on every backing text sits on (`popover`, `screen`, and `panel`, `surface`, `surface_hover`, `raised`, `well` at `INK_COVERAGE = 0.92` over a pure black and a pure white backdrop). Colors that already read are untouched, so most themes keep their own `fg`; dim `muted`/`faint` picks are what usually move. 0.92 is a balance: lower recolors more (at 0.85 Solarized's blue and Gruvbox's orange turned pale), 1 only fixes colors that fail on the theme's own background.
+**Ink**: in `Palette::new`, each color above is nudged toward white or black, whichever gets there with less, by the least amount, until it meets its target on every backing text sits on (`popover`, `screen`, and `panel`, `surface`, `surface_hover`, `raised`, `well` at `INK_COVERAGE = 0.92` over a pure black and a pure white backdrop). `accent_icon_tinted` and `accent_icon_card` are also held over their washes on those backings. Colors that already read are untouched, so most themes keep their own `fg`; dim `muted`/`faint` picks are what usually move. 0.92 is a balance: lower recolors more (at 0.85 Solarized's blue and Gruvbox's orange turned pale), 1 only fixes colors that fail on the theme's own background.
 
 The panes' alpha is not raised to hold AA over any desktop: the glass is the window's look, and holding every pane readable over a pure black *and* a pure white desktop behind a blurred window halved how much of the desktop showed through at the default (that floor was on `main` after 0.1.28 and never shipped). The guarantee over any backdrop holds with Opacity at 100 %; the chrome (title bar, gaps) follows Transparency, so the title bar's own text is outside it. `ui::tests::every_builtin_theme_meets_aa_with_opaque_text_areas` checks every built-in theme there, at both ends of Transparency and the default.
 

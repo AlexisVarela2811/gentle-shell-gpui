@@ -132,11 +132,12 @@ fn expanded_agent_status(
         gentle_core::tab_attention::TabStatus::Running if reduce_motion => slot.child(
             Icon::new(IconName::Loader)
                 .xsmall()
-                .text_color(ui::accent()),
+                .text_color(ui::accent_icon()),
         ),
-        gentle_core::tab_attention::TabStatus::Running => {
-            slot.child(ui::spinner(gpui_kit::component::Size::XSmall, ui::accent()))
-        }
+        gentle_core::tab_attention::TabStatus::Running => slot.child(ui::spinner(
+            gpui_kit::component::Size::XSmall,
+            ui::accent_icon(),
+        )),
     })
 }
 
@@ -794,7 +795,12 @@ impl Workspace {
 
     /// A tab's kind icon in its state's tone.
     pub(super) fn tab_icon(tab: &TabEntry) -> Icon {
-        Icon::new(tab.kind.icon()).small().text_color(tab.tone())
+        let color = if tab.running && !tab.needs_you {
+            ui::accent_icon()
+        } else {
+            tab.tone()
+        };
+        Icon::new(tab.kind.icon()).small().text_color(color)
     }
 
     /// A New workspace button: the workspace switcher, like Search

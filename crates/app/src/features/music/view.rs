@@ -71,7 +71,7 @@ impl Music {
                     .justify_center()
                     .rounded(rems(ui::ISLAND_ROW / 16.))
                     .bg(ui::petal().opacity(0.14))
-                    .text_color(ui::petal())
+                    .text_color(ui::accent_icon_tinted())
                     .child(Icon::new(IconName::Music).small()),
             )
             .child(
@@ -276,7 +276,7 @@ impl Music {
                     .gap_2()
                     .text_xs()
                     .text_color(ui::muted())
-                    .child(Spinner::new().xsmall().color(ui::accent()))
+                    .child(Spinner::new().xsmall().color(ui::accent_icon()))
                     .child(match job {
                         Job::Starting => language::text(cx, "music.job.starting"),
                         Job::Composing(mood) => format!(
