@@ -361,7 +361,7 @@ fn a_mode_asked_right_before_another_conversation_is_answered() {
     let answers = [with_claude(), with_agy()].map(|folder| {
         let mut pi = folder.start();
         pi.get(json!({"type": "get_available_models"}));
-        // Neither stand-in answers this by itself.
+        // Claude's stand-in never answers it, and Antigravity's too late.
         let request = json!({"schema": "gentle-shell.desktop-rpc/v1", "requestId": "mode",
             "method": "set_permission_mode", "params": {"mode": "auto"}});
         let message = format!("/gentle:desktop {request}");

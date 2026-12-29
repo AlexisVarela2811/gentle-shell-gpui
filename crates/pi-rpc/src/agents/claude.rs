@@ -827,6 +827,9 @@ impl Agent for Claude {
     }
 
     fn left(&mut self, pi: &mut Pi) {
+        if let Some(reply) = self.compact.take() {
+            pi.reply(reply, Err("Another conversation was opened".into()));
+        }
         for (_, asked) in self.asked.drain() {
             if let Asked::Model(reply)
             | Asked::Effort { reply, .. }

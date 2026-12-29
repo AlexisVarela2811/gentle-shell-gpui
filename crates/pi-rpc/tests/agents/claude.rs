@@ -1404,6 +1404,38 @@ fn the_queue_can_be_taken_back() {
     assert_eq!(taken, json!({"steering": [], "followUp": []}));
 }
 
+/// Whoever asked waits: the server changes nothing in the session until then.
+#[test]
+fn what_waits_for_claude_is_answered_when_another_conversation_opens() {
+    let folder = with_claude();
+    let mut steps = answers("Hi");
+    // Claude says nothing to the compaction.
+    steps.push(want_user("c"));
+    folder.script(1, &steps);
+    // Nor to what takes a message back.
+    folder.script(2, &[want_user("p"), replay("p")]);
+    let mut pi = folder.start();
+    pi.prompt("hi");
+    pi.settled();
+    let answer_to = |pi: &mut Translator, id: &str| {
+        pi.send(json!({"type": "new_session", "id": "new"}));
+        pi.until(json!({"type": "response", "id": id}))
+    };
+    pi.send(json!({"type": "compact", "id": "c"}));
+    let answer = answer_to(&mut pi, "c");
+    assert_eq!(answer["error"], "Another conversation was opened");
+    pi.until(json!({"type": "response", "id": "new"}));
+    assert_eq!(pi.get(json!({"type": "get_state"}))["isCompacting"], false);
+
+    pi.prompt("go");
+    pi.until(json!({"type": "agent_start"}));
+    pi.get(json!({"type": "steer", "message": "more"}));
+    pi.send(json!({"type": "clear_queue", "id": "q"}));
+    let answer = answer_to(&mut pi, "q");
+    let nothing = json!({"steering": [], "followUp": []});
+    assert_eq!(answer["data"], nothing, "it may have it already");
+}
+
 #[test]
 fn it_compacts() {
     let folder = with_claude();

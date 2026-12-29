@@ -914,6 +914,11 @@ impl Pi {
         }
         self.save_ran();
         self.answer_aborts();
+        // It says no more which ones it hadn't taken.
+        if let Some(clearing) = &mut self.clearing {
+            clearing.waiting.clear();
+        }
+        self.cleared();
     }
 
     /// The agent has messages it goes on with by itself.
