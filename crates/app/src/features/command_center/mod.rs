@@ -183,6 +183,8 @@ pub struct CommandCenter {
     all_missed: bool,
     /// The texts of that notice, by whose each one is.
     notice_texts: HashMap<String, NoticeText>,
+    /// Which one it is.
+    notice_read: Option<Seen>,
     /// What the user saw of the last notice of each session, by choosing it,
     /// while the app is open.
     seen_notices: HashMap<SessionKey, Seen>,
@@ -526,6 +528,7 @@ impl CommandCenter {
             all_resources: false,
             all_missed: false,
             notice_texts: HashMap::new(),
+            notice_read: None,
             seen_notices: HashMap::new(),
             all_subagents: false,
             unfolding: None,

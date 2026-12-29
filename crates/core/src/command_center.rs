@@ -1691,7 +1691,7 @@ const INTO: f32 = 44.;
 const AT_ONCE: usize = 4;
 const WAITS: u64 = 2000;
 /// The messages between sessions remembered, to know the ones that both ends
-/// tell.
+/// tell, and the pairs whose last one is, to know what answers it.
 const REMEMBERED: usize = 64;
 
 impl<K: PartialEq> Message<K> {
@@ -1948,6 +1948,8 @@ pub struct Traffic<K> {
     pub between: Vec<Tie<K>>,
     /// The ones that go away.
     pub gone: Vec<Tie<K>>,
+    /// The last one between each two, also of the ones not tied any more.
+    last: Vec<Message<K>>,
     known: Vec<String>,
     /// The messages between two machines that only one end told, by their id,
     /// and whether it was lit.
@@ -1968,6 +1970,7 @@ impl<K> Default for Traffic<K> {
             told: 0,
             between: Vec::new(),
             gone: Vec::new(),
+            last: Vec::new(),
             known: Vec::new(),
             halves: Vec::new(),
             lights: Vec::new(),
@@ -1998,6 +2001,10 @@ impl<K: Clone + PartialEq> Traffic<K> {
         self.before = self.latest.replace(message.clone());
         self.told = now;
         if message.between_sessions() {
+            self.last.retain(|last| !last.along(&message));
+            self.last.push(message.clone());
+            let old = self.last.len().saturating_sub(REMEMBERED);
+            self.last.drain(..old);
             let mut before = self.between.iter();
             let before = before.position(|tie| tie.message.along(&message));
             let before = before.map(|ix| self.between.remove(ix));
@@ -2047,8 +2054,7 @@ impl<K: Clone + PartialEq> Traffic<K> {
     /// What `message` is: between two sessions nothing else says that one
     /// answers the other.
     fn said(&self, message: &Message<K>) -> Said {
-        let mut ties = self.between.iter().map(|tie| &tie.message);
-        let last = ties.find(|last| last.along(message));
+        let last = self.last.iter().find(|last| last.along(message));
         let replies = last.is_some_and(|last| {
             let back = last.from != message.from;
             back == (last.said != Said::Reply)
@@ -2250,6 +2256,7 @@ impl<K: Clone + PartialEq> Traffic<K> {
             return;
         }
         let (_, before, lit) = self.halves.remove(ix);
+        self.last.retain(|last| *last != before);
         if let Some(ix) = self.between.iter().position(|tie| tie.message == before) {
             let tie = self.between.remove(ix);
             self.goes_away(tie, now);
@@ -2259,11 +2266,16 @@ impl<K: Clone + PartialEq> Traffic<K> {
         } else {
             (before.clone(), end)
         };
-        let whole = Message {
+        let mut whole = Message {
             to: to.to,
             names: (from.names.0.clone(), to.names.1),
             ..from.clone()
         };
+        whole.said = self.said(&whole);
+        // A light on its way goes on to where it went.
+        let lights = self.lights.iter_mut().map(|light| &mut light.message);
+        let lights = lights.filter(|said| **said == before);
+        lights.for_each(|light| light.said = whole.said);
         if seen && lit && before.from != whole.from {
             // It is known now who wrote what its note says.
             let notes = self.notes.iter_mut().map(|note| &mut note.message);
@@ -4246,6 +4258,24 @@ mod tests {
         assert_eq!(said(1, 2), Said::Message);
     }
 
+    /// Also of a notice to more than the ones that stay tied.
+    #[test]
+    fn all_who_got_a_notice_reply() {
+        let mut traffic = Traffic::default();
+        for to in 2..=9 {
+            traffic.tell(message(1, to, "all"), None, true, 0);
+        }
+        traffic.step(0, ALL);
+        let read = TRAVEL + STAYS;
+        traffic.step(read, ALL);
+        assert_eq!(traffic.between.len(), PAIRS);
+        for from in 2..=9 {
+            traffic.tell(message(from, 1, "On it"), None, true, read);
+            let said = traffic.latest.as_ref().unwrap().said;
+            assert_eq!(said, Said::Reply, "{from}");
+        }
+    }
+
     /// S8: a notice grows as it is sent, seconds apart. The note of the first
     /// one is over who got it, and with the second goes over who wrote.
     #[test]
@@ -4474,6 +4504,34 @@ mod tests {
         let between = traffic.between.iter();
         let between: Vec<_> = between.map(|tie| tie.message.names.0.as_str()).collect();
         assert_eq!(between, ["7"], "only the exact one");
+    }
+
+    /// Once both ends say who wrote it, all that shows it says it is a reply:
+    /// a light on its way or still waiting, its note and its line.
+    #[test]
+    fn an_answer_of_another_machine_is_a_reply_everywhere() {
+        for leaves in [true, false] {
+            let mut traffic = Traffic::default();
+            traffic.tell(message(1, 7, "question"), None, false, 0);
+            let mut got = message(7, 1, "answer");
+            (got.from, got.names.0) = (Party::Machine("box".into()), "there".into());
+            let mut wrote = message(7, 1, "answer");
+            (wrote.to, wrote.names.1) = (Party::Machine("box".into()), "here".into());
+            traffic.tell_end(got, Some("a".into()), true, 1000);
+            traffic.step(1000, |_| leaves);
+            traffic.tell_end(wrote, Some("a".into()), true, 1010);
+            let shown = || traffic.lights.iter().chain(&traffic.waiting);
+            let lights: Vec<_> = shown().map(|light| light.message.said).collect();
+            assert_eq!(lights, [Said::Reply], "on its way: {leaves}");
+            let mut notes = traffic.over_cards().into_iter();
+            assert!(notes.all(|note| note.message.said == Said::Reply));
+            assert_eq!(traffic.over_cards().len(), usize::from(leaves));
+            assert_eq!(traffic.between[0].message.said, Said::Reply);
+            if leaves {
+                let from = &traffic.lights()[0].message.from;
+                assert_eq!(*from, Party::Machine("box".into()), "it goes on its way");
+            }
+        }
     }
 
     /// S8: the sessions of another machine count once each, whichever end

@@ -257,6 +257,27 @@ fn a_mark_on_the_card_goes_once_seen_and_comes_back(cx: &mut TestAppContext) {
     assert_eq!(home.marked(), unmarked);
 }
 
+/// S5: with a draft for the conversation its tab had, the panel doesn't show
+/// what the new one wrote: its card says it until that one is chosen.
+#[gpui::test]
+fn a_notice_the_panel_does_not_show_is_not_seen(cx: &mut TestAppContext) {
+    let to = [("s2", "Hi", true), ("s3", "Hi", true)];
+    let mut home = Home::with_notice(cx, &[]);
+    home.target("command-center-target-0");
+    home.types("only for one");
+    home.attached_to(ONE, "other", past(&to));
+    home.titled(ONE, "One");
+    home.works(ONE);
+    home.redraw();
+    home.says("another conversation");
+    assert_eq!(home.marked(), "One, working, A, Told 2");
+    home.target("command-center-target-0");
+    home.redraw();
+    home.quiet_about("another conversation");
+    home.says("Told 2 of 2 sessions");
+    assert_eq!(home.marked(), "One, working, A");
+}
+
 /// A session of another machine is known by what that machine calls it, once
 /// its own conversation says so. Until then nobody there is said to have got
 /// nothing.
@@ -304,4 +325,45 @@ fn many_left_out_are_a_few_and_a_count(cx: &mut TestAppContext) {
     home.click("command-center-notice-more-missed");
     home.redraw();
     assert_eq!(rows(&mut home), 7);
+}
+
+/// S4: what is open stays so while the notice grows or is answered, and
+/// another one of the same session comes folded.
+#[gpui::test]
+fn another_notice_comes_folded(cx: &mut TestAppContext) {
+    let long = format!("{}the end", "Another line\n\n".repeat(400));
+    let ids: Vec<_> = (0..7).map(|n| format!("far{n}")).collect();
+    let to = |ids: &[&str]| -> Value {
+        let to: Vec<_> = ids.iter().map(|id| (*id, &long[..], true)).collect();
+        past(&to)
+    };
+    let mut home = Home::with_notice(cx, &[("s2", &long, true), ("s3", &long, true)]);
+    let there = ids.iter().map(|id| listed(id, Activity::Idle, None));
+    let served = serve(Vec::new(), there.collect(), &mut home.cx);
+    for (n, id) in ids.iter().enumerate() {
+        let key = SessionKey::Detached {
+            machine: served.1.fingerprint.clone(),
+            session: id.clone(),
+        };
+        let agent = opened(&key, &home.workspace, &mut home.cx);
+        home.agents.push(agent);
+        home.attached_to(FAR + n, id, json!([]));
+    }
+    home.target("command-center-target-0");
+    home.resized(1500., 6000., 1.);
+    let rows = |home: &mut Home| home.labels("command-center-notice-missed-").len();
+    home.click("command-center-notice-more-missed");
+    home.click("command-center-notice-more-all");
+    home.redraw();
+    home.says("the end");
+    assert_eq!(rows(&mut home), 7);
+    home.attached_to(ONE, "s1", to(&["s2", "s3", "far0"]));
+    home.writes_back("s2", "On it");
+    home.says("the end");
+    assert_eq!(rows(&mut home), 6, "the same one, all of them");
+    home.attached_to(ONE, "s1", to(&["far1", "far2"]));
+    home.redraw();
+    home.redraw();
+    home.quiet_about("the end");
+    assert_eq!(rows(&mut home), 5);
 }

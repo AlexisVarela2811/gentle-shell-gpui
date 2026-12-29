@@ -13,9 +13,9 @@ use gpui_kit::component::text::TextViewState;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
-use super::CommandCenter;
 use super::traffic::session;
 use super::view::{SAID_MOST, choice, cut, reached, section, text};
+use super::{CommandCenter, Place};
 use crate::features::session::{SessionView, prose};
 use crate::features::workspace::SessionKey;
 use crate::shared::button::ActionButton;
@@ -150,9 +150,10 @@ impl CommandCenter {
 
     /// What each card says of its session's last notice, when it went to
     /// several and has something the user didn't see. Choosing the session is
-    /// seeing it.
+    /// seeing it, while the panel shows its conversation.
     pub(super) fn notices_on_cards(&mut self, cx: &App) -> HashMap<SessionKey, String> {
         let chosen = self.recipient().filter(|to| to.subagent.is_none());
+        let chosen = chosen.filter(|to| self.place(&to.talk, cx) == Place::Here);
         let chosen = chosen.map(|to| to.talk.key);
         let mut marks = HashMap::new();
         for entry in &self.sessions {
@@ -179,6 +180,12 @@ impl CommandCenter {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let notice = agent.read(cx).notice()?;
+        // Another one comes folded.
+        let read = self.notice_read.replace(notice.seen());
+        if !read.is_some_and(|read| notice.is_the_one(&read)) {
+            self.all_missed = false;
+            self.notice_texts.clear();
+        }
         let recipients = notice.recipients.iter();
         let who: Vec<_> = recipients
             .map(|one| self.notified(key, agent, one, cx))

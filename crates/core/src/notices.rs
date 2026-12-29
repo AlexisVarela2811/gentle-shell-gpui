@@ -54,8 +54,10 @@ pub enum State {
 pub struct Recipient {
     pub address: String,
     pub to: End,
-    /// All it was sent in that turn.
+    /// All it was sent in that turn; of what failed, only the last one.
     pub text: Arc<str>,
+    /// What of it went.
+    got: Option<Arc<str>>,
     /// All it wrote back since.
     pub answer: Option<Arc<str>>,
     answers: usize,
@@ -92,7 +94,8 @@ pub struct Notice {
 pub struct Seen {
     calls: Vec<String>,
     answers: usize,
-    failed: usize,
+    /// Who it couldn't be sent to.
+    failed: Vec<String>,
 }
 
 impl Notice {
@@ -118,11 +121,19 @@ impl Notice {
     }
 
     pub fn seen(&self) -> Seen {
+        let recipients = self.recipients.iter();
+        let failed = recipients.filter(|one| one.state() == State::Failed);
         Seen {
             calls: self.calls.clone(),
             answers: self.recipients.iter().map(|one| one.answers).sum(),
-            failed: self.count(State::Failed),
+            failed: failed.map(|one| one.address.clone()).collect(),
         }
+    }
+
+    /// Whether `seen` is of this one, which may have grown since. Loading
+    /// older pages may change which call is its first one.
+    pub fn is_the_one(&self, seen: &Seen) -> bool {
+        self.calls.iter().any(|call| seen.calls.contains(call))
     }
 
     /// Whether it has something the user didn't see: all of it, or an answer
@@ -130,30 +141,33 @@ impl Notice {
     pub fn is_news(&self, seen: Option<&Seen>) -> bool {
         let now = self.seen();
         seen.is_none_or(|seen| {
-            // Loading older pages may change which call is its first one.
-            let same = now.calls.iter().any(|call| seen.calls.contains(call));
-            !same || now.answers > seen.answers || now.failed > seen.failed
+            let mut failed = now.failed.iter();
+            let fails = failed.any(|address| !seen.failed.contains(address));
+            !self.is_the_one(seen) || now.answers > seen.answers || fails
         })
     }
 
     fn send(&mut self, sent: &Sent) {
         self.calls.push(sent.call.clone());
+        let went = |text: &Arc<str>| (!sent.failed).then(|| text.clone());
         let mut recipients = self.recipients.iter_mut();
         match recipients.find(|one| one.address == sent.address) {
-            // It never got that one.
-            Some(one) if one.failed => {
-                one.to = sent.to.clone();
-                one.text = sent.text.clone();
-                one.failed = sent.failed;
-            }
             Some(one) => {
-                one.text = after(&one.text, &sent.text);
+                if one.failed {
+                    one.to = sent.to.clone();
+                }
+                one.text = match &one.got {
+                    Some(got) => after(got, &sent.text),
+                    None => sent.text.clone(),
+                };
+                one.got = went(&one.text).or(one.got.take());
                 one.failed = sent.failed;
             }
             None => self.recipients.push(Recipient {
                 address: sent.address.clone(),
                 to: sent.to.clone(),
                 text: sent.text.clone(),
+                got: went(&sent.text),
                 answer: None,
                 answers: 0,
                 failed: sent.failed,
@@ -416,6 +430,26 @@ mod tests {
         assert_eq!(told(&notice), expected);
     }
 
+    /// What it got stays when a later message fails: only the one that didn't
+    /// go is replaced as it is sent again.
+    #[test]
+    fn what_a_recipient_got_outlives_a_failure() {
+        let [first, second] = [sent("1", "a", "First"), failed("2", "a", "Second")];
+        let after = |last: &[Value]| {
+            let notice = notice(&[&first, &second, last]).unwrap();
+            let [(_, text, state, _)] = told(&notice)[..] else {
+                panic!("{notice:?}");
+            };
+            (text.to_owned(), state)
+        };
+        let all = "First\n\nSecond".to_owned();
+        assert_eq!(after(&[]), (all.clone(), State::Failed));
+        assert_eq!(after(&sent("3", "a", "Second")), (all.clone(), State::Sent));
+        let third = "First\n\nThird".to_owned();
+        assert_eq!(after(&sent("3", "a", "Third")), (third, State::Sent));
+        assert_eq!(after(&failed("3", "a", "Second")), (all, State::Failed));
+    }
+
     /// What still goes isn't told yet, nor what asked who to write to.
     #[test]
     fn what_did_not_end_is_not_told() {
@@ -535,5 +569,20 @@ mod tests {
         let answered = notice(&[&first, &heard("a", "Yes")]).unwrap();
         let more = notice(&[&first, &heard("a", "Yes"), &heard("a", "Done")]).unwrap();
         assert!(more.is_news(Some(&answered.seen())));
+    }
+
+    /// S5: a failure is news by who it is of, not by how many there are.
+    #[test]
+    fn another_failure_is_news() {
+        let start = [&failed("1", "a", "Hi")[..], &sent("2", "b", "Hi")];
+        let seen = notice(&start).unwrap().seen();
+        let is_news = |more: &[&[Value]]| {
+            let all = [&start[..], more].concat();
+            notice(&all).unwrap().is_news(Some(&seen))
+        };
+        let retried = sent("3", "a", "Hi");
+        assert!(!is_news(&[&retried]), "it got it after all");
+        assert!(!is_news(&[&failed("3", "a", "Hi")]), "the same one");
+        assert!(is_news(&[&retried, &failed("4", "b", "More")]));
     }
 }

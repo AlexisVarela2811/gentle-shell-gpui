@@ -1204,8 +1204,12 @@ impl CommandCenter {
             Place::Closed => Some("command_center.closed"),
         };
         let agent = self.agent(&key);
+        // Of any link of what it says.
+        let link_menu = agent.as_ref();
+        let link_menu = link_menu.and_then(|agent| agent.read(cx).render_link_menu());
         if let (Some(subagent), Some(agent), None) = (&to.subagent, &agent, gone) {
-            return self.render_subagent(&to, subagent, agent, cx);
+            let panel = self.render_subagent(&to, subagent, agent, cx);
+            return panel.children(link_menu);
         }
         let count = self.for_you.keys().count();
         let number = self.for_you.number(&key).filter(|_| gone.is_none());
@@ -1385,6 +1389,7 @@ impl CommandCenter {
             .children(answers.map(|answers| self.settles(answers, cx)))
             .child(actions)
             .children(state.map(|state| self.settles(state, cx)))
+            .children(link_menu)
     }
 
     /// The chosen session, while its own composer would offer its profile.
@@ -1662,7 +1667,6 @@ impl CommandCenter {
                     .min_w_0()
                     .child(markdown),
             )
-            .children(agent.read(cx).render_link_menu())
             .when(more, |said| {
                 let label = match self.all_said {
                     true => "command_center.said.less",

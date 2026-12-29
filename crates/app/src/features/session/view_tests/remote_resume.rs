@@ -910,6 +910,67 @@ fn paged_history_keeps_the_notice(cx: &mut TestAppContext) {
     assert!(detached > 0, "the newest page was never let go");
 }
 
+/// What only an older page tells is known as it loads, also once the newest
+/// one was let go: in the order of the conversation, and once, also when a
+/// call and its result are in different pages.
+#[gpui::test]
+fn paged_history_finds_what_older_pages_tell(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let pages = five_pages();
+    let answer = move |m: &Value| {
+        let mut replies = pages(m);
+        let page = match m["command"]["type"].as_str() {
+            _ if m["type"] == "attach" => &mut replies[0],
+            Some("get_history_page") => &mut replies[0]["record"]["data"],
+            _ => return replies,
+        };
+        let tool = "orchestrator_send_message";
+        let result = |id: &str| {
+            let about = json!({"recipientSessionId": id, "message": "Hi"});
+            json!({"role": "toolResult", "toolCallId": id, "toolName": tool,
+                "content": [], "details": {"gentleAgents": about}})
+        };
+        let start = page["historyPage"]["start"].as_u64().unwrap();
+        page["messages"] = json!([match start {
+            0 => result("a"),
+            1 => json!({"role": "assistant", "content": [
+                {"type": "text", "text": "https://one.dev"},
+                {"type": "toolCall", "id": "b", "name": tool,
+                    "arguments": {"recipient_session_id": "b", "message": "Hi"}}]}),
+            2 => result("b"),
+            _ => json!({"role": "assistant", "content": [{"type": "text", "text": "Working"}]}),
+        }]);
+        replies
+    };
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    let mut turn = |up: bool, cx: &mut VisualTestContext| {
+        view.update(cx, |v, cx| v.history_scroll(up, !up, cx));
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| v.history_status().is_none())
+        });
+        view.read_with(cx, |v, _| {
+            let told = v.notice().into_iter().flat_map(|notice| notice.recipients);
+            let told = told.map(|one| format!("{}: {}", one.address, one.text));
+            let points = v.points().into_iter().map(|one| one.at);
+            let detached = v.history.is_detached();
+            (
+                told.collect::<Vec<_>>(),
+                points.collect::<Vec<_>>(),
+                detached,
+            )
+        })
+    };
+    let one = || vec!["https://one.dev".to_owned()];
+    let (b, both) = (["b: Hi".to_owned()], ["a: Hi", "b: Hi"].map(str::to_owned));
+    assert_eq!(turn(true, cx), (vec![], vec![], false));
+    assert_eq!(turn(true, cx), (b.to_vec(), vec![], false));
+    assert_eq!(turn(true, cx), (b.to_vec(), one(), true));
+    for up in [true, false, true] {
+        assert_eq!(turn(up, cx), (both.to_vec(), one(), true), "up {up}");
+    }
+}
+
 /// An answer still being written as the newest page is let go, and that ends
 /// with no text, isn't what was last said.
 #[gpui::test]
