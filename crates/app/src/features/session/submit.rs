@@ -41,7 +41,7 @@ fn image_warning(model: &str, refused: &str) -> String {
 
 /// A command as typed, then what the app says about it (`key`, its text
 /// following the command: `/name <what the app says>`).
-fn command_note(name: &str, key: &'static str, cx: &App) -> String {
+pub(super) fn command_note(name: &str, key: &'static str, cx: &App) -> String {
     format!("/{name} {}", language::text(cx, key))
 }
 
@@ -94,8 +94,8 @@ impl SessionView {
             && let Some((name, _)) = builtins::split_command(&typed)
             && self.command_pending(name)
         {
-            let soon = command_note(name, "session.submit.coming_soon", cx);
-            self.note(soon, cx);
+            let note = command_note(name, super::command_note_key(name), cx);
+            self.note(note, cx);
             return;
         }
         // Refuse invalid native commands before clearing or recording the draft.
@@ -484,8 +484,8 @@ impl SessionView {
             return false;
         };
         if self.command_pending(name) {
-            let soon = command_note(name, "session.submit.coming_soon", cx);
-            self.note(soon, cx);
+            let note = command_note(name, super::command_note_key(name), cx);
+            self.note(note, cx);
             return true;
         }
         let Some(command) = self

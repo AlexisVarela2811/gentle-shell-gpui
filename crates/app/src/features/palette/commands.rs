@@ -609,7 +609,8 @@ pub(super) fn card_rows(card: BrowserCard, cx: &App) -> Vec<Row> {
 
 /// The row of a slash command: `None` for commands that do nothing over RPC;
 /// terminal-only Gentle Shell ones open their native screen if available;
-/// unsupported commands stay visible as disabled SOON rows.
+/// unsupported commands stay visible as disabled rows, marked SOON when they
+/// are known upcoming commands and UNAVAILABLE otherwise.
 pub(super) fn command_row(command: SlashCommand, cx: &App) -> Option<Row> {
     let pending = command.is_soon();
     let SlashCommand {
@@ -650,7 +651,14 @@ pub(super) fn command_row(command: SlashCommand, cx: &App) -> Option<Row> {
         // A skill says where it comes from in place of SOON (skills are never
         // pending).
         meta: if pending {
-            language::text(cx, "palette.soon")
+            language::text(
+                cx,
+                if commands::soon(&name) {
+                    "palette.soon"
+                } else {
+                    "palette.unavailable"
+                },
+            )
         } else if let Some(source) = &source {
             session::skill_source_text(source, cx)
         } else {
@@ -813,15 +821,14 @@ mod tests {
             assert_eq!(action("gentle-ui:event", cx), None);
             assert_eq!(action("gentle:guide", cx), None);
             assert_eq!(action("gentle:panel", cx), None);
-            assert_eq!(
-                command_row(command("tree", "Pending", false), cx)
-                    .unwrap()
-                    .meta,
-                "SOON"
-            );
+            let tree = command_row(command("tree", "Pending", false), cx).unwrap();
+            assert_eq!(tree.meta, "SOON");
+            assert!(tree.pending);
             let mut future = command("gentle:future-terminal", "Future", false);
             future.pending = gentle_core::commands::extension_pending(&future.name, Some(false));
-            assert_eq!(command_row(future, cx).unwrap().meta, "SOON");
+            let future = command_row(future, cx).unwrap();
+            assert_eq!(future.meta, "UNAVAILABLE");
+            assert!(future.pending);
             let mut external = command("custom:command", "Third-party command", false);
             external.pending =
                 gentle_core::commands::extension_pending(&external.name, Some(false));

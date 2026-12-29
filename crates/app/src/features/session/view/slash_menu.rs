@@ -83,6 +83,14 @@ impl SessionView {
             "enter" => {
                 let picked = &matches[cursor].name;
                 if matches[cursor].is_soon() {
+                    if !commands::soon(picked) {
+                        let note = session::submit::command_note(
+                            picked,
+                            session::command_note_key(picked),
+                            cx,
+                        );
+                        self.note(note, cx);
+                    }
                     return true;
                 }
                 // Typed in full, completion has nothing left to add: Enter
@@ -112,6 +120,10 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) {
         if self.command_pending(name) {
+            if !commands::soon(name) {
+                let note = session::submit::command_note(name, session::command_note_key(name), cx);
+                self.note(note, cx);
+            }
             return;
         }
         match pick(name) {
@@ -265,15 +277,32 @@ impl SessionView {
                                                 })
                                                 // Pending commands are visible but disabled.
                                                 .when(pending, |row| {
-                                                    row.child(div().flex_shrink_0().child(
-                                                        ui::chip(
-                                                            language::text(
-                                                                cx,
-                                                                "session.slash.soon",
-                                                            ),
-                                                            ui::faint(),
-                                                        ),
-                                                    ))
+                                                    let soon = commands::soon(&name);
+                                                    row.child(
+                                                        div()
+                                                            .debug_selector(move || {
+                                                                format!(
+                                                                    "slash-command-chip-{}-{i}",
+                                                                    if soon {
+                                                                        "soon"
+                                                                    } else {
+                                                                        "unavailable"
+                                                                    }
+                                                                )
+                                                            })
+                                                            .flex_shrink_0()
+                                                            .child(ui::chip(
+                                                                language::text(
+                                                                    cx,
+                                                                    if soon {
+                                                                        "session.slash.soon"
+                                                                    } else {
+                                                                        "session.slash.unavailable"
+                                                                    },
+                                                                ),
+                                                                ui::faint(),
+                                                            )),
+                                                    )
                                                 })
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {

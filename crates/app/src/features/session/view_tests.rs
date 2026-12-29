@@ -1589,21 +1589,50 @@ fn the_session_feed_drives_the_todo_list_and_the_command_menu(cx: &mut TestAppCo
         assert!(matches!(
             view.transcript.items.last(),
             Some(gentle_core::transcript::Item::Notice { text, .. })
-                if text == "/gentle:future-terminal is coming soon to Gentle Desktop."
+                if text == "/gentle:future-terminal is not available on this agent's backend."
         ));
     });
+    type_in_composer(&view, cx, "/tree");
+    assert!(drawn(cx, "slash-command-0"));
+    assert!(drawn(cx, "slash-command-chip-soon-0"));
+    assert!(!drawn(cx, "slash-command-chip-unavailable-0"));
+    press_enter(&view, cx);
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "/tree");
+    assert!(matches!(
+        view.read_with(cx, |view, _| view.transcript.items.last().cloned()),
+        Some(gentle_core::transcript::Item::Notice { text, .. })
+            if text == "/tree is coming soon to Gentle Desktop."
+    ));
     type_in_composer(&view, cx, "/gentle:future-terminal");
     assert!(drawn(cx, "slash-command-0"));
+    assert!(drawn(cx, "slash-command-chip-unavailable-0"));
+    assert!(!drawn(cx, "slash-command-chip-soon-0"));
     cx.simulate_keystrokes("tab");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!(composer_text(&view, cx), "/gentle:future-terminal");
+    assert!(matches!(
+        view.read_with(cx, |view, _| view.transcript.items.last().cloned()),
+        Some(gentle_core::transcript::Item::Notice { text, .. })
+            if text == "/gentle:future-terminal is not available on this agent's backend."
+    ));
     click(cx, "slash-command-0");
     assert_eq!(composer_text(&view, cx), "/gentle:future-terminal");
+    assert!(matches!(
+        view.read_with(cx, |view, _| view.transcript.items.last().cloned()),
+        Some(gentle_core::transcript::Item::Notice { text, .. })
+            if text == "/gentle:future-terminal is not available on this agent's backend."
+    ));
     type_in_composer(&view, cx, "/gentle:future-terminal args");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!(sent_prompts(&view, cx), 0);
+    assert!(matches!(
+        view.read_with(cx, |view, _| view.transcript.items.last().cloned()),
+        Some(gentle_core::transcript::Item::Notice { text, .. })
+            if text == "/gentle:future-terminal is not available on this agent's backend."
+    ));
 
     // An undeclared third-party extension can still be picked from the feed.
     type_in_composer(&view, cx, "/custom:com");

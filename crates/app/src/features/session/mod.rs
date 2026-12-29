@@ -77,6 +77,16 @@ actions!(
 
 pub const CONTEXT: &str = "GentleSession";
 
+/// The note a blocked command leaves: known upcoming commands are coming
+/// soon to Gentle Desktop, the rest are not available on this agent's backend.
+pub(super) fn command_note_key(name: &str) -> &'static str {
+    if gentle_core::commands::soon(name) {
+        "session.submit.coming_soon"
+    } else {
+        "session.tab.not_available"
+    }
+}
+
 /// After an Esc that closed something, how long further Esc presses only
 /// close things and never stop the turn.
 const ESCAPE_SETTLE: std::time::Duration = std::time::Duration::from_millis(600);

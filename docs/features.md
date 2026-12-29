@@ -262,7 +262,7 @@ Each skill row, here and in the composer's `/` list, says where the skill comes 
 
 <br>
 
-`/gentle:customize` opens Configuration, `/history` searches the current tab's prompt history, `/gentle:persona` and `/gentle:status` open the corresponding settings, and bare permission and review-mode commands open their existing chips. Explicit RPC arguments keep their backend semantics. `/gentle:music` opens the existing native player (or its installation settings); explicit controls and mood text use the same gentle-stream client. Commands without a native implementation or RPC support are visible but disabled with a SOON label in both command menus. Internal transport commands and the terminal-only `/gentle:guide` and `/gentle:panel` are hidden. Double-click an agent tab to rename its session.
+`/gentle:customize` opens Configuration, `/history` searches the current tab's prompt history, `/gentle:persona` and `/gentle:status` open the corresponding settings, and bare permission and review-mode commands open their existing chips. Explicit RPC arguments keep their backend semantics. `/gentle:music` opens the existing native player (or its installation settings); explicit controls and mood text use the same gentle-stream client. Commands without a native implementation or RPC support are visible but disabled in both command menus: known upcoming ones wear a SOON label, while the rest are marked UNAVAILABLE and direct submission says they are not available on this agent's backend. Internal transport commands and the terminal-only `/gentle:guide` and `/gentle:panel` are hidden. Double-click an agent tab to rename its session.
 
 </details>
 
