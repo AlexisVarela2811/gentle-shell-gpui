@@ -6,7 +6,8 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use gentle_core::screen::{
-    Mode, Op, Window, error, matches, may_drive, ok, parse_args, parse_keys, pick, picture_size,
+    Mode, Op, Step, Still, Until, Wait, Window, error, matches, may_drive, ok, parse_args,
+    parse_keys, pick, picture_size, run_steps,
 };
 use image::RgbImage;
 use serde_json::{Value, json};
@@ -26,6 +27,8 @@ pub fn run(args: Vec<String>) -> i32 {
     let answer = answer(op).unwrap_or_else(|e| e);
     println!("{answer}");
     match answer["error"]["kind"].as_str() {
+        // A plan that stopped half way.
+        None if answer["ok"]["done"] == false => 1,
         None => 0,
         Some("timeout") => 124,
         Some(_) => 1,
@@ -80,6 +83,7 @@ fn answer(op: Op) -> Result<Value, Value> {
             launched.save();
             Ok(ok(json!({ "quit": pid })))
         }
+        Op::Plan { window, steps } => plan(&launched, window, &steps),
         input => drive(&launched, input),
     }
 }
@@ -116,13 +120,118 @@ fn describe(w: &Window, launched: &Launched) -> Value {
     })
 }
 
-/// Click, type, key or scroll in a window of an app `launch` started: in
-/// the background when the OS can (macOS), else through the front. The
-/// answer's `mode` says which.
+/// One input op, and the window's picture after it when it asks for one.
 fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
     let id = op.input_window().unwrap_or_default();
     let screenshot = op.wants_screenshot();
-    let w = &find(id)?.ok_or_else(not_found)?;
+    let answer = json!({ "done": true, "mode": input(launched, op)? });
+    if !screenshot {
+        return Ok(ok(answer));
+    }
+    std::thread::sleep(SETTLE);
+    Ok(ok(with_picture(answer, id)))
+}
+
+/// `answer` with window `id`'s picture. The input happened: a picture that
+/// fails says so beside `done` rather than as an error the agent would retry
+/// the input for. The window is read again, since the input may have moved
+/// or closed it.
+fn with_picture(mut answer: Value, id: u64) -> Value {
+    let picture = match find(id) {
+        Ok(Some(w)) => native::capture_window(&w)
+            .map_err(|e| error("failed", e))
+            .and_then(|picture| save(picture, Some(&w))),
+        Ok(None) => Err(not_found()),
+        Err(e) => Err(e),
+    };
+    match picture {
+        Ok(picture) => answer["screenshot"] = picture["ok"].clone(),
+        Err(e) => answer["screenshot_error"] = e["error"].clone(),
+    }
+    answer
+}
+
+/// Several inputs and waits in one go, and the picture at the end (or where
+/// it stopped).
+fn plan(launched: &Launched, window: u64, steps: &[Value]) -> Result<Value, Value> {
+    drivable(launched, window)?;
+    let mut seen: Vec<u64> = windows()?.iter().map(|w| w.id).collect();
+    let ran = run_steps(window, steps, |step| match step {
+        Step::Input(op) => {
+            let mode = input(launched, op)?;
+            // Between separate commands the next process's start gives the
+            // app this time.
+            std::thread::sleep(SETTLE);
+            Ok((json!({ "mode": mode }), None))
+        }
+        Step::Wait(wait) => wait_for(launched, &wait, &mut seen),
+    })
+    .map_err(|e| error("bad_op", e))?;
+    let mut answer = json!({
+        "done": ran.failed.is_none(),
+        "steps": ran.done,
+        "window": ran.window,
+    });
+    if let Some(failed) = ran.failed {
+        answer["failed"] = failed;
+    }
+    Ok(ok(with_picture(answer, ran.window)))
+}
+
+/// Wait until what `wait` names happens, or fail at its limit. `seen` are
+/// the windows that don't count as opened.
+fn wait_for(
+    launched: &Launched,
+    wait: &Wait,
+    seen: &mut Vec<u64>,
+) -> Result<(Value, Option<u64>), Value> {
+    let until = Instant::now() + wait.limit();
+    let mut still = Still::default();
+    loop {
+        match wait.until {
+            Until::Stable => {
+                let w = drivable(launched, wait.window)?;
+                let picture = native::capture_window(&w).map_err(|e| error("failed", e))?;
+                if still.see(picture, Instant::now()) {
+                    return Ok((json!({ "stable": wait.window }), None));
+                }
+            }
+            Until::Opened => {
+                let found = windows()?.into_iter().find(|w| {
+                    !seen.contains(&w.id)
+                        && launched.allows(w.pid)
+                        && wait
+                            .title
+                            .as_ref()
+                            .is_none_or(|t| w.title.to_lowercase().contains(&t.to_lowercase()))
+                });
+                if let Some(w) = found {
+                    seen.push(w.id);
+                    return Ok((json!({ "opened": describe(&w, launched) }), Some(w.id)));
+                }
+            }
+            Until::Closed => {
+                if find(wait.window)?.is_none() {
+                    return Ok((json!({ "closed": wait.window }), None));
+                }
+            }
+        }
+        if Instant::now() >= until {
+            let what = match wait.until {
+                Until::Stable => "the window kept changing",
+                Until::Opened => "no such window opened",
+                Until::Closed => "the window is still open",
+            };
+            let limit = wait.limit().as_secs_f64();
+            return Err(error("timeout", format!("{what} after {limit} s")));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Window `id`, if input may reach it.
+fn drivable(launched: &Launched, id: u64) -> Result<Window, Value> {
+    let w = find(id)?.ok_or_else(not_found)?;
     if !launched.allows(w.pid) {
         return Err(error(
             "not_allowed",
@@ -132,6 +241,14 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
             ),
         ));
     }
+    Ok(w)
+}
+
+/// Click, type, key or scroll in a window of an app `launch` started: in
+/// the background when the OS can (macOS), else through the front. Answers
+/// which.
+fn input(launched: &Launched, op: Op) -> Result<Mode, Value> {
+    let w = &drivable(launched, op.input_window().unwrap_or_default())?;
     native::input_ready().map_err(|e| error("permission", e))?;
     let op = match op {
         Op::Click { x, y, .. } => {
@@ -167,24 +284,7 @@ fn drive(launched: &Launched, op: Op) -> Result<Value, Value> {
         foreground(w, op).map_err(|e| error("failed", e))?;
         Mode::Foreground
     };
-    if !screenshot {
-        return Ok(ok(json!({ "done": true, "mode": mode })));
-    }
-    std::thread::sleep(SETTLE);
-    // The input happened: a picture that fails says so beside `done`
-    // rather than as an error the agent would retry the input for. The
-    // window is read again, since the input may have moved or closed it.
-    let picture = match find(id) {
-        Ok(Some(w)) => native::capture_window(&w)
-            .map_err(|e| error("failed", e))
-            .and_then(|picture| save(picture, Some(&w))),
-        Ok(None) => Err(not_found()),
-        Err(e) => Err(e),
-    };
-    Ok(ok(match picture {
-        Ok(answer) => json!({ "done": true, "mode": mode, "screenshot": answer["ok"] }),
-        Err(e) => json!({ "done": true, "mode": mode, "screenshot_error": e["error"] }),
-    }))
+    Ok(mode)
 }
 
 /// The op without bringing the app forward: whether it was done.

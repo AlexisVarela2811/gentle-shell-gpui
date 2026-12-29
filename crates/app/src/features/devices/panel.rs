@@ -755,16 +755,23 @@ impl DevicePanel {
             return div().p_2().child(note.render(cx)).into_any_element();
         }
         match &tab.surface {
-            Some((_, surface)) => div()
-                .flex_1()
-                .min_h_0()
-                .mx(px(floating::GRIP))
-                .mb(px(floating::GRIP))
-                .rounded(px(floating::BODY_RADIUS))
-                .bg(ui::well())
-                .overflow_hidden()
-                .child(surface.clone())
-                .into_any_element(),
+            Some((_, surface)) => {
+                let card = match self.mode() {
+                    Mode::Docked => ui::panel(),
+                    Mode::Floating => ui::popover_bg(),
+                };
+                surface.update(cx, |surface, _| surface.set_card(vec![card]));
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .mx(px(floating::GRIP))
+                    .mb(px(floating::GRIP))
+                    .rounded(px(floating::BODY_RADIUS))
+                    .bg(ui::well())
+                    .overflow_hidden()
+                    .child(surface.clone())
+                    .into_any_element()
+            }
             None if tab.device.state == State::Shutdown && !hub.is_booting(&tab.device) => {
                 let device = tab.device.clone();
                 v_flex()

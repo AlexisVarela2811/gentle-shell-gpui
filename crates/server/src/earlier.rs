@@ -1,7 +1,8 @@
-//! What a conversation said before the messages its agent holds, for a phone
+//! What a conversation said before the messages its agent holds, for a reader
 //! scrolling up: read from the session's own file, a page at a time, without
-//! asking the agent. A page needs only the entry it ends before, so it is the
-//! same for every attachment, and a compaction moves nothing.
+//! asking the agent. A phone's page needs only the entry it ends before, so
+//! it is the same for every attachment, and a compaction moves nothing; a
+//! desktop's go on from [`Before`] in its [`crate::history`].
 
 use std::fs::File;
 
@@ -14,6 +15,38 @@ use crate::history::{BYTES, COUNT};
 
 /// The longest cursor sent, or taken, in bytes.
 pub const CURSOR_LIMIT: usize = 256;
+
+/// Whether a compaction summarized what came before `messages`.
+pub fn compacted(messages: &[Value]) -> bool {
+    messages
+        .iter()
+        .any(|message| message["role"] == "compactionSummary")
+}
+
+/// What was said before the messages an agent holds, in its conversation file.
+pub struct Before {
+    pub file: Earlier<File>,
+    /// The entry they start at.
+    pub at: usize,
+    /// How many messages are before it.
+    pub count: usize,
+}
+
+impl Before {
+    /// What the conversation in `file` said before `held`. `None` when that
+    /// is nothing, or `file` isn't their conversation.
+    pub fn open(file: &str, held: &[Value]) -> std::io::Result<Option<Self>> {
+        let Some(mut file) = Earlier::open(File::open(file)?)? else {
+            return Ok(None);
+        };
+        let start = file.start_of(held).map(str::to_string);
+        let Some(at) = start.and_then(|start| file.position(&start)) else {
+            return Ok(None);
+        };
+        let count = file.count(at);
+        Ok((count > 0).then_some(Self { file, at, count }))
+    }
+}
 
 /// Where to read what came before `shown`, what a snapshot sends of the
 /// conversation in `file`. `None` when nothing did, or it can't be told.

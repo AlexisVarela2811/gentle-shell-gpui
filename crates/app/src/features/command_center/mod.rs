@@ -175,6 +175,7 @@ pub struct CommandCenter {
     all_about: bool,
     /// The panel shows every task of a long list.
     all_tasks: bool,
+    all_resources: bool,
     /// And every subagent; the ones past the first take this height, px at
     /// 100 %, once their list unfolds.
     all_subagents: bool,
@@ -187,7 +188,8 @@ pub struct CommandCenter {
     option_focus: [FocusHandle; KEYS],
     /// The parts of the panel that hold its buttons ([`Part`]).
     part_focus: [FocusHandle; 4],
-    /// The rows of the subagents listed, by their id.
+    /// The rows of the subagents listed, by their id, and of the resources, by
+    /// where they are.
     agent_focus: HashMap<String, FocusHandle>,
     /// What has the keyboard, once it was brought in sight.
     in_sight: Rc<RefCell<Option<FocusHandle>>>,
@@ -503,6 +505,7 @@ impl CommandCenter {
             all_said: false,
             all_about: false,
             all_tasks: false,
+            all_resources: false,
             all_subagents: false,
             unfolding: None,
             rest_tall: Rc::default(),
@@ -1362,6 +1365,7 @@ impl CommandCenter {
         self.all_said = false;
         self.all_about = false;
         self.all_tasks = false;
+        self.all_resources = false;
         self.reveal_chosen(cx);
         self.read_agent(true, cx);
         self.turn(was, cx);

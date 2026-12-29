@@ -5192,10 +5192,15 @@ impl Forwarder {
                         questions,
                     );
                     if let Some(history) = &self.paging {
-                        if history.refresh(refresh, &mut snapshot).is_err() {
+                        let file = snapshot["state"]["sessionFile"]
+                            .as_str()
+                            .map(str::to_string);
+                        match history.refresh(refresh, file.as_deref(), &mut snapshot) {
+                            Ok(true) => self.learn_file(file.as_deref().unwrap_or_default()),
+                            Ok(false) => {}
                             // Keep the bounded fallback usable, but distinguish a storage
                             // failure from a complete, unpaged conversation.
-                            snapshot["historyError"] = json!("paging_unavailable");
+                            Err(_) => snapshot["historyError"] = json!("paging_unavailable"),
                         }
                         self.send(snapshot, true)?;
                     } else {
@@ -5259,7 +5264,7 @@ impl Forwarder {
     fn with_earlier(&self, mut snapshot: Value) -> Value {
         let compacted = snapshot["messages"]
             .as_array()
-            .is_some_and(|messages| messages.iter().any(|m| m["role"] == "compactionSummary"));
+            .is_some_and(|messages| crate::earlier::compacted(messages));
         // Its room is kept, so adding it never leaves out one more message.
         snapshot["historyBefore"] = json!(" ".repeat(crate::earlier::CURSOR_LIMIT));
         let mut snapshot = wire::bounded_session_message(snapshot, true);
@@ -5272,17 +5277,21 @@ impl Forwarder {
             && let (Some(file), Some(messages)) = (file, snapshot["messages"].as_array())
             && let Some(before) = crate::earlier::cursor(file, messages)
         {
-            // The pages are read from the file the server knows. It may not
-            // have heard of this one yet (a `/resume` just now): the agent
-            // says which it has, never this snapshot, already old.
-            if let Some(server) = self.server.upgrade()
-                && !server.knows_file(&self.session, file)
-            {
-                server.remember_file(&self.session);
-            }
+            self.learn_file(file);
             snapshot["historyBefore"] = json!(before);
         }
         snapshot
+    }
+
+    /// Earlier pages, or their images, are read from the file the server
+    /// knows. It may not have heard of `file`, a snapshot's, yet (a `/resume`
+    /// just now): the agent says which it has, never the snapshot, already old.
+    fn learn_file(&self, file: &str) {
+        if let Some(server) = self.server.upgrade()
+            && !server.knows_file(&self.session, file)
+        {
+            server.remember_file(&self.session);
+        }
     }
 
     /// The next record, or why there is none: a tap closed while its agent
@@ -5346,6 +5355,10 @@ impl Forwarder {
                 let Some(request) = self.pending.lock().unwrap().remove(ours) else {
                     return Ok(());
                 };
+                let file = state
+                    .session(&self.session)
+                    .filter(|_| request.history.is_some())
+                    .and_then(|session| session.session_file.clone());
                 if let Some(session) = state.session(&self.session)
                     && let (Some(current), Some(ours)) = (&session.process, self.process.upgrade())
                     && Arc::ptr_eq(current, &ours)
@@ -5364,7 +5377,8 @@ impl Forwarder {
                         self.keep_large_images(messages);
                     }
                     if let Some(paging) = &self.paging
-                        && let Err(error) = paging.refresh(serial, &mut record["data"])
+                        && let Err(error) =
+                            paging.refresh(serial, file.as_deref(), &mut record["data"])
                     {
                         record = json!({"type":"response","command":"get_messages","success":false,"error":error});
                         history = false;

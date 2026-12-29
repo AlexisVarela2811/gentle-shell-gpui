@@ -2056,35 +2056,79 @@ mod tests {
         Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
     }
 
-    /// Toasts draw over the page; its native view would hide them, so it
-    /// hides while one is up and comes back when they are gone.
+    /// A page with the keyboard gives it back to where it was in the app when
+    /// the app is clicked, something covers the page, it hides or it goes;
+    /// covering a page without the keyboard moves nothing.
+    #[cfg(target_os = "macos")]
     #[gpui::test]
-    fn a_toast_hides_the_page_under_it(cx: &mut TestAppContext) {
-        use super::super::view::tests::workspace_window;
-        use gpui_kit::VisualTestContext;
-        use gpui_kit::component::{WindowExt as _, notification::Notification};
+    fn a_page_gives_the_keyboard_back_to_the_app(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, VisualTestContext};
 
-        let (workspace, mut cx) = workspace_window(cx);
-        let page = cx.update(|window, cx| {
-            workspace.update(cx, |ws, cx| {
-                ws.open_web("about:blank#toast".into(), None, true, window, cx);
-                ws.stage_for("about:blank#toast", cx).unwrap().1
+        let (mut cx, panel, _) = idle_page(cx);
+        let surface = panel.read_with(&cx, |panel, _| panel.surface().clone());
+        let app = cx.update(|window, cx| window.focused(cx).expect("the app has the keyboard"));
+        let host = |cx: &mut VisualTestContext| {
+            let page = cx.update(|window, cx| {
+                surface.update(cx, |surface, cx| surface.host_test_page(window, cx))
+            });
+            cx.run_until_parked();
+            page
+        };
+        let click_page = |cx: &mut VisualTestContext, page: &gpui_kit::FocusHandle| {
+            cx.update(|window, cx| window.focus(page, cx));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert!(panel.read(cx).has_keyboard(window, cx), "the page has it")
+            });
+        };
+        let given_back = |cx: &mut VisualTestContext, how: &str| {
+            cx.run_until_parked();
+            cx.update(|window, _| {
+                assert!(
+                    app.is_focused(window),
+                    "{how}: {:?}",
+                    window.context_stack()
+                )
+            });
+        };
+        let cover = |cx: &mut VisualTestContext, covered| {
+            cx.update(|_, cx| {
+                surface.update(cx, |surface, cx| surface.set_covered(covered, cx));
+            })
+        };
+
+        let page = host(&mut cx);
+        cover(&mut cx, true);
+        given_back(&mut cx, "it never left");
+
+        click_page(&mut cx, &page);
+        let title_bar = gpui_kit::point(gpui_kit::px(4.), gpui_kit::px(4.));
+        cx.simulate_mouse_down(title_bar, gpui_kit::MouseButton::Left, Modifiers::none());
+        given_back(&mut cx, "the app was clicked");
+
+        click_page(&mut cx, &page);
+        let inside = panel.read_with(&cx, |panel, _| panel.geometry.page.get().unwrap().center());
+        cx.simulate_mouse_down(inside, gpui_kit::MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(page.is_focused(window), "the page was clicked"));
+
+        click_page(&mut cx, &page);
+        cover(&mut cx, true);
+        given_back(&mut cx, "covered");
+
+        click_page(&mut cx, &page);
+        cx.update(|_, cx| surface.update(cx, |surface, cx| surface.hide(cx)));
+        given_back(&mut cx, "hidden");
+
+        cx.update(|_, cx| surface.update(cx, |surface, cx| surface.show(cx)));
+        cx.run_until_parked();
+        click_page(&mut cx, &page);
+        cx.update(|_, cx| {
+            surface.update(cx, |surface, cx| {
+                surface.set_profile(gentle_core::browser::Profile::Private, cx)
             })
         });
-        let covered = |cx: &mut VisualTestContext| {
-            cx.run_until_parked();
-            page.read_with(cx, |p, cx| p.surface().read(cx).is_covered())
-        };
-        assert!(!covered(&mut cx), "nothing is over the page yet");
-        cx.update(|window, cx| {
-            window.push_notification(Notification::warning("Blocked: T12").autohide(false), cx)
-        });
-        assert!(covered(&mut cx), "the page must not draw over the toast");
-        cx.update(|window, cx| window.clear_notifications(cx));
-        // It still draws while it slides out.
-        cx.executor()
-            .advance_clock(std::time::Duration::from_secs(2));
-        assert!(!covered(&mut cx), "the page comes back with the toast gone");
+        given_back(&mut cx, "started again in another profile");
     }
 
     /// Insertion order is deliberately the opposite of paint order: even a
@@ -2244,6 +2288,98 @@ mod tests {
             placed,
             "an idle page must not keep requesting frames"
         );
+    }
+
+    /// A toast is readable over a page it touches: it floats over it on
+    /// macOS, the page is clipped around it on Linux and hides on Windows.
+    /// The page is whole again when the toast leaves, and then idles.
+    #[gpui::test]
+    fn a_toast_hides_only_the_page_it_touches_and_only_on_windows(cx: &mut TestAppContext) {
+        use gpui_kit::component::{WindowExt as _, button::Button, notification::Notification};
+        use gpui_kit::{InteractiveElement as _, Modifiers, point, px};
+
+        let (mut cx, panel, placements) = idle_page(cx);
+        let under = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            panel.read_with(cx, |p, cx| p.surface().read(cx).under_toasts.clone())
+        };
+        let count = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| window.notifications(cx).len())
+        };
+        let shows = !cfg!(target_os = "windows");
+        let mode = |cx: &mut gpui_kit::VisualTestContext, mode| {
+            cx.update(|_, cx| panel.update(cx, |p, cx| p.set_mode(mode, cx)));
+            cx.run_until_parked();
+        };
+        mode(&mut cx, crate::shared::floating::Mode::Docked);
+        assert!(under(&mut cx).is_empty() && placements.get().1);
+
+        let pressed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let press = pressed.clone();
+        cx.update(|window, cx| {
+            window.push_notification(
+                Notification::warning("Blocked: T12")
+                    .title("Build")
+                    .action(move |_, _, _| {
+                        let press = press.clone();
+                        Button::new("toast-action")
+                            .label("Open")
+                            .debug_selector(|| "toast-action".into())
+                            .on_click(move |_, _, _| press.set(true))
+                    }),
+                cx,
+            )
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        let toasts = under(&mut cx);
+        assert_eq!(toasts.len(), 1, "the docked page is under the toast");
+        assert_eq!(placements.get().1, shows, "hidden only on Windows");
+        assert!(!panel.read_with(&cx, |p, cx| p.surface().read(cx).is_covered()));
+        let card = toasts[0];
+        let action = cx
+            .debug_bounds("toast-action")
+            .expect("the action is drawn");
+        assert!(
+            card.contains(&action.origin) && card.contains(&action.bottom_right()),
+            "the hole holds the action: {card:?} {action:?}"
+        );
+        cx.simulate_click(action.center(), Modifiers::none());
+        assert!(pressed.get(), "the toast keeps its action");
+
+        // The close button sits at the card's top right, inside the hole.
+        let close = point(card.right() - px(22.), card.top() + px(22.));
+        cx.simulate_mouse_move(close, None, Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_click(close, Modifiers::none());
+        // It still draws while it slides out.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        assert!(under(&mut cx).is_empty(), "the page is whole again");
+        assert_eq!(count(&mut cx), 0, "the close button closes the toast");
+        let before = placements.get().0;
+        assert!(placements.get().1);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(
+            placements.get().0,
+            before,
+            "an idle page requests no frames"
+        );
+
+        // A floating card at the bottom right is clear of the toast.
+        mode(&mut cx, crate::shared::floating::Mode::Floating);
+        cx.update(|window, cx| {
+            window.push_notification(Notification::info("Copied").autohide(false), cx)
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        assert!(
+            under(&mut cx).is_empty(),
+            "nothing touches the floating page"
+        );
+        assert!(placements.get().1, "and it stays visible on every system");
     }
 
     #[gpui::test]

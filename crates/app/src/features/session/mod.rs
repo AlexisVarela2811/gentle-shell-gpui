@@ -13,6 +13,7 @@ use pi_rpc::{UiAnswer, UiMethod};
 
 use crate::shared::{language, ui};
 use gentle_core::double_interrupt::{self, Outcome};
+use gentle_core::resources::Resource;
 use gentle_core::skill_source::{SkillScope, SkillSource};
 use gentle_core::transcript::{NoticeLevel, Transcript};
 
@@ -109,6 +110,8 @@ pub enum SessionEvent {
     /// It wrote to one of its helpers or to another session, or got something
     /// from them, now: nothing its history has says it.
     Wrote(gentle_core::command_center::Letter),
+    /// Its agent runs an `ssh` now, to this destination as written there.
+    RanSsh(String),
     /// It is done with the `message` that the Command center gave it
     /// ([`SessionView::send_message`]), or that it started with. `refused` is
     /// why it didn't go, and then it goes back to where it was written;
@@ -221,6 +224,8 @@ pub struct SessionView {
     history: history::History,
     /// The live item [`Self::last_said`] reads.
     said_at: Option<usize>,
+    /// What its live conversation points to, by the item that does.
+    points: Vec<(usize, Resource)>,
     /// Rendered Markdown per (item, block): the state, the byte length of
     /// the shown text already pushed and how many Mermaid diagrams it showed
     /// drawn (a new drawing replaces source, so the text is set again).
@@ -639,6 +644,7 @@ impl SessionView {
             transcript: Transcript::default(),
             history: Default::default(),
             said_at: None,
+            points: Vec::new(),
             markdown: HashMap::new(),
             segment_plans: Default::default(),
             paths,

@@ -62,6 +62,11 @@ pub(super) struct Found {
 }
 
 impl PathLookup {
+    /// Where the `path` argument of a file tool points.
+    pub(in crate::features::session) fn of_tool(&self, path: &str) -> Option<paths::SpanPath> {
+        paths::resolve_tool_path(path, &self.cwd, self.home.as_deref())
+    }
+
     pub(in crate::features::session) fn new(cwd: PathBuf) -> Self {
         Self {
             cwd,
@@ -194,10 +199,7 @@ impl SessionView {
                 {
                     continue;
                 }
-                Some((arg, status)) => {
-                    paths::resolve_tool_path(arg, &self.paths.cwd, self.paths.home.as_deref())
-                        .map(|span| (arg, status, span))
-                }
+                Some((arg, status)) => self.paths.of_tool(arg).map(|span| (arg, status, span)),
                 None => None,
             };
             let Some((arg, status, span)) = span else {

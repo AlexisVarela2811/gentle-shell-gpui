@@ -108,7 +108,6 @@ impl Workspace {
         }
         let float = self.floating_terminal.as_mut().unwrap();
         float.return_to = Some(window.focused(cx).unwrap_or_else(|| self.focus.clone()));
-        crate::features::browser::reclaim_keyboard(window);
         float.view.focus_handle(cx).focus(window, cx);
         cx.notify();
     }

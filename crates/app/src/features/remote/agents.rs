@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gentle_core::intercom::{self as rules, Failure, Half, Link, Side};
-use gentle_core::remote_machines::{Machine as Saved, THIS_MACHINE};
+use gentle_core::remote_machines::{Machine as Saved, SshAddress, THIS_MACHINE};
 use gpui_kit::*;
 use pi_rpc::remote::Connection;
 use pi_rpc::remote::intercom::{self as wire, Ask, LinkState};
@@ -164,6 +164,64 @@ pub(crate) fn own(fingerprint: &str, cx: &App) -> Option<(wire::State, Option<Tr
 pub(crate) fn port(fingerprint: &str, cx: &App) -> Option<u16> {
     let port = found(fingerprint, cx)?.agents.state.as_ref()?.port;
     (port != 0).then_some(port)
+}
+
+impl super::Machine {
+    /// The key of the machine whose agents and this computer's write to each
+    /// other, by what the intercom calls it (`box.app`).
+    pub(crate) fn linked_as(name: &str, cx: &App) -> Option<String> {
+        only(cx, |machine| {
+            let halves = halves(&machine.saved.fingerprint, cx);
+            let on = halves.is_some_and(|(here, there)| rules::link(here, there) == Link::On);
+            let state = machine.agents.state.as_ref();
+            on && state.is_some_and(|state| rules::machine_name(&state.name) == name)
+        })
+    }
+
+    /// The key of the machine an `ssh` to `destination` reaches, by its exact
+    /// names and addresses: the ones it has on the tailnet and, for an agent
+    /// that runs `here`, the one it was added with. This computer's ssh config
+    /// isn't read.
+    pub(crate) fn reached_by_ssh(destination: &str, here: bool, cx: &App) -> Option<String> {
+        let to = SshAddress::parse(destination).ok()?;
+        let (host, at) = (to.host(), to.host().parse::<IpAddr>().ok());
+        // The computer that runs it, whatever goes through there.
+        if host.eq_ignore_ascii_case("localhost") || at.is_some_and(|at| at.is_loopback()) {
+            return None;
+        }
+        let same = |name: &str| !name.is_empty() && name.eq_ignore_ascii_case(host);
+        // Its whole name, or the label that is its own.
+        let named = |name: &str| {
+            let whole = name.parse::<IpAddr>().is_ok();
+            same(name) || !whole && name.split('.').next().is_some_and(same)
+        };
+        only(cx, |machine| {
+            let saved = &machine.saved;
+            let state = machine.agents.state.as_ref();
+            let known = state.is_some_and(|state| {
+                let tailnet = state.tailnet.as_deref().unwrap_or_default();
+                same(&state.name) || same(&format!("{}.{tailnet}", state.name))
+            });
+            let added = match (saved.tailnet(), saved.ssh()) {
+                (Some(tailnet), _) => named(&tailnet.host),
+                (None, Some(ssh)) => here && same(ssh.host()),
+                (None, None) => here && same(&saved.host),
+            };
+            known || added || at.is_some() && at == address(&saved.fingerprint, cx)
+        })
+    }
+}
+
+/// The key of the only machine in the list that `is` it, unless it is this
+/// computer.
+fn only(cx: &App, is: impl Fn(&super::Machine) -> bool) -> Option<String> {
+    let list = &cx.try_global::<Remote>()?.machines.list;
+    let mut found = list.iter().filter(|machine| is(machine));
+    let (machine, None) = (found.next()?, found.next()) else {
+        return None;
+    };
+    let other = !machine.saved.is_this_machine() && !is_here(machine, cx);
+    other.then(|| machine.saved.fingerprint.clone())
 }
 
 /// The machines removed from the list whose access here isn't taken back
