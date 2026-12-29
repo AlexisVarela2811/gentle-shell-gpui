@@ -128,7 +128,7 @@ fn a_workspace_is_where_the_new_session_goes(cx: &mut TestAppContext) {
 fn the_keyboard_goes_to_the_message(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
     home.types("fix");
-    home.keys("tab tab tab tab tab tab");
+    home.keys("tab tab tab tab tab tab tab");
     home.runs_there(PaletteAction::SwitchWorkspace(1));
     home.writes_on("fix", "New session in B");
 }

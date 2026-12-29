@@ -105,8 +105,8 @@ while IFS= read -r line; do
           else rm -f "alias-$$"; said off >> asked; fi ;;
       esac
       [ -f old-agent ] && { ok=false; error=unsupported_method; }
-      on=false; [ -s "alias-$$" ] && on=true
-      printf '{"type":"extension_ui_request","id":"d","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"requestId\\":\\"%s\\",\\"ok\\":%s,\\"data\\":{\\"on\\":%s},\\"error\\":{\\"code\\":\\"%s\\"}}"]}\n' "$request" "$ok" "$on" "$error" ;;
+      on=false; called=null; [ -s "alias-$$" ] && { on=true; called="\\\"act-$$\\\""; }
+      printf '{"type":"extension_ui_request","id":"d","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"requestId\\":\\"%s\\",\\"ok\\":%s,\\"data\\":{\\"on\\":%s,\\"activationId\\":%s},\\"error\\":{\\"code\\":\\"%s\\"}}"]}\n' "$request" "$ok" "$on" "$called" "$error" ;;
   esac
   printf '{"type":"response","id":"%s","command":"x","success":true,"data":%s}\n' "$id" "$data"
 done
@@ -419,6 +419,44 @@ fn a_switch_links_both_machines_and_its_off_leaves_nothing() {
     );
     // Again, off already: nothing to undo and no error.
     done(&on_a, Ask::Stop { address: b.address });
+}
+
+/// The app draws a message to the card of the session its Gentle Shell names:
+/// the list says what linked machines call each one while they reach it.
+#[test]
+fn the_list_says_what_linked_machines_call_a_session() {
+    let (a, b) = two("called");
+    let (on_a, on_b) = (a.client(), b.client());
+    let session = a.open(&on_a);
+    let lists = |wanted: &dyn Fn(&Value) -> bool| {
+        on_a.send(&json!({"type": "list"})).unwrap();
+        let list = answer(&on_a, |message| {
+            message["type"] == "sessions" && wanted(&message["sessions"][0])
+        });
+        list["sessions"][0].clone()
+    };
+    let unsaid = |listed: &Value| listed.get("activationId").is_none();
+    assert!(unsaid(&lists(&|_| true)), "nobody reaches it");
+    turn_on((&a, &on_a), (&b, &on_b));
+    let first = lists(&|listed| !unsaid(listed))["activationId"].clone();
+    assert!(first.as_str().unwrap().starts_with("act-"), "{first}");
+
+    let cwd = std::fs::canonicalize(a.dir.join("project")).unwrap();
+    let again = relay::restart(&session, cwd.to_str().unwrap(), None, None);
+    on_a.send(&again).unwrap();
+    lists(&unsaid);
+    let second = lists(&|listed| !unsaid(listed))["activationId"].clone();
+    assert_ne!(first, second, "another agent, another name");
+
+    on_a.send(&relay::hibernate(&session)).unwrap();
+    assert!(unsaid(&lists(&|listed| listed["hibernated"] == true)));
+    on_a.send(&relay::attach(&session)).unwrap();
+    assert!(unsaid(&lists(&|listed| listed["hibernated"] != true)));
+    let third = lists(&|listed| !unsaid(listed))["activationId"].clone();
+    assert_ne!(second, third);
+
+    done(&on_a, Ask::Stop { address: b.address });
+    lists(&unsaid);
 }
 
 #[test]

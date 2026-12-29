@@ -82,6 +82,9 @@ pub enum CommandCenterEvent {
     /// message, which [`CommandCenter::send_opened`] sends. With none, it is
     /// only loaded ([`CommandCenter::load_opened`]).
     OpenBehind(SessionKey, Option<Message>),
+    /// The same of each session [`CommandCenter::to_load`] gives, for
+    /// [`CommandCenter::load_all`].
+    LoadAll,
     /// Open the panel of the workspaces over this screen.
     Workspaces,
     /// What is written and not sent, or who it is for, changed: it is to be
@@ -188,6 +191,9 @@ pub struct CommandCenter {
     /// What the user saw of the last notice of each session, by choosing it,
     /// while the app is open.
     seen_notices: HashMap<SessionKey, Seen>,
+    /// The chosen session, and what its card says of its last notice, if it did
+    /// as it was chosen: it stays there until the user leaves it.
+    marked: Option<(SessionKey, Option<String>)>,
     /// And every subagent; the ones past the first take this height, px at
     /// 100 %, once their list unfolds.
     all_subagents: bool,
@@ -530,6 +536,7 @@ impl CommandCenter {
             notice_texts: HashMap::new(),
             notice_read: None,
             seen_notices: HashMap::new(),
+            marked: None,
             all_subagents: false,
             unfolding: None,
             rest_tall: Rc::default(),
@@ -869,9 +876,11 @@ impl CommandCenter {
         self.move_talk(&self.talk(from, cx), &self.talk(&to, cx));
     }
 
-    /// What was chosen, written and put off of `from` is of `to`.
+    /// What was chosen, written, put off and told of `from` is of `to`.
     fn move_talk(&mut self, from: &Talk, to: &Talk) {
         self.for_you.rekey(&from.key, &to.key);
+        self.traffic
+            .rekey(|key| (*key == from.key).then(|| to.key.clone()));
         let chosen = self.chosen.iter_mut().map(|chosen| &mut chosen.to);
         let returned = self.returned.iter_mut().filter_map(|back| back.to.as_mut());
         let voice = self.voice.as_mut();
@@ -911,8 +920,8 @@ impl CommandCenter {
         }
     }
 
-    /// A session no tab had is in one now: what was chosen, written and put
-    /// off of it follows it there.
+    /// A session no tab had is in one now: what was chosen, written, put off
+    /// and told of it follows it there.
     fn follow_opened(&mut self, cx: &App) {
         let put_off = self.for_you.put_off().map(|key| self.talk(key, cx));
         let mut talks: Vec<_> = put_off.collect();
@@ -928,21 +937,37 @@ impl CommandCenter {
                 self.move_talk(&talk, &to);
             }
         }
+        let mut traffic = std::mem::take(&mut self.traffic);
+        traffic.rekey(|key| match key {
+            SessionKey::Detached { machine, session } if self.entry(key).is_none() => {
+                Some(self.talk_in_tab(machine, session, cx)?.key)
+            }
+            _ => None,
+        });
+        self.traffic = traffic;
     }
 
     /// The conversation of the tab that has `session` of `machine`, if one
     /// does.
     fn talk_in_tab(&self, machine: &str, session: &str, cx: &App) -> Option<Talk> {
-        let (tab, _) = self.agents.iter().find(|(_, agent)| {
-            agent.upgrade().is_some_and(|agent| {
-                let agent = agent.read(cx);
-                let served = agent.served().map(|id| (THIS_MACHINE, id));
-                let at = agent.remote_session();
-                let at = at.map(|at| (at.machine.as_str(), at.session.as_str()));
-                served.or(at) == Some((machine, session))
-            })
+        let tab = self.agents.keys().find(|tab| {
+            let at = self.served_at(tab, cx);
+            at.is_some_and(|at| (at.0.as_str(), at.1.as_str()) == (machine, session))
         })?;
         Some(self.talk(tab, cx))
+    }
+
+    /// The machine whose server has the session `key`, and its id there.
+    fn served_at(&self, key: &SessionKey, cx: &App) -> Option<(String, String)> {
+        let Some(agent) = self.agent(key) else {
+            return self.listed_at(key);
+        };
+        let agent = agent.read(cx);
+        let served = agent.served().map(|id| (THIS_MACHINE, id));
+        let at = agent.remote_session();
+        let at = at.map(|at| (at.machine.as_str(), at.session.as_str()));
+        let (machine, session) = served.or(at)?;
+        Some((machine.to_owned(), session.to_owned()))
     }
 
     /// The keyboard goes to the message being written.
@@ -1275,6 +1300,28 @@ impl CommandCenter {
                 at.is_some_and(|(machine, _)| remote::out_of_reach(&machine, cx))
             }
         }
+    }
+
+    /// What the session `key` holds of its conversation: nothing without a tab.
+    fn loaded(&self, key: &SessionKey, cx: &App) -> Loaded {
+        let agent = self.agent(key);
+        agent.map_or(Loaded::No, |agent| agent.read(cx).loaded(cx))
+    }
+
+    /// Whether the session `key` can't be loaded: its machine is out of reach.
+    fn cannot_load(&self, key: &SessionKey, cx: &App) -> bool {
+        match self.agent(key) {
+            Some(agent) => agent.read(cx).cannot_load(cx),
+            None => self.unreached(key, cx),
+        }
+    }
+
+    /// Every session left to load, folded or not, whatever the search finds.
+    pub fn to_load(&self, cx: &App) -> Vec<SessionKey> {
+        let keys = self.sessions.iter().map(|entry| &entry.key);
+        let left =
+            |key: &&SessionKey| self.loaded(key, cx) == Loaded::No && !self.cannot_load(key, cx);
+        keys.filter(left).cloned().collect()
     }
 
     /// Whether the user's words for the list `id` of `talk` are on their way.
@@ -1769,15 +1816,35 @@ impl CommandCenter {
         self.loads(window);
         match self.target().and_then(|talk| self.agent(&talk.key)) {
             Some(agent) => agent.update(cx, |agent, cx| agent.load(window, cx)),
-            None => {
-                let why = match self.workspaces.is_empty() {
-                    true => "command_center.not_loaded.no_workspace",
-                    false => "command_center.not_loaded.no_tab",
-                };
-                self.note = Some(Note::refused(language::text(cx, why)));
+            None => self.not_loaded(cx),
+        }
+        cx.notify();
+    }
+
+    /// The sessions left to load that could have a tab have it now: bring the
+    /// conversation of each one. Who is chosen stays.
+    pub fn load_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.note = None;
+        let left = self.to_load(cx);
+        if self.target().is_some_and(|talk| left.contains(&talk.key)) {
+            self.loads(window);
+        }
+        for key in left {
+            match self.agent(&key) {
+                Some(agent) => agent.update(cx, |agent, cx| agent.load(window, cx)),
+                None => self.not_loaded(cx),
             }
         }
         cx.notify();
+    }
+
+    /// Say why a session has no tab to load in.
+    fn not_loaded(&mut self, cx: &App) {
+        let why = match self.workspaces.is_empty() {
+            true => "command_center.not_loaded.no_workspace",
+            false => "command_center.not_loaded.no_tab",
+        };
+        self.note = Some(Note::refused(language::text(cx, why)));
     }
 
     /// Send `message` to `to`, whose session is `agent`'s.
@@ -1874,10 +1941,10 @@ impl CommandCenter {
             return;
         };
         way.waits = None;
-        let (to, key, text) = (way.to.clone(), way.key.clone(), way.message.summary());
+        let (to, key, message) = (way.to.clone(), way.key.clone(), way.message.clone());
         self.arrived(to.as_ref(), cx);
         let key = to.map_or(key, |to| to.talk.key);
-        self.you_said(&key, What::Message, &text, cx);
+        self.you_said(&key, What::Message, &message.summary(), cx);
     }
 
     /// The session `key`, of `agent`, is done with the `message` with that id.

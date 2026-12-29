@@ -202,7 +202,7 @@ fn the_keyboard_reaches_a_notice(cx: &mut TestAppContext) {
             "{part}: {at:?} in {screen:?}"
         );
     };
-    tabs(&mut home, 10);
+    tabs(&mut home, 11);
     in_sight(&mut home, "command-center-notice-more-all");
     let short = home.bounds("command-center-notice-text-all").size.height;
     home.keys("enter");
@@ -216,7 +216,8 @@ fn the_keyboard_reaches_a_notice(cx: &mut TestAppContext) {
 }
 
 /// S5: the card of a session that wrote to several says what came of it, in a
-/// line, until that session is chosen; an answer or a failure brings it back.
+/// line, until the user leaves that session once chosen: nothing moves as it is
+/// chosen. An answer or a failure brings it back.
 #[gpui::test]
 fn a_mark_on_the_card_goes_once_seen_and_comes_back(cx: &mut TestAppContext) {
     let to = [
@@ -238,13 +239,23 @@ fn a_mark_on_the_card_goes_once_seen_and_comes_back(cx: &mut TestAppContext) {
     let unmarked = "One, working, A";
     home.click("command-center-card-0");
     home.redraw();
-    assert_eq!(home.marked(), unmarked);
+    assert_eq!(home.marked(), "One, working, A, Told 1 · 1 failed");
+    assert_eq!(home.bounds("command-center-card-0").size, marked);
     // What comes while it is chosen is read there.
     home.writes_back("s2", "On it");
-    assert_eq!(home.marked(), unmarked);
+    assert_eq!(
+        home.marked(),
+        "One, working, A, Told 1 · 1 failed · 1 answered"
+    );
     home.click("command-center-see-all");
     home.redraw();
     assert_eq!(home.marked(), unmarked, "it was seen");
+    home.click("command-center-card-0");
+    home.redraw();
+    home.writes_back("s2", "Still on it");
+    assert_eq!(home.marked(), unmarked, "nor does it come while chosen");
+    home.click("command-center-see-all");
+    home.redraw();
     home.writes_back("s2", "Done");
     assert_eq!(
         home.marked(),
@@ -255,6 +266,29 @@ fn a_mark_on_the_card_goes_once_seen_and_comes_back(cx: &mut TestAppContext) {
     home.click("command-center-see-all");
     home.redraw();
     assert_eq!(home.marked(), unmarked);
+}
+
+/// S5: a chosen card goes on saying its notice while its session begins another
+/// turn, which wrote to one or to nobody: the map doesn't move until the user
+/// leaves it.
+#[gpui::test]
+fn a_mark_stays_through_another_turn_while_chosen(cx: &mut TestAppContext) {
+    let to = [("s2", "Hi", true), ("s3", "Hi", true)];
+    let mut home = Home::with_notice(cx, &to);
+    home.click("command-center-card-0");
+    home.redraw();
+    let card = home.bounds("command-center-card-0");
+    for turn in [&to[..1], &[]] {
+        home.attached_to(ONE, "s1", past(turn));
+        home.titled(ONE, "One");
+        home.works(ONE);
+        home.redraw();
+        assert_eq!(home.marked(), "One, working, A, Told 2");
+        assert_eq!(home.bounds("command-center-card-0"), card);
+    }
+    home.click("command-center-see-all");
+    home.redraw();
+    assert_eq!(home.marked(), "One, working, A");
 }
 
 /// S5: with a draft for the conversation its tab had, the panel doesn't show
@@ -275,6 +309,8 @@ fn a_notice_the_panel_does_not_show_is_not_seen(cx: &mut TestAppContext) {
     home.redraw();
     home.quiet_about("another conversation");
     home.says("Told 2 of 2 sessions");
+    home.click("command-center-see-all");
+    home.redraw();
     assert_eq!(home.marked(), "One, working, A");
 }
 

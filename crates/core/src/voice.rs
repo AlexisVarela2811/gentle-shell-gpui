@@ -135,6 +135,9 @@ pub struct VoiceMachine {
     /// The live recognized text while the mic is open: replaced by each
     /// partial, cleared on every exit from recording. Never the draft.
     partial: Option<String>,
+    /// How loud the voice is while the mic is open, 0 to 10; `None` until the
+    /// backend reports it.
+    level: Option<u8>,
 }
 
 impl VoiceMachine {
@@ -185,6 +188,7 @@ impl VoiceMachine {
         self.phase = VoicePhase::Transcribing;
         self.error = None;
         self.partial = None;
+        self.level = None;
         true
     }
 
@@ -194,6 +198,7 @@ impl VoiceMachine {
         self.phase = VoicePhase::Idle;
         self.error = None;
         self.partial = None;
+        self.level = None;
         true
     }
 
@@ -245,6 +250,7 @@ impl VoiceMachine {
         // recording (stop, cancel, finish, failure) clears it.
         if self.phase != VoicePhase::Recording {
             self.partial = None;
+            self.level = None;
         }
     }
 
@@ -258,6 +264,19 @@ impl VoiceMachine {
     /// quiet line above the input shows it, replaced by each partial.
     pub fn partial(&self) -> Option<&str> {
         self.partial.as_deref()
+    }
+
+    /// How loud the voice is, 0 to 10, while the mic is open and the backend
+    /// reports it.
+    pub fn level(&self) -> Option<u8> {
+        self.level
+    }
+
+    /// A new voice level. Only while recording, like the live partial.
+    pub fn apply_level(&mut self, level: u8) {
+        if self.phase == VoicePhase::Recording {
+            self.level = Some(level);
+        }
     }
 
     /// A live partial from the worker: the full recognized text so far,

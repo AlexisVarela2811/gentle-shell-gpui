@@ -111,6 +111,9 @@ pub enum SessionEvent {
     /// It wrote to one of its helpers or to another session, or got something
     /// from them, now: nothing its history has says it.
     Wrote(gentle_core::command_center::Letter),
+    /// Its conversation has a new message of the user now, wherever it was
+    /// written: nothing its history has says it.
+    UserWrote,
     /// Its agent runs an `ssh` now, to this destination as written there.
     RanSsh(String),
     /// It is done with the `message` that the Command center gave it
@@ -332,6 +335,9 @@ pub struct SessionView {
     /// Voice was last asked for by the Command center, for its own input
     /// ([`Self::lend_voice`]): nothing it hears is for this composer.
     voice_lent: bool,
+    /// The dictation keys went down and haven't come up (see
+    /// [`voice::VoiceKeys`]).
+    voice_keys: Option<voice::VoiceKeys>,
     /// When the composer last took the keyboard: its pulse plays for
     /// `PULSE` from then (see `composer_shell`), a frame at a time.
     composer_pulse: Option<std::time::Instant>,
@@ -545,6 +551,9 @@ impl SessionView {
                         this.composer_focused = matches!(event, InputEvent::Focus);
                         if this.composer_focused {
                             this.start_composer_pulse(cx);
+                        } else {
+                            // Their release may never arrive here.
+                            this.release_voice_keys(cx);
                         }
                         cx.notify();
                     }
@@ -687,6 +696,7 @@ impl SessionView {
             voice_send_pending: false,
             voice_writing: false,
             voice_lent: false,
+            voice_keys: None,
             composer_pulse: None,
             kisses: Vec::new(),
             kisses_blown: 0,
@@ -1679,9 +1689,12 @@ impl SessionView {
 
     /// A key came up: a Ctrl+C or Esc after it is a new press, not a key
     /// repeat.
-    fn on_key_up(&mut self, _: &KeyUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    fn on_key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.live.interrupt_held = false;
         self.live.escape_down = false;
+        if self.is_voice_key(&event.keystroke.key, cx) {
+            self.release_voice_keys(cx);
+        }
     }
 }
 

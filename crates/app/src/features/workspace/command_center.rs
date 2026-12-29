@@ -312,6 +312,18 @@ impl Workspace {
                 }
                 cx.notify();
             }
+            CommandCenterEvent::LoadAll => {
+                let Some((view, _)) = &self.command_center else {
+                    return;
+                };
+                let view = view.clone();
+                for key in view.read(cx).to_load(cx) {
+                    self.open_behind(&key, window, cx);
+                }
+                self.sync_command_center(cx);
+                view.update(cx, |view, cx| view.load_all(window, cx));
+                cx.notify();
+            }
         }
     }
 

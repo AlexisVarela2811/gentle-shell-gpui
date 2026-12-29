@@ -243,11 +243,13 @@ fn sent(call: &str, args: &Value, failed: bool, details: &Value) -> Option<Mark>
     let failed = failed || !details["error"].is_null();
     let address = about["recipientSessionId"].as_str();
     let address = address.or_else(|| args["recipient_session_id"].as_str())?;
-    let to = linked(about).or_else(|| other(about, "recipient"));
+    let to = linked(about, about["remote"]["activationId"].as_str());
+    let to = to.or_else(|| other(about, "recipient"));
     let to = to.unwrap_or_else(|| match address.split_once('/') {
-        Some((machine, _)) => End::Linked {
+        Some((machine, activation)) => End::Linked {
             machine: machine.to_owned(),
             session: None,
+            activation: Some(activation.to_owned()),
         },
         None => End::Other {
             id: address.to_owned(),
@@ -503,12 +505,13 @@ mod tests {
             ("box.app/z", "Hi", State::Failed, None),
         ];
         assert_eq!(told(&notice), expected);
-        let linked = |session: Option<&str>| End::Linked {
+        let linked = |session: Option<&str>, activation: &str| End::Linked {
             machine: "box.app".into(),
             session: session.map(str::to_owned),
+            activation: Some(activation.into()),
         };
-        assert_eq!(notice.recipients[0].to, linked(Some("Backend")));
-        assert_eq!(notice.recipients[2].to, linked(None));
+        assert_eq!(notice.recipients[0].to, linked(Some("Backend"), "x"));
+        assert_eq!(notice.recipients[2].to, linked(None, "z"));
         assert_eq!(notice.recipients[0].activation(), Some("x"));
         let mut transcript = Transcript::default();
         transcript.load_messages(&answer);
