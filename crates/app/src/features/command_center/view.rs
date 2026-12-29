@@ -1224,15 +1224,10 @@ impl CommandCenter {
                 .line_clamp(FAILURE_LINES)
                 .text_ellipsis()
         });
-        let loaded = agent
-            .as_ref()
-            .map_or(Loaded::No, |agent| agent.read(cx).loaded(cx));
+        let loaded = self.loaded(&key, cx);
         // Nothing is known of what it needs until it loads.
         let unknown = matches!(loaded, Loaded::No | Loaded::Loading);
-        let away = match &agent {
-            Some(agent) => agent.read(cx).cannot_load(cx),
-            None => self.unreached(&key, cx),
-        };
+        let away = self.cannot_load(&key, cx);
         // Its question already says that it needs the user, and what it does
         // isn't known while it loads, or waits to with its machine there.
         let state = entry

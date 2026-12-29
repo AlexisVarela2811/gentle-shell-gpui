@@ -202,7 +202,7 @@ fn the_keyboard_reaches_a_notice(cx: &mut TestAppContext) {
             "{part}: {at:?} in {screen:?}"
         );
     };
-    tabs(&mut home, 10);
+    tabs(&mut home, 11);
     in_sight(&mut home, "command-center-notice-more-all");
     let short = home.bounds("command-center-notice-text-all").size.height;
     home.keys("enter");

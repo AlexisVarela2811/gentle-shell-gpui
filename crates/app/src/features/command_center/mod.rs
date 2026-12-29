@@ -82,6 +82,9 @@ pub enum CommandCenterEvent {
     /// message, which [`CommandCenter::send_opened`] sends. With none, it is
     /// only loaded ([`CommandCenter::load_opened`]).
     OpenBehind(SessionKey, Option<Message>),
+    /// The same of each session [`CommandCenter::to_load`] gives, for
+    /// [`CommandCenter::load_all`].
+    LoadAll,
     /// Open the panel of the workspaces over this screen.
     Workspaces,
     /// What is written and not sent, or who it is for, changed: it is to be
@@ -1277,6 +1280,28 @@ impl CommandCenter {
         }
     }
 
+    /// What the session `key` holds of its conversation: nothing without a tab.
+    fn loaded(&self, key: &SessionKey, cx: &App) -> Loaded {
+        let agent = self.agent(key);
+        agent.map_or(Loaded::No, |agent| agent.read(cx).loaded(cx))
+    }
+
+    /// Whether the session `key` can't be loaded: its machine is out of reach.
+    fn cannot_load(&self, key: &SessionKey, cx: &App) -> bool {
+        match self.agent(key) {
+            Some(agent) => agent.read(cx).cannot_load(cx),
+            None => self.unreached(key, cx),
+        }
+    }
+
+    /// Every session left to load, folded or not, whatever the search finds.
+    pub fn to_load(&self, cx: &App) -> Vec<SessionKey> {
+        let keys = self.sessions.iter().map(|entry| &entry.key);
+        let left =
+            |key: &&SessionKey| self.loaded(key, cx) == Loaded::No && !self.cannot_load(key, cx);
+        keys.filter(left).cloned().collect()
+    }
+
     /// Whether the user's words for the list `id` of `talk` are on their way.
     fn passing(&self, talk: &Talk, id: &str) -> bool {
         let mut own_words = self.own_words.iter();
@@ -1769,15 +1794,35 @@ impl CommandCenter {
         self.loads(window);
         match self.target().and_then(|talk| self.agent(&talk.key)) {
             Some(agent) => agent.update(cx, |agent, cx| agent.load(window, cx)),
-            None => {
-                let why = match self.workspaces.is_empty() {
-                    true => "command_center.not_loaded.no_workspace",
-                    false => "command_center.not_loaded.no_tab",
-                };
-                self.note = Some(Note::refused(language::text(cx, why)));
+            None => self.not_loaded(cx),
+        }
+        cx.notify();
+    }
+
+    /// The sessions left to load that could have a tab have it now: bring the
+    /// conversation of each one. Who is chosen stays.
+    pub fn load_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.note = None;
+        let left = self.to_load(cx);
+        if self.target().is_some_and(|talk| left.contains(&talk.key)) {
+            self.loads(window);
+        }
+        for key in left {
+            match self.agent(&key) {
+                Some(agent) => agent.update(cx, |agent, cx| agent.load(window, cx)),
+                None => self.not_loaded(cx),
             }
         }
         cx.notify();
+    }
+
+    /// Say why a session has no tab to load in.
+    fn not_loaded(&mut self, cx: &App) {
+        let why = match self.workspaces.is_empty() {
+            true => "command_center.not_loaded.no_workspace",
+            false => "command_center.not_loaded.no_tab",
+        };
+        self.note = Some(Note::refused(language::text(cx, why)));
     }
 
     /// Send `message` to `to`, whose session is `agent`'s.

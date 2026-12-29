@@ -525,6 +525,8 @@ pub enum Spot<K> {
 /// How much of a session's subagents shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Subagents {
+    /// Not even how many: the minimal view.
+    Gone,
     /// Only how many they are.
     Hidden,
     /// A few, and a count of the rest.
@@ -1027,7 +1029,7 @@ pub fn next_row(places: &[Place], from: usize, down: bool) -> Option<usize> {
 pub fn subagents_shown(matter: &[bool], showing: Subagents) -> Vec<usize> {
     let mut shown: Vec<usize> = (0..matter.len()).rev().collect();
     match showing {
-        Subagents::Hidden => shown.clear(),
+        Subagents::Gone | Subagents::Hidden => shown.clear(),
         Subagents::Few => {
             shown.sort_by_key(|&ix| !matter[ix]);
             shown.truncate(SUBAGENTS_SHOWN);
@@ -1050,6 +1052,7 @@ pub fn subagents_listed(active: &[bool]) -> Vec<usize> {
 /// hides them again included.
 pub fn subagent_lines(count: usize, showing: Subagents) -> usize {
     match showing {
+        Subagents::Gone => 0,
         Subagents::Hidden => count.min(1),
         _ if count <= SUBAGENTS_SHOWN => count,
         Subagents::All => count + 1,
@@ -1060,6 +1063,7 @@ pub fn subagent_lines(count: usize, showing: Subagents) -> usize {
 /// Whether the last of those lines shows the rest or hides them again.
 pub fn subagents_fold(count: usize, showing: Subagents) -> bool {
     match showing {
+        Subagents::Gone => false,
         Subagents::Hidden => count > 0,
         _ => count > SUBAGENTS_SHOWN,
     }
@@ -1726,6 +1730,11 @@ impl<K: PartialEq> Message<K> {
     /// Whether a machine's box stands for one of them.
     fn with_a_machine(&self) -> bool {
         matches!(self.from, Party::Machine(_)) || matches!(self.to, Party::Machine(_))
+    }
+
+    /// Whether a subagent writes it or gets it.
+    pub fn with_a_subagent(&self) -> bool {
+        matches!(self.from, Party::Subagent(..)) || matches!(self.to, Party::Subagent(..))
     }
 }
 
@@ -2433,6 +2442,15 @@ impl<K: Clone + PartialEq> Traffic<K> {
     /// The ones that arrived by `now` were read where they were: they go.
     pub fn quiet(&mut self, now: u64) {
         self.notes.retain(|note| note.arrives > now);
+    }
+
+    /// No subagent is on the map any more: what goes to one or comes from one
+    /// has no way, so none of it waits or moves.
+    pub fn without_subagents(&mut self) {
+        let stays = |light: &Light<K>| !light.message.with_a_subagent();
+        self.lights.retain(stays);
+        self.waiting.retain(stays);
+        self.notes.retain(|note| !note.message.with_a_subagent());
     }
 
     /// The map isn't seen any more: no light waits for it.
@@ -3530,7 +3548,7 @@ mod tests {
 
     #[test]
     fn many_subagents_shrink_to_the_ones_that_matter_and_a_count() {
-        use Subagents::{All, Few, Hidden};
+        use Subagents::{All, Few, Gone, Hidden};
         // The last launched first.
         assert_eq!(subagents_shown(&[false; 3], Few), [2, 1, 0]);
         assert_eq!(subagents_shown(&[false; 9], Few), [8, 7, 6]);
@@ -3549,7 +3567,11 @@ mod tests {
         for (count, line) in [(0, (0, false)), (1, (1, true)), (6, (1, true))] {
             let hidden = (subagent_lines(count, Hidden), subagents_fold(count, Hidden));
             assert_eq!(hidden, line, "{count}");
+            // In the minimal view, not even that one.
+            let gone = (subagent_lines(count, Gone), subagents_fold(count, Gone));
+            assert_eq!(gone, (0, false), "{count}");
         }
+        assert!(subagents_shown(&running, Gone).is_empty());
 
         let mut folds = Folds::default();
         assert_eq!(folds.subagents(&1), Few);
@@ -4089,6 +4111,39 @@ mod tests {
         assert_eq!(going(&traffic).len(), 4);
         traffic.step(9920, ALL);
         assert_eq!(going(&traffic).len(), 6);
+    }
+
+    /// Once no subagent is on the map, what was told to one or by one neither
+    /// moves nor waits; the last message stays, and so do the other lights.
+    #[test]
+    fn without_subagents_none_of_their_lights_wait() {
+        let of = |text: &str| Message {
+            to: Party::Subagent(1, "a".into()),
+            ..message(1, 1, text)
+        };
+        let back = |text: &str| Message {
+            from: Party::Subagent(1, "b".into()),
+            ..message(1, 1, text)
+        };
+        let mut traffic = Traffic::default();
+        for told in [of("goes"), of("waits"), back("ends")] {
+            traffic.tell(told, None, true, 0);
+        }
+        traffic.step(0, ALL);
+        assert_eq!(going(&traffic).len(), 2);
+        traffic.without_subagents();
+        assert!(going(&traffic).is_empty() && traffic.over_cards().is_empty());
+        assert_eq!(traffic.latest.as_ref().unwrap().text, "ends");
+        assert_eq!(
+            (traffic.moves(ARRIVAL), traffic.next(ARRIVAL)),
+            (false, None)
+        );
+
+        traffic.tell(message(1, 2, "one"), None, true, 1000);
+        traffic.step(1000, ALL);
+        traffic.without_subagents();
+        assert_eq!(going(&traffic), [("2".to_owned(), "one".to_owned(), 1)]);
+        assert_eq!(traffic.over_cards().len(), 1);
     }
 
     /// S6: a light comes out of the first card and goes into the other little
