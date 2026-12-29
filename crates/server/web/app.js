@@ -5654,7 +5654,9 @@ export function conversation(machineId, sessionId) {
     if (model && !unknown.has('get_available_models') && !unknown.has('set_model')) {
       const name = modelName(model);
       const { nextModel } = meta().session || {};
-      const next = nextModel && nameOf(nextModel);
+      // The list says it a moment more once it arrived.
+      const next = nextModel && nextModel !== `${model.provider}/${model.id}` && nameOf(nextModel);
+      if (next && !models.length) naming ??= readModels().then(drawBar, () => {});
       items.push(next ? chip('brain', `${name} → ${next}`, ui('model_next', { model: name, next }), showModels, 'next') : chip('brain', name, `Model: ${name}. Change it`, showModels));
     }
     if (thinking && !unknown.has('set_thinking_level')) items.push(chip('gauge', thinking, `Effort: ${thinking}. Change it`, showLevels));
@@ -5746,6 +5748,7 @@ export function conversation(machineId, sessionId) {
   // -- the model: one of another provider can wait for the session's work
 
   let models = []; // as last read
+  let naming = null; // the read for the name of one that waits, only once
   const readModels = async () => (models = (await command({ type: 'get_available_models' }))?.data?.models || []);
   const listedName = (route) => models.find((m) => `${m.provider}/${m.id}` === route)?.name;
   const nameOf = (route) => listedName(route) || rules.shortModel(route);

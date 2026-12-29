@@ -6185,6 +6185,22 @@ test('the models have their names while another agent starts, and in what the se
   assert.match(await details(), /Anthropic · subscription · newer/);
 });
 
+test('a page opened while a model waits reads its name, once', async (t) => {
+  const env = await modelPage(t);
+  env.lists({ nextModel: 'antigravity/gemini' });
+  await settled();
+  assert.equal(textOf(env.chip('Model')), 'GPT-9 → Gemini of mine');
+  env.lists({ nextModel: 'claude-code/newer' });
+  await settled();
+  assert.equal(env.times('get_available_models'), 1);
+});
+
+test('a model that arrived isn’t one that waits', async (t) => {
+  const env = await modelPage(t);
+  env.lists({ nextModel: 'openai/gpt-9' });
+  assert.equal(textOf(env.chip('Model')), 'GPT-9');
+});
+
 test('the profiles’ list of models names them too', async (t) => {
   const store = { status: 'ok', value: { active: 'work', profiles: { work: {} } } };
   const env = await modelPage(t, { on: { get_config: () => answer({ ok: true, data: store }) } });
