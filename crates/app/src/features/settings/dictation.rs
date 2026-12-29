@@ -293,7 +293,12 @@ impl SettingsView {
         };
         match session.update(cx, |session, cx| session.read(request, cx)) {
             Ok(ticket) => self.dictation.pending.push((ticket, asked)),
-            Err(failure) => self.dictation_failed(asked, &failure, cx),
+            Err(failure) => {
+                // The page showed the change already: once the tab can answer,
+                // go back to what is saved.
+                self.dictation.awaiting |= asked == Asked::Save;
+                self.dictation_failed(asked, &failure, cx);
+            }
         }
     }
 
@@ -329,12 +334,17 @@ impl SettingsView {
             self.ask_dictation(cx);
             cx.notify();
         }
-        let mut reread = false;
+        // Every answer is taken before any is adopted: what is left in
+        // `pending` is what is still on its way.
+        let mut answers = Vec::new();
         for (ticket, asked) in std::mem::take(&mut self.dictation.pending) {
-            let Some(outcome) = session.update(cx, |session, _| session.take_read(ticket)) else {
-                self.dictation.pending.push((ticket, asked));
-                continue;
-            };
+            match session.update(cx, |session, _| session.take_read(ticket)) {
+                Some(outcome) => answers.push((asked, outcome)),
+                None => self.dictation.pending.push((ticket, asked)),
+            }
+        }
+        let mut reread = false;
+        for (asked, outcome) in answers {
             cx.notify();
             match outcome {
                 ReadOutcome::VoiceSettings(saved) => {
@@ -715,6 +725,10 @@ fn error_text(error: &MicrophoneError, cx: &App) -> String {
         ),
     }
 }
+
+#[cfg(test)]
+#[path = "tests/dictation_saves.rs"]
+mod saves_tests;
 
 #[cfg(test)]
 mod tests {

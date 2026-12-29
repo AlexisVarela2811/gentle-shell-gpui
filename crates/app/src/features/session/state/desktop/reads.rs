@@ -423,6 +423,7 @@ impl Reads {
     pub(in crate::features::session) fn reset(&mut self) {
         self.capabilities = None;
         self.telemetry = None;
+        self.voice_microphone = None;
         if let Some(queued) = self.in_flight.take() {
             self.answer(queued.ticket, ReadOutcome::Failed(ReadFailure::Dropped));
         }
@@ -1276,6 +1277,17 @@ mod tests {
         let last = desktop.take_voice_microphone_event().expect("the last one");
         assert_eq!((last.testing, last.level), (true, 7));
         assert_eq!(desktop.take_voice_microphone_event(), None, "taken once");
+
+        let _ = desktop.ui(&widget(json!({
+            "schema": SCHEMA, "kind": "event", "seq": 3, "event": "voice_microphone",
+            "data": { "microphones": null, "testing": true, "level": 7, "error": null },
+        })));
+        desktop.reset();
+        assert_eq!(
+            desktop.take_voice_microphone_event(),
+            None,
+            "the backend that sent it is gone"
+        );
     }
 
     /// Every documented `telemetry_*` refusal reaches the screen as itself, so

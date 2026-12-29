@@ -1,0 +1,93 @@
+//! What Configuration › Devices › Dictation shows while its changes are on
+//! their way to Gentle Shell, on a real tab whose channel is answered by hand.
+
+use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use pi_rpc::desktop_rpc::VoiceSettings;
+
+use super::super::SettingsView;
+use super::Message;
+use crate::features::session::SessionView;
+use crate::features::workspace::{isolate_test_homes, settings_capture_window};
+
+/// Configuration over a tab that offers the dictation settings, with
+/// `engram` saved.
+fn dictation(
+    cx: &mut TestAppContext,
+) -> (Entity<SettingsView>, Entity<SessionView>, VisualTestContext) {
+    let (settings, mut cx) = settings_capture_window(cx);
+    let tab = cx.update(|window, cx| cx.new(|cx| SessionView::offering_dictation(window, cx)));
+    settings.update(&mut cx, |this, _| {
+        this.session = Some(tab.clone());
+        this.dictation.state.settings = Some(VoiceSettings {
+            installed: true,
+            microphone: None,
+            microphones: Some(Vec::new()),
+            vocabulary: vec!["engram".into()],
+            vocabulary_limit: 100,
+        });
+    });
+    (settings, tab, cx)
+}
+
+fn add(settings: &Entity<SettingsView>, word: &str, cx: &mut VisualTestContext) {
+    settings.update(cx, |this, cx| {
+        let change = this.dictation.state.add(word);
+        this.save_dictation(change, cx);
+    });
+}
+
+/// Gentle Shell answers the oldest request with `saved`.
+fn answer(
+    settings: &Entity<SettingsView>,
+    tab: &Entity<SessionView>,
+    saved: &[&str],
+    cx: &mut VisualTestContext,
+) {
+    tab.update(cx, |tab, _| tab.answer_dictation_settings(saved));
+    settings.update(cx, |this, cx| this.dictation_changed(cx));
+}
+
+fn words(settings: &Entity<SettingsView>, cx: &mut VisualTestContext) -> Vec<String> {
+    settings.read_with(cx, |this, _| {
+        let settings = this.dictation.state.settings.as_ref();
+        settings.expect("settings").vocabulary.clone()
+    })
+}
+
+#[gpui::test]
+fn the_answer_to_one_word_keeps_the_next_one_on_its_way(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::settings::dictation::saves_tests::the_answer_to_one_word_keeps_the_next_one_on_its_way",
+    ) {
+        return;
+    }
+    let (settings, tab, mut cx) = dictation(cx);
+    add(&settings, "one", &mut cx);
+    add(&settings, "two", &mut cx);
+    answer(&settings, &tab, &["engram", "one"], &mut cx);
+    assert_eq!(words(&settings, &mut cx), ["engram", "one", "two"]);
+    answer(&settings, &tab, &["engram", "one", "two"], &mut cx);
+    assert_eq!(words(&settings, &mut cx), ["engram", "one", "two"]);
+}
+
+#[gpui::test]
+fn a_word_not_sent_leaves_once_the_tab_answers_again(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::settings::dictation::saves_tests::a_word_not_sent_leaves_once_the_tab_answers_again",
+    ) {
+        return;
+    }
+    let (settings, tab, mut cx) = dictation(cx);
+    tab.update(&mut cx, |tab, _| tab.restart_desktop());
+    add(&settings, "lost", &mut cx);
+    tab.update(&mut cx, |tab, _| tab.offer_dictation_settings());
+    settings.update(&mut cx, |this, cx| this.dictation_changed(cx));
+    answer(&settings, &tab, &["engram"], &mut cx);
+    assert_eq!(words(&settings, &mut cx), ["engram"]);
+    settings.read_with(&cx, |this, _| {
+        assert!(matches!(
+            this.dictation.state.message,
+            Some(Message::Failed(_))
+        ));
+    });
+}

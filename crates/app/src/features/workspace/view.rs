@@ -3565,7 +3565,6 @@ exec /bin/cat >/dev/null
         });
     }
 
-    #[cfg(unix)]
     pub(crate) fn settings_capture_window(
         cx: &mut TestAppContext,
     ) -> (
