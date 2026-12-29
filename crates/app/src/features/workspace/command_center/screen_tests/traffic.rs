@@ -15,6 +15,9 @@ use crate::features::remote;
 /// The agent of the machine `box`'s session, after [`Home::apart`].
 pub(super) const FAR: usize = 3;
 
+/// What its machine calls the session [`Home::writes_away`] writes to.
+const BACKEND: &str = "f39a7540-c744-4154-93b5-1621613b58b3";
+
 /// The notes of the panel, the newest first.
 const NOTED: [&str; 3] = [
     "command-center-noted-0",
@@ -73,6 +76,16 @@ impl Home {
             n,
             [event(json!({"type": "message_end", "message": message}))],
         );
+    }
+
+    /// `n`'s conversation has a new message of the user.
+    fn user_says(&mut self, n: usize, text: &str) {
+        let message = json!({"role": "user", "content": [{"type": "text", "text": text}]});
+        self.feed(
+            n,
+            [event(json!({"type": "message_end", "message": message}))],
+        );
+        self.redraw();
     }
 
     /// `n`'s conversation comes whole, as Pi's session `id`.
@@ -220,14 +233,20 @@ impl Home {
     /// `to`'s, as its Gentle Shell tells it: known by `id` there too, or not
     /// with an older one.
     pub(super) fn writes_away(&mut self, n: usize, to: &str, text: &str, id: Option<&str>) {
+        self.writes_to(n, (to, BACKEND), text, id);
+    }
+
+    /// The same, to the session that machine calls `activation`.
+    fn writes_to(&mut self, n: usize, to: (&str, &str), text: &str, id: Option<&str>) {
         let tool = "orchestrator_send_message";
-        let recipient = format!("{to}/f39a7540-c744-4154-93b5-1621613b58b3");
+        let (to, activation) = to;
+        let recipient = format!("{to}/{activation}");
         let args = json!({"recipient_session_id": recipient, "message": text, "reason": "r"});
         self.calls(n, tool, args);
         let about = json!({"messageId": id.unwrap_or("only-here"), "senderSessionId": "s",
             "recipientSessionId": recipient, "state": "accepted", "message": text, "reason": "r",
             "senderLabel": "", "recipientLabel": format!("{to} / Backend"),
-            "remote": {"messageId": id, "activationId": "f39a7540-c744-4154-93b5-1621613b58b3",
+            "remote": {"messageId": id, "activationId": activation,
                 "machine": to, "direction": "outgoing"}});
         self.gets(n, tool, about);
         self.redraw();
@@ -236,10 +255,19 @@ impl Home {
     /// The other end of it, in the conversation of `n`'s session, which
     /// trusts the machine `from`.
     pub(super) fn hears_from(&mut self, n: usize, from: &str, text: &str, id: Option<&str>) {
-        let about = json!({"recipientSessionId": "s", "recipientLabel": "",
+        self.hears_by(n, (from, None), text, id);
+    }
+
+    /// The same, saying who wrote it: the session that machine calls that.
+    fn hears_by(&mut self, n: usize, from: (&str, Option<&str>), text: &str, id: Option<&str>) {
+        let (from, activation) = from;
+        let mut about = json!({"recipientSessionId": "s", "recipientLabel": "",
             "direction": "incoming", "message": text, "senderLabel": format!("agent on {from}"),
-            "remote": {"messageId": id, "activationId": "f39a7540-c744-4154-93b5-1621613b58b3",
+            "remote": {"messageId": id, "activationId": BACKEND,
                 "machine": from, "direction": "incoming", "deviceId": "dev_a1b0fe739d9b47a1"}});
+        if let Some(activation) = activation {
+            about["remote"]["replyTo"] = json!(format!("{from}/{activation}"));
+        }
         let text = "Message from an agent on another of the user's machines, not the user: …";
         self.hears(n, "gentle-agents.orchestrator-message", text, about);
         self.redraw();
@@ -828,14 +856,7 @@ fn arrows_are_whole_at_once_without_motion(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_message_in_its_own_tab_begins_another_exchange(cx: &mut TestAppContext) {
     let mut home = Home::pair(cx);
-    let hears = |home: &mut Home, text: &str| {
-        let message = json!({"role": "user", "content": [{"type": "text", "text": text}]});
-        home.feed(
-            ONE,
-            [event(json!({"type": "message_end", "message": message}))],
-        );
-        home.redraw();
-    };
+    let hears = |home: &mut Home, text: &str| home.user_says(ONE, text);
     let arrow = "command-center-arrow-0";
     home.target("command-center-target-0");
     home.types("tell Two");
@@ -858,6 +879,188 @@ fn a_message_in_its_own_tab_begins_another_exchange(cx: &mut TestAppContext) {
     assert_eq!(home.latest(), "One to Two: Hi");
     home.target("command-center-target-1");
     assert!(home.shows(arrow), "it is still the last one of Two");
+}
+
+impl Home {
+    /// The machine `box` lists these sessions, by their id, with what linked
+    /// machines call each one, when its server says it.
+    fn box_lists(&mut self, server: &Connection, sessions: &[(&str, Option<&str>)]) {
+        let sessions = sessions.iter().map(|(id, activation)| {
+            // All called the same.
+            let mut listed = json!({"id": id, "title": "far", "cwd": "/srv/app", "state": "idle"});
+            if let Some(activation) = activation {
+                listed["activationId"] = json!(activation);
+            }
+            listed
+        });
+        let sessions: Vec<Value> = sessions.collect();
+        self.gets_list(server, &json!({"type": "sessions", "sessions": sessions}));
+        self.redraw();
+    }
+
+    /// The only arrow goes to the edge of the card `card`.
+    #[track_caller]
+    fn only_arrow_to(&mut self, card: &'static str) {
+        self.tip_at(0, card);
+        assert!(!self.shows("command-center-arrow-1"));
+    }
+}
+
+/// The cards of the machine `box`'s sessions, in [`Home::linked`]; the second
+/// one has no tab, after THREE's, and then it does.
+const FAR_CARD: &str = "command-center-card-2";
+const NEAR_CARD: &str = "command-center-card-4";
+const NEAR_TAB_CARD: &str = "command-center-card-3";
+
+/// S1: a message to a session of another machine goes to its card, loaded or
+/// not, as soon as one end tells it, and one from there comes from its card:
+/// by what its machine calls it, never by its title.
+#[gpui::test]
+fn a_message_goes_to_the_exact_session_of_its_machine(cx: &mut TestAppContext) {
+    let (mut home, (_served, servers)) = Home::linked(cx);
+    home.works(ONE);
+    home.works(FAR);
+    home.box_lists(
+        &servers[1],
+        &[("far", Some("act-far")), ("near", Some("act-near"))],
+    );
+    home.target("command-center-target-0");
+    home.moving();
+    let one = "command-center-card-0";
+    for (activation, there) in [("act-near", NEAR_CARD), ("act-far", FAR_CARD)] {
+        let id = Some(activation);
+        home.writes_to(ONE, ("box.app", activation), "Go", id);
+        home.shines(there);
+        home.after(1000);
+        home.only_arrow_to(there);
+        assert_eq!(home.labels("command-center-arrow"), ["One to far: Go"]);
+        // The other end tells the same one.
+        home.after(9000);
+        if there == FAR_CARD {
+            home.hears_from(FAR, "laptop.app", "Go", id);
+            assert!(!home.shows("command-center-light-0"));
+            home.only_arrow_to(there);
+        }
+        home.after(500);
+        home.hears_by(ONE, ("box.app", Some(activation)), "Done", None);
+        let (light, card) = (home.bounds("command-center-light-0"), home.bounds(there));
+        assert!(card.dilate(px(3.)).contains(&light.center()));
+        home.shines(one);
+        home.after(1000);
+        home.only_arrow_to(one);
+        assert_eq!(home.labels("command-center-arrow"), ["far to One: Done"]);
+        home.after(9000);
+        home.user_says(ONE, "next");
+    }
+    // One of this computer too, which its own server lists.
+    let mine = json!({"id": "mine", "title": "Mine", "state": "idle", "activationId": "act-mine"});
+    home.gets_list(
+        &servers[0],
+        &json!({"type": "sessions", "sessions": [mine]}),
+    );
+    home.redraw();
+    home.writes_to(FAR, ("laptop.app", "act-mine"), "Back", Some("back"));
+    assert!(home.shows("command-center-light-0"));
+    assert_eq!(home.latest(), "far to Mine: Back");
+}
+
+/// S1: the box stands for one that can't be told: its server says nothing of
+/// it, as an older one, or it isn't there, or calls it another thing since it
+/// restarted.
+#[gpui::test]
+fn a_session_that_cannot_be_told_is_its_box(cx: &mut TestAppContext) {
+    let (mut home, (_served, servers)) = Home::linked(cx);
+    home.works(ONE);
+    home.works(FAR);
+    home.target("command-center-target-0");
+    let one = "command-center-card-0";
+    let boxed = |home: &mut Home, activation: &str| {
+        home.writes_to(ONE, ("box.app", activation), "Go", None);
+        home.joins_the_box(one);
+        home.user_says(ONE, "next");
+        home.hears_by(ONE, ("box.app", Some(activation)), "Go", None);
+        home.joins_the_box(one);
+        home.user_says(ONE, "next");
+    };
+    home.box_lists(&servers[1], &[("far", None), ("near", None)]);
+    boxed(&mut home, "act-far");
+    home.box_lists(&servers[1], &[("far", Some("act-far")), ("near", None)]);
+    boxed(&mut home, "act-near");
+    home.hears_by(ONE, ("box.app", None), "Go", None);
+    home.joins_the_box(one);
+    home.user_says(ONE, "next");
+    home.writes_to(ONE, ("box.app", "act-far"), "Go", None);
+    home.only_arrow_to(FAR_CARD);
+    home.user_says(ONE, "next");
+    // It restarted.
+    home.box_lists(&servers[1], &[("far", Some("act-new")), ("near", None)]);
+    boxed(&mut home, "act-far");
+    home.writes_to(ONE, ("box.app", "act-new"), "Go", None);
+    home.only_arrow_to(FAR_CARD);
+    home.user_says(ONE, "next");
+    // It closed.
+    home.box_lists(&servers[1], &[("near", None)]);
+    boxed(&mut home, "act-new");
+}
+
+/// S1: one with no tab that gets one keeps its arrows.
+#[gpui::test]
+fn arrows_follow_a_session_to_its_new_tab(cx: &mut TestAppContext) {
+    let (mut home, (served, servers)) = Home::linked(cx);
+    home.works(ONE);
+    home.works(FAR);
+    home.box_lists(&servers[1], &[("far", None), ("near", Some("act-near"))]);
+    home.writes_to(ONE, ("box.app", "act-near"), "Go", Some("m"));
+    let key = SessionKey::Detached {
+        machine: served.1.fingerprint.clone(),
+        session: "near".into(),
+    };
+    let near = opened(&key, &home.workspace, &mut home.cx);
+    home.agents.push(near);
+    home.attached_to(FAR + 1, "s5", json!([]));
+    home.target("command-center-target-0");
+    home.only_arrow_to(NEAR_TAB_CARD);
+    home.target("command-center-target-3");
+    home.only_arrow_to(NEAR_TAB_CARD);
+    // Its own end is the same message.
+    home.hears_from(FAR + 1, "laptop.app", "Go", Some("m"));
+    home.only_arrow_to(NEAR_TAB_CARD);
+    assert_eq!(home.labels("command-center-arrow"), ["One to far: Go"]);
+}
+
+/// S3: a notice to nine has nine arrows while who sent it is chosen, also to
+/// the ones that only have a card for it. For another one, only the last six
+/// pairs keep theirs.
+#[gpui::test]
+fn a_notice_to_nine_has_nine_arrows(cx: &mut TestAppContext) {
+    let (mut home, (_served, servers)) = Home::linked(cx);
+    let nine: Vec<_> = (0..9)
+        .map(|n| (format!("s{n}"), format!("act-{n}")))
+        .collect();
+    let asleep = nine.iter().map(|(id, activation)| {
+        json!({"id": id, "title": id, "cwd": "/srv/app", "state": "idle", "hibernated": true,
+            "activationId": activation})
+    });
+    let list = json!({"type": "sessions", "sessions": asleep.collect::<Vec<_>>()});
+    home.gets_list(&servers[1], &list);
+    home.redraw();
+    for (id, activation) in &nine {
+        home.writes_to(ONE, ("box.app", activation), "Main is green", Some(id));
+    }
+    home.target("command-center-target-0");
+    let mut says = home.labels("command-center-arrow");
+    says.sort();
+    let all = nine
+        .iter()
+        .map(|(id, _)| format!("One to {id}: Main is green"));
+    assert_eq!(says, all.collect::<Vec<_>>());
+    home.after(9000);
+    let cards = |home: &mut Home| home.heard().matches(", asleep, ").count();
+    let with_one = cards(&mut home);
+    home.target("command-center-target-1");
+    home.after(9000);
+    assert_eq!(with_one - cards(&mut home), 3);
+    assert!(!home.shows("command-center-arrow-0"));
 }
 
 /// Who isn't on the map gets no arrow and no light: the one that is says it.

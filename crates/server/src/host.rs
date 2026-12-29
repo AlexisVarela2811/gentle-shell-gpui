@@ -3978,6 +3978,7 @@ impl Server {
                 session.generation += 1;
                 session.work = Work::default();
                 session.asleep_since = Some(now_ms());
+                session.told.sleeps();
                 // Asleep, it holds no images: a fetch reads them from its file.
                 session.images = Images::default();
             }

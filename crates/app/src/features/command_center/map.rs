@@ -641,7 +641,7 @@ impl CommandCenter {
 
         let notices = self.notices_on_cards(cx);
         let mut folds = std::mem::take(&mut self.map.folds);
-        folds.tie(self.tied());
+        folds.tie(self.tied(chosen.as_ref()));
         let boxes = folds.boxes(&self.sessions, &query, chosen.as_ref(), &held);
         let cards = boxes
             .iter()

@@ -100,19 +100,18 @@ impl CommandCenter {
         to: &Recipient,
         cx: &App,
     ) -> (Option<SessionKey>, String) {
-        // One of another machine heard there what that machine calls it.
-        let linked = to.activation().and_then(|activation| {
+        let (party, name) = self.party(key, agent, &to.to, cx);
+        let here = session(&party).and_then(|key| self.entry(key));
+        // One whose server doesn't say what linked machines call it may have
+        // heard it from one of them.
+        let linked = || {
+            let activation = to.activation()?;
             self.sessions.iter().find(|entry| {
                 let agent = self.agent(&entry.key).filter(|_| entry.key != *key);
                 agent.is_some_and(|agent| agent.read(cx).activation() == Some(activation))
             })
-        });
-        if let Some(entry) = linked {
-            return (Some(entry.key.clone()), self.called(entry));
-        }
-        let (party, name) = self.party(key, agent, &to.to, cx);
-        let here = session(&party).and_then(|key| self.entry(key));
-        match (here, &to.to) {
+        };
+        match (here.or_else(linked), &to.to) {
             (Some(entry), _) => (Some(entry.key.clone()), self.called(entry)),
             (None, End::Other { id, name: None }) => {
                 let id: String = id.chars().take(ID_LETTERS).collect();

@@ -13,9 +13,9 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use gentle_core::command_center::{
-    At, End, LETTER_MOST, Letter, Light, Message, Note, PANEL_WIDTH, Party, Place, Said, Site,
-    Spot, TRAVEL, arc_between, curve_between, curve_to_box, enters, in_sight, length, one_line,
-    seen_at, shares, stretch, way_from_you, way_to_subagent,
+    At, End, LETTER_MOST, Letter, Light, Message, Note, PANEL_WIDTH, Party, Place, Said,
+    SessionEntry, Site, Spot, TRAVEL, arc_between, curve_between, curve_to_box, enters, in_sight,
+    length, one_line, seen_at, shares, stretch, way_from_you, way_to_subagent,
 };
 use gentle_core::intercom::plain_machine;
 use gpui_kit::component::{h_flex, v_flex};
@@ -186,9 +186,19 @@ impl CommandCenter {
                     }
                 }
             }
-            End::Linked { machine, session } => {
+            End::Linked {
+                machine,
+                session,
+                activation,
+            } => {
                 let there = remote::Machine::linked_as(machine, cx);
                 let there = there.filter(|id| self.other_box(key, id).is_some());
+                let exact = activation
+                    .as_ref()
+                    .and_then(|activation| self.activated(key, there.as_deref(), activation, cx));
+                if let Some(entry) = exact {
+                    return (Party::Session(entry.key.clone()), entry.title.clone());
+                }
                 let machine = plain_machine(machine);
                 let name = match session {
                     Some(session) => format!("{session} · {machine}"),
@@ -197,6 +207,29 @@ impl CommandCenter {
                 (there.map_or(Party::Away, Party::Machine), name)
             }
         }
+    }
+
+    /// The session of the map that linked machines call `activation`, as its
+    /// server lists it: on the machine `there`, when that is known, and never
+    /// the session `key`. None unless it is exactly one.
+    fn activated(
+        &self,
+        key: &SessionKey,
+        there: Option<&str>,
+        activation: &str,
+        cx: &App,
+    ) -> Option<&SessionEntry<SessionKey>> {
+        let mut found = self.sessions.iter().filter(|entry| {
+            let machine = entry.machine.as_ref().map(|machine| machine.id.as_str());
+            if entry.key == *key || there.is_some() && there != machine {
+                return false;
+            }
+            self.served_at(&entry.key, cx)
+                .is_some_and(|(machine, session)| {
+                    remote::activation(&machine, &session, cx) == Some(activation)
+                })
+        });
+        found.next().filter(|_| found.next().is_none())
     }
 
     /// The session `key`, of `agent`, wrote or got `letter` now.
@@ -350,9 +383,14 @@ impl CommandCenter {
             .replacen("{text}", &told.text, 1)
     }
 
-    /// The sessions of the map that wrote to each other, or to a machine.
-    pub(super) fn tied(&self) -> Vec<SessionKey> {
-        let between = self.traffic.between.iter().map(|tie| &tie.message);
+    /// The last sessions of the map that wrote to each other, or to a machine,
+    /// and all the ones the `chosen` one has an arrow with.
+    pub(super) fn tied(&self, chosen: Option<&SessionKey>) -> Vec<SessionKey> {
+        let chosen = chosen.map(|chosen| Party::Session(chosen.clone()));
+        let its = chosen
+            .iter()
+            .flat_map(|chosen| self.traffic.exchange(chosen));
+        let between = self.traffic.last_pairs().chain(its).map(|tie| &tie.message);
         let ends = between.map(|told| [&told.from, &told.to]);
         let here = ends.filter(|ends| {
             ends.iter().all(|party| match party {
@@ -372,7 +410,7 @@ impl CommandCenter {
         cx: &App,
     ) -> HashMap<SessionKey, String> {
         let mut words = HashMap::new();
-        for told in self.traffic.between.iter().map(|tie| &tie.message) {
+        for told in self.traffic.last_pairs().map(|tie| &tie.message) {
             let (writes, gets) = self.names(told, cx);
             for (me, other, way, name) in [
                 (&told.from, &told.to, "→", gets),
