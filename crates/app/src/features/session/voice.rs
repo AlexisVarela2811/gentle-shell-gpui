@@ -21,6 +21,8 @@ const HOLD: Duration = Duration::from_millis(500);
 /// The dictation keys, from going down until they come up.
 #[derive(Debug)]
 pub(super) struct VoiceKeys {
+    /// The key that started the press: other shortcuts may be bound too.
+    key: String,
     down: Instant,
     /// This press started a dictation, so letting go of it may end it.
     started: bool,
@@ -158,21 +160,15 @@ impl SessionView {
         let was_idle = self.desktop.voice().machine().phase() == VoicePhase::Idle;
         self.toggle_voice(cx);
         self.voice_keys = Some(VoiceKeys {
+            key: self.last_key.clone(),
             down: cx.background_executor().now(),
             started: was_idle && self.dictating(),
         });
     }
 
-    /// Whether `key` is the last key of a shortcut for dictation.
-    pub(super) fn is_voice_key(&self, key: &str, cx: &App) -> bool {
-        let keymap = cx.key_bindings();
-        let keymap = keymap.borrow();
-        keymap.bindings_for_action(&ToggleVoice).any(|binding| {
-            binding
-                .keystrokes()
-                .last()
-                .is_some_and(|stroke| stroke.key() == key)
-        })
+    /// Whether `key` is the one holding the dictation keys down.
+    pub(super) fn is_voice_key(&self, key: &str) -> bool {
+        self.voice_keys.as_ref().is_some_and(|keys| keys.key == key)
     }
 
     /// With the modifiers released first, the key still down would type.
@@ -182,8 +178,7 @@ impl SessionView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.is_held && self.voice_keys.is_some() && self.is_voice_key(&event.keystroke.key, cx)
-        {
+        if event.is_held && self.is_voice_key(&event.keystroke.key) {
             cx.stop_propagation();
         }
     }

@@ -338,6 +338,8 @@ pub struct SessionView {
     /// The dictation keys went down and haven't come up (see
     /// [`voice::VoiceKeys`]).
     voice_keys: Option<voice::VoiceKeys>,
+    /// The last key that went down: an action isn't told which one ran it.
+    last_key: String,
     /// When the composer last took the keyboard: its pulse plays for
     /// `PULSE` from then (see `composer_shell`), a frame at a time.
     composer_pulse: Option<std::time::Instant>,
@@ -604,6 +606,7 @@ impl SessionView {
             cx.intercept_keystrokes(move |event, window, cx| {
                 let consumed = weak
                     .update(cx, |this, cx| {
+                        this.last_key.clone_from(&event.keystroke.key);
                         this.escape_key(&event.keystroke, cx);
                         let edited = this.composer_edit_key(&event.keystroke, window, cx);
                         let interrupted = this.interrupt_key(&event.keystroke, edited, window, cx);
@@ -697,6 +700,7 @@ impl SessionView {
             voice_writing: false,
             voice_lent: false,
             voice_keys: None,
+            last_key: String::new(),
             composer_pulse: None,
             kisses: Vec::new(),
             kisses_blown: 0,
@@ -1692,7 +1696,7 @@ impl SessionView {
     fn on_key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.live.interrupt_held = false;
         self.live.escape_down = false;
-        if self.is_voice_key(&event.keystroke.key, cx) {
+        if self.is_voice_key(&event.keystroke.key) {
             self.release_voice_keys(cx);
         }
     }
