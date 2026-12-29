@@ -798,6 +798,14 @@ Gentle Shell's `/gentle:music` player, gentle-stream, in the title bar: endless 
 
 The ♪ button opens a small player: the piece and its key and tempo, a live rose spectrum, play/pause, next piece, volume, and a mood field ("rainy night in a small café", any language) that recomposes the music at the next bar. A mood is one call to Gentle Shell's default model (its tokens and cost show after). The music keeps playing with the player closed; quitting the app stops music the app started. macOS and Linux.
 
+With a gentle-stream that keeps pieces, the player also has:
+
+- **Save** (beside the controls) keeps the piece you hear; a check shows once it is kept. **Export…** asks where and writes it as a WAV file.
+- **Groove** changes the rhythm and keeps the rest, for the genres that have some. The one you chose reads "next bar" until the player gets to it.
+- **Library** lists your playlists and saved pieces. Play one from its row (this starts the player when none runs); its ⋯ menu renames it, adds it to a playlist or a new one, exports it or deletes it. Unfold a playlist to take pieces out of it. Deleting asks first.
+
+An older gentle-stream shows none of this. When agents run in a backend such as WSL, the app can't tell which piece plays, so there you export from the library and Save doesn't show whether the piece is already kept.
+
 </details>
 
 ---
