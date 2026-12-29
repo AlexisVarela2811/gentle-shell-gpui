@@ -1,8 +1,9 @@
 //! What the user allowed for the session, in words any agent's translator can
 //! go by, so that it is not asked again when another agent goes on:
 //!
-//! - `{"command": C}`: that command, to the letter.
-//! - `{"file": F}`: to write or edit that file.
+//! - `{"command": C}`: that command, to the letter. With `"blocked_path": P`
+//!   when claude asked because of that path.
+//! - `{"file": F}`: to write or edit that file, where it really was then.
 //! - `{"folder": D}`: the same for those in it. Not for the ones with a name
 //!   that starts with a dot, or in such a folder: claude asks for those too.
 //! - `{"claude": [...]}`: the permissions claude suggested, which only claude
@@ -36,26 +37,38 @@ impl Grants {
     }
 
     /// Whether claude was given all of `updates` already, and they are about
-    /// this call. A mode isn't: claude suggests the same for any file.
+    /// this call. Only rules are: claude suggests the same mode or folder for
+    /// others.
     pub fn has(&self, updates: &[Value]) -> bool {
         !updates.is_empty()
-            && updates.iter().all(|update| update["type"] != "setMode")
+            && updates.iter().all(|update| update["type"] == "addRules")
             && self.0.contains(&json!({"claude": updates}))
     }
 
     /// Whether the user allowed the tool `name`, under Pi's name and
-    /// arguments, before.
-    pub fn cover(&self, name: &str, args: &Value) -> bool {
+    /// arguments, before. What claude `guards` is only what was allowed by name.
+    pub fn cover(&self, name: &str, args: &Value, guards: Option<&Guard>) -> bool {
         match name {
-            "bash" => args["command"].is_string() && self.0.contains(&command(args)),
+            "bash" => {
+                let same = |grant: &&Value| grant["command"] == args["command"];
+                let place = |grant: &Value| match guards {
+                    None => true,
+                    Some(Guard(None)) => false,
+                    Some(Guard(Some(path))) => grant["blocked_path"] == **path,
+                };
+                args["command"].is_string() && self.0.iter().filter(same).any(place)
+            }
             "edit" | "write" => {
-                let Some(file) = args["path"].as_str().and_then(real) else {
+                let Some(file) = args["path"].as_str().and_then(own) else {
                     return false;
                 };
+                // Where they were when they were allowed: a link put there
+                // later leads somewhere else.
                 self.0.iter().any(|grant| {
-                    let is = |key: &str| grant[key].as_str().and_then(real);
+                    let is = |key: &str| grant[key].as_str().map(Path::new);
                     is("file").is_some_and(|allowed| allowed == file)
-                        || is("folder").is_some_and(|folder| holds(&folder, &file))
+                        || guards.is_none()
+                            && is("folder").is_some_and(|folder| holds(folder, &file))
                 })
             }
             _ => false,
@@ -63,18 +76,29 @@ impl Grants {
     }
 }
 
-fn command(args: &Value) -> Value {
-    json!({"command": args["command"]})
-}
+/// Claude asks about a call for what it does itself, whatever its rules say:
+/// the path that is why, when it tells it.
+pub(super) struct Guard(pub Option<String>);
 
 /// What allowing the tool `name` for the session allows, that others
 /// understand.
-pub(super) fn of_call(name: &str, args: &Value) -> Option<Value> {
+pub(super) fn of_call(name: &str, args: &Value, guards: Option<&Guard>) -> Option<Value> {
     match name {
-        "bash" if args["command"].is_string() => Some(command(args)),
-        "edit" | "write" if args["path"].is_string() => Some(json!({"file": args["path"]})),
+        "bash" if args["command"].is_string() => {
+            let mut grant = json!({"command": args["command"]});
+            if let Some(Guard(Some(path))) = guards {
+                grant["blocked_path"] = json!(path);
+            }
+            Some(grant)
+        }
+        "edit" | "write" => Some(json!({"file": own(args["path"].as_str()?)?})),
         _ => None,
     }
+}
+
+/// The same for the edits in the folder `cwd`.
+pub(super) fn of_folder(cwd: &Path) -> Option<Value> {
+    Some(json!({"folder": real(cwd.to_str()?)?}))
 }
 
 /// Whether `grant` was a mode of claude's, where edits go by themselves: it
@@ -90,6 +114,13 @@ fn holds(folder: &Path, file: &Path) -> bool {
         rest.components()
             .all(|part| !part.as_os_str().to_string_lossy().starts_with('.'))
     })
+}
+
+/// Where the file `path` is; nothing for a link, which can lead elsewhere later.
+fn own(path: &str) -> Option<PathBuf> {
+    let meta = Path::new(path).symlink_metadata();
+    let is_link = meta.is_ok_and(|meta| meta.is_symlink());
+    (!is_link).then(|| real(path)).flatten()
 }
 
 /// Where `path` leads, links followed; its last parts may not exist yet.
@@ -118,6 +149,7 @@ mod tests {
         let (work, other) = (dir.join("work"), dir.join("other"));
         std::fs::create_dir_all(&work).unwrap();
         std::fs::create_dir_all(&other).unwrap();
+        let [dir, work, other] = [&dir, &work, &other].map(|it| it.canonicalize().unwrap());
         #[cfg(unix)]
         for (to, link) in [("../other", "out"), ("../other/new", "nowhere")] {
             std::os::unix::fs::symlink(to, work.join(link)).unwrap();
@@ -125,7 +157,7 @@ mod tests {
         let mut grants = Grants::default();
         let file = other.join("one.txt");
         grants.add(vec![json!({"folder": work}), json!({"file": file})]);
-        let covers = |name: &str, path: &Path| grants.cover(name, &json!({"path": path}));
+        let covers = |name: &str, path: &Path| grants.cover(name, &json!({"path": path}), None);
         for (path, covered) in [
             (work.join("a.txt"), true),
             (work.join("new/deep/a.txt"), true),
@@ -152,11 +184,34 @@ mod tests {
     fn a_command_is_covered_to_the_letter() {
         let mut grants = Grants::default();
         grants.add(vec![json!({"command": "rm -r out"})]);
-        let covers = |command: &str| grants.cover("bash", &json!({"command": command}));
+        let covers = |command: &str| grants.cover("bash", &json!({"command": command}), None);
         assert!(covers("rm -r out"));
         for other in ["rm -r out ", "rm -r out; ls", "rm -r", "rm  -r out", ""] {
             assert!(!covers(other), "{other}");
         }
-        assert!(!grants.cover("bash", &json!({})));
+        assert!(!grants.cover("bash", &json!({}), None));
+    }
+
+    /// The file that was allowed, not wherever its name leads later.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_put_there_later_is_not_the_file_that_was_allowed() {
+        let dir = std::env::temp_dir().join(format!("grants-{}", super::super::uuid()));
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let (file, keys) = (dir.join("work/a.txt"), dir.join("keys"));
+        std::fs::write(&file, "").unwrap();
+        std::fs::write(&keys, "").unwrap();
+        let mut grants = Grants::default();
+        grants.add(vec![json!({"file": file})]);
+        assert!(grants.cover("write", &json!({"path": file}), None));
+        std::fs::rename(&file, dir.join("work/old")).unwrap();
+        std::os::unix::fs::symlink(&keys, &file).unwrap();
+        for path in [&file, &keys] {
+            assert!(
+                !grants.cover("write", &json!({"path": path}), None),
+                "{path:?}"
+            );
+        }
     }
 }

@@ -69,14 +69,14 @@ impl Server {
     }
 
     /// The same for `session`, and its profile. A bot's is only the owner's to set.
-    pub(super) fn told_as_it_wakes(&self, session: &Session) -> Result<Vec<Value>, String> {
+    pub(super) fn told_as_it_wakes(&self, session: &Session) -> Result<Told, String> {
         if session.bot_id.is_some() {
-            return Ok(Vec::new());
+            return Ok(Told::default());
         }
-        let mut told = self.told_of(&session.permissions, session.agent)?.commands;
+        let mut told = self.told_of(&session.permissions, session.agent)?;
         if let Some(profile) = session.untold_profile() {
             let using = profiles::using(&profile);
-            told.push(crate::intercom::desktop(
+            told.commands.push(crate::intercom::desktop(
                 self.next(),
                 "apply_profile",
                 using,
@@ -93,14 +93,30 @@ impl Session {
         had.is_some_and(|had| file != Some(had) && (file.is_some() || Path::new(had).is_file()))
     }
 
+    /// It is in another conversation: nothing is allowed yet.
+    pub(super) fn starts_anew(&mut self) {
+        self.permissions = Permissions::default();
+        self.profile = None;
+    }
+
     /// Its conversation is in `file`. In another one than it had, nothing is
     /// allowed yet.
     pub(super) fn goes_on_in(&mut self, file: String) {
-        if self.leaves(Some(&file)) {
-            self.permissions = Permissions::default();
-            self.profile = None;
+        // Its agent said it already, and what was allowed since is of this one.
+        let said = std::mem::take(&mut self.left);
+        if self.leaves(Some(&file)) && !said {
+            self.starts_anew();
         }
         self.session_file = Some(file);
+    }
+
+    /// It goes on in the folder `cwd`, where a command does something else.
+    pub(super) fn goes_to(&mut self, cwd: PathBuf) {
+        if self.cwd != cwd {
+            let is = |g: &Value| g["command"].is_string() || g["claude"].is_array();
+            self.permissions.allowed.retain(|grant| !is(grant));
+        }
+        self.cwd = cwd;
     }
 
     /// Hears in `request`, a widget of its agent, what the user allows. Whether
@@ -114,15 +130,17 @@ impl Session {
         else {
             return false;
         };
-        // One that is being tried may be left.
-        let trying = self.change.as_ref().is_some_and(Change::is_trying);
+        // One that is being tried may be left, and one that wakes hasn't taken
+        // the mode.
+        let trying = self.change.as_ref().is_some_and(Change::is_trying) || self.waking.is_some();
         if key != pi_rpc::desktop_rpc::WIDGET_KEY || self.bot_id.is_some() || trying {
             return false;
         }
         let said = lines.first().map(|line| serde_json::from_str(line));
         let said: Value = said.and_then(Result::ok).unwrap_or_default();
         let before = self.permissions.clone();
-        if said["event"] == "allowed_for_session" {
+        // Gentle Shell doesn't say it: that would be one of its extensions.
+        if self.agent.is_some() && said["event"] == "allowed_for_session" {
             for grant in said["data"]["grants"].as_array().into_iter().flatten() {
                 self.allow(grant.clone());
             }
@@ -163,13 +181,14 @@ impl Session {
     }
 
     /// Keeps the commands that Gentle Shell runs or asks about, as `event`
-    /// tells.
+    /// tells. Some tools run them apart.
     pub(super) fn note_command(&mut self, event: &Value) {
         let call = event["toolCallId"].as_str().unwrap_or_default();
         match event["type"].as_str() {
-            Some("tool_execution_start") if event["toolName"] == "bash" => {
+            Some("tool_execution_start") => {
                 if let Some(command) = event["args"]["command"].as_str() {
-                    self.commands.insert(call.into(), command.into());
+                    let is_bash = event["toolName"] == "bash";
+                    self.commands.insert(call.into(), (command.into(), is_bash));
                 }
             }
             Some("tool_execution_end") => {
@@ -190,15 +209,20 @@ impl Session {
         let (title, shown) = title.split_once('\n')?;
         let asks =
             title.starts_with("Allow guarded ") || title == "Allow recognized data-loss command?";
-        if self.agent.is_some() || !asks || !options.iter().any(|o| o == ALLOW_SESSION) {
+        if self.agent.is_some()
+            || self.bot_id.is_some()
+            || !asks
+            || !options.iter().any(|o| o == ALLOW_SESSION)
+        {
             return None;
         }
         let mut found = self
             .commands
             .values()
-            .filter(|command| is_shown_as(command, shown));
+            .filter(|(command, _)| is_shown_as(command, shown));
         let first = found.next()?;
-        found.all(|other| other == first).then_some(first)
+        let (command, is_bash) = first;
+        (*is_bash && found.all(|other| other == first)).then_some(command)
     }
 
     /// The user answered `question`: what that allows for the session. Whether
@@ -222,11 +246,152 @@ impl Session {
         };
         // For the session, Gentle Shell allows every push of the same kind.
         let answer = UiAnswer::Value(ALLOW_ONCE.into());
-        self.permissions
-            .allowed
-            .contains(&json!({"command": command}))
+        (self.permissions.allowed.iter()).any(|grant| grant["command"] == **command)
             && (self.process.as_ref())
                 .is_some_and(|process| process.respond_ui(&question.id, answer).is_ok())
+    }
+}
+
+/// What clients ask of a session that wakes, until its agent takes the mode.
+pub(super) struct Waking {
+    /// Which start it is.
+    generation: u64,
+    held: Vec<Asked>,
+}
+
+impl Waking {
+    pub(super) fn hold(&mut self, asked: Asked) {
+        self.held.push(asked);
+    }
+}
+
+/// The permission mode that `command`, a client's Desktop request, chooses.
+pub(super) fn chosen_in(command: &Value) -> Option<String> {
+    let message = command["message"].as_str()?;
+    let payload = message.strip_prefix(pi_rpc::desktop_rpc::PROMPT_COMMAND)?;
+    let payload: Value = serde_json::from_str(payload).ok()?;
+    let is = payload["method"] == "set_permission_mode";
+    known_mode(&payload["params"]["mode"]).filter(|_| is)
+}
+
+impl State {
+    /// Refuse what waits for session `id` to wake.
+    pub(super) fn refuse_waking(&mut self, id: &str, why: &str) {
+        let waking = self.session(id).and_then(|session| session.waking.take());
+        for asked in waking.into_iter().flat_map(|waking| waking.held) {
+            if let Some(client) = self.client(asked.client)
+                && client.attached.iter().any(|a| a.number == asked.attachment)
+            {
+                let error = wire::error(&json!({"id": asked.id}), why);
+                let _ = client.connection.send(&error);
+            }
+        }
+    }
+}
+
+impl Server {
+    /// What clients ask of session `id` waits until its agent takes the mode it
+    /// is told, as `trial` says. One that doesn't would go on in its own, which
+    /// can be freer: it sleeps again. [`Self::watch`] sees to it, once it
+    /// started.
+    pub(super) fn wait_for_the_mode(&self, state: &mut State, id: &str, trial: &Trial) {
+        if trial.told.is_none() {
+            return;
+        }
+        state.refuse_waking(id, engines::AGAIN);
+        if let Some(session) = state.session(id) {
+            session.waking = Some(Waking {
+                generation: trial.generation,
+                held: Vec::new(),
+            });
+        }
+    }
+
+    /// Nothing is held here, but the session's wake lock.
+    pub(super) fn watch(self: &Arc<Self>, id: &str, trial: Trial) {
+        if trial.told.is_none() {
+            return;
+        }
+        let generation = trial.generation;
+        let (server, session) = (self.clone(), id.to_string());
+        let watches = std::thread::Builder::new()
+            .name("mode".into())
+            .spawn(move || server.see_the_mode(&session, &trial));
+        if let Err(error) = watches {
+            self.sleeps_again(id, generation, &error.to_string());
+        }
+    }
+
+    fn see_the_mode(self: &Arc<Self>, id: &str, trial: &Trial) {
+        let mut since = Instant::now();
+        let why = loop {
+            let took = trial.took_mode();
+            let mut state = self.state.lock().unwrap();
+            let Some(session) = state.session(id) else {
+                return;
+            };
+            let ours = |waking: &Waking| waking.generation == trial.generation;
+            if !session.waking.as_ref().is_some_and(ours) {
+                return;
+            }
+            if session.generation != trial.generation || session.closing || session.ended.is_some()
+            {
+                let why = session.ended.clone().unwrap_or(engines::AGAIN.into());
+                return state.refuse_waking(id, &why);
+            }
+            match took {
+                Some(Ok(())) => {
+                    let waking = session.waking.take();
+                    for asked in waking.into_iter().flat_map(|waking| waking.held) {
+                        let (client, request) = (asked.client, asked.id.clone());
+                        if let Err(why) = self.write_asked(&mut state, id, asked, true)
+                            && let Some(client) = state.client(client)
+                        {
+                            let error = wire::error(&json!({"id": request}), &why);
+                            let _ = client.connection.send(&error);
+                        }
+                    }
+                    return;
+                }
+                Some(Err(why)) => break why,
+                None if !session.questions.is_empty() => since = Instant::now(),
+                None if since.elapsed() > engines::start_limit() => {
+                    break "it did not say its permission mode in time".into();
+                }
+                None => {}
+            }
+            drop(state);
+            std::thread::sleep(WAIT_STEP);
+        };
+        if let Ok(gate) = self.wake_gate(id) {
+            let _stopping = gate.lock().unwrap();
+            self.sleeps_again(id, trial.generation, &why);
+        }
+    }
+
+    /// The caller holds the wake lock.
+    fn sleeps_again(&self, id: &str, generation: u64, why: &str) {
+        // What came of a `set_model` before, which its agent would let through.
+        for client in &self.state.lock().unwrap().clients {
+            for attached in client.attached.iter().filter(|a| a.session == id) {
+                let mut pending = attached.pending.lock().unwrap();
+                for (_, asked) in pending.extract_if(|_, asked| asked.answer.is_some()) {
+                    let answer = asked.answer.unwrap_or_default();
+                    let _ = (client.connection).send(&wire::response(id, &asked.id, answer));
+                }
+            }
+        }
+        let stopped = self.end_trial(id, Some(generation));
+        let mut state = self.state.lock().unwrap();
+        let why = format!("it was put to sleep again: {why}");
+        eprintln!("session {id}: {why}");
+        state.refuse_waking(id, &why);
+        if stopped && let Some(session) = state.session(id) {
+            session.asleep_since = Some(now_ms());
+        }
+        state.refresh(id);
+        state.persist(&self.saved_path());
+        state.announce();
     }
 }
 

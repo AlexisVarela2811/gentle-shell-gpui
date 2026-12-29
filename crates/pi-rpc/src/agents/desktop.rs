@@ -10,12 +10,11 @@ use super::sessions::{self, Query};
 use super::{Agent, Link, Reply};
 use crate::desktop_rpc::{PermissionMode, SCHEMA, SessionsScope};
 
-const METHODS: [&str; 11] = [
+const METHODS: [&str; 10] = [
     "capabilities",
     "get_snapshot",
     "get_permission_mode",
     "set_permission_mode",
-    "allow_for_session",
     "list_subagents",
     "cancel_subagent",
     "list_sessions",
@@ -176,7 +175,8 @@ pub(super) fn request(
             }
             invalid("There is no such permission mode")
         }
-        // What the user allowed when another agent ran the session.
+        // What the user allowed when another agent ran the session. It isn't
+        // in `METHODS`: only the server asks it.
         Some("allow_for_session") => match params["grants"].as_array() {
             Some(grants) => {
                 pi.grants.add(grants.clone());

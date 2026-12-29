@@ -72,8 +72,9 @@ use crate::role::Role;
 use crate::saved::{self, Permissions, Saved};
 use crate::tailnet::{self, Tailscale};
 use crate::web;
-use engines::{Change, Why};
+use engines::{Change, Trial, Why};
 use models::Models;
+use permissions::Waking;
 
 /// How the server listens besides its socket.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -738,8 +739,13 @@ struct Session {
     /// The clients' `apply_profile` requests whose change is in `change`, until
     /// their answer goes out.
     noted: HashSet<String>,
-    /// The commands Gentle Shell runs now, or asks about, by their call.
-    commands: HashMap<String, String>,
+    /// The commands Gentle Shell runs now, or asks about, by their call, and
+    /// whether its `bash` does.
+    commands: HashMap<String, (String, bool)>,
+    /// While its agent, just started, hasn't taken the permission mode.
+    waking: Option<Waking>,
+    /// Its agent went to another conversation, whose file isn't known yet.
+    left: bool,
     /// Selects the dedicated launch profile on restart, not session access.
     bot_id: Option<String>,
     /// The dialogs the agent waits on, oldest first, each with when it
@@ -890,6 +896,10 @@ impl Session {
         if self.work.sync(&mut self.told) {
             self.note_activity();
         }
+        if self.told.left() {
+            self.starts_anew();
+            self.left = true;
+        }
     }
 
     fn idle_past(&self, seconds: u64) -> bool {
@@ -916,6 +926,9 @@ impl Session {
         }
         if self.change.as_ref().is_some_and(Change::is_trying) {
             return Some("that session is changing its model".into());
+        }
+        if self.waking.is_some() {
+            return Some("that session is starting".into());
         }
         if self.running {
             return Some("that session is running a turn".into());
@@ -1832,6 +1845,8 @@ impl Server {
             notice: None,
             noted: HashSet::new(),
             commands: HashMap::new(),
+            waking: None,
+            left: false,
             bot_id: entry.bot_id.clone(),
             questions: Vec::new(),
             told: Told::default(),
@@ -3282,11 +3297,17 @@ impl Server {
                 id,
                 payload,
                 pure_read,
-            } => self
-                .request(number, &session, id, pure_read, |tag| {
+            } => {
+                let asked = serde_json::from_str::<Value>(&payload).unwrap_or_default();
+                if asked["method"] == "allow_for_session" {
+                    let why = "only the server says what was allowed for the session";
+                    return Err(why.to_string().into());
+                }
+                self.request(number, &session, id, pure_read, |tag| {
                     wire::desktop_command(&payload, tag)
                 })
-                .map_err(Refusal::from),
+                .map_err(Refusal::from)
+            }
             DeviceMessage::Answer {
                 session,
                 id,
@@ -3326,7 +3347,7 @@ impl Server {
                     answer_fits(found, &id, &answer)?;
                     serial
                 };
-                self.wake_locked(number, &session)
+                self.wake_locked(number, &session, None)
                     .map_err(|refusal| refusal.reason)?;
                 let mut state = self.state.lock().unwrap();
                 state
@@ -3776,7 +3797,7 @@ impl Server {
             .ok_or(NOT_ATTACHED)?
             .number;
         let command = command(serial)?;
-        self.wake_locked(number, session)
+        self.wake_locked(number, session, permissions::chosen_in(&command))
             .map_err(|refusal| refusal.reason)?;
         let asked = Asked {
             client: number,
@@ -3828,6 +3849,16 @@ impl Server {
             return Err(NOT_ATTACHED.into());
         }
         let found = state.session(session).ok_or(NO_SESSION)?;
+        if let Some(waking) = &mut found.waking {
+            waking.hold(Asked {
+                client: number,
+                attachment: serial,
+                id,
+                pure_read,
+                command,
+            });
+            return Ok(());
+        }
         found.sync_work();
         found.told.asked(&command);
         let wrote = letters::written(&command);
@@ -3875,8 +3906,14 @@ impl Server {
     /// conversation it had, or a fresh one in its folder when it never had
     /// any; awake, nothing happens. The caller holds its wake lock
     /// ([`Self::wake_gate`]), so however many clients wake it at once, one
-    /// agent starts, and no hibernate meets the start halfway.
-    fn wake_locked(self: &Arc<Self>, number: u64, id: &str) -> Result<(), Refusal> {
+    /// agent starts, and no hibernate meets the start halfway. It starts in the
+    /// session's permission mode, or in the one that is being `chosen`.
+    fn wake_locked(
+        self: &Arc<Self>,
+        number: u64,
+        id: &str,
+        chosen: Option<String>,
+    ) -> Result<(), Refusal> {
         let (cwd, launch, agent, bot, resume, told) = {
             let mut state = self.state.lock().unwrap();
             let via = state.client(number).map(|client| client.via);
@@ -3903,7 +3940,14 @@ impl Server {
                 session.agent,
                 session.bot_id.clone(),
                 session.session_file.clone(),
-                self.told_as_it_wakes(session)?,
+                {
+                    let mode = session.permissions.mode.clone();
+                    session.permissions.mode = chosen.or(mode.clone());
+                    let told = self.told_as_it_wakes(session);
+                    // It is the session's once its agent took it.
+                    session.permissions.mode = mode;
+                    told?
+                },
             )
         };
         // A conversation that is not there is never resumed: the session
@@ -3925,7 +3969,21 @@ impl Server {
         };
         let (process, incoming, resume) =
             spawned.map_err(|why| format!("could not start its agent again: {why}"))?;
-        self.go_on_with(id, &process, incoming, resume, agent, told)?;
+        let trial = {
+            // Before anyone can ask it something.
+            let mut state = self.state.lock().unwrap();
+            let next = state
+                .session(id)
+                .map_or(0, |session| session.generation + 1);
+            let trial = Trial::new(next, &process, told.mode);
+            self.wait_for_the_mode(&mut state, id, &trial);
+            trial
+        };
+        if let Err(why) = self.go_on_with(id, &process, incoming, resume, agent, told.commands) {
+            self.state.lock().unwrap().refuse_waking(id, &why);
+            return Err(why.into());
+        }
+        self.watch(id, trial);
         eprintln!("session {id}: woken");
         Ok(())
     }
@@ -4796,6 +4854,7 @@ impl Server {
         work: Work,
     ) -> Result<(), String> {
         let id = start.id;
+        let mut trial = None;
         {
             let mut state = self.state.lock().unwrap();
             if state.stopping {
@@ -4817,6 +4876,8 @@ impl Server {
                 notice: None,
                 noted: HashSet::new(),
                 commands: HashMap::new(),
+                waking: None,
+                left: false,
                 bot_id: start.bot_id,
                 questions: Vec::new(),
                 told: Told::default(),
@@ -4843,16 +4904,23 @@ impl Server {
                 image_file: Arc::default(),
             };
             let told = self.told_as_it_wakes(&session)?;
-            if let Some(process) = &session.process {
-                tell(&id, process, told);
-            }
+            let process = session.process.clone();
             state.sessions.push(session);
+            if let Some(process) = process {
+                let started = Trial::new(0, &process, told.mode);
+                self.wait_for_the_mode(&mut state, &id, &started);
+                tell(&id, &process, told.commands);
+                trial = Some(started);
+            }
             state.parked_bots.retain(|(saved, _)| saved.id != id);
             state.persist(&self.saved_path());
             state.announce();
         }
         self.follow_later(&id, 0, incoming)?;
         self.remember_file_later(&id);
+        if let Some(trial) = trial {
+            self.watch(&id, trial);
+        }
         Ok(())
     }
 
@@ -5029,20 +5097,22 @@ impl Server {
         session.restored = false;
         session.stderr_tail = StderrTail::new();
         session.exit_code = None;
-        session.cwd = cwd;
+        session.goes_to(cwd);
         session.launch = launch;
         session.agent = agent;
         if session.leaves(resume.as_deref()) {
-            session.permissions = Permissions::default();
-            session.profile = None;
+            session.starts_anew();
         }
+        session.left = false;
         session.notice = None;
-        let told = self.told_as_it_wakes(session);
+        let told = self.told_as_it_wakes(session).unwrap_or_default();
         let generation = session.generation;
+        let mut trial = None;
         let started = match spawned {
             Ok((process, incoming)) => {
                 session.work = Work::track(&process);
-                tell(id, &process, told.unwrap_or_default());
+                trial = Some(Trial::new(generation, &process, told.mode));
+                tell(id, &process, told.commands);
                 session.process = Some(process);
                 session.ended = None;
                 session.session_file = resume;
@@ -5057,8 +5127,12 @@ impl Server {
                 None
             }
         };
+        let ended = session.ended.clone();
+        if let Some(trial) = &trial {
+            self.wait_for_the_mode(&mut state, id, trial);
+        }
         let mut told = wire::detached(id, "the session's agent restarted");
-        if let Some(why) = &session.ended {
+        if let Some(why) = &ended {
             told["error"] = json!(why);
         }
         state.refresh(id);
@@ -5072,6 +5146,9 @@ impl Server {
         if let Some(incoming) = started {
             self.follow_later(id, generation, incoming)?;
             self.remember_file_later(id);
+        }
+        if let Some(trial) = trial {
+            self.watch(id, trial);
         }
         Ok(())
     }
@@ -5383,7 +5460,7 @@ impl Server {
         if let Some(client) = self.state.lock().unwrap().client(number) {
             client.held.remove(session);
         }
-        self.wake_locked(number, session)?;
+        self.wake_locked(number, session, None)?;
         let mut state = self.state.lock().unwrap();
         let change = state.session(session).and_then(|s| s.change.as_ref());
         let trying = change.is_some_and(Change::is_trying);
@@ -6078,6 +6155,29 @@ mod tests {
             stop_details(Some(Via::Local), &StderrTail::new(), None),
             (None, Vec::new())
         );
+    }
+
+    /// What a bot may do is only the owner's to set.
+    #[test]
+    fn a_bots_allow_for_this_session_is_not_kept() {
+        let server = stopped_agent_server("bot-allows", "work", &[], 1);
+        let mut state = server.state.lock().unwrap();
+        let session = state.session("work").unwrap();
+        let start = json!({"type": "tool_execution_start", "toolCallId": "a",
+            "toolName": "bash", "args": {"command": "git push"}});
+        session.note_command(&start);
+        let question: UiRequest = serde_json::from_value(json!({"id": "q", "method": "select",
+            "title": "Allow guarded git push?\ngit push",
+            "options": ["Allow once", "Allow for this session", "Deny"]}))
+        .unwrap();
+        let answer = UiAnswer::Value("Allow for this session".into());
+        session.bot_id = Some("bot".into());
+        assert!(!session.note_allowed(&question, &answer));
+        assert_eq!(session.permissions, Permissions::default());
+        session.bot_id = None;
+        assert!(session.note_allowed(&question, &answer));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&server.paths.dir);
     }
 
     /// A server whose session `id` holds a stopped agent that wrote `lines`

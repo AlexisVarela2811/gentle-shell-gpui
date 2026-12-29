@@ -12,9 +12,9 @@ use super::*;
 /// `unsaid`, nothing was said yet, so there is no conversation file;
 /// `mode-NAME`, the permission mode it starts in; `chosen-NAME` (JSON in a
 /// string), the one it says was chosen; `hides-NAME`, it doesn't tell; `keeps-NAME`, it takes no
-/// other; `hangs-NAME`, it never answers a `set_model`; `slow-NAME`, it takes
+/// other; `only`, the one it takes; `late`, it takes one in a second; `hangs-NAME`, it never answers a `set_model`; `slow-NAME`, it takes
 /// 3 s to stop, after a line in `stops`; `busy`, it compacts; `none`, there is
-/// no model; `moved`, the conversation it is in now; `applies`, what it
+/// no model; `stays`, it cancels a `new_session`; `moved`, the conversation it is in now; `applies`, what it
 /// answers to `apply_profile`, as it goes in its line; `emit`, what the `emit` command prints. A `bash` never ends.
 pub(super) const ENGINE: &str = r#"#!/bin/sh
 who=$2
@@ -84,7 +84,10 @@ while IFS= read -r line; do
       else desktop "\\\"ok\\\":true,\\\"data\\\":{\\\"mode\\\":\\\"$mode\\\",\\\"default_mode\\\":\\\"normal\\\"$more}"; fi ;;
     *gentle:desktop*set_permission_mode*)
       mode=$(printf '%s' "$line" | sed -n 's/.*\\"mode\\":\\"\([^\\]*\)\\".*/\1/p')
-      if [ -f "keeps-$who" ] || [ "$who $mode" = 'agy super-yolo' ]; then
+      if [ -f late ]; then
+        (sleep 1; printf '%s took the mode\n' "$who" >> lines; printf '%s' "$mode" > "mode-$who"
+          desktop "\\\"ok\\\":true,\\\"data\\\":{\\\"mode\\\":\\\"$mode\\\",\\\"persisted\\\":false}") &
+      elif [ -f only ] && [ "$mode" != "$(cat only)" ] || [ -f "keeps-$who" ] || [ "$who $mode" = 'agy super-yolo' ]; then
         desktop '\"ok\":false,\"error\":{\"code\":\"x\",\"message\":\"not here\"}'
       else now=$mode; desktop "\\\"ok\\\":true,\\\"data\\\":{\\\"mode\\\":\\\"$mode\\\",\\\"persisted\\\":false}"; fi ;;
     *gentle:desktop*apply_profile*)
@@ -92,6 +95,9 @@ while IFS= read -r line; do
     *'"type":"bash"'*) ;;
     *'"type":"get_available_models"'*)
       answer "$id" get_available_models "{\"models\":[{\"id\":\"own\",\"provider\":\"$provider\",\"name\":\"Own\"}]}" ;;
+    *'"type":"new_session"'*)
+      file=$PWD/another.jsonl; : > "$file"
+      answer "$id" new_session "{\"cancelled\":$([ -f stays ] && echo true || echo false)}" ;;
     *'"type":"emit"'*) cat emit; answer "$id" emit '{}' ;;
     *) answer "$id" x '{"disposition":"handled"}' ;;
   esac
@@ -1314,4 +1320,261 @@ fn the_mode_of_a_profile_is_not_the_permission_mode() {
         assert_eq!(engines.told("gentle-shell"), "normal", "{mode}");
     }
     assert_eq!(engines.change("claude", "claude-code/opus"), "normal");
+}
+
+/// Gentle Shell takes "for this session" as every push of that kind.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_command_allowed_elsewhere_is_answered_once_each_time() {
+    let engines = Engines::new("eng-once", &[]);
+    engines.change("claude", "claude-code/opus");
+    let event = json!({"schema": "gentle-shell.desktop-rpc/v1", "kind": "event",
+        "event": "allowed_for_session", "data": {"grants": [{"command": "git push origin main"}]}});
+    engines.emit(
+        "e",
+        &[json!({"type": "extension_ui_request", "id": "w",
+        "method": "setWidget", "widgetKey": "gentle-desktop-rpc",
+        "widgetLines": [event.to_string()]})],
+    );
+    engines.change("gentle-shell", "openai/gpt-9");
+    engines.guards("q", "git push origin main");
+    assert!(engines.answered_itself("q"));
+    let answered = engines.heard("extension_ui_response").pop().unwrap();
+    assert!(answered.contains("Allow once"), "{answered}");
+}
+
+/// Its default may be freer than the session's mode.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn one_that_refuses_the_mode_as_it_wakes_does_not_go_on_in_its_default() {
+    let engines = Engines::new("eng-wake", &[("mode-gentle-shell", "yolo")]);
+    engines.desktop("set_permission_mode", json!({"mode": "normal"}));
+    engines.sleep();
+    engines.file("keeps-gentle-shell", "");
+    let prompt = json!({"type": "prompt", "message": "go on"});
+    engines
+        .client
+        .send(&relay::request(&engines.session, "p", prompt))
+        .unwrap();
+    next(&engines.client, "error");
+    assert_eq!(engines.heard("go on"), Vec::<String>::new());
+    assert!(saved_sessions(&engines.scratch).contains(r#""permissionMode":"normal""#));
+}
+
+/// What was allowed is of the conversation it was allowed in, from its first
+/// turn on.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_new_conversation_starts_with_nothing_allowed() {
+    let engines = Engines::new("eng-another", &[]);
+    waiting_for_its_file(&engines.scratch);
+    engines.allows("q1", "git push origin main");
+    // One that is cancelled leaves it where it was.
+    engines.file("stays", "");
+    engines.send("c", json!({"type": "new_session"}));
+    engines.answer("c");
+    engines.guards("q", "git push origin main");
+    assert!(engines.answered_itself("q"));
+    std::fs::remove_file(engines.project.join("stays")).unwrap();
+    engines.send("n", json!({"type": "new_session"}));
+    assert_eq!(engines.answer("n")["success"], true);
+    engines.guards("q2", "git push origin main");
+    assert!(!engines.answered_itself("q2"));
+}
+
+impl Engines {
+    /// The user allows `command`, that Gentle Shell asks about as `id`, for
+    /// the session.
+    fn allows(&self, id: &str, command: &str) {
+        self.guards(id, command);
+        self.entry(|entry| !entry["question"].is_null());
+        let allow = json!({"type": "answer", "session": self.session, "id": id,
+            "value": "Allow for this session"});
+        self.client.send(&allow).unwrap();
+        next(&self.client, "resolved");
+        self.ran(id);
+    }
+
+    /// Whether the question `id` of Gentle Shell was answered for the user,
+    /// or is one for them.
+    fn answered_itself(&self, id: &str) -> bool {
+        loop {
+            if self.entry(|_| true)["question"]["id"] == id {
+                return false;
+            }
+            let answers = self.heard("extension_ui_response");
+            if answers
+                .iter()
+                .any(|line| line.contains(&format!("\"{id}\"")))
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// The same words do something else there.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_command_allowed_in_a_folder_is_asked_in_another() {
+    let engines = Engines::new("eng-folder", &[]);
+    waiting_for_its_file(&engines.scratch);
+    engines.allows("q1", "git push origin main");
+    let other = engines.project.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let file = engines.project.join("conversation.jsonl");
+    for (at, (folder, asked)) in [(&engines.project, false), (&other, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let restart = relay::restart(
+            &engines.session,
+            folder.to_str().unwrap(),
+            None,
+            file.to_str(),
+        );
+        engines.client.send(&restart).unwrap();
+        next(&engines.client, "detached");
+        engines
+            .client
+            .send(&relay::attach(&engines.session))
+            .unwrap();
+        next(&engines.client, "snapshot");
+        // The stand-in writes in the folder where it runs.
+        let engines = Engines {
+            scratch: Scratch(engines.scratch.0.clone()),
+            client: engines.scratch.client(),
+            session: engines.session.clone(),
+            project: folder.clone(),
+        };
+        attach_for_sweep(&engines.client, &engines.session);
+        let id = format!("q2{at}");
+        engines.guards(&id, "git push origin main");
+        assert_eq!(engines.answered_itself(&id), !asked, "{folder:?}");
+        std::mem::forget(engines);
+    }
+}
+
+/// Its extensions can write any widget.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn gentle_shell_does_not_say_what_was_allowed_for_the_session() {
+    let engines = Engines::new("eng-widget", &[]);
+    let event = json!({"schema": "gentle-shell.desktop-rpc/v1", "kind": "event",
+        "event": "allowed_for_session", "data": {"grants": [{"folder": "/"}]}});
+    engines.emit(
+        "e",
+        &[json!({"type": "extension_ui_request", "id": "w",
+        "method": "setWidget", "widgetKey": "gentle-desktop-rpc",
+        "widgetLines": [event.to_string()]})],
+    );
+    engines.change("claude", "claude-code/opus");
+    assert_eq!(engines.granted("claude"), None);
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn no_client_says_what_was_allowed_for_the_session() {
+    let engines = Engines::new("eng-client", &[]);
+    engines.change("claude", "claude-code/opus");
+    let payload = json!({"schema": "gentle-shell.desktop-rpc/v1", "requestId": "a",
+        "method": "allow_for_session", "params": {"grants": [{"folder": "/"}]}});
+    let ask = relay::desktop(&engines.session, "a", &payload.to_string());
+    engines.client.send(&ask).unwrap();
+    let error = next(&engines.client, "error");
+    assert_eq!(
+        error["message"],
+        "only the server says what was allowed for the session"
+    );
+    assert_eq!(engines.granted("claude"), None);
+}
+
+/// Nobody reads the mode it starts in, nor sends it anything in that one.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn one_that_wakes_takes_the_mode_before_anything_else() {
+    let engines = Engines::new("eng-first", &[("mode-gentle-shell", "yolo")]);
+    engines.desktop("set_permission_mode", json!({"mode": "auto"}));
+    engines.sleep();
+    engines.file("late", "");
+    engines.send("p", json!({"type": "prompt", "message": "go on"}));
+    let mode = engines.desktop("get_permission_mode", json!({}));
+    assert_eq!(mode["mode"], "auto");
+    let lines = engines.read("lines");
+    let at = |what: &str| lines.lines().position(|line| line.contains(what)).unwrap();
+    assert!(at("took the mode") < at("go on"), "{lines}");
+}
+
+/// The way out when it refuses the one the session has.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_mode_chosen_for_one_that_sleeps_is_the_one_it_wakes_in() {
+    let engines = Engines::new("eng-choose", &[]);
+    engines.desktop("set_permission_mode", json!({"mode": "auto"}));
+    engines.sleep();
+    engines.file("only", "normal");
+    engines.send("p", json!({"type": "prompt", "message": "go on"}));
+    let error = next(&engines.client, "error");
+    assert_eq!(error["id"], "p");
+    assert_eq!(
+        error["message"],
+        "it was put to sleep again: it refused the permission mode auto: not here"
+    );
+    let said = engines.desktop("set_permission_mode", json!({"mode": "normal"}));
+    assert_eq!(said["mode"], "normal");
+    engines.send("p", json!({"type": "prompt", "message": "go on"}));
+    engines.answer("p");
+    assert_eq!(engines.heard("go on").len(), 1);
+}
+
+/// The one from before may be freer in its default too.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn one_that_comes_back_and_refuses_the_mode_does_not_go_on() {
+    let engines = Engines::new("eng-backno", &[("mode-gentle-shell", "yolo")]);
+    engines.desktop("set_permission_mode", json!({"mode": "normal"}));
+    engines.file("fails-claude", "agent-rpc: no claude\n");
+    engines.file("keeps-gentle-shell", "");
+    engines.choose("m", "claude-code/opus");
+    assert_eq!(engines.answer("m")["error"], "no claude");
+    engines.entry(|entry| entry["hibernated"] == true);
+    engines.send("p", json!({"type": "prompt", "message": "go on"}));
+    next(&engines.client, "error");
+    assert_eq!(engines.heard("go on"), Vec::<String>::new());
+}
+
+/// Gentle Shell shows a part of a long command, and more than one can be it.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_command_that_could_be_another_is_asked() {
+    let engines = Engines::new("eng-part", &[]);
+    let long = format!("git push origin main {}", "x".repeat(200));
+    engines.allows("q1", &long);
+    let start = |id: &str, tool: &str, command: &str| {
+        json!({"type": "tool_execution_start", "toolCallId": id, "toolName": tool,
+            "args": {"command": command}})
+    };
+    let end = |id: &str| json!({"type": "tool_execution_end", "toolCallId": id});
+    let asks = |id: &str| {
+        json!({"type": "extension_ui_request", "id": id, "method": "select",
+            "title": format!("Allow guarded git push?\n{}…", &long[..179]),
+            "options": ["Allow once", "Allow for this session", "Deny"]})
+    };
+    engines.emit("a", &[start("a", "bash", &long), asks("alone"), end("a")]);
+    assert!(engines.answered_itself("alone"));
+    let other = format!("{long}; git push --force");
+    let both = [
+        start("b", "bash", &long),
+        start("c", "bash_background", &other),
+        asks("both"),
+    ];
+    engines.emit("b", &both);
+    assert!(!engines.answered_itself("both"));
+    let deny = json!({"type": "answer", "session": engines.session, "id": "both",
+        "value": "Deny"});
+    engines.client.send(&deny).unwrap();
+    next(&engines.client, "resolved");
+    engines.emit("e", &[end("b"), asks("apart")]);
+    assert!(!engines.answered_itself("apart"));
 }

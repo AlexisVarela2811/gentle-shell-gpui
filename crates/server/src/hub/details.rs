@@ -75,6 +75,8 @@ pub struct Told {
     switches: Vec<String>,
     /// It went to another conversation, whose file isn't known yet.
     moved: bool,
+    /// The same, until that is heard with [`Self::left`].
+    left: bool,
     /// Something the list says may have changed since [`Self::changed`].
     news: bool,
 }
@@ -86,6 +88,7 @@ impl Told {
         if self.leaves(record) {
             *self = Self {
                 moved: true,
+                left: true,
                 news: true,
                 // Never the same one twice: these are others.
                 agents_rev: self.agents_rev,
@@ -121,6 +124,11 @@ impl Told {
     /// Whether there is one to tell.
     pub fn has_letters(&self) -> bool {
         self.letters.any()
+    }
+
+    /// Whether it went to another conversation since the last time.
+    pub fn left(&mut self) -> bool {
+        std::mem::take(&mut self.left)
     }
 
     /// Whether something the list says may have changed since the last time.

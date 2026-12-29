@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::grants;
+use super::grants::{self, Guard};
 use super::pi::{End, Pi, Usage};
 use super::questions::{Next, Questions};
 use super::subagents::Task;
@@ -270,20 +270,23 @@ impl Claude {
         let always = for_session(&request["permission_suggestions"]);
         // Out of claude's sandbox it is another thing.
         let is_plain = input["dangerouslyDisableSandbox"] != true;
-        if is_plain && pi.grants.has(&always) {
+        let blocked = request["blocked_path"].as_str().map(String::from);
+        let is_guarded = blocked.is_some() || request["decision_reason_type"] == "safetyCheck";
+        let guards = is_guarded.then_some(Guard(blocked));
+        if is_plain && !is_guarded && pi.grants.has(&always) {
             allow(link, id, &input, &always);
             return;
         }
-        if is_plain && pi.grants.cover(name, &args) {
+        if is_plain && pi.grants.cover(name, &args, guards.as_ref()) {
             allow(link, id, &input, &[]);
             return;
         }
         let mut grants = Vec::new();
         if is_plain {
             grants.push(json!({"claude": always}));
-            grants.extend(grants::of_call(name, &args));
+            grants.extend(grants::of_call(name, &args, guards.as_ref()));
             if always.iter().any(|update| update["mode"] == "acceptEdits") {
-                grants.push(json!({"folder": pi.log.cwd}));
+                grants.extend(grants::of_folder(Path::new(&pi.log.cwd)));
             }
         }
         let mut options = vec![ALLOW.to_string(), DENY.to_string()];

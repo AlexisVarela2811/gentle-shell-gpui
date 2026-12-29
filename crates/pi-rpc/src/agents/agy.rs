@@ -708,12 +708,12 @@ impl Agy {
                 let cwd = &call["rawInput"]["Cwd"];
                 let is_here = cwd.is_null() || *cwd == json!(self.cwd);
                 if is_here
-                    && pi.grants.cover(name, &args)
+                    && pi.grants.cover(name, &args, None)
                     && let Some(yes) = of_kind("allow_once")
                 {
                     return respond(link, &id, choose(yes));
                 }
-                let grant = grants::of_call(name, &args).filter(|_| is_here);
+                let grant = grants::of_call(name, &args, None).filter(|_| is_here);
                 let title = permission_title(name, &args, call["rawInput"]["toolSummary"].as_str());
                 let offered = params["options"].as_array().into_iter().flatten();
                 let options: Vec<_> = offered

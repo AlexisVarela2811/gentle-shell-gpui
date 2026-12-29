@@ -13,6 +13,18 @@ fn claude_wants(tool: &str, input: Value, suggestions: Value) -> Folder {
     folder
 }
 
+/// Claude says in `steps` why it asks, too.
+fn because(steps: &mut [Value], why: &Value) {
+    for step in steps {
+        let request = step.pointer_mut("/say/request");
+        if let Some(request) = request.filter(|it| it["subtype"] == "can_use_tool") {
+            for (key, value) in why.as_object().unwrap() {
+                request[key] = value.clone();
+            }
+        }
+    }
+}
+
 fn agy_wants(tool: &str, input: Value) -> Folder {
     let mut options = allow_or_deny();
     let always = json!({"optionId": "all", "name": "Always here", "kind": "allow_always"});
@@ -116,7 +128,9 @@ fn edits_allowed_in_one_stay_edits_in_the_others() {
     let none = json!([]);
     let mode = json!([{"type": "setMode", "mode": "acceptEdits", "destination": "session"}]);
     let claude = with_claude();
-    let file = |name: &str| claude.work.join(name);
+    // Where it really is.
+    let work = claude.work.canonicalize().unwrap();
+    let file = |name: &str| work.join(name);
     let edit = |name: &str| json!({"file_path": file(name), "old_string": "a", "new_string": "b"});
     claude.script(0, &asks_permission("Edit", edit("a.txt"), mode.clone()));
     let grants = turn(&claude, &none, None).unwrap();
@@ -157,5 +171,72 @@ fn edits_allowed_in_one_stay_edits_in_the_others() {
     for (name, asked) in [("a.txt", false), ("b.txt", true)] {
         let folder = claude_wants("Edit", edit(name), mode.clone());
         assert_eq!(turn(&folder, &grants, None).is_some(), asked, "{name}");
+    }
+}
+
+/// Real claude 2.1.354 sends these suggestions: the same for an ordinary edit
+/// as for a file it guards, and for a command its rule covers as for another
+/// that it asks about for where it writes.
+#[test]
+fn what_claude_suggests_again_is_not_what_was_allowed() {
+    let none = json!([]);
+    let mode = json!([{"type": "setMode", "mode": "acceptEdits", "destination": "session"}]);
+    let folder = with_claude();
+    let file = |name: &str| folder.work.join(name);
+    let write = |name: &str| json!({"file_path": file(name), "content": "x"});
+    folder.script(0, &asks_permission("Write", write("a.txt"), mode.clone()));
+    let grants = turn(&folder, &none, None).unwrap();
+    for guarded in [".git/hooks/pre-commit", ".claude/settings.json", ".bashrc"] {
+        let folder = claude_wants("Write", write(guarded), mode.clone());
+        assert!(turn(&folder, &grants, None).is_some(), "{guarded}");
+    }
+    let run = |command: &str| json!({"command": command});
+    let guarded = |command: &str, path: &str, suggestions: Value| {
+        let mut steps = asks_permission("Bash", run(command), suggestions);
+        because(&mut steps, &json!({"blocked_path": path}));
+        let folder = with_claude();
+        folder.script(0, &steps);
+        folder
+    };
+    let build = claude_wants("Bash", run("npm run build"), rule("npm run *"));
+    let grants = turn(&build, &none, None).unwrap();
+    let outside = guarded("npm run other > ../out.txt", "/out.txt", rule("npm run *"));
+    assert!(turn(&outside, &grants, None).is_some());
+    let hooks = json!([{"type": "addDirectories", "directories": ["/w/.git/hooks"],
+        "destination": "session"}]);
+    let lint = claude_wants("Bash", run("npm run lint > .git/hooks/log"), hooks.clone());
+    let grants = turn(&lint, &none, None).unwrap();
+    let other = claude_wants("Bash", run("echo x > .git/hooks/pre-commit"), hooks);
+    assert!(turn(&other, &grants, None).is_some());
+}
+
+/// The same command, to the letter, writes in the same place; what claude
+/// says it can't allow by itself is asked when that isn't what was allowed.
+#[test]
+fn what_claude_guards_is_allowed_only_with_the_same_path() {
+    let input = json!({"command": "npm run build > ../out.txt"});
+    let wants = |more: Value| {
+        let mut steps = asks_permission("Bash", input.clone(), rule("npm run *"));
+        because(&mut steps, &more);
+        let folder = with_claude();
+        folder.script(0, &steps);
+        folder
+    };
+    let blocked = |path: &str| json!({"blocked_path": path});
+    let safety = json!({"decision_reason_type": "safetyCheck"});
+    let none = json!([]);
+    let allowed = turn(&wants(blocked("/out.txt")), &none, None).unwrap();
+    let plain = turn(&wants(json!({})), &none, None).unwrap();
+    for (grants, now, asked) in [
+        (&allowed, blocked("/out.txt"), false),
+        (&allowed, blocked("/other.txt"), true),
+        (&allowed, safety.clone(), true),
+        (&allowed, json!({}), false),
+        (&plain, blocked("/out.txt"), true),
+        (&plain, safety, true),
+        (&plain, json!({}), false),
+    ] {
+        let is = turn(&wants(now.clone()), grants, None).is_some();
+        assert_eq!(is, asked, "{now} after {grants}");
     }
 }

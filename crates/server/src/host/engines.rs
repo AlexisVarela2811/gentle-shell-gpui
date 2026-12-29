@@ -13,7 +13,7 @@ use super::*;
 /// may have to install its harness first.
 const START: Duration = Duration::from_secs(120);
 
-fn start_limit() -> Duration {
+pub(super) fn start_limit() -> Duration {
     #[cfg(debug_assertions)]
     if let Some(seconds) = std::env::var("GENTLE_SHELL_SERVER_TEST_START_SECS")
         .ok()
@@ -34,7 +34,7 @@ const LOOK: Duration = Duration::from_millis(200);
 const REPLACED: &str = "Another model was chosen instead";
 /// The permission mode that asks.
 const ASKS: &str = "normal";
-const AGAIN: &str = "the session was started again";
+pub(super) const AGAIN: &str = "the session was started again";
 const NO_MODEL: &str = "set_model needs a provider and a modelId";
 
 /// A session's change of what runs it, while a thread does it.
@@ -154,18 +154,34 @@ struct Engine {
 }
 
 /// One started, which hasn't taken the model.
-struct Trial {
-    generation: u64,
+pub(super) struct Trial {
+    pub(super) generation: u64,
     process: Arc<PiProcess>,
     /// The permission mode it was told, with the tag of that request, and all
     /// it says since.
-    told: Option<(String, u64)>,
+    pub(super) told: Option<(String, u64)>,
     said: async_channel::Receiver<Value>,
 }
 
 impl Trial {
+    /// `process`, about to be started as `generation` and told that mode.
+    pub(super) fn new(
+        generation: u64,
+        process: &Arc<PiProcess>,
+        told: Option<(String, u64)>,
+    ) -> Self {
+        let (sink, said) = async_channel::unbounded();
+        process.tap(sink);
+        Self {
+            generation,
+            process: process.clone(),
+            told,
+            said,
+        }
+    }
+
     /// Whether it took the permission mode, once it said so.
-    fn took_mode(&self) -> Option<Result<(), String>> {
+    pub(super) fn took_mode(&self) -> Option<Result<(), String>> {
         let Some((mode, tag)) = &self.told else {
             return Some(Ok(()));
         };
@@ -232,6 +248,9 @@ impl State {
         let Some(session) = self.session(id) else {
             return Settled::No;
         };
+        if session.waking.is_some() {
+            return Settled::Soon;
+        }
         let sent = session.work.pending.values().copied().min();
         let old = |since: Option<Instant>| since.is_some_and(|since| since.elapsed() > MOMENT);
         if launching.values().any(|session| session == id)
@@ -585,7 +604,7 @@ impl Server {
             change.and_then(|change| Some(change.held.first()?.client))
         };
         if let Some(client) = waker
-            && let Err(refusal) = self.wake_locked(client, id)
+            && let Err(refusal) = self.wake_locked(client, id, None)
         {
             let mut state = self.state.lock().unwrap();
             let held = state.let_go(id);
@@ -736,18 +755,13 @@ impl Server {
             resume.as_deref(),
             engine.model.as_ref(),
         )?;
-        let (sink, said) = async_channel::unbounded();
-        process.tap(sink);
-        let generation = self.go_on_with(id, &process, incoming, resume, engine.agent, first)?;
+        // It isn't known which start it is yet.
+        let mut trial = Trial::new(0, &process, told.mode);
+        trial.generation = self.go_on_with(id, &process, incoming, resume, engine.agent, first)?;
         if let Some(profile) = profile.filter(|_| engine.agent.is_none()) {
             self.tell_profile(id, &process, &profile, start_limit());
         }
-        Ok(Trial {
-            generation,
-            process,
-            told: told.mode,
-            said,
-        })
+        Ok(trial)
     }
 
     /// How `trial` took `choice`, whose `answer` this waits for: as long as it
@@ -851,7 +865,7 @@ impl Server {
 
     /// Stop the one started as `generation`, if it was. False when the session
     /// is no longer the same.
-    fn end_trial(&self, id: &str, generation: Option<u64>) -> bool {
+    pub(super) fn end_trial(&self, id: &str, generation: Option<u64>) -> bool {
         let Some(generation) = generation else {
             return self.state.lock().unwrap().session(id).is_some();
         };
@@ -895,6 +909,7 @@ impl Server {
             })
         };
         let started = self.start_engine(id, back, None);
+        let mut back_again = None;
         let mut state = self.state.lock().unwrap();
         // Told already when it ended as it started.
         let waits = pending.and_then(|pending| pending.lock().unwrap().remove(REFUSAL));
@@ -912,7 +927,9 @@ impl Server {
                 if let Some(change) = state.session(id).and_then(|s| s.change.as_mut()) {
                     change.held = models;
                 }
+                self.wait_for_the_mode(&mut state, id, &trial);
                 self.write_held(&mut state, id);
+                back_again = Some(trial);
             }
             Err(error) => {
                 if let Some(record) = record {
@@ -938,6 +955,10 @@ impl Server {
         state.refresh(id);
         state.persist(&self.saved_path());
         state.announce();
+        drop(state);
+        if let Some(trial) = back_again {
+            self.watch(id, trial);
+        }
     }
 }
 
