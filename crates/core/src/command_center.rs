@@ -1975,14 +1975,13 @@ impl<K: PartialEq> Tie<K> {
     }
 }
 
-/// The last exchange of a session: it begins when the user or another one
-/// writes to it something that isn't an answer.
+/// Where an exchange of a session began: with a message that isn't an answer,
+/// of the user or of another one. The last one it has is the one it is in.
 #[derive(Debug)]
-struct Exchange<K> {
+struct Start<K> {
     of: Party<K>,
-    /// The message that began it, and the one before.
-    began: u64,
-    before: u64,
+    /// Which one of all the messages it was, and when.
+    at: u64,
     since: u64,
 }
 
@@ -2012,9 +2011,10 @@ pub struct Traffic<K> {
     /// The last one between each two, also of the ones not tied any more.
     last: Vec<Message<K>>,
     known: Vec<String>,
-    /// How many messages there have been, and the exchange each session is in.
+    /// How many messages there have been, and which ones began an exchange, the
+    /// first ones first.
     count: u64,
-    exchanges: Vec<Exchange<K>>,
+    starts: Vec<Start<K>>,
     halves: Vec<Half<K>>,
     lights: Vec<Light<K>>,
     waiting: Vec<Light<K>>,
@@ -2035,7 +2035,7 @@ impl<K> Default for Traffic<K> {
             last: Vec::new(),
             known: Vec::new(),
             count: 0,
-            exchanges: Vec::new(),
+            starts: Vec::new(),
             halves: Vec::new(),
             lights: Vec::new(),
             waiting: Vec::new(),
@@ -2108,8 +2108,8 @@ impl<K: Clone + PartialEq> Traffic<K> {
             }
             self.between.push(tie);
         }
-        let asks = message.from == Party::You || message.between_sessions();
-        if asks && message.said == Said::Message && matches!(message.to, Party::Session(_)) {
+        let asks = message.between_sessions() && message.said == Said::Message;
+        if asks && matches!(message.to, Party::Session(_)) {
             self.begins(&message.to, at.1, now);
         }
         if !seen {
@@ -2157,7 +2157,7 @@ impl<K: Clone + PartialEq> Traffic<K> {
         }
     }
 
-    /// The user wrote to `to` somewhere else, not on the map: what it writes
+    /// The conversation of `to` has a new message of the user: what it writes
     /// from here on is another notice and another exchange.
     pub fn turn(&mut self, to: &Party<K>, now: u64) {
         self.count += 1;
@@ -2165,30 +2165,37 @@ impl<K: Clone + PartialEq> Traffic<K> {
         self.begins(to, self.count, now);
     }
 
-    /// The message `at` begins another exchange of `of`, unless that one or a
-    /// later one already did.
+    /// The message `at` begins an exchange of `of`, once.
     fn begins(&mut self, of: &Party<K>, at: u64, now: u64) {
-        let mut exchanges = self.exchanges.iter_mut();
-        let Some(exchange) = exchanges.find(|exchange| exchange.of == *of) else {
-            self.exchanges.push(Exchange {
-                of: of.clone(),
-                began: at,
-                before: 0,
-                since: now,
-            });
+        if self.starts_of(of).any(|start| start.at == at) {
             return;
-        };
-        if at > exchange.began {
-            exchange.before = std::mem::replace(&mut exchange.began, at);
-            exchange.since = now;
         }
+        self.starts.push(Start {
+            of: of.clone(),
+            at,
+            since: now,
+        });
+        self.starts.sort_by_key(|start| start.at);
+        // Only the halves that are remembered may still take theirs back.
+        let mut over = self.starts_of(of).count().saturating_sub(REMEMBERED + 1);
+        self.starts.retain(|start| {
+            let goes = over > 0 && start.of == *of;
+            over -= usize::from(goes);
+            !goes
+        });
+    }
+
+    /// The messages that began an exchange of `of`, the last one first.
+    fn starts_of(&self, of: &Party<K>) -> impl Iterator<Item = &Start<K>> {
+        self.starts
+            .iter()
+            .rev()
+            .filter(move |start| start.of == *of)
     }
 
     /// The message that began the last exchange of `of`.
     fn began(&self, of: &Party<K>) -> u64 {
-        let mut exchanges = self.exchanges.iter();
-        let exchange = exchanges.find(|exchange| exchange.of == *of);
-        exchange.map_or(0, |exchange| exchange.began)
+        self.starts_of(of).next().map_or(0, |start| start.at)
     }
 
     /// What joins `of` to the others in its last exchange, the first ones
@@ -2204,12 +2211,10 @@ impl<K: Clone + PartialEq> Traffic<K> {
     /// or another exchange begins, and how much of it is gone at `now`, from 0
     /// to 1.
     pub fn leaves(&self, of: &Party<K>, now: u64) -> Vec<(&Tie<K>, f32)> {
-        let mut exchanges = self.exchanges.iter();
-        let exchange = exchanges.find(|exchange| exchange.of == *of);
-        let (began, before, went) = exchange.map_or((0, 0, 1.), |exchange| {
-            let went = passed(exchange.since, now);
-            (exchange.began, exchange.before, went)
-        });
+        let mut starts = self.starts_of(of);
+        let last = starts.next();
+        let (began, went) = last.map_or((0, 1.), |last| (last.at, passed(last.since, now)));
+        let before = starts.next().map_or(0, |start| start.at);
         let from = if went < 1. { before } else { began };
         let at = |tie: &Tie<K>| tie.end(of, tie.at);
         let gone = self.gone.iter();
@@ -2222,12 +2227,9 @@ impl<K: Clone + PartialEq> Traffic<K> {
     }
 
     /// What a session writes to different ones while what it wrote before is
-    /// up is one notice, which a single note over it says; what the user
-    /// writes to it begins another.
+    /// up is one notice, which a single note over it says, until the user
+    /// writes to it ([`Self::turn`]).
     fn notice(&mut self, message: &Message<K>, now: u64) {
-        if message.from == Party::You && message.said == Said::Message {
-            self.close_notice(&message.to);
-        }
         if !message.between_sessions() || !matches!(message.from, Party::Session(_)) {
             return;
         }
@@ -2473,10 +2475,7 @@ impl<K: Clone + PartialEq> Traffic<K> {
         whole.said = self.said(&whole);
         if whole.said == Said::Reply {
             // It is known now that it answers: it began no exchange.
-            let mut exchanges = self.exchanges.iter_mut();
-            if let Some(exchange) = exchanges.find(|exchange| exchange.began == half.at) {
-                exchange.began = exchange.before;
-            }
+            self.starts.retain(|start| start.at != half.at);
         }
         // A light on its way goes on to where it went.
         let lights = self.lights.iter_mut().map(|light| &mut light.message);
@@ -2619,14 +2618,14 @@ impl<K: Clone + PartialEq> Traffic<K> {
             let to = notice.to.iter_mut().flatten();
             to.for_each(|(who, _)| rekey(who));
         }
-        for exchange in &mut self.exchanges {
-            rekey(&mut exchange.of);
+        for start in &mut self.starts {
+            rekey(&mut start.of);
         }
         if !changed {
             return;
         }
         // One that already wrote or heard by its new name too is one session:
-        // its last message with each other one holds, and its last exchange.
+        // its last message with each other one holds.
         for ix in (0..self.between.len()).rev() {
             let mut after = self.between[ix + 1..].iter();
             if after.any(|tie| tie.message.along(&self.between[ix].message)) {
@@ -2639,8 +2638,6 @@ impl<K: Clone + PartialEq> Traffic<K> {
                 self.last.remove(ix);
             }
         }
-        let exchanges = &mut self.exchanges;
-        exchanges.sort_by_key(|exchange| std::cmp::Reverse(exchange.began));
     }
 
     /// What joins the sessions that wrote to each other, the first ones joined
@@ -4601,24 +4598,25 @@ mod tests {
         assert_eq!(notes(&traffic, TRAVEL), [over_sender(1, "all", 2)]);
     }
 
-    /// S8: what the user writes to a session begins another notice of it, and
-    /// an answer to its question doesn't.
+    /// S8: a message of the user begins another notice of the session as its
+    /// conversation has it, not as it is sent.
     #[test]
     fn a_turn_begins_another_notice() {
-        for (said, told) in [(Said::Message, 1), (Said::Reply, 2)] {
+        for (enters, told) in [(true, 1), (false, 2)] {
             let mut traffic = Traffic::default();
             traffic.tell(message(1, 2, "one"), None, true, 0);
             traffic.step(0, ALL);
-            let mut yours = message(0, 1, "go on");
-            yours.said = said;
-            traffic.tell(yours, None, true, 1000);
+            traffic.tell(message(0, 1, "go on"), None, true, 1000);
+            if enters {
+                traffic.turn(&Party::Session(1), 1000);
+            }
             traffic.tell(message(1, 3, "two"), None, true, 1000);
             traffic.step(1000, ALL);
             let two = traffic
                 .over_cards()
                 .into_iter()
                 .find(|note| note.message.text == "two");
-            assert_eq!(two.unwrap().told, told, "{said:?}");
+            assert_eq!(two.unwrap().told, told, "{enters}");
         }
     }
 
@@ -4664,9 +4662,11 @@ mod tests {
         };
         tell(1, 2, "one", 0);
         tell(1, 3, "one", 0);
-        tell(0, 1, "go on", 1000);
-        tell(1, 2, "two", 1100);
-        tell(1, 5, "two", 1100);
+        traffic.turn(&Party::Session(1), 1000);
+        for to in [2, 5] {
+            traffic.tell(message(1, to, "two"), None, true, 1100);
+            traffic.step(1100, ALL);
+        }
         let listed = traffic.listed().into_iter();
         let listed = listed.filter(|note| note.told > 1);
         let listed: Vec<_> = listed
@@ -4968,14 +4968,15 @@ mod tests {
             now += 1000;
             traffic.tell(message(from, to, text), None, false, now);
         };
-        tell(&mut traffic, 0, 1, "tell them");
         tell(&mut traffic, 1, 2, "to 2");
         tell(&mut traffic, 1, 3, "to 3");
         assert_eq!(arrows(&traffic, 1), ["to 2", "to 3"]);
         tell(&mut traffic, 0, 1, "and that one");
+        assert_eq!(arrows(&traffic, 1).len(), 2, "it doesn't have it yet");
+        traffic.turn(&Party::Session(1), 3000);
         assert!(arrows(&traffic, 1).is_empty());
-        assert_eq!(leaving(&traffic, 1, 4100), ["to 2", "to 3"]);
-        assert!(leaving(&traffic, 1, 4000 + ARRIVAL).is_empty());
+        assert_eq!(leaving(&traffic, 1, 3100), ["to 2", "to 3"]);
+        assert!(leaving(&traffic, 1, 3000 + ARRIVAL).is_empty());
         tell(&mut traffic, 1, 4, "to 4");
         assert_eq!(arrows(&traffic, 1), ["to 4"]);
         assert_eq!(arrows(&traffic, 2), ["to 2"], "it is still its last one");
@@ -4988,13 +4989,13 @@ mod tests {
         assert_eq!(arrows(&traffic, 5), ["from 5"]);
 
         // Again the same way, in another exchange: for who wrote it comes anew.
-        tell(&mut traffic, 0, 1, "again");
+        traffic.turn(&Party::Session(1), 7000);
         tell(&mut traffic, 1, 2, "to 2 again");
         let of = |of| {
             let of = Party::Session(of);
-            traffic.exchange(&of)[0].grown(&of, 0, 9000)
+            traffic.exchange(&of)[0].grown(&of, 0, 7000)
         };
-        assert_eq!(traffic.between.last().unwrap().since.0, 9000);
+        assert_eq!(traffic.between.last().unwrap().since.0, 7000);
         assert_eq!((of(1), of(2)), (0., 1.));
     }
 
@@ -5091,6 +5092,35 @@ mod tests {
             traffic.tell_end(second, id("a"), false, 3010);
             assert_eq!(arrows(&traffic, 1).len(), had, "{sender_first}");
             assert!(arrows(&traffic, 1).contains(&"answer"));
+        }
+    }
+
+    /// S3: two that turn out to be answers, told in halves one within the other,
+    /// leave the exchange as it was, whichever is known first.
+    #[test]
+    fn halves_of_answers_leave_the_exchange_as_it_was() {
+        for order in [[2, 3], [3, 2]] {
+            let mut traffic = Traffic::default();
+            traffic.turn(&Party::Session(1), 0);
+            for to in [4, 2, 3] {
+                traffic.tell(message(1, to, &format!("to {to}")), None, false, 0);
+            }
+            let id = |from: u32| Some(from.to_string());
+            let answer = |from: u32| message(from, 1, &from.to_string());
+            for from in [2, 3] {
+                let mut got = answer(from);
+                got.from = Party::Machine("box".into());
+                traffic.tell_end(got, id(from), false, 1000);
+            }
+            assert_eq!(arrows(&traffic, 1), ["3"], "it may be all there is");
+            for from in order {
+                let mut wrote = answer(from);
+                wrote.to = Party::Machine("here".into());
+                traffic.tell_end(wrote, id(from), false, 2000);
+            }
+            let mut its = arrows(&traffic, 1);
+            its.sort_unstable();
+            assert_eq!(its, ["2", "3", "to 4"], "{order:?}");
         }
     }
 

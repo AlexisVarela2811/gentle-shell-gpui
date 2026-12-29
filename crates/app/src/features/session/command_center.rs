@@ -500,7 +500,7 @@ impl SessionView {
             "message_end" if event["message"]["role"] == "user" => {
                 let text = content_text(&event["message"]["content"]);
                 if !is_agent_wake(text.trim()) {
-                    cx.emit(SessionEvent::UserWrote(text));
+                    cx.emit(SessionEvent::UserWrote);
                 }
                 return;
             }

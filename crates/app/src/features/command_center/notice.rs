@@ -149,8 +149,9 @@ impl CommandCenter {
 
     /// What each card says of its session's last notice, when it went to
     /// several and has something the user didn't see. Choosing the session is
-    /// seeing it, while the panel shows its conversation; its card changes only
-    /// once the user leaves it, so the map doesn't move under its arrows.
+    /// seeing it, while the panel shows its conversation; its card gets or loses
+    /// that line only once the user leaves it, so the map doesn't move under its
+    /// arrows: with no such notice any more, it says the last one.
     pub(super) fn notices_on_cards(&mut self, cx: &App) -> HashMap<SessionKey, String> {
         let chosen = self.recipient().filter(|to| to.subagent.is_none());
         let chosen = chosen.filter(|to| self.place(&to.talk, cx) == Place::Here);
@@ -162,19 +163,23 @@ impl CommandCenter {
             let notice = agent.and_then(|agent| agent.read(cx).notice());
             let notice = notice.filter(Notice::to_many);
             let seen = self.seen_notices.get(&entry.key);
-            let mut news = notice.as_ref().is_some_and(|notice| notice.is_news(seen));
-            let chosen = chosen.as_ref() == Some(&entry.key);
-            if chosen {
-                news = self.marked.get_or_insert((entry.key.clone(), news)).1;
+            let news = notice.as_ref().is_some_and(|notice| notice.is_news(seen));
+            let mut says = notice.as_ref().map(|notice| mark(notice, cx));
+            if chosen.as_ref() == Some(&entry.key) {
+                let first = says.clone().filter(|_| news);
+                let (_, held) = self.marked.get_or_insert((entry.key.clone(), first));
+                if held.is_some() && says.is_some() {
+                    *held = says;
+                }
+                says = held.clone();
+                if let Some(notice) = notice {
+                    self.seen_notices.insert(entry.key.clone(), notice.seen());
+                }
+            } else {
+                says = says.filter(|_| news);
             }
-            let Some(notice) = notice else {
-                continue;
-            };
-            if chosen {
-                self.seen_notices.insert(entry.key.clone(), notice.seen());
-            }
-            if news {
-                marks.insert(entry.key.clone(), mark(&notice, cx));
+            if let Some(says) = says {
+                marks.insert(entry.key.clone(), says);
             }
         }
         marks

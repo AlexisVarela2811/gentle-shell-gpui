@@ -162,9 +162,6 @@ pub struct CommandCenter {
     /// The messages taken by sessions whose agent didn't say yet whether it
     /// takes them.
     on_the_way: Vec<OnTheWay>,
-    /// What was sent from here that the conversation of its session didn't say
-    /// yet: it was already told as it was sent.
-    unheard: Vec<(SessionKey, String)>,
     /// What came of the last message or answer, under the field.
     note: Option<Note>,
     /// Takes away what says that something was sent.
@@ -191,9 +188,9 @@ pub struct CommandCenter {
     /// What the user saw of the last notice of each session, by choosing it,
     /// while the app is open.
     seen_notices: HashMap<SessionKey, Seen>,
-    /// The chosen session, and whether its card said its last notice as it was
-    /// chosen: it stays so until the user leaves it.
-    marked: Option<(SessionKey, bool)>,
+    /// The chosen session, and what its card says of its last notice, if it did
+    /// as it was chosen: it stays there until the user leaves it.
+    marked: Option<(SessionKey, Option<String>)>,
     /// And every subagent; the ones past the first take this height, px at
     /// 100 %, once their list unfolds.
     all_subagents: bool,
@@ -523,7 +520,6 @@ impl CommandCenter {
             first: None,
             picks: false,
             on_the_way: Vec::new(),
-            unheard: Vec::new(),
             note: None,
             fading: None,
             counting: None,
@@ -882,10 +878,6 @@ impl CommandCenter {
         self.for_you.rekey(&from.key, &to.key);
         self.traffic
             .rekey(|key| (*key == from.key).then(|| to.key.clone()));
-        let unheard = self.unheard.iter_mut().map(|(key, _)| key);
-        for key in unheard.filter(|key| **key == from.key) {
-            *key = to.key.clone();
-        }
         let chosen = self.chosen.iter_mut().map(|chosen| &mut chosen.to);
         let returned = self.returned.iter_mut().filter_map(|back| back.to.as_mut());
         let voice = self.voice.as_mut();
@@ -1884,7 +1876,7 @@ impl CommandCenter {
         });
         if waits.is_none() {
             let to = to.as_ref().map_or(&key, |to| &to.talk.key);
-            self.you_sent(to, message, cx);
+            self.you_said(to, What::Message, &message.summary(), cx);
         }
         self.on_the_way.push(OnTheWay {
             to,
@@ -1907,7 +1899,7 @@ impl CommandCenter {
         let (to, key, message) = (way.to.clone(), way.key.clone(), way.message.clone());
         self.arrived(to.as_ref(), cx);
         let key = to.map_or(key, |to| to.talk.key);
-        self.you_sent(&key, &message, cx);
+        self.you_said(&key, What::Message, &message.summary(), cx);
     }
 
     /// The session `key`, of `agent`, is done with the `message` with that id.
@@ -1940,11 +1932,6 @@ impl CommandCenter {
         };
         // The map knows it by its words. One that still waited was never told
         // there, and with the same words sent again after it, those stay.
-        if way.waits.is_none() {
-            let sent = (key.clone(), way.message.words());
-            let at = self.unheard.iter().position(|unheard| *unheard == sent);
-            at.map(|at| self.unheard.remove(at));
-        }
         let words = way.message.summary();
         let told = self.on_the_way[at..].iter().filter(|it| it.waits.is_none());
         let mut told = told.filter(|it| it.key == *key);

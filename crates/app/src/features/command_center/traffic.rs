@@ -27,7 +27,6 @@ use super::view::PANEL_RIGHT;
 use super::{CommandCenter, Recipient};
 use crate::features::remote;
 use crate::features::session::SessionView;
-use crate::features::session::message::Message as Sent;
 use crate::features::workspace::SessionKey;
 use crate::shared::{language, ui};
 
@@ -289,35 +288,17 @@ impl CommandCenter {
         own.is_none_or(|own| own.id != id).then_some(found)
     }
 
-    /// The session `key` was given the user's `message`.
-    pub(super) fn you_sent(&mut self, key: &SessionKey, message: &Sent, cx: &mut Context<Self>) {
-        // What a `!command` runs is no message of its conversation.
-        if !message.text.trim_start().starts_with('!') {
-            self.unheard.push((key.clone(), message.words()));
-        }
-        self.you_said(key, Said::Message, &message.summary(), cx);
-    }
-
-    /// Whether `text` has a message sent from here to the session `key` that
-    /// was still to be heard of. The agent may get more with it.
-    pub(super) fn hears_of(&mut self, key: &SessionKey, text: &str) -> bool {
-        let mut unheard = self.unheard.iter();
-        let ix = unheard.position(|(to, words)| to == key && text.contains(words.trim()));
-        ix.map(|ix| self.unheard.remove(ix)).is_some()
-    }
-
     /// The conversation of the session `key` has a new message of the user,
-    /// with this `text`. One not sent from here begins another exchange, and
-    /// the map doesn't say it.
-    pub fn user_wrote(&mut self, key: &SessionKey, text: &str, cx: &mut Context<Self>) {
-        if !self.hears_of(key, text) {
-            let now = self.now(cx);
-            self.traffic.turn(&Party::Session(key.clone()), now);
-            cx.notify();
-        }
+    /// wherever it was written: another exchange begins. The map doesn't say
+    /// it: one sent from here was told then ([`Self::you_said`]).
+    pub fn user_wrote(&mut self, key: &SessionKey, cx: &mut Context<Self>) {
+        let now = self.now(cx);
+        self.traffic.turn(&Party::Session(key.clone()), now);
+        cx.notify();
     }
 
-    /// The user's `text` reached the session `key`.
+    /// The session `key` was given the user's `text`. It may wait there for its
+    /// turn, or be no message: by itself it begins no exchange.
     pub(super) fn you_said(
         &mut self,
         key: &SessionKey,

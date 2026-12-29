@@ -268,6 +268,29 @@ fn a_mark_on_the_card_goes_once_seen_and_comes_back(cx: &mut TestAppContext) {
     assert_eq!(home.marked(), unmarked);
 }
 
+/// S5: a chosen card goes on saying its notice while its session begins another
+/// turn, which wrote to one or to nobody: the map doesn't move until the user
+/// leaves it.
+#[gpui::test]
+fn a_mark_stays_through_another_turn_while_chosen(cx: &mut TestAppContext) {
+    let to = [("s2", "Hi", true), ("s3", "Hi", true)];
+    let mut home = Home::with_notice(cx, &to);
+    home.click("command-center-card-0");
+    home.redraw();
+    let card = home.bounds("command-center-card-0");
+    for turn in [&to[..1], &[]] {
+        home.attached_to(ONE, "s1", past(turn));
+        home.titled(ONE, "One");
+        home.works(ONE);
+        home.redraw();
+        assert_eq!(home.marked(), "One, working, A, Told 2");
+        assert_eq!(home.bounds("command-center-card-0"), card);
+    }
+    home.click("command-center-see-all");
+    home.redraw();
+    assert_eq!(home.marked(), "One, working, A");
+}
+
 /// S5: with a draft for the conversation its tab had, the panel doesn't show
 /// what the new one wrote: its card says it until that one is chosen.
 #[gpui::test]

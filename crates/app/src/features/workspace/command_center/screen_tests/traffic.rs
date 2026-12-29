@@ -850,20 +850,24 @@ fn arrows_are_whole_at_once_without_motion(cx: &mut TestAppContext) {
     assert_eq!(home.frames(), 0);
 }
 
-/// S3: what the user writes in the session's own tab begins another exchange,
-/// which only its arrows say. What was sent from here is already told: its
-/// conversation says it later, also once the session wrote to others.
+/// S3: a message of the user begins another exchange as the conversation of the
+/// session has it, wherever it was written, and not as it is sent from here.
 #[gpui::test]
-fn a_message_in_its_own_tab_begins_another_exchange(cx: &mut TestAppContext) {
+fn a_message_begins_an_exchange_as_its_conversation_has_it(cx: &mut TestAppContext) {
     let mut home = Home::pair(cx);
     let hears = |home: &mut Home, text: &str| home.user_says(ONE, text);
     let arrow = "command-center-arrow-0";
     home.target("command-center-target-0");
+    home.writes("Before", "s2", "m1");
     home.types("tell Two");
     home.keys("enter");
-    home.writes("Hi", "s2", "m1");
+    home.redraw();
+    assert_eq!(home.latest(), "You to One: tell Two");
+    assert!(home.shows(arrow), "it may wait for its turn");
     hears(&mut home, "tell Two");
-    assert!(home.shows(arrow), "it was told as it was sent");
+    assert!(!home.shows(arrow));
+    home.writes("Hi", "s2", "m2");
+    assert!(home.shows(arrow));
     // It wakes itself, and its history comes again.
     let wakes = "[System-generated Gentle Agents notification, not written by the user] \
         Subagent output was delivered to this session above. Review it and continue.";
@@ -879,6 +883,29 @@ fn a_message_in_its_own_tab_begins_another_exchange(cx: &mut TestAppContext) {
     assert_eq!(home.latest(), "One to Two: Hi");
     home.target("command-center-target-1");
     assert!(home.shows(arrow), "it is still the last one of Two");
+}
+
+/// S3: a command that is no message begins no exchange, and two that waited and
+/// enter as one begin one.
+#[gpui::test]
+fn only_what_enters_the_conversation_begins_an_exchange(cx: &mut TestAppContext) {
+    let mut home = Home::pair(cx);
+    let arrow = "command-center-arrow-0";
+    home.target("command-center-target-0");
+    home.writes("Before", "s2", "m1");
+    for text in ["/history extra", "look at this", "ok"] {
+        home.types(text);
+        home.keys("enter");
+        home.redraw();
+        assert_eq!(home.message(), "", "it was sent");
+        assert!(home.shows(arrow), "{text}");
+    }
+    home.user_says(ONE, "look at this\n\nok");
+    assert!(!home.shows(arrow));
+    home.writes("Hi", "s2", "m2");
+    assert!(home.shows(arrow));
+    home.user_says(ONE, "ok");
+    assert!(!home.shows(arrow), "nothing is left of the two");
 }
 
 impl Home {
@@ -1063,60 +1090,65 @@ fn a_notice_to_nine_has_nine_arrows(cx: &mut TestAppContext) {
     assert!(!home.shows("command-center-arrow-0"));
 }
 
-/// S3: what was sent from here to a session is known in its next tab too, when
-/// the one it had closed with its agent running: its conversation says it then,
-/// once.
+/// S3: what was sent from here to a session begins its exchange in its next tab
+/// too, chosen or not as it opens, when the one it had closed with its agent
+/// running.
 #[gpui::test]
-fn a_message_is_known_in_the_next_tab_of_its_session(cx: &mut TestAppContext) {
-    let (mut home, served) = Home::apart(cx);
-    home.works(ONE);
-    home.back(FAR);
-    home.attached_to(FAR, "s4", json!([]));
-    home.chooses("far");
-    home.types("tell One");
-    home.keys("enter");
-    home.redraw();
-    home.writes_away(FAR, "laptop.app", "Hi", Some("m"));
-    home.hears_from(ONE, "box.app", "Hi", Some("m"));
-    let arrow = "command-center-arrow-0";
-    assert!(home.shows(arrow));
+fn a_message_enters_in_the_next_tab_of_its_session(cx: &mut TestAppContext) {
+    for chosen in [true, false] {
+        let (mut home, served) = Home::apart(cx);
+        home.works(ONE);
+        home.back(FAR);
+        home.attached_to(FAR, "s4", json!([]));
+        let writes = |home: &mut Home, id: &str| {
+            home.writes_away(FAR, "laptop.app", "Hi", Some(id));
+            home.hears_from(ONE, "box.app", "Hi", Some(id));
+        };
+        writes(&mut home, "m1");
+        home.chooses("far");
+        home.types("tell One");
+        home.keys("enter");
+        home.redraw();
+        let arrow = "command-center-arrow-0";
+        assert!(home.shows(arrow), "it waits for its turn");
 
-    home.click("command-center-close-session");
-    home.answered(|home| home.click("remote-close-leave"));
-    home.agents.pop();
-    home.opens_far(&served);
-    home.chooses("far");
-    assert!(home.shows(arrow));
-    home.user_says(FAR, "tell One");
-    assert!(home.shows(arrow), "it was told as it was sent");
-    home.user_says(FAR, "tell One");
-    assert!(!home.shows(arrow), "the same words, there");
+        home.click("command-center-close-session");
+        home.answered(|home| home.click("remote-close-leave"));
+        home.agents.pop();
+        if !chosen {
+            home.chooses("One");
+        }
+        home.opens_far(&served);
+        home.chooses("far");
+        assert!(home.shows(arrow), "{chosen}");
+        home.user_says(FAR, "tell One");
+        assert!(!home.shows(arrow), "{chosen}");
+        writes(&mut home, "m2");
+        assert!(home.shows(arrow), "{chosen}");
+    }
 }
 
-/// S3: a message that comes back refused takes with it no other one whose
-/// words it has: that one was taken, and is still told once.
+/// S3: a message that its agent refuses begins no exchange, and one it takes
+/// begins one.
 #[gpui::test]
-fn a_refused_message_leaves_the_others_to_be_heard(cx: &mut TestAppContext) {
+fn a_refused_message_begins_no_exchange(cx: &mut TestAppContext) {
     let mut home = Home::pair(cx);
     home.answering(ONE, "go on with the tests");
     home.target("command-center-target-0");
     home.types("go on");
     home.keys("enter");
     home.settles();
-    home.holds(ONE, true);
-    home.types("go on with the tests");
-    home.keys("enter");
+    home.user_says(ONE, "go on");
     home.writes("Hi", "s2", "m1");
     let arrow = "command-center-arrow-0";
     assert!(home.shows(arrow));
-    home.holds(ONE, false);
+    home.types("go on with the tests");
+    home.keys("enter");
     home.settles();
     assert_eq!(home.message(), "go on with the tests", "it came back");
-
+    assert!(home.shows(arrow));
     home.user_says(ONE, "go on");
-    assert!(home.shows(arrow), "it was told as it was sent");
-    home.user_says(ONE, "go on");
-    assert!(!home.shows(arrow), "the same words, there");
+    assert!(!home.shows(arrow));
 }
 
 /// Who isn't on the map gets no arrow and no light: the one that is says it.
