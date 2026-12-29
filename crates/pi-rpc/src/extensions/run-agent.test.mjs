@@ -22,7 +22,7 @@ const ENGINE = process.env.GENTLE_SHELL_TEST_ENGINE;
  * first: with Node as the program, that is this file in the session's folder.
  * What a call does is in its task, or else its id. */
 const STAND_IN = `
-const { appendFileSync, readFileSync } = require('node:fs');
+const { appendFileSync, existsSync, readFileSync } = require('node:fs');
 const say = (record) => process.stdout.write(JSON.stringify(record) + '\\n');
 const note = (what) => appendFileSync('seen', JSON.stringify(what) + '\\n');
 note({ args: process.argv.slice(2), cwd: process.cwd(), env: process.env.GENTLE_SHELL_AGENTS_PROGRAM });
@@ -44,7 +44,9 @@ process.stdin.on('data', (data) => {
     const { id, method, params } = record;
     if (record.type === 'extension_ui_response') answer(call, 'you said ' + JSON.stringify(record));
     else if (record.type === 'abort') tasks('cancelled');
-    if (method === 'tools/list') {
+    if (method === 'tools/list' && existsSync('mute')) continue;
+    if (method === 'tools/list' && existsSync('no-list')) say({ jsonrpc: '2.0', id, error: { code: 1, message: 'not now' } });
+    else if (method === 'tools/list') {
       let by = 'claude-code/opus, high';
       try { by = readFileSync('by', 'utf8'); } catch {}
       const inputSchema = { type: 'object', properties: { role: { type: 'string' }, task: { type: 'string' }, provider: { type: 'string' }, model: { type: 'string' }, id: { type: 'string' } } };
@@ -92,7 +94,7 @@ async function until(is, what) {
 
 let loads = 0;
 /** The extension in a session that is only what it uses of one. */
-async function session(t, { env = {}, ui = {}, mode } = {}) {
+async function session(t, { env = {}, ui = {}, mode, cwd } = {}) {
   // Nothing of the extension keeps this process open.
   const open = setInterval(() => {}, 1000);
   const work = join(folder(t), 'work');
@@ -100,7 +102,7 @@ async function session(t, { env = {}, ui = {}, mode } = {}) {
   const { default: extension } = await import(`${EXTENSION}?${loads += 1}`);
   const [hooks, tools, commands, widgets] = [new Map(), new Map(), new Map(), []];
   const adapter = mode && { readMode: async () => mode.now, observe: (told) => { mode.changed = told; }, dispose: () => { mode.disposed = true; } };
-  const context = { cwd: work, model: { provider: 'openai', id: 'gpt-5' }, sessionManager: { getSessionId: () => 'here' },
+  const context = { cwd: cwd ?? work, model: { provider: 'openai', id: 'gpt-5' }, sessionManager: { getSessionId: () => 'here' },
     ui: { setWidget: (key, lines) => widgets.push({ key, lines }), ...ui } };
   extension({
     on: (event, run) => hooks.set(event, run),
@@ -368,6 +370,44 @@ test('an engine that never answers delays one message, and a call starts another
   assert.ok(Date.now() - at < 5_000);
   writeFileSync(join(pi.work, 'agent-rpc'), STAND_IN);
   assert.equal((await pi.call('run_agent', { role: 'reviewer', task: 'x' })).content[0].text, 'result of x');
+});
+
+test('an engine that answered a call is only late with the list', alone, async (t) => {
+  const pi = await session(t);
+  writeFileSync(join(pi.work, 'mute'), '');
+  await pi.tell('before_agent_start');
+  const starts = () => pi.seen().filter(({ args }) => args).length;
+  await pi.call('run_agent', { role: 'reviewer', task: 'x' });
+  assert.equal(starts(), 2);
+  await pi.tell('before_agent_start');
+  await pi.call('run_agent', { role: 'reviewer', task: 'x' });
+  assert.equal(starts(), 2, 'it had agents, and was killed');
+});
+
+test('an engine that fails at once leaves a tool that says why', alone, async (t) => {
+  // Node throws this one instead of telling it later, on every system.
+  const pi = await session(t, { cwd: 'no\0where' });
+  await pi.tell('before_agent_start');
+  assert.deepEqual([...pi.tools.keys()], ['run_agent']);
+  await assert.rejects(pi.call('run_agent', { role: 'reviewer', task: 'x' }), /null bytes/);
+});
+
+test('who runs a role with a new profile is asked until the engine says it', alone, async (t) => {
+  const pi = await session(t);
+  const bindings = Symbol.for('gentle-pi:session-profile-bindings');
+  t.after(() => { delete globalThis[bindings]; });
+  const blocked = async () => (await pi.tell('tool_call', { toolName: 'subagent_run', input: { agent: 'reviewer' } }))?.block;
+  await pi.tell('before_agent_start');
+  assert.equal(await blocked(), true);
+  writeFileSync(join(pi.work, 'no-list'), '');
+  // The same profile: what the engine said of it still counts.
+  await pi.tell('before_agent_start');
+  assert.equal(await blocked(), true);
+  globalThis[bindings] = new Map([['here', { origin: 'user', name: 'b', modelProfiles: {} }]]);
+  await pi.tell('before_agent_start');
+  assert.equal(await blocked(), undefined, 'the old profile says nothing of the new one');
+  rmSync(join(pi.work, 'no-list'));
+  assert.equal(await blocked(), true);
 });
 
 // ── The real Gentle Shell ─────────────────────────────────────────────────

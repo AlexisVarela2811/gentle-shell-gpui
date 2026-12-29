@@ -667,12 +667,10 @@ fn one_that_says_nothing_is_given_up_on() {
 fn a_dialog_of_a_cancelled_call_never_shows() {
     let shell = Shell::new();
     let mut folder = Folder::of("claude");
-    let mut late = select("theirs");
-    late["say"]["call"] = json!("$a/id");
     let steps = [
         want_call("ask_user_choice", "a"),
         json!({"want": {"op": "cancel"}}),
-        late,
+        select_of("theirs", "a"),
         mark("over"),
     ];
     shell.plays(&mut folder, &steps);
@@ -731,6 +729,109 @@ fn select(name: &str) -> Value {
         "method": "select", "title": "Which?", "options": ["One", "Two"]}}})
 }
 
+/// The dialog of the call wanted as `call`.
+fn select_of(name: &str, call: &str) -> Value {
+    let mut select = select(name);
+    select["say"]["call"] = json!(format!("${call}/id"));
+    select
+}
+
+fn closed(dialog: &Value) -> Value {
+    json!({"type": "extension_ui_response", "id": dialog["id"], "cancelled": true})
+}
+
+/// A dialog that a command of the user's opened is nobody else's.
+#[test]
+fn a_cancelled_call_takes_only_its_own_dialog() {
+    let shell = Shell::new();
+    let mut folder = Folder::of("claude");
+    let steps = [
+        json!({"want": {"op": "command", "name": "gentle:design"}}),
+        select("command"),
+        want_call("ask_user_choice", "a"),
+        select_of("theirs", "a"),
+    ];
+    shell.plays(&mut folder, &steps);
+    let mut pi = folder.start();
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    names(&mut mcp);
+    pi.prompt("/gentle:design x");
+    let by_command = pi.until(json!({"method": "select"}));
+    let call = mcp.call("ask_user_choice", json!({}));
+    let by_call = pi.until(json!({"method": "select"}));
+    let gives_up = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": {"requestId": call}});
+    mcp.send(&gives_up.to_string());
+    pi.until(closed(&by_call));
+    pi.send(json!({"type": "extension_ui_response", "id": by_command["id"], "value": "Two"}));
+    let answer = json!({"op": "ui_response", "id": "command", "value": "Two"});
+    assert!(shell.gets(answer));
+    assert!(!pi.seen.contains(&closed(&by_command)));
+}
+
+/// Nobody is there for the answer.
+#[test]
+fn one_that_falls_takes_its_dialogs() {
+    let shell = Shell::new();
+    let mut folder = Folder::of("claude");
+    let steps = [
+        json!({"want": {"op": "command", "name": "gentle:design"}}),
+        select("command"),
+        json!({"file": "go"}),
+        json!({"exit": 1, "stderr": "Out of memory"}),
+    ];
+    shell.plays(&mut folder, &steps);
+    let mut pi = folder.start();
+    names(&mut Mcp::of(&folder, &mut pi));
+    pi.prompt("/gentle:design x");
+    let dialog = pi.until(json!({"method": "select"}));
+    shell.go("go");
+    pi.until(closed(&dialog));
+}
+
+/// It is alive and doesn't read, and a pipe holds only so much.
+#[test]
+fn one_that_stops_reading_does_not_stop_the_session() {
+    let shell = Shell::new();
+    let mut folder = Folder::of("claude");
+    let go = json!({"file": "go"});
+    let event = json!({"want": {"op": "command", "name": "gentle-ui:event"}});
+    shell.plays(&mut folder, &[go, event, mark("read")]);
+    folder.script(
+        1,
+        &[
+            want_user("p"),
+            claude::want_control("interrupt", "x"),
+            claude::say_ok("x", json!({"still_queued": []})),
+            claude::stopped(),
+        ],
+    );
+    let mut pi = folder.start();
+    names(&mut Mcp::of(&folder, &mut pi));
+    pi.prompt("go");
+    let review = format!("/gentle-ui:event {{\"note\":\"{}\"}}", "x".repeat(1 << 20));
+    pi.prompt(&review);
+    pi.get(json!({"type": "abort"}));
+    // All of it is there once it reads.
+    shell.go("go");
+    pi.until(json!({"message": "read"}));
+}
+
+/// Without our server nobody takes it, and the model isn't who it is for.
+#[test]
+fn what_the_user_does_in_a_surface_is_never_a_message() {
+    let folder = Folder::of("claude");
+    std::fs::write(folder.dir.join("mcp"), "in the way").unwrap();
+    let mut pi = folder.start();
+    let warned = pi.until(json!({"notifyType": "warning"}));
+    let warned = warned["message"].as_str().unwrap();
+    assert!(warned.starts_with("Gentle's tools aren't"), "{warned}");
+    let event = json!({"type": "prompt", "message": "/gentle-ui:event {\"id\":\"r\"}"});
+    let error = pi.refused(event);
+    assert_eq!(error, "/gentle-ui:event isn't available with Claude");
+    assert_eq!(folder.received_users().len(), 0);
+}
+
 #[test]
 fn its_dialogs_are_the_sessions() {
     let shell = Shell::new();
@@ -763,7 +864,7 @@ fn an_end_of_the_call_or_the_turn_cancels_it() {
         let mut folder = Folder::of("claude");
         shell.plays(
             &mut folder,
-            &[want_call("ask_user_choice", "a"), select("theirs")],
+            &[want_call("ask_user_choice", "a"), select_of("theirs", "a")],
         );
         let end = match by {
             "stop" => vec![

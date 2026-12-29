@@ -35,6 +35,8 @@ const UNAVAILABLE = {
 };
 
 class Engine {
+  /** It answered something: it isn't mute, only late. */
+  answered = false;
   /** The profile it was told, as JSON. */
   profile = 'null';
   #waiting = new Map();
@@ -83,6 +85,7 @@ class Engine {
     const waiting = !record.type && this.#waiting.get(record.id);
     if (!waiting) return;
     this.#waiting.delete(record.id);
+    this.answered = true;
     if (record.error) waiting.reject(new Error(record.error.message));
     else waiting.resolve(record.result);
   }
@@ -279,25 +282,25 @@ export default function runAgent(pi) {
 
   async function offer() {
     const own = profile();
-    const same = own === rolesOf;
-    let [tools, now] = [[UNAVAILABLE], same ? roles : new Map()];
+    // Another profile's say nothing of this one, which stays to be asked.
+    if (own !== rolesOf) [roles, rolesOf] = [new Map(), undefined];
+    let tools = [UNAVAILABLE];
     if (!silent) {
-      const asked = running();
-      tellProfile();
+      let asked;
       try {
+        asked = running();
+        tellProfile();
         ({ tools } = await asked.request('tools/list', {}, { signal: AbortSignal.timeout(LIST_MS) }));
-        now = new Map(Object.entries(tools[0]._meta?.roles ?? {}));
-        asked.answered = true;
+        [roles, rolesOf] = [new Map(Object.entries(tools[0]._meta?.roles ?? {})), own];
       } catch {
         // One that answered before is only late, and may have agents at work.
-        silent = !asked.why && !asked.answered;
+        silent = !!asked && !asked.why && !asked.answered;
         if (silent) {
           asked.child.kill('SIGKILL');
           engine = undefined;
         }
       }
     }
-    [roles, rolesOf] = [now, own];
     if (listed && tools[0] === UNAVAILABLE) return;
     // A role or the profile can have changed.
     const said = JSON.stringify(tools);

@@ -5996,12 +5996,9 @@ fn a_question_its_agent_closes_is_not_waited_for() {
     ]);
     let one = told.listed(|session| session["title"] == "One");
     assert_eq!(one["state"], "waiting");
-    told.emit(&[
-        close("q2"),
-        json!({"type": "session_info_changed", "name": "None"}),
-    ]);
-    let none = told.listed(|session| session["title"] == "None");
-    assert_eq!(none["state"], "working");
+    // The close alone tells it.
+    told.emit(&[close("q2")]);
+    told.listed(|session| session["state"] == "working");
 }
 
 /// What was said in a conversation is kept until its agent confirms that it

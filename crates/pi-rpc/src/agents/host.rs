@@ -18,7 +18,7 @@ use super::log::Log;
 use super::mcp::{self, Request, Server};
 use super::pi::Pi;
 use super::sessions::{self, Place, Query};
-use super::tools_host::{self, Prompt, ToolsHost, Untold, When};
+use super::tools_host::{self, EVENT, Prompt, ToolsHost, Untold, When};
 use super::trust::{self, Trust};
 use super::{Agent, Answer, Image, Link, Message, Options, Reply, now_ms, uuid};
 use crate::StderrTail;
@@ -845,7 +845,8 @@ impl Host {
                 let error = "Start a new session instead of /clear";
                 return Some((reply, Err(error.into())));
             }
-            _ if word.starts_with("/gentle:") => {
+            // The second comes here when our server couldn't start.
+            _ if word.starts_with("/gentle:") || word.strip_prefix('/') == Some(EVENT) => {
                 let error = format!("{word} isn't available with {}", self.options.spec.name);
                 return Some((reply, Err(error)));
             }

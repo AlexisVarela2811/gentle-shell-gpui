@@ -9,10 +9,10 @@
 //! an agent.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Stdio};
-use std::sync::mpsc::Sender;
+use std::process::{Child, Stdio};
+use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -38,7 +38,7 @@ const FILES: [(&str, &str); 3] = [
 ];
 const UI: &str = "gentle-ui.ts";
 /// The command by which the app tells what the user did in a surface.
-const EVENT: &str = "gentle-ui:event";
+pub(super) const EVENT: &str = "gentle-ui:event";
 /// The ones that come with Gentle Shell.
 const EXTENSIONS: [&str; 3] = [
     "gentle-design.ts",
@@ -54,7 +54,7 @@ const DESCRIPTION: usize = 2000;
 const MORE: &str = "The rest of how to use it comes with your first call's result.";
 
 pub(super) enum Event {
-    Open { start: u32, stdin: ChildStdin },
+    Open { start: u32, stdin: Sender<Value> },
     Line { start: u32, record: Value },
     Ended { start: u32, why: String },
 }
@@ -106,6 +106,14 @@ pub(super) struct Untold {
     pub is_error: bool,
 }
 
+/// A dialog of one of the extensions.
+struct Dialog {
+    /// Its id there.
+    id: String,
+    /// The call it is of; none when a command of the user's opened it.
+    call: Option<String>,
+}
+
 pub(super) struct ToolsHost {
     cwd: PathBuf,
     /// Where the files it reads go.
@@ -117,7 +125,8 @@ pub(super) struct ToolsHost {
     /// Counts the processes, to tell a line of one we left.
     start: u32,
     kept: Option<Kept>,
-    stdin: Option<ChildStdin>,
+    /// What it is told: a thread writes it, as it may not be reading.
+    stdin: Option<Sender<Value>>,
     tools: Vec<Value>,
     pub commands: Vec<Value>,
     /// Whether the agent rests.
@@ -133,7 +142,7 @@ pub(super) struct ToolsHost {
     cancelled: HashMap<String, String>,
     untold: Vec<Untold>,
     /// Its dialogs, by the id they have here.
-    dialogs: HashMap<String, String>,
+    dialogs: HashMap<String, Dialog>,
     /// The tools whose rest of the rules the model has.
     explained: HashSet<String>,
     /// How often it may still start again, and why it last fell.
@@ -213,7 +222,10 @@ impl ToolsHost {
                     }
                     tail.lines().join("\n")
                 });
-                let _ = input.send(Input::Tools(Event::Open { start, stdin }));
+                let _ = input.send(Input::Tools(Event::Open {
+                    start,
+                    stdin: writer(stdin),
+                }));
                 for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
                     let record = serde_json::from_slice(&line).unwrap_or_default();
                     let line = Event::Line { start, record };
@@ -259,6 +271,7 @@ impl ToolsHost {
             self.fell = why.into();
         }
         self.stop("The tool's program ended.", pi, server);
+        self.withdraw_dialogs(|_| true, pi);
         if !std::mem::take(&mut self.tools).is_empty() {
             server.tools_changed();
         }
@@ -268,6 +281,7 @@ impl ToolsHost {
     /// starts again when it is needed.
     pub fn leave(&mut self, pi: &mut Pi, server: &mut Server) {
         self.stop("The session was left.", pi, server);
+        self.withdraw_dialogs(|_| true, pi);
         let (cwd, dir) = (self.cwd.clone(), self.dir.clone());
         let mut new = Self::new(&cwd, dir, self.wait, self.input.clone());
         // What the one there still says isn't this one's.
@@ -278,9 +292,8 @@ impl ToolsHost {
 
     fn send(&mut self, line: Value) {
         match (&self.state, &mut self.stdin) {
-            // One that is gone says so itself.
             (State::Ready, Some(stdin)) => {
-                let _ = writeln!(stdin, "{line}").and_then(|()| stdin.flush());
+                let _ = stdin.send(line);
             }
             (State::Starting, _) => self.early.push(line),
             _ => {}
@@ -357,22 +370,25 @@ impl ToolsHost {
             }
             // The dialog of a call cancelled meanwhile: it knows by now.
             "record" if record["call"].is_string() && self.at(&record["call"]).is_none() => {}
-            "record" => self.show(&record["record"], pi),
+            "record" => self.show(&record["record"], record["call"].as_str(), pi),
             "prompt" => return Some(prompt(record)),
             _ => {}
         }
         None
     }
 
-    fn show(&mut self, record: &Value, pi: &mut Pi) {
+    fn show(&mut self, record: &Value, call: Option<&str>, pi: &mut Pi) {
         let method = record["method"].as_str().unwrap_or_default();
         if ["select", "confirm", "input", "editor"].contains(&method) {
             let mut dialog = record.clone();
             if let Some(dialog) = dialog.as_object_mut() {
                 dialog.retain(|key, _| key != "type" && key != "id");
             }
-            let theirs = record["id"].as_str().unwrap_or_default();
-            self.dialogs.insert(pi.show(dialog), theirs.into());
+            let theirs = Dialog {
+                id: record["id"].as_str().unwrap_or_default().into(),
+                call: call.map(String::from),
+            };
+            self.dialogs.insert(pi.show(dialog), theirs);
         } else if record["type"] == "message_end" {
             pi.custom(record["message"].clone());
         } else {
@@ -612,21 +628,24 @@ impl ToolsHost {
             if running.sent {
                 self.send(json!({"id": running.id, "op": "cancel"}));
             }
-            if running.asks_the_user() && running.sent {
-                if matches!(self.state, State::Ready) {
-                    let tool = running.tool.clone();
-                    self.cancelled.insert(running.id.clone(), tool);
-                }
-                for (dialog, _) in self.dialogs.drain() {
-                    pi.withdraw_dialog(&dialog);
-                }
+            if running.asks_the_user() && running.sent && matches!(self.state, State::Ready) {
+                let tool = running.tool.clone();
+                self.cancelled.insert(running.id.clone(), tool);
             }
+            self.withdraw_dialogs(|dialog| dialog.call.as_ref() == Some(&running.id), pi);
             for (call, _) in &running.waiters {
                 server.answer(call, text(why), true);
             }
         }
         if !dropped.is_empty() {
             self.send_next();
+        }
+    }
+
+    /// Nobody needs the answer to the dialogs `which` says.
+    fn withdraw_dialogs(&mut self, which: impl Fn(&Dialog) -> bool, pi: &mut Pi) {
+        for (ours, _) in self.dialogs.extract_if(|_, dialog| which(dialog)) {
+            pi.withdraw_dialog(&ours);
         }
     }
 
@@ -676,7 +695,7 @@ impl ToolsHost {
         let Some(theirs) = self.dialogs.remove(dialog) else {
             return false;
         };
-        let mut line = json!({"op": "ui_response", "id": theirs});
+        let mut line = json!({"op": "ui_response", "id": theirs.id});
         for key in ["value", "confirmed", "cancelled"] {
             if !response[key].is_null() {
                 line[key] = response[key].clone();
@@ -690,7 +709,7 @@ impl ToolsHost {
     pub fn close_dialogs(&mut self, pi: &Pi) {
         let closed: Vec<_> = self.dialogs.extract_if(|ours, _| !pi.asks(ours)).collect();
         for (_, theirs) in closed {
-            self.send(json!({"op": "ui_response", "id": theirs, "cancelled": true}));
+            self.send(json!({"op": "ui_response", "id": theirs.id, "cancelled": true}));
         }
     }
 }
@@ -700,6 +719,20 @@ impl Running {
     fn asks_the_user(&self) -> bool {
         self.tool == "gentle_ui" || self.tool.starts_with("ask_user_")
     }
+}
+
+/// Writes in `stdin` each line it is given, until there are no more to come.
+fn writer(mut stdin: impl Write + Send + 'static) -> Sender<Value> {
+    let (lines, given) = channel::<Value>();
+    std::thread::spawn(move || {
+        for line in given {
+            // One that is gone says so itself.
+            if stdin.write_all(format!("{line}\n").as_bytes()).is_err() {
+                break;
+            }
+        }
+    });
+    lines
 }
 
 /// The Agent UI mode that the event `args` sets.

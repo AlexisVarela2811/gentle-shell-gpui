@@ -44,7 +44,7 @@ const TO_END: Duration = Duration::from_secs(3);
 
 /// How long a call waits before it says that the agent is still at work. Both
 /// are under what every client allows: agy gives up on a call after 3 minutes,
-/// and claude was seen to wait two and a half.
+/// and claude still waited for one of 150 s, the longest that was tried.
 #[derive(Clone, Copy)]
 pub(super) struct Waits {
     /// Of `run_agent`, which claude makes one at a time.
