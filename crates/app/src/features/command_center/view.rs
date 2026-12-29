@@ -67,7 +67,11 @@ const FAILURE_LINES: usize = 6;
 /// How many sessions that failed, or finished, the panel lists at first.
 const NEWS_MOST: usize = 3;
 
-/// The room on the panel's right for its scrollbar, px at 100 %.
+/// The room between the panel's line and what it says, px at 100 %.
+pub(super) const PANEL_PAD: f32 = 12.;
+
+/// The room on the panel's right, inside its line, for its scrollbar, px at
+/// 100 %.
 pub(super) const PANEL_RIGHT: f32 = 14.;
 
 /// The line under the field, px at 100 %: as high as its buttons.
@@ -297,7 +301,7 @@ impl Render for CommandCenter {
                                         .size_full()
                                         .overflow_y_scroll()
                                         .track_scroll(&self.panel_scroll)
-                                        .child(panel.pr(rems(PANEL_RIGHT / 16.))),
+                                        .child(panel),
                                 )
                                 .vertical_scrollbar(&self.panel_scroll),
                         ),
@@ -593,15 +597,20 @@ impl CommandCenter {
             let _ = weak.update(cx, |this, cx| this.toggle_voice(window, cx));
         };
         let lender = self.lender(cx);
-        let why = match lender.map(|agent| agent.read(cx).voice_button(dressed, toggle, cx)) {
+        let button = lender.map(|agent| {
+            let agent = agent.read(cx);
+            agent.voice_button("session.voice.tooltip", dressed, toggle, cx)
+        });
+        let why = match button {
             Ok(Some(button)) => return button,
             Ok(None) => "command_center.voice.none",
             Err(why) => why,
         };
         ActionButton::new("voice")
-            .ghost()
             .small()
+            .rounded_full()
             .icon(Icon::new(IconName::Mic))
+            .large_icon()
             .tooltip(language::text(cx, why))
             .disabled(true)
             .debug_selector(|| "voice-button".into())
@@ -994,7 +1003,8 @@ impl CommandCenter {
         Some(close)
     }
 
-    /// What needs the user, or what the chosen session is at.
+    /// What needs the user, or what the chosen session is at, in a box like
+    /// the map's: a theme's backdrop doesn't get between its words.
     fn render_panel(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
         let body = match &self.chosen {
             Some(_) => self.render_context(cx),
@@ -1009,6 +1019,12 @@ impl CommandCenter {
             .w_full()
             .min_w_0()
             .gap_3()
+            .p(rems(PANEL_PAD / 16.))
+            .pr(rems(PANEL_RIGHT / 16.))
+            .rounded_xl()
+            .border_1()
+            .border_color(ui::border())
+            .bg(ui::panel())
             .child(body)
     }
 

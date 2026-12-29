@@ -23,7 +23,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::map::{placed, sessions_text, unit};
-use super::view::PANEL_RIGHT;
+use super::view::{PANEL_PAD, PANEL_RIGHT};
 use super::{CommandCenter, Recipient};
 use crate::features::remote;
 use crate::features::session::SessionView;
@@ -258,9 +258,16 @@ impl CommandCenter {
         cx.notify();
     }
 
-    /// The session `key` runs an `ssh` to `destination` now. Only one to
-    /// another machine of the map is told.
-    pub fn ran_ssh(&mut self, key: &SessionKey, destination: &str, cx: &mut Context<Self>) {
+    /// The session `key` runs an `ssh` to `destination` now, in a command that
+    /// names these `sessions`. Only one to another machine of the map is told: it
+    /// goes to its session that is named, else to its box.
+    pub fn ran_ssh(
+        &mut self,
+        key: &SessionKey,
+        destination: &str,
+        sessions: &[String],
+        cx: &mut Context<Self>,
+    ) {
         let Some(entry) = self.entry(key) else {
             return;
         };
@@ -269,14 +276,40 @@ impl CommandCenter {
         let Some(machine) = machine.and_then(|id| self.other_box(key, &id)) else {
             return;
         };
+        let (to, gets) = match self.named_on(&machine.id, sessions, cx) {
+            Some(there) => (Party::Session(there.key.clone()), &there.title),
+            None => (Party::Machine(machine.id.clone()), &machine.name),
+        };
         let message = Message {
             from: Party::Session(key.clone()),
-            to: Party::Machine(machine.id.clone()),
-            names: (entry.title.clone(), machine.name.clone()),
+            to,
+            names: (entry.title.clone(), gets.clone()),
             said: Said::Message,
             text: one_line(&format!("ssh {destination}"), LETTER_MOST),
         };
         self.tell(message, None, cx);
+    }
+
+    /// The session of the map that is the only one of these `sessions`, by their
+    /// ids, that the machine `machine` lists now.
+    fn named_on(
+        &self,
+        machine: &str,
+        sessions: &[String],
+        cx: &App,
+    ) -> Option<&SessionEntry<SessionKey>> {
+        let lists = remote::Machine::connected(machine, cx)?;
+        let lists = lists.sessions_known().then_some(&lists.sessions)?;
+        let mut named = sessions
+            .iter()
+            .filter(|id| lists.iter().any(|listed| listed.id == **id));
+        let (id, None) = (named.next()?, named.next()) else {
+            return None;
+        };
+        self.sessions.iter().find(|entry| {
+            let at = self.served_at(&entry.key, cx);
+            at.is_some_and(|(on, session)| on == machine && session == *id)
+        })
     }
 
     /// The machine `id` when the map has a box for it, and it isn't the one
@@ -740,7 +773,8 @@ impl CommandCenter {
             return None;
         }
         let (now, calm) = (self.now(cx), cx.reduce_motion());
-        let wide = PANEL_WIDTH - PANEL_RIGHT - 2. * NOTED_PAD.0;
+        // Inside the panel's line, 1 px on each side.
+        let wide = PANEL_WIDTH - 2. - PANEL_PAD - PANEL_RIGHT - 2. * NOTED_PAD.0;
         let there = self.traffic.listed().into_iter().filter_map(|note| {
             let (came, went) = match calm {
                 true => (1., 0.),
@@ -758,7 +792,9 @@ impl CommandCenter {
             .iter()
             .map(|(_, (tall, came, went))| (tall + NOTED_GAP, *came, *went));
         let view = self.panel_scroll.bounds().size.height / unit(window);
-        let shares = shares(&sizes.collect::<Vec<_>>(), view - self.noted_at.get());
+        // The panel's box ends under them.
+        let room = view - self.noted_at.get() - PANEL_PAD - 1.;
+        let shares = shares(&sizes.collect::<Vec<_>>(), room);
         let shown = there.into_iter().zip(shares).enumerate();
         let shown = shown.filter(|(_, (_, share))| *share > 0.);
         let shown = shown.map(|(ix, ((note, (tall, came, went)), share))| {

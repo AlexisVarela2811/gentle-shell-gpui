@@ -80,6 +80,7 @@ pub struct ActionButton {
     disabled: bool,
     loading: bool,
     icon: Option<Icon>,
+    large_icon: bool,
     label: Option<SharedString>,
     label_color: Option<Hsla>,
     tooltip: Option<SharedString>,
@@ -104,6 +105,7 @@ impl ActionButton {
             disabled: false,
             loading: false,
             icon: None,
+            large_icon: false,
             label: None,
             label_color: None,
             tooltip: None,
@@ -184,6 +186,13 @@ impl ActionButton {
 
     pub fn icon(mut self, icon: impl Into<Icon>) -> Self {
         self.icon = Some(icon.into());
+        self
+    }
+
+    /// A 16 px icon in place of the 12 px one, for a round button that has
+    /// nothing else to be seen by.
+    pub fn large_icon(mut self) -> Self {
+        self.large_icon = true;
         self
     }
 
@@ -435,7 +444,12 @@ impl RenderOnce for ActionButton {
                             d.child(Spinner::new().xsmall().color(icon_color))
                         } else {
                             d.when_some(self.icon, |d, icon| {
-                                d.child(icon.xsmall().text_color(icon_color))
+                                let icon = if self.large_icon {
+                                    icon.with_size(gpui_kit::component::Size::Medium)
+                                } else {
+                                    icon.xsmall()
+                                };
+                                d.child(icon.text_color(icon_color))
                             })
                         }
                     })

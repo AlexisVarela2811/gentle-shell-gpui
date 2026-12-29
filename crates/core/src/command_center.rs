@@ -1409,6 +1409,35 @@ pub fn ssh_destinations(command: &str) -> Vec<String> {
     found
 }
 
+/// The ids after each `gentle-shell-server rpc` in a shell `command`, once
+/// each, whether they are the words of a shell or the texts of a script's list:
+/// a machine's session, when it lists one with that id.
+pub fn rpc_sessions(command: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for rest in command.split("gentle-shell-server").skip(1) {
+        let mut words = rest.split(|letter: char| {
+            letter.is_whitespace() || matches!(letter, '\'' | '"' | ',' | '\\')
+        });
+        // Something sets it apart from what follows.
+        if words.next() != Some("") {
+            continue;
+        }
+        let mut words = words.filter(|word| !word.is_empty());
+        if words.next() != Some("rpc") {
+            continue;
+        }
+        // The shell may go on right after it.
+        let id = words.next().unwrap_or_default();
+        let end = id.find(|letter: char| !letter.is_ascii_alphanumeric());
+        let id = id[..end.unwrap_or(id.len())].to_owned();
+        let hex = |byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+        if id.len() == 16 && id.bytes().all(hex) && !found.contains(&id) {
+            found.push(id);
+        }
+    }
+    found
+}
+
 /// A word of a shell command. One that isn't `plain` has quotes, or something
 /// the shell puts there.
 #[derive(Default)]
@@ -5425,6 +5454,53 @@ mod tests {
             "echo 'open; ssh box",
         ] {
             assert_eq!(goes(command), "", "{command}");
+        }
+    }
+
+    /// The session a command talks to is the id after `gentle-shell-server rpc`,
+    /// however a script writes it.
+    #[test]
+    fn a_command_names_the_sessions_it_talks_to() {
+        let (a, b) = ("e9c823d22aa64f3d", "0123456789abcdef");
+        let script = format!(
+            "tailscale ssh gentleman@bee 'bash -s' <<'S'\npython3 - <<'P'\nimport subprocess\n\
+            p = subprocess.Popen(['gentle-shell-server','rpc','{a}'], stdin=-1)\nP\nS"
+        );
+        for (command, ids) in [
+            (format!("ssh box gentle-shell-server rpc {a}"), vec![a]),
+            (script, vec![a]),
+            (
+                format!("ssh box 'echo {{}} | ~/bin/gentle-shell-server rpc {a}; ls'"),
+                vec![a],
+            ),
+            (
+                format!(
+                    r#"ssh box "python3 -c 'run([\"gentle-shell-server\", \"rpc\", \"{a}\"])'""#
+                ),
+                vec![a],
+            ),
+            (
+                format!(
+                    "gentle-shell-server rpc {a}\ngentle-shell-server rpc {b}\ngentle-shell-server rpc {a}"
+                ),
+                vec![a, b],
+            ),
+        ] {
+            assert_eq!(rpc_sessions(&command), ids, "{command}");
+        }
+        for command in [
+            "",
+            "ssh box uptime",
+            "ssh box gentle-shell-server list",
+            "ssh box gentle-shell-server rpc",
+            "ssh box gentle-shell-server rpc \"$ID\"",
+            "ssh box gentle-shell-server rpc e9c823d22aa64f3",
+            "ssh box gentle-shell-server rpc e9c823d22aa64f3d0",
+            "ssh box gentle-shell-server rpc E9C823D22AA64F3D",
+            "ssh box gentle-shell-server show e9c823d22aa64f3d",
+            "ssh box other rpc e9c823d22aa64f3d",
+        ] {
+            assert!(rpc_sessions(command).is_empty(), "{command}");
         }
     }
 

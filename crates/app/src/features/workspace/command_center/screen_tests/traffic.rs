@@ -525,6 +525,126 @@ fn an_ssh_elsewhere_says_nothing(cx: &mut TestAppContext) {
     home.quiet_map();
 }
 
+/// The ids of sessions as a server gives them.
+const NEAR_ID: &str = "e9c823d22aa64f3d";
+const NEXT_ID: &str = "0123456789abcdef";
+
+/// S1, S3: an `ssh` that runs something with a session of that machine goes to
+/// its card, with a tab here or without one, as any message between the two, and
+/// still says only where it goes.
+#[gpui::test]
+fn an_ssh_goes_to_the_session_it_talks_to(cx: &mut TestAppContext) {
+    let (mut home, (served, servers)) = Home::linked(cx);
+    home.works(ONE);
+    home.works(FAR);
+    home.box_lists(&servers[1], &[("far", None), (NEAR_ID, Some("act-near"))]);
+    home.target("command-center-target-0");
+    home.moving();
+    let documented = format!("ssh me@box gentle-shell-server rpc {NEAR_ID}");
+    let script = format!(
+        "tailscale ssh me@box 'bash -s' <<'S'\npython3 - <<'P'\nimport subprocess\n\
+        p = subprocess.Popen(['gentle-shell-server','rpc','{NEAR_ID}'], stdin=-1)\nP\nS"
+    );
+    let says = "One to far: ssh me@box";
+    let goes = |home: &mut Home, command: &str, there: &'static str| {
+        home.bash(ONE, command);
+        home.shines(there);
+        home.after(1000);
+        assert!(home.shows("command-center-told-0"));
+        home.only_arrow_to(there);
+        assert_eq!(home.labels("command-center-arrow"), [says]);
+        assert_eq!(home.latest(), says);
+        for hidden in ["gentle-shell-server", "rpc", "Popen"] {
+            home.quiet_about(hidden);
+        }
+        home.after(9000);
+    };
+    goes(&mut home, &documented, NEAR_CARD);
+    goes(&mut home, &script, NEAR_CARD);
+    // What it writes back answers it.
+    home.hears_by(ONE, ("box.app", Some("act-near")), "Done", None);
+    home.after(9000);
+    home.only_arrow_to("command-center-card-0");
+    assert_eq!(home.labels("command-center-arrow"), ["far to One: Done"]);
+    home.user_says(ONE, "next");
+
+    let key = SessionKey::Detached {
+        machine: served.1.fingerprint.clone(),
+        session: NEAR_ID.into(),
+    };
+    let near = opened(&key, &home.workspace, &mut home.cx);
+    home.agents.push(near);
+    home.attached_to(FAR + 1, "s5", json!([]));
+    home.target("command-center-target-0");
+    home.after(9000);
+    goes(&mut home, &documented, NEAR_TAB_CARD);
+    goes(&mut home, &script, NEAR_TAB_CARD);
+}
+
+/// S2: it goes to the box unless it names exactly one session that the machine
+/// lists now.
+#[gpui::test]
+fn an_ssh_that_names_no_exact_session_goes_to_the_box(cx: &mut TestAppContext) {
+    let (mut home, (served, servers)) = Home::linked(cx);
+    home.works(ONE);
+    home.works(FAR);
+    home.target("command-center-target-0");
+    let mine = json!({"id": NEXT_ID, "title": "Mine", "state": "idle"});
+    let mine = json!({"type": "sessions", "sessions": [mine]});
+    home.gets_list(&servers[0], &mine);
+    let rpc = |id: &str| format!("ssh box gentle-shell-server rpc {id}");
+    let boxed = |home: &mut Home, command: &str| {
+        home.bash(ONE, command);
+        assert_eq!(home.latest(), "One to box: ssh box", "{command}");
+        home.joins_the_box("command-center-card-0");
+        home.user_says(ONE, "next");
+    };
+    home.box_lists(&servers[1], &[("far", None), (NEAR_ID, None)]);
+    boxed(&mut home, &rpc("ffffffffffffffff"));
+    // One of this computer, and one with no `rpc`.
+    boxed(&mut home, &rpc(NEXT_ID));
+    boxed(&mut home, &format!("ssh box echo {NEAR_ID}"));
+    // Two of that machine.
+    home.box_lists(
+        &servers[1],
+        &[("far", None), (NEAR_ID, None), (NEXT_ID, None)],
+    );
+    let two = format!("{}; gentle-shell-server rpc {NEXT_ID}", rpc(NEAR_ID));
+    boxed(&mut home, &two);
+    // It closed, and then the machine is out of reach.
+    home.box_lists(&servers[1], &[("far", None), (NEXT_ID, None)]);
+    boxed(&mut home, &rpc(NEAR_ID));
+    let machine = served.1.fingerprint.clone();
+    home.cx
+        .update(|_, cx| remote::reconnect(&machine, None, &json!({}), cx));
+    home.redraw();
+    boxed(&mut home, &rpc(NEXT_ID));
+}
+
+/// S2: with two in a command, each `ssh` looks only among the sessions of its
+/// own machine.
+#[gpui::test]
+fn each_ssh_goes_to_a_session_of_its_own_machine(cx: &mut TestAppContext) {
+    let (mut home, _served) = Home::linked(cx);
+    let saved = SavedMachine::over_ssh(&SshAddress::parse("ssh://me@other").unwrap());
+    let (app, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+    let there = vec![listed(NEAR_ID, Activity::Idle, Some("/srv/app"))];
+    home.cx.update(|_, cx| {
+        let end = Connection::plain(Stream::Unix(app), "server".into()).unwrap();
+        remote::serve_machine(saved, end, &plain::hello(), there, cx);
+    });
+    home.redraw();
+    home.works(ONE);
+    home.target("command-center-target-0");
+    home.bash(
+        ONE,
+        &format!("ssh box uptime; ssh other gentle-shell-server rpc {NEAR_ID}"),
+    );
+    let to_other = format!("One to {NEAR_ID}: ssh other");
+    let arrows = home.labels("command-center-arrow");
+    assert_eq!(arrows, ["One to box: ssh box", &to_other]);
+}
+
 /// Two machines that a destination names are none: it isn't known which.
 #[gpui::test]
 fn an_ssh_that_two_machines_answer_to_says_nothing(cx: &mut TestAppContext) {
@@ -1550,9 +1670,10 @@ fn notes_go_to_the_panel_with_nobody_chosen(cx: &mut TestAppContext) {
     assert_eq!(comes.top(), first.top());
     assert!(first.top() >= before[1].bottom());
     let panel = home.bounds("command-center-panel");
+    assert!(first.bottom() < panel.bottom(), "inside its box");
     assert_eq!(
         (first.left(), first.right()),
-        (panel.left(), panel.right() - px(14.))
+        (panel.left() + px(13.), panel.right() - px(15.))
     );
 
     home.writes("Main is green", "s3", "m2");
@@ -1665,7 +1786,7 @@ fn in_one_column_a_note_is_over_its_card(cx: &mut TestAppContext) {
 fn the_panel_has_the_notes_that_fit(cx: &mut TestAppContext) {
     let mut home = Home::all(cx);
     home.cx.update(|_, cx| cx.set_reduce_motion(true));
-    home.cx.simulate_resize(size(px(1500.), px(480.)));
+    home.cx.simulate_resize(size(px(1500.), px(506.)));
     home.redraw();
     home.redraw();
     let hint = home.bounds("command-center-hint");
