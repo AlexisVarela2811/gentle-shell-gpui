@@ -781,7 +781,15 @@ impl SessionView {
     /// The pages its conversation names and the files it wrote, as far as it is
     /// loaded.
     pub(crate) fn points(&self) -> Vec<Resource> {
-        resources::latest(self.points.iter().map(|(_, resource)| resource))
+        let live = self.points.iter().map(|(_, resource)| resource);
+        let mut latest = resources::latest(self.history.points().iter().chain(live));
+        // One file may be written by two paths.
+        let mut files = HashSet::new();
+        latest.retain(|one| {
+            let file = (one.kind == Kind::File).then(|| self.paths.of_tool(&one.at));
+            file.flatten().is_none_or(|file| files.insert(file.path))
+        });
+        latest
     }
 
     /// Open `resource` where the links of its conversation do. A file or a
@@ -927,7 +935,7 @@ pub(crate) fn listed_failure(info: &SessionInfo, cx: &App) -> String {
 
 /// The pages that `item` names, when somebody wrote it, or the file it wrote.
 /// What a command prints or a file holds isn't the session's.
-fn points_to(item: &Item) -> Vec<Resource> {
+pub(super) fn points_to(item: &Item) -> Vec<Resource> {
     match item {
         Item::User { text, .. } | Item::Custom { text, .. } => resources::links(text),
         Item::Assistant { blocks, .. } => {

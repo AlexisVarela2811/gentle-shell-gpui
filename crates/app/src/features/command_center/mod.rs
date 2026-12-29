@@ -187,7 +187,7 @@ pub struct CommandCenter {
     /// The options of a question that have a number.
     option_focus: [FocusHandle; KEYS],
     /// The parts of the panel that hold its buttons ([`Part`]).
-    part_focus: [FocusHandle; 4],
+    part_focus: [FocusHandle; 5],
     /// The rows of the subagents listed, by their id, and of the resources, by
     /// where they are.
     agent_focus: HashMap<String, FocusHandle>,
@@ -315,6 +315,8 @@ enum Part {
     /// What ends a list of several.
     Ends,
     Actions,
+    /// What folds the subagents away, over them.
+    Fold,
     Subagents,
 }
 

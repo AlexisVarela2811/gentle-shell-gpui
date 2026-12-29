@@ -74,19 +74,37 @@ pub fn links(text: &str) -> Vec<Resource> {
     let mut at = 0;
     while let Some(next) = lower[at..].find("http") {
         let start = at + next;
-        let rest = &text[start..];
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let starts = |scheme| lower[start..].starts_with(scheme);
-        let url = (starts("http://") || starts("https://"))
-            .then(|| http_url(&rest[..end]))
-            .flatten();
-        at = start + url.as_ref().map_or("http".len(), String::len);
-        found.extend(
-            url.filter(|url| loadable_url(url).is_some())
-                .map(Resource::page),
-        );
+        if !starts("http://") && !starts("https://") {
+            at = start + "http".len();
+            continue;
+        }
+        let url = address(&text[start..]);
+        at = start + url.len().max("http".len());
+        if http_url(url).is_some() && loadable_url(url).is_some() {
+            found.push(Resource::page(url.to_owned()));
+        }
     }
     found
+}
+
+/// The address `text` starts with: up to what closes around it or can't be in
+/// one, without the punctuation of the sentence. Brackets that close in it are
+/// its own, as in `/wiki/Rust_(language)`.
+fn address(text: &str) -> &str {
+    let mut open = Vec::new();
+    let ends = |(_, c): &(usize, char)| {
+        match c {
+            '(' => open.push(')'),
+            '[' => open.push(']'),
+            ')' | ']' => return open.pop() != Some(*c),
+            _ => {}
+        }
+        c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '{' | '}')
+    };
+    let end = text.char_indices().find(ends);
+    let end = end.map_or(text.len(), |(end, _)| end);
+    text[..end].trim_end_matches(['.', ',', ':', ';', '!', '?'])
 }
 
 /// The resources of a conversation once each, the last one first, and the files
@@ -124,6 +142,23 @@ mod tests {
         ];
         assert_eq!(found, expected.map(|(kind, name)| (kind, name.to_owned())));
         assert!(links("¿ñandú? nada").is_empty());
+    }
+
+    #[test]
+    fn an_address_keeps_the_brackets_and_commas_it_has() {
+        let text = "[Rust](https://en.wikipedia.org/wiki/Rust_(language)), \
+            [https://a.dev/x](https://b.dev/y,z;w). (See https://c.dev/v.) http://[::1]:80/";
+        let at: Vec<_> = links(text).into_iter().map(|link| link.at).collect();
+        assert_eq!(
+            at,
+            [
+                "https://en.wikipedia.org/wiki/Rust_(language)",
+                "https://a.dev/x",
+                "https://b.dev/y,z;w",
+                "https://c.dev/v",
+                "http://[::1]:80/"
+            ]
+        );
     }
 
     #[test]

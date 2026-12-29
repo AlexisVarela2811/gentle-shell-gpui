@@ -490,3 +490,40 @@ fn the_keys_fold_the_subagents_and_a_search_finds_them(cx: &mut TestAppContext) 
     assert_eq!(home.finds("Compare the parsers").len(), 1);
     assert_eq!(home.labels(map).len(), 3);
 }
+
+/// In a short panel, Tab brings in sight the button that shows the rest of
+/// the subagents, not the one over them, and so with the resources.
+#[gpui::test]
+fn the_button_of_the_rest_comes_in_sight(cx: &mut TestAppContext) {
+    for (list, sixth) in [
+        ("subagents", "command-center-subagent-5"),
+        ("resources", "command-center-resource-5"),
+    ] {
+        let mut home = Home::new(cx);
+        home.cx.simulate_resize(size(px(1500.), px(420.)));
+        match list {
+            "subagents" => twelve(&mut home),
+            _ => {
+                let pages = (1..=9).map(|n| format!("https://github.com/a/b/pull/{n}"));
+                home.said(THREE, &pages.collect::<Vec<_>>().join(" "));
+            }
+        }
+        home.target("command-center-target-2");
+        home.redraw();
+        let more = format!("command-center-{list}-more").leak();
+        let screen = home.bounds("command-center");
+        let tabs = 9 + 1 + 5 + usize::from(list == "subagents");
+        for _ in 0..tabs {
+            home.keys("tab");
+            home.redraw();
+        }
+        let at = home.bounds(more);
+        assert!(
+            at.top() >= screen.top() && at.bottom() <= screen.bottom(),
+            "{list}: {at:?} in {screen:?}"
+        );
+        home.keys("enter");
+        home.redraw();
+        assert!(home.shows(sixth), "{list}");
+    }
+}

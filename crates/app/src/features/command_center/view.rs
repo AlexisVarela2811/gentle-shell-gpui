@@ -1746,7 +1746,7 @@ impl CommandCenter {
                     this.hide_subagents(&of, cx);
                 }
             }));
-        let fold = self.part(Part::Subagents, h_flex(), cx).child(fold);
+        let fold = self.part(Part::Fold, h_flex(), cx).child(fold);
         let head = section("command-center-subagents", title);
         let head = h_flex().gap_2().child(head).children(count).child(fold);
         let list = v_flex().min_w_0().gap_1().child(head);
