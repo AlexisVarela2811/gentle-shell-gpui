@@ -70,6 +70,7 @@ impl SettingsView {
             }),
             SettingsPage::DevicesDevices => Some(devices::devices(self, cx)),
             SettingsPage::DevicesBrowser => Some(page_.child(self.browser_section(cx))),
+            SettingsPage::DevicesDictation => Some(self.dictation_page(cx)),
             SettingsPage::IntegrationsMcp => {
                 snapshot.map(|s| page_.child(integrations::mcp(s, cx)))
             }

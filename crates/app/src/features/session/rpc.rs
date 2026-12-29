@@ -10,7 +10,9 @@ use gentle_core::skill_source::SkillSource;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 use pi_rpc::PiProcess;
-use pi_rpc::desktop_rpc::{ConfigStore, ConfigWrite, DesktopMethod, ReviewScope, Telemetry};
+use pi_rpc::desktop_rpc::{
+    ConfigStore, ConfigWrite, DesktopMethod, ReviewScope, Telemetry, VoiceMicrophoneUpdate,
+};
 use pi_rpc::remote::RequestTooLarge;
 use serde_json::{Value, json};
 
@@ -202,6 +204,12 @@ impl SessionView {
             return Some(Refused::Unfit(why));
         }
         self.refusal(result).map(Refused::Agent)
+    }
+
+    /// The last `voice_microphone` state the backend pushed, once, if one
+    /// arrived: the Dictation page follows it.
+    pub(crate) fn take_voice_microphone_event(&mut self) -> Option<VoiceMicrophoneUpdate> {
+        self.desktop.take_voice_microphone_event()
     }
 
     /// The response data, or `None` with the error shown in the conversation.
@@ -940,7 +948,11 @@ impl SessionView {
             | DesktopMethod::GetAuthStatus
             | DesktopMethod::ReloadCredentials
             | DesktopMethod::GetTelemetry
-            | DesktopMethod::SetTelemetry => {
+            | DesktopMethod::SetTelemetry
+            | DesktopMethod::VoiceSettings
+            | DesktopMethod::VoiceSetSettings
+            | DesktopMethod::VoiceTestStart
+            | DesktopMethod::VoiceTestStop => {
                 let applied = self.desktop.reads_expire(generation);
                 self.apply_reads(applied, cx);
             }
@@ -1030,7 +1042,11 @@ impl SessionView {
             | DesktopMethod::GetAuthStatus
             | DesktopMethod::ReloadCredentials
             | DesktopMethod::GetTelemetry
-            | DesktopMethod::SetTelemetry => {
+            | DesktopMethod::SetTelemetry
+            | DesktopMethod::VoiceSettings
+            | DesktopMethod::VoiceSetSettings
+            | DesktopMethod::VoiceTestStart
+            | DesktopMethod::VoiceTestStop => {
                 let applied = self.desktop.reads_outer(generation, handled);
                 self.apply_reads(applied, cx);
             }
