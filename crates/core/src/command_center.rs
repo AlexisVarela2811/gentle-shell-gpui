@@ -1856,7 +1856,7 @@ pub struct Note<K> {
     read: u64,
     /// The pointer is on it: it doesn't go.
     held: bool,
-    /// The user wrote to who sent it since: what comes next is another one.
+    /// Its notice is over: what who sent it writes next is another one.
     over_with: bool,
 }
 
@@ -2075,10 +2075,7 @@ impl<K: Clone + PartialEq> Traffic<K> {
     /// writes to it begins another.
     fn notice(&mut self, message: &Message<K>, now: u64) {
         if message.from == Party::You && message.said == Said::Message {
-            self.notices.retain(|notice| notice.from != message.to);
-            let notes = self.notes.iter_mut();
-            let notes = notes.filter(|note| note.message.from == message.to);
-            notes.for_each(|note| note.over_with = true);
+            self.close_notice(&message.to);
         }
         if !message.between_sessions() || !matches!(message.from, Party::Session(_)) {
             return;
@@ -2098,7 +2095,7 @@ impl<K: Clone + PartialEq> Traffic<K> {
             if answers && !self.notices[ix].answers {
                 return;
             }
-            self.notices.remove(ix);
+            self.close_notice(&message.from);
         }
         let mut notices = self.notices.iter();
         let ix = notices.position(|notice| notice.from == message.from);
@@ -2158,6 +2155,14 @@ impl<K: Clone + PartialEq> Traffic<K> {
         let note = &mut self.notes[ix];
         (note.message, note.told) = (message.clone(), told);
         (note.arrives, note.read, note.on_card) = (now, read, true);
+    }
+
+    /// What `from` writes next is another notice, with a note of its own.
+    fn close_notice(&mut self, from: &Party<K>) {
+        self.notices.retain(|notice| notice.from != *from);
+        let notes = self.notes.iter_mut();
+        let notes = notes.filter(|note| note.message.from == *from);
+        notes.for_each(|note| note.over_with = true);
     }
 
     /// When what `arrives` over `on` came in: before, with the note that is
@@ -4373,6 +4378,7 @@ mod tests {
         let told = |sent: &[(u32, &str)]| {
             let mut traffic = Traffic::default();
             traffic.tell(message(2, 1, "ready?"), None, true, 0);
+            traffic.tell(message(5, 1, "ready?"), None, true, 0);
             traffic.step(0, ALL);
             for (ix, (to, text)) in sent.iter().enumerate() {
                 let now = 1000 + 100 * ix as u64;
@@ -4389,6 +4395,9 @@ mod tests {
         let apart = [("hi".to_owned(), 1), ("yes".to_owned(), 1)];
         assert_eq!(told(&[(3, "hi"), (2, "yes")]), apart);
         assert_eq!(told(&[(2, "yes"), (3, "hi")]), apart);
+        // The same answer to two, and then what two others are told.
+        let twice = [("hi".to_owned(), 2), ("yes".to_owned(), 2)];
+        assert_eq!(told(&[(2, "yes"), (5, "yes"), (3, "hi"), (4, "hi")]), twice);
         let all = [("all".to_owned(), 3)];
         assert_eq!(told(&[(3, "all"), (2, "all"), (4, "all")]), all);
         assert_eq!(told(&[(2, "all"), (3, "all"), (4, "all")]), all);
