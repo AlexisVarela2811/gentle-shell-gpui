@@ -48,6 +48,8 @@ pub(super) struct Change {
     from: Option<Agent>,
     /// The one started ended already.
     pub(super) died: bool,
+    /// What is started now takes the place of another one.
+    starts: bool,
     /// What clients ask waits in `held`: the one there was is about to stop,
     /// or the new one hasn't taken the model.
     holding: bool,
@@ -62,10 +64,14 @@ impl Change {
         }
     }
 
-    /// `model` is chosen, though no client asked for it: the choice whose place
-    /// it takes.
-    pub(super) fn choose(&mut self, model: (String, String)) -> Option<Choice> {
-        self.next.replace(Choice { model, by: None })
+    /// `model` is chosen, at `order`, though no client asked for it: the choice
+    /// whose place it takes.
+    pub(super) fn choose(&mut self, model: (String, String), order: u64) -> Option<Choice> {
+        self.next.replace(Choice {
+            model,
+            order,
+            by: None,
+        })
     }
 
     /// The model it goes on with, for the list.
@@ -83,6 +89,10 @@ impl Change {
         self.trying.is_some()
     }
 
+    pub(super) fn starts(&self) -> bool {
+        self.starts
+    }
+
     pub(super) fn holds(&self) -> bool {
         self.holding
     }
@@ -97,6 +107,8 @@ impl Change {
 pub(super) struct Choice {
     /// Provider and id.
     model: (String, String),
+    /// [`Asked::order`].
+    order: u64,
     /// Whose `set_model` it is; nobody's when the session's profile says it.
     by: Option<Asker>,
 }
@@ -263,6 +275,22 @@ impl State {
         Settled::Soon
     }
 
+    /// The agent of session `id` does what it was asked in `sent`, and only has
+    /// to say that it ended.
+    pub(super) fn is_answered(&mut self, id: &str, sent: &str) {
+        let now = Instant::now();
+        let attached = self.clients.iter().flat_map(|client| &client.attached);
+        for attached in attached.filter(|attached| attached.session == id) {
+            if let Some(request) = attached.pending.lock().unwrap().get_mut(sent) {
+                request.since = now;
+            }
+        }
+        let session = self.session(id);
+        if let Some(since) = session.and_then(|found| found.work.pending.get_mut(sent)) {
+            *since = now;
+        }
+    }
+
     /// Whether session `id` can be stopped now or in a moment.
     pub(super) fn rests_soon(&mut self, launching: &HashMap<String, String>, id: &str) -> bool {
         !matches!(self.settled(launching, id), Settled::No)
@@ -331,6 +359,9 @@ impl State {
         self.refuse(id, held, &AGAIN.into());
         let change = self.session(id).and_then(|found| found.change.as_mut());
         let choices = change.map(|change| [change.next.take(), change.trying.take()]);
+        if let Some(session) = self.session(id) {
+            session.chosen.clear();
+        }
         for choice in choices.into_iter().flatten().flatten() {
             self.answer_choice(id, &choice, refusal("set_model", AGAIN));
         }
@@ -394,10 +425,14 @@ impl Server {
         }
         let is_new = found.change.is_none();
         let order = self.next();
-        found.chosen = Some((order, model.clone()));
+        found.chooses(Chosen {
+            order,
+            model: model.clone(),
+            by_profile: false,
+        });
         if is_new && same {
             drop(state);
-            return self.request(number, session, request, false, |_| Ok(command));
+            return self.request(number, session, request, order, false, |_| Ok(command));
         }
         // What is sent from now on is for the new one, unless it has to wait.
         let change = found.change.get_or_insert_with(|| Change::new(rests_soon));
@@ -410,6 +445,7 @@ impl Server {
             models.extend(change.held.extract_if(.., is_model));
             change.next = Some(Choice {
                 model,
+                order,
                 by: Some(Asker {
                     client: number,
                     attachment,
@@ -433,7 +469,7 @@ impl Server {
         state.touched(session);
         drop(state);
         if same && !holding {
-            return self.request(number, session, request, false, |_| Ok(command));
+            return self.request(number, session, request, order, false, |_| Ok(command));
         }
         if is_new {
             self.start_change(session, None)?;
@@ -645,6 +681,9 @@ impl Server {
         let change = state.session(id).and_then(|found| found.change.as_mut());
         if let Some(choice) = change.and_then(|change| change.next.take()) {
             state.answer_choice(id, &choice, refusal("set_model", &why));
+            if let Some(session) = state.session(id) {
+                session.settle_choice(choice.order, false);
+            }
         }
     }
 
@@ -773,11 +812,22 @@ impl Server {
         )?;
         // It isn't known which start it is yet.
         let mut trial = Trial::new(0, &process, told.mode);
-        trial.generation = self.go_on_with(id, &process, incoming, resume, engine.agent, first)?;
+        self.takes_the_place(id, true);
+        let started = self.go_on_with(id, &process, incoming, resume, engine.agent, first);
+        self.takes_the_place(id, false);
+        trial.generation = started?;
         if let Some(profile) = profile.filter(|_| engine.agent.is_none()) {
             self.tell_profile(id, &process, &profile, start_limit());
         }
         Ok(trial)
+    }
+
+    /// Whether what session `id` starts now takes the place of another one.
+    fn takes_the_place(&self, id: &str, starts: bool) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(change) = state.session(id).and_then(|found| found.change.as_mut()) {
+            change.starts = starts;
+        }
     }
 
     /// How `trial` took `choice`, whose `answer` this waits for: as long as it
@@ -834,6 +884,7 @@ impl Server {
                 let record = json!({"type": "response", "command": "set_model",
                     "success": true, "data": response.data});
                 session.told.note(&record);
+                session.settle_choice(choice.order, true);
                 state.answer_after(id, &trial.process, choice, record);
                 self.write_held(&mut state, id);
                 if !more && let Some(session) = state.session(id) {
@@ -909,6 +960,7 @@ impl Server {
             if let Some(session) = state.session(id) {
                 // A choice made from now on is next to this one.
                 session.agent = back.agent;
+                session.settle_choice(choice.order, false);
                 if choice.by.is_none() {
                     // Nobody waits for an answer: all are told.
                     session.notice = Some(profiles::stays(back.agent, &choice.model, why));
@@ -932,8 +984,7 @@ impl Server {
         let record = waits.and_then(|request| request.answer);
         // Those were chosen for this one, or whatever runs the session.
         let is_choice = |asked: &Asked| {
-            asked.command["type"] == "set_model"
-                || profiles::asked_in(&asked.command, asked.order).is_some()
+            asked.command["type"] == "set_model" || profiles::unheard_in(&asked.command).is_some()
         };
         let held = state.let_go(id);
         let (choices, rest): (Vec<_>, Vec<_>) = held.into_iter().partition(is_choice);
@@ -948,6 +999,13 @@ impl Server {
                 }
                 self.wait_for_the_mode(&mut state, id, &trial);
                 self.write_held(&mut state, id);
+                // The profile that was chosen before this one counts again.
+                if let Some(session) = state.session(id)
+                    && let Some(before) = session.unfulfilled()
+                    && let Some(change) = &mut session.change
+                {
+                    change.choose(before.model, before.order);
+                }
                 back_again = Some(trial);
             }
             Err(error) => {

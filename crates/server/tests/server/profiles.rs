@@ -268,10 +268,7 @@ fn use_in_this_session_changes_what_runs_it() {
             &applied(profile, &format!("\n{model} {NOT_THERE}")),
         );
         let said = engines.use_profile(profile);
-        assert_eq!(
-            said,
-            format!("bound.\nThis session goes on with {model} once its work ends.")
-        );
+        assert_eq!(said, format!("bound.\nThis session goes on with {model}."));
         // Written right after, it is for the new one.
         engines.send("p", json!({"type": "prompt", "message": "after"}));
         engines.answer("p");
@@ -500,7 +497,10 @@ fn a_profile_of_what_runs_it_drops_the_change_that_waits() {
     engines.emit("s", &[json!({"type": "agent_start"})]);
     let note = format!("\nclaude-code/opus {NOT_THERE}");
     engines.file("applies", &applied("claude", &note));
-    engines.use_profile("claude");
+    assert_eq!(
+        engines.use_profile("claude"),
+        "bound.\nThis session goes on with claude-code/opus once its work ends."
+    );
     engines.entry(|entry| entry["nextModel"] == "claude-code/opus");
     // Gentle Shell has this one's model: it takes it by itself.
     engines.file(
@@ -666,7 +666,7 @@ impl Engines {
             self.send("e", json!({"type": "emit"}));
         }
         // Whatever would change it once more has had the time to.
-        take(12);
+        take(15);
         let entry = self.entry(|_| true);
         let now = (entry.get("agent"), entry.get("nextModel"));
         assert_eq!(
@@ -804,4 +804,57 @@ fn a_profile_goes_on_when_the_model_before_it_fails() {
     let came = engines.ends_on(Is::AtRest, &json!("antigravity"));
     assert_eq!(answers(&came, "m")[0]["error"], "no claude");
     assert_eq!(said_of(&came, "p").len(), 1);
+}
+
+/// A choice that failed isn't one: the profile before it counts.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_model_that_is_refused_leaves_the_profile_before_it() {
+    let other = format!("\nantigravity/gemini {NOT_THERE}");
+    std::thread::scope(|scope| {
+        for (name, model, slowly) in [
+            // Refused before the profile is answered.
+            ("late", "openai/bad", true),
+            // The profile waits for the turn, and is answered.
+            ("waits", "openai/bad", false),
+            ("change", "claude-code/bad", true),
+        ] {
+            let other = &other;
+            scope.spawn(move || {
+                let name = format!("prof-refused-{name}");
+                let engines = Engines::new(&name, &[("refuses-bad", "")]);
+                let is = if slowly { Is::AtRest } else { Is::Busy };
+                engines.becomes(is);
+                if slowly {
+                    engines.file("slowly", "");
+                }
+                engines.asks_profile("p", other);
+                if !slowly {
+                    engines.entry(|entry| entry["nextModel"] == "antigravity/gemini");
+                }
+                engines.choose("m", model);
+                let came = engines.ends_on(is, &json!("antigravity"));
+                let refused = answers(&came, "m");
+                assert_eq!(refused.len(), 1, "{name}: {refused:?}");
+                assert_eq!(refused[0]["error"], "Model not found: bad", "{name}");
+                if name.ends_with("late") {
+                    let said = said_of(&came, "p");
+                    assert_eq!(
+                        said,
+                        ["bound.\nThis session goes on with antigravity/gemini."]
+                    );
+                }
+            });
+        }
+    });
+}
+
+/// Its answer never comes: the session isn't busy for it.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_profile_that_the_agent_does_not_know_keeps_nothing_waiting() {
+    let engines = Engines::new("prof-unknown", &[("rejects", "")]);
+    engines.asks_profile("p", "");
+    assert_eq!(engines.answer("p")["success"], false);
+    engines.sleep();
 }

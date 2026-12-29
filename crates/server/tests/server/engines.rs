@@ -11,13 +11,18 @@ use super::*;
 /// `refuses-MODEL`; `asks-NAME`, ask for trust before it takes a model;
 /// `unsaid`, nothing was said yet, so there is no conversation file;
 /// `mode-NAME`, the permission mode it starts in; `chosen-NAME` (JSON in a
-/// string), the one it says was chosen; `hides-NAME`, it doesn't tell; `keeps-NAME`, it takes no
-/// other; `only`, the one it takes; `late`, it answers that in a second; `hangs-NAME`, it never answers a `set_model`; `slow-NAME`, it takes
-/// 3 s to stop, after a line in `stops`; `busy`, it compacts; `none`, there is
-/// no model; `stays`, it cancels a `new_session`; `moved`, the conversation it is in now; `applies`, what it
-/// answers to `apply_profile`, as it goes in its line, with `slowly` in 3 s; it
-/// runs then on the model of `takes`; `says-NAME-METHOD`, the same to another
-/// Desktop request; `emit`, what the `emit` command prints. A `bash` never ends.
+/// string), the one it says was chosen; `hides-NAME`, it doesn't tell;
+/// `keeps-NAME`, it takes no other; `only`, the one it takes; `late`, it
+/// answers that in a second; `hangs-NAME`, it never answers a `set_model`;
+/// `slow-NAME`, it takes 3 s to stop, after a line in `stops`; `busy`, it
+/// compacts; `none`, there is no model; `stays`, it cancels a
+/// `new_session`; `moved`, the conversation it is in now; `applies`, what
+/// it answers to `apply_profile`, as it goes in its line, with `slowly` in
+/// 3 s; it runs then on the model of `takes`; `says-NAME`, what it prints
+/// as it starts, before any answer; `mutters`, much on stderr before it
+/// takes a mode; `rejects`, it doesn't know `apply_profile`;
+/// `says-NAME-METHOD`, the same to another Desktop request; `emit`, what
+/// the `emit` command prints. A `bash` never ends.
 pub(super) const ENGINE: &str = r#"#!/bin/sh
 who=$2
 [ "$1" = --mode ] && who=gentle-shell
@@ -43,17 +48,19 @@ case $model in */*) provider=${model%%/*}; model=${model#*/} ;; esac
 if [ "$model" = unknown ]; then echo 'No models match pattern "unknown/unknown"' >&2; rm -f alive; exit 1; fi
 if [ -z "$model" ] && [ -f none ]; then provider=unknown; model=unknown; fi
 [ -n "$model" ] || model=first
-held= now=
+held= now= began=
 answer() {
   printf '{"type":"response","id":"%s","command":"%s","success":true,"data":%s}\n' "$1" "$2" "$3"
 }
 desktop() {
   request=$(printf '%s' "$line" | sed -n 's/.*\\"requestId\\":\\"\([^\\]*\)\\".*/\1/p')
-  answer "$id" prompt '{"disposition":"handled"}'
+  # As Gentle Shell: the command says it, and then it ended.
   printf '{"type":"extension_ui_request","id":"d","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"requestId\\":\\"%s\\",%s}"]}\n' "$request" "$1"
+  answer "$id" prompt '{"disposition":"handled"}'
 }
 while IFS= read -r line; do
   printf '%s %s\n' "$who" "$line" >> lines
+  if [ -z "$began" ]; then began=1; cat "says-$who" 2>/dev/null; fi
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   case "$line" in
     *extension_ui_response*)
@@ -87,6 +94,7 @@ while IFS= read -r line; do
       if [ -f "hides-$who" ]; then desktop '\"ok\":false'
       else desktop "\\\"ok\\\":true,\\\"data\\\":{\\\"mode\\\":\\\"$mode\\\",\\\"default_mode\\\":\\\"normal\\\"$more}"; fi ;;
     *gentle:desktop*set_permission_mode*)
+      if [ -f mutters ]; then rm mutters; yes x | head -n 60000 >&2; fi
       mode=$(printf '%s' "$line" | sed -n 's/.*\\"mode\\":\\"\([^\\]*\)\\".*/\1/p')
       if [ -f late ]; then
         (sleep 1
@@ -101,6 +109,10 @@ while IFS= read -r line; do
         desktop '\"ok\":false,\"error\":{\"code\":\"x\",\"message\":\"not here\"}'
       else now=$mode; desktop "\\\"ok\\\":true,\\\"data\\\":{\\\"mode\\\":\\\"$mode\\\",\\\"persisted\\\":false}"; fi ;;
     *gentle:desktop*apply_profile*)
+      if [ -f rejects ]; then
+        printf '{"type":"response","id":"%s","command":"prompt","success":false,"error":"no such command"}\n' "$id"
+        continue
+      fi
       said=$(cat applies 2>/dev/null || printf '%s' '\"ok\":false')
       if [ -f slowly ]; then
         (sleep 3; [ -f takes ] && cat takes > taken; desktop "$said") &
@@ -641,12 +653,6 @@ fn one_that_cannot_be_followed_is_ended() {
     assert_eq!(engines.read("overlaps"), "");
     // When it is started again it sleeps, and what is asked wakes it.
     engines.desktop("set_permission_mode", json!({"mode": "auto"}));
-    // The client can read the answer before the server does.
-    let limit = std::time::Instant::now() + Duration::from_secs(10);
-    while !saved_sessions(&engines.scratch).contains(r#""auto""#) {
-        assert!(std::time::Instant::now() < limit, "the mode was not saved");
-        std::thread::sleep(Duration::from_millis(20));
-    }
     let folder = engines.project.to_str().unwrap();
     let file = engines.project.join("conversation.jsonl");
     let restart = relay::restart(&engines.session, folder, None, file.to_str());
@@ -1666,4 +1672,61 @@ fn a_command_that_could_be_another_is_asked() {
     next(&engines.client, "resolved");
     engines.emit("e", &[end("b"), asks("apart")]);
     assert!(!engines.answered_itself("apart"));
+}
+
+/// The user doesn't see that another program goes on. What Gentle Shell says
+/// as it starts comes before any answer of it.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn what_gentle_shell_says_as_it_takes_the_place_of_another_is_not_shown() {
+    let notify = |id: &str, kind: &str| {
+        json!({"type": "extension_ui_request", "id": id, "method": "notify",
+            "message": id, "notifyType": kind})
+    };
+    let says = format!("{}\n{}\n", notify("start", "info"), notify("bad", "error"));
+    let engines = Engines::new("eng-quiet", &[("says-gentle-shell", &says)]);
+    let shown = |came: &[Value]| -> Vec<String> {
+        let records = came.iter().map(|message| &message["record"]);
+        let notices = records.filter(|record| record["method"] == "notify");
+        notices
+            .map(|it| it["id"].as_str().unwrap().into())
+            .collect()
+    };
+    let until = |id: &str| shown(&Engines::until(&engines.client, id));
+    engines.choose("m1", "claude-code/opus");
+    assert_eq!(until("m1"), [""; 0]);
+    engines.choose("m2", "openai/gpt-9");
+    let mut came = until("m2");
+    engines.file("emit", &format!("{}\n", notify("asked", "info")));
+    engines.send("e", json!({"type": "emit"}));
+    came.extend(until("e"));
+    assert_eq!(came, ["bad", "asked"]);
+    // The same when it comes back, as the other one doesn't start.
+    engines.file("fails-claude", "agent-rpc: no claude\n");
+    engines.choose("m3", "claude-code/opus");
+    let mut came = until("m3");
+    engines.send("x", json!({"type": "x"}));
+    came.extend(until("x"));
+    assert_eq!(came, ["bad"]);
+    // One that wakes says it.
+    engines.sleep();
+    engines.send("w", json!({"type": "x"}));
+    assert_eq!(until("w"), ["start", "bad"]);
+}
+
+/// The server knows the mode before the user reads that it is set, though it
+/// has much to do before.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_mode_is_kept_when_the_session_is_started_again_at_once() {
+    let engines = Engines::new("eng-soon", &[]);
+    engines.file("mutters", "");
+    engines.desktop("set_permission_mode", json!({"mode": "auto"}));
+    let folder = engines.project.to_str().unwrap();
+    let file = engines.project.join("conversation.jsonl");
+    let restart = relay::restart(&engines.session, folder, None, file.to_str());
+    engines.client.send(&restart).unwrap();
+    next(&engines.client, "detached");
+    attach_for_sweep(&engines.client, &engines.session);
+    assert_eq!(engines.told("gentle-shell"), "auto");
 }

@@ -43,6 +43,7 @@ mod models;
 mod permissions;
 mod profiles;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::net::TcpListener;
 use std::path::{Component, Path, PathBuf};
@@ -77,7 +78,7 @@ use engines::{Change, Trial, Why};
 use library::Library;
 use models::Models;
 use permissions::Waking;
-use profiles::AskedProfile;
+use profiles::{Chosen, Unheard};
 
 /// How the server listens besides its socket.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -742,9 +743,8 @@ struct Session {
     profile: Option<String>,
     /// Why it doesn't run where its profile says, until it works again.
     notice: Option<Why>,
-    /// The model chosen last in it, by itself or with a profile, and when, as
-    /// [`Asked::order`].
-    chosen: Option<(u64, (String, String))>,
+    /// The models chosen in it that didn't fail, the last one last.
+    chosen: Vec<Chosen>,
     /// The commands Gentle Shell runs now, or asks about, by their call, and
     /// whether its `bash` does.
     commands: HashMap<String, (String, bool)>,
@@ -902,6 +902,9 @@ impl Session {
         if self.work.sync(&mut self.told) {
             self.note_activity();
         }
+        for (order, took) in std::mem::take(&mut self.work.answered) {
+            self.settle_choice(order, took);
+        }
         if self.told.left() {
             self.starts_anew();
             self.left = true;
@@ -953,9 +956,13 @@ impl Session {
 struct Work {
     records: Option<async_channel::Receiver<Value>>,
     pending: HashMap<String, Instant>,
-    /// The profiles clients asked for, which are answered later than their
-    /// request is.
-    profiles: Vec<AskedProfile>,
+    /// What clients asked that is answered later than their request is, and
+    /// the server has to hear.
+    unheard: Vec<Unheard>,
+    /// The `set_model` requests, by the agent's id, with [`Asked::order`].
+    models: HashMap<String, u64>,
+    /// Those that were answered, and whether the agent took the model.
+    answered: Vec<(u64, bool)>,
     /// The last widget with the agents of `run_agent`: nobody can ask for it,
     /// so who attaches later is told it.
     run_agents: Option<Value>,
@@ -992,6 +999,13 @@ impl Work {
                 break;
             };
             told.note(&record);
+            if record["type"] == "response" {
+                let (id, took) = (&record["id"], record["success"] == true);
+                // Nothing more comes of one that failed.
+                self.unheard.retain(|asked| took || *id != asked.sent);
+                let model = id.as_str().and_then(|id| self.models.remove(id));
+                self.answered.extend(model.map(|order| (order, took)));
+            }
             if record["widgetKey"] == RUN_AGENTS_WIDGET {
                 self.run_agents = record["widgetLines"].is_array().then(|| record.clone());
             }
@@ -1019,9 +1033,9 @@ impl Work {
     fn busy(&mut self, timeout: u64) -> bool {
         let stale_after = Duration::from_secs(timeout.max(DEFAULT_IDLE_TIMEOUT));
         self.pending.retain(|_, sent| sent.elapsed() < stale_after);
-        self.profiles
+        self.unheard
             .retain(|asked| asked.since.elapsed() < stale_after);
-        !self.pending.is_empty() || !self.profiles.is_empty()
+        !self.pending.is_empty() || !self.unheard.is_empty()
     }
 
     fn defer_probe(&mut self) {
@@ -1856,7 +1870,7 @@ impl Server {
             permissions: entry.permissions.clone(),
             profile: entry.profile.clone(),
             notice: None,
-            chosen: None,
+            chosen: Vec::new(),
             commands: HashMap::new(),
             waking: None,
             left: false,
@@ -3301,7 +3315,7 @@ impl Server {
                             | "get_fork_messages"
                     )
                 );
-                self.request(number, &session, id, pure_read, |tag| {
+                self.request(number, &session, id, self.next(), pure_read, |tag| {
                     wire::tagged_command(command, tag)
                 })
                 .map_err(Refusal::from)
@@ -3321,7 +3335,7 @@ impl Server {
                 if self.ask_library(number, &session, &id, &payload, &asked)? {
                     return Ok(None);
                 }
-                self.request(number, &session, id, pure_read, |tag| {
+                self.request(number, &session, id, self.next(), pure_read, |tag| {
                     wire::desktop_command(&payload, tag)
                 })
                 .map_err(Refusal::from)
@@ -3753,14 +3767,13 @@ impl Server {
         number: u64,
         session: &str,
         id: String,
+        order: u64,
         pure_read: bool,
         command: impl FnOnce(u64) -> Result<Value, String>,
     ) -> Result<Option<Value>, String> {
         // Only what a client that follows the session writes wakes it.
-        let order;
         {
             let mut state = self.state.lock().unwrap();
-            order = self.next();
             let attached = state.attachment(number, session).ok_or(NOT_ATTACHED)?;
             let attachment = attached.number;
             let found = state.session(session).ok_or(NO_SESSION)?;
@@ -3887,7 +3900,8 @@ impl Server {
         found.sync_work();
         found.told.asked(&command);
         let wrote = letters::written(&command);
-        let profile = profiles::asked_in(&command, order).filter(|_| found.bot_id.is_none());
+        let is_model = command["type"] == "set_model";
+        let unheard = profiles::unheard_in(&command).filter(|_| found.bot_id.is_none());
         let process = found.process.as_ref().ok_or("that session hibernated")?;
         // The state lock keeps the response from being handled before its
         // id is known.
@@ -3904,7 +3918,15 @@ impl Server {
             found.note_activity();
             ours
         };
-        found.work.profiles.extend(profile);
+        if is_model {
+            found.work.models.insert(ours.clone(), order);
+        }
+        found.work.unheard.extend(unheard.map(|request| Unheard {
+            request,
+            sent: ours.clone(),
+            order,
+            since: Instant::now(),
+        }));
         if let Some(pending) = pending {
             let request = PendingRequest {
                 id,
@@ -4057,6 +4079,11 @@ impl Server {
         session.asleep_since = None;
         let generation = session.generation;
         let changing = session.change.as_ref().is_some_and(Change::is_trying);
+        // Pi reads what it is asked once its extensions started, so all they
+        // say of that comes before its first answer. The others' notices are
+        // only of what fails.
+        let is_change = session.change.as_ref().is_some_and(Change::starts);
+        let quiet = is_change && agent.is_none();
         // Every client that followed it while it slept follows the agent
         // that starts: the same attachment, a forwarder on the new tap.
         let mut following = Vec::new();
@@ -4142,6 +4169,7 @@ impl Server {
                 gate,
                 process: Arc::downgrade(process),
                 agent,
+                quiet: Cell::new(quiet),
                 server: Arc::downgrade(self),
             };
             let server = self.clone();
@@ -4926,7 +4954,7 @@ impl Server {
                 permissions: start.permissions,
                 profile: start.profile,
                 notice: None,
-                chosen: None,
+                chosen: Vec::new(),
                 commands: HashMap::new(),
                 waking: None,
                 left: false,
@@ -5245,7 +5273,7 @@ impl Server {
                                 state.persist(&self.saved_path());
                             }
                             drop(state);
-                            self.hear_profile(id, generation, &request);
+                            self.hear_answer(id, generation, &request);
                             continue;
                         }
                         if session.answers_itself(&request) {
@@ -5567,6 +5595,7 @@ impl Server {
             gate: gate.clone(),
             process: Arc::downgrade(&process),
             agent,
+            quiet: Cell::new(false),
             server: Arc::downgrade(self),
         };
         client.attached.push(Attachment {
@@ -5772,6 +5801,9 @@ struct Forwarder {
     process: Weak<PiProcess>,
     /// Which one that is.
     agent: Option<Agent>,
+    /// It takes the place of another one and hasn't answered anything yet:
+    /// its client isn't told that it starts.
+    quiet: Cell<bool>,
     server: Weak<Server>,
 }
 
@@ -5787,6 +5819,7 @@ impl Forwarder {
         }
         loop {
             let sent = match self.next() {
+                Ok(record) if self.is_of_the_start(&record) => continue,
                 Ok(record) => self.forward(record),
                 Err(end) => Err(end),
             };
@@ -5794,6 +5827,15 @@ impl Forwarder {
                 return end;
             }
         }
+    }
+
+    /// Whether `record`, the next one, is a notice of one that takes the place
+    /// of another, as it starts. That something failed is shown.
+    fn is_of_the_start(&self, record: &Value) -> bool {
+        if record["type"] == "response" {
+            self.quiet.set(false);
+        }
+        self.quiet.get() && record["method"] == "notify" && record["notifyType"] != "error"
     }
 
     /// Records before the `get_messages` answer are in it, except the
@@ -5828,6 +5870,9 @@ impl Forwarder {
                     None => return self.follow_unread(early, held, "unanswered"),
                 },
             };
+            if self.is_of_the_start(&record) {
+                continue;
+            }
             if conversation.is_none() {
                 if is_question(&record) {
                     questions.push(record.clone());
@@ -6060,8 +6105,15 @@ impl Forwarder {
                     && Arc::ptr_eq(current, &ours)
                 {
                     session.sync_work();
+                    let refused = record["command"] == "set_model" && record["success"] == false;
+                    let before = session.unfulfilled().filter(|_| refused);
                     if session.told.changed() {
                         state.touched(&self.session);
+                    }
+                    if let Some(Chosen { order, model, .. }) = before {
+                        drop(state);
+                        server.go_on_with_model(&self.session, model, order, None);
+                        state = server.state.lock().unwrap();
                     }
                 }
                 drop(state);

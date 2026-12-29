@@ -73,33 +73,43 @@ fn taken(answer: &Value) -> Option<(String, String)> {
     })
 }
 
-/// A profile that a client asked for, until its agent answers.
-pub(super) struct AskedProfile {
+/// What a client asked with a Desktop request, until the server hears the
+/// answer.
+pub(super) struct Unheard {
     /// The request, as its agent has it.
-    request: String,
+    pub(super) request: String,
+    /// The id of the command it went in.
+    pub(super) sent: String,
     /// [`Asked::order`].
-    order: u64,
+    pub(super) order: u64,
     pub(super) since: Instant,
 }
 
-/// The profile that `command`, which the server got at `order`, asks for.
-pub(super) fn asked_in(command: &Value, order: u64) -> Option<AskedProfile> {
+/// The Desktop request in `command` that the server has to hear the answer of
+/// before its client does: a profile or a permission mode, which are the
+/// session's.
+pub(super) fn unheard_in(command: &Value) -> Option<String> {
     let message = command["message"].as_str()?;
     let payload = message.strip_prefix(pi_rpc::desktop_rpc::PROMPT_COMMAND)?;
     let payload: Value = serde_json::from_str(payload).ok()?;
-    let request = payload["requestId"].as_str()?.to_string();
-    (payload["method"] == "apply_profile").then(|| AskedProfile {
-        request,
-        order,
-        since: Instant::now(),
-    })
+    let is = ["apply_profile", "set_permission_mode"].contains(&payload["method"].as_str()?);
+    payload["requestId"].as_str().filter(|_| is).map(Into::into)
+}
+
+/// A model that was chosen in a session.
+#[derive(Clone)]
+pub(super) struct Chosen {
+    /// [`Asked::order`].
+    pub(super) order: u64,
+    /// Provider and id.
+    pub(super) model: (String, String),
+    pub(super) by_profile: bool,
 }
 
 impl Work {
-    /// When the profile that `request` asks for was, until that is answered.
-    fn asked_at(&self, request: &str) -> Option<u64> {
-        let mut asked = self.profiles.iter();
-        Some(asked.find(|asked| asked.request == request)?.order)
+    /// `request`, until the server hears its answer.
+    fn asked(&self, request: &str) -> Option<&Unheard> {
+        self.unheard.iter().find(|asked| asked.request == request)
     }
 }
 
@@ -117,10 +127,42 @@ impl Session {
         std::mem::replace(&mut self.profile, profile.clone()) != profile
     }
 
+    /// `chosen` counts among what was chosen in it. Whether it is the last.
+    pub(super) fn chooses(&mut self, chosen: Chosen) -> bool {
+        let order = chosen.order;
+        if chosen.by_profile {
+            // It has one profile.
+            if (self.chosen.iter()).any(|other| other.by_profile && other.order > order) {
+                return false;
+            }
+            self.chosen.retain(|other| !other.by_profile);
+        }
+        let at = self.chosen.partition_point(|other| other.order < order);
+        self.chosen.insert(at, chosen);
+        at + 1 == self.chosen.len()
+    }
+
+    /// The model chosen at `order` runs it now, or it failed: then it is as if
+    /// it wasn't chosen.
+    pub(super) fn settle_choice(&mut self, order: u64, took: bool) {
+        (self.chosen).retain(|chosen| match took {
+            true => chosen.order >= order,
+            false => chosen.order != order,
+        });
+    }
+
+    /// The profile's model, when it is what was chosen last, another agent runs
+    /// it, and nothing changes that.
+    pub(super) fn unfulfilled(&self) -> Option<Chosen> {
+        let last = self.chosen.last().filter(|chosen| chosen.by_profile)?;
+        let changes = self.change.as_ref().and_then(Change::listed).is_some();
+        (!changes && Agent::of_provider(&last.model.0) != self.agent).then(|| last.clone())
+    }
+
     /// Its agent took the model of a profile after the one that was chosen
     /// last, when that is one of its own: it is told that one again.
     fn tell_chosen(&mut self, id: &str) {
-        let chosen = self.chosen.as_ref().map(|(_, model)| model);
+        let chosen = self.chosen.last().map(|chosen| &chosen.model);
         let chosen = chosen.filter(|(provider, _)| Agent::of_provider(provider) == self.agent);
         if let (Some((provider, model)), Some(process)) = (chosen, &self.process) {
             let again = json!({"type": "set_model", "provider": provider, "modelId": model});
@@ -174,10 +216,10 @@ impl Server {
         }
     }
 
-    /// Session `id`'s agent, started as `generation`, may say in `request` what
-    /// became of a profile that was asked for there. What was chosen after it
-    /// stays, however late this comes.
-    pub(super) fn hear_profile(self: &Arc<Self>, id: &str, generation: u64, request: &UiRequest) {
+    /// Session `id`'s agent, started as `generation`, may answer in `request`
+    /// what the server has to hear ([`Unheard`]). What was chosen after a
+    /// profile stays, however late this comes.
+    pub(super) fn hear_answer(self: &Arc<Self>, id: &str, generation: u64, request: &UiRequest) {
         let Some(said) = desktop_line(request) else {
             return;
         };
@@ -186,10 +228,17 @@ impl Server {
         let Some(session) = state.live(id, generation) else {
             return;
         };
-        let Some(order) = session.work.asked_at(answers) else {
+        let Some(asked) = session.work.asked(answers) else {
             return;
         };
-        let is_last = session.chosen.as_ref().is_none_or(|(at, _)| *at < order);
+        let (order, sent) = (asked.order, asked.sent.clone());
+        // It is answered now: however long that took, no work goes on.
+        state.is_answered(id, &sent);
+        let Some(session) = state.live(id, generation) else {
+            return;
+        };
+        let last = session.chosen.last();
+        let is_last = last.is_none_or(|chosen| chosen.order < order);
         // A default for new sessions says nothing of this one without a model.
         let is_applied = said["ok"] == true && said["data"]["status"] == "applied";
         let is_own = is_applied && said["data"]["mode"] == "session";
@@ -198,17 +247,26 @@ impl Server {
             self.go_on_with_model(id, model, order, None);
             state = self.state.lock().unwrap();
         } else if let Some(model) = taken(&said) {
-            if is_last {
-                session.chosen = Some((order, model));
+            let by_profile = true;
+            let chosen = Chosen {
+                order,
+                model,
+                by_profile,
+            };
+            if session.chooses(chosen) {
+                session.settle_choice(order, true);
                 state.drop_choice(id, true);
             } else {
                 session.tell_chosen(id);
             }
-        } else if is_own && is_last {
-            state.drop_choice(id, false);
+        } else if is_own {
+            session.chosen.retain(|chosen| !chosen.by_profile);
+            if is_last {
+                state.drop_choice(id, false);
+            }
         }
         if let Some(session) = state.live(id, generation) {
-            let asked = &mut session.work.profiles;
+            let asked = &mut session.work.unheard;
             if let Some(at) = asked.iter().position(|asked| asked.request == answers) {
                 asked.remove(at);
             }
@@ -234,13 +292,17 @@ impl Server {
         let Some(session) = state.session(id).filter(|session| !session.closing) else {
             return;
         };
-        if session.chosen.as_ref().is_some_and(|(at, _)| *at > order) {
+        let chosen = Chosen {
+            order,
+            model: model.clone(),
+            by_profile: true,
+        };
+        if !session.chooses(chosen) {
             return;
         }
-        session.chosen = Some((order, model.clone()));
         let is_new = session.change.is_none();
         let change = session.change.get_or_insert_with(|| Change::new(holding));
-        let before = change.choose(model);
+        let before = change.choose(model, order);
         if let Some(before) = before {
             state.answer_choice(id, &before, engines::replaced());
         }
@@ -270,10 +332,10 @@ impl Server {
 }
 
 impl Forwarder {
-    /// Wait until the server heard the answer to `request`, a client's for a
-    /// profile: what that client sends once it reads it is for the model that
-    /// was chosen last, which this gives.
-    fn wait_for_the_change(&self, server: &Arc<Server>, request: &str) -> Option<(String, String)> {
+    /// Wait until the server heard the answer to `request`, a client's, when it
+    /// has to: what that client sends once it reads it counts on it. The model
+    /// that was chosen last, and whether that waits for the session's work.
+    fn wait_until_heard(&self, server: &Arc<Server>, request: &str) -> Option<(Chosen, bool)> {
         let request = format!("{}{}-{request}", wire::RELAYED_REQUEST, self.tag);
         loop {
             {
@@ -285,17 +347,21 @@ impl Forwarder {
                     now.is_some_and(|(now, ours)| Arc::ptr_eq(now, ours))
                 };
                 // Another agent there: it changed already.
-                let session = session?;
-                if !same(&session) || session.work.asked_at(&request).is_none() {
-                    return session.chosen.as_ref().map(|(_, model)| model.clone());
+                let session = session.filter(|session| session.bot_id.is_none())?;
+                let same = same(&session);
+                if !same || session.work.asked(&request).is_none() {
+                    let change = session.change.as_ref().filter(|_| same);
+                    let waits = change.is_some_and(|change| !change.holds());
+                    return Some((session.chosen.last()?.clone(), waits));
                 }
             }
             std::thread::sleep(WAIT_STEP);
         }
     }
 
-    /// `record`, for its client: where its agent says that the session stays
-    /// on its model, the session goes on with the profile's.
+    /// `record`, for its client, once the server knows what it says. Where its
+    /// agent says that the session stays on its model, the session goes on with
+    /// the one that was chosen last.
     pub(super) fn says_what_goes_on(&self, mut record: Value) -> Value {
         if record["widgetKey"] != pi_rpc::desktop_rpc::WIDGET_KEY {
             return record;
@@ -304,32 +370,22 @@ impl Forwarder {
         let mut said: Value = line
             .and_then(|line| serde_json::from_str(line).ok())
             .unwrap_or_default();
+        let (Some(request), Some(server)) = (said["requestId"].as_str(), self.server.upgrade())
+        else {
+            return record;
+        };
+        let last = self.wait_until_heard(&server, request);
         let needs = needs(self.agent, &said);
-        if needs.is_none() && taken(&said).is_none() {
-            return record;
-        }
-        let Some(server) = self.server.upgrade() else {
+        let (Some((at, (provider, id))), Some((last, waits))) = (needs, last) else {
             return record;
         };
-        let is_bot = {
-            let mut state = server.state.lock().unwrap();
-            let session = state.session(&self.session);
-            session.is_none_or(|session| session.bot_id.is_some())
-        };
-        if is_bot {
-            return record;
-        }
-        let request = said["requestId"].as_str().unwrap_or_default();
-        let chosen = self.wait_for_the_change(&server, request);
-        let (Some((at, (provider, id))), Some(chosen)) = (needs, chosen) else {
-            return record;
-        };
+        let when = if waits { " once its work ends" } else { "" };
         let note = said["data"]["notes"][at]["text"].as_str().unwrap();
         let note = note.replacen(
             &format!("{provider}/{id}{NOT_THERE}"),
             &format!(
-                "This session goes on with {}/{} once its work ends.",
-                chosen.0, chosen.1
+                "This session goes on with {}/{}{when}.",
+                last.model.0, last.model.1
             ),
             1,
         );
