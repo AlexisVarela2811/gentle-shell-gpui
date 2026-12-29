@@ -19,7 +19,7 @@ pub fn play(dir: &Path) {
     });
 }
 
-fn with_claude() -> Folder {
+pub fn with_claude() -> Folder {
     Folder::of("claude")
 }
 
@@ -828,7 +828,7 @@ fn a_todo_list_is_pis_todo() {
 
 /// A turn whose tool `t1` asks for permission as `r1`, before the message
 /// that calls it has ended, as claude does.
-fn asks_permission(name: &str, input: Value, suggestions: Value) -> Vec<Value> {
+pub fn asks_permission(name: &str, input: Value, suggestions: Value) -> Vec<Value> {
     let mut steps = vec![want_user("p"), replay("p")];
     let mut said = message("m", &[tool("t1", name, input.clone())]);
     let end = said.split_off(said.len() - 3);
@@ -1123,7 +1123,7 @@ fn the_permission_mode_changes_live() {
     let answer = pi.desktop("get_permission_mode", json!({}));
     assert_eq!(
         answer["data"],
-        json!({"mode": "normal", "default_mode": "normal"})
+        json!({"mode": "normal", "default_mode": "normal", "chosen_mode": null})
     );
     let answer = pi.desktop(
         "set_permission_mode",
@@ -1156,6 +1156,9 @@ fn the_permission_mode_changes_live() {
     assert_eq!(changed["data"]["mode"], "super-yolo");
     assert_eq!(changed["data"]["source"], "external");
     assert_eq!(changed["seq"], 2);
+    let answer = pi.desktop("get_permission_mode", json!({}));
+    assert_eq!(answer["data"]["mode"], "super-yolo");
+    assert_eq!(answer["data"]["chosen_mode"], "yolo", "the user's");
 }
 
 #[test]

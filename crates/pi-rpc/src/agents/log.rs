@@ -70,7 +70,7 @@ pub(super) struct Log {
     own_cost: f64,
     kind: &'static str,
     provider: &'static str,
-    cwd: PathBuf,
+    pub cwd: PathBuf,
     leaf: Option<String>,
     ids: HashSet<String>,
     /// What waits for the first message: until then there is no file, so an

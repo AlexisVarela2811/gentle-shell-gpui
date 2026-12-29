@@ -387,6 +387,12 @@ impl PiProcess {
         self.taps.lock().unwrap().ended
     }
 
+    /// Whether the backend's process is gone. [`Self::ended`] can come before:
+    /// its output is no longer read once nobody takes what it says.
+    pub fn exited(&self) -> bool {
+        !matches!(self.child.lock().unwrap().try_wait(), Ok(None))
+    }
+
     /// The dialog `id`'s `timeout` passed unanswered: Pi resolved it as a
     /// cancel. Nothing is written; the taps get the cancel unless it already
     /// ended (see [`Self::tap`]), and later taps no longer get the dialog.
@@ -721,6 +727,11 @@ mod tests {
   esac
   printf '{"type":"response","id":"%s","command":"x","success":true,"data":{}}\n' "$id"
 done"#;
+        sh(script)
+    }
+
+    #[cfg(unix)]
+    fn sh(script: &str) -> (Arc<PiProcess>, async_channel::Receiver<Incoming>) {
         let spec = LaunchSpec {
             program: "/bin/sh".into(),
             args: vec!["-c".into(), script.into()],
@@ -934,5 +945,29 @@ done"#;
         assert!(first >= sent);
         assert_eq!(process.traffic().0, 1);
         process.shutdown(Duration::from_secs(1));
+    }
+
+    /// The next one on a conversation waits for the process, not its output.
+    #[cfg(unix)]
+    #[test]
+    fn one_nobody_reads_is_not_gone_while_it_runs() {
+        let (process, incoming) = sh(
+            r#"trap 'sleep 1; exit 0' TERM; read -r line; echo '{"type":"agent_start"}'; while :; do sleep 0.1; done"#,
+        );
+        drop(incoming);
+        process.relay(serde_json::json!({"type": "x"})).unwrap();
+        let until = |is: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !is() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        until(&|| process.ended());
+        assert!(!process.exited());
+        process.shutdown(Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!process.exited(), "it is still closing");
+        until(&|| process.exited());
     }
 }

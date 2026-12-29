@@ -18,6 +18,7 @@ mod children;
 mod claude;
 mod desktop;
 mod engine;
+pub mod grants;
 mod handover;
 mod host;
 mod kept;

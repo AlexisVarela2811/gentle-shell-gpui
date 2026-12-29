@@ -9,17 +9,22 @@ use super::sessions::{self, Query};
 use super::{Agent, Link, Reply};
 use crate::desktop_rpc::{PermissionMode, SCHEMA, SessionsScope};
 
-const METHODS: [&str; 8] = [
+const METHODS: [&str; 9] = [
     "capabilities",
     "get_snapshot",
     "get_permission_mode",
     "set_permission_mode",
+    "allow_for_session",
     "list_subagents",
     "cancel_subagent",
     "list_sessions",
     "switch_session",
 ];
-const EVENTS: [&str; 2] = ["agents_update", "permission_mode_changed"];
+const EVENTS: [&str; 3] = [
+    "agents_update",
+    "permission_mode_changed",
+    "allowed_for_session",
+];
 
 /// What only the host of the session can do.
 pub(super) enum ForHost {
@@ -61,17 +66,29 @@ pub(super) fn request(
             (reply(""), Ok(data))
         }
         Some("get_permission_mode") => {
-            let data = json!({"mode": pi.mode, "default_mode": pi.default_mode});
+            // What the user chose: "Allow for this session" can leave claude
+            // in a freer one.
+            let data = json!({"mode": pi.mode, "default_mode": pi.default_mode,
+                "chosen_mode": pi.log.chosen_mode});
             (reply(""), Ok(data))
         }
         Some("set_permission_mode") => {
             let mode = params["mode"].as_str().unwrap_or_default();
             if mode.parse::<PermissionMode>().is_ok() {
+                pi.grants.mode_chosen();
                 agent.set_mode(mode, reply("permission_unavailable"), pi, link);
                 return None;
             }
             invalid("There is no such permission mode")
         }
+        // What the user allowed when another agent ran the session.
+        Some("allow_for_session") => match params["grants"].as_array() {
+            Some(grants) => {
+                pi.grants.add(grants.clone());
+                (reply(""), Ok(json!({})))
+            }
+            None => invalid("There are no grants"),
+        },
         Some("list_subagents") => (reply(""), Ok(pi.subagents.list())),
         Some("cancel_subagent") => {
             let id = params["id"].as_str().unwrap_or_default();

@@ -140,20 +140,26 @@ fn a_stored_model_and_effort_are_only_for_their_own_agent() {
     assert!(args.contains("--model\nclaude-small-9\n"), "{args}");
 }
 
-/// What was there before each agent's id had an entry of its own.
 /// The server starts it so when that model was chosen in the conversation.
 #[test]
-fn a_model_given_with_a_conversation_goes_before_its_own() {
+fn what_is_given_with_a_conversation_goes_before_its_own() {
     let folder = Folder::of("claude");
     let own = json!({"type": "model_change", "provider": "claude-code",
         "modelId": "claude-small-9"});
+    let effort = json!({"type": "thinking_level_change", "thinkingLevel": "low"});
+    let mode = json!({"type": "custom", "customType": "gentle-agent.mode",
+        "data": {"mode": "yolo"}});
     let [first, second] = talk();
-    let file = gentle_shells(&folder, &[own, first, second]);
+    let file = gentle_shells(&folder, &[own, effort, mode, first, second]);
     let mut pi = folder.start_with(&[
         "--session",
         file.to_str().unwrap(),
         "--model",
         "claude-big-9",
+        "--effort",
+        "high",
+        "--permission-mode",
+        "auto",
     ]);
     let model = pi.get(json!({"type": "get_state"}))["model"]["id"].clone();
     assert_eq!(model, "claude-big-9");
@@ -161,8 +167,11 @@ fn a_model_given_with_a_conversation_goes_before_its_own() {
     let args = folder.read("args");
     assert!(args.contains("--model\nclaude-big-9\n"), "{args}");
     assert!(!args.contains("claude-small-9"), "{args}");
+    assert!(args.contains("--effort\nhigh\n"), "{args}");
+    assert!(args.contains("--permission-mode\nauto\n"), "{args}");
 }
 
+/// What was there before each agent's id had an entry of its own.
 #[test]
 fn a_file_with_its_id_in_the_header_resumes() {
     let folder = Folder::of("claude");

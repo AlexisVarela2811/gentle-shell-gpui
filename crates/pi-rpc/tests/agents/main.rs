@@ -12,6 +12,7 @@ mod harness;
 mod mcp;
 mod models;
 mod one_conversation;
+mod permissions;
 mod profiles;
 mod roles;
 mod sessions;

@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
+use super::grants::Grants;
 use super::log::Log;
 use super::mcp::{Card, Given};
 use super::subagents::Subagents;
@@ -101,6 +102,8 @@ pub(super) struct Pi {
     /// The permission mode, in Gentle Shell's names, and the one it began with.
     pub mode: String,
     pub default_mode: String,
+    /// What the user allowed for the session.
+    pub grants: Grants,
     pub running: bool,
     pub compacting: bool,
     pub subagents: Subagents,
@@ -155,6 +158,7 @@ impl Pi {
             window: None,
             mode: "normal".into(),
             default_mode: "normal".into(),
+            grants: Grants::default(),
             running: false,
             compacting: false,
             subagents: Subagents::default(),
@@ -360,12 +364,23 @@ impl Pi {
     /// The permission mode is now the one the user chose with `reply`.
     pub fn mode_chosen(&mut self, mode: &str, reply: Reply) {
         let changed = self.mode != mode;
-        let saved = self.log.mode(mode);
-        self.saved(saved);
+        if self.log.chosen_mode.as_deref() != Some(mode) {
+            let saved = self.log.mode(mode);
+            self.saved(saved);
+        }
         let data = json!({"mode": mode, "default_mode": self.default_mode,
             "persisted": false, "changed": changed});
         self.reply(reply, Ok(data));
         self.mode_is(mode, "desktop");
+    }
+
+    /// The user allowed `grants` for the session. Whoever starts us keeps them,
+    /// for the agent that goes on with it.
+    pub fn allowed(&mut self, grants: Vec<Value>) {
+        let grants = self.grants.add(grants);
+        if !grants.is_empty() {
+            self.desktop_event("allowed_for_session", json!({"grants": grants}));
+        }
     }
 
     /// The permission mode to start with: the one chosen in this session, else

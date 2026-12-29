@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use super::grants;
 use super::pi::{End, Pi, Usage};
 use super::questions::{Next, Questions};
 use super::subagents::Task;
@@ -59,8 +60,16 @@ enum Asked {
 
 /// What claude asked and the user hasn't answered.
 enum Waiting {
-    Permission { input: Value, always: Vec<Value> },
-    Questions { input: Value, questions: Questions },
+    Permission {
+        input: Value,
+        always: Vec<Value>,
+        /// What allowing it for the session is to others.
+        grants: Vec<Value>,
+    },
+    Questions {
+        input: Value,
+        questions: Questions,
+    },
 }
 
 struct Request {
@@ -256,14 +265,37 @@ impl Claude {
             return;
         }
         let about = request["description"].as_str();
-        let title = permission_title(name, &tools::args(tool, &input), about);
+        let args = tools::args(tool, &input);
+        let title = permission_title(name, &args, about);
         let always = for_session(&request["permission_suggestions"]);
+        // Out of claude's sandbox it is another thing.
+        let is_plain = input["dangerouslyDisableSandbox"] != true;
+        if is_plain && pi.grants.has(&always) {
+            allow(link, id, &input, &always);
+            return;
+        }
+        if is_plain && pi.grants.cover(name, &args) {
+            allow(link, id, &input, &[]);
+            return;
+        }
+        let mut grants = Vec::new();
+        if is_plain {
+            grants.push(json!({"claude": always}));
+            grants.extend(grants::of_call(name, &args));
+            if always.iter().any(|update| update["mode"] == "acceptEdits") {
+                grants.push(json!({"folder": pi.log.cwd}));
+            }
+        }
         let mut options = vec![ALLOW.to_string(), DENY.to_string()];
         if !always.is_empty() {
             options.insert(1, ALLOW_SESSION.into());
         }
         let dialog = pi.ask(Dialog::Select { title, options });
-        let waiting = Waiting::Permission { input, always };
+        let waiting = Waiting::Permission {
+            input,
+            always,
+            grants,
+        };
         self.requests.insert(
             dialog,
             Request {
@@ -792,10 +824,15 @@ impl Agent for Claude {
             return;
         };
         match waiting {
-            Waiting::Permission { input, always } => match answer {
+            Waiting::Permission {
+                input,
+                always,
+                grants,
+            } => match answer {
                 Answer::Value(value) if value == ALLOW => allow(link, &id, &input, &[]),
                 Answer::Value(value) if value == ALLOW_SESSION => {
                     allow(link, &id, &input, &always);
+                    pi.allowed(grants);
                 }
                 _ => deny(link, &id, "The user denied this."),
             },

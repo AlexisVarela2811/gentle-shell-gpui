@@ -13,6 +13,7 @@ use anyhow::{Context as _, anyhow, bail};
 use gentle_core::profiles::THINKING_LEVELS;
 use serde_json::{Map, Value, json};
 
+use super::grants;
 use super::pi::{End, Pi, Usage};
 use super::questions::{Given, Next, Questions};
 use super::subagents::Task;
@@ -61,8 +62,12 @@ enum Asked {
 
 /// What agy asked and the user hasn't answered.
 enum Waiting {
-    /// What each answer is called in agy's options.
-    Permission(Vec<(&'static str, Value)>),
+    Permission {
+        /// What each answer is called in agy's options.
+        options: Vec<(&'static str, Value)>,
+        /// What allowing it for the session is to others.
+        grant: Option<Value>,
+    },
     Questions {
         form: Value,
         questions: Questions,
@@ -699,6 +704,16 @@ impl Agy {
                 {
                     return respond(link, &id, choose(yes));
                 }
+                // Elsewhere the same command is another one.
+                let cwd = &call["rawInput"]["Cwd"];
+                let is_here = cwd.is_null() || *cwd == json!(self.cwd);
+                if is_here
+                    && pi.grants.cover(name, &args)
+                    && let Some(yes) = of_kind("allow_once")
+                {
+                    return respond(link, &id, choose(yes));
+                }
+                let grant = grants::of_call(name, &args).filter(|_| is_here);
                 let title = permission_title(name, &args, call["rawInput"]["toolSummary"].as_str());
                 let offered = params["options"].as_array().into_iter().flatten();
                 let options: Vec<_> = offered
@@ -718,7 +733,7 @@ impl Agy {
                     title,
                     options: options_shown,
                 });
-                let waiting = Waiting::Permission(options);
+                let waiting = Waiting::Permission { options, grant };
                 self.requests.insert(dialog, Request { id, waiting });
             }
             Some("elicitation/create") => {
@@ -754,7 +769,7 @@ impl Agy {
             Next::Answered(answers) => {
                 let content = match &waiting {
                     Waiting::Questions { form, .. } => filled_in(form, answers),
-                    Waiting::Permission(_) => json!({}),
+                    Waiting::Permission { .. } => json!({}),
                 };
                 respond(link, &id, json!({"action": "accept", "content": content}));
             }
@@ -886,18 +901,21 @@ impl Agent for Agy {
             return;
         };
         match waiting {
-            Waiting::Permission(options) => {
+            Waiting::Permission { options, grant } => {
                 let label = match &answer {
                     Answer::Value(value) => value,
                     Answer::Cancelled => DENY,
                 };
                 let chosen = options.iter().find(|(known, _)| *known == label);
-                let Some((_, option)) = chosen else {
-                    let waiting = Waiting::Permission(options);
+                let Some((label, option)) = chosen else {
+                    let waiting = Waiting::Permission { options, grant };
                     return cancel(link, &Request { id, waiting });
                 };
                 let outcome = json!({"outcome": "selected", "optionId": option});
                 respond(link, &id, json!({"outcome": outcome}));
+                if *label == ALLOW_SESSION {
+                    pi.allowed(grant.into_iter().collect());
+                }
             }
             Waiting::Questions {
                 form,
@@ -995,7 +1013,7 @@ fn filled_in(form: &Value, answers: Vec<Given>) -> Value {
 /// Tells agy the user won't answer `request`.
 fn cancel(link: &mut Link, request: &Request) {
     let answer = match request.waiting {
-        Waiting::Permission(_) => json!({"outcome": {"outcome": "cancelled"}}),
+        Waiting::Permission { .. } => json!({"outcome": {"outcome": "cancelled"}}),
         Waiting::Questions { .. } => json!({"action": "cancel"}),
     };
     respond(link, &request.id, answer);

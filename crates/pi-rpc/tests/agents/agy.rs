@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::stand_in::{self, *};
 
-const SESSION: &str = "s-1";
+pub const SESSION: &str = "s-1";
 
 // ── What agy says, as recorded from 1.5.17, cut to what matters ───────────
 

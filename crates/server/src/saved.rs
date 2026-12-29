@@ -11,6 +11,15 @@ use anyhow::{Context as _, Result};
 use pi_rpc::remote::relay::{self, Agent, Launch};
 use serde_json::{Value, json};
 
+/// What the user allows in a session, whatever runs it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Permissions {
+    /// The permission mode, in Gentle Shell's names, once it is known.
+    pub mode: Option<String>,
+    /// What was allowed for the session ([`pi_rpc::agents::grants`]).
+    pub allowed: Vec<Value>,
+}
+
 /// One session to bring back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Saved {
@@ -33,6 +42,7 @@ pub struct Saved {
     /// When it went to sleep (Unix ms), while it sleeps. A list from before
     /// this field doesn't say.
     pub asleep_since: Option<u64>,
+    pub permissions: Permissions,
 }
 
 impl Saved {
@@ -55,6 +65,12 @@ impl Saved {
         }
         if let Some(since) = self.asleep_since {
             value["asleepSince"] = json!(since);
+        }
+        if let Some(mode) = &self.permissions.mode {
+            value["permissionMode"] = json!(mode);
+        }
+        if !self.permissions.allowed.is_empty() {
+            value["allowed"] = json!(self.permissions.allowed);
         }
         value
     }
@@ -85,6 +101,10 @@ impl Saved {
             bot_id,
             hibernated: value["hibernated"] == true,
             asleep_since: value["asleepSince"].as_u64(),
+            permissions: Permissions {
+                mode: text("permissionMode"),
+                allowed: value["allowed"].as_array().cloned().unwrap_or_default(),
+            },
         })
     }
 }
@@ -201,6 +221,10 @@ mod tests {
                 bot_id: None,
                 hibernated: true,
                 asleep_since: Some(1_700_000_000_000),
+                permissions: Permissions {
+                    mode: Some("auto".into()),
+                    allowed: vec![json!({"command": "make"})],
+                },
             },
             Saved {
                 id: "b2".into(),
@@ -212,6 +236,7 @@ mod tests {
                 bot_id: Some("0123456789abcdef".into()),
                 hibernated: false,
                 asleep_since: None,
+                permissions: Permissions::default(),
             },
         ];
         write(&path, &list).unwrap();

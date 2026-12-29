@@ -1527,6 +1527,25 @@ pub(crate) fn desktop(tag: u64, method: &str, params: Value) -> Result<Value, St
     relay::desktop_command(&payload.to_string(), tag)
 }
 
+/// Whether `answer`, a Desktop record as the agent wrote it, is to one of
+/// those requests.
+pub(crate) fn is_ours(answer: &Value) -> bool {
+    let request = answer["requestId"].as_str().unwrap_or_default();
+    let request = request.strip_prefix(relay::RELAYED_REQUEST);
+    let request = request.and_then(|request| request.split_once('-'));
+    request.is_some_and(|(_, request)| request == DESKTOP_REQUEST)
+}
+
+/// The answer in `record` to that request, if it is of it.
+pub(crate) fn desktop_answer(record: Value, tag: u64) -> Option<Value> {
+    if record["widgetKey"] != pi_rpc::desktop_rpc::WIDGET_KEY {
+        return None;
+    }
+    let record = relay::desktop_record(record, tag)?;
+    let answer = serde_json::from_str::<Value>(record["widgetLines"][0].as_str()?).ok()?;
+    (answer["requestId"] == DESKTOP_REQUEST).then_some(answer)
+}
+
 /// Send `process` that request and wait for its data, or the code it refused
 /// with.
 pub(crate) fn ask_desktop(
@@ -1553,15 +1572,7 @@ pub(crate) fn ask_desktop(
                 continue;
             }
         };
-        if record["widgetKey"] != pi_rpc::desktop_rpc::WIDGET_KEY {
-            continue;
-        }
-        let answer = relay::desktop_record(record, tag)
-            .and_then(|record| {
-                serde_json::from_str::<Value>(record["widgetLines"][0].as_str()?).ok()
-            })
-            .filter(|answer| answer["requestId"] == DESKTOP_REQUEST);
-        if let Some(mut answer) = answer {
+        if let Some(mut answer) = desktop_answer(record, tag) {
             return if answer["ok"] == true {
                 Ok(answer["data"].take())
             } else {

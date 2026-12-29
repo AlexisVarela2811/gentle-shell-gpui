@@ -10,7 +10,11 @@ use super::*;
 /// what it does: `fails-NAME`, die at once with this on stderr;
 /// `refuses-MODEL`; `asks-NAME`, ask for trust before it takes a model;
 /// `unsaid`, nothing was said yet, so there is no conversation file;
-/// `mode-NAME`, its permission mode; `emit`, what the `emit` command prints.
+/// `mode-NAME`, the permission mode it starts in; `chosen-NAME` (JSON in a
+/// string), the one it says was chosen; `hides-NAME`, it doesn't tell; `keeps-NAME`, it takes no
+/// other; `hangs-NAME`, it never answers a `set_model`; `slow-NAME`, it takes
+/// 3 s to stop, after a line in `stops`; `busy`, it compacts; `none`, there is
+/// no model; `emit`, what the `emit` command prints. A `bash` never ends.
 pub(super) const ENGINE: &str = r#"#!/bin/sh
 who=$2
 [ "$1" = --mode ] && who=gentle-shell
@@ -23,41 +27,47 @@ printf '%s\n' "$$" >> "$GENTLE_SHELL_SERVER_DIR/agents.pids"
 printf '%s\n' "$*" >> "$GENTLE_SHELL_SERVER_DIR/agents.args"
 if [ -f "fails-$who" ]; then cat "fails-$who" >&2; exit 1; fi
 if [ -f alive ]; then printf '%s\n' "$who" >> overlaps; fi
+trap 'printf "%s\n" "$who" >> stops; [ -f "slow-$who" ] && sleep 3; rm -f alive; exit 0' TERM
+# Nobody reads it any more.
+trap 'rm -f alive; exit 1' PIPE
 : > alive
-trap 'rm -f alive; exit 0' TERM
 if [ -z "$file" ]; then
   file=$PWD/conversation.jsonl
   [ -f unsaid ] || : > "$file"
 fi
 case $who in claude) provider=claude-code ;; agy) provider=antigravity ;; *) provider=openai ;; esac
 case $model in */*) provider=${model%%/*}; model=${model#*/} ;; esac
+if [ "$model" = unknown ]; then echo 'No models match pattern "unknown/unknown"' >&2; rm -f alive; exit 1; fi
+if [ -z "$model" ] && [ -f none ]; then provider=unknown; model=unknown; fi
 [ -n "$model" ] || model=first
-held=
+held= now=
 answer() {
   printf '{"type":"response","id":"%s","command":"%s","success":true,"data":%s}\n' "$1" "$2" "$3"
 }
 desktop() {
   request=$(printf '%s' "$line" | sed -n 's/.*\\"requestId\\":\\"\([^\\]*\)\\".*/\1/p')
   answer "$id" prompt '{"disposition":"handled"}'
-  printf '{"type":"extension_ui_request","id":"d","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"requestId\\":\\"%s\\",\\"ok\\":true,\\"data\\":{\\"mode\\":\\"%s\\"}}"]}\n' "$request" "$1"
+  printf '{"type":"extension_ui_request","id":"d","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"requestId\\":\\"%s\\",%s}"]}\n' "$request" "$1"
 }
 while IFS= read -r line; do
   printf '%s %s\n' "$who" "$line" >> lines
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   case "$line" in
     *extension_ui_response*)
-      case "$line" in
+      case "$held$line" in
+        {*) ;;
         *'"value":"Open"'*) answer "$held" set_model "{\"id\":\"$model\",\"provider\":\"$provider\"}" ;;
         *) printf 'agent-rpc: it was not opened\n' >&2; rm -f alive; exit 1 ;;
       esac ;;
     *'"type":"get_messages"'*) answer "$id" get_messages '{"messages":[{"role":"user","content":"hello"}]}' ;;
     *'"type":"get_state"'*)
-      answer "$id" get_state "{\"isStreaming\":false,\"sessionFile\":\"$file\",\"model\":{\"id\":\"$model\",\"provider\":\"$provider\"}}" ;;
+      answer "$id" get_state "{\"isStreaming\":false,\"isCompacting\":$([ -f busy ] && echo true || echo false),\"sessionFile\":\"$file\",\"model\":{\"id\":\"$model\",\"provider\":\"$provider\"}}" ;;
     *'"type":"set_model"'*)
       model=$(printf '%s' "$line" | sed -n 's/.*"modelId":"\([^"]*\)".*/\1/p')
       provider=$(printf '%s' "$line" | sed -n 's/.*"provider":"\([^"]*\)".*/\1/p')
       if [ -f "refuses-$model" ]; then
         printf '{"type":"response","id":"%s","command":"set_model","success":false,"error":"Model not found: %s"}\n' "$id" "$model"
+      elif [ -f "hangs-$who" ]; then :
       elif [ -f "asks-$who" ]; then
         held=$id
         printf '{"type":"extension_ui_request","id":"trust","method":"select","title":"Trust?","options":["Open","No"]}\n'
@@ -65,16 +75,24 @@ while IFS= read -r line; do
         answer "$id" set_model "{\"id\":\"$model\",\"provider\":\"$provider\"}"
       fi ;;
     *gentle:desktop*get_permission_mode*)
-      mode=normal
-      [ -f "mode-$who" ] && mode=$(cat "mode-$who")
-      desktop "$mode" ;;
-    *gentle:desktop*) desktop normal ;;
+      mode=$now more=
+      [ -n "$mode" ] || mode=$(cat "mode-$who" 2>/dev/null || echo normal)
+      [ -f "chosen-$who" ] && more="$more,\\\"chosen_mode\\\":$(cat "chosen-$who")"
+      if [ -f "hides-$who" ]; then desktop '\"ok\":false'
+      else desktop "\\\"ok\\\":true,\\\"data\\\":{\\\"mode\\\":\\\"$mode\\\"$more}"; fi ;;
+    *gentle:desktop*set_permission_mode*)
+      mode=$(printf '%s' "$line" | sed -n 's/.*\\"mode\\":\\"\([^\\]*\)\\".*/\1/p')
+      if [ -f "keeps-$who" ] || [ "$who $mode" = 'agy super-yolo' ]; then
+        desktop '\"ok\":false,\"error\":{\"code\":\"x\",\"message\":\"not here\"}'
+      else now=$mode; desktop "\\\"ok\\\":true,\\\"data\\\":{\\\"mode\\\":\\\"$mode\\\",\\\"persisted\\\":false}"; fi ;;
+    *'"type":"bash"'*) ;;
     *'"type":"get_available_models"'*)
       answer "$id" get_available_models "{\"models\":[{\"id\":\"own\",\"provider\":\"$provider\",\"name\":\"Own\"}]}" ;;
     *'"type":"emit"'*) cat emit; answer "$id" emit '{}' ;;
     *) answer "$id" x '{"disposition":"handled"}' ;;
   esac
 done
+rm -f alive
 "#;
 
 struct Engines {
@@ -88,6 +106,12 @@ impl Engines {
     /// A session of Gentle Shell with a client on it, in a folder where the
     /// files of `with` were written first.
     fn new(name: &str, with: &[(&str, &str)]) -> Self {
+        Self::with_env(name, with, &[])
+    }
+
+    /// The same in a server that has `env`; a name in it that ends in `_FILE`
+    /// is of one in its folder.
+    fn with_env(name: &str, with: &[(&str, &str)], env: &[(&str, &str)]) -> Self {
         let scratch = Scratch::new(name);
         for program in ["gentle-shell", "translator"] {
             std::fs::write(scratch.0.join(program), ENGINE).unwrap();
@@ -96,7 +120,14 @@ impl Engines {
         for (file, text) in with {
             std::fs::write(project.join(file), text).unwrap();
         }
-        let client = scratch.client();
+        let mut command = scratch.command("stdio");
+        for (name, value) in env {
+            match name.ends_with("_FILE") {
+                true => command.env(name, project.join(value)),
+                false => command.env(name, value),
+            };
+        }
+        let (client, _) = Scratch::greet(command);
         let (session, project) = open_attached(&scratch, &client);
         Self {
             scratch,
@@ -173,6 +204,19 @@ impl Engines {
     fn entry(&self, holds: impl Fn(&Value) -> bool) -> Value {
         self.client.send(&json!({"type": "list"})).unwrap();
         entry_where(&self.client, &self.session, holds)
+    }
+
+    /// Waits until `client` is asked whether the folder is trusted.
+    fn asked(client: &Connection) {
+        while next(client, "event")["record"]["id"] != "trust" {}
+    }
+
+    /// Answers it, once the server has it too.
+    fn trust(&self, value: &str) {
+        self.entry(|entry| !entry["question"].is_null());
+        let session = &self.session;
+        let answer = json!({"type": "answer", "session": session, "id": "trust", "value": value});
+        self.client.send(&answer).unwrap();
     }
 
     /// The lines that name `what`, each after who read it.
@@ -407,13 +451,7 @@ fn a_question_of_the_new_one_is_answered_before_it_starts() {
         while !asked(&next(&engines.client, "event")) {}
         // What is written meanwhile gets its answer, whatever happens.
         engines.send("r", json!({"type": "get_available_models"}));
-        engines
-            .client
-            .send(
-                &json!({"type": "answer", "session": engines.session, "id": "trust",
-                    "value": answer}),
-            )
-            .unwrap();
+        engines.trust(answer);
         let record = engines.answer(id);
         assert_eq!(record["success"], answer == "Open", "{record}");
         if answer == "No" {
@@ -441,6 +479,627 @@ fn a_choice_made_while_the_new_one_starts_leaves_it() {
     assert_eq!(engines.read("overlaps"), "");
 }
 
+/// What it writes is for the new one, whoever sent it and left; what only it
+/// wanted to read isn't asked.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_message_whose_client_left_still_reaches_the_new_one() {
+    let engines = Engines::new("eng-left", &[("asks-agy", "")]);
+    let other = engines.scratch.client();
+    attach_for_sweep(&other, &engines.session);
+    engines.choose("m", "antigravity/gemini");
+    Engines::asked(&other);
+    for (id, command) in [
+        ("p1", json!({"type": "prompt", "message": "kept one"})),
+        ("c", json!({"type": "get_commands"})),
+        ("p2", json!({"type": "prompt", "message": "kept two"})),
+    ] {
+        let request = relay::request(&engines.session, id, command);
+        other.send(&request).unwrap();
+    }
+    other.send(&relay::detach(&engines.session)).unwrap();
+    next(&other, "detached");
+    Engines::asked(&engines.client);
+    engines.trust("Open");
+    assert_eq!(engines.answer("m")["success"], true);
+    engines.send("g", json!({"type": "get_state"}));
+    engines.answer("g");
+    let kept = engines.heard("kept");
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert!(kept[0].starts_with("agy ") && kept[0].contains("kept one"));
+    assert!(kept[1].starts_with("agy ") && kept[1].contains("kept two"));
+    assert_eq!(engines.heard("get_commands"), Vec::<String>::new());
+}
+
+/// A model of the one that is left is never told to the next.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_model_held_for_the_one_left_is_refused() {
+    let engines = Engines::new("eng-held", &[("asks-agy", "")]);
+    engines.choose("m1", "antigravity/gemini");
+    Engines::asked(&engines.client);
+    engines.choose("m2", "antigravity/flash");
+    engines.send("p", json!({"type": "prompt", "message": "for whoever"}));
+    engines.choose("m3", "openai/gpt-9");
+    let came = Engines::until(&engines.client, "p");
+    let answer = |id: &str| {
+        let of = |message: &&Value| message["type"] == "response" && message["id"] == id;
+        let answer = came.iter().find(of);
+        &answer.unwrap_or_else(|| panic!("no answer to {id}: {came:?}"))["record"]
+    };
+    for id in ["m1", "m2"] {
+        assert_eq!(answer(id)["command"], "set_model");
+        assert_eq!(answer(id)["success"], false);
+        assert_eq!(answer(id)["error"], "Another model was chosen instead");
+    }
+    assert_eq!(answer("m3")["data"]["id"], "gpt-9");
+    assert_eq!(answer("p")["success"], true);
+    assert!(engines.heard("for whoever")[0].starts_with("gentle-shell "));
+    assert_eq!(engines.heard("flash"), Vec::<String>::new());
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_choice_that_names_no_model_is_refused_and_stops_nothing() {
+    let engines = Engines::new("eng-none", &[]);
+    let given = [Value::Null, json!(""), json!(7)];
+    let bad = given.iter().flat_map(|bad| {
+        [
+            json!({"provider": bad, "modelId": "opus"}),
+            json!({"provider": "claude-code", "modelId": bad}),
+        ]
+    });
+    let bad = bad.chain([json!({}), json!({"provider": "claude-code"})]);
+    for mut choice in bad {
+        choice["type"] = json!("set_model");
+        engines.send("m", choice.clone());
+        let record = engines.answer("m");
+        assert_eq!(record["success"], false, "{choice}: {record}");
+        assert_eq!(record["command"], "set_model");
+        assert_eq!(record["error"], "set_model needs a provider and a modelId");
+    }
+    assert_eq!(engines.started(), ["--mode rpc"]);
+    assert_eq!(engines.heard("set_model"), Vec::<String>::new());
+    assert_eq!(engines.entry(|_| true).get("nextModel"), None);
+}
+
+/// Only the new one is told to ask when nobody knows the mode.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_mode_that_is_not_known_is_not_forced_on_the_one_that_comes_back() {
+    let hides = ("hides-gentle-shell", "");
+    let engines = Engines::new("eng-mode", &[hides, ("refuses-opus", "")]);
+    engines.choose("m1", "claude-code/opus");
+    assert_eq!(engines.answer("m1")["success"], false);
+    engines.send("g", json!({"type": "get_state"}));
+    engines.answer("g");
+    let told = engines.heard("set_permission_mode");
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].starts_with("claude ") && told[0].contains("normal"));
+}
+
+/// The server can't follow the one it started: it ends before another one
+/// opens the conversation.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn one_that_cannot_be_followed_is_ended() {
+    let env = [("GENTLE_SHELL_SERVER_TEST_UNFOLLOWED_FILE", "unfollowed")];
+    let engines = Engines::with_env("eng-alone", &[("slow-claude", "")], &env);
+    waiting_for_its_file(&engines.scratch);
+    engines.file("unfollowed", "");
+    engines.choose("m", "claude-code/opus");
+    assert_eq!(engines.answer("m")["success"], false);
+    assert_eq!(running_agents(&engines.scratch), 1);
+    assert_eq!(engines.read("overlaps"), "");
+    // The same when it wakes.
+    quiet();
+    hibernated(&engines.client, &engines.session);
+    engines.file("unfollowed", "");
+    let ask = relay::request(&engines.session, "w", json!({"type": "get_state"}));
+    refused(&engines.client, &ask);
+    assert_eq!(running_agents(&engines.scratch), 0);
+    engines.send("w", json!({"type": "get_state"}));
+    engines.answer("w");
+    assert_eq!(engines.read("overlaps"), "");
+}
+
+/// Without a provider Gentle Shell says a model that it doesn't take.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn one_without_models_comes_back_and_the_reason_is_the_first() {
+    let fails = ("fails-claude", "agent-rpc: claude is not signed in\n");
+    let engines = Engines::new("eng-bare", &[("none", ""), fails]);
+    engines.choose("m", "claude-code/opus");
+    let record = engines.answer("m");
+    assert_eq!(record["error"], "claude is not signed in", "{record}");
+    let file = engines.project.join("conversation.jsonl");
+    let back = format!("--mode rpc --session {}", file.display());
+    assert_eq!(engines.started().last(), Some(&back));
+    engines.send("p", json!({"type": "prompt", "message": "go on"}));
+    assert_eq!(engines.answer("p")["success"], true);
+}
+
+/// Neither the one that is left nor the one that was tried still writes when
+/// the next server starts.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_server_that_stops_waits_for_the_ones_of_a_change() {
+    for (name, slow, model) in [
+        ("eng-stop-old", "gentle-shell", "claude-code/opus"),
+        ("eng-stop-new", "agy", "antigravity/gemini"),
+    ] {
+        let slow_file = format!("slow-{slow}");
+        let engines = Engines::new(name, &[("asks-agy", ""), (&slow_file, "")]);
+        waiting_for_its_file(&engines.scratch);
+        quiet();
+        engines.choose("m", model);
+        if slow == "agy" {
+            Engines::asked(&engines.client);
+            engines.choose("m2", "openai/gpt-9");
+        }
+        while !engines.read("stops").contains(slow) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let Engines {
+            scratch,
+            client,
+            session,
+            project,
+        } = engines;
+        let (client, _) = restart_activation_server(&scratch, client);
+        attach_for_sweep(&client, &session);
+        let overlaps = std::fs::read_to_string(project.join("overlaps"));
+        assert_eq!(overlaps.unwrap_or_default(), "", "{slow}");
+        assert_eq!(running_agents(&scratch), 1);
+    }
+}
+
+/// It compacts by itself, and no event said so.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_change_waits_for_what_only_the_state_says() {
+    let engines = Engines::new("eng-busy", &[("busy", "")]);
+    quiet();
+    engines.choose("m", "claude-code/opus");
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(engines.started(), ["--mode rpc"]);
+    engines.entry(|entry| entry["nextModel"] == "claude-code/opus");
+    engines.send("p", json!({"type": "prompt", "message": "meanwhile"}));
+    assert_eq!(engines.answer("p")["success"], true);
+    assert!(engines.heard("meanwhile")[0].starts_with("gentle-shell "));
+    std::fs::remove_file(engines.project.join("busy")).unwrap();
+    assert_eq!(engines.answer("m")["success"], true);
+}
+
+/// Its connection has other sessions, and this one can be stopped.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn nothing_else_waits_for_a_change_that_waits() {
+    let engines = Engines::new("eng-stall", &[]);
+    let second = engines.scratch.0.join("second");
+    std::fs::create_dir_all(&second).unwrap();
+    let second = std::fs::canonicalize(second).unwrap();
+    let open = relay::open("o2", second.to_str().unwrap());
+    engines.client.send(&open).unwrap();
+    let opened = next(&engines.client, "opened");
+    let other = opened["session"].as_str().unwrap();
+    engines.client.send(&relay::attach(other)).unwrap();
+    next(&engines.client, "snapshot");
+    engines.send("b", json!({"type": "bash", "command": "sleep 600"}));
+    engines.choose("m", "claude-code/opus");
+    let start = std::time::Instant::now();
+    let mut slowest = Duration::ZERO;
+    for n in 0.. {
+        if start.elapsed() > Duration::from_secs(5) {
+            break;
+        }
+        let asked = std::time::Instant::now();
+        let abort = json!({"type": "abort"});
+        engines.send(&format!("a{n}"), abort);
+        let state = json!({"type": "get_state"});
+        let request = relay::request(other, &format!("o{n}"), state);
+        engines.client.send(&request).unwrap();
+        let mut left = vec![format!("a{n}"), format!("o{n}")];
+        while !left.is_empty() {
+            let answer = next(&engines.client, "response");
+            left.retain(|id| answer["id"] != **id);
+        }
+        slowest = slowest.max(asked.elapsed());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(slowest < Duration::from_millis(900), "{slowest:?}");
+    engines.entry(|entry| entry["nextModel"] == "claude-code/opus");
+    assert_eq!(engines.started().len(), 2);
+}
+
+/// One let in from the tailnet reads why, and not what the owner's programs
+/// print.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn each_client_is_told_why_as_far_as_it_may_read() {
+    let scratch = Scratch::new("eng-guest");
+    for program in ["gentle-shell", "translator"] {
+        std::fs::write(scratch.0.join(program), ENGINE).unwrap();
+    }
+    let project = scratch.0.join("project");
+    std::fs::write(project.join("fails-claude"), "agent-rpc: owner@mail\n").unwrap();
+    let tailscale = stand_in_tailscale(&scratch);
+    tailnet_status(&scratch, json!(null));
+    tailnet_caller(&scratch, 8);
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--tailnet={port}"))
+        .arg("--tailnet-allow-identified")
+        .env("GENTLE_SHELL_TAILSCALE", &tailscale)
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let owner = scratch.client();
+    let (session, _) = open_attached(&scratch, &owner);
+    let (guest, _) = dial_tailnet(port).unwrap();
+    attach_for_sweep(&guest, &session);
+    let commands = json!({"type": "get_commands"});
+    for (chooser, other) in [(&owner, &guest), (&guest, &owner)] {
+        quiet();
+        let choice = relay::request(&session, "m", set_model("claude-code/opus"));
+        chooser.send(&choice).unwrap();
+        // The list says it, so what comes now is held.
+        entry_where(other, &session, |entry| !entry["nextModel"].is_null());
+        other
+            .send(&relay::request(&session, "c", commands.clone()))
+            .unwrap();
+        let mut errors = Vec::new();
+        for (client, id) in [(chooser, "m"), (other, "c")] {
+            let mut came = Engines::until(client, id);
+            let error = came.pop().unwrap()["record"]["error"].take();
+            errors.push((std::ptr::eq(client, &owner), error));
+        }
+        for (is_owner, error) in errors {
+            let why = if is_owner {
+                "owner@mail"
+            } else {
+                "the agent exited with code 1"
+            };
+            assert_eq!(error, why);
+        }
+    }
+}
+
+/// The first is still starting, and waits for the user.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_second_model_of_the_one_that_starts_is_tried_by_itself() {
+    let engines = Engines::new("eng-same", &[("asks-agy", "")]);
+    engines.choose("m1", "antigravity/slow");
+    Engines::asked(&engines.client);
+    std::fs::remove_file(engines.project.join("asks-agy")).unwrap();
+    engines.choose("m2", "antigravity/good");
+    let came = Engines::until(&engines.client, "m2");
+    let first = came.iter().find(|message| message["id"] == "m1").unwrap();
+    assert_eq!(
+        first["record"]["error"], "Another model was chosen instead",
+        "{first}"
+    );
+    let record = &came.last().unwrap()["record"];
+    assert_eq!(record["data"]["id"], "good", "{record}");
+    let start = engines.start_of("antigravity/good", false);
+    assert_eq!(engines.started().last(), Some(&start));
+    assert_eq!(engines.read("overlaps"), "");
+}
+
+impl Engines {
+    /// Asks Desktop's `method`; its data.
+    fn desktop(&self, method: &str, params: Value) -> Value {
+        let payload = json!({"schema": "gentle-shell.desktop-rpc/v1", "requestId": method,
+            "method": method, "params": params});
+        let ask = relay::desktop(&self.session, method, &payload.to_string());
+        self.client.send(&ask).unwrap();
+        loop {
+            let event = next(&self.client, "event");
+            let line = event["record"]["widgetLines"][0].as_str().unwrap_or("{}");
+            let mut said: Value = serde_json::from_str(line).unwrap();
+            if said["requestId"] == method {
+                assert_eq!(said["ok"], true, "{said}");
+                return said["data"].take();
+            }
+        }
+    }
+
+    /// The model `model` runs it now, whose agent is `name`: the mode it was
+    /// told, which is the one it says.
+    fn change(&self, name: &str, model: &str) -> String {
+        self.choose(model, model);
+        let record = self.answer(model);
+        assert_eq!(record["success"], true, "{model}: {record}");
+        self.told(name)
+    }
+
+    fn told(&self, name: &str) -> String {
+        let said = self.desktop("get_permission_mode", json!({}))["mode"].take();
+        let told = self.heard("set_permission_mode").pop().unwrap();
+        assert!(told.starts_with(&format!("{name} ")), "{told}");
+        let mode = said.as_str().unwrap();
+        assert!(told.contains(&format!(r#"\"mode\":\"{mode}\""#)), "{told}");
+        mode.into()
+    }
+
+    /// What its agent, `name`, was told last that was allowed.
+    fn granted(&self, name: &str) -> Option<Value> {
+        let told = self.heard("allow_for_session").pop()?;
+        let told = told.strip_prefix(&format!("{name} "))?;
+        let told: Value = serde_json::from_str(told).unwrap();
+        let payload = told["message"].as_str().unwrap();
+        let payload = &payload[payload.find('{').unwrap()..];
+        let mut payload: Value = serde_json::from_str(payload).unwrap();
+        Some(payload["params"]["grants"].take())
+    }
+
+    /// Its agent prints `records`.
+    fn emit(&self, id: &str, records: &[Value]) {
+        let lines = records.iter().map(|record| format!("{record}\n"));
+        self.file("emit", &lines.collect::<String>());
+        self.send(id, json!({"type": "emit"}));
+        self.answer(id);
+    }
+
+    /// Gentle Shell asks as `id` about `command`, and then says something.
+    fn guards(&self, id: &str, command: &str) {
+        let start = json!({"type": "tool_execution_start", "toolCallId": id,
+            "toolName": "bash", "args": {"command": command}});
+        let shown = command.split_whitespace().collect::<Vec<_>>().join(" ");
+        let question = json!({"type": "extension_ui_request", "id": id, "method": "select",
+            "title": format!("Allow guarded git push?\n{shown}"),
+            "options": ["Allow once", "Allow for this session", "Deny"]});
+        self.emit(&format!("e{id}"), &[start, question]);
+    }
+
+    /// The command of the question `id` ended.
+    fn ran(&self, id: &str) {
+        let end = json!({"type": "tool_execution_end", "toolCallId": id, "toolName": "bash"});
+        self.emit(&format!("r{id}"), &[end]);
+    }
+
+    fn sleep(&self) {
+        waiting_for_its_file(&self.scratch);
+        quiet();
+        hibernated(&self.client, &self.session);
+    }
+
+    /// The same session in a server that starts now.
+    fn restart(self) -> Self {
+        let (client, _) = restart_activation_server(&self.scratch, self.client);
+        attach_for_sweep(&client, &self.session);
+        Self { client, ..self }
+    }
+}
+
+const TO: [(&str, &str); 3] = [
+    ("gentle-shell", "openai/gpt-9"),
+    ("claude", "claude-code/opus"),
+    ("agy", "antigravity/gemini"),
+];
+
+/// Every mode, from each of them to each other.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn the_mode_of_a_session_is_the_same_in_every_direction() {
+    let modes = ["normal", "auto", "yolo", "super-yolo"];
+    std::thread::scope(|scope| {
+        for mode in modes {
+            scope.spawn(move || {
+                // The user's default isn't this session's.
+                let default = ("mode-gentle-shell", "yolo");
+                let engines = Engines::new(&format!("eng-mode-{mode}"), &[default]);
+                engines.desktop("set_permission_mode", json!({"mode": mode}));
+                for to in [1, 2, 1, 0, 2, 0] {
+                    let (name, model) = TO[to];
+                    // Antigravity has the nearest that isn't freer.
+                    let runs = match (name, mode) {
+                        ("agy", "super-yolo") => "yolo",
+                        _ => mode,
+                    };
+                    assert_eq!(engines.change(name, model), runs, "{mode} to {name}");
+                }
+                assert_eq!(engines.read("overlaps"), "");
+            });
+        }
+    });
+}
+
+/// What it runs in is the session's, also when it is the user's default; a
+/// freer mode after "Allow for this session" isn't.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_mode_nobody_chose_here_is_not_lost_nor_widened() {
+    let default = ("mode-gentle-shell", "auto");
+    let engines = Engines::new("eng-default", &[default]);
+    let [gentle, claude, agy] = TO;
+    assert_eq!(engines.change(claude.0, claude.1), "auto");
+
+    let with = [default, ("mode-claude", "yolo"), ("chosen-claude", "null")];
+    let engines = Engines::new("eng-freer", &with);
+    engines.desktop("set_permission_mode", json!({"mode": "normal"}));
+    engines.change(claude.0, claude.1);
+    let event = json!({"schema": "gentle-shell.desktop-rpc/v1", "kind": "event",
+        "event": "permission_mode_changed", "data": {"mode": "yolo", "source": "external"}});
+    let widget = json!({"type": "extension_ui_request", "id": "w", "method": "setWidget",
+        "widgetKey": "gentle-desktop-rpc", "widgetLines": [event.to_string()]});
+    engines.emit("e", &[widget]);
+    assert_eq!(engines.change(agy.0, agy.1), "normal");
+    // What the user chooses in it is the session's from then on.
+    engines.desktop("set_permission_mode", json!({"mode": "yolo"}));
+    assert_eq!(engines.change(gentle.0, gentle.1), "yolo");
+}
+
+/// "Allow for this session", with what each of them can express.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn what_was_allowed_for_the_session_goes_on_as_that() {
+    let engines = Engines::new("eng-allow", &[]);
+    let [gentle, claude, agy] = TO;
+    let answer = |engines: &Engines, id: &str, value: &str| {
+        let session = &engines.session;
+        let answer = json!({"type": "answer", "session": session, "id": id, "value": value});
+        engines.client.send(&answer).unwrap();
+        next(&engines.client, "resolved");
+    };
+    engines.guards("q1", "git push  origin main");
+    engines.entry(|entry| !entry["question"].is_null());
+    answer(&engines, "q1", "Allow for this session");
+    engines.ran("q1");
+    engines.guards("q2", "git push origin other");
+    engines.entry(|entry| !entry["question"].is_null());
+    answer(&engines, "q2", "Allow once");
+    engines.ran("q2");
+    let push = json!({"command": "git push  origin main"});
+    assert_eq!(engines.change(claude.0, claude.1), "normal", "never yolo");
+    assert_eq!(engines.granted("claude"), Some(json!([push])));
+
+    // Claude's edits, and what only claude understands.
+    let theirs = json!([{"claude": [{"type": "setMode"}]}, {"folder": "/w"}]);
+    let event = json!({"schema": "gentle-shell.desktop-rpc/v1", "kind": "event",
+        "event": "allowed_for_session", "data": {"grants": theirs}});
+    let widget = json!({"type": "extension_ui_request", "id": "w", "method": "setWidget",
+        "widgetKey": "gentle-desktop-rpc", "widgetLines": [event.to_string()]});
+    engines.emit("e", &[widget]);
+    let all = json!([push, theirs[0], theirs[1]]);
+    assert_eq!(engines.change(agy.0, agy.1), "normal", "never yolo");
+    assert_eq!(engines.granted("agy"), Some(all.clone()));
+
+    // Also in one that can't have the model, asleep, and in a new server.
+    engines.file("refuses-opus", "");
+    engines.choose("no", claude.1);
+    assert_eq!(engines.answer("no")["success"], false);
+    engines.told("agy");
+    assert_eq!(engines.granted("agy"), Some(all.clone()));
+    std::fs::remove_file(engines.project.join("refuses-opus")).unwrap();
+    let engines = engines.restart();
+    engines.told("agy");
+    assert_eq!(engines.granted("agy"), Some(all));
+    engines.sleep();
+    assert_eq!(engines.change(gentle.0, gentle.1), "normal");
+
+    // Gentle Shell can only ask: it is answered for the user, to the letter.
+    engines.guards("q3", "git push  origin main");
+    let answered = engines.heard("extension_ui_response").pop().unwrap();
+    assert!(answered.contains("q3") && answered.contains("Allow for this session"));
+    engines.ran("q3");
+    assert!(engines.entry(|_| true)["question"].is_null());
+    for (id, other) in [
+        ("q4", "git push\norigin main"),
+        ("q5", "git push -u origin main"),
+    ] {
+        engines.guards(id, other);
+        engines.entry(|entry| !entry["question"].is_null());
+        answer(&engines, id, "Deny");
+        engines.ran(id);
+    }
+
+    // The mode the user chooses is the last word on what claude's was.
+    engines.desktop("set_permission_mode", json!({"mode": "normal"}));
+    engines.change(claude.0, claude.1);
+    assert_eq!(engines.granted("claude"), Some(json!([push])));
+}
+
+/// Nobody is woken to say it.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn the_mode_goes_on_from_a_session_that_sleeps() {
+    for (at, (name, _)) in TO.into_iter().enumerate() {
+        let default = ("mode-gentle-shell", "yolo");
+        let engines = Engines::new(&format!("eng-asleep-{name}"), &[default]);
+        engines.desktop("set_permission_mode", json!({"mode": "super-yolo"}));
+        if at > 0 {
+            engines.change(name, TO[at].1);
+        }
+        engines.sleep();
+        let started = engines.started().len();
+        let (next, model) = TO[(at + 1) % 3];
+        let nearest = |name| if name == "agy" { "yolo" } else { "super-yolo" };
+        assert_eq!(engines.change(next, model), nearest(next));
+        assert_eq!(engines.started().len(), started + 1);
+        // It is as well when it only sleeps, and in a new server.
+        engines.sleep();
+        assert_eq!(engines.told(next), nearest(next));
+        let engines = engines.restart();
+        assert_eq!(engines.told(next), nearest(next));
+    }
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn one_that_comes_back_has_the_mode_it_had() {
+    let with = [("mode-gentle-shell", "yolo"), ("keeps-claude", "")];
+    let engines = Engines::new("eng-back", &with);
+    for (mode, model) in [
+        ("normal", "claude-code/opus"),
+        ("super-yolo", "claude-code/opus"),
+    ] {
+        engines.desktop("set_permission_mode", json!({"mode": mode}));
+        engines.choose("m", model);
+        let error = engines.answer("m")["error"].take();
+        let why = format!("it refused the permission mode {mode}: not here");
+        assert_eq!(error, why);
+        assert_eq!(engines.told("gentle-shell"), mode);
+    }
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn one_that_refuses_the_mode_is_left() {
+    let engines = Engines::new("eng-keeps", &[("keeps-claude", "")]);
+    engines.choose("m", "claude-code/opus");
+    let record = engines.answer("m");
+    assert_eq!(record["success"], false, "{record}");
+    assert_eq!(
+        record["error"],
+        "it refused the permission mode normal: not here"
+    );
+    let start = engines.start_of("openai/first", false);
+    assert_eq!(engines.started().last(), Some(&start));
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_restart_refuses_the_choice_that_waits() {
+    let start = "{\"type\":\"agent_start\"}\n";
+    let engines = Engines::new("eng-anew", &[("emit", start)]);
+    engines.send("s", json!({"type": "emit"}));
+    engines.answer("s");
+    engines.choose("m", "claude-code/opus");
+    engines.entry(|entry| !entry["nextModel"].is_null());
+    let folder = engines.project.to_str().unwrap();
+    let restart = relay::restart(&engines.session, folder, None, None);
+    engines.client.send(&restart).unwrap();
+    let refused = next(&engines.client, "response");
+    assert_eq!(refused["id"], "m");
+    assert_eq!(refused["record"]["error"], "the session was started again");
+    next(&engines.client, "detached");
+    engines.entry(|entry| entry.get("nextModel").is_none());
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(engines.started(), ["--mode rpc", "--mode rpc"]);
+}
+
+/// Two minutes, here two seconds; not while it waits for the user.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn one_that_does_not_answer_is_left_unless_it_asks() {
+    let env = [("GENTLE_SHELL_SERVER_TEST_START_SECS", "2")];
+    let with = [("hangs-claude", ""), ("asks-agy", "")];
+    let engines = Engines::with_env("eng-slow", &with, &env);
+    engines.choose("m1", "claude-code/opus");
+    let record = engines.answer("m1");
+    assert_eq!(record["error"], "it did not answer in time", "{record}");
+    assert_eq!(engines.read("overlaps"), "");
+    engines.entry(|entry| entry.get("agent").is_none() && entry["state"] == "idle");
+    engines.choose("m2", "antigravity/gemini");
+    Engines::asked(&engines.client);
+    std::thread::sleep(Duration::from_secs(4));
+    engines.trust("Open");
+    assert_eq!(engines.answer("m2")["success"], true);
+}
+
 /// Started again in the middle, it is what it was before the choice.
 #[test]
 #[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
@@ -466,9 +1125,15 @@ fn a_session_that_cannot_go_back_says_so_and_starts_again() {
     let engines = Engines::new("eng-lost", &[("fails-claude", "agent-rpc: no claude\n")]);
     engines.file("fails-gentle-shell", "no node\n");
     engines.choose("m", "claude-code/opus");
+    // Why the change failed, and then that nothing is left.
+    let refused = next(&engines.client, "response");
+    assert_eq!(refused["id"], "m");
+    assert_eq!(refused["record"]["error"], "no claude", "{refused}");
     let gone = next(&engines.client, "detached");
     assert_eq!(gone["exitCode"], 1, "{gone}");
+    assert_eq!(gone["stderr"], json!(["no node"]), "{gone}");
     let entry = engines.entry(|entry| entry["state"] == "error");
+    assert_eq!(entry.get("hibernated"), None, "{entry}");
     assert_eq!(entry.get("agent"), None, "{entry}");
     assert_eq!(entry.get("nextModel"), None, "{entry}");
     std::fs::remove_file(engines.project.join("fails-gentle-shell")).unwrap();
@@ -568,6 +1233,16 @@ fn a_change_cut_by_the_end_of_the_server_is_not_kept() {
     while !asked(&next(&engines.client, "event")) {}
     let saved = saved_sessions(&engines.scratch);
     assert!(!saved.contains("antigravity"), "{saved}");
+    let Engines {
+        scratch,
+        client,
+        session,
+        ..
+    } = engines;
+    let (client, _) = restart_activation_server(&scratch, client);
+    let snapshot = attach_for_sweep(&client, &session);
+    assert_eq!(snapshot["state"]["model"]["provider"], "openai");
+    assert!(agents_started(&scratch)[2].starts_with("--mode rpc --session "));
 }
 
 #[test]

@@ -13,12 +13,31 @@ use super::*;
 /// may have to install its harness first.
 const START: Duration = Duration::from_secs(120);
 
+fn start_limit() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(seconds) = std::env::var("GENTLE_SHELL_SERVER_TEST_START_SECS")
+        .ok()
+        .and_then(|seconds| seconds.parse().ok())
+    {
+        return Duration::from_secs(seconds);
+    }
+    START
+}
+
+/// How long what a client asked may stay unanswered and still be taken for
+/// done in a moment.
+const MOMENT: Duration = Duration::from_secs(1);
+
 /// How often what a change waits for is looked at.
 const LOOK: Duration = Duration::from_millis(200);
 
 const REPLACED: &str = "Another model was chosen instead";
+/// The permission mode that asks.
+const ASKS: &str = "normal";
+const AGAIN: &str = "the session was started again";
+const NO_MODEL: &str = "set_model needs a provider and a modelId";
 
-/// A session's change of what runs it, while there is one.
+/// A session's change of what runs it, while a thread does it.
 #[derive(Default)]
 pub(super) struct Change {
     /// What was chosen last, which waits.
@@ -29,8 +48,9 @@ pub(super) struct Change {
     from: Option<Agent>,
     /// The one started ended already.
     pub(super) died: bool,
-    /// What clients asked while it hasn't taken the model: written to it then,
-    /// so nothing it accepted is lost when it is stopped instead.
+    /// What clients ask waits in `held`: the one there was is about to stop,
+    /// or the new one hasn't taken the model.
+    holding: bool,
     held: Vec<Asked>,
 }
 
@@ -50,13 +70,12 @@ impl Change {
         self.trying.is_some()
     }
 
-    pub(super) fn hold(&mut self, asked: Asked) {
-        self.held.push(asked);
+    pub(super) fn holds(&self) -> bool {
+        self.holding
     }
 
-    /// The session was started again as it is.
-    pub(super) fn cut(&mut self) {
-        self.trying = None;
+    pub(super) fn hold(&mut self, asked: Asked) {
+        self.held.push(asked);
     }
 }
 
@@ -71,9 +90,31 @@ struct Choice {
     request: String,
 }
 
-impl Choice {
-    fn refusal(why: &str) -> Value {
-        refusal("set_model", why)
+/// Why something wasn't done.
+struct Why {
+    said: String,
+    /// The same as the agent's stderr says it, for who may read that.
+    stderr: Option<String>,
+}
+
+impl From<String> for Why {
+    fn from(said: String) -> Self {
+        Self { said, stderr: None }
+    }
+}
+
+impl From<&str> for Why {
+    fn from(said: &str) -> Self {
+        said.to_string().into()
+    }
+}
+
+impl Why {
+    /// It, for a client that came in through `via`.
+    fn to(&self, via: Option<Via>) -> &str {
+        let stderr = self.stderr.as_ref();
+        let stderr = stderr.filter(|_| via.is_some_and(Via::runs_programs));
+        stderr.unwrap_or(&self.said)
     }
 }
 
@@ -81,38 +122,109 @@ fn refusal(command: &str, why: &str) -> Value {
     json!({"type": "response", "command": command, "success": false, "error": why})
 }
 
+/// The answer to a `set_model` that another one took the place of.
+pub(super) fn replaced() -> Value {
+    refusal("set_model", REPLACED)
+}
+
 /// What a session runs on.
 struct Engine {
     agent: Option<Agent>,
     /// `None` when it isn't known: its own of the conversation.
     model: Option<(String, String)>,
-    /// The permission mode.
-    mode: String,
 }
 
 /// One started, which hasn't taken the model.
 struct Trial {
     generation: u64,
     process: Arc<PiProcess>,
+    /// The permission mode it was told, with the tag of that request, and all
+    /// it says since.
+    told: Option<(String, u64)>,
+    said: async_channel::Receiver<Value>,
+}
+
+impl Trial {
+    /// Whether it took the permission mode, once it said so.
+    fn took_mode(&self) -> Option<Result<(), String>> {
+        let Some((mode, tag)) = &self.told else {
+            return Some(Ok(()));
+        };
+        while let Ok(record) = self.said.try_recv() {
+            let Some(answer) = crate::intercom::desktop_answer(record, *tag) else {
+                continue;
+            };
+            if answer["ok"] == true && answer["data"]["mode"] == **mode {
+                return Some(Ok(()));
+            }
+            let error = &answer["error"];
+            let why = error["message"].as_str().or(error["code"].as_str());
+            let why = why.unwrap_or("it did not say why");
+            return Some(Err(format!("it refused the permission mode {mode}: {why}")));
+        }
+        None
+    }
 }
 
 enum Rest {
     Ready,
     Working,
+    /// Nothing is chosen any more.
+    Dropped,
     /// There is nothing to change.
     Over,
 }
 
+/// Whether a session can be stopped.
+enum Settled {
+    Yes,
+    /// In a moment, if nothing else happens.
+    Soon,
+    No,
+}
+
 enum Outcome {
-    Took,
+    /// It took the model; whether another one was chosen meanwhile.
+    Took(bool),
     /// Another model was chosen meanwhile.
     Left(Choice),
-    Failed(String),
+    Failed(Why),
     /// The session was closed, or started again.
     Gone,
 }
 
+/// Where the refusal of a choice waits while the one from before starts: no
+/// agent gives such an id.
+const REFUSAL: &str = "refusal";
+
 impl State {
+    /// Whether session `id` can be stopped now: the rule that lets it sleep.
+    fn settled(&mut self, launching: &HashMap<String, String>, id: &str) -> Settled {
+        if self.may_hibernate(launching, id, false).is_ok() {
+            return Settled::Yes;
+        }
+        let owed = self.clients.iter().flat_map(|client| &client.attached);
+        let owed = owed.filter(|attached| attached.session == id);
+        let owed = owed.filter_map(|attached| {
+            let pending = attached.pending.lock().unwrap();
+            pending.values().map(|request| request.since).min()
+        });
+        let owed = owed.min();
+        let Some(session) = self.session(id) else {
+            return Settled::No;
+        };
+        let sent = session.work.pending.values().copied().min();
+        let old = |since: Option<Instant>| since.is_some_and(|since| since.elapsed() > MOMENT);
+        if launching.values().any(|session| session == id)
+            || session.hibernate_refusal().is_some()
+            || old(owed)
+            || old(sent)
+        {
+            return Settled::No;
+        }
+        Settled::Soon
+    }
+
     /// Answer `choice`, made in session `id`, if its client is still on it.
     fn answer_choice(&mut self, id: &str, choice: &Choice, record: Value) {
         self.answer_request(
@@ -133,32 +245,61 @@ impl State {
         }
     }
 
-    /// Refuse with `why` what clients asked of session `id` meanwhile.
-    fn refuse_held(&mut self, id: &str, why: &str) {
-        let change = self.session(id).and_then(|found| found.change.as_mut());
-        let held = change.map(|change| std::mem::take(&mut change.held));
-        for asked in held.unwrap_or_default() {
+    /// The refusal of a `set_model` of client `number` with `why`.
+    fn refusal_for(&mut self, number: u64, why: &Why) -> Value {
+        let via = self.client(number).map(|client| client.via);
+        refusal("set_model", why.to(via))
+    }
+
+    /// Refuse with `why` the requests `held` in session `id`.
+    fn refuse(&mut self, id: &str, held: Vec<Asked>, why: &Why) {
+        for asked in held {
+            let via = self.client(asked.client).map(|client| client.via);
             let command = asked.command["type"].as_str().unwrap_or_default();
-            let record = refusal(command, why);
+            let record = refusal(command, why.to(via));
             self.answer_request(id, asked.client, asked.attachment, &asked.id, record);
         }
     }
 
-    /// The same once the client has the snapshot of `process`, just started
-    /// there: it shows what the snapshot says, and then the answer.
+    /// What clients asked of session `id` meanwhile. What they ask from now on
+    /// goes to its agent.
+    fn let_go(&mut self, id: &str) -> Vec<Asked> {
+        let change = self.session(id).and_then(|found| found.change.as_mut());
+        let held = change.map(|change| {
+            change.holding = false;
+            std::mem::take(&mut change.held)
+        });
+        held.unwrap_or_default()
+    }
+
+    /// Session `id` starts again as it is: what was chosen in it, and what
+    /// waited for that, is refused.
+    pub(super) fn cancel_change(&mut self, id: &str) {
+        let held = self.let_go(id);
+        self.refuse(id, held, &AGAIN.into());
+        let change = self.session(id).and_then(|found| found.change.as_mut());
+        let choices = change.map(|change| [change.next.take(), change.trying.take()]);
+        for choice in choices.into_iter().flatten().flatten() {
+            self.answer_choice(id, &choice, refusal("set_model", AGAIN));
+        }
+    }
+
+    /// Answer `choice` with `record` once its client has the snapshot of
+    /// `process`, just started there: it shows what the snapshot says, and
+    /// then the answer.
     fn answer_after(&mut self, id: &str, process: &PiProcess, choice: &Choice, record: Value) {
         let attached = self.attachment(choice.client, id);
         let attached = attached.filter(|attached| attached.number == choice.attachment);
         let Some(pending) = attached.map(|attached| attached.pending.clone()) else {
             return;
         };
-        if let Ok(ours) = process.relay(json!({"type": "get_state"})) {
-            let request = PendingRequest {
-                id: choice.request.clone(),
-                history: None,
-                answer: Some(record),
-            };
-            pending.lock().unwrap().insert(ours, request);
+        match process.relay(json!({"type": "get_state"})) {
+            Ok(ours) => {
+                let request = PendingRequest::answered(&choice.request, record);
+                pending.lock().unwrap().insert(ours, request);
+            }
+            // It ended already: there is no snapshot.
+            Err(_) => self.answer_choice(id, choice, record),
         }
     }
 }
@@ -173,72 +314,97 @@ impl Server {
         request: String,
         command: Value,
     ) -> Result<Option<Value>, String> {
-        let text = |key: &str| command[key].as_str().unwrap_or_default().to_string();
-        let model = (text("provider"), text("modelId"));
-        let agent = Agent::of_provider(&model.0);
-        let gate = self.wake_gate(session)?;
-        let writing = gate.lock().unwrap();
-        let first = {
-            let mut state = self.state.lock().unwrap();
-            let attached = state.attachment(number, session).ok_or(NOT_ATTACHED)?;
-            let attachment = attached.number;
-            let found = state.session(session).ok_or(NO_SESSION)?;
-            let same = found.agent == agent;
-            if !same && found.bot_id.is_some() {
-                return Err(BOT_AGENT.into());
-            }
-            let first = found.change.is_none();
-            let change = found.change.get_or_insert_default();
-            let replaced = change.next.take();
-            if !same {
-                change.next = Some(Choice {
-                    model,
-                    client: number,
-                    attachment,
-                    request: request.clone(),
-                });
-            } else if first {
-                found.change = None;
-            }
-            if let Some(replaced) = replaced {
-                state.answer_choice(session, &replaced, Choice::refusal(REPLACED));
-            }
-            state.touched(session);
-            if same {
-                drop(state);
-                return self.request_locked(number, session, request, false, |_| Ok(command));
-            }
-            first
+        let text = |key: &str| {
+            let text = command[key].as_str().filter(|text| !text.is_empty());
+            text.map(String::from)
         };
-        drop(writing);
-        if !first {
+        let Some(model) = text("provider").zip(text("modelId")) else {
+            let refusal = refusal("set_model", NO_MODEL);
+            return Ok(Some(wire::response(session, &request, refusal)));
+        };
+        let agent = Agent::of_provider(&model.0);
+        let launching = self.assignment_writes.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        let attached = state.attachment(number, session).ok_or(NOT_ATTACHED)?;
+        let attachment = attached.number;
+        let settled = state.settled(&launching, session);
+        drop(launching);
+        let found = state.session(session).ok_or(NO_SESSION)?;
+        let trying = found.change.as_ref().is_some_and(Change::is_trying);
+        // One that is only being tried has no model yet to change.
+        let same = found.agent == agent && !trying;
+        if !same && found.bot_id.is_some() {
+            return Err(BOT_AGENT.into());
+        }
+        if !same && found.closing {
+            return Err("that session is closing".into());
+        }
+        let is_new = found.change.is_none();
+        if is_new && same {
+            drop(state);
+            return self.request(number, session, request, false, |_| Ok(command));
+        }
+        // What is sent from now on is for the new one, unless it has to wait.
+        let change = found.change.get_or_insert_with(|| Change {
+            holding: !matches!(settled, Settled::No),
+            ..Change::default()
+        });
+        let before = change.next.take();
+        let holding = change.holding;
+        let mut models = Vec::new();
+        if !same {
+            // Those of the one it has had now.
+            let is_model = |asked: &mut Asked| asked.command["type"] == "set_model";
+            models.extend(change.held.extract_if(.., is_model));
+            change.next = Some(Choice {
+                model,
+                client: number,
+                attachment,
+                request: request.clone(),
+            });
+        } else if holding {
+            change.held.push(Asked {
+                client: number,
+                attachment,
+                id: request.clone(),
+                pure_read: false,
+                command: command.clone(),
+            });
+        }
+        if let Some(before) = before {
+            state.answer_choice(session, &before, replaced());
+        }
+        state.refuse(session, models, &REPLACED.into());
+        state.touched(session);
+        drop(state);
+        if same && !holding {
+            return self.request(number, session, request, false, |_| Ok(command));
+        }
+        if !is_new {
             return Ok(None);
         }
         let (server, id) = (self.clone(), session.to_string());
-        let (ready, held) = mpsc::channel();
         let started = std::thread::Builder::new()
             .name("engine".into())
-            .spawn(move || server.change_engine(&id, ready));
+            .spawn(move || server.change_engine(&id));
         if let Err(error) = started {
-            if let Some(found) = self.state.lock().unwrap().session(session) {
+            let why = format!("could not change its model: {error}");
+            let mut state = self.state.lock().unwrap();
+            let held = state.let_go(session);
+            state.refuse(session, held, &why.clone().into());
+            if let Some(found) = state.session(session) {
                 found.change = None;
             }
-            self.state.lock().unwrap().touched(session);
-            return Err(format!("could not change its model: {error}"));
+            state.touched(session);
+            return Err(why);
         }
-        // Until it has the wake lock: what this client writes next is for the
-        // new model when the session is at rest.
-        let _ = held.recv();
         Ok(None)
     }
 
-    /// Do what is chosen in session `id`, until nothing more is. `ready` is
-    /// let go of with the session's wake lock held.
-    fn change_engine(self: &Arc<Self>, id: &str, ready: mpsc::Sender<()>) {
-        let mut ready = Some(ready);
+    /// Do what is chosen in session `id`, until nothing more is.
+    fn change_engine(self: &Arc<Self>, id: &str) {
         while let Ok(gate) = self.wake_gate(id) {
             let held = gate.lock().unwrap();
-            ready.take();
             match self.at_rest(id) {
                 Rest::Ready => {}
                 Rest::Working => {
@@ -246,12 +412,20 @@ impl Server {
                     std::thread::sleep(LOOK);
                     continue;
                 }
+                Rest::Dropped if self.is_over(id) => return,
+                Rest::Dropped => continue,
                 Rest::Over => return,
             }
             let back = match self.engine_of(id) {
-                Ok(back) => back,
+                Ok(Some(back)) => back,
+                Ok(None) => {
+                    self.write_held(&mut self.state.lock().unwrap(), id);
+                    drop(held);
+                    std::thread::sleep(LOOK);
+                    continue;
+                }
                 Err(why) => {
-                    self.give_up(id, &why);
+                    self.give_up(id, why);
                     continue;
                 }
             };
@@ -265,7 +439,6 @@ impl Server {
                 let engine = Engine {
                     agent: Agent::of_provider(&choice.model.0),
                     model: Some(choice.model.clone()),
-                    mode: back.mode.clone(),
                 };
                 let started = self.start_engine(id, &engine, Some(&choice));
                 let (outcome, generation) = match started {
@@ -278,34 +451,33 @@ impl Server {
                         let outcome = match answer {
                             Ok(answer) => self.outcome(id, &trial, &choice, &answer),
                             // It ended already.
-                            Err(_) => Outcome::Failed(self.why_not(id, &trial, &choice, None)),
+                            Err(_) => Outcome::Failed(self.why_not(id, &trial, None)),
                         };
                         (outcome, Some(trial.generation))
                     }
-                    Err(why) => (Outcome::Failed(why), None),
+                    Err(why) => (Outcome::Failed(why.into()), None),
                 };
-                if matches!(outcome, Outcome::Took | Outcome::Gone) {
-                    break;
-                }
+                let (why, next) = match outcome {
+                    Outcome::Took(true) | Outcome::Gone => break,
+                    Outcome::Took(false) => return,
+                    Outcome::Failed(why) => (why, None),
+                    Outcome::Left(next) => (REPLACED.into(), Some(next)),
+                };
                 if held.is_none() {
                     held = Some(gate.lock().unwrap());
                 }
-                let (why, next) = match outcome {
-                    Outcome::Failed(why) => (why, None),
-                    Outcome::Left(next) => (REPLACED.into(), Some(next)),
-                    Outcome::Took | Outcome::Gone => break,
-                };
                 if !self.end_trial(id, generation) {
                     break;
                 }
                 match next {
                     Some(next) => {
                         let mut state = self.state.lock().unwrap();
-                        state.answer_choice(id, &choice, Choice::refusal(REPLACED));
+                        state.answer_choice(id, &choice, replaced());
                         choice = next;
                     }
                     None => {
-                        eprintln!("session {id}: it did not start, so it goes back: {why}");
+                        let shown = why.to(Some(Via::Local));
+                        eprintln!("session {id}: it did not start, so it goes back: {shown}");
                         self.go_back(id, &back, &choice, &why);
                         break;
                     }
@@ -314,75 +486,126 @@ impl Server {
         }
     }
 
-    /// Whether session `id` can change now: the rule that lets it sleep. The
-    /// caller holds its wake lock, so what only has to be quiet for a moment
-    /// is waited for here.
+    /// Whether session `id` can change now. The caller holds its wake lock,
+    /// so what only has to be quiet for a moment is waited for here. What
+    /// clients ask meanwhile is held, or written to the agent it has when
+    /// that takes longer.
     fn at_rest(&self, id: &str) -> Rest {
         let until = Instant::now() + QUIET * 2;
         loop {
             {
                 let launching = self.assignment_writes.lock().unwrap();
                 let mut state = self.state.lock().unwrap();
+                let settled = state.settled(&launching, id);
+                drop(launching);
                 let Some(session) = state.session(id) else {
                     return Rest::Over;
                 };
-                let chosen = session.change.as_ref().and_then(|c| c.next.as_ref());
-                if chosen.is_none() {
-                    state.refuse_held(id, "the session was started again");
-                    if let Some(session) = state.session(id) {
-                        session.change = None;
-                    }
-                    state.touched(id);
+                let ended = session.ended.clone();
+                let Some(change) = &mut session.change else {
                     return Rest::Over;
+                };
+                if change.next.is_none() {
+                    return Rest::Dropped;
                 }
-                if let Some(why) = session.ended.clone() {
-                    drop((state, launching));
-                    self.give_up(id, &format!("that session's agent stopped: {why}"));
-                    return Rest::Working;
+                if let Some(why) = ended {
+                    drop(state);
+                    self.give_up(id, format!("that session's agent stopped: {why}"));
+                    return Rest::Dropped;
                 }
-                let working = session.hibernate_refusal().is_some();
-                if state.may_hibernate(&launching, id, false).is_ok() {
-                    return Rest::Ready;
-                }
-                if working || Instant::now() > until {
-                    return Rest::Working;
+                match settled {
+                    Settled::Yes => {
+                        change.holding = true;
+                        return Rest::Ready;
+                    }
+                    Settled::Soon if Instant::now() < until => change.holding = true,
+                    Settled::Soon | Settled::No => {
+                        self.write_held(&mut state, id);
+                        return Rest::Working;
+                    }
                 }
             }
             std::thread::sleep(WAIT_STEP);
         }
     }
 
-    /// Refuse what is chosen in session `id`, which stays as it is.
-    fn give_up(&self, id: &str, why: &str) {
-        let mut state = self.state.lock().unwrap();
-        let change = state.session(id).and_then(|found| found.change.as_mut());
-        if let Some(choice) = change.and_then(|change| change.next.take()) {
-            state.answer_choice(id, &choice, Choice::refusal(why));
+    /// Write what was held in session `id` to the agent it has.
+    fn write_held(&self, state: &mut State, id: &str) {
+        for asked in state.let_go(id) {
+            let (client, on) = (asked.client, asked.attachment);
+            let request = asked.id.clone();
+            let command = asked.command["type"].as_str().unwrap_or_default();
+            let command = command.to_string();
+            if let Err(why) = self.write_asked(state, id, asked, true) {
+                let record = refusal(&command, &why);
+                state.answer_request(id, client, on, &request, record);
+            }
         }
     }
 
-    /// What session `id` runs on. One asleep isn't woken to ask it, and one
-    /// that doesn't say its permission mode goes on in the one that asks.
-    fn engine_of(&self, id: &str) -> Result<Engine, String> {
+    /// Nothing is chosen in session `id` any more: it goes on as it is, and
+    /// wakes for what was held. False when something was chosen meanwhile. The
+    /// caller holds its wake lock.
+    fn is_over(self: &Arc<Self>, id: &str) -> bool {
+        let waker = {
+            let mut state = self.state.lock().unwrap();
+            let session = state.session(id).filter(|session| session.asleep_now());
+            let change = session.and_then(|session| session.change.as_ref());
+            change.and_then(|change| Some(change.held.first()?.client))
+        };
+        if let Some(client) = waker
+            && let Err(refusal) = self.wake_locked(client, id)
+        {
+            let mut state = self.state.lock().unwrap();
+            let held = state.let_go(id);
+            state.refuse(id, held, &refusal.reason.into());
+        }
+        let mut state = self.state.lock().unwrap();
+        self.write_held(&mut state, id);
+        let Some(session) = state.session(id) else {
+            return true;
+        };
+        if session.change.as_ref().is_some_and(|c| c.next.is_some()) {
+            return false;
+        }
+        session.change = None;
+        state.touched(id);
+        true
+    }
+
+    /// Refuse what is chosen in session `id`, which stays as it is.
+    fn give_up(&self, id: &str, why: String) {
+        let mut state = self.state.lock().unwrap();
+        let change = state.session(id).and_then(|found| found.change.as_mut());
+        if let Some(choice) = change.and_then(|change| change.next.take()) {
+            state.answer_choice(id, &choice, refusal("set_model", &why));
+        }
+    }
+
+    /// What session `id` runs on; nothing when its agent says it is busy. One
+    /// asleep isn't woken to ask it.
+    fn engine_of(&self, id: &str) -> Result<Option<Engine>, String> {
         let (agent, process) = {
             let mut state = self.state.lock().unwrap();
             let session = state.session(id).ok_or(NO_SESSION)?;
             (session.agent, session.process.clone())
         };
-        let mut engine = Engine {
-            agent,
-            model: None,
-            mode: "normal".into(),
-        };
+        let mut engine = Engine { agent, model: None };
         let Some(process) = process else {
-            return Ok(engine);
+            return Ok(Some(engine));
         };
-        let AgentState {
-            file, name, data, ..
-        } = self
+        let now = self
             .read_agent_state(id)
             .ok_or("could not read the session's conversation; its model was not changed")?;
-        let model = |key: &str| data["model"][key].as_str().map(String::from);
+        if now.refusal().is_some() {
+            return Ok(None);
+        }
+        let AgentState {
+            file, name, data, ..
+        } = now;
+        // What Gentle Shell says when it has no provider at all.
+        let known = |word: &&str| *word != "unknown";
+        let model = |key: &str| data["model"][key].as_str().filter(known).map(String::from);
         engine.model = model("provider").zip(model("id"));
         let mode = crate::intercom::ask_desktop(
             &process,
@@ -391,18 +614,25 @@ impl Server {
             json!({}),
             FILE_DEADLINE,
         );
-        if let Some(mode) = mode.ok().as_ref().and_then(|data| data["mode"].as_str()) {
-            engine.mode = mode.into();
-        }
+        let mode = mode.ok();
+        let mode = mode.as_ref().and_then(|data| match agent {
+            // The session's is known, or it is what claude or agy say it is.
+            Some(_) => data["chosen_mode"].as_str(),
+            None => data["mode"].as_str(),
+        });
         let mut state = self.state.lock().unwrap();
         let session = state.session(id).ok_or(NO_SESSION)?;
+        let known = session.permissions.mode.is_some();
+        if let Some(mode) = mode.filter(|_| agent.is_none() || !known) {
+            session.permissions.mode = Some(mode.into());
+        }
         if let Some(name) = name {
             session.rename(&name);
         }
-        if file.is_some() {
-            session.session_file = file;
+        if let Some(file) = file {
+            session.goes_on_in(file);
         }
-        Ok(engine)
+        Ok(Some(engine))
     }
 
     /// Take from session `id` the agent it has, to stop it, and what was
@@ -429,7 +659,7 @@ impl Server {
         engine: &Engine,
         trying: Option<&Choice>,
     ) -> Result<Trial, String> {
-        let (cwd, launch, file, name) = {
+        let (cwd, launch, file, name, mut permissions) = {
             let mut state = self.state.lock().unwrap();
             let session = state.session(id).ok_or(NO_SESSION)?;
             if let Some(change) = &mut session.change {
@@ -438,16 +668,26 @@ impl Server {
             }
             let name = session.named.then(|| session.title.clone());
             let file = session.session_file.clone();
-            (session.cwd.clone(), session.launch.clone(), file, name)
+            let permissions = session.permissions.clone();
+            (
+                session.cwd.clone(),
+                session.launch.clone(),
+                file,
+                name,
+                permissions,
+            )
         };
         let resume = file.filter(|file| Path::new(file).is_file());
         let mut first = Vec::new();
         if let Some(name) = name.filter(|_| resume.is_none()) {
             first.push(json!({"type": "set_session_name", "name": name}));
         }
-        let mode = json!({"mode": engine.mode});
-        let mode = crate::intercom::desktop(self.next(), "set_permission_mode", mode)?;
-        first.push(mode);
+        if trying.is_some() {
+            // The one that asks, when it isn't known.
+            permissions.mode.get_or_insert_with(|| ASKS.into());
+        }
+        let told = self.told_of(&permissions, engine.agent)?;
+        first.extend(told.commands);
         let (process, incoming) = self.spawn_agent(
             &cwd,
             launch.as_ref(),
@@ -455,10 +695,14 @@ impl Server {
             resume.as_deref(),
             engine.model.as_ref(),
         )?;
+        let (sink, said) = async_channel::unbounded();
+        process.tap(sink);
         let generation = self.go_on_with(id, &process, incoming, resume, engine.agent, first)?;
         Ok(Trial {
             generation,
             process,
+            told: told.mode,
+            said,
         })
     }
 
@@ -472,8 +716,24 @@ impl Server {
         answer: &mpsc::Receiver<anyhow::Result<pi_rpc::Response>>,
     ) -> Outcome {
         let mut since = Instant::now();
+        // Its answer to the model, while it hasn't taken the mode.
+        let mut took = None;
         loop {
-            let answered = answer.recv_timeout(LOOK);
+            let answered = if took.is_none() {
+                answer.recv_timeout(LOOK).ok()
+            } else {
+                std::thread::sleep(WAIT_STEP);
+                None
+            };
+            let refused = match answered {
+                Some(Ok(response)) => {
+                    took = Some(response);
+                    None
+                }
+                Some(Err(error)) => Some(Some(error)),
+                None => None,
+            };
+            let mode = took.as_ref().and_then(|_| trial.took_mode());
             let mut state = self.state.lock().unwrap();
             let Some(session) = state.live(id, trial.generation) else {
                 return Outcome::Gone;
@@ -485,76 +745,59 @@ impl Server {
             let Some(change) = &mut session.change else {
                 return Outcome::Gone;
             };
-            match answered {
-                Ok(Ok(response)) if !change.died => {
-                    change.trying = None;
-                    let record = json!({"type": "response", "command": "set_model",
-                        "success": true, "data": response.data});
-                    let held = std::mem::take(&mut change.held);
-                    let more = change.next.is_some();
-                    session.told.note(&record);
-                    if !more {
-                        session.change = None;
-                    }
-                    state.persist(&self.saved_path());
-                    state.refresh(id);
-                    state.announce();
-                    state.answer_after(id, &trial.process, choice, record);
-                    for asked in held {
-                        let (client, on) = (asked.client, asked.attachment);
-                        let request = asked.id.clone();
-                        let command = asked.command["type"].as_str().unwrap_or_default();
-                        let command = command.to_string();
-                        if let Err(why) = self.write_asked(&mut state, id, asked) {
-                            let record = refusal(&command, &why);
-                            state.answer_request(id, client, on, &request, record);
-                        }
-                    }
-                    return Outcome::Took;
+            if let Some(error) = refused.or((took.is_some() && change.died).then_some(None)) {
+                drop(state);
+                return Outcome::Failed(self.why_not(id, trial, error));
+            }
+            if let Some(Err(why)) = mode {
+                return Outcome::Failed(why.into());
+            }
+            if let Some(response) = took.take_if(|_| mode.is_some()) {
+                change.trying = None;
+                session.permissions.mode.get_or_insert_with(|| ASKS.into());
+                let more = change.next.is_some();
+                let record = json!({"type": "response", "command": "set_model",
+                    "success": true, "data": response.data});
+                session.told.note(&record);
+                state.answer_after(id, &trial.process, choice, record);
+                self.write_held(&mut state, id);
+                if !more && let Some(session) = state.session(id) {
+                    session.change = None;
                 }
-                Ok(answered) => {
-                    drop(state);
-                    return Outcome::Failed(self.why_not(id, trial, choice, answered.err()));
-                }
-                Err(_) => {}
+                state.persist(&self.saved_path());
+                state.refresh(id);
+                state.announce();
+                return Outcome::Took(more);
             }
             if let Some(next) = change.next.take() {
                 return Outcome::Left(next);
             }
             if asks {
                 since = Instant::now();
-            } else if since.elapsed() > START {
+            } else if since.elapsed() > start_limit() {
                 return Outcome::Failed("it did not answer in time".into());
             }
         }
     }
 
-    /// Why `trial` failed: what it answered, or what it said as it ended, to a
-    /// client that may read it ([`stop_details`]).
-    fn why_not(
-        &self,
-        id: &str,
-        trial: &Trial,
-        choice: &Choice,
-        error: Option<anyhow::Error>,
-    ) -> String {
+    /// Why `trial` failed: what it answered, or what it said as it ended.
+    fn why_not(&self, id: &str, trial: &Trial, error: Option<anyhow::Error>) -> Why {
         if let Some(error) = error.filter(|_| !trial.process.ended()) {
-            return format!("{error:#}");
+            return format!("{error:#}").into();
         }
         // The follower may still be reading its last words.
         let until = Instant::now() + Duration::from_secs(2);
         loop {
             let mut state = self.state.lock().unwrap();
-            let via = state.client(choice.client).map(|client| client.via);
             let Some(session) = state.live(id, trial.generation) else {
-                return String::new();
+                return AGAIN.into();
             };
             if session.change.as_ref().is_some_and(|change| change.died) || Instant::now() > until {
-                let (code, lines) = stop_details(via, &session.stderr_tail, session.exit_code);
-                let ended = || ended_by(Some(code), false);
-                return last_words(&lines)
-                    .or_else(ended)
-                    .unwrap_or_else(|| "the agent exited".into());
+                let said = ended_by(Some(session.exit_code), false);
+                return Why {
+                    said: said.unwrap_or_else(|| "the agent exited".into()),
+                    stderr: last_words(&session.stderr_tail.lines()),
+                };
             }
             drop(state);
             std::thread::sleep(WAIT_STEP);
@@ -583,20 +826,54 @@ impl Server {
     }
 
     /// Start session `id` again on what it had, `back`, and refuse `choice`
-    /// with `why`. When that one doesn't start either, the session says so.
-    fn go_back(self: &Arc<Self>, id: &str, back: &Engine, choice: &Choice, why: &str) {
+    /// with `why`. When that one doesn't start either, the session says so,
+    /// and the choice still fails with `why`.
+    fn go_back(self: &Arc<Self>, id: &str, back: &Engine, choice: &Choice, why: &Why) {
+        let pending = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(session) = state.session(id) {
+                // A choice made from now on is next to this one.
+                session.agent = back.agent;
+            }
+            let record = state.refusal_for(choice.client, why);
+            let attached = state.attachment(choice.client, id);
+            let attached = attached.filter(|attached| attached.number == choice.attachment);
+            let pending = attached.map(|attached| attached.pending.clone());
+            if let Some(pending) = &pending {
+                let request = PendingRequest::answered(&choice.request, record);
+                pending.lock().unwrap().insert(REFUSAL.into(), request);
+            }
+            pending
+        };
         let started = self.start_engine(id, back, None);
         let mut state = self.state.lock().unwrap();
-        state.refuse_held(id, why);
+        // Told already when it ended as it started.
+        let waits = pending.and_then(|pending| pending.lock().unwrap().remove(REFUSAL));
+        let record = waits.and_then(|request| request.answer);
+        // Those were chosen for this one.
+        let is_model = |asked: &Asked| asked.command["type"] == "set_model";
+        let held = state.let_go(id);
+        let (models, rest): (Vec<_>, Vec<_>) = held.into_iter().partition(is_model);
+        state.refuse(id, rest, why);
         match started {
-            Ok(trial) => state.answer_after(id, &trial.process, choice, Choice::refusal(why)),
+            Ok(trial) => {
+                if let Some(record) = record {
+                    state.answer_after(id, &trial.process, choice, record);
+                }
+                if let Some(change) = state.session(id).and_then(|s| s.change.as_mut()) {
+                    change.held = models;
+                }
+                self.write_held(&mut state, id);
+            }
             Err(error) => {
-                state.answer_choice(id, choice, Choice::refusal(why));
+                if let Some(record) = record {
+                    state.answer_choice(id, choice, record);
+                }
+                state.refuse(id, models, why);
                 let Some(session) = state.session(id).filter(|s| !s.closing) else {
                     return;
                 };
                 let error = format!("could not start the agent again: {error}");
-                session.agent = back.agent;
                 session.ended = Some(error.clone());
                 let mut told = wire::detached(id, "the session's agent stopped");
                 told["error"] = json!(error);
@@ -631,7 +908,7 @@ pub(super) fn stop_and_wait(process: Option<Arc<PiProcess>>) {
     let Some(process) = process else { return };
     process.shutdown(STOP_GRACE);
     for _ in 0..(STOP_GRACE.as_millis() / 50 + 20) {
-        if process.ended() {
+        if process.exited() {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
