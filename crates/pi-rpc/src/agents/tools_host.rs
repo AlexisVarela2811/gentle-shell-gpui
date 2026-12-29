@@ -20,6 +20,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use gentle_core::genui::mode;
 use serde_json::{Value, json};
 
+use super::children::Waits;
 use super::host::{self, Input};
 use super::kept::Kept;
 use super::mcp::{Call, Server};
@@ -51,8 +52,8 @@ const AGAIN: u8 = 3;
 const UNSURE: &str = "The tool's program ended before it answered: the agent may not know.";
 const UNHEARD: &str = "The tool's program couldn't start: the agent doesn't know.";
 const LEFT: &str = "The session was left.";
-/// How long the agent waits for the tools: it takes about a second.
-const TO_START: Duration = Duration::from_secs(10);
+/// How long the agent waits for the tools. Later ones are announced.
+const TO_LIST: Duration = Duration::from_secs(10);
 /// Claude cuts a description after 2048 characters.
 const DESCRIPTION: usize = 2000;
 const MORE: &str = "The rest of how to use it comes with your first call's result.";
@@ -133,8 +134,7 @@ pub(super) struct ToolsHost {
     /// Where the files it reads go.
     dir: PathBuf,
     input: Sender<Input>,
-    /// How long a call waits for its end.
-    wait: Duration,
+    waits: Waits,
     state: State,
     /// Counts the processes, to tell a line of one we left.
     start: u32,
@@ -152,6 +152,8 @@ pub(super) struct ToolsHost {
     commanded: HashMap<String, Reply>,
     /// The agent's questions which tools there are, until when they wait.
     asked: Vec<Call>,
+    list_by: Option<Instant>,
+    /// Until when it can start.
     until: Option<Instant>,
     calls: Vec<Running>,
     /// The tool of each call that asked the user and was cancelled: they may
@@ -170,12 +172,12 @@ pub(super) struct ToolsHost {
 }
 
 impl ToolsHost {
-    pub fn new(cwd: &Path, dir: PathBuf, wait: Duration, input: Sender<Input>) -> Self {
+    pub fn new(cwd: &Path, dir: PathBuf, waits: Waits, input: Sender<Input>) -> Self {
         Self {
             cwd: cwd.into(),
             dir,
             input,
-            wait,
+            waits,
             state: State::Off,
             start: 0,
             kept: None,
@@ -187,6 +189,7 @@ impl ToolsHost {
             early: Vec::new(),
             commanded: HashMap::new(),
             asked: Vec::new(),
+            list_by: None,
             until: None,
             calls: Vec::new(),
             cancelled: HashMap::new(),
@@ -208,7 +211,9 @@ impl ToolsHost {
             return;
         }
         self.state = State::Starting;
-        self.until = Some(Instant::now() + TO_START);
+        let now = Instant::now();
+        self.list_by = Some(now + TO_LIST);
+        self.until = Some(now + self.waits.start);
         self.start += 1;
         if !self.idle {
             self.early.push(json!({"op": "idle", "value": false}));
@@ -278,7 +283,7 @@ impl ToolsHost {
         self.stdin = None;
         end(self.child.take());
         self.kept = None;
-        self.until = None;
+        (self.list_by, self.until) = (None, None);
         // What the user did and it never heard is for the next one. The rest
         // it may have done or not.
         let (early, commanded) = (&mut self.early, &mut self.commanded);
@@ -335,7 +340,7 @@ impl ToolsHost {
         self.stop(LEFT, pi, server);
         self.withdraw_dialogs(|_| true, pi);
         let (cwd, dir) = (self.cwd.clone(), self.dir.clone());
-        let mut new = Self::new(&cwd, dir, self.wait, self.input.clone());
+        let mut new = Self::new(&cwd, dir, self.waits, self.input.clone());
         // What the one there still says isn't this one's.
         new.start = self.start + 1;
         new.mode = self.mode;
@@ -390,7 +395,7 @@ impl ToolsHost {
                 self.commands = list("commands");
                 let first = matches!(self.state, State::Starting);
                 self.state = State::Ready;
-                self.until = None;
+                (self.list_by, self.until) = (None, None);
                 if !first {
                     server.tools_changed();
                     return None;
@@ -480,7 +485,7 @@ impl ToolsHost {
 
     /// Those calls, once the tools are known or won't come.
     pub fn listed(&mut self) -> Vec<Call> {
-        if matches!(self.state, State::Starting) {
+        if matches!(self.state, State::Starting) && self.list_by.is_some() {
             return Vec::new();
         }
         std::mem::take(&mut self.asked)
@@ -514,7 +519,7 @@ impl ToolsHost {
         pi: &mut Pi,
         server: &mut Server,
     ) {
-        let until = Instant::now() + self.wait;
+        let until = Instant::now() + self.waits.wait;
         if self.tools.iter().any(|known| known["name"] == tool) {
             self.calls.push(Running {
                 id: format!("call-{}", &uuid()[..8]),
@@ -600,14 +605,18 @@ impl ToolsHost {
 
     pub fn deadline(&self) -> Option<Instant> {
         let waiters = self.calls.iter().flat_map(|call| &call.waiters);
-        waiters.map(|(_, until)| *until).chain(self.until).min()
+        let ours = self.list_by.into_iter().chain(self.until);
+        waiters.map(|(_, until)| *until).chain(ours).min()
     }
 
     /// Answers the calls that waited enough, and gives up on a process that
     /// says nothing.
     pub fn answer_waiting(&mut self, now: Instant, pi: &mut Pi, server: &mut Server) {
+        if self.list_by.is_some_and(|until| until <= now) {
+            self.list_by = None;
+        }
         if self.until.is_some_and(|until| until <= now) {
-            let why = format!("It didn't start in {} s.", TO_START.as_secs());
+            let why = format!("It didn't start in {} s.", self.waits.start.as_secs());
             self.failed(&why, pi, server);
         }
         for running in &mut self.calls {

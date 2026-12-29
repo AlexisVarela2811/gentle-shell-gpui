@@ -135,7 +135,7 @@ pub(super) fn run(mut options: Options) -> Result<i32> {
                 options.gentle = server.launch.clone();
                 let children = Children::new(options.clone(), &cwd, &sessions, input.clone());
                 let dir = sessions.with_file_name("tools-host");
-                let tools = ToolsHost::new(&cwd, dir, options.waits.wait, input.clone());
+                let tools = ToolsHost::new(&cwd, dir, options.waits, input.clone());
                 gentle = Some(Gentle {
                     server,
                     children,

@@ -173,16 +173,18 @@ impl Options {
                 mode.map_err(|_| format!("there is no permission mode {value:?}"))?;
                 self.mode = Some(value);
             }
-            // `RUN,WAIT`, for the tests, which can't wait as long.
+            // `RUN,WAIT[,START]`, for the tests, which can't wait as long.
             _ => {
                 let ms = |text: &str| text.parse().ok().map(std::time::Duration::from_millis);
                 let waits = value.split_once(',').and_then(|(run, wait)| {
+                    let (wait, start) = wait.split_once(',').unwrap_or((wait, ""));
                     Some(Waits {
                         run: ms(run)?,
                         wait: ms(wait)?,
+                        start: ms(start).unwrap_or(Waits::default().start),
                     })
                 });
-                self.waits = waits.ok_or("--wait-ms takes RUN,WAIT")?;
+                self.waits = waits.ok_or("--wait-ms takes RUN,WAIT[,START]")?;
             }
         }
         Ok(())

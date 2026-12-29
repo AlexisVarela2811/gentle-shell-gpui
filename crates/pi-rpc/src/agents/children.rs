@@ -51,6 +51,8 @@ pub(super) struct Waits {
     pub run: Duration,
     /// Of `wait_agent`.
     pub wait: Duration,
+    /// How long the program of the other tools has to be ready.
+    pub start: Duration,
 }
 
 impl Default for Waits {
@@ -58,6 +60,8 @@ impl Default for Waits {
         Self {
             run: Duration::from_secs(20),
             wait: Duration::from_secs(150),
+            // It takes about a second, but over 10 were seen on a busy computer.
+            start: Duration::from_secs(60),
         }
     }
 }

@@ -822,16 +822,38 @@ fn one_that_says_nothing_is_given_up_on() {
     let mut folder = Folder::of("claude");
     shell.plays(&mut folder, &[]);
     shell.script(0, &[]);
-    let mut pi = folder.start();
+    let mut pi = folder.start_with(&["--wait-ms", "0,60000,2000"]);
     let mut mcp = Mcp::of(&folder, &mut pi);
     assert_eq!(names(&mut mcp), OURS);
     let warned = pi.until(json!({"notifyType": "warning"}));
     let warned = warned["message"].as_str().unwrap();
-    assert!(warned.ends_with("It didn't start in 10 s."), "{warned}");
+    assert!(warned.ends_with("It didn't start in 2 s."), "{warned}");
     let asked = std::time::Instant::now();
     assert_eq!(names(&mut mcp), OURS);
     assert!(asked.elapsed() < std::time::Duration::from_secs(5));
     assert!(shell.ended(1), "it was left running");
+}
+
+/// A busy computer starts it late: the agent goes on without its tools, and
+/// has them once they come.
+#[test]
+fn one_that_starts_late_still_gives_its_tools() {
+    let shell = Shell::new();
+    let mut folder = Folder::of("claude");
+    shell.plays(&mut folder, &[]);
+    shell.script(0, &[json!({"file": "go"}), ready()]);
+    let mut pi = folder.start();
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    assert_eq!(names(&mut mcp), OURS);
+    shell.go("go");
+    let theirs = ["gentle_ui", "gentle_design", "ask_user_choice"];
+    assert!(soon_mut(
+        || names(&mut mcp).ends_with(&theirs.map(String::from))
+    ));
+    let changed = json!({"method": "notifications/tools/list_changed"});
+    assert!(mcp.others.iter().any(|line| has(line, &changed)));
+    assert_eq!(shell.starts(), 1);
+    assert!(pi.seen.iter().all(|r| r["notifyType"] != "warning"));
 }
 
 /// The dialog of a call that nobody has any more was asked before it knew.
