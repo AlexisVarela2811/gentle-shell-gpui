@@ -176,8 +176,9 @@ pub(super) struct Children {
     sessions: PathBuf,
     /// Who serves the session's own model, when that is known.
     pub provider: Option<String>,
-    /// The session's own profile, in place of the one of the user's files.
-    pub profile: Option<Profile>,
+    /// The session's own profile, or why it can't be read, in place of the one
+    /// of the user's files, which is read each time.
+    pub profile: Option<Result<Profile, String>>,
     input: Sender<Input>,
     list: Vec<Child>,
     /// Their files, from the first one's.
@@ -308,7 +309,7 @@ impl Children {
     }
 
     /// The project's own definitions count only when the user trusts it.
-    fn places(&self) -> Places {
+    pub fn places(&self) -> Places {
         let homes = crate::resolve_homes();
         let trusted = trust::is_trusted(&self.cwd, &self.sessions);
         Places {
@@ -320,8 +321,8 @@ impl Children {
 
     fn profile(&self, places: &Places) -> Result<Option<Profile>, String> {
         match &self.profile {
-            Some(profile) => Ok(Some(profile.clone())),
-            None => profile::active(&self.cwd, &places.config),
+            Some(profile) => profile.clone().map(Some),
+            None => profile::active(&self.cwd, &places.config, places.project.is_some()),
         }
     }
 

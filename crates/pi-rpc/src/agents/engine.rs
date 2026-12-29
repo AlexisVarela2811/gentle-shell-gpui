@@ -201,7 +201,7 @@ impl Engine {
                     Some(Value::Null) => Ok(None),
                     given => given.and_then(Profile::of_session).map(Some).ok_or(()),
                 };
-                let own = own.map(|own| self.children.profile = own);
+                let own = own.map(|own| self.children.profile = own.map(Ok));
                 own.map(|()| Value::Null)
                     .map_err(|()| "This isn't a profile: the one before stays".into())
             }

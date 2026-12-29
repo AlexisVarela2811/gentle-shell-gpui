@@ -35,6 +35,9 @@ mod tools;
 mod tools_host;
 mod trust;
 
+pub use log::last_agent;
+pub use profile::starting_model;
+
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command};
@@ -445,6 +448,15 @@ enum Reply {
     Desktop { id: Value, code: &'static str },
     /// The one that changes to the conversation `session`.
     Switch { id: Value, session: String },
+    /// The one that applies the profile `name`: the model `label` is being
+    /// set, and then `effort`, which goes to `set` meanwhile.
+    Profile {
+        id: Value,
+        name: String,
+        label: String,
+        effort: Option<String>,
+        set: Option<String>,
+    },
 }
 
 /// What the user can answer to a tool that asks for permission.

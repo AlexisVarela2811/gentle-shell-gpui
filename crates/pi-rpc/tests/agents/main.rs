@@ -15,6 +15,7 @@ mod one_conversation;
 mod permissions;
 mod profiles;
 mod roles;
+mod session_profile;
 mod sessions;
 mod stand_in;
 mod tools_host;

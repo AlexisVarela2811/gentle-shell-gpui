@@ -466,7 +466,9 @@ fn a_prompt_streams_and_is_saved() {
     assert_eq!(messages["messages"][1], reply);
     let entries = entries(&file);
     assert_eq!(entries[0]["gentleAgent"], json!({"kind": "agy"}));
-    let own = entries.iter().find(|entry| entry["type"] == "custom");
+    let own = entries
+        .iter()
+        .find(|entry| entry["customType"] == "gentle-agent.engine");
     assert_eq!(
         own.unwrap()["data"],
         json!({"kind": "agy", "session": SESSION})

@@ -43,6 +43,9 @@ pub struct Saved {
     /// this field doesn't say.
     pub asleep_since: Option<u64>,
     pub permissions: Permissions,
+    /// The profile the user chose in it. Its conversation says it too, once
+    /// something was said there.
+    pub profile: Option<String>,
 }
 
 impl Saved {
@@ -71,6 +74,9 @@ impl Saved {
         }
         if !self.permissions.allowed.is_empty() {
             value["allowed"] = json!(self.permissions.allowed);
+        }
+        if let Some(profile) = &self.profile {
+            value["profile"] = json!(profile);
         }
         value
     }
@@ -105,6 +111,7 @@ impl Saved {
                 mode: text("permissionMode"),
                 allowed: value["allowed"].as_array().cloned().unwrap_or_default(),
             },
+            profile: text("profile"),
         })
     }
 }
@@ -225,6 +232,7 @@ mod tests {
                     mode: Some("auto".into()),
                     allowed: vec![json!({"command": "make"})],
                 },
+                profile: Some("work".into()),
             },
             Saved {
                 id: "b2".into(),
@@ -237,6 +245,7 @@ mod tests {
                 hibernated: false,
                 asleep_since: None,
                 permissions: Permissions::default(),
+                profile: None,
             },
         ];
         write(&path, &list).unwrap();

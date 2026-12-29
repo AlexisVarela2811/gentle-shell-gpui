@@ -55,6 +55,19 @@ pub(super) struct Change {
 }
 
 impl Change {
+    pub(super) fn new(holding: bool) -> Self {
+        Self {
+            holding,
+            ..Self::default()
+        }
+    }
+
+    /// `model` is chosen, though no client asked for it: the choice whose place
+    /// it takes.
+    pub(super) fn choose(&mut self, model: (String, String)) -> Option<Choice> {
+        self.next.replace(Choice { model, by: None })
+    }
+
     /// The model it goes on with, for the list.
     pub(super) fn listed(&self) -> Option<String> {
         let choice = self.next.as_ref().or(self.trying.as_ref())?;
@@ -79,11 +92,17 @@ impl Change {
     }
 }
 
-/// A client's `set_model`.
+/// The model a session goes on with.
 #[derive(Clone)]
-struct Choice {
+pub(super) struct Choice {
     /// Provider and id.
     model: (String, String),
+    /// Whose `set_model` it is; nobody's when the session's profile says it.
+    by: Option<Asker>,
+}
+
+#[derive(Clone)]
+struct Asker {
     client: u64,
     attachment: u64,
     /// The client's id of the request.
@@ -91,10 +110,10 @@ struct Choice {
 }
 
 /// Why something wasn't done.
-struct Why {
-    said: String,
+pub(super) struct Why {
+    pub(super) said: String,
     /// The same as the agent's stderr says it, for who may read that.
-    stderr: Option<String>,
+    pub(super) stderr: Option<String>,
 }
 
 impl From<String> for Why {
@@ -111,7 +130,7 @@ impl From<&str> for Why {
 
 impl Why {
     /// It, for a client that came in through `via`.
-    fn to(&self, via: Option<Via>) -> &str {
+    pub(super) fn to(&self, via: Option<Via>) -> &str {
         let stderr = self.stderr.as_ref();
         let stderr = stderr.filter(|_| via.is_some_and(Via::runs_programs));
         stderr.unwrap_or(&self.said)
@@ -225,15 +244,16 @@ impl State {
         Settled::Soon
     }
 
+    /// Whether session `id` can be stopped now or in a moment.
+    pub(super) fn rests_soon(&mut self, launching: &HashMap<String, String>, id: &str) -> bool {
+        !matches!(self.settled(launching, id), Settled::No)
+    }
+
     /// Answer `choice`, made in session `id`, if its client is still on it.
-    fn answer_choice(&mut self, id: &str, choice: &Choice, record: Value) {
-        self.answer_request(
-            id,
-            choice.client,
-            choice.attachment,
-            &choice.request,
-            record,
-        );
+    pub(super) fn answer_choice(&mut self, id: &str, choice: &Choice, record: Value) {
+        if let Some(by) = &choice.by {
+            self.answer_request(id, by.client, by.attachment, &by.request, record);
+        }
     }
 
     fn answer_request(&mut self, id: &str, client: u64, on: u64, request: &str, record: Value) {
@@ -288,14 +308,15 @@ impl State {
     /// `process`, just started there: it shows what the snapshot says, and
     /// then the answer.
     fn answer_after(&mut self, id: &str, process: &PiProcess, choice: &Choice, record: Value) {
-        let attached = self.attachment(choice.client, id);
-        let attached = attached.filter(|attached| attached.number == choice.attachment);
+        let Some(by) = &choice.by else { return };
+        let attached = self.attachment(by.client, id);
+        let attached = attached.filter(|attached| attached.number == by.attachment);
         let Some(pending) = attached.map(|attached| attached.pending.clone()) else {
             return;
         };
         match process.relay(json!({"type": "get_state"})) {
             Ok(ours) => {
-                let request = PendingRequest::answered(&choice.request, record);
+                let request = PendingRequest::answered(&by.request, record);
                 pending.lock().unwrap().insert(ours, request);
             }
             // It ended already: there is no snapshot.
@@ -327,7 +348,7 @@ impl Server {
         let mut state = self.state.lock().unwrap();
         let attached = state.attachment(number, session).ok_or(NOT_ATTACHED)?;
         let attachment = attached.number;
-        let settled = state.settled(&launching, session);
+        let rests_soon = state.rests_soon(&launching, session);
         drop(launching);
         let found = state.session(session).ok_or(NO_SESSION)?;
         let trying = found.change.as_ref().is_some_and(Change::is_trying);
@@ -345,10 +366,7 @@ impl Server {
             return self.request(number, session, request, false, |_| Ok(command));
         }
         // What is sent from now on is for the new one, unless it has to wait.
-        let change = found.change.get_or_insert_with(|| Change {
-            holding: !matches!(settled, Settled::No),
-            ..Change::default()
-        });
+        let change = found.change.get_or_insert_with(|| Change::new(rests_soon));
         let before = change.next.take();
         let holding = change.holding;
         let mut models = Vec::new();
@@ -358,9 +376,11 @@ impl Server {
             models.extend(change.held.extract_if(.., is_model));
             change.next = Some(Choice {
                 model,
-                client: number,
-                attachment,
-                request: request.clone(),
+                by: Some(Asker {
+                    client: number,
+                    attachment,
+                    request: request.clone(),
+                }),
             });
         } else if holding {
             change.held.push(Asked {
@@ -380,13 +400,23 @@ impl Server {
         if same && !holding {
             return self.request(number, session, request, false, |_| Ok(command));
         }
-        if !is_new {
-            return Ok(None);
+        if is_new {
+            self.start_change(session, None)?;
         }
+        Ok(None)
+    }
+
+    /// Do what is chosen in `session`, on a thread. `begun` is let go of once
+    /// that has its wake lock.
+    pub(super) fn start_change(
+        self: &Arc<Self>,
+        session: &str,
+        begun: Option<mpsc::Sender<()>>,
+    ) -> Result<(), String> {
         let (server, id) = (self.clone(), session.to_string());
         let started = std::thread::Builder::new()
             .name("engine".into())
-            .spawn(move || server.change_engine(&id));
+            .spawn(move || server.change_engine(&id, begun));
         if let Err(error) = started {
             let why = format!("could not change its model: {error}");
             let mut state = self.state.lock().unwrap();
@@ -398,13 +428,14 @@ impl Server {
             state.touched(session);
             return Err(why);
         }
-        Ok(None)
+        Ok(())
     }
 
     /// Do what is chosen in session `id`, until nothing more is.
-    fn change_engine(self: &Arc<Self>, id: &str) {
+    fn change_engine(self: &Arc<Self>, id: &str, mut begun: Option<mpsc::Sender<()>>) {
         while let Ok(gate) = self.wake_gate(id) {
             let held = gate.lock().unwrap();
+            drop(begun.take());
             match self.at_rest(id) {
                 Rest::Ready => {}
                 Rest::Working => {
@@ -617,20 +648,21 @@ impl Server {
         let mode = mode.ok();
         let mode = mode.as_ref().and_then(|data| match agent {
             // The session's is known, or it is what claude or agy say it is.
-            Some(_) => data["chosen_mode"].as_str(),
-            None => data["mode"].as_str(),
+            Some(_) => permissions::known_mode(&data["chosen_mode"]),
+            None => permissions::known_mode(&data["mode"]),
         });
         let mut state = self.state.lock().unwrap();
         let session = state.session(id).ok_or(NO_SESSION)?;
+        // First: in another conversation nothing is allowed yet.
+        if let Some(file) = file {
+            session.goes_on_in(file);
+        }
         let known = session.permissions.mode.is_some();
         if let Some(mode) = mode.filter(|_| agent.is_none() || !known) {
-            session.permissions.mode = Some(mode.into());
+            session.permissions.mode = Some(mode);
         }
         if let Some(name) = name {
             session.rename(&name);
-        }
-        if let Some(file) = file {
-            session.goes_on_in(file);
         }
         Ok(Some(engine))
     }
@@ -659,7 +691,7 @@ impl Server {
         engine: &Engine,
         trying: Option<&Choice>,
     ) -> Result<Trial, String> {
-        let (cwd, launch, file, name, mut permissions) = {
+        let (cwd, launch, file, name, mut permissions, profile) = {
             let mut state = self.state.lock().unwrap();
             let session = state.session(id).ok_or(NO_SESSION)?;
             if let Some(change) = &mut session.change {
@@ -675,6 +707,7 @@ impl Server {
                 file,
                 name,
                 permissions,
+                session.untold_profile(),
             )
         };
         let resume = file.filter(|file| Path::new(file).is_file());
@@ -688,6 +721,14 @@ impl Server {
         }
         let told = self.told_of(&permissions, engine.agent)?;
         first.extend(told.commands);
+        if let Some(profile) = profile.as_ref().filter(|_| engine.agent.is_some()) {
+            let using = profiles::using(profile);
+            first.push(crate::intercom::desktop(
+                self.next(),
+                "apply_profile",
+                using,
+            )?);
+        }
         let (process, incoming) = self.spawn_agent(
             &cwd,
             launch.as_ref(),
@@ -698,6 +739,9 @@ impl Server {
         let (sink, said) = async_channel::unbounded();
         process.tap(sink);
         let generation = self.go_on_with(id, &process, incoming, resume, engine.agent, first)?;
+        if let Some(profile) = profile.filter(|_| engine.agent.is_none()) {
+            self.tell_profile(id, &process, &profile, start_limit());
+        }
         Ok(Trial {
             generation,
             process,
@@ -754,6 +798,7 @@ impl Server {
             }
             if let Some(response) = took.take_if(|_| mode.is_some()) {
                 change.trying = None;
+                session.notice = None;
                 session.permissions.mode.get_or_insert_with(|| ASKS.into());
                 let more = change.next.is_some();
                 let record = json!({"type": "response", "command": "set_model",
@@ -834,16 +879,20 @@ impl Server {
             if let Some(session) = state.session(id) {
                 // A choice made from now on is next to this one.
                 session.agent = back.agent;
+                if choice.by.is_none() {
+                    // Nobody waits for an answer: all are told.
+                    session.notice = Some(profiles::stays(back.agent, &choice.model, why));
+                }
             }
-            let record = state.refusal_for(choice.client, why);
-            let attached = state.attachment(choice.client, id);
-            let attached = attached.filter(|attached| attached.number == choice.attachment);
-            let pending = attached.map(|attached| attached.pending.clone());
-            if let Some(pending) = &pending {
-                let request = PendingRequest::answered(&choice.request, record);
-                pending.lock().unwrap().insert(REFUSAL.into(), request);
-            }
-            pending
+            choice.by.as_ref().and_then(|by| {
+                let record = state.refusal_for(by.client, why);
+                let attached = state.attachment(by.client, id);
+                let attached = attached.filter(|attached| attached.number == by.attachment)?;
+                let request = PendingRequest::answered(&by.request, record);
+                let mut pending = attached.pending.lock().unwrap();
+                pending.insert(REFUSAL.into(), request);
+                Some(attached.pending.clone())
+            })
         };
         let started = self.start_engine(id, back, None);
         let mut state = self.state.lock().unwrap();

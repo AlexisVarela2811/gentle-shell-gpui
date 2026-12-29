@@ -17,6 +17,7 @@ use super::desktop::{self, ForHost};
 use super::log::Log;
 use super::mcp::{self, Request, Server};
 use super::pi::Pi;
+use super::profile::{self, Profile};
 use super::sessions::{self, Place, Query};
 use super::tools_host::{self, EVENT, Prompt, ToolsHost, Untold, When};
 use super::trust::{self, Trust};
@@ -637,6 +638,10 @@ impl Host {
             self.pi.inform(&notice);
         }
         self.options.project_settings = project_settings;
+        let own = self.own_profile();
+        if let Some(gentle) = &mut self.gentle {
+            gentle.children.profile = own;
+        }
         self.agent = (self.options.spec.new)(self.options.clone());
         self.start += 1;
         let agent = &mut *self.agent;
@@ -646,10 +651,43 @@ impl Host {
         Ok(())
     }
 
+    /// The session's profile: what its conversation says, or the one that
+    /// counts in the folder now. A new conversation keeps that one, and begins
+    /// with its model unless it was given another. None when the files can't
+    /// be read: they are, again, when a role needs them.
+    fn own_profile(&mut self) -> Option<Result<Profile, String>> {
+        let places = self.gentle.as_ref()?.children.places();
+        match self.pi.log.profile.as_ref().map(profile::recorded) {
+            Some(Ok(Some(own))) => return Some(Ok(own)),
+            Some(Err(why)) => return Some(Err(why)),
+            Some(Ok(None)) | None => {}
+        }
+        let now = profile::active(&self.cwd, &places.config, places.project.is_some());
+        let own = now.ok()?.unwrap_or_else(Profile::none);
+        if self.pi.log.is_new() {
+            let log = &mut self.pi.log;
+            let model = log.chosen_model.take();
+            let effort = log.chosen_effort.take();
+            self.pi.profile_is(&own);
+            let log = &mut self.pi.log;
+            if model.is_some() && log.chosen_model != model {
+                (log.chosen_model, log.chosen_effort) = (model, effort);
+            } else if effort.is_some() {
+                log.chosen_effort = effort;
+            }
+        }
+        Some(Ok(own))
+    }
+
     fn agent_says(&mut self, record: &Value) -> Result<()> {
         let next = self.agent.received(record, &mut self.pi, &mut self.link)?;
         if let Some(message) = next {
             self.go_on(message);
+        }
+        if let Some((level, reply)) = self.pi.then_effort.take()
+            && let Some((reply, error)) = self.set_effort(&level, reply)
+        {
+            self.pi.reply(reply, error);
         }
         if self.pi.ready {
             for command in std::mem::take(&mut self.early) {
@@ -816,13 +854,7 @@ impl Host {
                 return None;
             }
             "set_thinking_level" => {
-                let (model, level) = (self.pi.model_info(), text("level"));
-                if thinking_levels(&model).contains(&level) {
-                    self.agent.set_effort(level, reply, link);
-                    return None;
-                }
-                let name = model["name"].as_str().unwrap_or_default();
-                Err(format!("{name} has no {level} effort"))
+                return self.set_effort(text("level"), reply);
             }
             "set_session_name" => match clean_name(text("name")) {
                 Some(name) => {
@@ -846,6 +878,17 @@ impl Host {
         Some((reply, result))
     }
 
+    /// Its answer, when the model there is doesn't take that one.
+    fn set_effort(&mut self, level: &str, reply: Reply) -> Option<(Reply, Result<Value, String>)> {
+        let model = self.pi.model_info();
+        if thinking_levels(&model).contains(&level) {
+            self.agent.set_effort(level, reply, &mut self.link);
+            return None;
+        }
+        let name = model["name"].as_str().unwrap_or_default();
+        Some((reply, Err(format!("{name} has no {level} effort"))))
+    }
+
     fn prompt(&mut self, command: &Value, reply: Reply) -> Option<(Reply, Result<Value, String>)> {
         let message = message(command);
         let (word, rest) = match message.text.split_once(char::is_whitespace) {
@@ -866,7 +909,14 @@ impl Host {
                 let name = self.options.spec.name;
                 let (agent, gentle) = (&mut *self.agent, self.gentle.as_mut());
                 let (pi, link) = (&mut self.pi, &mut self.link);
-                return match desktop::request(rest, name, agent, gentle, pi, link)? {
+                let for_host = desktop::request(rest, name, agent, gentle, pi, link)?;
+                return match for_host {
+                    ForHost::Apply { request, name } => {
+                        let (agent, gentle) = (&mut *self.agent, self.gentle.as_mut());
+                        let (pi, link) = (&mut self.pi, &mut self.link);
+                        desktop::apply(request, &name, agent, gentle, pi, link);
+                        None
+                    }
                     ForHost::List { query, reply } => self.list_sessions(query, reply),
                     ForHost::Switch { request, id, scope } => self.switch_to(request, id, scope),
                 };
@@ -1035,6 +1085,7 @@ impl Host {
         let mut pi_log = std::mem::replace(&mut self.pi.log, log);
         let next = self.start + 1;
         let input = self.input.clone();
+        let own = self.own_profile();
         let mut agent = (self.options.spec.new)(self.options.clone());
         let started = start(&mut *agent, &mut self.pi, &self.cwd, next, &input);
         std::mem::swap(&mut self.pi.log, &mut pi_log);
@@ -1043,6 +1094,9 @@ impl Host {
             Err(error) => return Some((reply, Err(format!("{error:#}")))),
         };
         self.leave(pi_log);
+        if let Some(gentle) = &mut self.gentle {
+            gentle.children.profile = own;
+        }
         (self.child, self.link) = (Some(child), link);
         self.agent = agent;
         self.agent.started(&mut self.pi, &mut self.link);

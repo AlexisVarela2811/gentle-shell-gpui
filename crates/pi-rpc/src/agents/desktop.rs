@@ -5,11 +5,12 @@ use serde_json::{Value, json};
 
 use super::host::Gentle;
 use super::pi::Pi;
+use super::profile::{self, CHOSEN, Profile};
 use super::sessions::{self, Query};
 use super::{Agent, Link, Reply};
 use crate::desktop_rpc::{PermissionMode, SCHEMA, SessionsScope};
 
-const METHODS: [&str; 9] = [
+const METHODS: [&str; 11] = [
     "capabilities",
     "get_snapshot",
     "get_permission_mode",
@@ -19,12 +20,23 @@ const METHODS: [&str; 9] = [
     "cancel_subagent",
     "list_sessions",
     "switch_session",
+    "get_profile_binding",
+    "apply_profile",
 ];
-const EVENTS: [&str; 3] = [
+const EVENTS: [&str; 5] = [
     "agents_update",
     "permission_mode_changed",
     "allowed_for_session",
+    "profile_binding_changed",
+    "profile_applied",
 ];
+
+const UNAVAILABLE: &str = "profiles_unavailable";
+/// The longest name of a profile Gentle Shell takes here.
+const MAX_NAME: usize = 128;
+/// What Gentle Shell says of a model it doesn't have. Whoever runs the session
+/// reads it in both, and gives it to the agent that has it.
+const NOT_OURS: &str = "is not in the model catalog; this session keeps its current model.";
 
 /// What only the host of the session can do.
 pub(super) enum ForHost {
@@ -37,6 +49,89 @@ pub(super) enum ForHost {
         id: String,
         scope: SessionsScope,
     },
+    /// "Use in this session" of the profile `name`.
+    Apply {
+        request: Value,
+        name: String,
+    },
+}
+
+/// A session's profile as Gentle Shell tells it.
+fn binding(profile: &Profile) -> Value {
+    match (&profile.name, profile.origin) {
+        (Some(name), Some(CHOSEN)) => {
+            json!({"kind": "explicit", "profile": name, "origin": "session"})
+        }
+        (name, origin) => json!({"kind": "inherited", "profile": name, "origin": origin}),
+    }
+}
+
+/// The user chose the profile `name` for this session: it is kept, and its
+/// model and effort are set when they are of this agent. Another's are only
+/// said to be. The permission mode stays.
+pub(super) fn apply(
+    request: Value,
+    name: &str,
+    agent: &mut dyn Agent,
+    gentle: Option<&mut Gentle>,
+    pi: &mut Pi,
+    link: &mut Link,
+) {
+    let refuse = |code| Reply::Desktop {
+        id: request.clone(),
+        code,
+    };
+    let Some(Gentle {
+        children, server, ..
+    }) = gentle
+    else {
+        let error = "The session profile is not available in this session";
+        return pi.reply(refuse(UNAVAILABLE), Err(error.into()));
+    };
+    let profile = match profile::named(name, &children.places().config) {
+        Ok(Some(profile)) => profile,
+        Ok(None) => {
+            let error = "No saved profile with that name";
+            return pi.reply(refuse("unknown_profile"), Err(error.into()));
+        }
+        Err(why) => {
+            let note = format!("\"{name}\" was not applied: {why}.");
+            return pi.reply(refuse(""), Ok(not_applied(name, "session", &note)));
+        }
+    };
+    pi.profile_is(&profile);
+    let mut changed = binding(&profile);
+    let own = profile.orchestrator();
+    children.profile = Some(Ok(profile));
+    // Who runs each role is in what they say.
+    server.tools_changed();
+    changed["source"] = json!("desktop");
+    pi.desktop_event("profile_binding_changed", changed);
+    let Some(((provider, id), effort)) = own else {
+        return pi.profile_applied(request, name, "");
+    };
+    let label = format!("{provider}/{id}");
+    if provider == pi.provider {
+        let reply = Reply::Profile {
+            id: request,
+            name: name.into(),
+            label,
+            effort,
+            set: None,
+        };
+        return agent.set_model(&id, reply, link);
+    }
+    if let Some(level) = effort {
+        // Gentle Shell goes on with the last there is.
+        let change = json!({"provider": provider, "thinkingLevel": level});
+        pi.save("thinking_level_change", change);
+    }
+    pi.profile_applied(request, name, &format!("\n{label} {NOT_OURS}"));
+}
+
+fn not_applied(name: &str, mode: &str, why: &str) -> Value {
+    json!({"profile": name, "mode": mode, "status": "not_applied",
+        "notes": [{"level": "warning", "text": why}]})
 }
 
 /// Answers the request in `payload`, now or when the agent, called `name`,
@@ -104,6 +199,43 @@ pub(super) fn request(
                 return None;
             }
             invalid("There is no such subagent")
+        }
+        Some("get_profile_binding") => {
+            let own = gentle.and_then(|gentle| gentle.children.profile.as_ref());
+            match own {
+                _ if params.as_object().is_some_and(|given| !given.is_empty()) => {
+                    invalid("Invalid profile binding parameters")
+                }
+                Some(Ok(profile)) => (reply(""), Ok(binding(profile))),
+                _ => {
+                    let error = "The session profile is not available in this session";
+                    (reply(UNAVAILABLE), Err(error.into()))
+                }
+            }
+        }
+        Some("apply_profile") => {
+            let known = ["profile", "mode", "confirmation"];
+            let given = params.as_object().into_iter().flatten();
+            let whole = given.into_iter().all(|(key, _)| known.contains(&&**key));
+            let name = params["profile"].as_str();
+            let name = name.filter(|name| (1..=MAX_NAME).contains(&name.len()) && whole);
+            match (name, params["mode"].as_str()) {
+                (Some(name), Some("session")) => {
+                    return Some(ForHost::Apply {
+                        request: request["requestId"].clone(),
+                        name: name.into(),
+                    });
+                }
+                // It writes Gentle Shell's own files, by its own rules.
+                (Some(profile), Some("default")) => {
+                    let why = format!(
+                        "\"{profile}\" was not made the default: that needs a session that \
+                         Gentle Shell runs. Choose one of its models here first."
+                    );
+                    (reply(""), Ok(not_applied(profile, "default", &why)))
+                }
+                _ => invalid("Invalid apply_profile parameters"),
+            }
         }
         Some("list_sessions") => {
             if let Some(query) = sessions::query(params) {

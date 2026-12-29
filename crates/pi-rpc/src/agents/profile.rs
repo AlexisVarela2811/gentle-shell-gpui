@@ -1,7 +1,11 @@
 //! The user's profile, which says the model and effort of each role: Gentle
 //! Shell's own files (gentle-pi `lib/agent-profiles.ts` and
-//! `lib/agent-profile-pin.ts`), only read, each time they are needed; or what a
-//! Gentle Shell session says its own is.
+//! `lib/agent-profile-pin.ts`), only read; or what a Gentle Shell session says
+//! its own is.
+//!
+//! A session keeps the one it began with, or the one the user chose in it, as
+//! an entry of its conversation (gentle-pi `lib/session-profile-persistence.ts`),
+//! so whatever goes on with that has the same.
 
 use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
@@ -9,19 +13,31 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use gentle_core::profiles::{
-    PinRead, PinStatus, RouteEntry, Routing, inherited_profile, normalize_routing, parse_pin,
-    parse_profiles,
+    Drops, PinRead, PinStatus, ProfilesFile, RouteEntry, Routing, inherited_profile,
+    is_valid_profile_name, normalize_routing, parse_model_ref, parse_pin, parse_profiles,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
+
+use super::trust;
 
 /// Far more than a pin has.
 const MAX_PIN: u64 = 64 * 1024;
+
+/// The entry of a conversation that says its profile.
+pub(super) const RECORD: &str = "gentle-pi.session-profile/v1";
+/// It, in any version.
+const RECORDS: &str = "gentle-pi.session-profile/";
+/// Whose it is when the user chose it in the session.
+pub(super) const CHOSEN: &str = "user";
 
 /// The profile that counts in a folder, or in a session.
 #[derive(Clone)]
 pub(super) struct Profile {
     /// One the session made for itself can have none.
     pub name: Option<String>,
+    /// What says so: [`CHOSEN`], or the layer (`local`, `repo`, `global`) it
+    /// comes from. None when that isn't told.
+    pub origin: Option<&'static str>,
     routing: Routing,
     /// The roles it says something about that can't be read.
     unread: Vec<String>,
@@ -40,9 +56,51 @@ impl Profile {
         Some(Self {
             unread: unread.cloned().collect(),
             name: given["name"].as_str().map(Into::into),
+            origin: None,
             routing,
             store: None,
         })
+    }
+
+    /// Of a session that began when there was none.
+    pub fn none() -> Self {
+        Self {
+            name: None,
+            origin: None,
+            routing: Routing::default(),
+            unread: Vec::new(),
+            store: None,
+        }
+    }
+
+    /// The provider and id of the model for the session itself, and its effort.
+    pub fn orchestrator(&self) -> Option<((String, String), Option<String>)> {
+        let own = self.routing.orchestrator()?;
+        let model = own.model.as_deref().and_then(parse_model_ref)?;
+        Some((model, own.thinking.clone()))
+    }
+
+    /// The entry that keeps it in a conversation, after the one of `before`.
+    pub fn record(&self, before: Option<&(String, Value)>) -> Value {
+        let (Some(name), Some(origin)) = (&self.name, self.origin) else {
+            return json!({"kind": "clear", "startup": "none"});
+        };
+        let mut record = json!({"kind": "bind", "origin": origin, "name": name,
+            "modelProfiles": self.routing.to_json()});
+        if origin == CHOSEN
+            && let Some((_, before)) = before
+        {
+            // What it began with, which Gentle Shell can go back to.
+            let began = match before["origin"].as_str() {
+                Some(CHOSEN) | None => before["startup"].clone(),
+                Some(origin) => json!({"origin": origin, "name": before["name"],
+                    "modelProfiles": before["modelProfiles"]}),
+            };
+            if !began.is_null() {
+                record["startup"] = began;
+            }
+        }
+        record
     }
 
     /// What it says about `role`. The session itself has a name in it that
@@ -65,44 +123,105 @@ impl Profile {
     }
 }
 
+/// The kind and data of `entry`, when it says the profile of a conversation.
+pub(super) fn record_of(entry: &Value) -> Option<(String, Value)> {
+    let kind = entry["customType"].as_str()?;
+    let is = entry["type"] == "custom" && kind.starts_with(RECORDS);
+    is.then(|| (kind.into(), entry["data"].clone()))
+}
+
+/// The profile in `record`, the last of a conversation; none when it says
+/// nothing. An error when it can't be read: never as if there were none.
+pub(super) fn recorded(record: &(String, Value)) -> Result<Option<Profile>, String> {
+    let (kind, data) = record;
+    let origins = [CHOSEN, "local", "repo", "global"];
+    let known = |origin: &&str| data["origin"] == **origin;
+    match data["kind"].as_str().filter(|_| kind == RECORD) {
+        Some("clear") => Some((data["startup"] == "none").then(Profile::none)),
+        Some("bind") if data["name"].as_str().is_some_and(is_valid_profile_name) => {
+            let given = json!({"name": data["name"], "agents": data["modelProfiles"]});
+            let origin = origins.into_iter().find(known);
+            let profile = origin.and_then(|_| Profile::of_session(&given));
+            profile.map(|profile| Some(Profile { origin, ..profile }))
+        }
+        _ => None,
+    }
+    .ok_or_else(|| "what the conversation says of this session's profile can't be read".to_string())
+}
+
+/// The model that begins a new session in `cwd`, by its profile: its provider
+/// and id. `sessions` is where the conversations of Claude and Antigravity go.
+pub fn starting_model(cwd: &Path, sessions: &Path) -> Result<Option<(String, String)>, String> {
+    let config = crate::resolve_homes().config;
+    let profile = active(cwd, &config, trust::is_trusted(cwd, sessions))?;
+    let own = profile.as_ref().and_then(Profile::orchestrator);
+    Ok(own.map(|(model, _)| model))
+}
+
 /// The one that counts in `cwd`: the clone's pin, what the repository
 /// declares, or the user's active one; none when the user has no profiles.
-/// The repository's counts without trust, as in Gentle Shell: it only names
-/// one of the user's own, and none says what a role may do.
+/// All they do is name one of the user's own. Still, it says which programs
+/// run: what the repository declares, which can be anyone's, counts only where
+/// the folder is `trusted`. (Gentle Shell takes it without that.)
 ///
 /// An error when a file that would decide can't be read.
-pub(super) fn active(cwd: &Path, config: &Path) -> Result<Option<Profile>, String> {
+pub(super) fn active(cwd: &Path, config: &Path, trusted: bool) -> Result<Option<Profile>, String> {
+    let Some((mut file, drops, store)) = load(config)? else {
+        return Ok(None);
+    };
+    let pins = pins(cwd, trusted)?;
+    let Some((origin, name)) = inherited_profile(Some(&pins), &file, &drops)
+        .map_err(|error| format!("{error} (the profiles are in {})", store.display()))?
+    else {
+        return Ok(None);
+    };
+    Ok(take(&mut file, drops, store, &name, origin))
+}
+
+/// The user's profile `name`, chosen for a session.
+pub(super) fn named(name: &str, config: &Path) -> Result<Option<Profile>, String> {
+    let Some((mut file, drops, store)) = load(config)? else {
+        return Ok(None);
+    };
+    Ok(take(&mut file, drops, store, name, CHOSEN))
+}
+
+fn load(config: &Path) -> Result<Option<(ProfilesFile, Drops, PathBuf)>, String> {
     let store = config.join("profiles.json");
     let text = match std::fs::read_to_string(&store) {
         Ok(text) => text,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("{} can't be read: {error}", store.display())),
     };
-    let Some((mut file, drops)) = parse_profiles(&text) else {
-        return Err(format!(
+    match parse_profiles(&text) {
+        Some((file, drops)) => Ok(Some((file, drops, store))),
+        None => Err(format!(
             "{} can't be read: it is damaged, or of a newer version",
             store.display()
-        ));
-    };
-    let pins = pins(cwd)?;
-    let Some((_, name)) = inherited_profile(Some(&pins), &file, &drops)
-        .map_err(|error| format!("{error} (the profiles are in {})", store.display()))?
-    else {
-        return Ok(None);
-    };
-    let at = file.profiles.iter().position(|(known, _)| *known == name);
-    let Some(at) = at else { return Ok(None) };
-    let (_, routing) = file.profiles.swap_remove(at);
-    let unread = drops.agents.into_iter().filter(|(of, _)| *of == name);
-    Ok(Some(Profile {
-        unread: unread.map(|(_, role)| role).collect(),
-        name: Some(name),
-        routing,
-        store: Some(store),
-    }))
+        )),
+    }
 }
 
-fn pins(cwd: &Path) -> Result<PinStatus, String> {
+fn take(
+    file: &mut ProfilesFile,
+    drops: Drops,
+    store: PathBuf,
+    name: &str,
+    origin: &'static str,
+) -> Option<Profile> {
+    let at = file.profiles.iter().position(|(known, _)| known == name)?;
+    let (name, routing) = file.profiles.swap_remove(at);
+    let unread = drops.agents.into_iter().filter(|(of, _)| *of == name);
+    Some(Profile {
+        unread: unread.map(|(_, role)| role).collect(),
+        name: Some(name),
+        origin: Some(origin),
+        routing,
+        store: Some(store),
+    })
+}
+
+fn pins(cwd: &Path, trusted: bool) -> Result<PinStatus, String> {
     let (root, common) = match (git(cwd, "--show-toplevel"), git(cwd, "--git-common-dir")) {
         (Some(root), Some(common)) => (root, Some(common)),
         // The clone may have a pin.
@@ -116,7 +235,11 @@ fn pins(cwd: &Path) -> Result<PinStatus, String> {
     let local_path = common.map(|common| common.join("gentle-ai").join("profile-pin.json"));
     Ok(PinStatus {
         local: local_path.as_deref().map_or(PinRead::Missing, read_pin),
-        repo: read_pin(&repo_path),
+        repo: if trusted {
+            read_pin(&repo_path)
+        } else {
+            PinRead::Missing
+        },
         local_path: local_path.unwrap_or_default(),
         repo_path,
     })

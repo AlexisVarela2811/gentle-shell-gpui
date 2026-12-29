@@ -14,7 +14,8 @@ use super::*;
 /// string), the one it says was chosen; `hides-NAME`, it doesn't tell; `keeps-NAME`, it takes no
 /// other; `hangs-NAME`, it never answers a `set_model`; `slow-NAME`, it takes
 /// 3 s to stop, after a line in `stops`; `busy`, it compacts; `none`, there is
-/// no model; `emit`, what the `emit` command prints. A `bash` never ends.
+/// no model; `moved`, the conversation it is in now; `applies`, what it
+/// answers to `apply_profile`, as it goes in its line; `emit`, what the `emit` command prints. A `bash` never ends.
 pub(super) const ENGINE: &str = r#"#!/bin/sh
 who=$2
 [ "$1" = --mode ] && who=gentle-shell
@@ -61,6 +62,7 @@ while IFS= read -r line; do
       esac ;;
     *'"type":"get_messages"'*) answer "$id" get_messages '{"messages":[{"role":"user","content":"hello"}]}' ;;
     *'"type":"get_state"'*)
+      [ -f moved ] && file=$PWD/$(cat moved)
       answer "$id" get_state "{\"isStreaming\":false,\"isCompacting\":$([ -f busy ] && echo true || echo false),\"sessionFile\":\"$file\",\"model\":{\"id\":\"$model\",\"provider\":\"$provider\"}}" ;;
     *'"type":"set_model"'*)
       model=$(printf '%s' "$line" | sed -n 's/.*"modelId":"\([^"]*\)".*/\1/p')
@@ -79,12 +81,14 @@ while IFS= read -r line; do
       [ -n "$mode" ] || mode=$(cat "mode-$who" 2>/dev/null || echo normal)
       [ -f "chosen-$who" ] && more="$more,\\\"chosen_mode\\\":$(cat "chosen-$who")"
       if [ -f "hides-$who" ]; then desktop '\"ok\":false'
-      else desktop "\\\"ok\\\":true,\\\"data\\\":{\\\"mode\\\":\\\"$mode\\\"$more}"; fi ;;
+      else desktop "\\\"ok\\\":true,\\\"data\\\":{\\\"mode\\\":\\\"$mode\\\",\\\"default_mode\\\":\\\"normal\\\"$more}"; fi ;;
     *gentle:desktop*set_permission_mode*)
       mode=$(printf '%s' "$line" | sed -n 's/.*\\"mode\\":\\"\([^\\]*\)\\".*/\1/p')
       if [ -f "keeps-$who" ] || [ "$who $mode" = 'agy super-yolo' ]; then
         desktop '\"ok\":false,\"error\":{\"code\":\"x\",\"message\":\"not here\"}'
       else now=$mode; desktop "\\\"ok\\\":true,\\\"data\\\":{\\\"mode\\\":\\\"$mode\\\",\\\"persisted\\\":false}"; fi ;;
+    *gentle:desktop*apply_profile*)
+      desktop "$(cat applies 2>/dev/null || printf '%s' '\"ok\":false')" ;;
     *'"type":"bash"'*) ;;
     *'"type":"get_available_models"'*)
       answer "$id" get_available_models "{\"models\":[{\"id\":\"own\",\"provider\":\"$provider\",\"name\":\"Own\"}]}" ;;
@@ -95,24 +99,35 @@ done
 rm -f alive
 "#;
 
-struct Engines {
-    scratch: Scratch,
-    client: Connection,
-    session: String,
-    project: PathBuf,
+pub(super) struct Engines {
+    pub scratch: Scratch,
+    pub client: Connection,
+    pub session: String,
+    pub project: PathBuf,
 }
 
 impl Engines {
     /// A session of Gentle Shell with a client on it, in a folder where the
     /// files of `with` were written first.
-    fn new(name: &str, with: &[(&str, &str)]) -> Self {
+    pub fn new(name: &str, with: &[(&str, &str)]) -> Self {
         Self::with_env(name, with, &[])
     }
 
     /// The same in a server that has `env`; a name in it that ends in `_FILE`
     /// is of one in its folder.
     fn with_env(name: &str, with: &[(&str, &str)], env: &[(&str, &str)]) -> Self {
+        Self::opened(name, with, env, open_attached)
+    }
+
+    /// The same, where `open` opens the session.
+    pub fn opened(
+        name: &str,
+        with: &[(&str, &str)],
+        env: &[(&str, &str)],
+        open: impl FnOnce(&Scratch, &Connection) -> (String, PathBuf),
+    ) -> Self {
         let scratch = Scratch::new(name);
+        std::fs::create_dir_all(scratch.0.join("gentle-ai")).unwrap();
         for program in ["gentle-shell", "translator"] {
             std::fs::write(scratch.0.join(program), ENGINE).unwrap();
         }
@@ -128,7 +143,7 @@ impl Engines {
             };
         }
         let (client, _) = Scratch::greet(command);
-        let (session, project) = open_attached(&scratch, &client);
+        let (session, project) = open(&scratch, &client);
         Self {
             scratch,
             client,
@@ -137,27 +152,27 @@ impl Engines {
         }
     }
 
-    fn file(&self, name: &str, text: &str) {
+    pub fn file(&self, name: &str, text: &str) {
         std::fs::write(self.project.join(name), text).unwrap();
     }
 
-    fn read(&self, name: &str) -> String {
+    pub fn read(&self, name: &str) -> String {
         std::fs::read_to_string(self.project.join(name)).unwrap_or_default()
     }
 
-    fn send(&self, id: &str, command: Value) {
+    pub fn send(&self, id: &str, command: Value) {
         self.client
             .send(&relay::request(&self.session, id, command))
             .unwrap();
     }
 
-    fn choose(&self, id: &str, model: &str) {
+    pub fn choose(&self, id: &str, model: &str) {
         self.send(id, set_model(model));
     }
 
     /// All that comes to `client` until the answer to `id`, the last. Never
     /// that the session was let go, nor an error.
-    fn until(client: &Connection, id: &str) -> Vec<Value> {
+    pub fn until(client: &Connection, id: &str) -> Vec<Value> {
         let mut came = Vec::new();
         loop {
             let message = plain::first_message(client, Duration::from_secs(20))
@@ -175,17 +190,17 @@ impl Engines {
     }
 
     /// The answer to `id`.
-    fn answer(&self, id: &str) -> Value {
+    pub fn answer(&self, id: &str) -> Value {
         let mut came = Self::until(&self.client, id);
         came.pop().unwrap()["record"].take()
     }
 
-    fn started(&self) -> Vec<String> {
+    pub fn started(&self) -> Vec<String> {
         agents_started(&self.scratch)
     }
 
     /// How it starts on `model`, a session with a conversation or a `new` one.
-    fn start_of(&self, model: &str, new: bool) -> String {
+    pub fn start_of(&self, model: &str, new: bool) -> String {
         let (provider, id) = model.split_once('/').unwrap();
         let file = format!(
             " --session {}",
@@ -201,7 +216,7 @@ impl Engines {
         }
     }
 
-    fn entry(&self, holds: impl Fn(&Value) -> bool) -> Value {
+    pub fn entry(&self, holds: impl Fn(&Value) -> bool) -> Value {
         self.client.send(&json!({"type": "list"})).unwrap();
         entry_where(&self.client, &self.session, holds)
     }
@@ -220,7 +235,7 @@ impl Engines {
     }
 
     /// The lines that name `what`, each after who read it.
-    fn heard(&self, what: &str) -> Vec<String> {
+    pub fn heard(&self, what: &str) -> Vec<String> {
         let lines = self.read("lines");
         let lines = lines.lines().filter(|line| line.contains(what));
         lines.map(String::from).collect()
@@ -790,7 +805,7 @@ fn a_second_model_of_the_one_that_starts_is_tried_by_itself() {
 
 impl Engines {
     /// Asks Desktop's `method`; its data.
-    fn desktop(&self, method: &str, params: Value) -> Value {
+    pub fn desktop(&self, method: &str, params: Value) -> Value {
         let payload = json!({"schema": "gentle-shell.desktop-rpc/v1", "requestId": method,
             "method": method, "params": params});
         let ask = relay::desktop(&self.session, method, &payload.to_string());
@@ -815,7 +830,7 @@ impl Engines {
         self.told(name)
     }
 
-    fn told(&self, name: &str) -> String {
+    pub fn told(&self, name: &str) -> String {
         let said = self.desktop("get_permission_mode", json!({}))["mode"].take();
         let told = self.heard("set_permission_mode").pop().unwrap();
         assert!(told.starts_with(&format!("{name} ")), "{told}");
@@ -860,14 +875,14 @@ impl Engines {
         self.emit(&format!("r{id}"), &[end]);
     }
 
-    fn sleep(&self) {
+    pub fn sleep(&self) {
         waiting_for_its_file(&self.scratch);
         quiet();
         hibernated(&self.client, &self.session);
     }
 
     /// The same session in a server that starts now.
-    fn restart(self) -> Self {
+    pub fn restart(self) -> Self {
         let (client, _) = restart_activation_server(&self.scratch, self.client);
         attach_for_sweep(&client, &self.session);
         Self { client, ..self }
@@ -1261,4 +1276,42 @@ fn a_bot_session_refuses_a_model_of_another_agent() {
         refusal["message"],
         "a bot session runs only on Gentle Shell"
     );
+}
+
+/// Gentle Shell went to another conversation by itself (`/new`), in a mode of
+/// its own: a change right after keeps that one.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_new_conversation_keeps_the_mode_it_is_in() {
+    let engines = Engines::new("eng-moved", &[("mode-gentle-shell", "auto")]);
+    waiting_for_its_file(&engines.scratch);
+    engines.file("other.jsonl", "");
+    engines.file("moved", "other.jsonl");
+    engines.choose("m", "claude-code/opus");
+    assert_eq!(engines.answer("m")["success"], true);
+    assert_eq!(engines.told("claude"), "auto");
+    assert!(engines.started()[1].contains("other.jsonl"));
+}
+
+/// Only the permission mode's own answers say it: `apply_profile` ("Use in
+/// this session") has a `mode` too.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn the_mode_of_a_profile_is_not_the_permission_mode() {
+    let engines = Engines::new("eng-profile", &[("mode-gentle-shell", "yolo")]);
+    engines.desktop("set_permission_mode", json!({"mode": "normal"}));
+    for mode in ["session", "default"] {
+        let said = json!({"schema": "gentle-shell.desktop-rpc/v1", "kind": "response",
+            "requestId": "relay-9-desktop-1", "ok": true,
+            "data": {"profile": "work", "mode": mode, "status": "applied", "notes": []}});
+        engines.emit(
+            "e",
+            &[json!({"type": "extension_ui_request", "id": "w",
+            "method": "setWidget", "widgetKey": "gentle-desktop-rpc",
+            "widgetLines": [said.to_string()]})],
+        );
+        engines.sleep();
+        assert_eq!(engines.told("gentle-shell"), "normal", "{mode}");
+    }
+    assert_eq!(engines.change("claude", "claude-code/opus"), "normal");
 }

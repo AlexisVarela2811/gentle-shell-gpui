@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use super::grants::Grants;
 use super::log::Log;
 use super::mcp::{Card, Given};
+use super::profile::Profile;
 use super::subagents::Subagents;
 use super::{Answer, Dialog, Message, Model, Reply, now_ms};
 use crate::desktop_rpc;
@@ -111,6 +112,8 @@ pub(super) struct Pi {
     pub broken: bool,
     /// Nobody reads records: the output is for something else.
     pub silent: bool,
+    /// The effort to set now, for that one.
+    pub then_effort: Option<(String, Reply)>,
     aborts: Vec<Reply>,
     /// The turn's message carries the note of what the agent missed, and the
     /// model hasn't said anything yet.
@@ -164,6 +167,7 @@ impl Pi {
             subagents: Subagents::default(),
             broken: false,
             silent: false,
+            then_effort: None,
             aborts: Vec::new(),
             handed: false,
             turn: false,
@@ -235,7 +239,49 @@ impl Pi {
                 let code = "sessions_unavailable";
                 self.reply(Reply::Desktop { id, code }, result);
             }
+            Reply::Profile {
+                id,
+                name,
+                label,
+                effort,
+                set,
+            } => {
+                let runs = format!("This session now runs on {label}");
+                let note = match (result, effort, set) {
+                    (Ok(_), Some(level), _) => {
+                        let reply = Reply::Profile {
+                            id,
+                            name,
+                            label,
+                            effort: None,
+                            set: Some(level.clone()),
+                        };
+                        self.then_effort = Some((level, reply));
+                        return;
+                    }
+                    (Ok(_), None, Some(level)) => format!("{runs} · {level}."),
+                    (Ok(_), None, None) => format!("{runs}."),
+                    (Err(why), _, Some(level)) => format!(
+                        "{runs}, but its thinking level could not be set to {level}: {why}."
+                    ),
+                    (Err(why), _, None) => {
+                        format!("This session could not switch to {label}: {why}.")
+                    }
+                };
+                self.profile_applied(id, &name, &format!("\n{note}"));
+            }
         }
+    }
+
+    /// The answer to `apply_profile`, as Gentle Shell's: `name` is the
+    /// session's now, and `note` says what became of its model.
+    pub fn profile_applied(&mut self, id: Value, name: &str, note: &str) {
+        let text = format!("This session now uses \"{name}\".{note}");
+        let data = json!({"profile": name, "mode": "session", "status": "applied",
+            "notes": [{"level": "info", "text": text}]});
+        self.reply(Reply::Desktop { id, code: "" }, Ok(data));
+        let data = json!({"profile": name, "mode": "session", "source": "desktop"});
+        self.desktop_event("profile_applied", data);
     }
 
     fn ui_id(&mut self) -> String {
@@ -372,6 +418,12 @@ impl Pi {
             "persisted": false, "changed": changed});
         self.reply(reply, Ok(data));
         self.mode_is(mode, "desktop");
+    }
+
+    /// The session's profile is `profile`, from now on.
+    pub fn profile_is(&mut self, profile: &Profile) {
+        let saved = self.log.profile_is(profile);
+        self.saved(saved);
     }
 
     /// The user allowed `grants` for the session. Whoever starts us keeps them,

@@ -22,7 +22,7 @@ fn store(folder: &Folder) -> PathBuf {
 }
 
 /// The user's profiles, as Gentle Shell keeps them.
-fn has_profiles(folder: &Folder, active: &str, profiles: Value) {
+pub fn has_profiles(folder: &Folder, active: &str, profiles: Value) {
     let file = json!({"kind": "gentle-pi.agent_model_profiles", "version": 1,
         "active": active, "profiles": profiles});
     write(&store(folder), &file.to_string());
@@ -147,8 +147,8 @@ fn each_provider_of_the_profile_runs_in_its_program() {
 }
 
 /// Gentle Shell's order: the clone's, the repository's, the user's. What a
-/// project declares only names a profile of the user, so it needs no trust,
-/// and its roles are never freer for it.
+/// project declares says which programs run, so it needs the user's trust; its
+/// roles are never freer for it. Each session keeps the one it began with.
 #[test]
 fn the_closest_profile_counts() {
     let child = Folder::of("claude");
@@ -163,22 +163,31 @@ fn the_closest_profile_counts() {
     let root = folder.work.clone();
     folder.work = root.join("deep").join("inside");
     std::fs::create_dir_all(&folder.work).unwrap();
-    let mut pi = folder.start_with(&["--wait-ms", LONG]);
-    let mut mcp = Mcp::of(&folder, &mut pi);
-    let mut is = |expected: &str| {
+    let is = |expected: &str| {
+        let mut pi = folder.start_with(&["--wait-ms", LONG]);
+        let mut mcp = Mcp::of(&folder, &mut pi);
         let got = chosen(&mut mcp, &child, json!({"role": "worker", "task": "x"}));
         assert_eq!(got.0.as_deref(), Some(expected));
         let mode = args(&child, child.starts());
         assert_eq!(after(&mode, "--permission-mode"), Some("default"));
     };
     is("global");
+    let trusts = |yes: bool| {
+        let folders = json!({root.to_str().unwrap(): yes});
+        folder.gentle_shell("trust.json", &folders.to_string());
+    };
     // No repository: the folder itself.
     pin(&declaration(&folder.work), "team");
+    is("global");
+    trusts(true);
     is("team");
     git_init(&root);
     is("global");
     pin(&declaration(&root), "team");
     is("team");
+    trusts(false);
+    is("global");
+    trusts(true);
     let clone = root.join(".git").join("gentle-ai").join("profile-pin.json");
     pin(&clone, "mine");
     is("mine");
@@ -193,11 +202,15 @@ fn a_file_it_cannot_read_is_the_reason_and_nothing_starts() {
     child.script(0, &answers("Hi"));
     let folder = session("claude", &[&child]);
     git_init(&folder.work);
-    let mut pi = folder.start_with(&["--wait-ms", LONG]);
-    let mut mcp = Mcp::of(&folder, &mut pi);
-    let mut refused = |file: &Path, why: &str| {
+    let trusted = json!({folder.work.to_str().unwrap(): true});
+    folder.gentle_shell("trust.json", &trusted.to_string());
+    let run = |ask: Value| {
+        let mut pi = folder.start_with(&["--wait-ms", LONG]);
+        Mcp::of(&folder, &mut pi).run("run_agent", ask)
+    };
+    let refused = |file: &Path, why: &str| {
         let ask = json!({"role": "worker", "task": "x", "provider": "claude-code", "model": "m"});
-        let (said, failed) = mcp.run("run_agent", ask);
+        let (said, failed) = run(ask);
         let start = "The agent wasn't started, because the user's profile can't be used: ";
         assert!(failed && said.starts_with(start), "{said}");
         assert!(said.contains(&file.display().to_string()), "{said}");
@@ -237,12 +250,11 @@ fn a_file_it_cannot_read_is_the_reason_and_nothing_starts() {
     let clone = folder.work.join(".git").join("gentle-ai");
     pin(&clone.join("profile-pin.json"), "team");
     assert_eq!(child.starts(), 0);
-    let (said, failed) = mcp.run("run_agent", task("worker", "x"));
+    let (said, failed) = run(task("worker", "x"));
     assert!(!failed, "{said}");
     // Without git nobody knows whether the clone has a pin.
     write(&folder.work.join(".git").join("config"), "[damaged");
-    let ask = task("worker", "x");
-    let (said, failed) = mcp.run("run_agent", ask);
+    let (said, failed) = run(task("worker", "x"));
     assert!(failed && said.contains("git can't tell"), "{said}");
 }
 
@@ -259,9 +271,9 @@ fn the_tool_says_who_runs_each_role() {
             "keeper": {"model": "claude-code/claude-small-9"},
         }}),
     );
-    let mut pi = folder.start();
-    let mut mcp = Mcp::of(&folder, &mut pi);
-    let mut about = || {
+    let about = || {
+        let mut pi = folder.start();
+        let mut mcp = Mcp::of(&folder, &mut pi);
         let id = mcp.ask("tools/list", json!({}));
         let tools = mcp.answer(id)["result"]["tools"].take();
         tools[0]["description"].as_str().unwrap().to_string()

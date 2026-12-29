@@ -63,6 +63,13 @@ fn usual_answer(line: &Value, model: &Value) -> Option<Value> {
     Some(ok(&line["request_id"], answer))
 }
 
+/// The id claude has for the conversation in `file`.
+fn native_of(file: &Path) -> Value {
+    let mut entries = entries(file).into_iter();
+    let own = entries.find(|entry| entry["customType"] == "gentle-agent.engine");
+    own.unwrap()["data"]["session"].take()
+}
+
 /// Claude's successful answer to a control request.
 fn ok(id: &Value, answer: Value) -> Value {
     json!({"type": "control_response",
@@ -523,7 +530,9 @@ fn a_prompt_streams_and_is_saved() {
     assert_eq!(entries[0]["cwd"], work.to_str().unwrap());
     assert_eq!(entries[0]["gentleAgent"]["kind"], "claude");
     let args = folder.read("args");
-    let own = entries.iter().find(|entry| entry["type"] == "custom");
+    let own = entries
+        .iter()
+        .find(|entry| entry["customType"] == "gentle-agent.engine");
     let own = &own.unwrap()["data"];
     assert_eq!(own["kind"], "claude");
     let native = own["session"].as_str().unwrap();
@@ -1468,7 +1477,7 @@ fn a_saved_session_goes_on_where_it_was() {
     let id = pi.get(json!({"type": "get_state"}))["sessionId"].clone();
     let before = pi.get(json!({"type": "get_messages"}));
     assert_eq!(pi.finish().0, Some(0));
-    let native = entries(&file)[4]["data"]["session"].clone();
+    let native = native_of(&file);
 
     let mut pi = folder.start_with(&["--session", file.to_str().unwrap()]);
     let state = pi.get(json!({"type": "get_state"}));
@@ -1579,7 +1588,7 @@ fn it_starts_and_switches_sessions() {
     assert_eq!(messages["messages"][0]["content"], "one");
     pi.prompt("three");
     pi.settled();
-    let native = entries(&first)[1]["data"]["session"].clone();
+    let native = native_of(&first);
     let args = folder.read("args");
     assert!(args.contains(&format!("--resume\n{}\n", native.as_str().unwrap())));
     assert!(folder.agent_ends(1) && folder.agent_ends(2));

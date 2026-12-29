@@ -24,6 +24,13 @@ pub(super) struct Told {
     pub mode: Option<(String, u64)>,
 }
 
+/// `mode`, when it is a permission mode.
+pub(super) fn known_mode(mode: &Value) -> Option<String> {
+    let mode = mode.as_str()?;
+    let is = mode.parse::<pi_rpc::desktop_rpc::PermissionMode>().is_ok();
+    is.then(|| mode.into())
+}
+
 /// The mode `agent` runs in for a session in `mode`.
 fn nearest(agent: Option<Agent>, mode: &str) -> &str {
     match (agent, mode) {
@@ -61,12 +68,21 @@ impl Server {
         Ok(told)
     }
 
-    /// The same for `session`. A bot's is only the owner's to set.
+    /// The same for `session`, and its profile. A bot's is only the owner's to set.
     pub(super) fn told_as_it_wakes(&self, session: &Session) -> Result<Vec<Value>, String> {
         if session.bot_id.is_some() {
             return Ok(Vec::new());
         }
-        Ok(self.told_of(&session.permissions, session.agent)?.commands)
+        let mut told = self.told_of(&session.permissions, session.agent)?.commands;
+        if let Some(profile) = session.untold_profile() {
+            let using = profiles::using(&profile);
+            told.push(crate::intercom::desktop(
+                self.next(),
+                "apply_profile",
+                using,
+            )?);
+        }
+        Ok(told)
     }
 }
 
@@ -82,6 +98,7 @@ impl Session {
     pub(super) fn goes_on_in(&mut self, file: String) {
         if self.leaves(Some(&file)) {
             self.permissions = Permissions::default();
+            self.profile = None;
         }
         self.session_file = Some(file);
     }
@@ -111,9 +128,12 @@ impl Session {
             }
         }
         let ours = crate::intercom::is_ours(&said);
-        let is_answer = said["ok"] == true;
+        let data = &said["data"];
+        // Others have a `mode` too, as a profile's.
+        let is_answer = said["ok"] == true
+            && (data["default_mode"].is_string() || data["persisted"].is_boolean());
         // Only the answer to a choice says whether it was saved.
-        let chosen = is_answer && !ours && said["data"]["persisted"].is_boolean();
+        let chosen = is_answer && !ours && data["persisted"].is_boolean();
         if chosen {
             // As claude's own do.
             self.permissions
@@ -126,13 +146,12 @@ impl Session {
         let is_gentle = self.agent.is_none();
         let told = is_answer || said["event"] == "permission_mode_changed";
         if (chosen || is_gentle && told)
-            && let Some(mode) = said["data"]["mode"].as_str()
+            && let Some(mode) = known_mode(&data["mode"])
         {
-            self.permissions.mode = Some(mode.into());
+            self.permissions.mode = Some(mode);
         }
         if !is_gentle && self.permissions.mode.is_none() && is_answer {
-            let mode = said["data"]["chosen_mode"].as_str();
-            self.permissions.mode = mode.map(String::from);
+            self.permissions.mode = known_mode(&data["chosen_mode"]);
         }
         self.permissions != before
     }

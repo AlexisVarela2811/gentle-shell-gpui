@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 mod engines;
 #[path = "server/models.rs"]
 mod models;
+#[path = "server/profiles.rs"]
+mod profiles;
 
 const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 
@@ -300,6 +302,8 @@ impl Scratch {
                 "GENTLE_SHELL_SERVER_TEST_TRANSLATOR",
                 self.0.join("translator"),
             )
+            // The profiles it reads are never the user's.
+            .env("GENTLE_PI_CONFIG_HOME", self.0.join("gentle-ai"))
             .env("GENTLE_SHELL_SERVER_TEST_IDLE_FLOOR_SECS", "1");
         if self.0.join("no-tmp").exists() {
             command.env("TMPDIR", self.0.join("no-tmp"));

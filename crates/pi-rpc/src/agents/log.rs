@@ -13,7 +13,8 @@ use gentle_core::sessions::{branch, session_dir_name};
 use gentle_core::usage::time::format_iso_ms;
 use serde_json::{Value, json};
 
-use super::{Spec, claude, handover, now_ms, uuid};
+use super::{Spec, claude, handover, now_ms, profile, uuid};
+use crate::remote::relay;
 
 /// An agent's own id for the conversation (`kind`, `session`): an entry Pi's
 /// readers skip. The agent has read all that is before it in the file; its
@@ -63,6 +64,8 @@ pub(super) struct Log {
     pub chosen_model: Option<String>,
     pub chosen_effort: Option<String>,
     pub chosen_mode: Option<String>,
+    /// The last entry that says the session's profile: its kind and data.
+    pub profile: Option<(String, Value)>,
     /// The model that last answered.
     pub last_model: Option<String>,
     pub totals: Totals,
@@ -92,6 +95,7 @@ impl Log {
             chosen_model: None,
             chosen_effort: None,
             chosen_mode: None,
+            profile: None,
             last_model: None,
             totals: Totals::default(),
             own_cost: 0.0,
@@ -206,6 +210,21 @@ impl Log {
             }
             Some("custom") if entry["customType"] == MODE => {
                 self.chosen_mode = text(&entry["data"]["mode"]);
+            }
+            Some("custom") => {
+                let Some(record) = profile::record_of(entry) else {
+                    return;
+                };
+                // Choosing it chose its model too.
+                let own = profile::recorded(&record).ok().flatten();
+                let own = own.and_then(|own| own.orchestrator());
+                if let Some(((provider, model), effort)) = own
+                    && provider == self.provider
+                {
+                    self.chosen_model = Some(model);
+                    self.chosen_effort = effort.or(self.chosen_effort.take());
+                }
+                self.profile = Some(record);
             }
             _ => {}
         }
@@ -334,6 +353,17 @@ impl Log {
         self.custom(CONTEXT, json!({"tokens": null}))
     }
 
+    /// Whether nothing was said yet.
+    pub fn is_new(&self) -> bool {
+        self.unwritten.is_some()
+    }
+
+    /// The session's profile is `profile`, from now on.
+    pub fn profile_is(&mut self, profile: &profile::Profile) -> Result<()> {
+        let record = profile.record(self.profile.as_ref());
+        self.custom(profile::RECORD, record)
+    }
+
     /// The user chose the permission mode `mode`.
     pub fn mode(&mut self, mode: &str) -> Result<()> {
         self.custom(MODE, json!({"mode": mode}))
@@ -374,6 +404,38 @@ impl Log {
         std::fs::read_to_string(&self.path)
             .with_context(|| format!("Couldn't read {}", self.path.display()))
     }
+}
+
+/// What ran the conversation in `file` last: one of these, or `Some(None)`,
+/// Gentle Shell. None when it can't be read.
+pub fn last_agent(file: &Path) -> Option<Option<relay::Agent>> {
+    let (header, entries) = parse(&std::fs::read_to_string(file).ok()?);
+    let of_kind = |kind: &Value| {
+        let mut all = relay::Agent::ALL.into_iter();
+        all.find(|agent| kind == agent.program())
+    };
+    let mut old = of_kind(&header["gentleAgent"]["kind"]);
+    let mut last = old;
+    for entry in active(entries) {
+        let message = &entry["message"];
+        let said = match entry["type"].as_str() {
+            Some("model_change") => &entry,
+            Some("message") if message["role"] == "assistant" => message,
+            Some("custom") if entry["customType"] == ENGINE => {
+                last = of_kind(&entry["data"]["kind"]);
+                old = None;
+                continue;
+            }
+            _ => continue,
+        };
+        match said["provider"].as_str() {
+            // Claude's, before there were `ENGINE` entries.
+            Some("anthropic") if old.is_some() && said["api"].is_null() => {}
+            Some(provider) => last = relay::Agent::of_provider(provider),
+            None => {}
+        }
+    }
+    Some(last)
 }
 
 /// The header of a session file and its entries.
