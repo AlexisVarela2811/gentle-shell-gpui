@@ -702,6 +702,69 @@ fn kanban_drag_between_columns_and_keyboard_move(cx: &mut TestAppContext) {
     );
 }
 
+/// Dragging a card moves it and nothing else: its details open with a click.
+#[gpui::test]
+fn kanban_dropping_a_card_leaves_its_details_closed(cx: &mut TestAppContext) {
+    let (_host, cx) = open(
+        cx,
+        "kanban",
+        json!({
+            "columns": [{"id": "todo", "label": "To do"}, {"id": "doing", "label": "Doing"}, {"id": "done", "label": "Done"}],
+            "cards": [
+                {"id": "a", "title": "Login", "column": "todo"},
+                {"id": "b", "title": "Signup", "column": "todo"}
+            ]
+        }),
+    );
+    let details = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.debug_bounds("genui-card-details").is_some()
+    };
+    let into = |cx: &mut VisualTestContext, column| {
+        let column = bounds(cx, column);
+        point(column.center().x, column.origin.y + px(50.))
+    };
+    let (card, doing) = (
+        bounds(cx, "genui-card-a").center(),
+        into(cx, "genui-column-doing"),
+    );
+    drag(cx, card, doing);
+    assert!(!details(cx), "the drop opened them");
+
+    // It stays selected: Alt-← takes it back.
+    cx.simulate_keystrokes("alt-left");
+    assert!(!details(cx));
+    assert!(bounds(cx, "genui-column-todo").contains(&bounds(cx, "genui-card-a").center()));
+
+    // A click opens them, and they follow the card with the keyboard.
+    click(cx, "genui-card-a");
+    assert!(details(cx), "a click opens them");
+    cx.simulate_keystrokes("alt-right");
+    assert!(details(cx));
+    // Dragged with its details open, they go.
+    let (card, done) = (
+        bounds(cx, "genui-card-a").center(),
+        into(cx, "genui-column-done"),
+    );
+    drag(cx, card, done);
+    assert!(!details(cx), "the drop kept them open");
+    double_click(cx, "genui-card-b");
+    assert!(cx.debug_bounds("genui-card-save").is_some(), "the editor");
+
+    // An edit under way stays in sight when its card is dragged.
+    cx.simulate_input("Sign up");
+    let (card, doing) = (
+        bounds(cx, "genui-card-b").center(),
+        into(cx, "genui-column-doing"),
+    );
+    drag(cx, card, doing);
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("genui-card-save").is_some(),
+        "the edit is hidden, and Enter would save it"
+    );
+}
+
 #[gpui::test]
 fn kanban_card_keeps_long_content_inside_the_card(cx: &mut TestAppContext) {
     let (_host, cx) = open(
