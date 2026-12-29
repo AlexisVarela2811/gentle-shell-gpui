@@ -793,7 +793,7 @@ Four themes are made of GPU layers: Boreal (northern lights over a lake), Deep F
 
 ### Music (♪) — Endless music, composed live
 
-Gentle Shell's `/gentle:music` player, gentle-stream, in the title bar: endless music composed live (lo-fi by default, plus ambient, jazz, synthwave, chiptune, rock and more). The app follows and controls it over its own socket, and starts it and sends moods through `gentle-stream ctl … --json` (gentle-stream#29); a player installed before that (Gentle Shell's own `/gentle:music` pin, as of 4.8.0) is shown in Configuration → Music as too old, and Install puts the current one in the app's own folder (uv, Python 3.13 and the player, about 150 MB; sampled instruments are an optional 120 MB).
+Gentle Shell's `/gentle:music` player, gentle-stream, in the title bar: endless music composed live (lo-fi by default, plus ambient, jazz, synthwave, chiptune, rock and more). The app follows and controls it over its own socket, and starts it and sends moods through `gentle-stream ctl … --json` (gentle-stream#29); a player installed before that (Gentle Shell's own `/gentle:music` pin, as of 4.8.0) is shown in Configuration → Music as too old, and Install puts the current one in the app's own folder (uv, Python 3.13 and the player, about 150 MB; sampled instruments are an optional 120 MB). When the app brings a newer gentle-stream than the one it installed, Update there replaces it and stops the music.
 
 <details>
 <summary><kbd>More</kbd> <strong>The player and its install</strong></summary>

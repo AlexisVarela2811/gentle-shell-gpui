@@ -15,9 +15,8 @@ use super::{Log, Words, fetch, refresh_paths, toolchain_dir, user_home};
 use crate::features::backend;
 
 /// The gentle-stream commit the app installs, as a GitHub archive (no git
-/// needed): the merge of `ctl --json` (gentle-stream#29), which the app needs
-/// and Gentle Shell's own `/gentle:music` pin (as of 4.8.0) predates.
-const ARCHIVE: &str = "https://github.com/Gentleman-Programming/gentle-stream/archive/af48631627ee20a0f9baa4d52e764bec6bb7290b.tar.gz";
+/// needed): v0.3.0, the first with a library, exports and grooves.
+const ARCHIVE: &str = "https://github.com/Gentleman-Programming/gentle-stream/archive/879016b3242530ceaae2d27fd0e9e0edee0aeb2a.tar.gz";
 const PYTHON: &str = "3.13";
 
 /// gentle-stream needs POSIX (Unix sockets, `fcntl` locks).
@@ -47,6 +46,14 @@ fn spec(samples: bool) -> String {
         "gentle-stream{} @ {ARCHIVE}",
         if samples { "[samples]" } else { "" }
     )
+}
+
+/// Under the app's music folder: what uv records about the player it installed.
+const RECEIPT: &str = "tools/gentle-stream/uv-receipt.toml";
+
+/// The app installed another gentle-stream than the one it installs today.
+fn outdated(receipt: Option<&str>) -> bool {
+    receipt.is_some_and(|receipt| !receipt.contains(ARCHIVE))
 }
 
 /// `<toolchain>/music`: uv, its Python, the player and uv's cache.
@@ -96,6 +103,8 @@ pub struct MusicStatus {
     pub json_ctl: bool,
     /// The player is the app's own, so Remove can delete it.
     pub app_owned: bool,
+    /// The app's own player is an older one than it installs today.
+    pub outdated: bool,
     /// `gentle-stream setup-samples` has put the soundfont in place.
     pub samples: bool,
 }
@@ -157,17 +166,25 @@ pub fn status() -> MusicStatus {
         let player = remote_player(&choice);
         let app = backend::toolchain(&choice)
             .map(|t| PathBuf::from(format!("{t}/music/bin/gentle-stream")));
+        let app_owned = player.is_some() && player == app;
+        let receipt = backend::toolchain(&choice)
+            .and_then(|t| backend::run(&choice, "cat", &[&format!("{t}/music/{RECEIPT}")]))
+            .and_then(|(ok, out)| ok.then_some(out));
         return MusicStatus {
             json_ctl: player.as_deref().is_some_and(speaks_json_ctl),
-            app_owned: player.is_some() && player == app,
+            app_owned,
+            outdated: app_owned && outdated(receipt.as_deref()),
             samples: backend::run(&choice, "sh", &["-c", REMOTE_SAMPLES]).is_some_and(|(ok, _)| ok),
             player,
         };
     }
     let player = if SUPPORTED { player() } else { None };
+    let app_owned = player.is_some() && player == app_player();
+    let receipt = music_dir().and_then(|dir| std::fs::read_to_string(dir.join(RECEIPT)).ok());
     MusicStatus {
         json_ctl: player.as_deref().is_some_and(speaks_json_ctl),
-        app_owned: player.is_some() && player == app_player(),
+        app_owned,
+        outdated: app_owned && outdated(receipt.as_deref()),
         samples: samples_installed(),
         player,
     }
@@ -242,6 +259,9 @@ fn remote_install(choice: &Backend, log: &Log, words: &Words) -> Result<(), Stri
             words,
         )
     };
+    if remote_player(choice).is_some_and(|p| p.starts_with(&music)) {
+        stop_remote_player(choice, &music, log, words);
+    }
     if install(true).is_err() {
         log(words.music_samples_need_fluidsynth.clone());
         install(false)?;
@@ -321,6 +341,8 @@ pub fn install(log: &Log, words: &Words) -> Result<(), String> {
         ]);
         run_logged(command, "uv tool install", log, words)
     };
+    // A player left running would keep the version it started with.
+    stop_app_player(log, words);
     if install(true).is_err() {
         log(words.music_samples_need_fluidsynth.clone());
         install(false)?;
@@ -348,18 +370,32 @@ pub fn install_samples(log: &Log, words: &Words) -> Result<(), String> {
     Ok(())
 }
 
-/// Stop the music, then delete what the app installed. A gentle-stream you
-/// installed yourself is left alone.
-pub fn remove(log: &Log, words: &Words) -> Result<(), String> {
-    if let Some(choice) = super::remote::backend() {
-        return remote_remove(&choice, log, words);
-    }
+/// Stop the music when the app's own player is there to be replaced or deleted.
+fn stop_app_player(log: &Log, words: &Words) {
     if let Some(player) = app_player() {
         log(words.music_stopping.clone());
         let mut stop = pi_rpc::command(&player);
         stop.args(["ctl", "stop"]);
         let _ = run_logged(stop, "gentle-stream ctl stop", &|_| {}, words);
     }
+}
+
+/// [`stop_app_player`] in a backend, whose app folder for music is `music`.
+fn stop_remote_player(choice: &Backend, music: &str, log: &Log, words: &Words) {
+    let player = format!("{music}/bin/gentle-stream");
+    log(words.music_stopping.clone());
+    if let Some(stop) = backend::in_root(choice, &[&player, "ctl", "stop"]) {
+        let _ = run_logged(stop, "gentle-stream ctl stop", &|_| {}, words);
+    }
+}
+
+/// Stop the music, then delete what the app installed. A gentle-stream you
+/// installed yourself is left alone.
+pub fn remove(log: &Log, words: &Words) -> Result<(), String> {
+    if let Some(choice) = super::remote::backend() {
+        return remote_remove(&choice, log, words);
+    }
+    stop_app_player(log, words);
     let music = music_dir().ok_or_else(|| words.no_data_dir.clone())?;
     if music.exists() {
         log(format!("{} {}…", words.music_deleting, music.display()));
@@ -381,11 +417,7 @@ fn remote_remove(choice: &Backend, log: &Log, words: &Words) -> Result<(), Strin
             choice.label()
         ))?
     );
-    let player = format!("{music}/bin/gentle-stream");
-    log(words.music_stopping.clone());
-    if let Some(stop) = backend::in_root(choice, &[&player, "ctl", "stop"]) {
-        let _ = run_logged(stop, "gentle-stream ctl stop", &|_| {}, words);
-    }
+    stop_remote_player(choice, &music, log, words);
     log(format!(
         "{} {music} {} {}…",
         words.music_deleting,
@@ -426,6 +458,20 @@ mod tests {
         );
         // A bundled install that isn't there is not a player.
         assert_eq!(pick_player(None, None, bundled), None);
+    }
+
+    #[test]
+    fn another_archive_in_the_receipt_is_outdated() {
+        let receipt = |url: &str| {
+            format!(
+                "[tool]\nrequirements = [{{ name = \"gentle-stream\", extras = [\"samples\"], url = \"{url}\" }}]\n"
+            )
+        };
+        let old = "https://github.com/Gentleman-Programming/gentle-stream/archive/af48631627ee20a0f9baa4d52e764bec6bb7290b.tar.gz";
+        assert!(outdated(Some(&receipt(old))));
+        assert!(!outdated(Some(&receipt(ARCHIVE))));
+        // Without a receipt there is nothing to compare.
+        assert!(!outdated(None));
     }
 
     #[test]
