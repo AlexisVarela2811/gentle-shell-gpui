@@ -29,6 +29,7 @@ use std::rc::Rc;
 use gentle_core::remote_host::RemoteHost;
 use gentle_core::remote_machines::TailnetAddress;
 use gpui_kit::*;
+use pi_rpc::remote::proxy::{Net, WebProxy};
 use pi_rpc::remote::relay::{self as wire, HostSetting, Hosting};
 use pi_rpc::remote::{Device, PairingRequest};
 use serde_json::Value;
@@ -601,6 +602,72 @@ pub fn set_tailnet(on: bool, cx: &mut App) {
 /// changes.
 pub fn set_web(on: bool, cx: &mut App) {
     let _ = machines::tell_this_machine(&wire::web(Some(on)), cx);
+}
+
+/// Put phone access behind the owner's own proxy as `proxy` says (the
+/// default: back on `tailscale serve`); the server validates it, keeps it
+/// across restarts and answers `hosting`. The caller has validated it
+/// ([`web_proxy_from_text`]). Not connected, nothing changes.
+pub fn set_web_proxy(proxy: WebProxy, cx: &mut App) {
+    let _ = machines::tell_this_machine(&wire::web_proxy(&proxy), cx);
+}
+
+/// Phone access's proxy settings from the text of their fields: an empty
+/// field is no value, the proxies are split by commas, and the result is
+/// checked like the server will ([`WebProxy::validate`]). The error is the
+/// model's own message.
+pub fn web_proxy_from_text(
+    bind: &str,
+    trusted: &str,
+    identity_header: &str,
+    owner: &str,
+    host: &str,
+) -> Result<WebProxy, String> {
+    let text = |text: &str| Some(text.trim().to_string()).filter(|text| !text.is_empty());
+    let bind = text(bind)
+        .map(|bind| {
+            bind.parse()
+                .map_err(|_| format!("{bind}: not an IP address"))
+        })
+        .transpose()?;
+    let trusted = trusted
+        .split(',')
+        .filter_map(text)
+        .map(|net| net.parse::<Net>())
+        .collect::<Result<Vec<_>, _>>()?;
+    let proxy = WebProxy {
+        bind,
+        trusted,
+        identity_header: text(identity_header),
+        owner: text(owner),
+        host: text(host).map(|host| host.to_ascii_lowercase()),
+    };
+    proxy.validate()?;
+    Ok(proxy)
+}
+
+/// Where phone access listens while it serves, for `tailscale serve`: the
+/// bind address (`127.0.0.1` by default, IPv6 bracketed) and port, then
+/// the secret path, without a trailing slash.
+pub fn web_serve_target(web: &wire::WebStatus) -> String {
+    let address = match web.proxy.bind {
+        None => "127.0.0.1".to_string(),
+        Some(std::net::IpAddr::V6(bind)) => format!("[{bind}]"),
+        Some(bind) => bind.to_string(),
+    };
+    format!("http://{address}:{}/{}", web.port, web.prefix)
+}
+
+/// The address the proxy must forward to while phone access serves:
+/// [`web_serve_target`] with a trailing slash.
+pub fn web_forward_url(web: &wire::WebStatus) -> String {
+    format!("{}/", web_serve_target(web))
+}
+
+/// The address the proxy serves it at, when it has a public host.
+pub fn web_public_url(web: &wire::WebStatus) -> Option<String> {
+    let host = web.proxy.host.as_ref()?;
+    Some(format!("https://{host}/{}/", web.prefix))
 }
 
 /// Ask this machine's server how its notification channels stand (how
