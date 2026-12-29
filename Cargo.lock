@@ -2533,10 +2533,12 @@ dependencies = [
 name = "gentle-core"
 version = "0.1.40"
 dependencies = [
+ "hmac",
  "markdown",
  "regex",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "url",
 ]
 

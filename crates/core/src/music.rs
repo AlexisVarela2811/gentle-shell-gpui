@@ -20,6 +20,11 @@
 //! Only `ok`, `running`, `playing`, `volume` (a whole percent 0–100), `name`,
 //! `genre` and `mood` are guaranteed. The snapshot never carries a key, mode,
 //! bpm or spectrum, so the desktop degrades those displays to empty.
+//!
+//! On macOS and Linux the app reads the state and sends the simple controls
+//! over the player's own socket instead: [`wire`].
+
+pub mod wire;
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
