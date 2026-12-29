@@ -1040,7 +1040,7 @@ fn other_agents_conversations_are_listed_with_their_agent() {
     let tmp = TempDir::new("others");
     let project = tmp.0.join("My Project");
     std::fs::create_dir_all(&project).unwrap();
-    let cwd = std::fs::canonicalize(&project).unwrap();
+    let cwd = dunce::canonicalize(&project).unwrap();
     let write = |name: &str, kind: Option<&str>| {
         let dir = tmp.0.join("agent-sessions").join(session_dir_name(&cwd));
         std::fs::create_dir_all(&dir).unwrap();

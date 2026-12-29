@@ -131,7 +131,7 @@ fn real(path: &str) -> Option<PathBuf> {
     }
     let there = path.ancestors().find(|p| p.symlink_metadata().is_ok())?;
     // A link that leads nowhere yet has no real place.
-    let real = there.canonicalize().ok()?;
+    let real = dunce::canonicalize(there).ok()?;
     let rest = path.strip_prefix(there).ok()?;
     Some(match rest.as_os_str().is_empty() {
         true => real,
@@ -149,7 +149,7 @@ mod tests {
         let (work, other) = (dir.join("work"), dir.join("other"));
         std::fs::create_dir_all(&work).unwrap();
         std::fs::create_dir_all(&other).unwrap();
-        let [dir, work, other] = [&dir, &work, &other].map(|it| it.canonicalize().unwrap());
+        let [dir, work, other] = [&dir, &work, &other].map(|it| dunce::canonicalize(it).unwrap());
         #[cfg(unix)]
         for (to, link) in [("../other", "out"), ("../other/new", "nowhere")] {
             std::os::unix::fs::symlink(to, work.join(link)).unwrap();

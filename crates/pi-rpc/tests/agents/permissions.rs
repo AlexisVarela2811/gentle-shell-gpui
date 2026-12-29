@@ -219,7 +219,7 @@ fn edits_allowed_in_one_stay_edits_in_the_others() {
     let mode = json!([{"type": "setMode", "mode": "acceptEdits", "destination": "session"}]);
     let claude = with_claude();
     // Where it really is.
-    let work = claude.work.canonicalize().unwrap();
+    let work = dunce::canonicalize(&claude.work).unwrap();
     let file = |name: &str| work.join(name);
     let edit = |name: &str| json!({"file_path": file(name), "old_string": "a", "new_string": "b"});
     claude.script(0, &asks_permission("Edit", edit("a.txt"), mode.clone()));
