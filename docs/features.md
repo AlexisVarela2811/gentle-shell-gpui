@@ -274,6 +274,8 @@ When your computer has `claude` or `agy` besides Gentle Shell, the **+** menus, 
 
 It uses your own program and your own sign-in. When either is missing, the tab says so, shows the command for the system that session runs on (macOS, Linux or Windows) and **Open a terminal** types it there for you to run.
 
+A project can bring its own Claude or Antigravity settings, which can run commands on your computer. In a folder that Gentle Shell doesn't have as trusted, the tab asks before using them: **Trust** or **Don't trust** in Claude, **Trust and open** or **Don't open** in Antigravity.
+
 They have Gentle Shell's own tools for working with you, and you see and answer them as in any other tab, also from the Command center and the phone:
 
 - **Surfaces and designs.** Diagrams, tables, forms, reviews and the rest of `gentle_ui`, and the Gentle Design canvas, which the agent opens. Agent UI (Configuration) counts here too.
@@ -286,6 +288,19 @@ These tools don't ask for permission: they only show you something, ask you or w
 Take your time with a review or a question: after two and a half minutes the agent is told to go on waiting. Your answer always reaches it, also when its turn ended meanwhile: it goes on with it, or hears it with your next message if you stopped the turn. The surfaces, designs and questions come from the Gentle Shell on your computer. If they can't start, the tab says why, the rest works, and your next messages try again, up to three times.
 
 What only Gentle Shell has isn't shown in those tabs: profiles, plan limits, review mode, fork, clone, export, `!` commands, `/gentle:*` and automatic titles. Not offered where agents run in WSL or a container: these agents run on the computer itself.
+
+<details>
+<summary><kbd>More</kbd> <strong>Known limits of Claude and Antigravity</strong></summary>
+
+<br>
+
+- **A folder you don't trust.** Claude works without the project's settings, `CLAUDE.local.md` and the `CLAUDE.md` of the folders above. Antigravity doesn't start, as it can't leave them out, and asks again next time. No screen changes the answer you gave for Claude yet.
+- **Antigravity** doesn't say what a turn cost, can't stop only one of its own subagents, and ends the turn without a word when you deny something. Its cards of read files can be empty. Super YOLO isn't offered in its tabs.
+- **A role keeps the permission mode it started with**, also when you lower the tab's. One that may run commands can write files with a command you approve, and Claude runs a few that only read, such as `cat`, without asking.
+- **Network folders** that can't lock files don't start roles that write.
+- **From the phone**, an answer given while the machine takes over 30 seconds to reply shows that it did not answer, but it may have arrived. `/resume` of another machine can list a conversation of another folder that it can't open.
+
+</details>
 
 ### Sessions (⌘⇧O) — Pick up any conversation
 
