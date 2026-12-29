@@ -303,7 +303,7 @@ impl DiagramView {
                 panel = panel.child(title(
                     Icon::new(IconName::SquareDashed)
                         .small()
-                        .text_color(ui::accent()),
+                        .text_color(ui::accent_icon()),
                     format!("{} {nodes}", ids.len()),
                 ));
                 panel = panel.child(text(

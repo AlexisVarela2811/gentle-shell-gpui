@@ -522,11 +522,23 @@ pub enum Spot<K> {
     Folded(Option<String>),
 }
 
+/// How much of a session's subagents shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Subagents {
+    /// Only how many they are.
+    Hidden,
+    /// A few, and a count of the rest.
+    Few,
+    All,
+}
+
 /// What the user unfolded in the map, and where it last showed each session.
 #[derive(Debug)]
 pub struct Folds<K> {
     expanded: HashSet<Option<String>>,
     every_subagent: HashSet<K>,
+    /// The sessions whose subagents the user folded away.
+    no_subagents: HashSet<K>,
     slots: HashMap<Option<String>, Slots<K>>,
     /// The sessions that wrote to each other.
     tied: HashSet<K>,
@@ -556,6 +568,7 @@ impl<K> Default for Folds<K> {
         Self {
             expanded: HashSet::new(),
             every_subagent: HashSet::new(),
+            no_subagents: HashSet::new(),
             slots: HashMap::new(),
             tied: HashSet::new(),
         }
@@ -570,10 +583,18 @@ impl<K: Clone + Eq + Hash> Folds<K> {
         }
     }
 
-    /// Show every subagent of `key`, or a count of the ones over a few.
+    /// What the line under the subagents of `key` does: show them when they are
+    /// hidden, else every one, or a count of the ones over a few.
     pub fn toggle_subagents(&mut self, key: &K) {
-        if !self.every_subagent.remove(key) {
+        if !self.no_subagents.remove(key) && !self.every_subagent.remove(key) {
             self.every_subagent.insert(key.clone());
+        }
+    }
+
+    /// Hide the subagents of `key`, or show them as they were.
+    pub fn hide_subagents(&mut self, key: &K) {
+        if !self.no_subagents.remove(key) {
+            self.no_subagents.insert(key.clone());
         }
     }
 
@@ -587,8 +608,14 @@ impl<K: Clone + Eq + Hash> Folds<K> {
         self.expanded.contains(machine)
     }
 
-    pub fn every_subagent(&self, key: &K) -> bool {
-        self.every_subagent.contains(key)
+    pub fn subagents(&self, key: &K) -> Subagents {
+        if self.no_subagents.contains(key) {
+            Subagents::Hidden
+        } else if self.every_subagent.contains(key) {
+            Subagents::All
+        } else {
+            Subagents::Few
+        }
     }
 
     /// The boxes of the map: this computer first, then the machines by name.
@@ -991,15 +1018,18 @@ pub fn next_row(places: &[Place], from: usize, down: bool) -> Option<usize> {
         .map(|(ix, _)| ix)
 }
 
-/// Which of a session's subagents show, by which ones `matter` first (they
-/// work, ask or failed): all of them when they are few or the user wants
-/// `every` one, else a few, in their own order.
-pub fn subagents_shown(matter: &[bool], every: bool) -> Vec<usize> {
-    let mut shown: Vec<usize> = (0..matter.len()).collect();
-    if !every {
-        shown.sort_by_key(|&ix| !matter[ix]);
-        shown.truncate(SUBAGENTS_SHOWN);
-        shown.sort_unstable();
+/// Which of a session's subagents show, launched as they come, the last one
+/// first. When only a few do, the ones that `matter` stay before the others.
+pub fn subagents_shown(matter: &[bool], showing: Subagents) -> Vec<usize> {
+    let mut shown: Vec<usize> = (0..matter.len()).rev().collect();
+    match showing {
+        Subagents::Hidden => shown.clear(),
+        Subagents::Few => {
+            shown.sort_by_key(|&ix| !matter[ix]);
+            shown.truncate(SUBAGENTS_SHOWN);
+            shown.sort_unstable_by(|one, other| other.cmp(one));
+        }
+        Subagents::All => {}
     }
     shown
 }
@@ -1014,17 +1044,21 @@ pub fn subagents_listed(active: &[bool]) -> Vec<usize> {
 
 /// How many lines `count` subagents take, the one that shows the rest or
 /// hides them again included.
-pub fn subagent_lines(count: usize, every: bool) -> usize {
-    match count {
-        ..=SUBAGENTS_SHOWN => count,
-        _ if every => count + 1,
-        _ => SUBAGENTS_SHOWN + 1,
+pub fn subagent_lines(count: usize, showing: Subagents) -> usize {
+    match showing {
+        Subagents::Hidden => count.min(1),
+        _ if count <= SUBAGENTS_SHOWN => count,
+        Subagents::All => count + 1,
+        Subagents::Few => SUBAGENTS_SHOWN + 1,
     }
 }
 
 /// Whether the last of those lines shows the rest or hides them again.
-pub fn subagents_fold(count: usize) -> bool {
-    count > SUBAGENTS_SHOWN
+pub fn subagents_fold(count: usize, showing: Subagents) -> bool {
+    match showing {
+        Subagents::Hidden => count > 0,
+        _ => count > SUBAGENTS_SHOWN,
+    }
 }
 
 /// What a session's subagents are called: the agent they run, and a number
@@ -3036,24 +3070,38 @@ mod tests {
 
     #[test]
     fn many_subagents_shrink_to_the_ones_that_matter_and_a_count() {
-        assert_eq!(subagents_shown(&[false; 3], false), [0, 1, 2]);
-        assert_eq!((subagent_lines(3, false), subagents_fold(3)), (3, false));
-        assert_eq!((subagent_lines(4, false), subagents_fold(4)), (4, true));
-        // In their own order, the ones that matter first to stay.
-        let running = [false, false, false, true, false, true];
-        assert_eq!(subagents_shown(&running, false), [0, 3, 5], "of six");
-        assert_eq!(subagents_shown(&[true; 9], false), [0, 1, 2]);
-        assert_eq!(subagent_lines(6, false), 4, "three and the count");
-        assert_eq!(subagents_shown(&running, true), [0, 1, 2, 3, 4, 5]);
-        assert_eq!(subagent_lines(6, true), 7, "and the way back");
-        assert_eq!(subagent_lines(0, false), 0);
+        use Subagents::{All, Few, Hidden};
+        // The last launched first.
+        assert_eq!(subagents_shown(&[false; 3], Few), [2, 1, 0]);
+        assert_eq!(subagents_shown(&[false; 9], Few), [8, 7, 6]);
+        assert_eq!((subagent_lines(3, Few), subagents_fold(3, Few)), (3, false));
+        assert_eq!((subagent_lines(4, Few), subagents_fold(4, Few)), (4, true));
+        // An old one that matters stays, in its place.
+        let running = [true, false, false, true, false, false];
+        assert_eq!(subagents_shown(&running, Few), [5, 3, 0], "of six");
+        assert_eq!(subagents_shown(&[true; 9], Few), [8, 7, 6]);
+        assert_eq!(subagent_lines(6, Few), 4, "three and the count");
+        assert_eq!(subagents_shown(&running, All), [5, 4, 3, 2, 1, 0]);
+        assert_eq!(subagent_lines(6, All), 7, "and the way back");
+        assert_eq!(subagent_lines(0, Few), 0);
+        // Hidden, however few, one line counts them.
+        assert!(subagents_shown(&running, Hidden).is_empty());
+        for (count, line) in [(0, (0, false)), (1, (1, true)), (6, (1, true))] {
+            let hidden = (subagent_lines(count, Hidden), subagents_fold(count, Hidden));
+            assert_eq!(hidden, line, "{count}");
+        }
 
         let mut folds = Folds::default();
-        assert!(!folds.every_subagent(&1));
+        assert_eq!(folds.subagents(&1), Few);
         folds.toggle_subagents(&1);
-        assert!(folds.every_subagent(&1) && !folds.every_subagent(&2));
+        assert_eq!((folds.subagents(&1), folds.subagents(&2)), (All, Few));
+        // Shown again, they are as they were.
+        folds.hide_subagents(&1);
+        assert_eq!((folds.subagents(&1), folds.subagents(&2)), (Hidden, Few));
         folds.toggle_subagents(&1);
-        assert!(!folds.every_subagent(&1));
+        assert_eq!(folds.subagents(&1), All);
+        folds.toggle_subagents(&1);
+        assert_eq!(folds.subagents(&1), Few);
     }
 
     #[test]
@@ -3995,8 +4043,8 @@ mod tests {
         for width in [300., 500., 900.] {
             let boxes = Folds::default().boxes(&sessions, "", None, &[]);
             let carries = |entry: &SessionEntry<u32>| Carries {
-                lines: subagent_lines(entry.subagents, false),
-                folds: subagents_fold(entry.subagents),
+                lines: subagent_lines(entry.subagents, Subagents::Few),
+                folds: subagents_fold(entry.subagents, Subagents::Few),
                 ..Default::default()
             };
             let map = lay_out(&boxes, width, carries);
@@ -4009,8 +4057,8 @@ mod tests {
             let solid: Vec<Place> = cards
                 .iter()
                 .flat_map(|(card, entry, _)| {
-                    let lines = subagent_lines(entry.subagents, false);
-                    let last = subagents_fold(entry.subagents).then(|| lines - 1);
+                    let lines = subagent_lines(entry.subagents, Subagents::Few);
+                    let last = subagents_fold(entry.subagents, Subagents::Few).then(|| lines - 1);
                     let hung =
                         (0..lines).map(move |line| subagent_place(*card, line, last == Some(line)));
                     std::iter::once(*card).chain(hung)
@@ -4031,8 +4079,8 @@ mod tests {
                     clear(&way) && edge(*way.last().unwrap(), from),
                     "{width} {way:?}"
                 );
-                for line in 0..subagent_lines(one.subagents, false) {
-                    let folds = subagents_fold(one.subagents) && line == 3;
+                for line in 0..subagent_lines(one.subagents, Subagents::Few) {
+                    let folds = subagents_fold(one.subagents, Subagents::Few) && line == 3;
                     let way = way_to_subagent(*from, line, folds);
                     let agent = subagent_place(*from, line, folds);
                     assert!(

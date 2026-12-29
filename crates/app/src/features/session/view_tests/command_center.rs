@@ -735,6 +735,8 @@ fn the_resources_follow_the_conversation(cx: &mut TestAppContext) {
         cx,
         &[
             end("w", "write", false),
+            start("s", "edit", json!({"path": "./src/a.rs"})),
+            end("s", "edit", false),
             start("e", "edit", json!({"path": "src/b.rs"})),
             end("e", "edit", true),
             message("message_start", json!([])),
@@ -744,7 +746,7 @@ fn the_resources_follow_the_conversation(cx: &mut TestAppContext) {
             ),
         ],
     );
-    assert_eq!(at(cx), ["https://two.dev", "https://one.dev", "src/a.rs"]);
+    assert_eq!(at(cx), ["https://two.dev", "https://one.dev", "./src/a.rs"]);
     view.update(cx, |view, cx| {
         view.reset_conversation();
         view.sync_view(cx);

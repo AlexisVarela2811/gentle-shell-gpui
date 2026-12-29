@@ -484,7 +484,7 @@ impl Render for MemoryView {
                         d.child(self.project_picker(cx))
                     })
                     .when(self.loading, |d| {
-                        d.child(Spinner::new().small().color(ui::accent()))
+                        d.child(Spinner::new().small().color(ui::accent_icon()))
                     })
                     .child(
                         ActionButton::new("memory-close")

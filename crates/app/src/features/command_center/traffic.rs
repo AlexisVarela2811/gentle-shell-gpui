@@ -374,8 +374,8 @@ impl CommandCenter {
     pub(super) fn line_of(&self, key: &SessionKey, id: &str, cx: &App) -> Option<usize> {
         let row = self.map.row(&Spot::Session(key.clone()))?;
         let last = row.stops.clone().last()?;
-        let every = self.map.folds.every_subagent(key);
-        let mut agents = self.subagents_on(key, every, cx).into_iter();
+        let showing = self.showing(&self.map.folds, key, cx);
+        let mut agents = self.subagents_on(key, showing, cx).into_iter();
         let line = agents.position(|agent| agent.id == id);
         line.or(row.folds.then_some(last))
     }

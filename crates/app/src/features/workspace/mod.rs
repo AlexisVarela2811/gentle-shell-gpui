@@ -624,7 +624,7 @@ impl Render for DragChip {
             .child(
                 Icon::new(IconName::GripHorizontal)
                     .xsmall()
-                    .text_color(ui::petal()),
+                    .text_color(ui::accent_icon()),
             )
             .child(self.0.clone())
     }

@@ -41,13 +41,13 @@ pub(super) fn tone(color: Option<Tint>, fallback: Hsla) -> Hsla {
 
 /// A card's fill: the surface washed with its tone.
 pub(super) fn fill(tone: Hsla) -> Hsla {
-    ui::surface().blend(tone.opacity(0.14))
+    ui::surface().blend(tone.opacity(ui::CARD_WASH))
 }
 
 /// A card's fill under the pointer: the hover surface washed like [`fill`],
 /// so the card lifts a step and keeps its tint.
 pub(super) fn hover_fill(tone: Hsla) -> Hsla {
-    ui::surface_hover().blend(tone.opacity(0.14))
+    ui::surface_hover().blend(tone.opacity(ui::CARD_WASH))
 }
 
 /// A card's hairline in its tone.

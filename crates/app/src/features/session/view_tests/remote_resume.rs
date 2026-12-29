@@ -833,9 +833,11 @@ fn five_answers() -> impl Fn(&Value) -> Vec<Value> {
             } else {
                 &mut replies[0]["record"]["data"]
             };
-            let text = format!("answer {}", page["historyPage"]["start"]);
+            let start = &page["historyPage"]["start"];
+            let text = format!("answer {start}");
             page["messages"] = json!([{"role": "assistant",
-                "content": [{"type": "text", "text": text}]}]);
+                "content": [{"type": "text", "text": format!("https://{start}.dev")},
+                    {"type": "text", "text": text}]}]);
         }
         replies
     }
@@ -853,6 +855,9 @@ fn paged_history_keeps_the_last_thing_said(cx: &mut TestAppContext) {
     for up in [true, true, true, true, false, false] {
         view.read_with(cx, |v, _| {
             assert_eq!(v.last_said(), Some("answer 4"));
+            let points = v.points();
+            let last = points.first().map(|one| one.at.as_str());
+            assert_eq!(last, Some("https://4.dev"));
             detached += usize::from(v.history.is_detached());
         });
         view.update(cx, |v, cx| v.history_scroll(up, !up, cx));
