@@ -8987,6 +8987,34 @@ fn raw(port: u16, request: &str) -> String {
     String::from_utf8_lossy(&answer).into_owned()
 }
 
+/// The head of a JSON `POST` to phone access on loopback `port`, taken by
+/// it and waiting for its body. It takes connections in order, so one made
+/// later being answered says this one was taken.
+fn held_post((port, prefix): (u16, &str), target: &str, body: &Value) -> std::net::TcpStream {
+    use std::io::Write as _;
+    let mut held = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    held.set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    write!(
+        held,
+        "POST /{prefix}{target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.to_string().len()
+    )
+    .unwrap();
+    assert_eq!(http((port, prefix), "GET", "/", None, None).0, 200);
+    held
+}
+
+/// The answer to a [`held_post`] once its `body` arrives.
+fn send_held(mut held: std::net::TcpStream, body: &Value) -> String {
+    use std::io::{Read as _, Write as _};
+    held.write_all(body.to_string().as_bytes()).unwrap();
+    let mut answer = String::new();
+    held.read_to_string(&mut answer).unwrap();
+    answer
+}
+
 /// A Server-Sent Events stream of phone access.
 struct Events(std::io::BufReader<std::net::TcpStream>);
 
@@ -11667,6 +11695,1059 @@ fn phone_url_says_how_the_phone_reaches_this_machine_or_why_not() {
     assert!(!status().contains("phone access"));
 }
 
+/// Phone access behind the owner's own proxy: the options set it (kept
+/// across a restart, shown in `hosting`), only the owner named by the
+/// proxy's header gets in, a `web` message changes it while serving, with a
+/// new prefix once it lets another owner in, and `phone-url` says where the
+/// proxy forwards to.
+#[test]
+fn phone_access_behind_the_owners_proxy_is_set_kept_changed_and_told_by_phone_url() {
+    use pi_rpc::remote::proxy::WebProxy;
+    let scratch = Scratch::new("webproxy");
+    let port = free_port();
+    let start = |extra: &[String]| {
+        let started = scratch.command("start").args(extra).output().unwrap();
+        assert!(started.status.success(), "{started:?}");
+    };
+    // An invalid combination fails before anything starts.
+    let wrong = scratch
+        .command("start")
+        .arg("--web-bind=0.0.0.0")
+        .output()
+        .unwrap();
+    assert!(!wrong.status.success(), "{wrong:?}");
+    assert!(
+        String::from_utf8_lossy(&wrong.stderr).contains("the bind address can't be a wildcard"),
+        "{wrong:?}"
+    );
+
+    start(&[
+        format!("--web={port}"),
+        "--web-bind=127.0.0.1".into(),
+        "--web-identity-header=X-Auth-Email".into(),
+        "--web-owner=me@example.com".into(),
+        "--web-host=Phone.Example.com".into(),
+    ]);
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    let proxy = WebProxy {
+        bind: Some("127.0.0.1".parse().unwrap()),
+        identity_header: Some("X-Auth-Email".into()),
+        owner: Some("me@example.com".into()),
+        host: Some("phone.example.com".into()),
+        ..WebProxy::default()
+    };
+    assert_eq!(
+        (web.on, web.error.clone(), web.proxy.clone()),
+        (true, None, proxy.clone())
+    );
+    let prefix = web.prefix;
+    let ask = |host: &str, header: &str| {
+        raw(
+            port,
+            &format!("GET /{prefix}/ HTTP/1.1\r\nHost: {host}\r\n{header}\r\n"),
+        )
+    };
+    let status = |answer: String| answer.lines().next().unwrap_or_default().to_string();
+    assert!(status(ask("phone.example.com", "X-Auth-Email: ME@example.com\r\n")).contains(" 200"),);
+    assert!(
+        status(ask(
+            "phone.example.com",
+            "X-Auth-Email: you@example.com\r\n"
+        ))
+        .contains(" 403")
+    );
+    // Tailscale's header is ignored, and without the proxy's, nobody gets in.
+    assert!(
+        status(ask(
+            "phone.example.com",
+            "Tailscale-User-Login: me@example.com\r\n"
+        ))
+        .contains(" 403")
+    );
+    assert!(status(ask("phone.example.com", "")).contains(" 403"));
+
+    // phone-url: where the proxy forwards to, and the public address.
+    let url = scratch.command("phone-url").output().unwrap();
+    assert!(url.status.success(), "{url:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&url.stdout),
+        format!(
+            "Forward https://phone.example.com/{prefix}/ on your reverse proxy to \
+             http://127.0.0.1:{port}/{prefix}/\n\
+             Then open https://phone.example.com/{prefix}/ on your phone, signed in through \
+             your proxy as the owner.\n"
+        )
+    );
+
+    // Another header and owner while serving: it serves again, under another
+    // prefix, and nothing under the old one.
+    let other = WebProxy {
+        identity_header: Some("X-Other".into()),
+        owner: Some("you@example.com".into()),
+        ..proxy.clone()
+    };
+    client.send(&relay::web_proxy(&other)).unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.prefix.len(), web.proxy.clone()), (64, other.clone()));
+    assert_ne!(web.prefix, prefix);
+    assert!(status(ask("phone.example.com", "X-Auth-Email: me@example.com\r\n")).contains(" 404"));
+    assert!(status(ask("phone.example.com", "X-Other: you@example.com\r\n")).contains(" 404"));
+    let prefix = web.prefix;
+    let ask = |host: &str, header: &str| {
+        raw(
+            port,
+            &format!("GET /{prefix}/ HTTP/1.1\r\nHost: {host}\r\n{header}\r\n"),
+        )
+    };
+    assert!(status(ask("phone.example.com", "X-Auth-Email: me@example.com\r\n")).contains(" 403"));
+    assert!(status(ask("phone.example.com", "X-Other: you@example.com\r\n")).contains(" 200"));
+    // An invalid one is refused and changes nothing.
+    client
+        .send(&json!({"type": "web", "proxy": {"owner": "x@example.com"}}))
+        .unwrap();
+    let refused = plain::first_message(&client, Duration::from_secs(10)).unwrap();
+    assert_eq!(refused["type"], "error", "{refused}");
+    client.send(&relay::web(None)).unwrap();
+    assert_eq!(web_of(&client).proxy, other);
+
+    // Kept owner-only across a restart, with no option given.
+    use std::os::unix::fs::PermissionsExt as _;
+    let file = scratch.0.join("state/web.json");
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(saved["owner"], "you@example.com");
+    assert!(scratch.command("stop").output().unwrap().status.success());
+    drop(client);
+    start(&[]);
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    // It serves once the server has started it.
+    let mut web = web_of(&client);
+    for _ in 0..100 {
+        if !web.prefix.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        client.send(&relay::web(None)).unwrap();
+        web = web_of(&client);
+    }
+    assert_eq!(
+        (web.prefix.as_str(), web.proxy.clone()),
+        (prefix.as_str(), other)
+    );
+
+    // Back to the default: loopback, Tailscale's header.
+    client
+        .send(&relay::web_proxy(&WebProxy::default()))
+        .unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.prefix.len(), web.proxy), (64, WebProxy::default()));
+    assert_ne!(web.prefix, prefix);
+    let tailscale = "Tailscale-User-Login: me@example.com\r\n";
+    assert!(status(ask(&format!("127.0.0.1:{port}"), tailscale)).contains(" 404"));
+    let prefix = web.prefix;
+    let ask = |host: &str, header: &str| {
+        raw(
+            port,
+            &format!("GET /{prefix}/ HTTP/1.1\r\nHost: {host}\r\n{header}\r\n"),
+        )
+    };
+    assert!(
+        status(ask(
+            &format!("127.0.0.1:{port}"),
+            "Tailscale-User-Login: me@example.com\r\n"
+        ))
+        .contains(" 403")
+    );
+
+    // A public host with no identity header: phone-url claims no sign-in
+    // through the proxy, and says who it answers to.
+    let bare = WebProxy {
+        host: Some("phone.example.com".into()),
+        ..WebProxy::default()
+    };
+    client.send(&relay::web_proxy(&bare)).unwrap();
+    assert_eq!(web_of(&client).proxy, bare);
+    let url = scratch.command("phone-url").output().unwrap();
+    assert!(url.status.success(), "{url:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&url.stdout),
+        format!(
+            "Forward https://phone.example.com/{prefix}/ on your reverse proxy to \
+             http://127.0.0.1:{port}/{prefix}/\n\
+             Then open https://phone.example.com/{prefix}/ on your phone. With no identity \
+             header it answers to this machine's owner in Tailscale, or, with --web-local, to \
+             anyone your proxy forwards from this machine: then only the secret prefix and \
+             your network protect it.\n"
+        )
+    );
+}
+
+/// `start` passes the phone access options it is given to the server it
+/// starts, which keeps them in `web.json` once it owns the state: started
+/// again as the service would (no proxy option), the server keeps a change
+/// made since through the `web` message.
+#[test]
+fn start_keeps_the_proxy_options_in_web_json_so_a_restart_keeps_later_changes() {
+    use pi_rpc::remote::proxy::WebProxy;
+    let scratch = Scratch::new("webkeep");
+    let port = free_port();
+    let start = |extra: &[String]| {
+        let started = scratch.command("start").args(extra).output().unwrap();
+        assert!(started.status.success(), "{started:?}");
+    };
+    start(&[
+        format!("--web={port}"),
+        "--web-identity-header=X-Auth-Email".into(),
+        "--web-owner=me@example.com".into(),
+        "--web-host=phone.example.com".into(),
+    ]);
+    let given = WebProxy {
+        identity_header: Some("X-Auth-Email".into()),
+        owner: Some("me@example.com".into()),
+        host: Some("phone.example.com".into()),
+        ..WebProxy::default()
+    };
+    let file = scratch.0.join("state/web.json");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        json!({"enabled": true, "port": port, "bind": null, "trustedProxies": [],
+            "identityHeader": "X-Auth-Email", "owner": "me@example.com",
+            "host": "phone.example.com"})
+    );
+    // The server's own command line: `run`, with the options given.
+    let client = scratch.client();
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    client
+        .send(&exec(
+            "args",
+            &project,
+            &["sh", "-c", "ps -o args= -p $PPID"],
+            json!({}),
+        ))
+        .unwrap();
+    let answer = exec_answer(&client);
+    let args = answer["stdout"].as_str().unwrap_or_default().trim();
+    assert!(
+        args.ends_with(&format!(
+            " run --web={port} --web-identity-header=X-Auth-Email \
+             --web-owner=me@example.com --web-host=phone.example.com"
+        )),
+        "{answer}"
+    );
+
+    // Changed from this machine, then started again as the service would.
+    let other = WebProxy {
+        owner: Some("you@example.com".into()),
+        ..given
+    };
+    client.send(&relay::web_proxy(&other)).unwrap();
+    assert_eq!(web_of(&client).proxy, other);
+    assert!(scratch.command("stop").output().unwrap().status.success());
+    drop(client);
+    start(&[format!("--web={port}")]);
+    let client = scratch.client();
+    client.send(&relay::web(None)).unwrap();
+    assert_eq!(web_of(&client).proxy, other);
+}
+
+/// Saved proxy settings that can't be used are not swapped for the default
+/// ones: phone access doesn't serve, even with `--web-local`, and says why
+/// until valid ones are saved.
+#[test]
+fn invalid_saved_proxy_settings_keep_phone_access_from_serving_until_saved_again() {
+    use pi_rpc::remote::proxy::WebProxy;
+    let scratch = Scratch::new("webinvalid");
+    let port = free_port();
+    let file = scratch.0.join("state/web.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    // An identity header without its owner.
+    let saved = json!({"enabled": true, "port": port, "identityHeader": "X-Auth-Email"});
+    std::fs::write(&file, saved.to_string()).unwrap();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!(
+        (web.on, web.prefix.as_str(), web.error.as_deref()),
+        (
+            true,
+            "",
+            Some(
+                "the saved proxy settings are invalid: an identity header and an \
+                 owner go together; save them again or remove web.json"
+            )
+        )
+    );
+    // Nothing answers a request without a login from this machine.
+    let get = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    let answer = std::net::TcpStream::connect(("127.0.0.1", port))
+        .map(|_| raw(port, &get))
+        .unwrap_or_default();
+    assert!(!answer.starts_with("HTTP/1.1 200"), "{answer}");
+    // The saved settings stay as they were.
+    let kept: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(kept, saved);
+
+    // Saved again, valid: it serves.
+    client
+        .send(&relay::web_proxy(&WebProxy::default()))
+        .unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.error.as_deref(), web.prefix.len()), (None, 64));
+    assert_eq!(http((port, &web.prefix), "GET", "/", None, None).0, 200);
+    let kept: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(kept, json!({"enabled": true, "port": port}));
+}
+
+/// A phone access change that can't be saved, while it serves, changes
+/// nothing: it serves on as it was, local clients hear why, and asked for
+/// what it serves, it says it serves again.
+#[test]
+fn a_web_change_that_cant_be_saved_leaves_phone_access_serving_as_it_was() {
+    use pi_rpc::remote::proxy::WebProxy;
+    let scratch = Scratch::new("webunsaved");
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let serving = web_of(&client);
+    assert_eq!((serving.error.as_deref(), serving.prefix.len()), (None, 64));
+    // A folder where the file goes: writing it fails.
+    let file = scratch.0.join("state/web.json");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let other = WebProxy {
+        host: Some("phone.example.com".into()),
+        ..WebProxy::default()
+    };
+    client.send(&relay::web_proxy(&other)).unwrap();
+    let refused = web_of(&client);
+    let error = refused.error.clone().unwrap_or_default();
+    assert!(
+        error.starts_with("could not save the phone access settings: "),
+        "{error}"
+    );
+    assert_eq!(
+        relay::WebStatus {
+            error: None,
+            ..refused
+        },
+        serving
+    );
+    assert_eq!(http((port, &serving.prefix), "GET", "/", None, None).0, 200);
+    client.send(&relay::web(Some(true))).unwrap();
+    assert_eq!(web_of(&client), serving);
+}
+
+/// `run` with proxy options it can't save in `web.json` doesn't serve phone
+/// access with them: it says why (stderr and `hosting`), leaves `web.json`
+/// as it was, and the same settings sent again once it can save them are
+/// saved and served.
+#[test]
+fn a_run_whose_proxy_options_cant_be_saved_serves_no_phone_access_until_saved() {
+    use pi_rpc::remote::proxy::WebProxy;
+    use std::io::BufRead as _;
+    let scratch = Scratch::new("webrunsave");
+    let port = free_port();
+    // A folder where the file goes: writing it fails.
+    let file = scratch.0.join("state/web.json");
+    std::fs::create_dir_all(&file).unwrap();
+    let mut server = scratch
+        .command("run")
+        .arg(format!("--web={port}"))
+        .arg("--web-identity-header=X-Auth-Email")
+        .arg("--web-owner=me@example.com")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (said, lines) = std::sync::mpsc::channel();
+    let stderr = std::io::BufReader::new(server.stderr.take().unwrap());
+    // Read to its end: a full pipe would stop the server.
+    std::thread::spawn(move || {
+        for line in stderr.lines().map_while(Result::ok) {
+            let _ = said.send(line);
+        }
+    });
+    let mut before = Vec::new();
+    loop {
+        let line = lines.recv_timeout(Duration::from_secs(20)).unwrap();
+        if line.contains(" listening at ") {
+            break;
+        }
+        before.push(line);
+    }
+    assert!(
+        before
+            .iter()
+            .any(|line| line.starts_with("could not save the phone access settings: ")),
+        "{before:?}"
+    );
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    let error = web.error.clone().unwrap_or_default();
+    assert!(
+        error.starts_with("could not save the phone access settings: "),
+        "{error}"
+    );
+    assert_eq!((web.on, web.port, web.prefix.as_str()), (true, port, ""));
+    let get =
+        format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Auth-Email: me@example.com\r\n\r\n");
+    let answer = std::net::TcpStream::connect(("127.0.0.1", port))
+        .map(|_| raw(port, &get))
+        .unwrap_or_default();
+    assert!(!answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(file.is_dir());
+
+    // The same settings again, once the file can be written.
+    std::fs::remove_dir(&file).unwrap();
+    let proxy = WebProxy {
+        identity_header: Some("X-Auth-Email".into()),
+        owner: Some("me@example.com".into()),
+        ..WebProxy::default()
+    };
+    client.send(&relay::web_proxy(&proxy)).unwrap();
+    let web = web_of(&client);
+    assert_eq!(
+        (web.error.as_deref(), web.prefix.len(), web.proxy),
+        (None, 64, proxy)
+    );
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        (&saved["enabled"], &saved["port"], &saved["owner"]),
+        (&json!(true), &json!(port), &json!("me@example.com"))
+    );
+    let get = format!(
+        "GET /{}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Auth-Email: me@example.com\r\n\r\n",
+        web.prefix
+    );
+    assert!(raw(port, &get).starts_with("HTTP/1.1 200"));
+    drop(client);
+    assert!(scratch.command("stop").output().unwrap().status.success());
+    server.wait().unwrap();
+}
+
+/// `run --web` (no proxy option) whose switch can't be saved in `web.json`
+/// doesn't switch phone access on with it: the switch stays as saved, and it
+/// says why.
+#[test]
+fn a_run_whose_web_switch_cant_be_saved_keeps_the_saved_switch() {
+    let scratch = Scratch::new("webswitchsave");
+    let port = free_port();
+    // A folder where the file goes: it can't be read or written.
+    let file = scratch.0.join("state/web.json");
+    std::fs::create_dir_all(&file).unwrap();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    let error = web.error.clone().unwrap_or_default();
+    assert!(
+        error.starts_with("the saved proxy settings are invalid: "),
+        "{error}"
+    );
+    assert_eq!((web.on, web.prefix.as_str()), (false, ""));
+    let get = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    let answer = std::net::TcpStream::connect(("127.0.0.1", port))
+        .map(|_| raw(port, &get))
+        .unwrap_or_default();
+    assert!(!answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(file.is_dir());
+    drop(client);
+    assert!(scratch.command("stop").output().unwrap().status.success());
+}
+
+/// `start` while a server answers leaves it as it is: phone access options
+/// given to it are not applied, and it says so.
+#[test]
+fn start_with_phone_access_options_while_a_server_answers_says_they_were_not_applied() {
+    let scratch = Scratch::new("webanswers");
+    let first = scratch.command("start").output().unwrap();
+    assert!(first.status.success(), "{first:?}");
+    let again = |args: &[&str]| {
+        let again = scratch.command("start").args(args).output().unwrap();
+        assert!(again.status.success(), "{again:?}");
+        assert!(
+            String::from_utf8_lossy(&again.stdout).starts_with("already running; endpoint "),
+            "{again:?}"
+        );
+        String::from_utf8_lossy(&again.stderr).into_owned()
+    };
+    assert_eq!(again(&[]), "");
+    // `--web-local` alone (the Windows run line at every sign-in) changes no
+    // phone access setting: nothing to say.
+    assert_eq!(again(&["--web-local"]), "");
+    let told = "a server is already running here; its phone access settings were not \
+                changed: change them in Desktop, or stop it and start again\n";
+    assert_eq!(again(&["--web=8080"]), told);
+    assert_eq!(
+        again(&[
+            "--web-identity-header=X-Auth-Email",
+            "--web-owner=me@example.com"
+        ]),
+        told
+    );
+    assert!(!scratch.0.join("state/web.json").exists());
+}
+
+/// `install` whose phone access settings can't be saved fails before it
+/// stops the server running here or sets anything up: it keeps running and
+/// `web.json` stays as it was.
+#[test]
+fn install_that_cannot_save_its_phone_access_settings_leaves_the_running_server() {
+    let scratch = Scratch::new("webinstall");
+    let first = scratch.command("start").output().unwrap();
+    assert!(first.status.success(), "{first:?}");
+    let file = scratch.0.join("state/web.json");
+    let invalid = r#"{"enabled":false,"port":8080,"owner":"me@example.com"}"#;
+    std::fs::write(&file, invalid).unwrap();
+    let install = scratch.command("install").arg("--web").output().unwrap();
+    assert!(!install.status.success(), "{install:?}");
+    let told = String::from_utf8_lossy(&install.stderr).into_owned();
+    assert!(
+        told.contains("the saved proxy settings are invalid: "),
+        "{install:?}"
+    );
+    assert!(
+        !told.contains("phone access: the saved proxy settings"),
+        "the reason is not prefixed again: {install:?}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&install.stdout).contains("stopped"),
+        "{install:?}"
+    );
+    let status = scratch.command("status").output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&status.stdout).starts_with("running; "),
+        "{status:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), invalid);
+}
+
+/// An owner change revokes Web Push end to end: the phone enrolled for the
+/// old owner is dropped from the sender that serves with the new settings,
+/// so it hears no more of the new owner's sessions, and the file keeping
+/// the subscriptions is empty for the next start.
+#[test]
+fn an_owner_change_drops_the_push_subscriptions_of_the_old_owner() {
+    use pi_rpc::remote::proxy::WebProxy;
+    let scratch = Scratch::new("webowner");
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let web = web_of(&client);
+    assert_eq!(
+        web.prefix.len(),
+        64,
+        "serving: {}",
+        web.error.as_deref().unwrap_or_default()
+    );
+    // A phone enrolls for the old owner (the default proxy: no identity
+    // header yet).
+    let (status, push) = http((port, &web.prefix), "GET", "/api/push", None, None);
+    assert_eq!(status, 200, "{push}");
+    let subscription = json!({"endpoint": "https://push.invalid/send/1", "keys": {
+        "p256dh": push["key"].as_str().unwrap(),
+        "auth": "BTBZMqHH6r4Tts7J_aSIgg"}});
+    let body = json!({"subscribe": subscription});
+    assert_eq!(
+        http((port, &web.prefix), "POST", "/api/push", None, Some(&body)).1,
+        json!({"ok": true})
+    );
+    let kept = http(
+        (port, &web.prefix),
+        "GET",
+        "/api/push?endpoint=https%3A%2F%2Fpush.invalid%2Fsend%2F1",
+        None,
+        None,
+    )
+    .1;
+    assert_eq!(kept["subscribed"], true);
+    // The saved settings name another owner: it serves again with them.
+    let proxy = WebProxy {
+        identity_header: Some("X-Auth-Email".into()),
+        owner: Some("new@example.com".into()),
+        ..Default::default()
+    };
+    client.send(&relay::web_proxy(&proxy)).unwrap();
+    let web = web_of(&client);
+    assert_eq!(web.proxy.owner.as_deref(), Some("new@example.com"));
+    assert_eq!(web.prefix.len(), 64, "still serving");
+    // The old owner's phone is dropped from the sender that serves now:
+    // it is no longer subscribed, asked with the new owner's header.
+    let answer = raw(
+        port,
+        &format!(
+            "GET /{prefix}/api/push?endpoint=https%3A%2F%2Fpush.invalid%2Fsend%2F1 \
+             HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             X-Auth-Email: new@example.com\r\nConnection: close\r\n\r\n",
+            prefix = web.prefix
+        ),
+    );
+    let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+    let kept: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(
+        kept["subscribed"], false,
+        "the old owner's phone is dropped: {answer}"
+    );
+    // And the file keeping them is empty, so a restart loads none.
+    assert_eq!(
+        std::fs::read_to_string(scratch.0.join("state/web-push.json")).unwrap(),
+        "[]"
+    );
+    drop(client);
+    assert!(scratch.command("stop").output().unwrap().status.success());
+}
+
+/// How phone access stands once it serves: a server just started may still
+/// be starting it.
+fn serving(client: &Connection) -> relay::WebStatus {
+    for _ in 0..100 {
+        client.send(&relay::web(None)).unwrap();
+        let web = web_of(client);
+        if !web.prefix.is_empty() {
+            return web;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("phone access doesn't serve")
+}
+
+/// The secret path belongs to who is let in: with the settings and files of
+/// a server from before it was kept with them it stays, as it does with any
+/// other change; another identity gets another one, however `web.json` came
+/// to name it, and nothing answers under the old one.
+#[test]
+fn the_secret_path_changes_with_who_is_let_in_and_with_nothing_else() {
+    use pi_rpc::remote::proxy::WebProxy;
+    let scratch = Scratch::new("webidentity");
+    let port = free_port();
+    let state = scratch.0.join("state");
+    let file = state.join("web.json");
+    std::fs::create_dir_all(&state).unwrap();
+    let old = "ab".repeat(32);
+    std::fs::write(state.join("web-prefix"), &old).unwrap();
+    std::fs::write(&file, json!({"enabled": true, "port": port}).to_string()).unwrap();
+    let start = || {
+        let started = scratch.command("start").arg("--web-local").output();
+        let started = started.unwrap();
+        assert!(started.status.success(), "{started:?}");
+        scratch.client()
+    };
+    let stop = |client: Connection| {
+        drop(client);
+        assert!(scratch.command("stop").output().unwrap().status.success());
+    };
+    let get = |prefix: &str, header: &str| {
+        let answer = raw(
+            port,
+            &format!("GET /{prefix}/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{header}\r\n"),
+        );
+        answer.split(' ').nth(1).unwrap_or_default().to_string()
+    };
+
+    // An upgrade keeps it, and so do the public host and the switch.
+    let client = start();
+    client.send(&relay::make_host(&[])).unwrap();
+    assert_eq!(web_of(&client).prefix, old);
+    let named = WebProxy {
+        host: Some("phone.example.com".into()),
+        ..WebProxy::default()
+    };
+    client.send(&relay::web_proxy(&named)).unwrap();
+    assert_eq!(web_of(&client).prefix, old);
+    client.send(&relay::web(Some(false))).unwrap();
+    assert_eq!(web_of(&client).prefix, "");
+    client.send(&relay::web(Some(true))).unwrap();
+    assert_eq!(web_of(&client).prefix, old);
+    stop(client);
+
+    // `web.json` edited by hand to let a proxy's user in.
+    let behind = json!({"enabled": true, "port": port,
+        "identityHeader": "X-Auth-Email", "owner": "me@example.com"});
+    std::fs::write(&file, behind.to_string()).unwrap();
+    let client = start();
+    let proxied = serving(&client).prefix;
+    assert_ne!(proxied, old);
+    let me = "X-Auth-Email: me@example.com\r\n";
+    assert_eq!(
+        (get(&old, me), get(&proxied, me)),
+        ("404".into(), "200".into())
+    );
+    // The same owner, written otherwise, on another trusted proxy.
+    let same = WebProxy {
+        identity_header: Some("x-auth-email".into()),
+        owner: Some("Me@example.com".into()),
+        trusted: vec!["10.0.0.5".parse().unwrap()],
+        ..WebProxy::default()
+    };
+    // Asked anew: only its own answer comes.
+    let client = {
+        drop(client);
+        scratch.client()
+    };
+    client.send(&relay::web_proxy(&same)).unwrap();
+    let web = web_of(&client);
+    assert_eq!((web.prefix, web.proxy), (proxied.clone(), same));
+    stop(client);
+    let client = start();
+    assert_eq!(serving(&client).prefix, proxied);
+    stop(client);
+
+    // `web.json` deleted: back to Tailscale's owner.
+    std::fs::remove_file(&file).unwrap();
+    let client = start();
+    client
+        .send(&json!({"type": "web", "enabled": true, "port": port}))
+        .unwrap();
+    let tailscale = serving(&client).prefix;
+    assert!(![&old, &proxied].contains(&&tailscale));
+    assert_eq!(get(&proxied, ""), "404");
+    assert_eq!(get(&tailscale, ""), "200");
+    stop(client);
+
+    // Settings that can't be used don't say who was let in.
+    let invalid = json!({"enabled": true, "port": port, "owner": "x@example.com"});
+    std::fs::write(&file, invalid.to_string()).unwrap();
+    let client = start();
+    client
+        .send(&relay::web_proxy(&WebProxy::default()))
+        .unwrap();
+    let after = serving(&client).prefix;
+    assert_ne!(after, tailscale);
+    assert_eq!(
+        (get(&tailscale, ""), get(&after, "")),
+        ("404".into(), "200".into())
+    );
+    stop(client);
+
+    // The log says each time that the address changed, never which it is,
+    // and nothing of a first one, whoever is let in.
+    let changes = || {
+        let log = std::fs::read_to_string(state.join("server.log")).unwrap();
+        for secret in [&old, &proxied, &tailscale, &after] {
+            assert!(!log.contains(secret.as_str()), "{log}");
+        }
+        let told = "phone access: its address changed with who is let in; \
+                    run `gentle-shell-server phone-url` for the new one\n";
+        log.matches(told).count()
+    };
+    assert_eq!(changes(), 3);
+    std::fs::remove_file(state.join("web-prefix")).unwrap();
+    std::fs::write(&file, behind.to_string()).unwrap();
+    let client = start();
+    serving(&client);
+    stop(client);
+    assert_eq!(changes(), 3);
+}
+
+/// The push subscriptions of `web-push.json` are of whom phone access let in
+/// then: those of a server from before that was kept are Tailscale's
+/// owner's, who keeps them; another identity `web.json` is edited to name
+/// has none of them.
+#[test]
+fn push_subscriptions_stay_with_whom_they_were_made_for() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    let scratch = Scratch::new("webpushwhose");
+    let port = free_port();
+    let state = scratch.0.join("state");
+    let file = state.join("web.json");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(&file, json!({"enabled": true, "port": port}).to_string()).unwrap();
+    std::fs::write(
+        state.join("web-push.json"),
+        json!([{"endpoint": "https://push.invalid/send/1", "keys": {
+            "p256dh": B64.encode([4u8; 65]), "auth": B64.encode([7u8; 16])}}])
+        .to_string(),
+    )
+    .unwrap();
+    let start = || {
+        let started = scratch.command("start").arg("--web-local").output();
+        let started = started.unwrap();
+        assert!(started.status.success(), "{started:?}");
+        scratch.client()
+    };
+    let stop = |client: Connection| {
+        drop(client);
+        assert!(scratch.command("stop").output().unwrap().status.success());
+    };
+    let subscribed = |prefix: &str, header: &str| {
+        let answer = raw(
+            port,
+            &format!(
+                "GET /{prefix}/api/push?endpoint=https%3A%2F%2Fpush.invalid%2Fsend%2F1 \
+                 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{header}\r\n"
+            ),
+        );
+        let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str::<Value>(body).unwrap()["subscribed"].clone()
+    };
+    let client = start();
+    client.send(&relay::make_host(&[])).unwrap();
+    assert_eq!(subscribed(&web_of(&client).prefix, ""), true);
+    stop(client);
+    let behind = json!({"enabled": true, "port": port,
+        "identityHeader": "X-Auth-Email", "owner": "me@example.com"});
+    std::fs::write(&file, behind.to_string()).unwrap();
+    let client = start();
+    let prefix = serving(&client).prefix;
+    let me = "X-Auth-Email: me@example.com\r\n";
+    assert_eq!(subscribed(&prefix, me), false);
+    stop(client);
+}
+
+/// A phone let in before the owner changed, whose subscription arrives
+/// after, is refused: nothing is kept for the new owner's sessions.
+#[test]
+fn a_subscription_let_in_before_the_owner_changed_is_refused_after() {
+    use pi_rpc::remote::proxy::WebProxy;
+    let scratch = Scratch::new("webpushlate");
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let prefix = web_of(&client).prefix;
+    let key = http((port, &prefix), "GET", "/api/push", None, None).1["key"].clone();
+    let body = json!({"subscribe": {"endpoint": "https://push.invalid/send/1", "keys": {
+        "p256dh": key, "auth": "BTBZMqHH6r4Tts7J_aSIgg"}}});
+    let late = held_post((port, &prefix), "/api/push", &body);
+    let proxy = WebProxy {
+        identity_header: Some("X-Auth-Email".into()),
+        owner: Some("new@example.com".into()),
+        ..WebProxy::default()
+    };
+    client.send(&relay::web_proxy(&proxy)).unwrap();
+    assert_eq!(web_of(&client).proxy, proxy);
+    let answer = send_held(late, &body);
+    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    assert_eq!(
+        std::fs::read_to_string(scratch.0.join("state/web-push.json")).unwrap(),
+        "[]"
+    );
+    drop(client);
+    assert!(scratch.command("stop").output().unwrap().status.success());
+}
+
+/// A command let in before the owner changed, whose body arrives after, is
+/// refused before it reaches the session's agent.
+#[test]
+fn a_command_let_in_before_the_owner_changed_does_not_run_after() {
+    use pi_rpc::remote::proxy::WebProxy;
+    let scratch = Scratch::new("webcommandlate");
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let prefix = web_of(&client).prefix;
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"].clone();
+    // The agent leaves the file `no-state` when this command reaches it.
+    let body = json!({"machine": "this", "session": session, "command": {"type": "no-state"}});
+    let late = held_post((port, &prefix), "/api/command", &body);
+    let proxy = WebProxy {
+        identity_header: Some("X-Auth-Email".into()),
+        owner: Some("new@example.com".into()),
+        ..WebProxy::default()
+    };
+    client.send(&relay::web_proxy(&proxy)).unwrap();
+    assert_eq!(web_of(&client).proxy, proxy);
+    let answer = send_held(late, &body);
+    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    assert!(
+        answer.contains("phone access stopped or changed since this request was let in"),
+        "{answer}"
+    );
+    assert!(!scratch.0.join("state/no-state").exists());
+    drop(client);
+    assert!(scratch.command("stop").output().unwrap().status.success());
+}
+
+/// A subscription let in before phone access was switched off and on, whose
+/// body arrives once another owner subscribed, leaves that owner's alone.
+#[test]
+fn a_subscription_let_in_before_a_restart_leaves_the_next_owners_alone() {
+    use pi_rpc::remote::proxy::WebProxy;
+    let scratch = Scratch::new("webpushrestart");
+    let port = free_port();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let prefix = web_of(&client).prefix;
+    let key = http((port, &prefix), "GET", "/api/push", None, None).1["key"].clone();
+    let phone = |name: &str| {
+        json!({"subscribe": {"endpoint": format!("https://push.invalid/send/{name}"),
+            "keys": {"p256dh": key, "auth": "BTBZMqHH6r4Tts7J_aSIgg"}}})
+    };
+    let late = held_post((port, &prefix), "/api/push", &phone("a"));
+    client.send(&relay::web(Some(false))).unwrap();
+    assert_eq!(web_of(&client).prefix, "");
+    client.send(&relay::web(Some(true))).unwrap();
+    assert_eq!(web_of(&client).prefix, prefix);
+    let proxy = WebProxy {
+        identity_header: Some("X-Auth-Email".into()),
+        owner: Some("b@example.com".into()),
+        ..WebProxy::default()
+    };
+    client.send(&relay::web_proxy(&proxy)).unwrap();
+    let web = web_of(&client);
+    assert_eq!(web.error, None);
+    let prefix = web.prefix;
+    let body = phone("b").to_string();
+    let answer = raw(
+        port,
+        &format!(
+            "POST /{prefix}/api/push HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             X-Auth-Email: b@example.com\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let file = scratch.0.join("state/web-push.json");
+    let kept = std::fs::read_to_string(&file).unwrap();
+    assert!(kept.contains("https://push.invalid/send/b"), "{kept}");
+    let answer = send_held(late, &phone("a"));
+    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), kept);
+    drop(client);
+    assert!(scratch.command("stop").output().unwrap().status.success());
+}
+
+/// `start` with proxy options naming another owner drops the push
+/// subscriptions enrolled for the old one: they are gone before the server
+/// serves with the new settings.
+#[test]
+fn start_with_another_owner_drops_the_push_subscriptions_of_the_old_one() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    let scratch = Scratch::new("webowner-start");
+    let port = free_port();
+    // Saved for the old owner, with a phone enrolled for it.
+    let state = scratch.0.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        state.join("web.json"),
+        json!({"enabled": false, "port": port, "identityHeader": "X-Auth-Email",
+               "owner": "old@example.com"})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        state.join("web-push.json"),
+        json!([{"endpoint": "https://push.invalid/send/1", "keys": {
+            "p256dh": B64.encode([4u8; 65]), "auth": B64.encode([7u8; 16])}}])
+        .to_string(),
+    )
+    .unwrap();
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={port}"))
+        .arg("--web-identity-header=X-Auth-Email")
+        .arg("--web-owner=new@example.com")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    // The saved owner changed with the options: the old owner's phone is
+    // dropped, and the new settings are the ones saved.
+    assert_eq!(
+        std::fs::read_to_string(state.join("web-push.json")).unwrap(),
+        "[]"
+    );
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("web.json")).unwrap()).unwrap();
+    assert_eq!(saved["owner"], "new@example.com");
+    assert!(scratch.command("stop").output().unwrap().status.success());
+}
+
+/// A save the server couldn't write is told by `status` and `phone-url`
+/// while Phone access is off, as the page does: the switch's state and the
+/// reason, not silence.
+#[test]
+fn a_failed_save_is_told_by_status_and_phone_url_while_phone_access_is_off() {
+    let scratch = Scratch::new("webofferror");
+    // Saved proxy settings that can't be used: phone access stays off and
+    // says why.
+    let state = scratch.0.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let invalid = r#"{"enabled":false,"port":8080,"owner":"me@example.com"}"#;
+    std::fs::write(state.join("web.json"), invalid).unwrap();
+    let started = scratch.command("start").output().unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let status = scratch.command("status").output().unwrap();
+    assert!(status.status.success(), "{status:?}");
+    let said = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert!(said.contains("phone access is off"), "{said}");
+    assert!(
+        said.contains("an identity header and an owner go together"),
+        "{said}"
+    );
+    let url = scratch.command("phone-url").output().unwrap();
+    assert!(!url.status.success(), "{url:?}");
+    let said = String::from_utf8_lossy(&url.stderr).into_owned();
+    assert!(said.contains("phone access is off"), "{said}");
+    assert!(
+        said.contains("an identity header and an owner go together"),
+        "{said}"
+    );
+    assert!(scratch.command("stop").output().unwrap().status.success());
+}
+
 /// A stand-in `ssh` in `scratch`'s `bin` that notes each call in
 /// `bin/ssh.log` and fails, with the login shell the server reads its
 /// search PATH from: the `bin` folder.
@@ -11769,6 +12850,7 @@ fn phone_access_is_off_while_this_machine_is_not_the_host_and_says_why() {
         port,
         error: Some("this machine isn't the host: make it the host to serve phone access".into()),
         prefix: String::new(),
+        proxy: Default::default(),
     };
     assert_eq!(web_of(&client), off);
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
@@ -11807,7 +12889,8 @@ fn phone_access_is_off_while_this_machine_is_not_the_host_and_says_why() {
             on: false,
             port,
             error: None,
-            prefix: String::new()
+            prefix: String::new(),
+            proxy: Default::default()
         }
     );
     use std::os::unix::fs::PermissionsExt as _;

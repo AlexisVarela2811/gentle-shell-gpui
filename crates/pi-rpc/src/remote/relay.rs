@@ -189,7 +189,9 @@
 //!   `{"type":"web"}` asks how phone access stands (the host's HTTP
 //!   endpoint for the phone, on loopback, behind `tailscale serve`) and
 //!   `{"type":"web","enabled":true,"port":47472}` switches it, the port
-//!   optional, kept across restarts; answered `hosting`, whose `web` is
+//!   optional, kept across restarts; `"proxy":{…}` with them, or alone,
+//!   puts it behind the owner's own reverse proxy instead
+//!   ([`super::proxy::WebProxy`]); answered `hosting`, whose `web` is
 //!   [`WebStatus`].
 //! - To a server, from its own machine's clients or its owner over the
 //!   tailnet only, the notification channels it sends through besides Web
@@ -706,10 +708,11 @@ pub enum DeviceMessage {
     Tailnet {
         enabled: Option<bool>,
     },
-    /// Phone access: both `None` asks how it stands.
+    /// Phone access: all `None` asks how it stands.
     Web {
         enabled: Option<bool>,
         port: Option<u16>,
+        proxy: Option<super::proxy::WebProxy>,
     },
     /// Each machine an object with `name`, `host`, `port` and `fingerprint`.
     MakeHost {
@@ -1829,18 +1832,26 @@ pub struct TailnetStatus {
 /// Phone access, as `hosting`'s `web` says it: switched on or off, on
 /// which loopback port, and why it doesn't serve although it is on (this
 /// machine isn't the host, the port is taken); while it serves, the secret
-/// path `prefix` `tailscale serve` forwards to (told only to local clients).
+/// path `prefix` `tailscale serve` forwards to (told only to local clients);
+/// and how it sits behind the owner's own proxy (`proxy`, default without).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebStatus {
     pub on: bool,
     pub port: u16,
     pub error: Option<String>,
     pub prefix: String,
+    pub proxy: super::proxy::WebProxy,
 }
 
 impl WebStatus {
     pub fn to_json(&self) -> Value {
-        json!({"on": self.on, "port": self.port, "error": self.error, "prefix": self.prefix})
+        json!({
+            "on": self.on,
+            "port": self.port,
+            "error": self.error,
+            "prefix": self.prefix,
+            "proxy": self.proxy.to_json(),
+        })
     }
 
     /// A `hosting` message's `web`; `None` from a server without it.
@@ -1853,6 +1864,7 @@ impl WebStatus {
                 .and_then(|port| u16::try_from(port).ok())?,
             error: web["error"].as_str().map(str::to_string),
             prefix: web["prefix"].as_str().unwrap_or_default().to_string(),
+            proxy: super::proxy::WebProxy::from_json(&web["proxy"]).unwrap_or_default(),
         })
     }
 }
@@ -2308,6 +2320,10 @@ impl DeviceMessage {
                             .filter(|port| *port > 0)
                             .ok_or("port must be a number from 1 to 65535")?,
                     ),
+                },
+                proxy: match message.get("proxy").filter(|proxy| !proxy.is_null()) {
+                    None => None,
+                    Some(proxy) => Some(super::proxy::WebProxy::from_json(proxy)?),
                 },
             },
             "make_host" => Self::MakeHost {
@@ -3038,6 +3054,12 @@ pub fn web(enabled: Option<bool>) -> Value {
         Some(enabled) => json!({"type": "web", "enabled": enabled}),
         None => json!({"type": "web"}),
     }
+}
+
+/// `web`, to a server: put phone access behind the owner's own proxy as
+/// `proxy` says (the default: back on `tailscale serve`).
+pub fn web_proxy(proxy: &super::proxy::WebProxy) -> Value {
+    json!({"type": "web", "proxy": proxy.to_json()})
 }
 
 /// `notify`, to a server: how its notification channels stand.
@@ -3792,16 +3814,38 @@ mod tests {
             DeviceMessage::parse(&web(None)),
             Ok(DeviceMessage::Web {
                 enabled: None,
-                port: None
+                port: None,
+                proxy: None
             })
         ));
         assert!(matches!(
             DeviceMessage::parse(&json!({"type": "web", "enabled": true, "port": 8080})),
             Ok(DeviceMessage::Web {
                 enabled: Some(true),
-                port: Some(8080)
+                port: Some(8080),
+                proxy: None
             })
         ));
+        // Behind the owner's own proxy, checked as it is read.
+        let proxy = super::super::proxy::WebProxy {
+            identity_header: Some("Cf-Access-Authenticated-User-Email".into()),
+            owner: Some("me@example.com".into()),
+            host: Some("phone.example.com".into()),
+            ..Default::default()
+        };
+        match DeviceMessage::parse(&web_proxy(&proxy)) {
+            Ok(DeviceMessage::Web {
+                enabled: None,
+                port: None,
+                proxy: Some(read),
+            }) => assert_eq!(read, proxy),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            DeviceMessage::parse(&json!({"type": "web", "proxy": {"owner": "me@example.com"}}))
+                .err(),
+            Some("an identity header and an owner go together".into())
+        );
         for bad in [
             json!({"type": "web", "enabled": "yes"}),
             json!({"type": "web", "port": 0}),
@@ -3814,9 +3858,17 @@ mod tests {
             port: 47472,
             error: Some("this machine isn't the host".into()),
             prefix: "ab".repeat(32),
+            proxy: proxy.clone(),
         };
         let hosting = json!({"type": "hosting", "web": status.to_json()});
-        assert_eq!(WebStatus::parse(&hosting), Some(status));
+        assert_eq!(WebStatus::parse(&hosting), Some(status.clone()));
+        // A server from before the proxy settings: on tailscale serve.
+        let mut older = hosting.clone();
+        older["web"].as_object_mut().unwrap().remove("proxy");
+        assert_eq!(
+            WebStatus::parse(&older).map(|status| status.proxy),
+            Some(Default::default())
+        );
         assert_eq!(WebStatus::parse(&json!({"type": "hosting"})), None);
     }
 
