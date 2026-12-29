@@ -44,7 +44,7 @@ const TO_END: Duration = Duration::from_secs(3);
 
 /// How long a call waits before it says that the agent is still at work. Both
 /// are under what every client allows: agy gives up on a call after 3 minutes,
-/// and claude stops waiting for one after 2.
+/// and claude was seen to wait two and a half.
 #[derive(Clone, Copy)]
 pub(super) struct Waits {
     /// Of `run_agent`, which claude makes one at a time.
@@ -57,7 +57,7 @@ impl Default for Waits {
     fn default() -> Self {
         Self {
             run: Duration::from_secs(20),
-            wait: Duration::from_secs(110),
+            wait: Duration::from_secs(150),
         }
     }
 }
@@ -102,6 +102,8 @@ enum Outcome {
 struct Waiter {
     call: Call,
     until: Instant,
+    /// The same while the user has a question of the agent to answer.
+    most: Instant,
 }
 
 struct Child {
@@ -116,6 +118,8 @@ struct Child {
     ended: Option<Instant>,
     outcome: Option<Outcome>,
     waiters: Vec<Waiter>,
+    /// The session's agent knows how it ended.
+    told: bool,
     /// The questions it waits for: the dialog here, and the one there with
     /// what it asks.
     dialogs: HashMap<String, (String, String)>,
@@ -131,7 +135,18 @@ struct Child {
     stderr: StderrTail,
 }
 
+impl Waiter {
+    /// When it has waited enough; `asks`: its agent waits for the user.
+    fn ends(&self, asks: bool) -> Instant {
+        if asks { self.most } else { self.until }
+    }
+}
+
 impl Child {
+    fn until(&self, waiter: &Waiter) -> Instant {
+        waiter.ends(!self.dialogs.is_empty())
+    }
+
     /// What it is started with: its role's instructions, and what asks the
     /// user in a Gentle Shell.
     fn files(&self) -> [(String, &str); 2] {
@@ -201,7 +216,7 @@ impl Children {
         }
     }
 
-    fn tools(&self) -> Value {
+    pub fn tools(&self) -> Value {
         let places = self.places();
         let profile = self.profile(&places);
         let about = match &profile {
@@ -273,8 +288,9 @@ impl Children {
                     "model": {"type": "string", "description": "The provider's id of the model."}},
                     "required": ["role", "task"]}},
             {"name": WAIT_AGENT,
-                "description": "Waits for an agent of run_agent and gives its result. When it takes \
-                    long it says so: call it again to go on waiting.",
+                "description": "Waits for an agent of run_agent, or for another call that gave an \
+                    id, and gives its result. When it takes long it says so: call it again to go \
+                    on waiting.",
                 "annotations": {"readOnlyHint": true},
                 "inputSchema": id},
             {"name": CANCEL_AGENT,
@@ -345,7 +361,9 @@ impl Children {
             waiters: vec![Waiter {
                 call,
                 until: now + self.options.waits.run,
+                most: now + self.options.waits.wait,
             }],
+            told: false,
             dialogs: HashMap::new(),
             said: String::new(),
             cut: false,
@@ -363,11 +381,13 @@ impl Children {
             return;
         };
         if self.list[at].outcome.is_some() {
+            self.list[at].told = true;
             let (said, failed) = self.tell(at);
             return server.answer(&call, text(&said), failed);
         }
         let until = now + self.options.waits.wait;
-        self.list[at].waiters.push(Waiter { call, until });
+        let most = until;
+        self.list[at].waiters.push(Waiter { call, until, most });
     }
 
     fn cancel_asked(&mut self, call: &Call, args: &Value, pi: &mut Pi, server: &mut Server) {
@@ -434,9 +454,16 @@ impl Children {
                 (said, false)
             }
             None => {
-                let doing = if let Some((_, asked)) = child.dialogs.values().next() {
-                    format!("hasn't finished: it waits for the user to answer {asked:?}")
-                } else if child.process.is_some() || child.ended.is_some() {
+                if let Some((_, asked)) = child.dialogs.values().next() {
+                    let said = format!(
+                        "{who} hasn't finished: the user already sees its question {asked:?} and \
+                         hasn't answered yet. Don't end your turn and don't ask the user to tell \
+                         you: call wait_agent with the id {} now, which goes on waiting.",
+                        child.id
+                    );
+                    return (said, false);
+                }
+                let doing = if child.process.is_some() || child.ended.is_some() {
                     "is still running".into()
                 } else if self.at_work() >= AT_ONCE {
                     format!("hasn't started: {AT_ONCE} agents work already, and it waits its turn")
@@ -872,6 +899,7 @@ impl Children {
             None => child.turn = Turn::None,
         }
         let waiters = std::mem::take(&mut child.waiters);
+        child.told = !waiters.is_empty() || matches!(child.outcome, Some(Outcome::Cancelled(_)));
         if let Some(task) = pi.subagents.get(&child.id) {
             task.error = why;
             task.end(status);
@@ -889,7 +917,7 @@ impl Children {
     pub fn deadline(&self) -> Option<Instant> {
         let open = self.list.iter().filter(|child| child.outcome.is_none());
         let waits = open.flat_map(|child| {
-            let waiters = child.waiters.iter().map(|waiter| waiter.until);
+            let waiters = child.waiters.iter().map(|waiter| child.until(waiter));
             waiters.chain(child.ended)
         });
         waits.min()
@@ -902,11 +930,26 @@ impl Children {
                 self.died(at, pi, server);
             }
             let (said, failed) = self.tell(at);
-            let due = |waiter: &mut Waiter| waiter.until <= now;
+            let asks = !self.list[at].dialogs.is_empty();
+            let due = |waiter: &mut Waiter| waiter.ends(asks) <= now;
             for waiter in self.list[at].waiters.extract_if(.., due) {
                 server.answer(&waiter.call, text(&said), failed);
             }
         }
+    }
+
+    /// The agents that ended and nobody waited for: what the session's agent
+    /// has to know of each, with the id of its task.
+    pub fn untold(&mut self) -> Vec<(String, String)> {
+        let mut said = Vec::new();
+        for at in 0..self.list.len() {
+            let child = &mut self.list[at];
+            if child.outcome.is_some() && !std::mem::replace(&mut child.told, true) {
+                let id = child.id.clone();
+                said.push((id, self.tell(at).0));
+            }
+        }
+        said
     }
 
     // ── What the user does ───────────────────────────────────────────────
@@ -926,6 +969,11 @@ impl Children {
             UiAnswer::Cancelled
         };
         self.respond(at, dialog, answer);
+        // It works again, and can be quick.
+        let until = Instant::now() + self.options.waits.run;
+        for waiter in &mut self.list[at].waiters {
+            waiter.until = waiter.until.max(until).min(waiter.most);
+        }
         self.show_waiting(at, pi);
         true
     }

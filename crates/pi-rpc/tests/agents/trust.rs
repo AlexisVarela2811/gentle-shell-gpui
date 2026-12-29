@@ -123,8 +123,9 @@ fn it_asks_before_claude_starts_and_remembers_a_yes() {
     pi.send(json!({"type": "extension_ui_response", "id": question["id"], "value": TRUST}));
     let taken = pi.until(json!({"type": "response", "id": "early"}));
     assert_eq!(taken["data"]["disposition"], "started");
-    // Until claude has it.
-    pi.get(json!({"type": "set_session_name", "name": "x"}));
+    // The end would kill a claude that didn't read it yet.
+    let has_it = || folder.received().iter().any(|line| line["type"] == "user");
+    assert!(soon(has_it));
     assert_eq!(pi.finish().0, Some(0));
     let sent = folder.received().into_iter();
     let sent: Vec<_> = sent.filter(|line| line["type"] == "user").collect();

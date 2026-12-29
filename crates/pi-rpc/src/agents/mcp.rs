@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq as _;
 
 use super::kept::Kept;
+use super::tools::{gentle, gentle_args};
 use super::uuid;
 use crate::remote::write_private;
 
@@ -55,10 +56,28 @@ pub(super) enum Event {
     Closed { conn: u64 },
 }
 
+/// The card of a call, by what it shows; claude also tells its id.
+#[derive(Clone)]
+pub(super) struct Card {
+    pub id: Option<String>,
+    pub tool: String,
+    pub args: Value,
+}
+
+/// How we answered the call of `card`.
+pub(super) struct Given {
+    pub card: Card,
+    pub content: Value,
+    pub details: Option<Value>,
+    pub is_error: bool,
+}
+
 /// A request that waits for its answer.
 pub(super) struct Call {
     conn: u64,
     id: Value,
+    /// Of a call of one of our tools.
+    pub card: Option<Card>,
     /// What its progress goes under, when the agent wants it, and how much
     /// was told.
     progress: Value,
@@ -93,6 +112,8 @@ pub(super) enum Request {
 pub(super) struct Server {
     /// None when it answers on our own stdout.
     pub launch: Option<Launch>,
+    /// The answers whose cards don't have them yet.
+    pub given: Vec<Given>,
     _kept: Option<Kept>,
     clients: HashMap<u64, Client>,
 }
@@ -146,6 +167,7 @@ impl Server {
         };
         let server = Self {
             launch: Some(launch),
+            given: Vec::new(),
             _kept: Some(kept),
             clients: HashMap::new(),
         };
@@ -169,6 +191,7 @@ impl Server {
     pub fn on_stdout() -> Self {
         Self {
             launch: None,
+            given: Vec::new(),
             _kept: None,
             clients: HashMap::from([(0, Client::Stdout)]),
         }
@@ -188,9 +211,10 @@ impl Server {
             Event::Line { conn, record } => (conn, record),
         };
         let params = &record["params"];
-        let call = Call {
+        let mut call = Call {
             conn,
             id: record["id"].clone(),
+            card: None,
             progress: params["_meta"]["progressToken"].clone(),
             told: 0,
         };
@@ -211,18 +235,23 @@ impl Server {
                 let asked = params["protocolVersion"].as_str();
                 let version = VERSIONS.into_iter().find(|known| Some(*known) == asked);
                 let result = json!({"protocolVersion": version.unwrap_or(VERSIONS[0]),
-                    "capabilities": {"tools": {}},
+                    "capabilities": {"tools": {"listChanged": true}},
                     "serverInfo": {"name": NAME, "version": env!("CARGO_PKG_VERSION")}});
                 self.result(&call, result);
             }
             Some("ping") => self.result(&call, json!({})),
             Some("tools/list") => return Some(Request::Tools(call)),
             Some("tools/call") => {
-                return Some(Request::Call {
-                    call,
-                    tool: params["name"].as_str().unwrap_or_default().into(),
-                    args: params["arguments"].clone(),
+                let tool = params["name"].as_str().unwrap_or_default();
+                let args = params["arguments"].clone();
+                let id = params["_meta"]["claudecode/toolUseId"].as_str();
+                call.card = gentle(tool).map(|shown| Card {
+                    id: id.map(Into::into),
+                    tool: shown.into(),
+                    args: gentle_args(tool, &args),
                 });
+                let tool = tool.into();
+                return Some(Request::Call { call, tool, args });
             }
             Some(method) => {
                 let error = format!("There is no {method} here");
@@ -241,7 +270,42 @@ impl Server {
 
     /// The end of a tool call, with MCP's blocks: text, images.
     pub fn answer(&mut self, call: &Call, content: Value, is_error: bool) {
-        self.result(call, json!({"content": content, "isError": is_error}));
+        self.answer_with(call, content, None, None, is_error);
+    }
+
+    /// The same, with the `details` only its card has, and a `note` only the
+    /// model reads.
+    pub fn answer_with(
+        &mut self,
+        call: &Call,
+        content: Value,
+        details: Option<Value>,
+        note: Option<String>,
+        is_error: bool,
+    ) {
+        let mut said = content.clone();
+        if let (Some(said), Some(note)) = (said.as_array_mut(), note) {
+            said.push(json!({"type": "text", "text": note}));
+        }
+        self.result(call, json!({"content": said, "isError": is_error}));
+        // Without a launch nobody here has the cards.
+        if let Some(card) = call.card.clone().filter(|_| self.launch.is_some()) {
+            self.given.push(Given {
+                card,
+                content,
+                details,
+                is_error,
+            });
+        }
+    }
+
+    /// The agent has to ask for the tools again.
+    pub fn tools_changed(&mut self) {
+        let record = json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
+        let clients: Vec<_> = self.clients.keys().copied().collect();
+        for conn in clients {
+            self.send(conn, &record);
+        }
     }
 
     pub fn no_such_tool(&mut self, call: &Call, tool: &str) {

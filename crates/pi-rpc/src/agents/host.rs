@@ -15,11 +15,12 @@ use serde_json::{Value, json};
 use super::children::{self, Children};
 use super::desktop::{self, ForHost};
 use super::log::Log;
-use super::mcp::{self, Server};
+use super::mcp::{self, Request, Server};
 use super::pi::Pi;
 use super::sessions::{self, Place, Query};
+use super::tools_host::{self, Prompt, ToolsHost, When};
 use super::trust::{self, Trust};
-use super::{Agent, Answer, Image, Link, Message, Options, Reply, uuid};
+use super::{Agent, Answer, Image, Link, Message, Options, Reply, now_ms, uuid};
 use crate::StderrTail;
 use crate::desktop_rpc::SessionsScope;
 use crate::harness::{self, Harness};
@@ -46,14 +47,18 @@ pub(super) enum Input {
     Mcp(mcp::Event),
     /// An agent that `run_agent` started said or did something.
     Child(children::Event),
+    /// The process of the other tools said something.
+    Tools(tools_host::Event),
     /// The conversations `reply` waits for were read.
     Listed { reply: Reply, page: Value },
 }
 
-/// Gentle's own tools: their server, and the agents one of them runs.
+/// Gentle's own tools: their server, the agents one of them runs, and the
+/// process that has the rest.
 pub(super) struct Gentle {
     pub server: Server,
     pub children: Children,
+    pub tools: ToolsHost,
 }
 
 const ANSWER_FIRST: &str = "Answer first whether you trust this folder";
@@ -77,6 +82,8 @@ struct Host {
     asking: Option<Asking>,
     /// None in an agent that `run_agent` started.
     gentle: Option<Gentle>,
+    /// What the agent has to know with the next message.
+    later: Vec<Message>,
 }
 
 struct Asking {
@@ -127,7 +134,13 @@ pub(super) fn run(mut options: Options) -> Result<i32> {
             Ok(server) => {
                 options.gentle = server.launch.clone();
                 let children = Children::new(options.clone(), &cwd, &sessions, input.clone());
-                gentle = Some(Gentle { server, children });
+                let dir = sessions.with_file_name("tools-host");
+                let tools = ToolsHost::new(&cwd, dir, options.waits.wait, input.clone());
+                gentle = Some(Gentle {
+                    server,
+                    children,
+                    tools,
+                });
             }
             // The rest of the session works without them.
             Err(error) => pi.warn(&format!("Gentle's tools aren't available: {error:#}")),
@@ -146,6 +159,7 @@ pub(super) fn run(mut options: Options) -> Result<i32> {
         early: Vec::new(),
         asking: None,
         gentle,
+        later: Vec::new(),
     };
     match host.options.harness.clone() {
         // It can take seconds, and the session has to show meanwhile.
@@ -306,34 +320,92 @@ pub(super) fn on_signal(input: Sender<Input>) -> Result<()> {
     Ok(())
 }
 
+impl Gentle {
+    fn requested(&mut self, request: Request, pi: &mut Pi) {
+        let Self {
+            server,
+            children,
+            tools,
+        } = self;
+        match request {
+            Request::Tools(call) => return tools.list(call, &pi.log.path),
+            Request::Call { call, tool, args } if tools.takes(&tool, &args) => {
+                return tools.call(call, &tool, args, pi, server);
+            }
+            Request::Cancelled { conn, ref id } => {
+                tools.forget(|call| call.is(conn, id), pi, server)
+            }
+            Request::Gone { conn } => tools.forget(|call| call.came_from(conn), pi, server),
+            Request::Call { .. } => {}
+        }
+        children.requested(request, pi, server);
+    }
+}
+
+/// The agents that ended while nobody waited: their cards, and what the
+/// session's agent is told.
+fn untold(children: &mut Children, pi: &mut Pi) -> Option<Message> {
+    let mut told = Vec::new();
+    for (id, said) in children.untold() {
+        let details = pi.subagents.get(&id).map(|task| task.details());
+        pi.custom(
+            json!({"role": "custom", "customType": "gentle-agents.result",
+            "content": said, "display": true, "details": details, "timestamp": now_ms()}),
+        );
+        told.push(said);
+    }
+    (!told.is_empty()).then(|| Message {
+        id: uuid(),
+        text: told.join("\n\n"),
+        images: Vec::new(),
+        hidden: true,
+    })
+}
+
 impl Host {
     fn serve(&mut self, inputs: &Receiver<Input>) -> Result<i32> {
         loop {
-            let calls = self.gentle.as_ref();
-            let input = match calls.and_then(|gentle| gentle.children.deadline()) {
+            let calls = self.gentle.iter();
+            let calls = calls
+                .flat_map(|gentle| [gentle.children.deadline(), gentle.tools.deadline()])
+                .flatten();
+            let input = match calls.min() {
                 Some(at) => inputs.recv_timeout(at.saturating_duration_since(Instant::now())),
                 None => inputs.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             let input = match input {
                 Ok(input) => input,
                 Err(RecvTimeoutError::Timeout) => {
-                    if let Some(Gentle { server, children }) = &mut self.gentle {
-                        children.answer_waiting(Instant::now(), &mut self.pi, server);
+                    if let Some(gentle) = &mut self.gentle {
+                        let (now, pi, server) = (Instant::now(), &mut self.pi, &mut gentle.server);
+                        gentle.children.answer_waiting(now, pi, server);
+                        gentle.tools.answer_waiting(now, pi, server);
                     }
+                    self.tend();
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => return Ok(0),
             };
             match input {
                 Input::Mcp(event) => {
-                    if let Some(Gentle { server, children }) = &mut self.gentle
-                        && let Some(request) = server.received(event)
+                    if let Some(gentle) = &mut self.gentle
+                        && let Some(request) = gentle.server.received(event)
                     {
-                        children.requested(request, &mut self.pi, server);
+                        gentle.requested(request, &mut self.pi);
+                    }
+                }
+                Input::Tools(event) => {
+                    if let Some(Gentle { server, tools, .. }) = &mut self.gentle
+                        && let Some(prompt) = tools.received(event, &mut self.pi, server)
+                    {
+                        self.prompted(prompt);
                     }
                 }
                 Input::Child(event) => {
-                    if let Some(Gentle { server, children }) = &mut self.gentle {
+                    if let Some(gentle) = &mut self.gentle {
+                        let Gentle {
+                            server, children, ..
+                        } = gentle;
                         children.received(event, &mut self.pi, server);
                     }
                 }
@@ -371,10 +443,52 @@ impl Host {
             }
             if let Some(gentle) = &mut self.gentle {
                 gentle.children.close_dialogs(&mut self.pi);
+                gentle.tools.close_dialogs(&self.pi);
             }
+            self.tend();
             if self.pi.broken {
                 // Nobody reads us.
                 return Ok(0);
+            }
+        }
+    }
+
+    /// What goes on by itself after anything that happens.
+    fn tend(&mut self) {
+        let Some(gentle) = &mut self.gentle else {
+            return;
+        };
+        let Gentle {
+            server,
+            children,
+            tools,
+        } = gentle;
+        let pi = &mut self.pi;
+        for call in tools.listed() {
+            let mut all = children.tools();
+            if let Some(all) = all.as_array_mut() {
+                all.extend(tools.tools());
+            }
+            server.tools(&call, all);
+        }
+        tools.show_partials(pi);
+        tools.idle(!pi.running, pi, server);
+        pi.given.append(&mut server.given);
+        if pi.ready && !pi.busy() && self.asking.is_none() {
+            // As Gentle Shell: it goes on when an agent it left at work ends.
+            if let Some(message) = untold(children, pi) {
+                self.go_on(message);
+            }
+        }
+    }
+
+    /// Does what an extension wants said to the agent.
+    fn prompted(&mut self, Prompt { message, when }: Prompt) {
+        match when {
+            When::NextTurn => self.later.push(message),
+            _ if !self.pi.busy() => self.go_on(message),
+            when => {
+                self.send(message, when != When::FollowUp);
             }
         }
     }
@@ -487,18 +601,8 @@ impl Host {
 
     fn agent_says(&mut self, record: &Value) -> Result<()> {
         let next = self.agent.received(record, &mut self.pi, &mut self.link)?;
-        match next {
-            Some(message) if self.needs_trust() => {
-                self.pi.keep_queued(message);
-                if self.asking.is_none() {
-                    self.ask_trust(Then::Queue);
-                } else {
-                    // The question open is about another session.
-                    self.pi.inform(&trust::not_sent(self.options.spec));
-                }
-            }
-            Some(message) => self.begin(&message),
-            None => {}
+        if let Some(message) = next {
+            self.go_on(message);
         }
         if self.pi.ready {
             for command in std::mem::take(&mut self.early) {
@@ -508,10 +612,33 @@ impl Host {
         Ok(())
     }
 
-    /// Shows `message` and gives it to the agent.
+    /// Goes on with `message`, which nobody sends now: when the user has to
+    /// trust the folder first, it waits in the queue.
+    fn go_on(&mut self, message: Message) {
+        if !self.needs_trust() {
+            return self.begin(&message);
+        }
+        self.pi.keep_queued(message);
+        if self.asking.is_none() {
+            self.ask_trust(Then::Queue);
+        } else {
+            // The question open is about another session.
+            self.pi.inform(&trust::not_sent(self.options.spec));
+        }
+    }
+
+    /// Shows `message` and gives it to the agent, with what waited for it.
     fn begin(&mut self, message: &Message) {
         self.pi.user(message);
-        self.agent.prompt(message, &mut self.link);
+        let mut message = message.clone();
+        // A command would take it for its arguments.
+        if !message.text.starts_with('/') {
+            for later in std::mem::take(&mut self.later) {
+                message.text += &format!("\n\n{}", later.text);
+                message.images.extend(later.images);
+            }
+        }
+        self.agent.prompt(&message, &mut self.link);
     }
 
     fn command(&mut self, mut command: Value) -> Result<()> {
@@ -522,7 +649,8 @@ impl Host {
                     return self.trust_answered(asking, &answer);
                 }
                 if let Some(gentle) = &mut self.gentle
-                    && gentle.children.answered(&dialog, &command, &mut self.pi)
+                    && (gentle.children.answered(&dialog, &command, &mut self.pi)
+                        || gentle.tools.answered(&dialog, &command))
                 {
                     return Ok(());
                 }
@@ -577,8 +705,13 @@ impl Host {
             "get_commands" => {
                 let desktop = json!({"name": "gentle:desktop", "source": "extension",
                     "description": "Desktop records"});
-                let commands: Vec<_> = self.pi.commands.iter().chain([&desktop]).collect();
-                Ok(json!({"commands": commands}))
+                let theirs = self.gentle.iter().flat_map(|gentle| &gentle.tools.commands);
+                let theirs = theirs.map(|command| {
+                    json!({"name": command["name"], "description": command["description"],
+                        "source": "extension"})
+                });
+                let commands = self.pi.commands.iter().cloned().chain([desktop]);
+                Ok(json!({"commands": commands.chain(theirs).collect::<Vec<_>>()}))
             }
             "prompt" => return self.prompt(command, reply),
             "steer" | "follow_up" => {
@@ -598,8 +731,12 @@ impl Host {
                 if self.pi.busy() {
                     self.pi.stop(reply);
                     self.agent.interrupt(link);
-                    if let Some(Gentle { server, children }) = &mut self.gentle {
-                        children.stop_turn(&mut self.pi, server);
+                    if let Some(gentle) = &mut self.gentle {
+                        let (pi, server) = (&mut self.pi, &mut gentle.server);
+                        gentle.children.stop_turn(pi, server);
+                        gentle.tools.stop("The user stopped the turn.", pi, server);
+                        // The user wants quiet: it hears the rest next time.
+                        self.later.extend(untold(&mut gentle.children, pi));
                     }
                     return None;
                 }
@@ -659,6 +796,13 @@ impl Host {
             Some((word, rest)) => (word, rest),
             None => (&*message.text, ""),
         };
+        if let Some(gentle) = &mut self.gentle
+            && let Some(name) = word.strip_prefix('/')
+            && gentle.tools.has(name)
+        {
+            let ran = gentle.tools.command(name, rest, &self.pi.log.path);
+            return Some((reply, ran.map(|()| json!({"disposition": "handled"}))));
+        }
         // Gentle Shell's own commands: none is for the model.
         match word {
             "/gentle:desktop" => {
@@ -671,7 +815,6 @@ impl Host {
                     ForHost::Switch { request, id, scope } => self.switch_to(request, id, scope),
                 };
             }
-            "/gentle-ui:event" => return Some((reply, Ok(json!({"disposition": "handled"})))),
             // It would leave this conversation under another id.
             "/clear" => {
                 let error = "Start a new session instead of /clear";
@@ -857,9 +1000,12 @@ impl Host {
     /// Shows the conversation of `log` instead. From here on the agent there
     /// was only ends, away from the user's sight.
     fn leave(&mut self, log: Log) {
-        if let Some(Gentle { server, children }) = &mut self.gentle {
-            children.stop_all(&mut self.pi, server);
+        if let Some(gentle) = &mut self.gentle {
+            let (pi, server) = (&mut self.pi, &mut gentle.server);
+            gentle.children.stop_all(pi, server);
+            gentle.tools.leave(pi, server);
         }
+        self.later.clear();
         self.pi.cut(true);
         self.start += 1;
         self.pi.replace_log(log);
@@ -923,5 +1069,6 @@ fn message(command: &Value) -> Message {
                 mime: text(&image["mimeType"]),
             })
             .collect(),
+        hidden: false,
     }
 }

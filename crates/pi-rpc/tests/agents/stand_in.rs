@@ -44,7 +44,7 @@ extern "C" fn before_main() {
     let play = match program.file_stem().and_then(|name| name.to_str()) {
         Some("claude") => crate::claude::play,
         Some("agy") => crate::agy::play,
-        Some("gentle-shell") => |dir: &Path| play(dir, |_| None),
+        Some("gentle-shell" | "node") => |dir: &Path| play(dir, |_| None),
         Some("git") => old_git(&args),
         _ => return,
     };
@@ -125,7 +125,8 @@ fn running(dir: &Path, start: usize) -> PathBuf {
 /// Plays `script-N.json`, N counting the starts. A step is `{"want": part,
 /// "as": name}` (wait for a line that has `part`), `{"say": record}` (with
 /// `$name/pointer` filled in from what was wanted), `{"file": name}` (wait
-/// until the test makes it), `"leave a helper"`, or `{"exit": code}`. What
+/// until the test makes it), `{"then": name}` (go on with the steps the test
+/// writes in it), `"leave a helper"`, or `{"exit": code}`. What
 /// `usual_answer` answers is answered by itself unless the script opens with
 /// `"by hand"`. Then it reads until its input ends.
 pub fn play(dir: &Path, mut usual_answer: impl FnMut(&Value) -> Option<Vec<Value>>) {
@@ -150,7 +151,7 @@ pub fn play(dir: &Path, mut usual_answer: impl FnMut(&Value) -> Option<Vec<Value
         }
     };
     let mut known = serde_json::Map::new();
-    for step in steps {
+    while let Some(step) = steps.pop_front() {
         if let Some(part) = step.get("want") {
             let line = loop {
                 match next() {
@@ -172,6 +173,17 @@ pub fn play(dir: &Path, mut usual_answer: impl FnMut(&Value) -> Option<Vec<Value
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
+        } else if let Some(name) = step["then"].as_str() {
+            let more = loop {
+                let more = std::fs::read(dir.join(name)).unwrap_or_default();
+                match serde_json::from_slice::<Vec<Value>>(&more) {
+                    Ok(more) => break more,
+                    // The test failed, and won't make it.
+                    Err(_) if !dir.exists() => return,
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            };
+            steps.extend(more);
         } else if step == "leave a helper" {
             // With our stderr, until the test makes `go`.
             let program = std::env::current_exe().unwrap();

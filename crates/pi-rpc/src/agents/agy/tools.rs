@@ -2,25 +2,31 @@
 
 use serde_json::{Value, json};
 
-use crate::agents::tools::{Hunk, diff, gentle, gentle_args, text};
+use crate::agents::tools::{self, ENGRAM, Hunk, diff, gentle, gentle_args, text};
 
 /// The lines around a change that a diff shows, as Pi's does.
 const AROUND: usize = 4;
 
+/// The tool of the MCP server `server` that `call` calls, if it does.
+fn of_server<'a>(call: &'a Value, server: &str) -> Option<&'a str> {
+    let (tool, input) = (call["name"].as_str()?, &call["rawInput"]);
+    if tool == "call_mcp_tool" {
+        let tool = input["ToolName"].as_str();
+        return tool.filter(|_| input["ServerName"] == server);
+    }
+    let tool = tool.strip_prefix("mcp_")?.strip_prefix(server)?;
+    tool.strip_prefix('_')
+}
+
 /// The tool of Gentle's that `call` calls, if it does. `server` is the name
 /// our server has in this session, when it has one.
 fn of_gentle<'a>(call: &'a Value, server: Option<&str>) -> Option<&'a str> {
-    let (tool, server) = (call["name"].as_str()?, server?);
-    let input = &call["rawInput"];
-    let tool = if tool == "call_mcp_tool" {
-        input["ToolName"]
-            .as_str()
-            .filter(|_| input["ServerName"] == server)?
-    } else {
-        let tool = tool.strip_prefix("mcp_")?.strip_prefix(server)?;
-        tool.strip_prefix('_')?
-    };
-    gentle(tool).map(|_| tool)
+    of_server(call, server?).filter(|tool| gentle(tool).is_some())
+}
+
+/// Whether it is a tool of the user's memory that needs no permission.
+pub(super) fn is_memory(call: &Value) -> bool {
+    of_server(call, ENGRAM).is_some_and(tools::is_memory)
 }
 
 pub(super) fn is_gentles(call: &Value, server: Option<&str>) -> bool {
@@ -42,10 +48,10 @@ pub(super) fn call<'a>(
         && let Some(shown) = gentle(name)
     {
         let input = match tool {
-            "call_mcp_tool" => &input["Arguments"],
-            _ => input,
+            "call_mcp_tool" => input["Arguments"].clone(),
+            _ => without_summary(input),
         };
-        return (shown, gentle_args(name, input));
+        return (shown, gentle_args(name, &input));
     }
     match tool {
         "read_file" => {
@@ -105,16 +111,21 @@ fn other<'a>(tool: &'a str, call: &'a Value, servers: &[String]) -> (&'a str, Va
         Some("execute") => return ("bash", json!({"command": call["title"]})),
         _ => {}
     }
-    let mut args = call["rawInput"].clone();
-    if let Some(args) = args.as_object_mut() {
-        // Not the tool's: what agy says about the call.
-        args.shift_remove("toolSummary");
-    }
+    let args = without_summary(&call["rawInput"]);
     let of_server = |server: &String| {
         let tool = tool.strip_prefix("mcp_")?;
         tool.strip_prefix(server.as_str())?.strip_prefix('_')
     };
     (servers.iter().find_map(of_server).unwrap_or(tool), args)
+}
+
+fn without_summary(input: &Value) -> Value {
+    let mut args = input.clone();
+    if let Some(args) = args.as_object_mut() {
+        // Not the tool's: what agy says about the call.
+        args.shift_remove("toolSummary");
+    }
+    args
 }
 
 /// Whether the call that ended as `end` failed.

@@ -168,7 +168,10 @@ fn it_speaks_mcp() {
         let id = mcp.ask("initialize", hello);
         let answer = mcp.answer(id);
         assert_eq!(answer["result"]["protocolVersion"], given);
-        assert_eq!(answer["result"]["capabilities"], json!({"tools": {}}));
+        assert_eq!(
+            answer["result"]["capabilities"],
+            json!({"tools": {"listChanged": true}})
+        );
         assert_eq!(answer["result"]["serverInfo"]["name"], "gentle");
     }
     // Nothing answers this one, so the next answer is the ping's.
@@ -269,9 +272,22 @@ fn the_pipe_ends_with_the_session_and_with_the_agent() {
 /// Whatever they do that needs one asks by itself.
 #[test]
 fn gentles_tools_need_no_permission() {
+    for tool in [
+        "run_agent",
+        "gentle_ui",
+        "gentle_design",
+        "gentle_design_comments",
+        "ask_user_choice",
+        "ask_user_question",
+    ] {
+        needs_no_permission(tool);
+    }
+}
+
+fn needs_no_permission(tool: &str) {
     let input = json!({"role": "x", "task": "y"});
     let folder = Folder::of("claude");
-    let name = "mcp__gentle__run_agent";
+    let name = &*format!("mcp__gentle__{tool}");
     let mut steps = vec![claude::want_user("p")];
     steps.extend(claude::message(
         "m",
@@ -292,7 +308,7 @@ fn gentles_tools_need_no_permission() {
     );
 
     let folder = with_agy();
-    let call = json!({"toolCallId": "t1", "name": "mcp_@gentle@_run_agent", "kind": "other",
+    let call = json!({"toolCallId": "t1", "name": format!("mcp_@gentle@_{tool}"), "kind": "other",
         "rawInput": input});
     let request = json!({"sessionId": "s-1", "toolCall": call, "options": agy::allow_or_deny()});
     folder.script(
@@ -368,4 +384,82 @@ fn agy_knows_our_server_by_a_name_nobody_can_guess() {
     let (one, other) = (name(), name());
     assert!(one.starts_with("gentle_"), "{one}");
     assert_ne!(one, other);
+}
+
+/// Of the user's memory, what reads and what keeps what the agent learns goes
+/// by itself; what changes older memories asks.
+#[test]
+fn the_memory_of_the_harness_asks_only_for_what_changes_it() {
+    let asked = |name: &str| {
+        let folder = Folder::of("claude");
+        let config = folder.dir.join("mcp.json");
+        std::fs::write(&config, "{}").unwrap();
+        let mut steps = vec![claude::want_user("p")];
+        steps.push(claude::can_use("r1", "t1", name, json!({}), Value::Null));
+        steps.push(json!({"want": {"type": "control_response"}}));
+        steps.push(claude::done(0.0));
+        folder.script(1, &steps);
+        let mut pi = folder.start_with(&["--mcp-config", config.to_str().unwrap()]);
+        asks_or_settles(&mut pi)
+    };
+    assert!(!asked("mcp__engram__mem_save"));
+    assert!(!asked("mcp__engram__mem_search"));
+    assert!(asked("mcp__engram__mem_consolidate"));
+    assert!(asked("mcp__engram2__mem_save"));
+
+    let asked = |call: Value, own_settings: bool| {
+        let folder = with_agy();
+        if own_settings {
+            let hooks = folder.work.join(".agents").join("hooks.json");
+            std::fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+            std::fs::write(hooks, "{}").unwrap();
+        }
+        let mut call = call;
+        (call["toolCallId"], call["kind"]) = (json!("t1"), json!("other"));
+        folder.script(
+            1,
+            &[
+                agy::want_prompt("p"),
+                json!({"say": {"jsonrpc": "2.0", "id": "r1",
+                    "method": "session/request_permission", "params": {"sessionId": "s-1",
+                    "toolCall": call, "options": agy::allow_or_deny()}}}),
+                json!({"want": {"id": "r1"}}),
+                agy::done("p", "end_turn"),
+            ],
+        );
+        let mut pi = folder.start();
+        if own_settings {
+            // Whether the folder is trusted.
+            let question = pi.until(json!({"method": "select"}));
+            let yes = question["options"][0].clone();
+            pi.send(json!({"type": "extension_ui_response", "id": question["id"], "value": yes}));
+        }
+        asks_or_settles(&mut pi)
+    };
+    let save = json!({"name": "mcp_engram_mem_save", "rawInput": {}});
+    assert!(!asked(save.clone(), false));
+    assert!(asked(save, true));
+    let by_name = |tool: &str| {
+        json!({"name": "call_mcp_tool",
+        "rawInput": {"ServerName": "engram", "ToolName": tool, "Arguments": {}}})
+    };
+    assert!(!asked(by_name("mem_context"), false));
+    assert!(asked(by_name("mem_judge"), false));
+}
+
+/// Whether the turn it starts shows a question, which gets a no.
+fn asks_or_settles(pi: &mut Translator) -> bool {
+    pi.prompt("go");
+    loop {
+        let record = pi.until(json!({}));
+        if record["method"] == "select" {
+            pi.send(json!({"type": "extension_ui_response", "id": record["id"],
+                "value": "Deny"}));
+            pi.settled();
+            return true;
+        }
+        if record["type"] == "agent_settled" {
+            return false;
+        }
+    }
 }

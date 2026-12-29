@@ -9,6 +9,7 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 use super::log::Log;
+use super::mcp::{Card, Given};
 use super::subagents::Subagents;
 use super::{Answer, Dialog, Message, Model, Reply, now_ms};
 use crate::desktop_rpc;
@@ -59,12 +60,20 @@ struct Queued {
 /// What waits for the end of the message being written.
 enum Held {
     Dialog(Value),
+    Custom(Value),
     ToolEnd {
         id: String,
         content: Value,
         details: Value,
         is_error: bool,
     },
+}
+
+/// A call without a result yet, by Pi's name.
+struct Running {
+    name: String,
+    args: Value,
+    start: Instant,
 }
 
 /// A `clear_queue` waiting for the agent to say what it gave back.
@@ -98,8 +107,13 @@ pub(super) struct Pi {
     turn: bool,
     open: Option<Open>,
     held: Vec<Held>,
-    /// The calls without a result yet, with their Pi name and start.
-    tools: HashMap<String, (String, Instant)>,
+    tools: HashMap<String, Running>,
+    /// What we answered to calls of our tools, for their cards: the agent may
+    /// not say it, or not all.
+    pub given: Vec<Given>,
+    /// The calls that go on after their first answer, by the id it gave: one
+    /// that waits for it shows as the same call.
+    pub again: HashMap<String, (String, Value)>,
     dialogs: HashSet<String>,
     steering: VecDeque<Queued>,
     follow_up: VecDeque<Message>,
@@ -108,6 +122,16 @@ pub(super) struct Pi {
     next_ui: u64,
     /// The Desktop RPC events sent.
     pub events: u64,
+}
+
+impl Running {
+    /// Whether `card` is of this call, which has the id `id`.
+    fn is_of(&self, id: &str, card: &Card) -> bool {
+        match &card.id {
+            Some(known) => known == id,
+            None => card.tool == self.name && card.args == self.args,
+        }
+    }
 }
 
 impl Pi {
@@ -132,6 +156,8 @@ impl Pi {
             open: None,
             held: Vec::new(),
             tools: HashMap::new(),
+            given: Vec::new(),
+            again: HashMap::new(),
             dialogs: HashSet::new(),
             steering: VecDeque::new(),
             follow_up: VecDeque::new(),
@@ -350,6 +376,8 @@ impl Pi {
     fn begin_run(&mut self) {
         if !self.running {
             self.running = true;
+            // Of calls that never showed.
+            self.given.clear();
             self.emit(&json!({"type": "agent_start"}));
         }
         self.begin_turn();
@@ -372,6 +400,9 @@ impl Pi {
     /// The user said `message`, which starts a run or joins the one going.
     pub fn user(&mut self, message: &Message) {
         self.begin_run();
+        if message.hidden {
+            return;
+        }
         let content = if message.images.is_empty() {
             json!(message.text)
         } else {
@@ -384,6 +415,23 @@ impl Pi {
         };
         let message = json!({"role": "user", "content": content, "timestamp": now_ms()});
         self.whole_message(message);
+    }
+
+    /// An extension's `message`, which shows as its card.
+    pub fn custom(&mut self, message: Value) {
+        if self.open.is_some() {
+            self.held.push(Held::Custom(message));
+            return;
+        }
+        self.emit(&json!({"type": "message_start", "message": message}));
+        self.emit(&json!({"type": "message_end", "message": message}));
+        let mut entry = json!({});
+        for key in ["customType", "content", "display", "details"] {
+            if !message[key].is_null() {
+                entry[key] = message[key].clone();
+            }
+        }
+        self.save("custom_message", entry);
     }
 
     /// A message that isn't streamed.
@@ -484,21 +532,28 @@ impl Pi {
     pub fn tool_call(&mut self, id: &str, name: &str, args: Option<Value>) {
         self.begin_message();
         self.end_block();
+        let task = args.as_ref().and_then(|args| args["task_id"].as_str());
+        let (name, args) = match task.and_then(|task| self.again.get(task)) {
+            Some((name, args)) => (name.clone(), Some(args.clone())),
+            None => (name.to_string(), args),
+        };
         let Some(open) = &mut self.open else { return };
         let known = open.blocks.iter_mut().find_map(|block| match block {
             Block::Tool {
-                id: known, args, ..
-            } if known == id => Some(args),
+                id: known,
+                name,
+                args,
+            } if known == id => Some((name, args)),
             _ => None,
         });
         if let Some(known) = known {
-            *known = args;
+            (*known.0, *known.1) = (name, args);
             return;
         }
         let index = open.blocks.len();
         open.blocks.push(Block::Tool {
             id: id.into(),
-            name: name.into(),
+            name: name.clone(),
             args,
         });
         self.update(
@@ -547,11 +602,13 @@ impl Pi {
                 &json!({"type": "tool_execution_start", "toolCallId": id, "toolName": name,
                 "args": args}),
             );
-            self.tools.insert(id, (name, Instant::now()));
+            let start = Instant::now();
+            self.tools.insert(id, Running { name, args, start });
         }
         for held in std::mem::take(&mut self.held) {
             match held {
                 Held::Dialog(record) => self.emit(&record),
+                Held::Custom(message) => self.custom(message),
                 Held::ToolEnd {
                     id,
                     content,
@@ -563,9 +620,16 @@ impl Pi {
         self.end_turn();
     }
 
+    /// The running call that `card` is of.
+    pub fn card(&self, card: &Card) -> Option<String> {
+        let mut tools = self.tools.iter();
+        let found = tools.find(|(id, tool)| tool.is_of(id, card));
+        found.map(|(id, _)| id.clone())
+    }
+
     /// Everything a running tool has given so far.
     pub fn tool_update(&mut self, id: &str, content: Value, details: Value) {
-        if let Some((name, _)) = self.tools.get(id) {
+        if let Some(Running { name, .. }) = self.tools.get(id) {
             let record = json!({"type": "tool_execution_update", "toolCallId": id,
                 "toolName": name, "args": {},
                 "partialResult": {"content": content, "details": details}});
@@ -585,9 +649,17 @@ impl Pi {
             });
             return;
         }
-        let Some((name, start)) = self.tools.remove(id) else {
+        let Some(tool) = self.tools.remove(id) else {
             return;
         };
+        let mut ours = self.given.iter();
+        let ours = ours.position(|given| tool.is_of(id, &given.card));
+        let ours = ours.map(|at| self.given.remove(at));
+        let (content, details, is_error) = match ours {
+            Some(ours) => (ours.content, ours.details.unwrap_or(details), ours.is_error),
+            None => (content, details, is_error),
+        };
+        let Running { name, start, .. } = tool;
         self.emit(
             &json!({"type": "tool_execution_end", "toolCallId": id, "toolName": name,
             "result": {"content": content, "details": details}, "isError": is_error,
@@ -724,8 +796,13 @@ impl Pi {
     }
 
     fn queue_changed(&mut self) {
-        let steering: Vec<_> = self.steering.iter().map(|q| &q.message.text).collect();
-        let follow_up: Vec<_> = self.follow_up.iter().map(|m| &m.text).collect();
+        let steering = self.steering.iter().map(|queued| &queued.message);
+        let [steering, follow_up] = [steering.collect(), self.follow_up.iter().collect()].map(
+            |messages: Vec<&Message>| -> Vec<_> {
+                let shown = messages.into_iter().filter(|message| !message.hidden);
+                shown.map(|message| message.text.clone()).collect()
+            },
+        );
         let record = json!({"type": "queue_update", "steering": steering, "followUp": follow_up});
         self.emit(&record);
     }
@@ -768,11 +845,19 @@ impl Pi {
             self.reply(reply, Err("The queue is already being cleared".into()));
             return Vec::new();
         }
-        let follow_up: Vec<_> = self.follow_up.drain(..).map(|m| m.text).collect();
-        let (sent, held): (VecDeque<_>, VecDeque<_>) =
-            self.steering.drain(..).partition(|queued| queued.sent);
-        self.steering = sent;
-        let ids: Vec<_> = self.steering.iter().map(|q| q.message.id.clone()).collect();
+        // What the user didn't write isn't theirs to take back.
+        let (stay, follow_up): (VecDeque<_>, VecDeque<_>) =
+            self.follow_up.drain(..).partition(|message| message.hidden);
+        self.follow_up = stay;
+        let follow_up = follow_up.into_iter().map(|m| m.text).collect();
+        let (stay, held): (VecDeque<_>, VecDeque<_>) = self
+            .steering
+            .drain(..)
+            .partition(|queued| queued.sent || queued.message.hidden);
+        self.steering = stay;
+        let ids = self.steering.iter().map(|queued| &queued.message);
+        let ids = ids.filter(|message| !message.hidden);
+        let ids: Vec<_> = ids.map(|message| message.id.clone()).collect();
         self.clearing = Some(Clearing {
             reply,
             waiting: ids.iter().cloned().collect(),

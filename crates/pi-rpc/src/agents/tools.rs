@@ -12,11 +12,46 @@ pub(super) const CANCEL_AGENT: &str = "cancel_agent";
 
 /// Gentle's own tools, each with the name it shows under. These are the only
 /// ones that need no permission.
-const GENTLE: [(&str, &str); 3] = [
+///
+/// The ones of the tools host show and ask the user by themselves: none runs a
+/// program, and Gentle Design writes only in the project's `design` folder.
+const GENTLE: [(&str, &str); 8] = [
     (RUN_AGENT, RUN),
     (WAIT_AGENT, "subagent_result"),
     (CANCEL_AGENT, "subagent_cancel"),
+    ("gentle_ui", "gentle_ui"),
+    ("gentle_design", "gentle_design"),
+    ("gentle_design_comments", "gentle_design_comments"),
+    ("ask_user_choice", "ask_user_choice"),
+    ("ask_user_question", "ask_user_question"),
 ];
+
+/// The server of the user's memory that the harness gives both agents.
+pub(super) const ENGRAM: &str = "engram";
+/// Its tools that need no permission: the ones that read, and those that keep
+/// what the agent learns, among the ones `engram setup claude-code` (which
+/// gentle-ai runs) allows. What changes or judges older memories asks.
+const MEMORY: [&str; 15] = [
+    "mem_capture_passive",
+    "mem_context",
+    "mem_current_project",
+    "mem_doctor",
+    "mem_get_observation",
+    "mem_list_projects",
+    "mem_save",
+    "mem_save_prompt",
+    "mem_search",
+    "mem_search_prompts",
+    "mem_session_end",
+    "mem_session_start",
+    "mem_session_summary",
+    "mem_suggest_topic_key",
+    "mem_update",
+];
+
+pub(super) fn is_memory(tool: &str) -> bool {
+    MEMORY.contains(&tool)
+}
 
 /// The name `tool` of Gentle's server shows under, when it is one of its own.
 pub(super) fn gentle(tool: &str) -> Option<&'static str> {

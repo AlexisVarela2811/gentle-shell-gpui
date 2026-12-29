@@ -8,7 +8,8 @@
 //!
 //! Gentle's own tools reach the agent through `mcp`, whose other end the agent
 //! starts as `agent-rpc mcp`. One of them runs other agents (`children`), each
-//! with one of Pi's definitions (`roles`). A Gentle Shell session, which has no
+//! with one of Pi's definitions (`roles`); gentle_ui, Gentle Design and the
+//! questions run in a Node process (`tools_host`). A Gentle Shell session, which has no
 //! translator, gets the same from `engine`.
 
 mod agy;
@@ -27,6 +28,7 @@ mod roles;
 mod sessions;
 mod subagents;
 mod tools;
+mod tools_host;
 mod trust;
 
 use std::io::Write as _;
@@ -396,15 +398,19 @@ impl Link {
     }
 }
 
-/// Something the user says to the agent.
+/// Something the user says to the agent, or that it is told for them.
+#[derive(Clone)]
 struct Message {
     /// A UUID, by which the agent names it back.
     id: String,
     text: String,
     images: Vec<Image>,
+    /// It isn't the user's own words, and doesn't show as such.
+    hidden: bool,
 }
 
 /// An image, its bytes in base64.
+#[derive(Clone)]
 struct Image {
     data: String,
     mime: String,

@@ -14,6 +14,7 @@ mod profiles;
 mod roles;
 mod sessions;
 mod stand_in;
+mod tools_host;
 mod trust;
 
 /// Not a test: the translator, when a test starts this program as one.

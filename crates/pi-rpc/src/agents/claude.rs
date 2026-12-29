@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use super::pi::{End, Pi, Usage};
 use super::questions::{Next, Questions};
 use super::subagents::Task;
+use super::tools::{ENGRAM, is_memory};
 use super::{
     ALLOW, ALLOW_SESSION, Agent, Answer, DENY, Dialog, Link, Message, Model, Options, Reply, Spec,
     permission_title, roles, uuid,
@@ -249,6 +250,13 @@ impl Claude {
         }
         if !self.options.allows(name, tool) {
             deny(link, id, "Your role doesn't have this tool.");
+            return;
+        }
+        let memory = tool.strip_prefix("mcp__");
+        let memory = memory.and_then(|tool| tool.strip_prefix(ENGRAM)?.strip_prefix("__"));
+        // `--strict-mcp-config`: no other server can have that name.
+        if self.options.mcp_config.is_some() && memory.is_some_and(is_memory) {
+            allow(link, id, &input, &[]);
             return;
         }
         let about = request["description"].as_str();

@@ -289,6 +289,9 @@ fn a_call_the_client_gives_up_on_does_not_stop_the_agent() {
         "params": {"requestId": call, "reason": "timeout"}});
     mcp.send(&gives_up.to_string());
     let waits = mcp.call("wait_agent", json!({"id": agents[0]["id"]}));
+    // Both are there once this one, sent after them, has its answer.
+    let id = mcp.ask("ping", json!({}));
+    mcp.answer(id);
     std::fs::write(child.dir.join("go"), "").unwrap();
     assert!(mcp.result(waits).0.ends_with("finished.\n\nHere it is"));
     // The call it gave up on is never answered.
@@ -464,6 +467,112 @@ fn questions_show_with_the_role_and_each_answer_goes_to_its_agent() {
     answer(&mut pi, &first, "Deny");
     let (said, _) = mcp.result(one);
     assert!(said.ends_with("(explorer) finished.\n\ndeny"), "{said}");
+}
+
+/// `run_agent` goes on waiting for as long as `wait_agent` does, and then says
+/// that the user has the question.
+#[test]
+fn a_call_waits_longer_for_the_user_and_says_that_they_see_the_question() {
+    let child = Folder::of("claude");
+    let mut steps = Vec::new();
+    asks(&mut steps, "Bash", json!({"command": "ls"}));
+    child.script(0, &steps);
+    let folder = session("claude", &[&child]);
+    let mut pi = folder.start_with(&["--wait-ms", "4000,60000"]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    let call = mcp.call("run_agent", task("explorer", "One"));
+    let first = question(&mut pi);
+    std::thread::sleep(std::time::Duration::from_millis(4_100));
+    answer(&mut pi, &first, "Allow once");
+    let (said, _) = mcp.result(call);
+    assert!(said.ends_with("finished.\n\nallow"), "{said}");
+
+    let mut pi = folder.start_with(&["--wait-ms", NONE]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    let id = id_in(&mcp.run("run_agent", task("explorer", "One")).0);
+    question(&mut pi);
+    let (said, failed) = mcp.run("wait_agent", json!({"id": id}));
+    assert_eq!(
+        said,
+        format!(
+            "Agent {id} (explorer) hasn't finished: the user already sees its question \
+             \"Allow Bash? ls\" and hasn't answered yet. Don't end your turn and don't ask the \
+             user to tell you: call wait_agent with the id {id} now, which goes on waiting."
+        )
+    );
+    assert!(!failed);
+}
+
+/// The session's agent hears of one that ends after its turn, as in Gentle
+/// Shell: by itself, unless the user stopped the turn.
+#[test]
+fn one_that_ends_after_the_turn_is_told() {
+    for stopped in [false, true] {
+        let child = Folder::of("claude");
+        child.script(0, &holds("There are three."));
+        let folder = session("claude", &[&child]);
+        let turn = |steps: &mut Vec<Value>, end: Value| {
+            steps.extend([want_user("p"), claude::replay("p"), end]);
+        };
+        let mut steps = Vec::new();
+        if stopped {
+            steps.extend([
+                want_user("p"),
+                claude::want_control("interrupt", "x"),
+                claude::say_ok("x", json!({"still_queued": []})),
+                claude::stopped(),
+            ]);
+        } else {
+            turn(&mut steps, claude::done(0.0));
+        }
+        turn(&mut steps, claude::done(0.0));
+        folder.script(1, &steps);
+        let mut pi = folder.start_with(&["--wait-ms", NONE]);
+        let mut mcp = Mcp::of(&folder, &mut pi);
+        pi.prompt("go");
+        let id = id_in(&mcp.run("run_agent", task("explorer", "Count")).0);
+        let told = format!("Agent {id} (explorer) finished.\n\nThere are three.");
+        let go = || std::fs::write(child.dir.join("go"), "").unwrap();
+        let mut asked = "go".to_string();
+        if stopped {
+            go();
+            listed(&mut pi, |agents| are(agents, &["completed"]));
+            pi.get(json!({"type": "abort"}));
+            pi.prompt("And now?");
+            asked = "And now?".into();
+        } else {
+            pi.settled();
+            go();
+        }
+        pi.settled();
+        let card = pi.messages("custom")[0];
+        assert_eq!(card["customType"], "gentle-agents.result");
+        assert_eq!(card["content"], told);
+        assert_eq!(card["details"]["gentleAgents"]["taskId"], id);
+        let sent = folder.received_users();
+        let last = sent[1]["content"].as_str().unwrap();
+        let whole = format!("{asked}\n\n{told}");
+        assert_eq!(last, if stopped { &whole } else { &told });
+        // The user said none of it.
+        let user = pi.messages("user");
+        let said: Vec<_> = user.iter().map(|message| &message["content"]).collect();
+        assert_eq!(
+            said,
+            if stopped {
+                vec!["go", "And now?"]
+            } else {
+                vec!["go"]
+            }
+        );
+        // It is told once.
+        assert_eq!(mcp.run("wait_agent", json!({"id": id})).0, told);
+        // The card is there again when the session is opened.
+        let entries = entries(&pi.file());
+        let kept = |entry: &&Value| entry["type"] == "custom_message";
+        let kept: Vec<_> = entries.iter().filter(kept).collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["content"], told);
+    }
 }
 
 /// A stop closes the dialogs, which is a no, and stops the agents the turn
