@@ -81,7 +81,11 @@ pub fn links(text: &str) -> Vec<Resource> {
         }
         let url = address(&text[start..]);
         at = start + url.len().max("http".len());
-        if http_url(url).is_some() && loadable_url(url).is_some() {
+        // One with a user in it may hold a password. `http_url` reads less of
+        // it than there is, so the whole host is looked at here.
+        let host = url.split_once("://").map_or("", |(_, rest)| rest);
+        let host = host.split(['/', '?', '#']).next().unwrap_or_default();
+        if !host.contains('@') && http_url(url).is_some() && loadable_url(url).is_some() {
             found.push(Resource::page(url.to_owned()));
         }
     }
@@ -142,6 +146,15 @@ mod tests {
         ];
         assert_eq!(found, expected.map(|(kind, name)| (kind, name.to_owned())));
         assert!(links("¿ñandú? nada").is_empty());
+    }
+
+    #[test]
+    fn an_address_with_a_user_is_left_out() {
+        for user in ["user:pw", "user,x:pw", "user;x:pw", "user(x):pw"] {
+            let text = format!("https://{user}@example.com/a https://ok.dev/@me");
+            let at: Vec<_> = links(&text).into_iter().map(|link| link.at).collect();
+            assert_eq!(at, ["https://ok.dev/@me"], "{user}");
+        }
     }
 
     #[test]
