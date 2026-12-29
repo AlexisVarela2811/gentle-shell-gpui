@@ -330,7 +330,7 @@ impl Workspace {
                     let color = match status {
                         _ if failed => ui::danger(),
                         Some(TabStatus::NeedsYou) => ui::warning(),
-                        Some(TabStatus::Running) => ui::accent(),
+                        Some(TabStatus::Running) => ui::accent_icon(),
                         Some(TabStatus::DoneUnseen) => ui::success(),
                         None => ui::muted(),
                     };

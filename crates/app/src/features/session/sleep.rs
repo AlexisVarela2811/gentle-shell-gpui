@@ -35,7 +35,7 @@ impl SessionView {
 
     /// Whether a server runs its agent: what it asked may be from before the
     /// tab got there.
-    pub(super) fn follows_a_server(&self) -> bool {
+    pub(crate) fn follows_a_server(&self) -> bool {
         self.served_session().is_some() && !self.runs_its_own()
     }
 

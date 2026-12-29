@@ -19,7 +19,8 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// what `session_intercom` asked them to `asked` and keep their alias in
 /// `alias-<pid>`; `by-hand` makes an agent start already reachable. Files
 /// named `old`, `slow-help`, `fail-serve`, `dies`, `theirs`, `stuck`, `check`,
-/// `slow-on`, `fail-off` and `old-agent` change how it answers.
+/// `slow-on`, `hold-on`, `fail-off` and `old-agent` change how it answers. An
+/// agent asked to turn on empties `hold-on` and answers once it is gone.
 const STAND_IN: &str = r#"#!/bin/sh
 folder=${PWD%/project}; folder=${folder##*/}
 cd "$GS_HOME"
@@ -94,6 +95,7 @@ while IFS= read -r line; do
       case "$line" in
         *'\"action\":\"on\"'*)
           if [ -s slow-on ]; then wait=$(cat slow-on); : > slow-on; sleep "$wait"; fi
+          if [ -s hold-on ]; then : > hold-on; while [ -f hold-on ]; do sleep .1; done; fi
           if [ -s "alias-$$" ] && [ "$(cat "alias-$$")" != "$alias" ]; then
             ok=false; error=session_intercom_refused
           else
@@ -103,8 +105,8 @@ while IFS= read -r line; do
           else rm -f "alias-$$"; said off >> asked; fi ;;
       esac
       [ -f old-agent ] && { ok=false; error=unsupported_method; }
-      on=false; [ -s "alias-$$" ] && on=true
-      printf '{"type":"extension_ui_request","id":"d","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"requestId\\":\\"%s\\",\\"ok\\":%s,\\"data\\":{\\"on\\":%s},\\"error\\":{\\"code\\":\\"%s\\"}}"]}\n' "$request" "$ok" "$on" "$error" ;;
+      on=false; called=null; [ -s "alias-$$" ] && { on=true; called="\\\"act-$$\\\""; }
+      printf '{"type":"extension_ui_request","id":"d","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"requestId\\":\\"%s\\",\\"ok\\":%s,\\"data\\":{\\"on\\":%s,\\"activationId\\":%s},\\"error\\":{\\"code\\":\\"%s\\"}}"]}\n' "$request" "$ok" "$on" "$called" "$error" ;;
   esac
   printf '{"type":"response","id":"%s","command":"x","success":true,"data":%s}\n' "$id" "$data"
 done
@@ -417,6 +419,44 @@ fn a_switch_links_both_machines_and_its_off_leaves_nothing() {
     );
     // Again, off already: nothing to undo and no error.
     done(&on_a, Ask::Stop { address: b.address });
+}
+
+/// The app draws a message to the card of the session its Gentle Shell names:
+/// the list says what linked machines call each one while they reach it.
+#[test]
+fn the_list_says_what_linked_machines_call_a_session() {
+    let (a, b) = two("called");
+    let (on_a, on_b) = (a.client(), b.client());
+    let session = a.open(&on_a);
+    let lists = |wanted: &dyn Fn(&Value) -> bool| {
+        on_a.send(&json!({"type": "list"})).unwrap();
+        let list = answer(&on_a, |message| {
+            message["type"] == "sessions" && wanted(&message["sessions"][0])
+        });
+        list["sessions"][0].clone()
+    };
+    let unsaid = |listed: &Value| listed.get("activationId").is_none();
+    assert!(unsaid(&lists(&|_| true)), "nobody reaches it");
+    turn_on((&a, &on_a), (&b, &on_b));
+    let first = lists(&|listed| !unsaid(listed))["activationId"].clone();
+    assert!(first.as_str().unwrap().starts_with("act-"), "{first}");
+
+    let cwd = std::fs::canonicalize(a.dir.join("project")).unwrap();
+    let again = relay::restart(&session, cwd.to_str().unwrap(), None, None);
+    on_a.send(&again).unwrap();
+    lists(&unsaid);
+    let second = lists(&|listed| !unsaid(listed))["activationId"].clone();
+    assert_ne!(first, second, "another agent, another name");
+
+    on_a.send(&relay::hibernate(&session)).unwrap();
+    assert!(unsaid(&lists(&|listed| listed["hibernated"] == true)));
+    on_a.send(&relay::attach(&session)).unwrap();
+    assert!(unsaid(&lists(&|listed| listed["hibernated"] != true)));
+    let third = lists(&|listed| !unsaid(listed))["activationId"].clone();
+    assert_ne!(second, third);
+
+    done(&on_a, Ask::Stop { address: b.address });
+    lists(&unsaid);
 }
 
 #[test]
@@ -826,6 +866,79 @@ fn a_session_still_turning_on_is_turned_off() {
     done(&on_a, Ask::Stop { address: b.address });
     until("turned off", || a.read("asked") == "on project\noff\n");
     until("stopped", || a.read("serve.log") == "stopped\n");
+}
+
+/// A session whose turning off got no thread is asked again, and the intercom
+/// stops after it. Root has no such limit.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_the_system_gave_no_thread_is_asked_again() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let (a, b) = two("thread");
+    let (on_a, on_b) = (a.client(), b.client());
+    a.open(&on_a);
+    a.put("hold-on", "yes");
+    turn_on((&a, &on_a), (&b, &on_b));
+    until("asking", || a.read("hold-on").is_empty());
+    done(&on_a, Ask::Stop { address: b.address });
+    let limit = NoThreads::for_server(&a);
+    a.take("hold-on");
+    let log = a.dir.join("state/server.log");
+    until("got no thread", || {
+        std::fs::read_to_string(&log).is_ok_and(|log| log.contains("intercom: session"))
+    });
+    drop(limit);
+    until("turned off", || a.read("asked") == "on project\noff\n");
+    until("stopped", || a.read("serve.log") == "stopped\n");
+}
+
+/// While it lives, a server can't start a thread or a process.
+#[cfg(target_os = "linux")]
+struct NoThreads {
+    server: i32,
+    had: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl NoThreads {
+    fn for_server(machine: &Machine) -> Self {
+        let server = machine.read("server.pid").trim().parse().unwrap();
+        let had = limit_threads(server, 0).unwrap();
+        Self { server, had }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for NoThreads {
+    fn drop(&mut self) {
+        let _ = limit_threads(self.server, self.had);
+    }
+}
+
+/// Let `pid` start no thread or process past `most` of its user's; what it
+/// had.
+#[cfg(target_os = "linux")]
+fn limit_threads(pid: i32, most: u64) -> std::io::Result<u64> {
+    let mut limit = libc::rlimit64 {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let kind = libc::RLIMIT_NPROC;
+    // SAFETY: `limit` outlives both calls, which only fill or read it.
+    let failed = unsafe {
+        libc::prlimit64(pid, kind, std::ptr::null(), &mut limit) != 0 || {
+            let had = std::mem::replace(&mut limit.rlim_cur, most);
+            let failed = libc::prlimit64(pid, kind, &limit, std::ptr::null_mut()) != 0;
+            limit.rlim_cur = had;
+            failed
+        }
+    };
+    if failed {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(limit.rlim_cur)
 }
 
 /// A machine whose access couldn't be taken away is cut off at once, without

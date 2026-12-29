@@ -305,6 +305,11 @@ fn what_is_written_is_kept_with_its_recipient(cx: &mut TestAppContext) {
     assert!(to.contains("One ↳ Explore"), "{to}");
     let mut home = home.reopens(None);
     assert_eq!((home.message(), home.talks_to()), ("look twice".into(), to));
+    assert!(home.shows("command-center-open"));
+    assert!(
+        !home.shows("command-center-close-session"),
+        "it is its session's"
+    );
     home.nothing_opened();
 
     let mut home = Home::saving(cx);

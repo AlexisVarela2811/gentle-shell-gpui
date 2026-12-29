@@ -73,7 +73,7 @@ impl Render for TodoCornerDrag {
             .child(
                 Icon::new(IconName::ListTodo)
                     .xsmall()
-                    .text_color(ui::petal()),
+                    .text_color(ui::accent_icon()),
             )
             .child(self.0.clone())
     }
@@ -105,11 +105,13 @@ fn heading(progress: Progress, cx: &App) -> Div {
     h_flex()
         .gap_1p5()
         .items_center()
-        .child(
-            Icon::new(IconName::ListTodo)
-                .xsmall()
-                .text_color(tone(progress)),
-        )
+        .child(Icon::new(IconName::ListTodo).xsmall().text_color(
+            if progress.finished() || progress.blocked > 0 {
+                tone(progress)
+            } else {
+                ui::accent_icon()
+            },
+        ))
         .child(
             div()
                 .text_size(rems(11.5 / 16.))
@@ -882,7 +884,7 @@ impl SessionView {
                     // job's output unfolded.
                     let id = row.id().to_string();
                     let marker = if row.is_running() {
-                        ui::spinner(gpui_kit::component::Size::XSmall, ui::accent())
+                        ui::spinner(gpui_kit::component::Size::XSmall, ui::accent_icon())
                             .into_any_element()
                     } else if row.failed() {
                         Icon::new(IconName::X)

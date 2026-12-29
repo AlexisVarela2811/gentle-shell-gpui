@@ -470,6 +470,13 @@ struct Located {
 }
 
 fn locate(spec: &LaunchSpec) -> Located {
+    // Its paths are the backend's; one here by the same name is another's.
+    if spec.install_in_backend() {
+        return Located {
+            script: None,
+            root: None,
+        };
+    }
     if let Some(bundled) = &spec.bundled {
         return Located {
             script: None,
@@ -620,6 +627,12 @@ fn pi_package_with_candidates(
     include_candidate: impl Fn(&Path) -> bool,
 ) -> anyhow::Result<PathBuf> {
     let launcher = spec.launcher.display();
+    if spec.install_in_backend() {
+        return Err(anyhow::anyhow!(
+            "could not locate the Pi package: the launcher {launcher} is in the \
+             backend agents run in, not on this computer"
+        ));
+    }
     let own_pi_only = spec.bundled.is_some();
     if !own_pi_only && let Some(pi) = pi_override.filter(|pi| !pi.is_empty()) {
         // An override that names another Pi is never swapped for the adjacent one.
@@ -1426,6 +1439,7 @@ mod tests {
                 node: root.join("node"),
                 package: package.clone(),
                 managed: false,
+                in_backend: false,
             }),
             ..spec.clone()
         };

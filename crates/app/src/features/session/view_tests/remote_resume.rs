@@ -833,9 +833,11 @@ fn five_answers() -> impl Fn(&Value) -> Vec<Value> {
             } else {
                 &mut replies[0]["record"]["data"]
             };
-            let text = format!("answer {}", page["historyPage"]["start"]);
+            let start = &page["historyPage"]["start"];
+            let text = format!("answer {start}");
             page["messages"] = json!([{"role": "assistant",
-                "content": [{"type": "text", "text": text}]}]);
+                "content": [{"type": "text", "text": format!("https://{start}.dev")},
+                    {"type": "text", "text": text}]}]);
         }
         replies
     }
@@ -853,6 +855,9 @@ fn paged_history_keeps_the_last_thing_said(cx: &mut TestAppContext) {
     for up in [true, true, true, true, false, false] {
         view.read_with(cx, |v, _| {
             assert_eq!(v.last_said(), Some("answer 4"));
+            let points = v.points();
+            let last = points.first().map(|one| one.at.as_str());
+            assert_eq!(last, Some("https://4.dev"));
             detached += usize::from(v.history.is_detached());
         });
         view.update(cx, |v, cx| v.history_scroll(up, !up, cx));
@@ -862,6 +867,108 @@ fn paged_history_keeps_the_last_thing_said(cx: &mut TestAppContext) {
     }
     assert!(detached > 0, "the newest page was never let go");
     view.read_with(cx, |v, _| assert_eq!(v.last_said(), Some("answer 4")));
+}
+
+/// The last notice holds while older pages are read, also what the newest page
+/// had of it once it is let go.
+#[gpui::test]
+fn paged_history_keeps_the_notice(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let pages = five_pages();
+    let answer = move |m: &Value| {
+        let mut replies = pages(m);
+        if m["type"] == "attach" || m["command"]["type"] == "get_history_page" {
+            let page = if m["type"] == "attach" {
+                &mut replies[0]
+            } else {
+                &mut replies[0]["record"]["data"]
+            };
+            let id = page["historyPage"]["start"].to_string();
+            let about = json!({"recipientSessionId": id, "message": "Hi"});
+            page["messages"] = json!([{"role": "toolResult", "toolCallId": id,
+                "toolName": "orchestrator_send_message",
+                "content": [{"type": "text", "text": "ok"}],
+                "details": {"gentleAgents": about}}]);
+        }
+        replies
+    };
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    let mut detached = 0;
+    for up in [true, true, true, true, false, false] {
+        view.read_with(cx, |v, _| {
+            let notice = v.notice().expect("a notice");
+            let last = notice.recipients.last().map(|one| &one.address[..]);
+            assert_eq!(last, Some("4"));
+            detached += usize::from(v.history.is_detached());
+        });
+        view.update(cx, |v, cx| v.history_scroll(up, !up, cx));
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| v.history_status().is_none())
+        });
+    }
+    assert!(detached > 0, "the newest page was never let go");
+}
+
+/// What only an older page tells is known as it loads, also once the newest
+/// one was let go: in the order of the conversation, and once, also when a
+/// call and its result are in different pages.
+#[gpui::test]
+fn paged_history_finds_what_older_pages_tell(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let pages = five_pages();
+    let answer = move |m: &Value| {
+        let mut replies = pages(m);
+        let page = match m["command"]["type"].as_str() {
+            _ if m["type"] == "attach" => &mut replies[0],
+            Some("get_history_page") => &mut replies[0]["record"]["data"],
+            _ => return replies,
+        };
+        let tool = "orchestrator_send_message";
+        let result = |id: &str| {
+            let about = json!({"recipientSessionId": id, "message": "Hi"});
+            json!({"role": "toolResult", "toolCallId": id, "toolName": tool,
+                "content": [], "details": {"gentleAgents": about}})
+        };
+        let start = page["historyPage"]["start"].as_u64().unwrap();
+        page["messages"] = json!([match start {
+            0 => result("a"),
+            1 => json!({"role": "assistant", "content": [
+                {"type": "text", "text": "https://one.dev"},
+                {"type": "toolCall", "id": "b", "name": tool,
+                    "arguments": {"recipient_session_id": "b", "message": "Hi"}}]}),
+            2 => result("b"),
+            _ => json!({"role": "assistant", "content": [{"type": "text", "text": "Working"}]}),
+        }]);
+        replies
+    };
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    let mut turn = |up: bool, cx: &mut VisualTestContext| {
+        view.update(cx, |v, cx| v.history_scroll(up, !up, cx));
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| v.history_status().is_none())
+        });
+        view.read_with(cx, |v, _| {
+            let told = v.notice().into_iter().flat_map(|notice| notice.recipients);
+            let told = told.map(|one| format!("{}: {}", one.address, one.text));
+            let points = v.points().into_iter().map(|one| one.at);
+            let detached = v.history.is_detached();
+            (
+                told.collect::<Vec<_>>(),
+                points.collect::<Vec<_>>(),
+                detached,
+            )
+        })
+    };
+    let one = || vec!["https://one.dev".to_owned()];
+    let (b, both) = (["b: Hi".to_owned()], ["a: Hi", "b: Hi"].map(str::to_owned));
+    assert_eq!(turn(true, cx), (vec![], vec![], false));
+    assert_eq!(turn(true, cx), (b.to_vec(), vec![], false));
+    assert_eq!(turn(true, cx), (b.to_vec(), one(), true));
+    for up in [true, false, true] {
+        assert_eq!(turn(up, cx), (both.to_vec(), one(), true), "up {up}");
+    }
 }
 
 /// An answer still being written as the newest page is let go, and that ends

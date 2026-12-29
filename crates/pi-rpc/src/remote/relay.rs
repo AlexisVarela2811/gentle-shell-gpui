@@ -218,7 +218,8 @@
 //!   changes. A server's entries also carry `cwd`, `state` ([`Activity`]),
 //!   `since` (Unix milliseconds the state began), for `error`, `error`,
 //!   `restored` while a session it brought back after a restart hasn't run,
-//!   and `closed` while one closed with `undo` waits to stop.
+//!   `closed` while one closed with `undo` waits to stop, and `activationId`,
+//!   what linked machines call it, once its agent said so.
 //!   For the Command center it adds, all of it bounded and optional:
 //!   `question` ([`Question`]: `id`, `method`, `title`, `message`, `options`,
 //!   when it was `asked`, and `cut` when it is longer than this says), the one
@@ -254,7 +255,9 @@
 //!   (generation, start, total, before/after cursors). Use host-only
 //!   `get_history_page` with a cursor, or `get_history_chunk` with a
 //!   placeholder's historyRef as ref and byte offset (initially 0).
-//!   A fresh history invalidates both. Without negotiation, if history would
+//!   A fresh history invalidates both. The pages go back to the first
+//!   message in the conversation's file, past its compactions, so a
+//!   compacted history is paged however short. Without negotiation, if history would
 //!   exceed the line limit, the server sends a suffix of whole messages
 //!   and the count `omittedMessages` alongside `messages`. The same applies
 //!   inside `record.data` for a successful `get_messages` response. When

@@ -468,6 +468,7 @@ impl SessionView {
         self.backend.started = true;
         self.backend.status = BackendStatus::Starting;
         self.backend.launching_session = None;
+        self.backend.opening = false;
         self.identity.backend_gone();
         self.history.clear();
         self.awaiting_workspace_snapshot = false;
@@ -644,15 +645,9 @@ impl SessionView {
             }
             let started = match launch {
                 Some(launch) => {
-                    let asked = this.update(cx, |_, cx| {
-                        crate::features::remote::start_here(
-                            served.as_deref(),
-                            attach,
-                            &folder,
-                            &launch,
-                            resume.as_deref(),
-                            cx,
-                        )
+                    let asked = this.update(cx, |this, cx| {
+                        let resume = resume.as_deref();
+                        this.open_here(served.as_deref(), attach, &folder, &launch, resume, cx)
                     });
                     let started = match asked {
                         Err(_) => return,
@@ -680,6 +675,7 @@ impl SessionView {
                     };
                     let followed = this.update(cx, |this, cx| {
                         this.served = Some(id.clone());
+                        this.backend.opening = false;
                         crate::features::remote::follow(
                             &crate::features::remote::SessionRef {
                                 machine: gentle_core::remote_machines::THIS_MACHINE.into(),
@@ -761,6 +757,28 @@ impl SessionView {
         });
         self.sync_chrome(cx);
         cx.notify();
+    }
+
+    /// Ask this computer's server for its agent
+    /// ([`crate::features::remote::start_here`]).
+    pub(crate) fn open_here(
+        &mut self,
+        served: Option<&str>,
+        attach: bool,
+        folder: &str,
+        launch: &pi_rpc::remote::relay::Launch,
+        resume: Option<&str>,
+        cx: &mut App,
+    ) -> Result<async_channel::Receiver<Result<String, String>>, String> {
+        let asked = crate::features::remote::start_here(served, attach, folder, launch, resume, cx);
+        self.backend.opening = asked.is_ok();
+        asked
+    }
+
+    /// Whether its agent may already run in this computer's server, in a
+    /// session not known here yet: nobody could end it there.
+    pub(crate) fn opening_here(&self) -> bool {
+        self.backend.opening && matches!(self.backend.status, BackendStatus::Starting)
     }
 
     pub(super) fn workspace_linked(&mut self, cx: &mut Context<Self>) {
@@ -1260,9 +1278,10 @@ mod tests {
             ["docker", "exec", "-i", "workspace"],
         ] {
             let launch = prefix.map(str::to_string);
-            let spec =
-                pi_rpc::remote_backend(&launch, None, &[], |file| Some(file.display().to_string()))
-                    .unwrap();
+            let spec = pi_rpc::remote_backend(&launch, None, None, &[], |file| {
+                Some(file.display().to_string())
+            })
+            .unwrap();
             let child = super::direct_agent_spec(&spec);
             let owner = "GENTLE_SHELL_GPUI_GIT_OWNER=1";
             assert!(!spec.args.iter().any(|arg| arg == owner));
@@ -1283,6 +1302,14 @@ mod tests {
             );
             assert_eq!(vars.iter().filter(|arg| *arg == owner).count(), 1);
         }
+        // gentle-ai's managed install names no `gentle-shell`.
+        let managed = crate::features::backend::managed_at("/i");
+        let launch = ["wsl.exe".to_string()];
+        let spec = pi_rpc::remote_backend(&launch, Some(&managed), None, &[], |_| None).unwrap();
+        let child = super::direct_agent_spec(&spec);
+        let at = |wanted: &str| child.args.iter().position(|arg| arg == wanted).unwrap();
+        assert!(at("env") < at("GENTLE_SHELL_GPUI_GIT_OWNER=1"));
+        assert!(at("GENTLE_SHELL_GPUI_GIT_OWNER=1") < at("/i/runtime/node/bin/node"));
     }
 
     fn reloaded(reloaded: bool, aborted: bool) -> ReadOutcome {

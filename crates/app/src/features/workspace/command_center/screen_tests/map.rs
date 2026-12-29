@@ -398,9 +398,9 @@ fn the_keyboard_goes_through_the_map(cx: &mut TestAppContext) {
         .map(|id| (id.as_str(), "Look", "running"))
         .collect();
     home.subagents(THREE, &agents);
-    // From the message: who it goes to, Attach, Send, a new session, the search and
-    // the map.
-    home.keys("tab tab tab tab tab tab");
+    // From the message: who it goes to, Attach, Send, a new session, the search,
+    // the one that loads them all, the minimal view and the map.
+    home.keys("tab tab tab tab tab tab tab tab");
     let on = |home: &mut Home, keys: &'static str, name: &str| {
         home.keys(keys);
         home.redraw();
@@ -411,11 +411,11 @@ fn the_keyboard_goes_through_the_map(cx: &mut TestAppContext) {
     // Its subagents over a few are a count, under its card.
     let count = |home: &mut Home| home.heard_of("command-center-map-agent").len();
     assert_eq!(count(&mut home), 3);
-    on(&mut home, "down", "Explore 1, Look");
+    on(&mut home, "down", "Explore 7, Look");
     on(&mut home, "down down down", "4 more subagents");
     on(&mut home, "enter", "3. Three");
     assert_eq!(count(&mut home), 7);
-    on(&mut home, "down", "Explore 1, Look");
+    on(&mut home, "down", "Explore 7, Look");
     on(&mut home, "up", "3. Three");
     home.click("command-center-agents-more-42");
     home.redraw();
@@ -695,7 +695,7 @@ fn coming_back_to_the_map_shows_where_the_arrows_are(cx: &mut TestAppContext) {
     let mut home = Home::with_quiet(cx, 60);
     home.unfold();
     home.click("command-center-message");
-    home.keys("tab tab tab tab tab tab end");
+    home.keys("tab tab tab tab tab tab tab tab end");
     home.redraw();
     for width in [1500., 700.] {
         home.cx.simulate_resize(size(px(width), px(600.)));
@@ -707,7 +707,7 @@ fn coming_back_to_the_map_shows_where_the_arrows_are(cx: &mut TestAppContext) {
         }
         home.click("command-center-message");
         assert!(!home.in_sight("command-center-pill-61"), "{width}");
-        home.keys("tab tab tab tab tab tab");
+        home.keys("tab tab tab tab tab tab tab tab");
         home.redraw();
         assert!(home.in_sight("command-center-pill-61"), "{width}");
         let (screen, card) = (
@@ -793,7 +793,7 @@ fn the_row_of_the_arrows_does_not_fold(cx: &mut TestAppContext) {
     home.ask(ONE, "o", write("Name it"));
     home.ask(TWO, "t", write("Name it"));
     let _served = home.no_room();
-    home.keys("tab tab tab tab tab tab right");
+    home.keys("tab tab tab tab tab tab tab tab right");
     home.answered_there(TWO, "t", "x");
     assert!(home.active().starts_with("Two, idle"), "{}", home.active());
     home.keys("enter");
@@ -816,9 +816,9 @@ fn the_arrows_reach_every_subagent(cx: &mut TestAppContext) {
         home.cx.simulate_resize(size(px(width), px(700.)));
         home.redraw();
         home.redraw();
-        home.keys("tab tab tab tab tab tab right right down down down down enter");
+        home.keys("tab tab tab tab tab tab tab right right down down down down enter");
         home.redraw();
-        for id in &ids {
+        for id in ids.iter().rev() {
             home.keys("down");
             home.redraw();
             let active = home.active();
@@ -828,7 +828,7 @@ fn the_arrows_reach_every_subagent(cx: &mut TestAppContext) {
         home.keys("down");
         assert_eq!(home.active(), "Show fewer");
         home.keys("up");
-        assert!(home.active().contains(", s39, "));
+        assert!(home.active().contains(", s0, "));
         // A change leaves it where it is.
         home.redraw();
         let last = home.bounds("command-center-agent-2-39");
@@ -842,7 +842,7 @@ fn the_arrows_reach_every_subagent(cx: &mut TestAppContext) {
         assert_eq!(home.talks_to(), "New session in A");
         home.keys("down down enter");
         home.redraw();
-        assert_eq!(home.talks_to(), "Three ↳ Explore 2");
+        assert_eq!(home.talks_to(), "Three ↳ Explore 39");
     }
 }
 
@@ -853,7 +853,7 @@ fn the_arrows_go_to_what_takes_the_place(cx: &mut TestAppContext) {
     let mut home = Home::with_quiet(cx, 60);
     home.unfold();
     home.click("command-center-message");
-    home.keys("tab tab tab tab tab tab end left left");
+    home.keys("tab tab tab tab tab tab tab tab end left left");
     home.redraw();
     assert_eq!(home.active(), "Quiet 57, not opened yet, A");
     let close = |home: &mut Home, tab: usize| {
@@ -882,7 +882,11 @@ fn the_arrows_stay_on_their_subagent(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
     let _served = serve(vec![asleep("nap")], Vec::new(), &mut home.cx);
     let list = |home: &mut Home, ids: std::ops::Range<usize>, status: &str| {
-        let ids: Vec<String> = ids.map(|n| format!("s{n}")).collect();
+        let mut ids: Vec<String> = ids.map(|n| format!("s{n}")).collect();
+        if status == "completed" {
+            // The ones listed first are the ones kept.
+            ids.reverse();
+        }
         let agents: Vec<_> = ids
             .iter()
             .map(|id| (id.as_str(), id.as_str(), status))
@@ -890,17 +894,17 @@ fn the_arrows_stay_on_their_subagent(cx: &mut TestAppContext) {
         home.subagents(ONE, &agents);
     };
     list(&mut home, 0..60, "running");
-    home.keys("tab tab tab tab tab tab down down down down enter end up up up");
-    assert!(home.active().contains(", s58, "), "{}", home.active());
-    // The ones left out go to the end.
+    home.keys("tab tab tab tab tab tab tab tab down down down down enter end up up up");
+    assert!(home.active().contains(", s1, "), "{}", home.active());
+    // The ones left out stay while they work.
     list(&mut home, 5..60, "running");
-    assert!(home.active().contains(", s58, "), "{}", home.active());
-    // Of the finished ones a session keeps 50.
+    assert!(home.active().contains(", s1, "), "{}", home.active());
+    // Of the finished ones a session keeps 50, and it goes.
     list(&mut home, 0..60, "completed");
-    assert!(home.active().contains(", s49, "), "{}", home.active());
+    assert!(home.active().contains(", s10, "), "{}", home.active());
     assert!(home.in_sight("command-center-agent-0-49"));
-    list(&mut home, 0..60, "running");
-    assert!(home.active().contains(", s49, "), "{}", home.active());
+    list(&mut home, 10..60, "running");
+    assert!(home.active().contains(", s10, "), "{}", home.active());
     home.keys("end up");
     assert_eq!(home.active(), "Show fewer");
     list(&mut home, 0..60, "completed");
@@ -921,7 +925,7 @@ fn a_held_enter_only_folds_the_subagents(cx: &mut TestAppContext) {
         .map(|id| (id.as_str(), "Look", "running"))
         .collect();
     home.subagents(ONE, &agents);
-    home.keys("tab tab tab tab tab tab down down down down enter end up");
+    home.keys("tab tab tab tab tab tab tab tab down down down down enter end up");
     assert_eq!(home.active(), "Show fewer");
     home.cx.simulate_keystrokes("enter");
     home.redraw();
@@ -996,7 +1000,7 @@ fn the_map_gets_the_keyboard_back(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
     home.all_ask(confirm);
     home.redraw();
-    home.keys("tab tab tab tab tab tab right");
+    home.keys("tab tab tab tab tab tab tab right");
     assert_eq!(home.active(), "2. Two, needs you, A");
     act(&home.workspace, &mut home.cx, |ws, window, cx| {
         ws.open_explorer(window, cx)

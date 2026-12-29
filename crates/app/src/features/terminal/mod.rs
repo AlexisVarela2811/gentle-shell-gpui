@@ -934,6 +934,11 @@ impl TerminalView {
         self.relay.as_ref().map(|relay| relay.machine.as_str())
     }
 
+    /// What the pane says went wrong: its shell didn't start, or was cut off.
+    pub(crate) fn error(&self) -> Option<&SharedString> {
+        self.error.as_ref()
+    }
+
     /// The machine (its key) and the relay's id of the shell this pane
     /// shows from another machine; `None` for a shell of this computer.
     pub(crate) fn relay_terminal(&self) -> Option<(&str, &str)> {

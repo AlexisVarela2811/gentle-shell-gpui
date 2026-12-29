@@ -849,7 +849,7 @@ impl ExplorerView {
         .child(
             Icon::new(IconName::FolderClock)
                 .small()
-                .text_color(ui::accent()),
+                .text_color(ui::accent_icon()),
         )
         .child(
             div()
@@ -921,7 +921,7 @@ impl ExplorerView {
         self.row_frame(("explorer-row", i), format!("explorer-row-{i}"), row, cx)
             .aria_label(entry.name.clone())
             .child(Icon::new(icon).small().text_color(if entry.is_dir {
-                ui::accent()
+                ui::accent_icon()
             } else {
                 ui::muted()
             }))

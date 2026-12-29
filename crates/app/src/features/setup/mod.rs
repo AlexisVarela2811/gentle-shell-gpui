@@ -742,13 +742,14 @@ pub fn run_checks(words: &Words) -> Vec<Check> {
 
 /// gentle-ai's managed install brings its own Node.js and Gentle AI, and
 /// gentle-ai is what repairs and updates it (its TUI, in a terminal), never
-/// the launcher's `upgrade` or `setup`: they would change files it verifies.
+/// the launcher's `upgrade` or `setup`, nor npm in a backend: they would
+/// change files it verifies, or install a second copy.
 fn for_managed_install(id: CheckId, status: Status, fix: Fix, words: &Words) -> (Status, Fix) {
     let ok = matches!(status, Status::Ok(_));
     match id {
         CheckId::Node if !ok => (Status::Ok(words.managed_node.clone()), Fix::None),
         CheckId::Go if !ok => (Status::Ok(words.managed_go.clone()), Fix::None),
-        CheckId::GentleShell | CheckId::Setup if fix == Fix::Auto => {
+        CheckId::GentleShell | CheckId::Setup if fix != Fix::None => {
             (status, Fix::Terminal("gentle-ai".into()))
         }
         _ => (status, fix),
@@ -926,6 +927,22 @@ mod tests {
                 (missing(), Fix::Terminal("gentle-ai".into()))
             );
         }
+        // A backend's fixes are commands, the launcher's own or npm's.
+        for (id, command) in [
+            (GentleShell, "npm install -g gentle-pi"),
+            (GentleShell, "gentle-shell upgrade"),
+            (Setup, "gentle-shell setup"),
+        ] {
+            assert_eq!(
+                for_managed_install(id, missing(), Fix::Terminal(command.into()), &words),
+                (missing(), Fix::Terminal("gentle-ai".into()))
+            );
+        }
+        let ok = Status::Ok("gentle-shell 5.0.0".into());
+        assert_eq!(
+            for_managed_install(GentleShell, ok.clone(), Fix::None, &words),
+            (ok, Fix::None)
+        );
         assert_eq!(
             for_managed_install(Git, missing(), Fix::Auto, &words),
             (missing(), Fix::Auto)

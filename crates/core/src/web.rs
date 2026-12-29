@@ -79,21 +79,23 @@ pub fn loopback_url(text: &str) -> Option<String> {
 /// same scheme, host and port (any letter case) and the same path, query and
 /// fragment, a trailing `/` aside.
 pub fn same_page(a: &str, b: &str) -> bool {
-    fn key(url: &str) -> (String, &str) {
-        let url = url.trim().trim_end_matches('/');
-        let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
-        let at = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let (host, tail) = rest.split_at(at);
-        (
-            format!(
-                "{}://{}",
-                scheme.to_ascii_lowercase(),
-                host.to_ascii_lowercase()
-            ),
-            tail,
-        )
-    }
-    key(a) == key(b)
+    page_key(a) == page_key(b)
+}
+
+/// What two URLs of the [`same_page`] have in common.
+pub fn page_key(url: &str) -> (String, &str) {
+    let url = url.trim().trim_end_matches('/');
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    let at = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (host, tail) = rest.split_at(at);
+    (
+        format!(
+            "{}://{}",
+            scheme.to_ascii_lowercase(),
+            host.to_ascii_lowercase()
+        ),
+        tail,
+    )
 }
 
 /// `url` as a web view can load it: parsed and written back by the URL

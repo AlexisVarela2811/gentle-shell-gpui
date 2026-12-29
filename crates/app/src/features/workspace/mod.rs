@@ -53,6 +53,7 @@ mod actions;
 mod all_sessions;
 mod badge;
 mod browser_pane;
+mod close_session;
 mod closed;
 mod command_center;
 mod commands;
@@ -82,6 +83,7 @@ mod view;
 mod which_key;
 
 pub(crate) use all_sessions::SessionKey;
+pub(crate) use tab_panel::keyed_menu_item;
 #[cfg(test)]
 pub(crate) use view::tests::isolated as isolate_test_homes;
 #[cfg(all(test, unix))]
@@ -260,16 +262,22 @@ impl Pane {
             let (machine, id) = view.relay_terminal()?;
             return crate::features::remote::terminal_folder(machine, id, cx);
         }
-        let view = (self.item.kind == PaneKind::File)
-            .then(|| {
-                self.item
-                    .view
-                    .clone()
-                    .downcast::<crate::features::files::FileView>()
-                    .ok()
-            })
-            .flatten()?;
-        view.read(cx).machine_folder().cloned()
+        self.file_view()?.read(cx).machine_folder().cloned()
+    }
+
+    fn file_view(&self) -> Option<Entity<crate::features::files::FileView>> {
+        (self.item.kind == PaneKind::File)
+            .then(|| self.item.view.clone().downcast().ok())
+            .flatten()
+    }
+
+    /// Why a file or a terminal pane just opened has nothing to show but that:
+    /// its file can't be shown, or its shell didn't start.
+    fn refused(&self, cx: &App) -> Option<String> {
+        if let Some(view) = self.terminal_view() {
+            return view.read(cx).error().map(ToString::to_string);
+        }
+        self.file_view()?.read(cx).refused()
     }
 
     /// Re-read the title and activity; whether any changed.
@@ -613,7 +621,7 @@ impl Render for DragChip {
             .child(
                 Icon::new(IconName::GripHorizontal)
                     .xsmall()
-                    .text_color(ui::petal()),
+                    .text_color(ui::accent_icon()),
             )
             .child(self.0.clone())
     }

@@ -135,6 +135,9 @@ pub(super) struct Backend {
     /// The file the current start is resuming, kept after `pending_session` is
     /// taken until the launch succeeds (`session_file` takes over) or fails.
     pub(super) launching_session: Option<PathBuf>,
+    /// This computer's server was asked to run its agent, and hasn't said in
+    /// which session yet ([`super::SessionView::opening_here`]).
+    pub(super) opening: bool,
     /// A new Gentle Shell was installed mid-turn: restart on it once idle.
     pub(super) restart_pending: bool,
     /// How far its last start got, for the diagnostics.
@@ -186,6 +189,7 @@ impl Backend {
             prompt_for: 0,
             pending_session: None,
             launching_session: None,
+            opening: false,
             restart_pending: false,
             startup: Default::default(),
             preload: Preload::Off,

@@ -300,11 +300,17 @@ impl RenderOnce for ActionButton {
         let icon_only = self.label.is_none() && !self.caret;
         let interactive = !self.disabled && !self.loading;
         let selected = self.is_selected() || self.is_open();
+        // A selected or open button is washed with the accent.
+        let accent_icon = if selected {
+            ui::accent_icon_tinted()
+        } else {
+            ui::accent_icon()
+        };
         let icon_color = match self.variant {
             _ if filled => on_accent,
-            _ if selected => accent,
+            _ if selected => accent_icon,
             Variant::Ghost if self.label.is_some() => ui::muted(),
-            _ => accent,
+            _ => accent_icon,
         };
         let text_color = self.label_color.unwrap_or(match self.variant {
             _ if filled => on_accent,
@@ -438,7 +444,11 @@ impl RenderOnce for ActionButton {
                     }),
             )
             .when(self.caret, |d| {
-                d.child(Icon::new(IconName::ChevronDown).xsmall().text_color(accent))
+                d.child(
+                    Icon::new(IconName::ChevronDown)
+                        .xsmall()
+                        .text_color(accent_icon),
+                )
             })
             .refine_style(&caller)
             // After `test_support()`, as the Kit's own controls do: the

@@ -313,7 +313,7 @@ pub(super) fn review_confirm_card(
                         .child(
                             Icon::new(IconName::ShieldCheck)
                                 .small()
-                                .text_color(ui::accent()),
+                                .text_color(ui::accent_icon_tinted()),
                         ),
                 )
                 .child(

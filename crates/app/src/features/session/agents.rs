@@ -781,7 +781,7 @@ pub(super) fn job_row(
     // The running marker is an icon, not a text glyph: `⧗` is missing from
     // the fonts of minimal Linux installs (WSLg) and drew as an empty box.
     let marker = match row.outcome {
-        JobOutcome::Running => ui::spinner(Size::XSmall, ui::accent()).into_any_element(),
+        JobOutcome::Running => ui::spinner(Size::XSmall, ui::accent_icon()).into_any_element(),
         JobOutcome::Succeeded => div()
             .text_color(ui::success())
             .child("✓")
@@ -2161,7 +2161,7 @@ impl SessionView {
                     let key = (id.clone(), ix);
                     let open = self.agents_panel.expanded_tools.contains(&key);
                     let status: AnyElement = if *running {
-                        ui::spinner(Size::XSmall, ui::accent()).into_any_element()
+                        ui::spinner(Size::XSmall, ui::accent_icon()).into_any_element()
                     } else if *is_error {
                         Icon::new(IconName::X)
                             .xsmall()

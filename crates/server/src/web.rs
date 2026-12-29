@@ -81,7 +81,8 @@
 //! site asks for ([`same_site`], any method but `GET`): `Sec-Fetch-Site:
 //! cross-site`, or an `Origin` other than this server's own, gets 403, and a `POST` must be
 //! `application/json` (415), which a page elsewhere can't send without
-//! CORS. API answers are never cached. Any process on this machine can
+//! CORS. No page may show an answer in a frame.
+//! API answers are never cached. Any process on this machine can
 //! send those headers, so the prefix, which only the owner and `tailscale
 //! serve` know, is what keeps another account out.
 //!
@@ -1527,7 +1528,7 @@ fn send(
     };
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{cache}\
-         Connection: close\r\n\r\n",
+         X-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes())?;

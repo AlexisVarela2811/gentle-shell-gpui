@@ -33,9 +33,10 @@ respecting user sessions and existing security boundaries. If no suitable tool i
 instead of claiming the validation passed. The project's own test suites \
 (`npx playwright test`, Cypress) run as usual.
 - To check a desktop app you build (a GUI, an Electron or native app), use the `screen` tool or \
-`gentle-screen`: `gentle-screen launch -- <command>` starts it and prints its window, `screenshot \
+`gentle-screen`: `gentle-screen launch -- <command>` starts it and prints its window and the pid to quit, `screenshot \
 --window <id>` shows it to you, `click <id> <x> <y>` (pixels of that screenshot), `type <id> \"text\"`, \
-`key <id> cmd+s`, `scroll <id> 300`, then a screenshot again to check; `quit <pid>` when done. Input \
+`key <id> cmd+s`, `scroll <id> 300`, then a screenshot again to check; `quit <pid>` when done. On macOS \
+the launch also lists what the window has as numbered text, and `elements <id>` does again: prefer it, and `--element N` instead of x and y. Input \
 only reaches apps you launched that way, never the user's. Run `gentle-screen` alone for every command.
 ";
 

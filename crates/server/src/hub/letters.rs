@@ -146,7 +146,10 @@ fn entry(letter: &Letter, called: impl Fn(&str) -> Option<String>) -> Value {
         End::Itself => json!({}),
         End::Subagent(id) => json!({"subagent": id, "name": called(id)}),
         End::Other { id, name } => json!({"session": id, "name": name}),
-        End::Linked { machine, session } => {
+        End::Linked {
+            machine, session, ..
+        } => {
+            let machine = &gentle_core::intercom::plain_machine(machine).to_owned();
             let name = session.as_ref().map(|name| format!("{name} · {machine}"));
             json!({"linked": true, "name": name.as_ref().unwrap_or(machine)})
         }
@@ -330,12 +333,36 @@ mod tests {
         assert_eq!(post.since(post.count()), [json!(null); 0]);
     }
 
+    /// The phone reads what people call the machine, not the intercom.
+    #[test]
+    fn a_linked_machine_is_called_by_its_plain_name() {
+        let named = |machine: &str, session: Option<&str>| {
+            let away = End::Linked {
+                machine: machine.into(),
+                session: session.map(str::to_owned),
+                activation: None,
+            };
+            let letter = Letter {
+                id: None,
+                from: End::Itself,
+                to: away,
+                said: Said::Message,
+                text: "Hi".into(),
+            };
+            entry(&letter, |_| None)["to"]["name"].clone()
+        };
+        assert_eq!(named("box.app", Some("Api")), "Api · box");
+        assert_eq!(named("box.app", None), "box");
+        assert_eq!(named("workbox", None), "workbox");
+    }
+
     #[test]
     fn a_message_between_linked_machines_is_whole_with_both_ends_in_any_order() {
         let session = Some("Api".to_string());
         let away = End::Linked {
             machine: "box".into(),
             session,
+            activation: None,
         };
         let told = |from: &End, to: &End, id: Option<&str>| {
             let letter = Letter {

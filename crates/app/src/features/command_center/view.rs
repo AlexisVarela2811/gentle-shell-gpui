@@ -5,9 +5,10 @@
 use std::rc::Rc;
 
 use gentle_core::command_center::{
-    OWN_WORDS, PANEL_WIDTH, SessionEntry, SessionState, Site, one_line, panel_beside,
+    OWN_WORDS, PANEL_WIDTH, SessionEntry, SessionState, Site, Subagents, one_line, panel_beside,
     subagents_listed, totals, waited, without_marks,
 };
+use gentle_core::resources::Kind;
 use gentle_core::tools::TodoTask;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::A11yDisabledExt as _;
@@ -20,7 +21,10 @@ use gpui_kit::*;
 use pi_rpc::UiAnswer;
 use pi_rpc::desktop_rpc::SessionQuestionContext;
 
-use super::map::{count_words, entry_words, number_badge, state_words, tasks_done, unreached};
+use super::map::{
+    count_words, entry_words, fold_icon, fold_label, number_badge, state_words, tasks_done,
+    unreached,
+};
 use super::{
     CONTEXT, Chosen, CommandCenter, CommandCenterEvent, KEYS, LINE_MOST, Note, Part, Place,
     Recipient, Standing, Talk,
@@ -35,7 +39,7 @@ use crate::features::session::command_center::{
 };
 use crate::features::session::message::Attached;
 use crate::features::session::{SessionView, now_ms, prose, voice_confirm_card};
-use crate::features::workspace::SessionKey;
+use crate::features::workspace::{OpenWorkspaces, SessionKey, keyed_menu_item};
 use crate::shared::button::ActionButton;
 use crate::shared::{language, ui};
 
@@ -44,11 +48,13 @@ use crate::shared::{language, ui};
 pub const TARGET_MENU: &str = "command-center-target";
 /// The same, the one of where a new session goes.
 pub const NEW_MENU: &str = "command-center-new";
+/// The same, the picker of the chosen session's profile.
+pub const PROFILE_MENU: &str = "command-center-profile";
 
 /// The lines shown at first of what a session last said, and the most letters
 /// drawn and read out, more than they hold: the rest shows when asked for.
 const SAID_LINES: usize = 12;
-const SAID_MOST: usize = 2000;
+pub(super) const SAID_MOST: usize = 2000;
 
 /// The letters shown at first of each thing the agent told about its question,
 /// about two lines: with the five of them, the options are still in sight.
@@ -62,7 +68,7 @@ const FAILURE_LINES: usize = 6;
 const NEWS_MOST: usize = 3;
 
 /// The room on the panel's right for its scrollbar, px at 100 %.
-const PANEL_RIGHT: f32 = 14.;
+pub(super) const PANEL_RIGHT: f32 = 14.;
 
 /// The line under the field, px at 100 %: as high as its buttons.
 const LINE: f32 = 24.;
@@ -80,6 +86,7 @@ const GAP: f32 = 16.;
 
 /// The tasks of a long list shown around the one under way.
 const TASKS_MOST: usize = 7;
+const RESOURCES_MOST: usize = 5;
 
 /// The subagents of a long list shown at first.
 const SUBAGENTS_MOST: usize = 5;
@@ -158,7 +165,7 @@ fn strip(of: &Attached, remove: Option<Remove>, cx: &App) -> Option<Div> {
 }
 
 /// A button Tab reaches, with a line around it that is seen at a glance.
-fn reached(button: ActionButton) -> ActionButton {
+pub(super) fn reached(button: ActionButton) -> ActionButton {
     ui::tab_stop(button).focus_visible(focused)
 }
 
@@ -195,6 +202,7 @@ impl Render for CommandCenter {
         self.note_keyboard(window, cx);
         self.follow_time(cx);
         self.follow_motion(window, cx);
+        self.follow_profile(window, cx);
         self.drawn = self.on_screen();
         let available = self.available(window);
         let beside = panel_beside(available.width) && !self.sessions.is_empty();
@@ -264,6 +272,8 @@ impl Render for CommandCenter {
             self.map_at.set(None);
             let width = available.width - PANEL_WIDTH - 3. * GAP;
             let map = self.render_map(width, None, window, cx);
+            // The map says first what is told now.
+            let panel = panel.children(self.render_noted(window, cx));
             return screen
                 .gap_4()
                 .p_4()
@@ -383,7 +393,7 @@ impl CommandCenter {
 
     /// Brings in sight the `part` of the panel, or of the only column, that got
     /// the keyboard: `focus` is its own, or of what holds it.
-    fn follows<E: ParentElement + Styled>(
+    pub(super) fn follows<E: ParentElement + Styled>(
         &self,
         part: E,
         focus: &FocusHandle,
@@ -737,25 +747,34 @@ impl CommandCenter {
             .on_open_change(|open, window, cx| popover_open(TARGET_MENU, *open, window, cx))
     }
 
-    /// Starts a new session with what is written: it asks where, unless there
-    /// is a single place. The message creates it.
-    fn render_new(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let id = NEW_MENU;
+    /// Starts a new session with what is written: it asks where, and its last
+    /// row goes to the workspaces' panel, for a place that isn't there. The
+    /// message creates it.
+    fn render_new(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let height = rems(MENU_MAX_HEIGHT / 16.).to_pixels(window.rem_size());
-        let new = button(id, language::text(cx, "command_center.new_session"))
-            .icon(Icon::new(IconName::Plus));
-        let mut places = self.places(cx);
-        if places.len() > 1 {
-            let view = cx.entity().downgrade();
-            let menu = menu_of(view, height, Self::places, Self::start_new);
-            return new
-                .dropdown_menu(menu)
-                .on_open_change(|open, window, cx| popover_open(NEW_MENU, *open, window, cx))
-                .into_any_element();
-        }
-        let place = places.remove(0);
-        new.on_click(cx.listener(move |this, _, window, cx| this.start_new(&place, window, cx)))
-            .into_any_element()
+        let view = cx.entity().downgrade();
+        let places = menu_of(view.clone(), height, Self::places, Self::start_new);
+        button(NEW_MENU, language::text(cx, "command_center.new_session"))
+            .icon(Icon::new(IconName::Plus))
+            .dropdown_menu(move |menu, window, cx| {
+                let view = view.clone();
+                let another = language::text(cx, "command_center.new_session_elsewhere");
+                places(menu, window, cx).separator().item(
+                    keyed_menu_item(another.clone(), &OpenWorkspaces)
+                        .accessibility_label(another)
+                        .on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |this, cx| this.another_place(window, cx));
+                        }),
+                )
+            })
+            .on_open_change(|open, window, cx| popover_open(NEW_MENU, *open, window, cx))
+    }
+
+    /// The workspaces' panel, over this screen, which stays as it is.
+    fn another_place(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // It was on the menu, not on the map under it.
+        self.map.left_at = Some(window.mouse_position());
+        cx.emit(CommandCenterEvent::Workspaces);
     }
 
     /// `choice`, taken from a menu, gets what is written.
@@ -943,6 +962,38 @@ impl CommandCenter {
             }))
     }
 
+    /// Closes the session `key`: not one out of reach, nor one that can't
+    /// close alone, nor while one of its subagents is the chosen one.
+    fn close_button(&self, key: &SessionKey, cx: &mut Context<Self>) -> Option<ActionButton> {
+        let shares = match key {
+            SessionKey::Saved { tab, .. } => self.shared_tabs.contains(tab),
+            _ => false,
+        };
+        // Off the list, its machine can't be told.
+        let removed = self.agent(key).is_some_and(|agent| {
+            let machines = remote::get(cx).map_or(&[][..], |state| state.machines());
+            let mut machines = machines.iter();
+            let at = agent.read(cx).remote_session();
+            at.is_some_and(|at| machines.all(|known| known.saved.fingerprint != at.machine))
+        });
+        let subagent = self.recipient().is_some_and(|to| to.subagent.is_some());
+        if subagent || shares || removed || self.unreached(key, cx) {
+            return None;
+        }
+        let (label, key) = ("command_center.close_session", key.clone());
+        let close = button("command-center-close-session", language::text(cx, label))
+            .icon(Icon::new(IconName::X))
+            .ghost()
+            // As with the one that loads it: the message keeps the keyboard.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.may_act() {
+                    cx.emit(CommandCenterEvent::Close(key.clone()));
+                }
+            }));
+        Some(close)
+    }
+
     /// What needs the user, or what the chosen session is at.
     fn render_panel(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
         let body = match &self.chosen {
@@ -1041,11 +1092,14 @@ impl CommandCenter {
                 list.child(self.enters(1, quiet("command-center-not-opened", say), cx))
             })
             .children(news)
-            .child(self.enters(
-                2,
-                quiet("command-center-hint", language::text(cx, hint)),
-                cx,
-            ))
+            .child(
+                self.enters(
+                    2,
+                    quiet("command-center-hint", language::text(cx, hint))
+                        .debug_selector(|| "command-center-hint".into()),
+                    cx,
+                ),
+            )
     }
 
     /// The sessions that failed, with why, and the ones that finished and
@@ -1150,8 +1204,12 @@ impl CommandCenter {
             Place::Closed => Some("command_center.closed"),
         };
         let agent = self.agent(&key);
+        // Of any link of what it says.
+        let link_menu = agent.as_ref();
+        let link_menu = link_menu.and_then(|agent| agent.read(cx).render_link_menu());
         if let (Some(subagent), Some(agent), None) = (&to.subagent, &agent, gone) {
-            return self.render_subagent(&to, subagent, agent, cx);
+            let panel = self.render_subagent(&to, subagent, agent, cx);
+            return panel.children(link_menu);
         }
         let count = self.for_you.keys().count();
         let number = self.for_you.number(&key).filter(|_| gone.is_none());
@@ -1166,15 +1224,10 @@ impl CommandCenter {
                 .line_clamp(FAILURE_LINES)
                 .text_ellipsis()
         });
-        let loaded = agent
-            .as_ref()
-            .map_or(Loaded::No, |agent| agent.read(cx).loaded(cx));
+        let loaded = self.loaded(&key, cx);
         // Nothing is known of what it needs until it loads.
         let unknown = matches!(loaded, Loaded::No | Loaded::Loading);
-        let away = match &agent {
-            Some(agent) => agent.read(cx).cannot_load(cx),
-            None => self.unreached(&key, cx),
-        };
+        let away = self.cannot_load(&key, cx);
         // Its question already says that it needs the user, and what it does
         // isn't known while it loads, or waits to with its machine there.
         let state = entry
@@ -1251,12 +1304,14 @@ impl CommandCenter {
             let say = say.map(|say| status("command-center-unopened", language::text(cx, say)));
             let load = (!away).then(|| self.load_button(key.clone(), loading, cx));
             let actions = self.part(Part::Actions, h_flex(), cx);
+            let close = self.close_button(&key, cx);
             return panel.children(say).child(
                 actions
                     .flex_wrap()
                     .gap_2()
                     .children(load)
-                    .child(self.open_button("command-center-open", key, cx)),
+                    .child(self.open_button("command-center-open", key, cx))
+                    .children(close),
             );
         }
         let told = reading.as_ref();
@@ -1278,6 +1333,7 @@ impl CommandCenter {
         // Its question can be answered, and the rest of it is still to load.
         let load = (unknown && !away)
             .then(|| self.load_button(key.clone(), loaded == Loaded::Loading, cx));
+        let close = self.close_button(&key, cx);
         let actions = self.part(Part::Actions, h_flex(), cx);
         let actions = self
             .settles(actions, cx)
@@ -1295,6 +1351,7 @@ impl CommandCenter {
             }))
             .children(load)
             .child(self.open_button("command-center-open", key, cx))
+            .children(self.render_profile(cx))
             .when(number.is_some(), |row| {
                 let later = language::text(cx, "command_center.later");
                 row.child(
@@ -1306,7 +1363,8 @@ impl CommandCenter {
                             }
                         })),
                 )
-            });
+            })
+            .children(close);
         let state = agent.map(|agent| {
             let said = agent.read(cx).last_said().map(str::to_string);
             let said = said.map(|said| self.render_said(&to, &said, &agent, cx));
@@ -1326,6 +1384,65 @@ impl CommandCenter {
             .children(answers.map(|answers| self.settles(answers, cx)))
             .child(actions)
             .children(state.map(|state| self.settles(state, cx)))
+            .children(link_menu)
+    }
+
+    /// The chosen session, while its own composer would offer its profile.
+    fn offers_profile(&self, cx: &App) -> Option<Entity<SessionView>> {
+        let to = self.recipient().filter(|to| to.subagent.is_none())?;
+        if self.place(&to.talk, cx) != Place::Here {
+            return None;
+        }
+        let agent = self.agent(&to.talk.key)?;
+        let session = agent.read(cx);
+        let offers = session.loaded(cx) == Loaded::Yes && session.profile_words(cx).is_some();
+        offers.then_some(agent)
+    }
+
+    /// The profile picker opens for the session `of`, or closes.
+    fn pick_profile(&mut self, of: Option<EntityId>, window: &mut Window, cx: &mut Context<Self>) {
+        self.picks_profile = of;
+        popover_open(PROFILE_MENU, of.is_some(), window, cx);
+        cx.notify();
+    }
+
+    /// The picker goes with the session it is of: the button was all that held
+    /// it.
+    fn follow_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let offered = self.offers_profile(cx).map(|agent| agent.entity_id());
+        if self.picks_profile.is_some() && self.picks_profile != offered {
+            self.pick_profile(None, window, cx);
+        }
+    }
+
+    /// The profile the chosen session uses, and its composer's picker of them.
+    fn render_profile(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let agent = self.offers_profile(cx)?;
+        let id = agent.entity_id();
+        let session = agent.read(cx);
+        let words = session.profile_words(cx)?;
+        let shows = self.picks_profile == Some(id);
+        let trigger = button(PROFILE_MENU, words.name)
+            .icon(Icon::new(IconName::Route))
+            .aria_description(words.tip.clone())
+            // Open, it would be over the picker.
+            .when(!shows, |button| button.tooltip(words.tip))
+            .max_w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .dropdown_caret(true);
+        let (opens, closes) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let open = move |window: &mut Window, cx: &mut App| {
+            let _ = opens.update(cx, |this, cx| this.pick_profile(Some(id), window, cx));
+        };
+        // The keyboard goes back by itself, unless something else took it.
+        let close = move |_: bool, window: &mut Window, cx: &mut App| {
+            let _ = closes.update(cx, |this, cx| this.pick_profile(None, window, cx));
+        };
+        let place = StyleRefinement::default().max_w_full().min_w_0();
+        let session =
+            session.profile_popover(agent.downgrade(), trigger, shows, open, Rc::new(close), cx);
+        Some(session.trigger_style(place))
     }
 
     /// The chosen `subagent` of `to`, whose session is `agent`'s: what it
@@ -1545,7 +1662,6 @@ impl CommandCenter {
                     .min_w_0()
                     .child(markdown),
             )
-            .children(agent.read(cx).render_link_menu())
             .when(more, |said| {
                 let label = match self.all_said {
                     true => "command_center.said.less",
@@ -1565,8 +1681,8 @@ impl CommandCenter {
             })
     }
 
-    /// What `agent`'s session is at: what it last `said`, its tasks and its
-    /// subagents.
+    /// What `agent`'s session is at: what it last `said`, its tasks, its
+    /// subagents, its last notice and its resources.
     fn render_state(
         &mut self,
         talk: &Talk,
@@ -1577,7 +1693,10 @@ impl CommandCenter {
         let tasks = self.render_tasks(agent, cx);
         let subagents = agent.read(cx).subagents();
         let subagents = (!subagents.is_empty()).then(|| self.render_agents(talk, subagents, cx));
-        let quiet_now = said.is_none() && tasks.is_none() && subagents.is_none();
+        let notice = self.render_notice(&talk.key, agent, cx);
+        let resources = self.render_resources(agent, cx);
+        let parts = [&said, &tasks, &subagents, &notice, &resources];
+        let quiet_now = parts.iter().all(|part| part.is_none());
         // Until its agent says which session it has, nothing is known of it.
         // One that stopped has its reason in the place of that.
         let nothing = match agent.read(cx) {
@@ -1597,6 +1716,8 @@ impl CommandCenter {
             }))
             .children(tasks)
             .children(subagents)
+            .children(notice)
+            .children(resources)
             .children(nothing.map(|says| quiet("command-center-nothing", language::text(cx, says))))
     }
 
@@ -1609,6 +1730,35 @@ impl CommandCenter {
         cx: &mut Context<Self>,
     ) -> Div {
         use SubagentState::{Running, Waiting};
+        let title = language::text(cx, "command_center.subagents");
+        let hidden = self.map.folds.subagents(&talk.key) == Subagents::Hidden;
+        let of = talk.key.clone();
+        let label = language::text(cx, fold_label(hidden));
+        // Folded, how many there are says what is in there.
+        let count = hidden.then(|| {
+            let count = div().text_xs().text_color(ui::muted());
+            count.child(subagents.len().to_string())
+        });
+        // The same button, which keeps the keyboard.
+        let fold = reached(ActionButton::new("command-center-subagents-fold"))
+            .debug_selector(|| "command-center-subagents-fold".into())
+            .xsmall()
+            .ghost()
+            .icon(fold_icon(hidden))
+            .aria_label(label.clone())
+            .tooltip(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.pressed() {
+                    this.hide_subagents(&of, cx);
+                }
+            }));
+        let fold = self.part(Part::Fold, h_flex(), cx).child(fold);
+        let head = section("command-center-subagents", title);
+        let head = h_flex().gap_2().child(head).children(count).child(fold);
+        let list = v_flex().min_w_0().gap_1().child(head);
+        if hidden {
+            return list;
+        }
         let active = subagents.iter();
         let active: Vec<_> = active
             .map(|subagent| matches!(subagent.state, Running | Waiting))
@@ -1658,8 +1808,7 @@ impl CommandCenter {
         });
         let mut rows: Vec<_> = rows.collect();
         let rest = rows.split_off(rows.len().min(SUBAGENTS_MOST));
-        let title = language::text(cx, "command_center.subagents");
-        let list = section("command-center-subagents", title).children(rows);
+        let list = list.children(rows);
         if subagents.len() <= SUBAGENTS_MOST {
             return list;
         }
@@ -1698,6 +1847,76 @@ impl CommandCenter {
         });
         list.children(rest)
             .child(self.part(Part::Subagents, h_flex(), cx).child(toggle))
+    }
+
+    /// The pages `agent`'s conversation names and the files it wrote: the last
+    /// ones, or all of them.
+    fn render_resources(
+        &mut self,
+        agent: &Entity<SessionView>,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let resources = agent.read(cx).points();
+        let count = resources.len();
+        let shown = match self.all_resources {
+            true => count,
+            false => RESOURCES_MOST,
+        };
+        let rows = resources.into_iter().take(shown).enumerate();
+        let rows: Vec<_> = rows
+            .map(|(ix, resource)| {
+                let (icon, kind) = match resource.kind {
+                    Kind::PullRequest => {
+                        (IconName::GitBranch, "command_center.resource.pull_request")
+                    }
+                    Kind::Issue => (IconName::CircleDot, "command_center.resource.issue"),
+                    Kind::Local => (IconName::Server, "command_center.resource.local"),
+                    Kind::Page => (IconName::Globe, "command_center.resource.page"),
+                    Kind::File => (IconName::FileText, "command_center.resource.file"),
+                };
+                let kind = language::text(cx, kind);
+                let focus = self.agent_focus.entry(resource.at.clone());
+                let focus = focus.or_insert_with(|| cx.focus_handle()).clone();
+                let name = one_line(&resource.name, LINE_MOST);
+                let id = SharedString::from(format!("command-center-resource-{}", resource.at));
+                let row = choice(id, format!("{kind}, {name}"))
+                    .debug_selector(move || format!("command-center-resource-{ix}"));
+                let (whole, agent) = (resource.at.clone(), agent.clone());
+                self.follows(row, &focus, cx)
+                    .track_focus(&focus.tab_index(0).tab_stop(true))
+                    .tooltip(move |window, cx| ui::tooltip(whole.clone()).build(window, cx))
+                    .child(Icon::new(icon).small().text_color(ui::muted()))
+                    .child(div().flex_1().min_w_0().truncate().child(name))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.pressed() {
+                            agent.update(cx, |agent, cx| agent.open_resource(&resource, cx));
+                        }
+                    }))
+                    .test_support()
+            })
+            .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        let title = language::text(cx, "command_center.resources");
+        let list = section("command-center-resources", title).children(rows);
+        Some(list.when(count > RESOURCES_MOST, |list| {
+            let label = match self.all_resources {
+                true => language::text(cx, "command_center.map.fewer"),
+                false => language::text(cx, "command_center.tasks.more")
+                    .replace("{}", &(count - RESOURCES_MOST).to_string()),
+            };
+            let toggle = button("command-center-resources-more", label);
+            let toggle = toggle.xsmall().ghost();
+            list.child(
+                h_flex().child(toggle.on_click(cx.listener(|this, _, _, cx| {
+                    if this.pressed() {
+                        this.all_resources = !this.all_resources;
+                        cx.notify();
+                    }
+                }))),
+            )
+        }))
     }
 
     /// The tasks of `agent`'s session, in the order of its list: around the
@@ -2112,7 +2331,7 @@ fn at_100(size: Size<Pixels>, window: &Window) -> Size<f32> {
 }
 
 /// A part of the panel, under its title.
-fn section(id: &'static str, title: String) -> Div {
+pub(super) fn section(id: &'static str, title: String) -> Div {
     let label = ui::section_label(title.clone());
     let head = div().id(id).role(Role::Heading).aria_label(title);
     v_flex().min_w_0().gap_1().child(head.child(label))
@@ -2229,7 +2448,7 @@ pub(super) fn subagent_words(subagent: &SessionSubagent, cx: &App) -> SubagentWo
 }
 
 /// A row to choose or answer with, which Tab reaches.
-fn choice(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+pub(super) fn choice(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     let row = ui::option_row(id, false)
         .role(Role::Button)
         .aria_label(label)
@@ -2260,7 +2479,7 @@ fn option_words(ix: usize, option: &str, told: Option<&QuestionOption>) -> Div {
 }
 
 /// At most [`SAID_MOST`] letters of `text`.
-fn cut(text: &str) -> String {
+pub(super) fn cut(text: &str) -> String {
     match text.char_indices().nth(SAID_MOST) {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_string(),

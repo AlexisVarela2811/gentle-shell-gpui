@@ -856,7 +856,7 @@ impl PanelView {
         let row_selector = format!("genui-item-{}", item.id);
         let (icon, color) = match item.status {
             Status::Done => (IconName::CircleCheck, ui::success()),
-            Status::Running => (IconName::LoaderCircle, ui::accent()),
+            Status::Running => (IconName::LoaderCircle, ui::accent_icon()),
             Status::Failed => (IconName::CircleX, ui::danger()),
             Status::Skipped => (IconName::Ban, ui::faint()),
             Status::Pending => (IconName::Circle, ui::faint()),

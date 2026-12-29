@@ -11,6 +11,7 @@
 mod attach;
 mod map;
 mod motion;
+mod notice;
 mod traffic;
 mod view;
 mod voice;
@@ -23,6 +24,7 @@ use std::time::{Duration, Instant};
 use gentle_core::command_center::{
     ForYou, OWN_WORDS, Said as What, SessionEntry, SessionState, Site, Traffic, one_line, own_words,
 };
+use gentle_core::notices::Seen;
 use gentle_core::remote_machines::THIS_MACHINE;
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::text::TextViewState;
@@ -44,9 +46,10 @@ use crate::shared::language;
 use attach::{can_be_saved, image_name, restored};
 use map::Map;
 use motion::{Turn, Unfolding};
+use notice::NoticeText;
 use voice::{Destination, Dictation};
 
-pub use view::{NEW_MENU, TARGET_MENU, needs_you_text};
+pub use view::{NEW_MENU, PROFILE_MENU, TARGET_MENU, needs_you_text};
 
 /// Its key context.
 pub const CONTEXT: &str = "GentleCommandCenter";
@@ -71,12 +74,19 @@ pub enum CommandCenterEvent {
     NewSession(Message, Option<String>),
     /// Show a session in its tab.
     Open(SessionKey),
+    /// Close a session, once the user agrees when it isn't quiet.
+    Close(SessionKey),
     /// Show a session in its tab, with its Agents window on that subagent.
     OpenAgents(SessionKey, String),
     /// Give a session with no tab open its own, behind this screen, and this
     /// message, which [`CommandCenter::send_opened`] sends. With none, it is
     /// only loaded ([`CommandCenter::load_opened`]).
     OpenBehind(SessionKey, Option<Message>),
+    /// The same of each session [`CommandCenter::to_load`] gives, for
+    /// [`CommandCenter::load_all`].
+    LoadAll,
+    /// Open the panel of the workspaces over this screen.
+    Workspaces,
     /// What is written and not sent, or who it is for, changed: it is to be
     /// saved ([`CommandCenter::unsent`]).
     Unsent,
@@ -149,6 +159,9 @@ pub struct CommandCenter {
     own_words: Vec<OwnWords>,
     /// A first message, while the user chooses the folder it goes to.
     first: Option<Message>,
+    /// The panel it asked for ([`CommandCenterEvent::Workspaces`]), or the
+    /// explorer that one leads to, is open: what is picked there is for it.
+    picks: bool,
     /// The messages taken by sessions whose agent didn't say yet whether it
     /// takes them.
     on_the_way: Vec<OnTheWay>,
@@ -168,6 +181,19 @@ pub struct CommandCenter {
     all_about: bool,
     /// The panel shows every task of a long list.
     all_tasks: bool,
+    all_resources: bool,
+    /// And every open session that got nothing of its notice.
+    all_missed: bool,
+    /// The texts of that notice, by whose each one is.
+    notice_texts: HashMap<String, NoticeText>,
+    /// Which one it is.
+    notice_read: Option<Seen>,
+    /// What the user saw of the last notice of each session, by choosing it,
+    /// while the app is open.
+    seen_notices: HashMap<SessionKey, Seen>,
+    /// The chosen session, and what its card says of its last notice, if it did
+    /// as it was chosen: it stays there until the user leaves it.
+    marked: Option<(SessionKey, Option<String>)>,
     /// And every subagent; the ones past the first take this height, px at
     /// 100 %, once their list unfolds.
     all_subagents: bool,
@@ -179,8 +205,9 @@ pub struct CommandCenter {
     /// The options of a question that have a number.
     option_focus: [FocusHandle; KEYS],
     /// The parts of the panel that hold its buttons ([`Part`]).
-    part_focus: [FocusHandle; 4],
-    /// The rows of the subagents listed, by their id.
+    part_focus: [FocusHandle; 5],
+    /// The rows of the subagents listed, by their id, of the resources, by
+    /// where they are, and what the notice has.
     agent_focus: HashMap<String, FocusHandle>,
     /// What has the keyboard, once it was brought in sight.
     in_sight: Rc<RefCell<Option<FocusHandle>>>,
@@ -200,6 +227,12 @@ pub struct CommandCenter {
     /// What the sessions, their subagents and the user tell each other, by
     /// the milliseconds since `began`.
     traffic: Traffic<SessionKey>,
+    /// Whether what it says was last in the panel, the note of the panel under
+    /// the pointer, and where the first one goes there, px at 100 % from the
+    /// top of what the panel says.
+    noted_beside: bool,
+    noted_on: Option<u64>,
+    noted_at: Rc<Cell<f32>>,
     began: Instant,
     /// Whether the screen shows.
     shows: bool,
@@ -216,9 +249,14 @@ pub struct CommandCenter {
     map_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The user had the chosen session loaded, and did nothing since but write.
     load: Option<Load>,
+    /// The session whose profile picker is open.
+    picks_profile: Option<EntityId>,
     /// The tab the user came from, by its id, and what had the keyboard there:
     /// the window goes back to them.
     pub came_from: Option<(usize, Option<WeakFocusHandle>)>,
+    /// The tabs not built yet that have more than one pane, by their id: none
+    /// of their sessions can close alone.
+    pub shared_tabs: HashSet<usize>,
 }
 
 /// A conversation to write to: the one the session `key` showed when it was
@@ -301,6 +339,8 @@ enum Part {
     /// What ends a list of several.
     Ends,
     Actions,
+    /// What folds the subagents away, over them.
+    Fold,
     Subagents,
 }
 
@@ -481,6 +521,7 @@ impl CommandCenter {
             titles: HashMap::new(),
             own_words: Vec::new(),
             first: None,
+            picks: false,
             on_the_way: Vec::new(),
             note: None,
             fading: None,
@@ -490,6 +531,12 @@ impl CommandCenter {
             all_said: false,
             all_about: false,
             all_tasks: false,
+            all_resources: false,
+            all_missed: false,
+            notice_texts: HashMap::new(),
+            notice_read: None,
+            seen_notices: HashMap::new(),
+            marked: None,
             all_subagents: false,
             unfolding: None,
             rest_tall: Rc::default(),
@@ -502,12 +549,16 @@ impl CommandCenter {
             panel_scroll: ScrollHandle::new(),
             beside: None,
             came_from: None,
+            shared_tabs: HashSet::new(),
             had_keyboard: None,
             press: None,
             drawn: (None, None, None),
             size: Rc::default(),
             map: Map::new(window, cx),
             traffic: Traffic::default(),
+            noted_beside: false,
+            noted_on: None,
+            noted_at: Rc::default(),
             began: cx.background_executor().now(),
             shows: false,
             lighting: None,
@@ -516,6 +567,7 @@ impl CommandCenter {
             back: None,
             map_at: Rc::default(),
             load: None,
+            picks_profile: None,
         }
     }
 
@@ -824,9 +876,11 @@ impl CommandCenter {
         self.move_talk(&self.talk(from, cx), &self.talk(&to, cx));
     }
 
-    /// What was chosen, written and put off of `from` is of `to`.
+    /// What was chosen, written, put off and told of `from` is of `to`.
     fn move_talk(&mut self, from: &Talk, to: &Talk) {
         self.for_you.rekey(&from.key, &to.key);
+        self.traffic
+            .rekey(|key| (*key == from.key).then(|| to.key.clone()));
         let chosen = self.chosen.iter_mut().map(|chosen| &mut chosen.to);
         let returned = self.returned.iter_mut().filter_map(|back| back.to.as_mut());
         let voice = self.voice.as_mut();
@@ -866,8 +920,8 @@ impl CommandCenter {
         }
     }
 
-    /// A session no tab had is in one now: what was chosen, written and put
-    /// off of it follows it there.
+    /// A session no tab had is in one now: what was chosen, written, put off
+    /// and told of it follows it there.
     fn follow_opened(&mut self, cx: &App) {
         let put_off = self.for_you.put_off().map(|key| self.talk(key, cx));
         let mut talks: Vec<_> = put_off.collect();
@@ -883,21 +937,37 @@ impl CommandCenter {
                 self.move_talk(&talk, &to);
             }
         }
+        let mut traffic = std::mem::take(&mut self.traffic);
+        traffic.rekey(|key| match key {
+            SessionKey::Detached { machine, session } if self.entry(key).is_none() => {
+                Some(self.talk_in_tab(machine, session, cx)?.key)
+            }
+            _ => None,
+        });
+        self.traffic = traffic;
     }
 
     /// The conversation of the tab that has `session` of `machine`, if one
     /// does.
     fn talk_in_tab(&self, machine: &str, session: &str, cx: &App) -> Option<Talk> {
-        let (tab, _) = self.agents.iter().find(|(_, agent)| {
-            agent.upgrade().is_some_and(|agent| {
-                let agent = agent.read(cx);
-                let served = agent.served().map(|id| (THIS_MACHINE, id));
-                let at = agent.remote_session();
-                let at = at.map(|at| (at.machine.as_str(), at.session.as_str()));
-                served.or(at) == Some((machine, session))
-            })
+        let tab = self.agents.keys().find(|tab| {
+            let at = self.served_at(tab, cx);
+            at.is_some_and(|at| (at.0.as_str(), at.1.as_str()) == (machine, session))
         })?;
         Some(self.talk(tab, cx))
+    }
+
+    /// The machine whose server has the session `key`, and its id there.
+    fn served_at(&self, key: &SessionKey, cx: &App) -> Option<(String, String)> {
+        let Some(agent) = self.agent(key) else {
+            return self.listed_at(key);
+        };
+        let agent = agent.read(cx);
+        let served = agent.served().map(|id| (THIS_MACHINE, id));
+        let at = agent.remote_session();
+        let at = at.map(|at| (at.machine.as_str(), at.session.as_str()));
+        let (machine, session) = served.or(at)?;
+        Some((machine.to_owned(), session.to_owned()))
     }
 
     /// The keyboard goes to the message being written.
@@ -961,6 +1031,7 @@ impl CommandCenter {
         if std::mem::take(&mut self.shows) {
             self.leave_dictation(cx);
         }
+        self.picks_profile = None;
         self.lighting = None;
         self.traffic.unseen();
         self.read_agent(false, cx);
@@ -1231,6 +1302,28 @@ impl CommandCenter {
         }
     }
 
+    /// What the session `key` holds of its conversation: nothing without a tab.
+    fn loaded(&self, key: &SessionKey, cx: &App) -> Loaded {
+        let agent = self.agent(key);
+        agent.map_or(Loaded::No, |agent| agent.read(cx).loaded(cx))
+    }
+
+    /// Whether the session `key` can't be loaded: its machine is out of reach.
+    fn cannot_load(&self, key: &SessionKey, cx: &App) -> bool {
+        match self.agent(key) {
+            Some(agent) => agent.read(cx).cannot_load(cx),
+            None => self.unreached(key, cx),
+        }
+    }
+
+    /// Every session left to load, folded or not, whatever the search finds.
+    pub fn to_load(&self, cx: &App) -> Vec<SessionKey> {
+        let keys = self.sessions.iter().map(|entry| &entry.key);
+        let left =
+            |key: &&SessionKey| self.loaded(key, cx) == Loaded::No && !self.cannot_load(key, cx);
+        keys.filter(left).cloned().collect()
+    }
+
     /// Whether the user's words for the list `id` of `talk` are on their way.
     fn passing(&self, talk: &Talk, id: &str) -> bool {
         let mut own_words = self.own_words.iter();
@@ -1346,6 +1439,9 @@ impl CommandCenter {
         self.all_said = false;
         self.all_about = false;
         self.all_tasks = false;
+        self.all_resources = false;
+        self.all_missed = false;
+        self.notice_texts.clear();
         self.reveal_chosen(cx);
         self.read_agent(true, cx);
         self.turn(was, cx);
@@ -1428,6 +1524,10 @@ impl CommandCenter {
     /// list; off the fields they go to that option of the question, and any
     /// other letter starts a message.
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // They are the picker's, which is drawn from the panel.
+        if self.picks_profile.is_some() {
+            return;
+        }
         let keystroke = &event.keystroke;
         let modifiers = &keystroke.modifiers;
         if keystroke.key == "escape" && !modifiers.modified() {
@@ -1716,15 +1816,35 @@ impl CommandCenter {
         self.loads(window);
         match self.target().and_then(|talk| self.agent(&talk.key)) {
             Some(agent) => agent.update(cx, |agent, cx| agent.load(window, cx)),
-            None => {
-                let why = match self.workspaces.is_empty() {
-                    true => "command_center.not_loaded.no_workspace",
-                    false => "command_center.not_loaded.no_tab",
-                };
-                self.note = Some(Note::refused(language::text(cx, why)));
+            None => self.not_loaded(cx),
+        }
+        cx.notify();
+    }
+
+    /// The sessions left to load that could have a tab have it now: bring the
+    /// conversation of each one. Who is chosen stays.
+    pub fn load_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.note = None;
+        let left = self.to_load(cx);
+        if self.target().is_some_and(|talk| left.contains(&talk.key)) {
+            self.loads(window);
+        }
+        for key in left {
+            match self.agent(&key) {
+                Some(agent) => agent.update(cx, |agent, cx| agent.load(window, cx)),
+                None => self.not_loaded(cx),
             }
         }
         cx.notify();
+    }
+
+    /// Say why a session has no tab to load in.
+    fn not_loaded(&mut self, cx: &App) {
+        let why = match self.workspaces.is_empty() {
+            true => "command_center.not_loaded.no_workspace",
+            false => "command_center.not_loaded.no_tab",
+        };
+        self.note = Some(Note::refused(language::text(cx, why)));
     }
 
     /// Send `message` to `to`, whose session is `agent`'s.
@@ -1821,10 +1941,10 @@ impl CommandCenter {
             return;
         };
         way.waits = None;
-        let (to, key, text) = (way.to.clone(), way.key.clone(), way.message.summary());
+        let (to, key, message) = (way.to.clone(), way.key.clone(), way.message.clone());
         self.arrived(to.as_ref(), cx);
         let key = to.map_or(key, |to| to.talk.key);
-        self.you_said(&key, What::Message, &text, cx);
+        self.you_said(&key, What::Message, &message.summary(), cx);
     }
 
     /// The session `key`, of `agent`, is done with the `message` with that id.
@@ -2007,8 +2127,88 @@ impl CommandCenter {
         self.first.take()
     }
 
-    /// No folder was chosen: a message that waited for one stays.
+    /// What is picked in the panel that just opened is for this screen.
+    pub fn wait_for_pick(&mut self) {
+        self.picks = true;
+    }
+
+    /// Whether what was just picked is for this screen. The next one isn't.
+    pub fn take_pick(&mut self) -> bool {
+        std::mem::take(&mut self.picks)
+    }
+
+    /// The session `key`, which has its tab, was picked: it is the one talked
+    /// to, as if its tab showed. What is written stays, and the keyboard is to
+    /// go after it ([`Self::take_keyboard`]).
+    pub fn picked(&mut self, key: &SessionKey, window: &mut Window, cx: &mut Context<Self>) {
+        let talk = self.talk(key, cx);
+        let subagent = None;
+        self.set_chosen(Some(Recipient { talk, subagent }), cx);
+        self.had_keyboard = None;
+        self.load_opened(window, cx);
+    }
+
+    /// The same of where a new session goes, by its [`Site`]'s id; with none,
+    /// the workspace shown.
+    pub fn picked_place(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        self.set_chosen(None, cx);
+        self.new_in = id;
+        self.had_keyboard = None;
+    }
+
+    /// Who gets what is written, to tell whether the user chose another: a
+    /// conversation or one of its subagents, or a new session in a place.
+    pub fn writes_to(&self) -> impl PartialEq + use<> {
+        let to = self.recipient();
+        let to = to.map(|to| (to.talk, to.subagent.map(|subagent| subagent.id)));
+        (to, self.new_in.clone())
+    }
+
+    /// What was picked opened behind this screen, in the tab of `key`.
+    pub fn opened_behind(&mut self, key: SessionKey, cx: &mut Context<Self>) {
+        let says = language::text(cx, "command_center.opened_behind");
+        self.fading = None;
+        self.note = Some(Note {
+            open: Some(key),
+            ..Note::said(says)
+        });
+        cx.notify();
+    }
+
+    /// `machine` starts a session that was picked.
+    pub fn opens_there(&mut self, machine: &str, cx: &mut Context<Self>) {
+        let says = language::text(cx, "command_center.opening_on");
+        self.fading = None;
+        self.note = Some(Note::said(says.replace("{}", self.name_there(machine))));
+        cx.notify();
+    }
+
+    /// `machine` started no session, and `why`: it isn't known when its
+    /// connection ended first. Nothing was to be sent to it.
+    pub fn not_opened_there(&mut self, machine: &str, why: Option<String>, cx: &mut Context<Self>) {
+        let says = match &why {
+            Some(_) => "command_center.not_opened.there",
+            None => "command_center.not_opened.unknown",
+        };
+        let says = language::text(cx, says)
+            .replacen("{machine}", self.name_there(machine), 1)
+            .replacen("{why}", &why.unwrap_or_default(), 1);
+        self.refused(says, cx);
+    }
+
+    /// `machine` started a session that was picked, whose tab couldn't open
+    /// here, and `why`.
+    pub fn started_without_tab(&mut self, machine: &str, why: &str, cx: &mut Context<Self>) {
+        let says = language::text(cx, "command_center.not_opened.started")
+            .replacen("{machine}", self.name_there(machine), 1)
+            .replacen("{why}", why, 1);
+        self.refused(says, cx);
+    }
+
+    /// The panel closed: nothing was picked in it, and a message that waited
+    /// for a folder stays.
     pub fn no_folder(&mut self, cx: &mut Context<Self>) {
+        self.picks = false;
         if self.first.take().is_some() {
             let why = language::text(cx, "command_center.refused.no_folder");
             self.note = Some(Note::refused(why));

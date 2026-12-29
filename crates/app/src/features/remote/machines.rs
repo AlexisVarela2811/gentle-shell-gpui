@@ -75,6 +75,10 @@ const RETRY: Duration = Duration::from_secs(5);
 /// How long reconnect waits for a fresh session list before using the last one.
 const REATTACH_LIST_WAIT: Duration = Duration::from_secs(3);
 
+/// How long a server has to answer what it is asked, before the app says that
+/// it didn't.
+const REPLY_WAIT: Duration = Duration::from_secs(10);
+
 /// How long a sleeping session is given to wake before it is taken as silent.
 pub(crate) const WAKE_WAIT: Duration = Duration::from_secs(30);
 
@@ -111,6 +115,9 @@ pub struct Machine {
     /// Its sessions as it last listed them. They stay while it is
     /// unreachable, as last seen then.
     pub sessions: Vec<SessionInfo>,
+    /// What linked machines call each of its sessions, by its id, as it last
+    /// listed them: an older server says nothing.
+    activations: HashMap<String, String>,
     /// Session ids hidden during the close-with-undo window, with their
     /// last listed hibernation flag. They never appear in the visible list.
     closed: Vec<(String, bool)>,
@@ -875,6 +882,7 @@ impl Machine {
             saved,
             state,
             sessions: Vec::new(),
+            activations: HashMap::new(),
             closed: Vec::new(),
             close_undo: false,
             answers_listed: false,
@@ -985,6 +993,16 @@ impl Machine {
     }
 }
 
+/// What linked machines call each session of a `sessions` message that says it.
+fn activations(message: &Value) -> HashMap<String, String> {
+    let sessions = message["sessions"].as_array().into_iter().flatten();
+    let named = sessions.filter_map(|entry| {
+        let part = |name: &str| entry[name].as_str().map(str::to_owned);
+        Some((part("id")?, part("activationId")?))
+    });
+    named.collect()
+}
+
 /// Whether this session's server last listed it asleep.
 fn listed_asleep(sessions: &[SessionInfo], closed: &[(String, bool)], session: &str) -> bool {
     sessions
@@ -1091,7 +1109,6 @@ fn request_sweep_setting(
 ) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    const REPLY_WAIT: Duration = Duration::from_secs(10);
 
     let Some(machine) = machine(fingerprint, cx) else {
         return;
@@ -2442,6 +2459,7 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
     }
     match message["type"].as_str() {
         Some("sessions") => {
+            machine.activations = activations(message);
             machine.list(pi_rpc::remote::relay::parse_sessions(message));
             cx.refresh_windows();
             return;
@@ -3055,6 +3073,19 @@ pub(crate) fn listed_session<'a>(
     sessions.find(|listed| listed.id == session)
 }
 
+/// What linked machines call `session`, as the machine whose key is
+/// `fingerprint` last listed it.
+pub(crate) fn activation<'a>(fingerprint: &str, session: &str, cx: &'a App) -> Option<&'a str> {
+    let machine = match fingerprint == remote_machines::THIS_MACHINE {
+        true => this_computer(cx)?,
+        false => {
+            let mut machines = cx.try_global::<Remote>()?.machines.list.iter();
+            machines.find(|machine| machine.saved.fingerprint == fingerprint)?
+        }
+    };
+    machine.activations.get(session).map(String::as_str)
+}
+
 /// Send `message`, whose id is `id`, to the server of `session`, which isn't
 /// followed for it. What answers it comes on the receiver, which closes with
 /// none when the connection drops; `None` when it couldn't be sent.
@@ -3187,6 +3218,87 @@ pub fn close(
     machine.closed.push((session.to_string(), asleep));
     cx.refresh_windows();
     Ok(())
+}
+
+/// What became of a session whose `close` was sent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloseOutcome {
+    Closed,
+    StillOpen,
+    /// Its server didn't say, or its connection isn't up to say it.
+    Unknown,
+}
+
+/// What became of `session` once its server acted on the `close` it was just
+/// sent, or after [`REPLY_WAIT`] with no answer. A `close` has none of its
+/// own: the sessions are listed again after it, and what is asked next tells
+/// that they were. The list decides: a server from before
+/// `get_session_details` may not answer that. Without `undo` its agent is
+/// still listed while it stops, for less than that wait.
+pub(crate) fn after_close(
+    fingerprint: &str,
+    session: &str,
+    undo: bool,
+    cx: &mut App,
+) -> Task<CloseOutcome> {
+    let live = |fingerprint: &str, cx: &App| {
+        let machine = Machine::connected(fingerprint, cx);
+        machine.map(Machine::sessions_listed)
+    };
+    let before = live(fingerprint, cx);
+    let id = cx.has_global::<Remote>().then(|| {
+        let machines = &mut cx.global_mut::<Remote>().machines;
+        machines.opens += 1;
+        format!("close-{}", machines.opens)
+    });
+    let id = id.unwrap_or_default();
+    let connection = machine(fingerprint, cx).and_then(|machine| machine.connection.clone());
+    let listing = connection.is_some_and(|it| it.send(&json!({"type": "list"})).is_ok());
+    let command = json!({"type": "get_session_details"});
+    let asked = pi_rpc::remote::relay::request(session, &id, command);
+    let answer = match listing {
+        true => ask_session(fingerprint, session, &id, &asked, cx),
+        false => None,
+    };
+    let mut deadline = cx.background_executor().timer(REPLY_WAIT);
+    let (fingerprint, session) = (fingerprint.to_owned(), session.to_owned());
+    cx.spawn(async move |cx| {
+        let Some(answer) = answer else {
+            return CloseOutcome::Unknown;
+        };
+        let outcome = |cx: &App| match Machine::connected(&fingerprint, cx) {
+            Some(machine) if machine.listed && live(&fingerprint, cx) != before => {
+                match machine.sessions.iter().any(|listed| listed.id == session) {
+                    true => CloseOutcome::StillOpen,
+                    false => CloseOutcome::Closed,
+                }
+            }
+            _ => CloseOutcome::Unknown,
+        };
+        // Dropped, the connection ended.
+        let told = async {
+            let _ = answer.recv().await;
+            true
+        };
+        let in_time = smol::future::or(told, async {
+            (&mut deadline).await;
+            false
+        });
+        let in_time = in_time.await;
+        if !in_time {
+            cx.update(|cx| {
+                if let Some(machine) = machine(&fingerprint, cx) {
+                    machine.asked.remove(&(session.clone(), id));
+                }
+            });
+        }
+        let now = cx.update(|cx| outcome(cx));
+        if undo || !in_time || now != CloseOutcome::StillOpen {
+            return now;
+        }
+        deadline.await;
+        cx.update(|cx| outcome(cx))
+    })
 }
 
 /// Whether the machine whose key is `fingerprint` runs
@@ -3348,6 +3460,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         saved,
         state,
         sessions: Vec::new(),
+        activations: HashMap::new(),
         closed: Vec::new(),
         close_undo: false,
         answers_listed: false,
