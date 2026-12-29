@@ -23,7 +23,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::map::{placed, sessions_text, unit};
-use super::view::PANEL_RIGHT;
+use super::view::{PANEL_PAD, PANEL_RIGHT};
 use super::{CommandCenter, Recipient};
 use crate::features::remote;
 use crate::features::session::SessionView;
@@ -773,7 +773,8 @@ impl CommandCenter {
             return None;
         }
         let (now, calm) = (self.now(cx), cx.reduce_motion());
-        let wide = PANEL_WIDTH - PANEL_RIGHT - 2. * NOTED_PAD.0;
+        // Inside the panel's line, 1 px on each side.
+        let wide = PANEL_WIDTH - 2. - PANEL_PAD - PANEL_RIGHT - 2. * NOTED_PAD.0;
         let there = self.traffic.listed().into_iter().filter_map(|note| {
             let (came, went) = match calm {
                 true => (1., 0.),
@@ -791,7 +792,9 @@ impl CommandCenter {
             .iter()
             .map(|(_, (tall, came, went))| (tall + NOTED_GAP, *came, *went));
         let view = self.panel_scroll.bounds().size.height / unit(window);
-        let shares = shares(&sizes.collect::<Vec<_>>(), view - self.noted_at.get());
+        // The panel's box ends under them.
+        let room = view - self.noted_at.get() - PANEL_PAD - 1.;
+        let shares = shares(&sizes.collect::<Vec<_>>(), room);
         let shown = there.into_iter().zip(shares).enumerate();
         let shown = shown.filter(|(_, (_, share))| *share > 0.);
         let shown = shown.map(|(ix, ((note, (tall, came, went)), share))| {
