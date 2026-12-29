@@ -311,9 +311,10 @@ impl State {
         held.unwrap_or_default()
     }
 
-    /// Session `id` took another profile, with a model of what runs it or
-    /// none: the change that waits for the profile before isn't wanted any
-    /// more, nor, when it `has_model`, the one the user chose.
+    /// Session `id` took another profile, asked for after all that is chosen
+    /// in it, with a model of what runs it or none: the change that waits for
+    /// the profile before isn't wanted any more, nor, when it `has_model`, the
+    /// one the user chose.
     pub(super) fn drop_choice(&mut self, id: &str, has_model: bool) {
         let change = self.session(id).and_then(|found| found.change.as_mut());
         let dropped = |choice: &mut Choice| has_model || choice.by.is_none();
@@ -392,6 +393,8 @@ impl Server {
             return Err("that session is closing".into());
         }
         let is_new = found.change.is_none();
+        let order = self.next();
+        found.chosen = Some((order, model.clone()));
         if is_new && same {
             drop(state);
             return self.request(number, session, request, false, |_| Ok(command));
@@ -418,6 +421,7 @@ impl Server {
                 client: number,
                 attachment,
                 id: request.clone(),
+                order,
                 pure_read: false,
                 command: command.clone(),
             });
@@ -926,10 +930,13 @@ impl Server {
         // Told already when it ended as it started.
         let waits = pending.and_then(|pending| pending.lock().unwrap().remove(REFUSAL));
         let record = waits.and_then(|request| request.answer);
-        // Those were chosen for this one.
-        let is_model = |asked: &Asked| asked.command["type"] == "set_model";
+        // Those were chosen for this one, or whatever runs the session.
+        let is_choice = |asked: &Asked| {
+            asked.command["type"] == "set_model"
+                || profiles::asked_in(&asked.command, asked.order).is_some()
+        };
         let held = state.let_go(id);
-        let (models, rest): (Vec<_>, Vec<_>) = held.into_iter().partition(is_model);
+        let (choices, rest): (Vec<_>, Vec<_>) = held.into_iter().partition(is_choice);
         state.refuse(id, rest, why);
         match started {
             Ok(trial) => {
@@ -937,7 +944,7 @@ impl Server {
                     state.answer_after(id, &trial.process, choice, record);
                 }
                 if let Some(change) = state.session(id).and_then(|s| s.change.as_mut()) {
-                    change.held = models;
+                    change.held = choices;
                 }
                 self.wait_for_the_mode(&mut state, id, &trial);
                 self.write_held(&mut state, id);
@@ -947,7 +954,7 @@ impl Server {
                 if let Some(record) = record {
                     state.answer_choice(id, choice, record);
                 }
-                state.refuse(id, models, why);
+                state.refuse(id, choices, why);
                 let Some(session) = state.session(id).filter(|s| !s.closing) else {
                     return;
                 };

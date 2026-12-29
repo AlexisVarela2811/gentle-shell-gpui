@@ -15,7 +15,9 @@ use super::*;
 /// other; `only`, the one it takes; `late`, it answers that in a second; `hangs-NAME`, it never answers a `set_model`; `slow-NAME`, it takes
 /// 3 s to stop, after a line in `stops`; `busy`, it compacts; `none`, there is
 /// no model; `stays`, it cancels a `new_session`; `moved`, the conversation it is in now; `applies`, what it
-/// answers to `apply_profile`, as it goes in its line; `says-NAME-METHOD`, the same to another Desktop request; `emit`, what the `emit` command prints. A `bash` never ends.
+/// answers to `apply_profile`, as it goes in its line, with `slowly` in 3 s; it
+/// runs then on the model of `takes`; `says-NAME-METHOD`, the same to another
+/// Desktop request; `emit`, what the `emit` command prints. A `bash` never ends.
 pub(super) const ENGINE: &str = r#"#!/bin/sh
 who=$2
 [ "$1" = --mode ] && who=gentle-shell
@@ -63,8 +65,10 @@ while IFS= read -r line; do
     *'"type":"get_messages"'*) answer "$id" get_messages '{"messages":[{"role":"user","content":"hello"}]}' ;;
     *'"type":"get_state"'*)
       [ -f moved ] && file=$PWD/$(cat moved)
+      if [ -f taken ]; then model=$(cat taken); rm -f taken; fi
       answer "$id" get_state "{\"isStreaming\":false,\"isCompacting\":$([ -f busy ] && echo true || echo false),\"sessionFile\":\"$file\",\"model\":{\"id\":\"$model\",\"provider\":\"$provider\"}}" ;;
     *'"type":"set_model"'*)
+      rm -f taken
       model=$(printf '%s' "$line" | sed -n 's/.*"modelId":"\([^"]*\)".*/\1/p')
       provider=$(printf '%s' "$line" | sed -n 's/.*"provider":"\([^"]*\)".*/\1/p')
       if [ -f "refuses-$model" ]; then
@@ -97,7 +101,10 @@ while IFS= read -r line; do
         desktop '\"ok\":false,\"error\":{\"code\":\"x\",\"message\":\"not here\"}'
       else now=$mode; desktop "\\\"ok\\\":true,\\\"data\\\":{\\\"mode\\\":\\\"$mode\\\",\\\"persisted\\\":false}"; fi ;;
     *gentle:desktop*apply_profile*)
-      desktop "$(cat applies 2>/dev/null || printf '%s' '\"ok\":false')" ;;
+      said=$(cat applies 2>/dev/null || printf '%s' '\"ok\":false')
+      if [ -f slowly ]; then
+        (sleep 3; [ -f takes ] && cat takes > taken; desktop "$said") &
+      else desktop "$said"; fi ;;
     *gentle:desktop*)
       method=$(printf '%s' "$line" | sed -n 's/.*\\"method\\":\\"\([^\\]*\)\\".*/\1/p')
       if [ -f "says-$who-$method" ]; then desktop "$(cat "says-$who-$method")"
@@ -634,6 +641,12 @@ fn one_that_cannot_be_followed_is_ended() {
     assert_eq!(engines.read("overlaps"), "");
     // When it is started again it sleeps, and what is asked wakes it.
     engines.desktop("set_permission_mode", json!({"mode": "auto"}));
+    // The client can read the answer before the server does.
+    let limit = std::time::Instant::now() + Duration::from_secs(10);
+    while !saved_sessions(&engines.scratch).contains(r#""auto""#) {
+        assert!(std::time::Instant::now() < limit, "the mode was not saved");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let folder = engines.project.to_str().unwrap();
     let file = engines.project.join("conversation.jsonl");
     let restart = relay::restart(&engines.session, folder, None, file.to_str());
@@ -1175,7 +1188,13 @@ fn a_restart_in_the_middle_brings_back_the_one_from_before() {
         .unwrap();
     let entry = engines.entry(|entry| entry.get("nextModel").is_none());
     assert_eq!(entry.get("agent"), None, "{entry}");
-    assert!(engines.started().last().unwrap().starts_with("--mode rpc"));
+    // It is listed before the new process says how it was started.
+    let limit = std::time::Instant::now() + Duration::from_secs(20);
+    while engines.started().len() < 3 && std::time::Instant::now() < limit {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(engines.started().len(), 3);
+    assert!(engines.started()[2].starts_with("--mode rpc"));
     assert_eq!(engines.read("overlaps"), "");
 }
 

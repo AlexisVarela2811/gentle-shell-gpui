@@ -503,6 +503,58 @@ fn a_model_that_is_refused_leaves_the_one_there_is() {
     assert!(!args.contains("max"), "{args}");
 }
 
+/// A model without efforts has none to keep, nor to be asked for later.
+#[test]
+fn an_effort_that_the_model_doesnt_have_is_not_asked_of_antigravity() {
+    let folder = with_agy();
+    let error = json!({"code": -32602, "message": "Unknown model ID: nope"});
+    let refuses = [
+        json!({"want": {"params": {"value": "nope"}}, "as": "bad"}),
+        json!({"say": {"jsonrpc": "2.0", "id": "$bad/id", "error": error}}),
+    ];
+    let mut steps = refuses.to_vec();
+    steps.extend(refuses);
+    let turn = [
+        crate::agy::want_prompt("p"),
+        crate::agy::done("p", "end_turn"),
+    ];
+    folder.script(2, &turn);
+    steps.extend(turn);
+    folder.script(1, &steps);
+    let nope = |thinking: Value| {
+        let mut nope = json!({"model": "antigravity/nope"});
+        if !thinking.is_null() {
+            nope["thinking"] = thinking;
+        }
+        json!({"orchestrator": nope})
+    };
+    let given = json!({"plain": {}, "nope": nope(Value::Null), "hard": nope(json!("high"))});
+    has_profiles(&folder, "plain", given);
+    let mut pi = folder.start();
+    pi.get(json!({"type": "set_model", "provider": "antigravity", "modelId": "solo"}));
+    let efforts = |file: &Path| {
+        let mut entries = entries(file);
+        entries.retain(|entry| entry["type"] == "thinking_level_change");
+        entries.len()
+    };
+    apply(&mut pi, "nope");
+    apply(&mut pi, "hard");
+    say(&mut pi, "hi");
+    let file = pi.file();
+    // Only the second said one, which doesn't count.
+    assert_eq!(efforts(&file), 1);
+    pi.finish();
+    let before = folder.sent("session/set_config_option").len();
+    let mut pi = folder.start_with(&["--session", file.to_str().unwrap()]);
+    let state = pi.get(json!({"type": "get_state"}));
+    assert_eq!(state["model"]["id"], "solo");
+    // The first message goes once it is as it was.
+    say(&mut pi, "again");
+    let sent = folder.sent("session/set_config_option");
+    let asked: Vec<_> = sent[before..].iter().map(|it| &it["configId"]).collect();
+    assert!(!asked.iter().any(|it| **it == "thought_level"), "{asked:?}");
+}
+
 /// Gentle Shell chose it, and another agent goes on.
 #[test]
 fn the_profile_of_gentle_shell_goes_on_in_the_others() {

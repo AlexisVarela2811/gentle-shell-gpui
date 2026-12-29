@@ -271,10 +271,12 @@ impl Pi {
                     (Err(why), _, Some(level)) => format!(
                         "{runs}, but its thinking level could not be set to {level}: {why}."
                     ),
-                    (Err(why), _, None) => {
+                    (Err(why), effort, None) => {
                         // The conversation says the profile's: it keeps these.
                         self.save_model();
-                        self.save_effort();
+                        if effort.is_some() {
+                            self.save_effort();
+                        }
                         format!("This session could not switch to {label}: {why}.")
                     }
                 };

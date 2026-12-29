@@ -572,3 +572,236 @@ fn a_profile_without_a_model_leaves_the_one_that_was_chosen() {
     assert_eq!(engines.answer("m")["success"], true);
     engines.runs_on(json!("claude"));
 }
+
+/// Gentle Shell says `applied` of other things too: the review mode, the
+/// subagents in the background, and a default for new sessions.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn what_is_applied_that_is_no_profile_of_the_session_drops_nothing() {
+    let engines = Engines::new("prof-other", &[]);
+    engines.emit("s", &[json!({"type": "agent_start"})]);
+    let note = format!("\nclaude-code/opus {NOT_THERE}");
+    engines.file("applies", &applied("claude", &note));
+    engines.use_profile("claude");
+    engines.entry(|entry| entry["nextModel"] == "claude-code/opus");
+    let default = json!({"profile": "roles", "mode": "default", "status": "applied",
+        "notes": [{"level": "info", "text": "applied profile \"roles\""}]});
+    for (method, params, data) in [
+        (
+            "set_review_mode",
+            json!({}),
+            json!({"status": "applied", "changed": true, "mode": {"enabled": true}}),
+        ),
+        (
+            "set_background_subagents",
+            json!({}),
+            json!({"status": "applied", "policy": "off", "changed": true}),
+        ),
+        (
+            "apply_profile",
+            json!({"profile": "roles", "mode": "default"}),
+            default,
+        ),
+    ] {
+        let said = json!({"ok": true, "data": data});
+        if method == "apply_profile" {
+            engines.file("applies", &in_a_line(&said));
+            assert_eq!(engines.desktop(method, params), data);
+        } else {
+            let mut said = said;
+            said["requestId"] = json!("relay-1-r");
+            let widget = json!({"type": "extension_ui_request", "id": "w",
+                "method": "setWidget", "widgetKey": "gentle-desktop-rpc",
+                "widgetLines": [said.to_string()]});
+            engines.emit(method, &[widget]);
+        }
+    }
+    engines.emit("e", &[json!({"type": "agent_settled"})]);
+    engines.runs_on(json!("claude"));
+}
+
+/// How the session is when the user chooses.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Is {
+    AtRest,
+    Busy,
+    Asleep,
+}
+
+impl Engines {
+    /// "Use in this session", without waiting for what is said of it.
+    fn asks_profile(&self, id: &str, note: &str) {
+        self.file("applies", &applied("x", note));
+        let payload = json!({"schema": "gentle-shell.desktop-rpc/v1", "requestId": id,
+            "method": "apply_profile", "params": {"profile": "x", "mode": "session"}});
+        let ask = relay::desktop(&self.session, id, &payload.to_string());
+        self.client.send(&ask).unwrap();
+    }
+
+    fn becomes(&self, is: Is) {
+        match is {
+            Is::AtRest => {}
+            Is::Busy => self.emit("s", &[json!({"type": "agent_start"})]),
+            Is::Asleep => self.sleep(),
+        }
+    }
+
+    /// All that comes until its work ended and it runs on `agent`.
+    fn ends_on(&self, is: Is, agent: &Value) -> Vec<Value> {
+        let mut came = Vec::new();
+        // `first_message` would take the one that comes after its time.
+        let mut take = |time: u64| {
+            let until = std::time::Instant::now() + Duration::from_secs(time);
+            while std::time::Instant::now() < until {
+                match self.client.incoming().try_recv() {
+                    Ok(message) => came.push(message),
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        };
+        if is == Is::Busy {
+            // What was asked is answered while it works.
+            take(4);
+            self.file("emit", "{\"type\":\"agent_settled\"}\n");
+            self.send("e", json!({"type": "emit"}));
+        }
+        // Whatever would change it once more has had the time to.
+        take(12);
+        let entry = self.entry(|_| true);
+        let now = (entry.get("agent"), entry.get("nextModel"));
+        assert_eq!(
+            now,
+            (Some(agent).filter(|it| !it.is_null()), None),
+            "{is:?}"
+        );
+        came
+    }
+}
+
+/// What came as answers to the request `id`.
+fn answers(came: &[Value], id: &str) -> Vec<Value> {
+    let of = came
+        .iter()
+        .filter(|m| m["type"] == "response" && m["id"] == id);
+    of.map(|message| message["record"].clone()).collect()
+}
+
+/// What was said of the profile asked as `id`, each time.
+fn said_of(came: &[Value], id: &str) -> Vec<String> {
+    let lines = came
+        .iter()
+        .filter_map(|m| m["record"]["widgetLines"][0].as_str());
+    let said = lines.filter_map(|line| serde_json::from_str::<Value>(line).ok());
+    let said = said.filter(|said| said["requestId"] == id);
+    said.map(|said| said["data"]["notes"][0]["text"].as_str().unwrap().into())
+        .collect()
+}
+
+/// The profile takes its time, and says what it needs after the user chose a
+/// model.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_model_chosen_after_a_profile_stays() {
+    let own = "\nThis session now runs on openai/gpt-9.".to_string();
+    let other = format!("\nantigravity/gemini {NOT_THERE}");
+    std::thread::scope(|scope| {
+        for is in [Is::AtRest, Is::Busy, Is::Asleep] {
+            for (name, note) in [("own", &own), ("other", &other)] {
+                scope.spawn(move || {
+                    let name = format!("prof-then-{name}{is:?}");
+                    let engines = Engines::new(&name, &[("slowly", "")]);
+                    engines.becomes(is);
+                    engines.asks_profile("p", note);
+                    engines.choose("m", "claude-code/opus");
+                    let came = engines.ends_on(is, &json!("claude"));
+                    let chosen = answers(&came, "m");
+                    assert_eq!(chosen.len(), 1, "{name}: {chosen:?}");
+                    assert_eq!(chosen[0]["success"], true, "{name}: {chosen:?}");
+                    let said = said_of(&came, "p");
+                    assert_eq!(said.len(), 1, "{name}: {said:?}");
+                    // Nobody reads that it goes on with the profile's.
+                    assert!(!said[0].contains("goes on with antigravity"), "{said:?}");
+                    let told = engines.heard(r#""type":"set_model""#);
+                    assert_eq!(told.len(), 1, "{name}: {told:?}");
+                    assert!(told[0].contains("opus"), "{name}: {told:?}");
+                });
+            }
+        }
+    });
+}
+
+/// The same with a model of what runs it: its agent takes the profile's after
+/// it, so it is told again.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_model_of_the_same_agent_chosen_after_a_profile_stays() {
+    let own = "\nThis session now runs on openai/gpt-9 \u{b7} high.".to_string();
+    let other = format!("\nantigravity/gemini {NOT_THERE}");
+    std::thread::scope(|scope| {
+        for is in [Is::AtRest, Is::Busy, Is::Asleep] {
+            for (name, note, takes) in [("own", &own, "gpt-9"), ("other", &other, "")] {
+                scope.spawn(move || {
+                    let name = format!("prof-same-{name}{is:?}");
+                    let engines = Engines::new(&name, &[("slowly", "")]);
+                    if !takes.is_empty() {
+                        engines.file("takes", takes);
+                    }
+                    engines.becomes(is);
+                    engines.asks_profile("p", note);
+                    engines.choose("m", "openai/gpt-8");
+                    let came = engines.ends_on(is, &Value::Null);
+                    let chosen = answers(&came, "m");
+                    assert_eq!(chosen.len(), 1, "{name}: {chosen:?}");
+                    assert_eq!(said_of(&came, "p").len(), 1, "{name}");
+                    engines.send("g", json!({"type": "get_state"}));
+                    let model = engines.answer("g")["data"]["model"]["id"].take();
+                    assert_eq!(model, "gpt-8", "{name}");
+                });
+            }
+        }
+    });
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_profile_chosen_after_a_model_stays() {
+    let own = "\nThis session now runs on openai/gpt-9.".to_string();
+    let other = format!("\nantigravity/gemini {NOT_THERE}");
+    std::thread::scope(|scope| {
+        for is in [Is::AtRest, Is::Busy, Is::Asleep] {
+            for (name, note) in [("own", &own), ("other", &other)] {
+                // At rest what runs it changes first, and has no model of
+                // Gentle Shell's to take.
+                if name == "own" && is != Is::Busy {
+                    continue;
+                }
+                scope.spawn(move || {
+                    let name = format!("prof-last-{name}{is:?}");
+                    let engines = Engines::new(&name, &[("slowly", "")]);
+                    engines.becomes(is);
+                    engines.choose("m", "claude-code/opus");
+                    engines.asks_profile("p", note);
+                    let agent = match note.contains("antigravity") {
+                        true => json!("antigravity"),
+                        false => Value::Null,
+                    };
+                    let came = engines.ends_on(is, &agent);
+                    assert_eq!(answers(&came, "m").len(), 1, "{name}");
+                    assert_eq!(said_of(&came, "p").len(), 1, "{name}");
+                });
+            }
+        }
+    });
+}
+
+/// It was asked for after the model: that one's failure isn't about it.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_profile_goes_on_when_the_model_before_it_fails() {
+    let engines = Engines::new("prof-after", &[("fails-claude", "agent-rpc: no claude\n")]);
+    engines.choose("m", "claude-code/opus");
+    engines.asks_profile("p", &format!("\nantigravity/gemini {NOT_THERE}"));
+    let came = engines.ends_on(Is::AtRest, &json!("antigravity"));
+    assert_eq!(answers(&came, "m")[0]["error"], "no claude");
+    assert_eq!(said_of(&came, "p").len(), 1);
+}

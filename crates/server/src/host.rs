@@ -77,6 +77,7 @@ use engines::{Change, Trial, Why};
 use library::Library;
 use models::Models;
 use permissions::Waking;
+use profiles::AskedProfile;
 
 /// How the server listens besides its socket.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -741,9 +742,9 @@ struct Session {
     profile: Option<String>,
     /// Why it doesn't run where its profile says, until it works again.
     notice: Option<Why>,
-    /// The clients' `apply_profile` requests whose change is in `change`, until
-    /// their answer goes out.
-    noted: HashSet<String>,
+    /// The model chosen last in it, by itself or with a profile, and when, as
+    /// [`Asked::order`].
+    chosen: Option<(u64, (String, String))>,
     /// The commands Gentle Shell runs now, or asks about, by their call, and
     /// whether its `bash` does.
     commands: HashMap<String, (String, bool)>,
@@ -952,6 +953,9 @@ impl Session {
 struct Work {
     records: Option<async_channel::Receiver<Value>>,
     pending: HashMap<String, Instant>,
+    /// The profiles clients asked for, which are answered later than their
+    /// request is.
+    profiles: Vec<AskedProfile>,
     /// The last widget with the agents of `run_agent`: nobody can ask for it,
     /// so who attaches later is told it.
     run_agents: Option<Value>,
@@ -1015,7 +1019,9 @@ impl Work {
     fn busy(&mut self, timeout: u64) -> bool {
         let stale_after = Duration::from_secs(timeout.max(DEFAULT_IDLE_TIMEOUT));
         self.pending.retain(|_, sent| sent.elapsed() < stale_after);
-        !self.pending.is_empty()
+        self.profiles
+            .retain(|asked| asked.since.elapsed() < stale_after);
+        !self.pending.is_empty() || !self.profiles.is_empty()
     }
 
     fn defer_probe(&mut self) {
@@ -1311,6 +1317,8 @@ struct Asked {
     attachment: u64,
     /// The client's id of it.
     id: String,
+    /// When the server got it: a later one has a higher number.
+    order: u64,
     pure_read: bool,
     command: Value,
 }
@@ -1848,7 +1856,7 @@ impl Server {
             permissions: entry.permissions.clone(),
             profile: entry.profile.clone(),
             notice: None,
-            noted: HashSet::new(),
+            chosen: None,
             commands: HashMap::new(),
             waking: None,
             left: false,
@@ -3749,8 +3757,10 @@ impl Server {
         command: impl FnOnce(u64) -> Result<Value, String>,
     ) -> Result<Option<Value>, String> {
         // Only what a client that follows the session writes wakes it.
+        let order;
         {
             let mut state = self.state.lock().unwrap();
+            order = self.next();
             let attached = state.attachment(number, session).ok_or(NOT_ATTACHED)?;
             let attachment = attached.number;
             let found = state.session(session).ok_or(NO_SESSION)?;
@@ -3761,6 +3771,7 @@ impl Server {
                     client: number,
                     attachment,
                     id,
+                    order,
                     pure_read,
                     command: command(attachment)?,
                 };
@@ -3785,7 +3796,7 @@ impl Server {
         // write is not met halfway by another hibernate.
         let gate = self.wake_gate(session)?;
         let _writing = gate.lock().unwrap();
-        self.request_locked(number, session, id, pure_read, command)
+        self.request_locked(number, session, id, order, pure_read, command)
     }
 
     /// [`Self::request`] with the session's wake lock held.
@@ -3794,6 +3805,7 @@ impl Server {
         number: u64,
         session: &str,
         id: String,
+        order: u64,
         pure_read: bool,
         command: impl FnOnce(u64) -> Result<Value, String>,
     ) -> Result<Option<Value>, String> {
@@ -3813,6 +3825,7 @@ impl Server {
             client: number,
             attachment: serial,
             id,
+            order,
             pure_read,
             command,
         };
@@ -3844,6 +3857,7 @@ impl Server {
             client: number,
             attachment: serial,
             id,
+            order,
             pure_read,
             command,
         } = asked;
@@ -3864,6 +3878,7 @@ impl Server {
                 client: number,
                 attachment: serial,
                 id,
+                order,
                 pure_read,
                 command,
             });
@@ -3872,6 +3887,7 @@ impl Server {
         found.sync_work();
         found.told.asked(&command);
         let wrote = letters::written(&command);
+        let profile = profiles::asked_in(&command, order).filter(|_| found.bot_id.is_none());
         let process = found.process.as_ref().ok_or("that session hibernated")?;
         // The state lock keeps the response from being handled before its
         // id is known.
@@ -3888,6 +3904,7 @@ impl Server {
             found.note_activity();
             ours
         };
+        found.work.profiles.extend(profile);
         if let Some(pending) = pending {
             let request = PendingRequest {
                 id,
@@ -4532,7 +4549,7 @@ impl Server {
         self.restore_hibernated(&entry, cwd, None);
         // Whoever attaches must not wake it first.
         let (begun, has_begun) = mpsc::channel();
-        self.go_on_with_model(&id, model, Some(begun));
+        self.go_on_with_model(&id, model, self.next(), Some(begun));
         let _ = has_begun.recv();
         let state = self.state.lock().unwrap();
         state.persist(&self.saved_path());
@@ -4909,7 +4926,7 @@ impl Server {
                 permissions: start.permissions,
                 profile: start.profile,
                 notice: None,
-                noted: HashSet::new(),
+                chosen: None,
                 commands: HashMap::new(),
                 waking: None,
                 left: false,
@@ -5219,8 +5236,6 @@ impl Server {
                         if !request.method.is_dialog() {
                             let allows =
                                 session.note_permissions(&request) | session.note_profile(&request);
-                            let needs = session.needs_another(&request);
-                            let took = session.took_profile(&request);
                             let told = session.told.changed();
                             let run = note_run_agents(&mut session.background, &request);
                             if note_agents_ended(&mut session.background, &request) || told || run {
@@ -5229,16 +5244,8 @@ impl Server {
                             if allows {
                                 state.persist(&self.saved_path());
                             }
-                            if let Some(has_model) = took.filter(|_| needs.is_none()) {
-                                state.drop_choice(id, has_model);
-                            }
                             drop(state);
-                            if let Some((request, model)) = needs {
-                                self.go_on_with_model(id, model, None);
-                                if let Some(session) = self.state.lock().unwrap().session(id) {
-                                    session.noted.insert(request);
-                                }
-                            }
+                            self.hear_profile(id, generation, &request);
                             continue;
                         }
                         if session.answers_itself(&request) {

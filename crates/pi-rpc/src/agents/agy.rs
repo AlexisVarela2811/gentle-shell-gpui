@@ -379,7 +379,12 @@ impl Agy {
     /// the efforts there are depend on the model.
     fn set_up(&mut self, pi: &mut Pi, link: &mut Link) {
         while let Some((option, value)) = self.setup.pop_front() {
-            if self.current(option) != Some(&value) {
+            // The model may have others, or none.
+            let mut models = pi.models.iter();
+            let model = models.find(|model| Some(&model.id) == pi.model.as_ref());
+            let is_offered = option != "thought_level"
+                || model.is_some_and(|model| model.efforts.contains(&value));
+            if is_offered && self.current(option) != Some(&value) {
                 self.set(link, option, &value, Asked::Setup);
                 return;
             }

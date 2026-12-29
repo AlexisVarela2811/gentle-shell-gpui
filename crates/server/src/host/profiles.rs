@@ -56,31 +56,54 @@ pub(super) fn stays(agent: Option<Agent>, model: &(String, String), why: &Why) -
     }
 }
 
+/// The model that `answer` says its agent runs on now, when it applied a
+/// profile.
+fn taken(answer: &Value) -> Option<(String, String)> {
+    if answer["ok"] != true || answer["data"]["status"] != "applied" {
+        return None;
+    }
+    let mut notes = answer["data"]["notes"].as_array()?.iter();
+    notes.find_map(|note| {
+        let (_, model) = note["text"].as_str()?.split_once(RUNS_ON)?;
+        // `PROVIDER/ID.`, `PROVIDER/ID · LEVEL.` or `PROVIDER/ID, but…`
+        let model = model.split_whitespace().next()?;
+        let model = model.strip_suffix(['.', ',']).unwrap_or(model);
+        let (provider, id) = model.split_once('/')?;
+        Some((provider.into(), id.into()))
+    })
+}
+
+/// A profile that a client asked for, until its agent answers.
+pub(super) struct AskedProfile {
+    /// The request, as its agent has it.
+    request: String,
+    /// [`Asked::order`].
+    order: u64,
+    pub(super) since: Instant,
+}
+
+/// The profile that `command`, which the server got at `order`, asks for.
+pub(super) fn asked_in(command: &Value, order: u64) -> Option<AskedProfile> {
+    let message = command["message"].as_str()?;
+    let payload = message.strip_prefix(pi_rpc::desktop_rpc::PROMPT_COMMAND)?;
+    let payload: Value = serde_json::from_str(payload).ok()?;
+    let request = payload["requestId"].as_str()?.to_string();
+    (payload["method"] == "apply_profile").then(|| AskedProfile {
+        request,
+        order,
+        since: Instant::now(),
+    })
+}
+
+impl Work {
+    /// When the profile that `request` asks for was, until that is answered.
+    fn asked_at(&self, request: &str) -> Option<u64> {
+        let mut asked = self.profiles.iter();
+        Some(asked.find(|asked| asked.request == request)?.order)
+    }
+}
+
 impl Session {
-    /// The model of the profile that its agent, in `request`, says was applied
-    /// and needs another one, after the request that it answers.
-    pub(super) fn needs_another(&self, request: &UiRequest) -> Option<(String, (String, String))> {
-        let said = desktop_line(request)?;
-        if self.bot_id.is_some() || crate::intercom::is_ours(&said) {
-            return None;
-        }
-        let (_, model) = needs(self.agent, &said)?;
-        Some((said["requestId"].as_str()?.into(), model))
-    }
-
-    /// Whether the profile that its agent, in `request`, says was applied has a
-    /// model, which it took; None when it says something else.
-    pub(super) fn took_profile(&self, request: &UiRequest) -> Option<bool> {
-        let said = desktop_line(request)?;
-        let is = said["ok"] == true && said["data"]["status"] == "applied";
-        if !is || self.bot_id.is_some() || crate::intercom::is_ours(&said) {
-            return None;
-        }
-        let mut notes = said["data"]["notes"].as_array().into_iter().flatten();
-        let took = |note: &Value| note["text"].as_str().is_some_and(|it| it.contains(RUNS_ON));
-        Some(notes.any(took))
-    }
-
     /// Hears in `request` which profile the user chose in it. Whether that
     /// changed.
     pub(super) fn note_profile(&mut self, request: &UiRequest) -> bool {
@@ -92,6 +115,19 @@ impl Session {
         let profile = said["data"]["profile"].as_str().filter(|_| chosen);
         let profile = profile.map(String::from);
         std::mem::replace(&mut self.profile, profile.clone()) != profile
+    }
+
+    /// Its agent took the model of a profile after the one that was chosen
+    /// last, when that is one of its own: it is told that one again.
+    fn tell_chosen(&mut self, id: &str) {
+        let chosen = self.chosen.as_ref().map(|(_, model)| model);
+        let chosen = chosen.filter(|(provider, _)| Agent::of_provider(provider) == self.agent);
+        if let (Some((provider, model)), Some(process)) = (chosen, &self.process) {
+            let again = json!({"type": "set_model", "provider": provider, "modelId": model});
+            if let Err(error) = self.work.relay(process, again) {
+                eprintln!("session {id}: could not tell its agent its model: {error:#}");
+            }
+        }
     }
 
     /// Its profile, when no file of its conversation says it: nothing was said
@@ -138,12 +174,57 @@ impl Server {
         }
     }
 
+    /// Session `id`'s agent, started as `generation`, may say in `request` what
+    /// became of a profile that was asked for there. What was chosen after it
+    /// stays, however late this comes.
+    pub(super) fn hear_profile(self: &Arc<Self>, id: &str, generation: u64, request: &UiRequest) {
+        let Some(said) = desktop_line(request) else {
+            return;
+        };
+        let answers = said["requestId"].as_str().unwrap_or_default();
+        let mut state = self.state.lock().unwrap();
+        let Some(session) = state.live(id, generation) else {
+            return;
+        };
+        let Some(order) = session.work.asked_at(answers) else {
+            return;
+        };
+        let is_last = session.chosen.as_ref().is_none_or(|(at, _)| *at < order);
+        // A default for new sessions says nothing of this one without a model.
+        let is_applied = said["ok"] == true && said["data"]["status"] == "applied";
+        let is_own = is_applied && said["data"]["mode"] == "session";
+        if let Some((_, model)) = needs(session.agent, &said) {
+            drop(state);
+            self.go_on_with_model(id, model, order, None);
+            state = self.state.lock().unwrap();
+        } else if let Some(model) = taken(&said) {
+            if is_last {
+                session.chosen = Some((order, model));
+                state.drop_choice(id, true);
+            } else {
+                session.tell_chosen(id);
+            }
+        } else if is_own && is_last {
+            state.drop_choice(id, false);
+        }
+        if let Some(session) = state.live(id, generation) {
+            let asked = &mut session.work.profiles;
+            if let Some(at) = asked.iter().position(|asked| asked.request == answers) {
+                asked.remove(at);
+            }
+            // Its client reads the answer before the agent can be stopped.
+            session.note_activity();
+        }
+    }
+
     /// Session `id`, which nobody asked to change, goes on with `model`: its
-    /// profile does. `begun` is let go of once nobody can wake it as it was.
+    /// profile does, asked for at `order`, unless another one was chosen since.
+    /// `begun` is let go of once nobody can wake it as it was.
     pub(super) fn go_on_with_model(
         self: &Arc<Self>,
         id: &str,
         model: (String, String),
+        order: u64,
         begun: Option<mpsc::Sender<()>>,
     ) {
         let launching = self.assignment_writes.lock().unwrap();
@@ -153,6 +234,10 @@ impl Server {
         let Some(session) = state.session(id).filter(|session| !session.closing) else {
             return;
         };
+        if session.chosen.as_ref().is_some_and(|(at, _)| *at > order) {
+            return;
+        }
+        session.chosen = Some((order, model.clone()));
         let is_new = session.change.is_none();
         let change = session.change.get_or_insert_with(|| Change::new(holding));
         let before = change.choose(model);
@@ -185,9 +270,10 @@ impl Server {
 }
 
 impl Forwarder {
-    /// Wait until the server has what `request`, a client's, asked for: what
-    /// that client sends once it reads the answer is for the new agent.
-    fn wait_for_the_change(&self, server: &Arc<Server>, request: &str) {
+    /// Wait until the server heard the answer to `request`, a client's for a
+    /// profile: what that client sends once it reads it is for the model that
+    /// was chosen last, which this gives.
+    fn wait_for_the_change(&self, server: &Arc<Server>, request: &str) -> Option<(String, String)> {
         let request = format!("{}{}-{request}", wire::RELAYED_REQUEST, self.tag);
         loop {
             {
@@ -199,11 +285,9 @@ impl Forwarder {
                     now.is_some_and(|(now, ours)| Arc::ptr_eq(now, ours))
                 };
                 // Another agent there: it changed already.
-                let Some(session) = session.filter(same) else {
-                    return;
-                };
-                if session.noted.remove(&request) || session.ended.is_some() {
-                    return;
+                let session = session?;
+                if !same(&session) || session.work.asked_at(&request).is_none() {
+                    return session.chosen.as_ref().map(|(_, model)| model.clone());
                 }
             }
             std::thread::sleep(WAIT_STEP);
@@ -220,9 +304,10 @@ impl Forwarder {
         let mut said: Value = line
             .and_then(|line| serde_json::from_str(line).ok())
             .unwrap_or_default();
-        let Some((at, (provider, id))) = needs(self.agent, &said) else {
+        let needs = needs(self.agent, &said);
+        if needs.is_none() && taken(&said).is_none() {
             return record;
-        };
+        }
         let Some(server) = self.server.upgrade() else {
             return record;
         };
@@ -234,11 +319,18 @@ impl Forwarder {
         if is_bot {
             return record;
         }
-        self.wait_for_the_change(&server, said["requestId"].as_str().unwrap_or_default());
+        let request = said["requestId"].as_str().unwrap_or_default();
+        let chosen = self.wait_for_the_change(&server, request);
+        let (Some((at, (provider, id))), Some(chosen)) = (needs, chosen) else {
+            return record;
+        };
         let note = said["data"]["notes"][at]["text"].as_str().unwrap();
         let note = note.replacen(
             &format!("{provider}/{id}{NOT_THERE}"),
-            &format!("This session goes on with {provider}/{id} once its work ends."),
+            &format!(
+                "This session goes on with {}/{} once its work ends.",
+                chosen.0, chosen.1
+            ),
             1,
         );
         said["data"]["notes"][at]["text"] = json!(note);
