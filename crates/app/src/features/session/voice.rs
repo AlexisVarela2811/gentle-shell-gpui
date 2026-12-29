@@ -21,8 +21,9 @@ const HOLD: Duration = Duration::from_millis(500);
 /// The dictation keys, from going down until they come up.
 #[derive(Debug)]
 pub(super) struct VoiceKeys {
-    /// The key that started the press: other shortcuts may be bound too.
-    key: String,
+    /// The key that started the press, known right after it (see
+    /// [`SessionView::voice_key_pressed`]): other shortcuts may be bound too.
+    key: Option<String>,
     down: Instant,
     /// This press started a dictation, so letting go of it may end it.
     started: bool,
@@ -154,21 +155,39 @@ impl SessionView {
             return;
         }
         // Held keys repeat the action: it is still the same press.
-        if self.voice_keys.is_some() {
+        if self
+            .voice_keys
+            .as_ref()
+            .is_some_and(|keys| keys.key.is_some())
+        {
             return;
         }
         let was_idle = self.desktop.voice().machine().phase() == VoicePhase::Idle;
         self.toggle_voice(cx);
         self.voice_keys = Some(VoiceKeys {
-            key: self.last_key.clone(),
+            key: None,
             down: cx.background_executor().now(),
             started: was_idle && self.dictating(),
         });
     }
 
+    /// A key ran an action: the one that toggled dictation is what holds it.
+    pub(super) fn voice_key_pressed(&mut self, event: &KeystrokeEvent) {
+        if let Some(keys) = self.voice_keys.as_mut().filter(|keys| keys.key.is_none())
+            && event
+                .action
+                .as_ref()
+                .is_some_and(|action| action.partial_eq(&ToggleVoice))
+        {
+            keys.key = Some(event.keystroke.key.clone());
+        }
+    }
+
     /// Whether `key` is the one holding the dictation keys down.
     pub(super) fn is_voice_key(&self, key: &str) -> bool {
-        self.voice_keys.as_ref().is_some_and(|keys| keys.key == key)
+        self.voice_keys
+            .as_ref()
+            .is_some_and(|keys| keys.key.as_deref() == Some(key))
     }
 
     /// With the modifiers released first, the key still down would type.
