@@ -33,7 +33,6 @@ pub(crate) fn answered(id: &str, data: Value) -> pi_rpc::UiRequest {
 }
 
 /// Gentle Shell refuses the request `id`.
-#[cfg(unix)]
 pub(crate) fn refused(id: &str, code: &str) -> pi_rpc::UiRequest {
     widget(json!({
         "schema": SCHEMA, "kind": "response", "requestId": id, "ok": false,
@@ -105,7 +104,7 @@ impl SessionView {
                 json!({
                     "schema": SCHEMA, "command": PROMPT_COMMAND, "widget": WIDGET_KEY,
                     "methods": ["capabilities", "get_snapshot", "voice_settings",
-                                "voice_set_settings"],
+                                "voice_set_settings", "voice_test_start", "voice_test_stop"],
                     "events": [],
                 }),
             ))
@@ -129,6 +128,16 @@ impl SessionView {
                 "vocabulary": words, "vocabulary_limit": 100,
             }),
         ));
+        self.take_slot();
+    }
+
+    /// Gentle Shell refuses the oldest dictation request.
+    pub(crate) fn refuse_dictation_request(&mut self) {
+        self.desktop.session().abandon();
+        let send = self.desktop.reads_pump().sends.remove(0);
+        let _ = self
+            .desktop
+            .reads_apply(&refused(send.request.request_id(), "voice_failed"));
         self.take_slot();
     }
 

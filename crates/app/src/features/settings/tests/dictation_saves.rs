@@ -2,10 +2,10 @@
 //! their way to Gentle Shell, on a real tab whose channel is answered by hand.
 
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
-use pi_rpc::desktop_rpc::VoiceSettings;
+use pi_rpc::desktop_rpc::{VoiceMicrophoneUpdate, VoiceSettings};
 
 use super::super::SettingsView;
-use super::Message;
+use super::{Message, Test};
 use crate::features::session::SessionView;
 use crate::features::workspace::{isolate_test_homes, settings_capture_window};
 
@@ -47,6 +47,22 @@ fn answer(
     settings.update(cx, |this, cx| this.dictation_changed(cx));
 }
 
+/// Gentle Shell went, and the page heard of it.
+fn restart(settings: &Entity<SettingsView>, tab: &Entity<SessionView>, cx: &mut VisualTestContext) {
+    tab.update(cx, |tab, _| tab.restart_desktop());
+    settings.update(cx, |this, cx| this.dictation_changed(cx));
+}
+
+/// The new Gentle Shell answered the probe.
+fn probed_again(
+    settings: &Entity<SettingsView>,
+    tab: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+) {
+    tab.update(cx, |tab, _| tab.offer_dictation_settings());
+    settings.update(cx, |this, cx| this.dictation_changed(cx));
+}
+
 fn words(settings: &Entity<SettingsView>, cx: &mut VisualTestContext) -> Vec<String> {
     settings.read_with(cx, |this, _| {
         let settings = this.dictation.state.settings.as_ref();
@@ -78,10 +94,9 @@ fn a_word_not_sent_leaves_once_the_tab_answers_again(cx: &mut TestAppContext) {
         return;
     }
     let (settings, tab, mut cx) = dictation(cx);
-    tab.update(&mut cx, |tab, _| tab.restart_desktop());
+    restart(&settings, &tab, &mut cx);
     add(&settings, "lost", &mut cx);
-    tab.update(&mut cx, |tab, _| tab.offer_dictation_settings());
-    settings.update(&mut cx, |this, cx| this.dictation_changed(cx));
+    probed_again(&settings, &tab, &mut cx);
     answer(&settings, &tab, &["engram"], &mut cx);
     assert_eq!(words(&settings, &mut cx), ["engram"]);
     settings.read_with(&cx, |this, _| {
@@ -89,5 +104,76 @@ fn a_word_not_sent_leaves_once_the_tab_answers_again(cx: &mut TestAppContext) {
             this.dictation.state.message,
             Some(Message::Failed(_))
         ));
+    });
+}
+
+#[gpui::test]
+fn a_word_whose_save_was_dropped_is_not_said_to_be_added(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::settings::dictation::saves_tests::a_word_whose_save_was_dropped_is_not_said_to_be_added",
+    ) {
+        return;
+    }
+    let (settings, tab, mut cx) = dictation(cx);
+    add(&settings, "lost", &mut cx);
+    restart(&settings, &tab, &mut cx);
+    probed_again(&settings, &tab, &mut cx);
+    answer(&settings, &tab, &["engram"], &mut cx);
+    assert_eq!(words(&settings, &mut cx), ["engram"]);
+    settings.read_with(&cx, |this, _| {
+        assert!(matches!(
+            this.dictation.state.message,
+            Some(Message::Failed(_))
+        ));
+    });
+}
+
+const OPEN: Test = Test::Open {
+    level: 4,
+    heard: true,
+    quiet: false,
+};
+
+#[gpui::test]
+fn a_restart_ends_the_microphone_test_and_reads_again(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::settings::dictation::saves_tests::a_restart_ends_the_microphone_test_and_reads_again",
+    ) {
+        return;
+    }
+    let (settings, tab, mut cx) = dictation(cx);
+    settings.update(&mut cx, |this, _| this.dictation.state.test = OPEN);
+    restart(&settings, &tab, &mut cx);
+    settings.read_with(&cx, |this, _| {
+        assert_eq!(this.dictation.state.test, Test::Off);
+    });
+    probed_again(&settings, &tab, &mut cx);
+    answer(&settings, &tab, &["engram", "elsewhere"], &mut cx);
+    assert_eq!(words(&settings, &mut cx), ["engram", "elsewhere"]);
+}
+
+#[gpui::test]
+fn a_stop_that_failed_leaves_the_next_microphone_test(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::settings::dictation::saves_tests::a_stop_that_failed_leaves_the_next_microphone_test",
+    ) {
+        return;
+    }
+    let (settings, tab, mut cx) = dictation(cx);
+    settings.update(&mut cx, |this, cx| {
+        this.dictation.state.test = OPEN;
+        this.stop_microphone_test(cx);
+        this.start_microphone_test(cx);
+    });
+    tab.update(&mut cx, |tab, _| tab.refuse_dictation_request());
+    settings.update(&mut cx, |this, cx| {
+        this.dictation_changed(cx);
+        this.dictation.state.follow(VoiceMicrophoneUpdate {
+            microphones: None,
+            testing: true,
+            level: 4,
+            error: None,
+        });
+        assert_eq!(this.dictation.state.test, OPEN);
     });
 }

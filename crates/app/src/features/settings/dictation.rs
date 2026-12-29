@@ -43,6 +43,7 @@ enum Asked {
     Read,
     Save,
     Test,
+    StopTest,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -293,12 +294,7 @@ impl SettingsView {
         };
         match session.update(cx, |session, cx| session.read(request, cx)) {
             Ok(ticket) => self.dictation.pending.push((ticket, asked)),
-            Err(failure) => {
-                // The page showed the change already: once the tab can answer,
-                // go back to what is saved.
-                self.dictation.awaiting |= asked == Asked::Save;
-                self.dictation_failed(asked, &failure, cx);
-            }
+            Err(failure) => self.dictation_failed(asked, &failure, cx),
         }
     }
 
@@ -319,6 +315,8 @@ impl SettingsView {
                 state.test = Test::Off;
                 state.error = Some(MicrophoneError::Text(text));
             }
+            // Another test may have started since: it goes on.
+            Asked::StopTest => state.error = Some(MicrophoneError::Text(text)),
         }
     }
 
@@ -328,10 +326,17 @@ impl SettingsView {
         let Some(session) = self.session.clone() else {
             return;
         };
-        if self.dictation.awaiting
-            && session.read(cx).read_support(DesktopMethod::VoiceSettings) != ReadSupport::NotReady
-        {
-            self.ask_dictation(cx);
+        let support = session.read(cx).read_support(DesktopMethod::VoiceSettings);
+        if support != ReadSupport::NotReady {
+            if self.dictation.awaiting {
+                self.ask_dictation(cx);
+                cx.notify();
+            }
+        } else if self.dictation.state.settings.is_some() && !self.dictation.awaiting {
+            // Gentle Shell was replaced: its test went with it, and what the
+            // page shows is read again from the new one.
+            self.dictation.state.test = Test::Off;
+            self.dictation.awaiting = true;
             cx.notify();
         }
         // Every answer is taken before any is adopted: what is left in
@@ -356,6 +361,9 @@ impl SettingsView {
                 ReadOutcome::Failed(ReadFailure::Dropped) => {
                     self.dictation.state.test = Test::Off;
                     self.dictation.awaiting = true;
+                    if asked == Asked::Save {
+                        self.dictation_failed(asked, &ReadFailure::Dropped, cx);
+                    }
                 }
                 ReadOutcome::Failed(failure) => {
                     self.dictation_failed(asked, &failure, cx);
@@ -407,7 +415,7 @@ impl SettingsView {
     pub(super) fn stop_microphone_test(&mut self, cx: &mut App) {
         if self.dictation.state.test != Test::Off {
             self.dictation.state.test = Test::Off;
-            self.send_dictation(ReadRequest::VoiceTest { start: false }, Asked::Test, cx);
+            self.send_dictation(ReadRequest::VoiceTest { start: false }, Asked::StopTest, cx);
         }
     }
 
