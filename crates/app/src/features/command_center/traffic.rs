@@ -106,7 +106,7 @@ fn painted(paint: impl FnOnce(Point<Pixels>, &mut Window) + 'static) -> AnyEleme
     .into_any_element()
 }
 
-fn session(party: &Party<SessionKey>) -> Option<&SessionKey> {
+pub(super) fn session(party: &Party<SessionKey>) -> Option<&SessionKey> {
     match party {
         Party::Session(key) => Some(key),
         _ => None,
@@ -119,19 +119,20 @@ impl CommandCenter {
         now.saturating_duration_since(self.began).as_millis() as u64
     }
 
-    /// The session `key`, of `agent`, wrote or got `letter` now.
-    pub fn heard(
-        &mut self,
+    /// Who the `end` of a message is on the map, seen from the session `key`,
+    /// of `agent`, and what it is called.
+    pub(super) fn party(
+        &self,
         key: &SessionKey,
         agent: &Entity<SessionView>,
-        letter: &Letter,
-        cx: &mut Context<Self>,
-    ) {
+        end: &End,
+        cx: &App,
+    ) -> (Party<SessionKey>, String) {
         let called = |key: &SessionKey, agent: &Entity<SessionView>| {
             let entry = self.entry(key).map(|entry| entry.title.clone());
             entry.unwrap_or_else(|| agent.read(cx).title())
         };
-        let party = |end: &End| match end {
+        match end {
             End::Itself => (Party::Session(key.clone()), called(key, agent)),
             End::Subagent(id) => {
                 let mut subagents = agent.read(cx).subagents().into_iter();
@@ -164,7 +165,18 @@ impl CommandCenter {
                 };
                 (there.map_or(Party::Away, Party::Machine), name)
             }
-        };
+        }
+    }
+
+    /// The session `key`, of `agent`, wrote or got `letter` now.
+    pub fn heard(
+        &mut self,
+        key: &SessionKey,
+        agent: &Entity<SessionView>,
+        letter: &Letter,
+        cx: &mut Context<Self>,
+    ) {
+        let party = |end: &End| self.party(key, agent, end, cx);
         let linked = [&letter.from, &letter.to];
         let linked = linked.iter().any(|end| matches!(end, End::Linked { .. }));
         let ((from, writes), (to, gets)) = (party(&letter.from), party(&letter.to));

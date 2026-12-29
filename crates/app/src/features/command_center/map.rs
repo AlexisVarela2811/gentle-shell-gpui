@@ -631,6 +631,7 @@ impl CommandCenter {
         let next = (first..drawn.len()).take(8).chain(first.checked_sub(1));
         let others = stay_of(&next.collect::<Vec<_>>());
 
+        let notices = self.notices_on_cards(cx);
         let mut folds = std::mem::take(&mut self.map.folds);
         folds.tie(self.tied());
         let boxes = folds.boxes(&self.sessions, &query, chosen.as_ref(), &held);
@@ -652,6 +653,7 @@ impl CommandCenter {
                 .agent(&entry.key)
                 .is_some_and(|agent| agent.read(cx).to_do().is_some()),
             says: told.contains_key(&entry.key),
+            notice: notices.contains_key(&entry.key),
             lines: subagent_lines(entry.subagents, self.showing(&folds, &entry.key, cx)),
             folds: subagents_fold(entry.subagents, self.showing(&folds, &entry.key, cx)),
         });
@@ -829,8 +831,9 @@ impl CommandCenter {
             let body = match (&item.holds, &item.spot) {
                 (Holds::Card(entry), _) => {
                     let showing = self.showing(&folds, &entry.key, cx);
-                    let told = told.get(&entry.key).map(String::as_str);
-                    self.render_card(entry, told, showing, on, item, cx)
+                    let says = [&told, &notices];
+                    let says = says.map(|of| of.get(&entry.key).map(String::as_str));
+                    self.render_card(entry, says, showing, on, item, cx)
                 }
                 (Holds::Pill(entry), _) => self.render_pill(entry, on, cx),
                 (Holds::Folded { counts, expanded }, Spot::Folded(machine)) => {
@@ -1289,11 +1292,12 @@ impl CommandCenter {
 
     /// A session's card, which is `item`, and the ones of its subagents under
     /// it, no further than it hangs now.
-    /// `told` is the last it told another session, or heard from it.
+    /// It `says` the last it told another session, or heard from it, and what
+    /// came of its last notice.
     fn render_card(
         &self,
         entry: &SessionEntry<SessionKey>,
-        told: Option<&str>,
+        says: [Option<&str>; 2],
         showing: Subagents,
         on: Cursor,
         item: &Item<SessionKey>,
@@ -1326,15 +1330,16 @@ impl CommandCenter {
             let tasks = v_flex().flex_none().min_w_0().px(rems(10. / 16.));
             Some(tasks.gap(rems(4. / 16.)).child(bar).child(words))
         });
-        let told = told.map(|told| {
-            heard = format!("{heard}, {told}");
+        let says = says.into_iter().flatten().map(|says| {
+            heard = format!("{heard}, {says}");
             line()
                 .flex_none()
                 .h(rems(CARD_SAYS / 16.))
                 .px(rems(10. / 16.))
                 .text_color(ui::petal())
-                .child(div().min_w_0().truncate().child(told.to_owned()))
+                .child(div().min_w_0().truncate().child(says.to_owned()))
         });
+        let says: Vec<_> = says.collect();
         let title = div()
             .flex_1()
             .min_w_0()
@@ -1524,7 +1529,7 @@ impl CommandCenter {
             .rounded_lg()
             .child(head)
             .children(tasks)
-            .children(told)
+            .children(says)
             .test_support();
         div()
             .child(placed(div(), card).child(session))

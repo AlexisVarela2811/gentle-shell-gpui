@@ -56,7 +56,7 @@ impl Home {
     }
 
     /// A message Gentle Shell puts in `n`'s conversation.
-    fn hears(&mut self, n: usize, kind: &str, text: &str, about: Value) {
+    pub(super) fn hears(&mut self, n: usize, kind: &str, text: &str, about: Value) {
         let message = json!({"role": "custom", "customType": kind, "content": text,
             "details": {"gentleAgents": about}});
         self.feed(
@@ -191,7 +191,7 @@ impl Home {
     /// The end of a message that `n`'s session writes to the machine
     /// `to`'s, as its Gentle Shell tells it: known by `id` there too, or not
     /// with an older one.
-    fn writes_away(&mut self, n: usize, to: &str, text: &str, id: Option<&str>) {
+    pub(super) fn writes_away(&mut self, n: usize, to: &str, text: &str, id: Option<&str>) {
         let tool = "orchestrator_send_message";
         let recipient = format!("{to}/f39a7540-c744-4154-93b5-1621613b58b3");
         let args = json!({"recipient_session_id": recipient, "message": text, "reason": "r"});
@@ -207,7 +207,7 @@ impl Home {
 
     /// The other end of it, in the conversation of `n`'s session, which
     /// trusts the machine `from`.
-    fn hears_from(&mut self, n: usize, from: &str, text: &str, id: Option<&str>) {
+    pub(super) fn hears_from(&mut self, n: usize, from: &str, text: &str, id: Option<&str>) {
         let about = json!({"recipientSessionId": "s", "recipientLabel": "",
             "direction": "incoming", "message": text, "senderLabel": format!("agent on {from}"),
             "remote": {"messageId": id, "activationId": "f39a7540-c744-4154-93b5-1621613b58b3",

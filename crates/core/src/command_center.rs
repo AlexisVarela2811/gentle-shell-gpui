@@ -810,6 +810,8 @@ pub struct Carries {
     pub tasks: bool,
     /// It says in words who it wrote to, or who wrote to it.
     pub says: bool,
+    /// It says what came of its last notice.
+    pub notice: bool,
     /// The [`subagent_lines`] that hang from it, and whether the last one
     /// [`subagents_fold`].
     pub lines: usize,
@@ -902,8 +904,10 @@ pub fn lay_out<'a, K: Clone>(
             let sessions: Vec<_> = sessions.collect();
             let tasks = sessions.iter().any(|(.., carries)| carries.tasks);
             let says = sessions.iter().any(|(.., carries)| carries.says);
+            let notice = sessions.iter().any(|(.., carries)| carries.notice);
             let room = |has: bool, room: f32| if has { room } else { 0. };
-            let height = CARD_HEAD + room(tasks, CARD_TASKS) + room(says, CARD_SAYS);
+            let height = CARD_HEAD + room(tasks, CARD_TASKS);
+            let height = height + room(says, CARD_SAYS) + room(notice, CARD_SAYS);
             let mut under: f32 = 0.;
             for (ix, session, carries) in sessions {
                 let hangs = hanging(carries);
@@ -1261,6 +1265,10 @@ pub struct Letter {
 /// have.
 pub const LETTER_MOST: usize = 160;
 
+/// The kind of what Gentle Shell puts in a session's conversation when
+/// another one writes to it.
+pub(crate) const ORCHESTRATOR_MESSAGE: &str = "gentle-agents.orchestrator-message";
+
 impl Letter {
     fn new(from: End, to: End, said: Said, text: &str) -> Self {
         Self {
@@ -1296,7 +1304,7 @@ impl Letter {
                 }
                 Some(Self::new(from, End::Itself, Said::Message, text))
             }
-            "gentle-agents.orchestrator-message" => {
+            ORCHESTRATOR_MESSAGE => {
                 let said = part("message")?;
                 let (from, id) = match linked(about) {
                     Some(from) => (from, about["remote"]["messageId"].as_str()),
@@ -1311,7 +1319,7 @@ impl Letter {
 }
 
 /// The session at that `side` of a message between two.
-fn other(about: &Value, side: &str) -> Option<End> {
+pub(crate) fn other(about: &Value, side: &str) -> Option<End> {
     let part = |key: &str| about[format!("{side}{key}")].as_str();
     let name = part("Label").map(str::trim);
     Some(End::Other {
@@ -1321,7 +1329,7 @@ fn other(about: &Value, side: &str) -> Option<End> {
 }
 
 /// The session of another machine a message goes to or comes from.
-fn linked(about: &Value) -> Option<End> {
+pub(crate) fn linked(about: &Value) -> Option<End> {
     let remote = &about["remote"];
     let machine = remote["machine"].as_str()?;
     let label = about["recipientLabel"].as_str().unwrap_or_default();
@@ -4214,5 +4222,22 @@ mod tests {
         };
         assert_eq!(tall(true), [CARD_HEAD + CARD_SAYS; 2]);
         assert_eq!(tall(false), [CARD_HEAD; 2]);
+    }
+
+    /// What came of a card's last notice takes a line, and nothing else.
+    #[test]
+    fn a_card_has_a_line_for_its_notice() {
+        let sessions = [session(1, SessionState::Working)];
+        let boxes = Folds::default().boxes(&sessions, "", None, &[]);
+        let tall = |says, notice| {
+            let carries = Carries {
+                says,
+                notice,
+                ..Default::default()
+            };
+            lay_out(&boxes, 900., |_| carries).items[1].place.height
+        };
+        assert_eq!(tall(false, true), CARD_HEAD + CARD_SAYS);
+        assert_eq!(tall(true, true), CARD_HEAD + 2. * CARD_SAYS);
     }
 }

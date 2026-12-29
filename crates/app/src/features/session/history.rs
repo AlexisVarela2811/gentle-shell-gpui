@@ -2,6 +2,7 @@
 //! events, seeds the prompt picker or changes the live agent's context.
 use std::collections::{HashSet, VecDeque};
 
+use gentle_core::notices::{self, Mark};
 use gentle_core::resources::Resource;
 use gentle_core::transcript::{Item, Transcript};
 use gpui_kit::{Context, SharedString};
@@ -220,9 +221,11 @@ pub(super) struct History {
     // When the newest page leaves the window the event reducer keeps going
     // here, not in the older rows the reader is looking at.
     detached: Option<Transcript>,
-    // What was last said by then, and what it pointed to.
+    // What was last said by then, what it pointed to and what it told of the
+    // messages between sessions.
     last_said: Option<String>,
     points: Vec<Resource>,
+    marks: Vec<Mark>,
     status: Option<SharedString>,
     retry: Option<(Side, Fetch)>,
 }
@@ -382,6 +385,7 @@ impl History {
                 let goes = &live.items[..old_len.min(live.items.len())];
                 self.last_said = goes.iter().rev().find_map(said).map(str::to_string);
                 self.points = goes.iter().flat_map(points_to).collect();
+                self.marks = goes.iter().flat_map(notices::marks).collect();
                 live.replace_history(old_len, Transcript::default());
                 self.detached = Some(live);
             }
@@ -401,6 +405,14 @@ impl History {
     pub(super) fn points(&self) -> &[Resource] {
         match self.is_detached() {
             true => &self.points,
+            false => &[],
+        }
+    }
+
+    /// The same of what they tell of the messages between sessions.
+    pub(super) fn marks(&self) -> &[Mark] {
+        match self.is_detached() {
+            true => &self.marks,
             false => &[],
         }
     }

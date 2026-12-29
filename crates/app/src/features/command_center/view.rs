@@ -54,7 +54,7 @@ pub const PROFILE_MENU: &str = "command-center-profile";
 /// The lines shown at first of what a session last said, and the most letters
 /// drawn and read out, more than they hold: the rest shows when asked for.
 const SAID_LINES: usize = 12;
-const SAID_MOST: usize = 2000;
+pub(super) const SAID_MOST: usize = 2000;
 
 /// The letters shown at first of each thing the agent told about its question,
 /// about two lines: with the five of them, the options are still in sight.
@@ -165,7 +165,7 @@ fn strip(of: &Attached, remove: Option<Remove>, cx: &App) -> Option<Div> {
 }
 
 /// A button Tab reaches, with a line around it that is seen at a glance.
-fn reached(button: ActionButton) -> ActionButton {
+pub(super) fn reached(button: ActionButton) -> ActionButton {
     ui::tab_stop(button).focus_visible(focused)
 }
 
@@ -391,7 +391,7 @@ impl CommandCenter {
 
     /// Brings in sight the `part` of the panel, or of the only column, that got
     /// the keyboard: `focus` is its own, or of what holds it.
-    fn follows<E: ParentElement + Styled>(
+    pub(super) fn follows<E: ParentElement + Styled>(
         &self,
         part: E,
         focus: &FocusHandle,
@@ -1678,7 +1678,7 @@ impl CommandCenter {
     }
 
     /// What `agent`'s session is at: what it last `said`, its tasks, its
-    /// subagents and its resources.
+    /// subagents, its last notice and its resources.
     fn render_state(
         &mut self,
         talk: &Talk,
@@ -1689,9 +1689,10 @@ impl CommandCenter {
         let tasks = self.render_tasks(agent, cx);
         let subagents = agent.read(cx).subagents();
         let subagents = (!subagents.is_empty()).then(|| self.render_agents(talk, subagents, cx));
+        let notice = self.render_notice(&talk.key, agent, cx);
         let resources = self.render_resources(agent, cx);
-        let quiet_now =
-            said.is_none() && tasks.is_none() && subagents.is_none() && resources.is_none();
+        let parts = [&said, &tasks, &subagents, &notice, &resources];
+        let quiet_now = parts.iter().all(|part| part.is_none());
         // Until its agent says which session it has, nothing is known of it.
         // One that stopped has its reason in the place of that.
         let nothing = match agent.read(cx) {
@@ -1711,6 +1712,7 @@ impl CommandCenter {
             }))
             .children(tasks)
             .children(subagents)
+            .children(notice)
             .children(resources)
             .children(nothing.map(|says| quiet("command-center-nothing", language::text(cx, says))))
     }
@@ -2325,7 +2327,7 @@ fn at_100(size: Size<Pixels>, window: &Window) -> Size<f32> {
 }
 
 /// A part of the panel, under its title.
-fn section(id: &'static str, title: String) -> Div {
+pub(super) fn section(id: &'static str, title: String) -> Div {
     let label = ui::section_label(title.clone());
     let head = div().id(id).role(Role::Heading).aria_label(title);
     v_flex().min_w_0().gap_1().child(head.child(label))
@@ -2442,7 +2444,7 @@ pub(super) fn subagent_words(subagent: &SessionSubagent, cx: &App) -> SubagentWo
 }
 
 /// A row to choose or answer with, which Tab reaches.
-fn choice(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+pub(super) fn choice(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     let row = ui::option_row(id, false)
         .role(Role::Button)
         .aria_label(label)
@@ -2473,7 +2475,7 @@ fn option_words(ix: usize, option: &str, told: Option<&QuestionOption>) -> Div {
 }
 
 /// At most [`SAID_MOST`] letters of `text`.
-fn cut(text: &str) -> String {
+pub(super) fn cut(text: &str) -> String {
     match text.char_indices().nth(SAID_MOST) {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_string(),

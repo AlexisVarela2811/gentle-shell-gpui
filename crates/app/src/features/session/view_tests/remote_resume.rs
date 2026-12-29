@@ -869,6 +869,47 @@ fn paged_history_keeps_the_last_thing_said(cx: &mut TestAppContext) {
     view.read_with(cx, |v, _| assert_eq!(v.last_said(), Some("answer 4")));
 }
 
+/// The last notice holds while older pages are read, also what the newest page
+/// had of it once it is let go.
+#[gpui::test]
+fn paged_history_keeps_the_notice(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let pages = five_pages();
+    let answer = move |m: &Value| {
+        let mut replies = pages(m);
+        if m["type"] == "attach" || m["command"]["type"] == "get_history_page" {
+            let page = if m["type"] == "attach" {
+                &mut replies[0]
+            } else {
+                &mut replies[0]["record"]["data"]
+            };
+            let id = page["historyPage"]["start"].to_string();
+            let about = json!({"recipientSessionId": id, "message": "Hi"});
+            page["messages"] = json!([{"role": "toolResult", "toolCallId": id,
+                "toolName": "orchestrator_send_message",
+                "content": [{"type": "text", "text": "ok"}],
+                "details": {"gentleAgents": about}}]);
+        }
+        replies
+    };
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    let mut detached = 0;
+    for up in [true, true, true, true, false, false] {
+        view.read_with(cx, |v, _| {
+            let notice = v.notice().expect("a notice");
+            let last = notice.recipients.last().map(|one| &one.address[..]);
+            assert_eq!(last, Some("4"));
+            detached += usize::from(v.history.is_detached());
+        });
+        view.update(cx, |v, cx| v.history_scroll(up, !up, cx));
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |v, _| v.history_status().is_none())
+        });
+    }
+    assert!(detached > 0, "the newest page was never let go");
+}
+
 /// An answer still being written as the newest page is let go, and that ends
 /// with no text, isn't what was last said.
 #[gpui::test]
