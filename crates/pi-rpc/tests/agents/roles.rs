@@ -129,6 +129,68 @@ fn the_definition_that_wins_counts_also_when_it_cannot_be_used() {
     });
 }
 
+/// It may be any role, narrower than an earlier one.
+#[test]
+fn no_role_starts_when_a_definition_cannot_be_read() {
+    started(|folder, child, mcp| {
+        let odd = folder.gentle_shell("subagents/odd.md", "");
+        let utf16: Vec<u8> = "---\nname: worker\ntools: read\n---\nHi"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        std::fs::write(&odd, [&[0xff, 0xfe], &*utf16].concat()).unwrap();
+        for role in ["worker", "explorer"] {
+            refused(mcp, role, &["No role can start", "odd.md"]);
+        }
+        std::fs::remove_file(&odd).unwrap();
+        std::fs::create_dir(&odd).unwrap();
+        refused(mcp, "worker", &["No role can start", "odd.md"]);
+        std::fs::remove_dir(&odd).unwrap();
+        assert_eq!(child.starts(), 0);
+        assert!(tools(mcp, child, "explorer").is_some());
+    });
+}
+
+/// It is there, whatever it was.
+#[cfg(unix)]
+#[test]
+fn a_link_to_nothing_is_not_a_missing_file() {
+    started(|folder, child, mcp| {
+        let config = folder.dir.join("gentle-ai");
+        std::fs::create_dir_all(&config).unwrap();
+        let agent = folder.dir.join("gentle-shell");
+        for link in [
+            config.join("tools.json"),
+            config.join("agent-overlays.d"),
+            agent.join("subagents"),
+        ] {
+            std::os::unix::fs::symlink(folder.dir.join("gone"), &link).unwrap();
+            let name = link.display().to_string();
+            refused(mcp, "worker", &["No role can start", &name]);
+            std::fs::remove_file(&link).unwrap();
+        }
+        assert_eq!(child.starts(), 0);
+        assert!(tools(mcp, child, "explorer").is_some());
+    });
+}
+
+/// What Windows' editors begin a file with.
+#[test]
+fn what_the_user_took_away_counts_after_a_bom() {
+    started(|folder, child, mcp| {
+        let config = folder.dir.join("gentle-ai");
+        let drop_ins = config.join("agent-overlays.d");
+        std::fs::create_dir_all(&drop_ins).unwrap();
+        for file in [config.join("tools.json"), drop_ins.join("a.json")] {
+            let text = "\u{feff}{\"explorer\": {\"remove\": [\"bash\"]}}";
+            std::fs::write(&file, text).unwrap();
+            let got = tools(mcp, child, "explorer");
+            assert_eq!(got.as_deref(), Some("Read,Grep"));
+            std::fs::remove_file(&file).unwrap();
+        }
+    });
+}
+
 /// Claude has the servers of the harness: which of their tools a role may use
 /// is up to us.
 #[test]

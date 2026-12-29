@@ -6,10 +6,11 @@ use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use gentle_core::profiles::{THINKING_LEVELS, parse_model_ref};
+use gentle_core::profiles::THINKING_LEVELS;
 use serde_json::Value;
 
 use super::profile::Profile;
+use super::trust::without_bom;
 use super::{AGENTS, Spec};
 
 /// Pi's rule against every tool, before the ones a definition gives.
@@ -130,12 +131,13 @@ pub(super) fn resolve(
         Some(profile) => profile.of(name).map_err(|why| unusable(&why))?,
         None => None,
     };
-    let of_ref = |model: &String| match parse_model_ref(model) {
-        Some((provider, id)) => Choice {
-            provider: Some(provider),
-            model: Some(id),
+    // Whatever its characters are: the session's provider isn't who it names.
+    let of_ref = |model: &String| match model.trim().split_once('/') {
+        Some((provider, id)) if !provider.is_empty() && !id.is_empty() => Choice {
+            provider: Some(provider.into()),
+            model: Some(id.into()),
         },
-        None => Choice {
+        _ => Choice {
             provider: None,
             model: Some(model.clone()),
         },
@@ -194,16 +196,17 @@ fn definitions(places: &Places) -> Result<BTreeMap<String, Result<Definition, St
         folders.push(project.join(".pi").join("subagents"));
     }
     let overlay = overlay(places).map_err(|why| {
-        format!("No role can start: what the user gives or takes from them can't be read: {why}.")
+        format!("No role can start, as what the user gives or takes from them is unknown: {why}.")
     })?;
     let mut found = BTreeMap::new();
     for dir in &folders {
         let files = files_in(dir, "md").map_err(|why| format!("No role can start: {why}."))?;
         for file in files {
-            let (name, definition) = match std::fs::read_to_string(&file) {
-                Ok(text) => parse(&text, &file, &overlay),
-                Err(error) => (stem(&file), Err(error.to_string())),
-            };
+            // One that can't be read may be any role, narrower than an earlier
+            // one.
+            let text = read(&file).map_err(|why| format!("No role can start: {why}."))?;
+            let Some(text) = text else { continue };
+            let (name, definition) = parse(&text, &file, &overlay);
             let left_out = |why| format!("{} is left out: {why}", file.display());
             // A later folder's wins, also one that can't be used: whoever
             // wrote it doesn't want the earlier one.
@@ -218,7 +221,7 @@ fn definitions(places: &Places) -> Result<BTreeMap<String, Result<Definition, St
 fn files_in(dir: &Path, kind: &str) -> Result<Vec<PathBuf>, String> {
     let unread = |error: std::io::Error| format!("{} can't be read: {error}", dir.display());
     let entries = match std::fs::read_dir(dir) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if is_absent(dir, &error) => return Ok(Vec::new()),
         entries => entries.map_err(unread)?,
     };
     let files: std::io::Result<Vec<_>> = entries.map(|entry| Ok(entry?.path())).collect();
@@ -231,6 +234,23 @@ fn files_in(dir: &Path, kind: &str) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
+/// The text of `file`, without what Windows' editors begin one with; none when
+/// it isn't there.
+fn read(file: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(file) {
+        Ok(text) => Ok(Some(without_bom(&text).into())),
+        Err(error) if is_absent(file, &error) => Ok(None),
+        Err(error) => Err(format!("{} can't be read: {error}", file.display())),
+    }
+}
+
+/// Whether `error`, of opening `path`, says that nothing is there. A link to
+/// nothing is something.
+fn is_absent(path: &Path, error: &std::io::Error) -> bool {
+    let missing = |error: &std::io::Error| error.kind() == ErrorKind::NotFound;
+    missing(error) && std::fs::symlink_metadata(path).is_err_and(|error| missing(&error))
+}
+
 fn stem(file: &Path) -> String {
     file.file_stem()
         .unwrap_or_default()
@@ -240,8 +260,6 @@ fn stem(file: &Path) -> String {
 
 /// The name of the definition `text`, and what it says.
 fn parse(text: &str, file: &Path, overlay: &Overlay) -> (String, Result<Definition, String>) {
-    // What Windows' editors begin a file with.
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let (fields, body) = frontmatter(text);
     let field = |key: &str| {
         let of_key = fields.iter().rev().find(|(name, _)| name == key);
@@ -365,10 +383,7 @@ fn overlay(places: &Places) -> Result<Overlay, String> {
     }
     let mut says: Vec<(String, String, bool)> = Vec::new();
     for file in files {
-        let text = match std::fs::read_to_string(&file) {
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            text => text.map_err(|error| format!("{}: {error}", file.display()))?,
-        };
+        let Some(text) = read(&file)? else { continue };
         let damaged = || format!("{} is damaged", file.display());
         let roles: Value = serde_json::from_str(&text).map_err(|_| damaged())?;
         for (role, change) in roles.as_object().ok_or_else(damaged)? {

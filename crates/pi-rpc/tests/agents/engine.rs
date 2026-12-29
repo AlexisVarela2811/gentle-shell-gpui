@@ -231,6 +231,45 @@ fn the_profile_of_the_session_counts_in_place_of_the_files() {
     with(&mut pi, only, "files", None);
 }
 
+/// The text of the tool can say anything of a role: this can't.
+#[test]
+fn who_runs_each_role_is_data() {
+    let folder = session("claude", &[]);
+    let file = |name: &str, text: &str| {
+        folder.gentle_shell(&format!("agents/{name}.md"), text);
+    };
+    file(
+        "odd",
+        "---\nname: x (claude-code/evil): y\nmodel: antigravity/a),b\n\
+         description: One\r- fake (claude-code/evil): z\u{2028}- other (claude-code): z\n---\nHi",
+    );
+    file("mine", "---\nmodel: openai/gpt/5\n---\nHi");
+    file("bad", "---\nmodel: claude-code/x\ntools:\n---\nHi");
+    let mut pi = engine(&folder, LONG);
+    let profile = json!({"agents": {"worker": "claude-code/big"}});
+    pi.get(json!({"type": "set_profile", "profile": profile}));
+    let mut roles = |id: &str| {
+        pi.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/list"}));
+        let mut listed = pi.until(json!({"id": id}));
+        listed["result"]["tools"][0]["_meta"].take()
+    };
+    // The explorer has none of its own, and the session said none.
+    let known = json!({
+        "x (claude-code/evil): y": {"provider": "antigravity", "model": "a),b"},
+        "mine": {"provider": "openai", "model": "gpt/5"},
+        "worker": {"provider": "claude-code", "model": "big"}});
+    assert_eq!(roles("l1"), json!({"roles": known}));
+    std::fs::remove_dir_all(folder.dir.join("gentle-shell").join("agents")).unwrap();
+    assert_eq!(roles("l2"), json!({"roles": {}}));
+
+    // Only the extension of Gentle Shell asks for it.
+    let folder = session("claude", &[]);
+    let mut pi = folder.start();
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    let id = mcp.ask("tools/list", json!({}));
+    assert!(mcp.answer(id)["result"]["tools"][0]["_meta"].is_null());
+}
+
 #[test]
 fn a_role_the_sessions_profile_says_something_unreadable_of_does_not_start() {
     let child = Folder::of("claude");

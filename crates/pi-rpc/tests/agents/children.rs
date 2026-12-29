@@ -605,6 +605,32 @@ fn four_work_at_once() {
     assert!(said.ends_with("finished.\n\nDone"), "{said}");
 }
 
+/// One that writes takes the first place there is, before the readers asked
+/// for after it.
+#[test]
+fn one_that_writes_keeps_its_turn_before_later_readers() {
+    let child = Folder::of("claude");
+    let mut first = holds("First");
+    first[2] = json!({"file": "one"});
+    child.script(1, &first);
+    child.script(0, &holds("Another"));
+    let folder = session("claude", &[&child]);
+    let mut pi = folder.start_with(&["--wait-ms", NONE]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    mcp.run("run_agent", task("explorer", "1"));
+    assert!(soon(|| child.starts() == 1));
+    for role in ["explorer", "explorer", "explorer", "worker", "explorer"] {
+        mcp.run("run_agent", task(role, "x"));
+    }
+    std::fs::write(child.dir.join("one"), "").unwrap();
+    let ended = |agents: &[Value]| agents[0]["status"] == "completed";
+    listed(&mut pi, |agents| {
+        ended(agents) && agents[4..].iter().any(|agent| agent["status"] == "running")
+    });
+    let agents = listed(&mut pi, ended);
+    assert!(are(&agents[4..], &["running", "queued"]), "{agents:?}");
+}
+
 /// One that has no place in its session doesn't keep the folder from those of
 /// another, also when its turn there came once the places were taken.
 #[test]

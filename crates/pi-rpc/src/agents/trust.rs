@@ -169,7 +169,7 @@ fn read(file: &Path) -> Result<Map<String, Value>> {
     Ok(folders)
 }
 
-fn without_bom(text: &str) -> &str {
+pub(super) fn without_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 

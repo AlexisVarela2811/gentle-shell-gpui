@@ -15,7 +15,12 @@
 //! - `{"jsonrpc":"2.0","id":ID,"method":"tools/list"}` gives
 //!   `{"jsonrpc":"2.0","id":ID,"result":{"tools":[{name,description,inputSchema}]}}`.
 //!   The descriptions name the roles and who runs each, so list them again when
-//!   a role or a profile can have changed.
+//!   a role or a profile can have changed. They are only for the model: the
+//!   names and descriptions in them are the files' own words. `run_agent` also
+//!   has `"_meta":{"roles":{NAME:{"provider":P,"model":M}}}`, who runs each role
+//!   that says it: P is `claude-code`, `antigravity` or one of Gentle Shell's
+//!   providers, and M is left out when P has a model of its own. A role that
+//!   takes the session's model, or can't start, isn't there.
 //! - `{"jsonrpc":"2.0","id":ID,"method":"tools/call","params":{"name":NAME,
 //!   "arguments":{...},"_meta":{"progressToken":TOKEN}}}` gives
 //!   `{...,"id":ID,"result":{"content":[{"type":"text","text":...}],"isError":BOOL}}`,

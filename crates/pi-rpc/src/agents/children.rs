@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use ring::digest::{SHA256, digest};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::host::{GRACE, Input};
 use super::kept::Kept;
@@ -26,7 +26,7 @@ use super::profile::{self, Profile};
 use super::roles::{self, Choice, Places, Role, Runner};
 use super::subagents::Task;
 use super::tools::{CANCEL_AGENT, RUN_AGENT, WAIT_AGENT, text};
-use super::{Options, agy, claude, trust, uuid};
+use super::{Options, agy, claude, engine, trust, uuid};
 use crate::remote::write_private;
 use crate::{Incoming, LaunchSpec, PiProcess, StderrTail, UiAnswer, UiMethod, UiRequest};
 
@@ -215,17 +215,29 @@ impl Children {
             Ok(None) => String::new(),
             Err(why) => format!("The user's profile can't be used: {why}. "),
         };
-        let runs = |role: &str| {
+        let mut who_runs = Map::new();
+        let mut runs = |name: &str| {
             let session = Choice {
                 provider: self.provider.clone(),
                 model: None,
             };
-            let role = roles::resolve(role, Choice::default(), session, &profile, &places).ok()?;
-            let who = match (role.runner, role.model) {
-                (Runner::Agent(spec), Some(model)) => format!("{}/{model}", spec.profile),
-                (Runner::Agent(spec), None) => spec.profile.into(),
-                (Runner::GentleShell, model) => model?,
+            let role = roles::resolve(name, Choice::default(), session, &profile, &places).ok()?;
+            let (provider, model) = match (role.runner, &role.model) {
+                (Runner::Agent(spec), model) => (spec.profile, model.as_deref()),
+                (Runner::GentleShell, model) => {
+                    let (provider, model) = model.as_ref()?.split_once('/')?;
+                    (provider, Some(model))
+                }
             };
+            let who = match model {
+                Some(model) => format!("{provider}/{model}"),
+                None => provider.into(),
+            };
+            let mut data = json!({"provider": provider});
+            if let Some(model) = model {
+                data["model"] = json!(model);
+            }
+            who_runs.insert(name.into(), data);
             let effort = role.effort.map(|effort| format!(", {effort}"));
             Some(format!(" ({who}{})", effort.unwrap_or_default()))
         };
@@ -245,7 +257,7 @@ impl Children {
         };
         let id = json!({"type": "object", "properties": {"id": {"type": "string",
             "description": "The id run_agent gave."}}, "required": ["id"]});
-        json!([
+        let mut tools = json!([
             {"name": RUN_AGENT,
                 "description": format!("Gives a task to another agent, which can be of another \
                     provider, and works in this same folder. It knows nothing of this \
@@ -268,7 +280,11 @@ impl Children {
             {"name": CANCEL_AGENT,
                 "description": "Stops an agent of run_agent.",
                 "inputSchema": id},
-        ])
+        ]);
+        if self.options.spec.kind == engine::SPEC.kind {
+            tools[0]["_meta"] = json!({"roles": who_runs});
+        }
+        tools
     }
 
     /// The project's own definitions count only when the user trusts it.
@@ -460,28 +476,44 @@ impl Children {
                 Turn::None if child.role.writes() => {
                     // Asked for one at a time, so that ours keep their order.
                     let taken = |child: &Child| !matches!(child.turn, Turn::None);
-                    if !self.list.iter().any(taken) {
+                    if self.list.iter().any(taken) {
+                        continue;
+                    }
+                    // A free one at once: while it is asked for, one that came
+                    // later would take the place.
+                    if let Some(lock) = self.free_folder() {
+                        self.list[at].turn = Turn::Held(lock);
+                        self.start(at, pi, server);
+                    } else {
                         self.ask_folder(at, pi, server);
                     }
                 }
-                Turn::None | Turn::Held(_) => {
-                    if let Err(error) = self.start(at, pi) {
-                        let why = format!("it couldn't start: {error:#}");
-                        self.finish(at, Outcome::Failed(why), pi, server);
-                    }
-                }
+                Turn::None | Turn::Held(_) => self.start(at, pi, server),
             }
         }
+    }
+
+    /// The folder, when nobody writes in it now.
+    fn free_folder(&self) -> Option<File> {
+        let file = folder_lock(&self.cwd, &self.writers()).ok()?;
+        file.try_lock().is_ok().then_some(file)
+    }
+
+    fn writers(&self) -> PathBuf {
+        self.sessions.with_file_name("writers")
     }
 
     /// Waits for the folder in another thread: the one that writes in it can
     /// be of another session.
     fn ask_folder(&mut self, at: usize, pi: &mut Pi, server: &mut Server) {
-        let (cwd, dir) = (self.cwd.clone(), self.sessions.with_file_name("writers"));
+        let (cwd, dir) = (self.cwd.clone(), self.writers());
         let (id, input) = (self.list[at].id.clone(), self.input.clone());
         let thread = std::thread::Builder::new().name("agent-folder".into());
         let asked = thread.spawn(move || {
-            let lock = lock_folder(&cwd, &dir);
+            let lock = folder_lock(&cwd, &dir).and_then(|file| {
+                file.lock().context("Couldn't wait for the folder")?;
+                Ok(file)
+            });
             let _ = input.send(Input::Child(Event::Folder { id, lock }));
         });
         match asked {
@@ -493,7 +525,14 @@ impl Children {
         }
     }
 
-    fn start(&mut self, at: usize, pi: &mut Pi) -> Result<()> {
+    fn start(&mut self, at: usize, pi: &mut Pi, server: &mut Server) {
+        if let Err(error) = self.spawn(at, pi) {
+            let why = format!("it couldn't start: {error:#}");
+            self.finish(at, Outcome::Failed(why), pi, server);
+        }
+    }
+
+    fn spawn(&mut self, at: usize, pi: &mut Pi) -> Result<()> {
         if self.kept.is_none() {
             let roles = self.folder().join("roles");
             let kept = Kept::new(&roles);
@@ -1042,8 +1081,9 @@ fn gentle_shell_args(role: &Role) -> Vec<String> {
     args
 }
 
-/// Waits until nobody else writes in `cwd`, by whatever name they know it.
-fn lock_folder(cwd: &Path, dir: &Path) -> Result<File> {
+/// The file whose lock is the turn to write in `cwd`, by whatever name others
+/// know it.
+fn folder_lock(cwd: &Path, dir: &Path) -> Result<File> {
     let folder =
         dunce::canonicalize(cwd).with_context(|| format!("Couldn't open {}", cwd.display()))?;
     let name = digest(&SHA256, folder.as_os_str().as_encoded_bytes());
@@ -1057,7 +1097,5 @@ fn lock_folder(cwd: &Path, dir: &Path) -> Result<File> {
         let file = file.create(true).truncate(false).write(true);
         file.open(dir.join(name))
     };
-    let file = open().with_context(|| format!("Couldn't write in {}", dir.display()))?;
-    file.lock().context("Couldn't wait for the folder")?;
-    Ok(file)
+    open().with_context(|| format!("Couldn't write in {}", dir.display()))
 }
