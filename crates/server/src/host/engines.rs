@@ -975,7 +975,7 @@ impl Server {
 }
 
 /// Why an agent ended, from its last `lines`: ours says it after its own name.
-fn last_words(lines: &[String]) -> Option<String> {
+pub(super) fn last_words(lines: &[String]) -> Option<String> {
     const OURS: &str = "agent-rpc: ";
     if let Some(at) = lines.iter().rposition(|line| line.starts_with(OURS)) {
         return Some(lines[at..].join("\n")[OURS.len()..].to_string());

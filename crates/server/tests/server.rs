@@ -14,6 +14,8 @@ use serde_json::{Value, json};
 
 #[path = "server/engines.rs"]
 mod engines;
+#[path = "server/library.rs"]
+mod library;
 #[path = "server/models.rs"]
 mod models;
 #[path = "server/profiles.rs"]
@@ -7225,6 +7227,39 @@ fn phone_access_keeps_apart_the_answers_to_questions_of_the_same_id() {
     });
     assert_eq!(one, (200, json!({"ok": true})));
     assert_eq!(other, (200, json!({"error": "it expired"})));
+}
+
+/// A choice of model that waits for the session's work is told so once the
+/// time to answer passes. A connection that is lost says nothing of it.
+#[test]
+fn phone_access_says_a_model_waits_only_when_the_time_passes() {
+    let working = r#""state":"working","nextModel":"claude-code/opus""#;
+    for (name, does, answer) in [
+        (
+            "weblost",
+            r#"*'"type":"set_model"'*) exit ;;"#,
+            (502, json!({"error": "the machine did not answer"})),
+        ),
+        (
+            "webwaits",
+            "",
+            (
+                200,
+                json!({"type": "response", "command": "set_model", "success": true,
+                    "data": {"waits": true}}),
+            ),
+        ),
+    ] {
+        let scratch = Scratch::new(name);
+        let (_client, port, prefix) = host_over_ssh(&scratch, r#""closeUndo":true"#, working, does);
+        let port = (port, prefix.as_str());
+        let mut events = Events::open(port, "/api/events");
+        while events.next_of("machines")[1]["sessions"][0]["nextModel"] != "claude-code/opus" {}
+        let body = json!({"machine": "ssh://me@old", "session": "s1", "command":
+            {"type": "set_model", "provider": "claude-code", "modelId": "opus"}});
+        let said = http(port, "POST", "/api/command", None, Some(&body));
+        assert_eq!(said, answer, "{name}");
+    }
 }
 
 /// Another client closes the session just before its restart: that `detached`

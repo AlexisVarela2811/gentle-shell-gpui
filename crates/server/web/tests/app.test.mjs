@@ -6052,7 +6052,7 @@ async function modelPage(t, { on = {}, entry = {}, machine = {}, state = {} } = 
     const own = await on[name]?.(params, body.session);
     if (own) return own;
     if (name === 'get_available_models') return answer({ success: true, data: { models: nativeModels } });
-    return name === 'capabilities' ? answer({ ok: true, data: { methods: ['get_permission_mode', 'get_profile_binding', 'apply_profile'] } }) : answer({ ok: true, success: true, data: {} });
+    return name === 'capabilities' ? answer({ ok: true, data: { methods: ['get_permission_mode', 'get_profile_binding', 'get_config', 'apply_profile'] } }) : answer({ ok: true, success: true, data: {} });
   });
   const view = app.conversation('m', 's1');
   env.leaves.push(() => view.leave());
@@ -6243,35 +6243,29 @@ test('a session put to sleep again says to choose another permission mode on the
   assert.match(textOf(ofClass(env.root, 'ended')[0]), /Choose another permission mode for this session on the computer\./);
 });
 
-// A Claude session has no profiles of its own to read: a Gentle Shell session of
-// its machine reads and saves them, and the session takes the one chosen.
-const claudeSession = { agent: 'claude' };
-const profileStore = (asked) => ({
-  capabilities: (_, session) => answer({ ok: true, data: { methods: session === 's1' ? ['get_profile_binding', 'apply_profile'] : ['get_config', 'save_profile', 'list_agent_definitions'] } }),
-  get_config: (_, session) => { asked.push(session); return answer({ ok: true, data: { status: 'ok', value: { active: 'work', profiles: { work: { orchestrator: { model: 'claude-code/opus' } } } } } }); },
-  apply_profile: () => answer({ ok: true, data: { status: 'applied', notes: [{ level: 'info', text: 'This session goes on with antigravity/gemini once its work ends.' }] } }),
-});
-test('a session on Claude or Antigravity uses a profile too, read by another session of its machine', async (t) => {
-  const readers = [];
-  const env = await modelPage(t, { entry: claudeSession, on: profileStore(readers) });
-  app.state.machines[0].sessions.push({ id: 'asleep', hibernated: true, cwd: '/work/x' }, { id: 'agy', agent: 'antigravity', cwd: '/work/x' }, { id: 'far', cwd: '/y' }, { id: 'near', cwd: '/work/x' });
+test('a session on Claude or Antigravity reads its machine’s profiles itself, and uses one', async (t) => {
+  const env = await modelPage(t, { entry: { agent: 'claude' }, on: {
+    capabilities: () => answer({ ok: true, data: { methods: ['get_profile_binding', 'apply_profile', 'get_config', 'set_config', 'save_profile', 'list_agent_definitions'] } }),
+    get_config: () => answer({ ok: true, data: { status: 'ok', value: { active: 'work', profiles: { work: { orchestrator: { model: 'claude-code/opus' } } } } } }),
+    apply_profile: () => answer({ ok: true, data: { status: 'applied', notes: [{ level: 'info', text: 'This session goes on with antigravity/gemini once its work ends.' }] } }),
+  } });
+  app.state.machines[0].sessions.push({ id: 'near', cwd: '/work/x' });
   await env.chip('Profiles').click();
   await settled();
-  assert.deepEqual(readers, ['near']);
   await buttonNamed(env.body(), byTag(env.body(), 'BUTTON').find((b) => /^work/.test(textOf(b))).textContent).click();
   await settled();
   const [back] = ofClass(env.appEl, 'sheet-back');
   await buttonNamed(back, 'Use in this session').click();
   await settled();
-  assert.deepEqual(env.asked.filter(([name]) => name === 'apply_profile'), [['apply_profile', { profile: 'work', mode: 'session' }, 's1']]);
+  for (const method of ['get_config', 'list_agent_definitions', 'save_profile', 'apply_profile']) {
+    assert.deepEqual([...new Set(env.asked.filter(([name]) => name === method).map(([, , session]) => session))], ['s1'], method);
+  }
   assert.match(textOf(ofClass(back, 'told')[0]), /This session goes on with Gemini · subscription · gemini once its work ends\./);
 });
 
-test('with no session that reads the profiles, the sheet says what to open', async (t) => {
-  const env = await modelPage(t, { entry: claudeSession, on: profileStore([]) });
-  await env.chip('Profiles').click();
-  await settled();
-  assert.match(textOf(env.body()), /studio can’t show its profiles here: no session open there can read them\. Open one with a model that isn’t Anthropic · subscription, Gemini · subscription\./);
+test('a session that doesn’t read the profiles offers none, and no other one is asked', async (t) => {
+  const env = await modelPage(t, { on: { capabilities: () => answer({ ok: true, data: { methods: ['get_profile_binding', 'apply_profile'] } }) } });
+  assert.equal(env.chip('Profiles'), undefined);
 });
 
 // Profiles. A session on `studio` whose Gentle Shell answers as its Desktop
@@ -6504,6 +6498,21 @@ test('models that arrive while a profile is edited are offered there', async (t)
   assert.equal(phone.title(), 'Explore');
   assert.equal(searchField(phone.body()).value, 'opus');
   assert.ok(shownRows(phone.body()).includes('Opus of mine'));
+});
+
+test('models that arrive while a profile is being read are offered once it is', async (t) => {
+  let models = profileModels;
+  const agents = held();
+  const phone = await profilesPage(t, { models: () => answer({ success: true, data: { models } }), on: { list_agent_definitions: agents.answer } });
+  await phone.open();
+  const opened = phone.tap('work');
+  models = [...profileModels, { provider: 'claude-code', id: 'opus', name: 'Opus of mine' }];
+  phone.sources.at(-1).fire('record', { type: 'available_models_changed' });
+  await settled();
+  agents.finish();
+  await opened;
+  await phone.tap('Explore');
+  assert.ok(shownRows(phone.body()).includes('Opus of mine'), 'the models of now');
 });
 
 test('Fast shows only where the model offers it, says what it costs, and saves', async (t) => {

@@ -2780,7 +2780,6 @@
   "phone.ui.profiles_on": "Profiles on {machine}",
   "phone.ui.profiles_loading": "Loading {machine}’s profiles…",
   "phone.ui.profiles_failed": "{machine} can’t show its profiles here: {error}",
-  "phone.ui.profiles_no_reader": "no session open there can read them. Open one with a model that isn’t {names}.",
   "phone.ui.profiles_empty": "No profiles on {machine} yet. Make them in Gentle Shell there.",
   "phone.ui.profiles_search": "Name, model or effort",
   "phone.ui.profiles_search_clear": "Clear the search",

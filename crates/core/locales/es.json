@@ -2780,7 +2780,6 @@
   "phone.ui.profiles_on": "Perfiles en {machine}",
   "phone.ui.profiles_loading": "Cargando los perfiles de {machine}…",
   "phone.ui.profiles_failed": "{machine} no puede mostrar sus perfiles aquí: {error}",
-  "phone.ui.profiles_no_reader": "ninguna sesión abierta ahí puede leerlos. Abre una con un modelo que no sea {names}.",
   "phone.ui.profiles_empty": "Todavía no hay perfiles en {machine}. Créalos en Gentle Shell allí.",
   "phone.ui.profiles_search": "Nombre, modelo o esfuerzo",
   "phone.ui.profiles_search_clear": "Borrar la búsqueda",

@@ -15,7 +15,7 @@ use super::*;
 /// other; `only`, the one it takes; `late`, it answers that in a second; `hangs-NAME`, it never answers a `set_model`; `slow-NAME`, it takes
 /// 3 s to stop, after a line in `stops`; `busy`, it compacts; `none`, there is
 /// no model; `stays`, it cancels a `new_session`; `moved`, the conversation it is in now; `applies`, what it
-/// answers to `apply_profile`, as it goes in its line; `emit`, what the `emit` command prints. A `bash` never ends.
+/// answers to `apply_profile`, as it goes in its line; `says-NAME-METHOD`, the same to another Desktop request; `emit`, what the `emit` command prints. A `bash` never ends.
 pub(super) const ENGINE: &str = r#"#!/bin/sh
 who=$2
 [ "$1" = --mode ] && who=gentle-shell
@@ -98,6 +98,10 @@ while IFS= read -r line; do
       else now=$mode; desktop "\\\"ok\\\":true,\\\"data\\\":{\\\"mode\\\":\\\"$mode\\\",\\\"persisted\\\":false}"; fi ;;
     *gentle:desktop*apply_profile*)
       desktop "$(cat applies 2>/dev/null || printf '%s' '\"ok\":false')" ;;
+    *gentle:desktop*)
+      method=$(printf '%s' "$line" | sed -n 's/.*\\"method\\":\\"\([^\\]*\)\\".*/\1/p')
+      if [ -f "says-$who-$method" ]; then desktop "$(cat "says-$who-$method")"
+      else answer "$id" x '{"disposition":"handled"}'; fi ;;
     *'"type":"bash"'*) ;;
     *'"type":"get_available_models"'*)
       answer "$id" get_available_models "{\"models\":[{\"id\":\"own\",\"provider\":\"$provider\",\"name\":\"Own\"}]}" ;;

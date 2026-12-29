@@ -1007,12 +1007,12 @@ impl Hub {
             ANSWER_DEADLINE
         };
         let request = wire::request(session, &id, command.clone());
-        let reply = match viewer.ask_within(&id, &request, deadline) {
-            Err(_) if self.waits_for(machine, session, &command) => {
+        let reply = match viewer.ask_within(&id, &request, deadline)? {
+            None if self.waits_for(machine, session, &command) => {
                 return Ok(json!({"type": "response", "command": kind, "success": true,
                     "data": {"waits": true}}));
             }
-            reply => reply?,
+            reply => reply.ok_or_else(unanswered)?,
         };
         match reply["type"].as_str() {
             Some("response") => Ok(reply["record"].clone()),
@@ -1558,20 +1558,35 @@ pub struct Viewer {
 impl Viewer {
     /// Send `message`, answered by a message with `id`, and wait for it.
     fn ask(&self, id: &str, message: &Value) -> Result<Value, Failure> {
-        self.ask_within(id, message, ANSWER_DEADLINE)
+        self.ask_within(id, message, ANSWER_DEADLINE)?
+            .ok_or_else(unanswered)
     }
 
-    /// Like [`Self::ask`], waiting at most `deadline`.
-    fn ask_within(&self, id: &str, message: &Value, deadline: Duration) -> Result<Value, Failure> {
+    /// Like [`Self::ask`], waiting at most `deadline`; nothing when that
+    /// passes.
+    fn ask_within(
+        &self,
+        id: &str,
+        message: &Value,
+        deadline: Duration,
+    ) -> Result<Option<Value>, Failure> {
         let (answer, answered) = mpsc::channel();
         self.pending.lock().unwrap().insert(id.to_string(), answer);
         let reply = match self.connection.send(message) {
-            Ok(()) => answered.recv_timeout(deadline).ok(),
-            Err(_) => None,
+            Ok(()) => match answered.recv_timeout(deadline) {
+                Ok(reply) => Ok(Some(reply)),
+                Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+                Err(mpsc::RecvTimeoutError::Disconnected) => Err(unanswered()),
+            },
+            Err(_) => Err(unanswered()),
         };
         self.pending.lock().unwrap().remove(id);
-        reply.ok_or_else(|| Failure::Unreachable("the machine did not answer".into()))
+        reply
     }
+}
+
+fn unanswered() -> Failure {
+    Failure::Unreachable("the machine did not answer".into())
 }
 
 /// Pass what a viewer's server sends: answers to whoever waits for them,

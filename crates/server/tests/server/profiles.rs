@@ -50,13 +50,13 @@ fn notice(client: &Connection) -> String {
 }
 
 /// `said`, as the stand-in puts it in the line of its widget.
-fn in_a_line(said: &Value) -> String {
+pub(super) fn in_a_line(said: &Value) -> String {
     let said = said.to_string();
     let line = json!(said[1..said.len() - 1]).to_string();
     line[1..line.len() - 1].into()
 }
 
-fn applied(profile: &str, note: &str) -> String {
+pub(super) fn applied(profile: &str, note: &str) -> String {
     let notes = json!([{"level": "info", "text": format!("bound.{note}")}]);
     in_a_line(
         &json!({"ok": true, "data": {"profile": profile, "mode": "session",
@@ -84,7 +84,7 @@ impl Engines {
         self.answer("bound");
     }
 
-    fn runs_on(&self, agent: Value) {
+    pub(super) fn runs_on(&self, agent: Value) {
         let entry = self.entry(|entry| entry.get("nextModel").is_none() && entry["agent"] == agent);
         assert_eq!(entry["state"], "idle", "{entry}");
     }
@@ -508,10 +508,54 @@ fn a_profile_of_what_runs_it_drops_the_change_that_waits() {
         &applied("shell", "\nThis session now runs on openai/gpt-9."),
     );
     engines.use_profile("shell");
-    engines.emit("e", &[json!({"type": "agent_settled"})]);
-    std::thread::sleep(std::time::Duration::from_secs(4));
-    engines.runs_on(Value::Null);
-    assert_eq!(engines.started().len(), 1);
+    engines.stays_in_gentle_shell();
+}
+
+impl Engines {
+    /// Its work ends, and nothing waited for that.
+    fn stays_in_gentle_shell(&self) {
+        self.entry(|entry| entry.get("nextModel").is_none());
+        self.emit("e", &[json!({"type": "agent_settled"})]);
+        self.entry(|entry| entry["state"] == "idle");
+        self.runs_on(Value::Null);
+        assert_eq!(self.started().len(), 1);
+    }
+}
+
+/// The profile has a model too: the one the user chose before isn't wanted.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_profile_of_what_runs_it_drops_the_model_that_was_chosen() {
+    let engines = Engines::new("prof-instead", &[]);
+    engines.emit("s", &[json!({"type": "agent_start"})]);
+    engines.choose("m", "claude-code/opus");
+    engines.entry(|entry| entry["nextModel"] == "claude-code/opus");
+    engines.file(
+        "applies",
+        &applied("shell", "\nThis session now runs on openai/gpt-9."),
+    );
+    let using = json!({"schema": "gentle-shell.desktop-rpc/v1", "requestId": "u",
+        "method": "apply_profile", "params": {"profile": "shell", "mode": "session"}});
+    let using = relay::desktop(&engines.session, "u", &using.to_string());
+    engines.client.send(&using).unwrap();
+    let record = engines.answer("m");
+    assert_eq!(record["success"], false, "{record}");
+    assert_eq!(record["error"], "Another model was chosen instead");
+    engines.stays_in_gentle_shell();
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_profile_without_a_model_drops_the_change_of_the_one_before() {
+    let engines = Engines::new("prof-none-now", &[]);
+    engines.emit("s", &[json!({"type": "agent_start"})]);
+    let note = format!("\nclaude-code/opus {NOT_THERE}");
+    engines.file("applies", &applied("claude", &note));
+    engines.use_profile("claude");
+    engines.entry(|entry| entry["nextModel"] == "claude-code/opus");
+    engines.file("applies", &applied("roles", ""));
+    engines.use_profile("roles");
+    engines.stays_in_gentle_shell();
 }
 
 /// It has no model: the one the user chose still comes.

@@ -9,7 +9,7 @@ use std::process::Stdio;
 use super::*;
 
 /// How long one may take to say what it offers.
-const WAIT: Duration = Duration::from_secs(60);
+pub(super) const WAIT: Duration = Duration::from_secs(60);
 
 /// How long after it failed it may be asked again.
 const AGAIN: Duration = Duration::from_secs(60);
@@ -171,7 +171,7 @@ impl Server {
 
     /// The models of a Gentle Shell started only to say them, in no project.
     fn ask_gentle_shell(&self, launch: Option<&Launch>) -> Result<Vec<Value>, String> {
-        let (process, _incoming) = self.spawn_agent(&self.paths.dir, launch, None, None, None)?;
+        let (process, _incoming) = self.spawn_to_ask(&self.paths.dir, launch)?;
         let ask = json!({"type": "get_available_models"});
         let said = process.request_blocking(ask, WAIT);
         engines::stop_and_wait(Some(process));

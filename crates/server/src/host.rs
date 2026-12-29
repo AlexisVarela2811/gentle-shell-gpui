@@ -38,6 +38,7 @@
 //! ([`crate::web`]).
 
 mod engines;
+mod library;
 mod models;
 mod permissions;
 mod profiles;
@@ -73,6 +74,7 @@ use crate::saved::{self, Permissions, Saved};
 use crate::tailnet::{self, Tailscale};
 use crate::web;
 use engines::{Change, Trial, Why};
+use library::Library;
 use models::Models;
 use permissions::Waking;
 
@@ -352,6 +354,7 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         terminals,
         logins: Arc::default(),
         models: Mutex::default(),
+        library: Mutex::default(),
         intercom: crate::intercom::Intercom::load(&paths.dir),
         web: Mutex::new(Web {
             switch: web_switch,
@@ -557,6 +560,8 @@ pub(crate) struct Server {
     logins: Arc<crate::login::Logins>,
     /// What each agent offers, for the lists of every session.
     models: Mutex<Models>,
+    /// What reads and saves the profiles for the sessions whose agent doesn't.
+    library: Mutex<Library>,
     /// Its agents and other machines' writing to each other.
     pub(crate) intercom: crate::intercom::Intercom,
     // Drop last: detached client workers and other fields may still write.
@@ -2496,6 +2501,7 @@ impl Server {
                 std::mem::take(&mut state.clients),
             )
         };
+        let library = std::mem::take(&mut *self.library.lock().unwrap());
         for client in &clients {
             for attachment in &client.attached {
                 if let Some(forwarding) = &attachment.forwarding {
@@ -2546,6 +2552,7 @@ impl Server {
                 std::thread::sleep(WAIT_STEP);
             }
         }
+        library.end();
         // `finish` only queues what the clients were told: it goes out on
         // each connection's writer thread, which ends with this process.
         let until = Instant::now() + STOP_GRACE;
@@ -3302,6 +3309,9 @@ impl Server {
                 if asked["method"] == "allow_for_session" {
                     let why = "only the server says what was allowed for the session";
                     return Err(why.to_string().into());
+                }
+                if self.ask_library(number, &session, &id, &payload, &asked)? {
+                    return Ok(None);
                 }
                 self.request(number, &session, id, pure_read, |tag| {
                     wire::desktop_command(&payload, tag)
@@ -4774,6 +4784,40 @@ impl Server {
         resume: Option<&str>,
         model: Option<&(String, String)>,
     ) -> Result<(Arc<PiProcess>, async_channel::Receiver<Incoming>), String> {
+        let mut spec = self.agent_spec(cwd, launch, agent)?;
+        if let Some(file) = resume {
+            spec.args.push("--session".into());
+            spec.args.push(file.to_string());
+        }
+        if let Some((provider, id)) = model {
+            spec.args.push("--model".into());
+            spec.args.push(match agent {
+                Some(_) => id.clone(),
+                None => format!("{provider}/{id}"),
+            });
+        }
+        PiProcess::spawn(&spec).map_err(|err| format!("{err:#}"))
+    }
+
+    /// Start a Gentle Shell in `cwd` only to ask it something: as a session's
+    /// ([`Self::spawn_agent`]), without a conversation.
+    fn spawn_to_ask(
+        &self,
+        cwd: &std::path::Path,
+        launch: Option<&Launch>,
+    ) -> Result<(Arc<PiProcess>, async_channel::Receiver<Incoming>), String> {
+        let mut spec = self.agent_spec(cwd, launch, None)?;
+        spec.args.push("--no-session".into());
+        PiProcess::spawn(&spec).map_err(|err| format!("{err:#}"))
+    }
+
+    /// How an agent starts in `cwd`, whatever its conversation and model.
+    fn agent_spec(
+        &self,
+        cwd: &std::path::Path,
+        launch: Option<&Launch>,
+        agent: Option<Agent>,
+    ) -> Result<LaunchSpec, String> {
         let mut spec = match (agent, launch) {
             (Some(agent), launch) => translator().map(|translator| {
                 let options = launch.map_or_else(pi_rpc::LaunchOptions::current, Launch::options);
@@ -4797,18 +4841,7 @@ impl Server {
             // It works without, as it always did.
             eprintln!("a session opens without run_agent: {error:#}");
         }
-        if let Some(file) = resume {
-            spec.args.push("--session".into());
-            spec.args.push(file.to_string());
-        }
-        if let Some((provider, id)) = model {
-            spec.args.push("--model".into());
-            spec.args.push(match agent {
-                Some(_) => id.clone(),
-                None => format!("{provider}/{id}"),
-            });
-        }
-        PiProcess::spawn(&spec).map_err(|err| format!("{err:#}"))
+        Ok(spec)
     }
 
     /// Give a Gentle Shell session the agents of other providers.
@@ -6053,7 +6086,10 @@ impl Forwarder {
             Some("extension_ui_request") => match wire::desktop_record(record, self.tag)
                 .and_then(|record| wire::ui_outcome_record(record, self.tag))
             {
-                Some(record) => wire::event(&self.session, self.says_what_goes_on(record)),
+                Some(record) => {
+                    let record = library::offered(self.agent, record);
+                    wire::event(&self.session, self.says_what_goes_on(record))
+                }
                 None => return Ok(()),
             },
             _ => wire::event(&self.session, record),
@@ -6489,6 +6525,7 @@ mod tests {
             terminals,
             logins: Arc::default(),
             models: Mutex::default(),
+            library: Mutex::default(),
             intercom: crate::intercom::Intercom::load(&paths.dir),
             web: Mutex::new(Web {
                 switch: tailnet::Switch::read(&paths.dir.join("web.json"), web::DEFAULT_PORT),

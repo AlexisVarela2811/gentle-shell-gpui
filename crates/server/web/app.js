@@ -904,7 +904,14 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
     remodel = null;
     const back = { label: ui('profiles_back_list'), go: () => showList(name) };
     sheet.turn(name, loading(), { back });
-    let [models, reported, editable] = await details;
+    let models;
+    let reported;
+    let editable;
+    let read;
+    do {
+      read = details;
+      [models, reported, editable] = await read;
+    } while (read !== details); // the models were read again meanwhile
     if (shown !== edit) return;
     let reroute = null; // draws the open job again with other models
     remodel = (read) => {
@@ -5620,7 +5627,7 @@ export function conversation(machineId, sessionId) {
     if (thinking && !unknown.has('set_thinking_level')) items.push(chip('gauge', thinking, `Effort: ${thinking}. Change it`, showLevels));
     if (!unknown.has('get_session_stats')) items.push(chip('gauge', percentText(bar.percent), `Context used: ${percentText(bar.percent)}. Session stats`, showStats, bar.percent >= 80 ? 'warn' : ''));
     profileChip = null;
-    if (offers('get_config') || offers('apply_profile')) {
+    if (offers('get_config')) {
       const unsaved = unsavedProfiles(machineId).length > 0;
       profileChip = chip('profile', bar.profile || ui('profiles_chip'), ui(unsaved ? 'profiles_chip_unsaved' : 'profiles_title'), showProfiles, unsaved ? 'warn' : '');
       items.push(profileChip);
@@ -5835,33 +5842,10 @@ export function conversation(machineId, sessionId) {
     // edits show in every session of the machine.
     const onScreen = (its) => (its ? view : { usesProfile, readProfile, drawBar });
     const again = () => onScreen(view?.session === key(machineId, sessionId));
-    // A session on Claude or Antigravity takes a profile and has none to read:
-    // a Gentle Shell session of its machine reads and saves them.
-    const theirs = new Set(['get_config', 'save_profile', 'list_agent_definitions']);
-    let reader = null;
-    async function findReader() {
-      if ((await announced()).has('get_config')) return sessionId;
-      const { machine, session } = meta();
-      const far = (other) => 2 * Boolean(other.hibernated) + (other.cwd !== session?.cwd);
-      const others = (machine?.sessions || []).filter((other) => other.id !== sessionId && !other.agent && other.state !== 'error').sort((a, b) => far(a) - far(b));
-      for (const { id } of others) if ((await announcedBy(machineId, id).catch(() => null))?.has('get_config')) return id;
-      throw new Error(ui('profiles_no_reader', { names: subscriptionNames() }));
-    }
-    const askProfiles = async (method, params) => {
-      if (!theirs.has(method)) return ask(method, params);
-      reader ??= findReader();
-      try {
-        const id = await reader;
-        return await (id === sessionId ? ask(method, params) : desktop(machineId, id, method, params));
-      } catch (error) {
-        reader = null; // it may be gone: looked for again next time
-        throw error;
-      }
-    };
     profilesSheet({
       machine: meta().machine || { id: machineId },
       session: sessionId,
-      ask: askProfiles,
+      ask,
       readModels: async () => (await command({ type: 'get_available_models' })).data.models,
       readProfile: () => again().readProfile(),
       applied: (name) => again().usesProfile(name),

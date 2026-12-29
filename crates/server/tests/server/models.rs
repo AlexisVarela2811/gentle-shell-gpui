@@ -174,7 +174,7 @@ fn a_claude_session_offers_gentle_shells_too() {
     }
     let started = agents_started(&offers.scratch);
     let claude = translator_args(&offers.scratch, "claude", "");
-    assert_eq!(started, [&*claude, "--mode rpc"]);
+    assert_eq!(started, [&*claude, "--mode rpc --no-session"]);
     assert_eq!(running_agents(&offers.scratch), 1, "it was only asked");
 }
 
