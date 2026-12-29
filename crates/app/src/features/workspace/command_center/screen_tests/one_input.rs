@@ -73,7 +73,7 @@ fn the_keyboard_goes_where_it_is_wanted(cx: &mut TestAppContext) {
     home.types("typed");
     assert_eq!(home.message(), "typed");
     home.keys(SELECT_ALL);
-    home.keys("backspace tab tab tab tab tab tab left enter");
+    home.keys("backspace tab tab tab tab tab tab tab left enter");
     home.redraw();
     assert_eq!(home.talks_to(), "One");
     assert!(home.active().starts_with("1. One"), "{}", home.active());
@@ -85,7 +85,7 @@ fn the_keyboard_goes_where_it_is_wanted(cx: &mut TestAppContext) {
     assert_eq!(home.message(), "hi you");
     assert_eq!(home.talks_to(), "One");
     // Back in the map, the chosen one again leaves it there too.
-    home.keys("tab tab tab tab tab tab left enter");
+    home.keys("tab tab tab tab tab tab tab left enter");
     assert_eq!(home.talks_to(), "New session in A");
     assert!(home.active().starts_with("1. One"), "{}", home.active());
     assert_eq!(home.message(), "hi you");

@@ -5831,14 +5831,19 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("gss-notify-lock-{}", saved::new_id()));
             std::fs::create_dir(&dir).unwrap();
             let mut fixture = Self { dir, child: None };
-            fixture.child = Some(
-                std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", NOTIFY_TEST, "--nocapture"])
-                    .env(NOTIFY_CHILD_DIR, &fixture.dir)
-                    .env(NOTIFY_CHILD_MODE, mode)
-                    .spawn()
-                    .unwrap(),
-            );
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", NOTIFY_TEST, "--nocapture"])
+                .env(NOTIFY_CHILD_DIR, &fixture.dir)
+                .env(NOTIFY_CHILD_MODE, mode);
+            // The other modes fail on purpose: their report in this run's
+            // output would read as a failure of `NOTIFY_TEST` itself.
+            if mode != "normal" {
+                command
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+            }
+            fixture.child = Some(command.spawn().unwrap());
             fixture
         }
 

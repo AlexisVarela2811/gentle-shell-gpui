@@ -7,8 +7,6 @@ use pi_rpc::remote::relay::{self, Activity, SessionInfo};
 use super::super::super::all_sessions::tests::{Served, listed, serve};
 use super::super::tests::change_saved;
 use super::*;
-use crate::features::workspaces::{SavedPane, SavedTab};
-use crate::shared::pane::{PaneTree, SplitAxis};
 
 const LOAD: &str = "command-center-load";
 
@@ -81,9 +79,12 @@ impl Home {
 
     /// The session that was loading, called `name`, has its conversation.
     fn arrives(&mut self, name: &str) -> usize {
-        let loading = self.workspace.read_with(&self.cx, |ws, _| {
-            let mut built = ws.panes.values().filter_map(|pane| pane.session.clone());
-            built.find(|agent| !self.agents.contains(agent)).unwrap()
+        let loading = self.workspace.read_with(&self.cx, |ws, cx| {
+            let built = ws.panes.values().filter_map(|pane| pane.session.as_ref());
+            let new: Vec<_> = built.filter(|agent| !self.agents.contains(agent)).collect();
+            // Several may load at once.
+            let mut called = new.iter().filter(|agent| agent.read(cx).title() == name);
+            (*called.next().unwrap_or(&new[0])).clone()
         });
         self.agents.push(loading);
         let new = self.agents.len() - 1;
@@ -173,6 +174,12 @@ fn the_message_keeps_the_keyboard(cx: &mut TestAppContext) {
 /// box, with the pointer left on the button or gone to the map.
 #[gpui::test]
 fn the_page_does_not_scroll_when_it_loads(cx: &mut TestAppContext) {
+    the_page_stays(LOAD, cx);
+}
+
+/// In one column, loading the chosen session with the `button` doesn't move
+/// the message box.
+pub(super) fn the_page_stays(button: &'static str, cx: &mut TestAppContext) {
     for (width, height, scale) in [(900., 900., 1.), (760., 1100., 1.5)] {
         for to_the_map in [true, false] {
             let mut home = Home::with_quiet(cx, 30);
@@ -184,7 +191,7 @@ fn the_page_does_not_scroll_when_it_loads(cx: &mut TestAppContext) {
             home.redraw();
             let at = |home: &mut Home| home.bounds("command-center-message").top();
             let before = at(&mut home);
-            home.click(LOAD);
+            home.click(button);
             home.redraw();
             assert_eq!(at(&mut home), before, "while it loads");
             if to_the_map {
@@ -518,32 +525,7 @@ fn without_a_workspace_it_says_why(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_other_session_of_its_tab_loads_on_its_own(cx: &mut TestAppContext) {
     let mut home = Home::with_quiet(cx, 1);
-    act(&home.workspace, &mut home.cx, |ws, _, cx| {
-        let pane = |title: &str| {
-            Box::new(PaneTree::Leaf(SavedPane {
-                kind: super::super::super::PaneKind::Agent,
-                cwd: std::env::temp_dir(),
-                path: None,
-                session: None,
-                title: Some(title.into()),
-                served: None,
-            }))
-        };
-        let layout = PaneTree::Split {
-            axis: SplitAxis::Horizontal,
-            ratio: 0.5,
-            first: pane("Left"),
-            second: pane("Right"),
-        };
-        let tab = ws.spaces[0].tabs.last_mut().unwrap();
-        tab.state = super::super::super::TabState::Unbuilt(SavedTab {
-            stamps: Default::default(),
-            layout,
-            pinned: false,
-            focused: 0,
-        });
-        cx.notify();
-    });
+    home.splits_the_last();
     home.chooses("Left");
     home.click(LOAD);
     home.redraw();
