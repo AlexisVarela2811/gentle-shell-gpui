@@ -851,8 +851,10 @@ pub fn parse_args(args: &[String]) -> Result<Op, String> {
         })
         .transpose()
     };
-    let element = flag("--element")
-        .map(|n| {
+    let element = has("--element")
+        .then(|| {
+            // Without its number too: it must not act on whatever has the focus.
+            let n = flag("--element").unwrap_or_default();
             n.parse()
                 .map_err(|_| "--element takes a number from `gentle-screen elements`".to_string())
         })
@@ -1464,6 +1466,17 @@ mod tests {
         let own = w(4, 10, 0., 0., 400., 400.);
         assert_eq!(in_front(&[own, target.clone()], 1, at), Some(&target));
         assert_eq!(in_front(&[target], 9, at), None);
+    }
+
+    #[test]
+    fn an_element_flag_without_its_number_is_refused() {
+        for line in [
+            "type 42 hello --element",
+            "key 42 enter --element",
+            "scroll 42 3 --element",
+        ] {
+            assert!(parse_args(&args(line)).is_err(), "{line}");
+        }
     }
 
     #[test]

@@ -160,7 +160,7 @@ fn walk(window: &Element, w: &Window) -> Reading {
         places: Vec::new(),
     };
     // -25204 (kAXErrorCannotComplete): too busy to say, not empty.
-    let busy = |children: &Result<CFType, i32>| matches!(children, Err(-25204));
+    let busy = |value: &Result<CFType, i32>| matches!(value, Err(-25204));
     let children = CFArray::from_CFTypes(&[CFString::new("AXChildren")]);
     let children = window.several(&children).map(|mut all| all.remove(0));
     let children = children.unwrap_or_else(Err);
@@ -190,6 +190,8 @@ fn walk(window: &Element, w: &Window) -> Reading {
                 continue;
             }
         };
+        // Without its place or name it can't be told from one like it.
+        reading.truncated |= values.iter().any(busy);
         let value = |attr: &str| {
             let at = ATTRIBUTES.iter().position(|a| *a == attr)?;
             values.get(at)?.as_ref().ok()
@@ -225,7 +227,6 @@ fn walk(window: &Element, w: &Window) -> Reading {
         let mut children = Vec::new();
         // What has a size and is out of sight has nothing in sight in it.
         if open && (shown.is_some() || empty) {
-            reading.truncated |= values.last().is_some_and(busy);
             children = value("AXChildren").map(list_of).unwrap_or_default();
             // A long table answers only what shows of it.
             if ["AXTable", "AXOutline", "AXList"].contains(&role.as_str()) {
