@@ -60,7 +60,8 @@ pub struct Recipient {
     got: Option<Arc<str>>,
     /// All it wrote back since.
     pub answer: Option<Arc<str>>,
-    answers: usize,
+    /// How many calls of the notice came before each answer.
+    answers: Vec<usize>,
     failed: bool,
 }
 
@@ -93,6 +94,7 @@ pub struct Notice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seen {
     calls: Vec<String>,
+    /// How many answers came after its last call.
     answers: usize,
     /// Who it couldn't be sent to.
     failed: Vec<String>,
@@ -125,9 +127,17 @@ impl Notice {
         let failed = recipients.filter(|one| one.state() == State::Failed);
         Seen {
             calls: self.calls.clone(),
-            answers: self.recipients.iter().map(|one| one.answers).sum(),
+            answers: self.answers_since(self.calls.last()),
             failed: failed.map(|one| one.address.clone()).collect(),
         }
+    }
+
+    /// The answers that came after `call`: older pages bring ones from before.
+    fn answers_since(&self, call: Option<&String>) -> usize {
+        let at = self.calls.iter().rposition(|one| Some(one) == call);
+        let at = at.map_or(0, |ix| ix + 1);
+        let answers = self.recipients.iter().flat_map(|one| &one.answers);
+        answers.filter(|calls| **calls >= at).count()
     }
 
     /// Whether `seen` is of this one, which may have grown since. Loading
@@ -143,7 +153,8 @@ impl Notice {
         seen.is_none_or(|seen| {
             let mut failed = now.failed.iter();
             let fails = failed.any(|address| !seen.failed.contains(address));
-            !self.is_the_one(seen) || now.answers > seen.answers || fails
+            let answers = self.answers_since(seen.calls.last());
+            !self.is_the_one(seen) || answers > seen.answers || fails
         })
     }
 
@@ -169,7 +180,7 @@ impl Notice {
                 text: sent.text.clone(),
                 got: went(&sent.text),
                 answer: None,
-                answers: 0,
+                answers: Vec::new(),
                 failed: sent.failed,
             }),
         }
@@ -178,8 +189,8 @@ impl Notice {
     fn hear(&mut self, heard: &Heard) {
         let mut recipients = self.recipients.iter_mut();
         let from = recipients.find(|one| heard.from.as_ref() == Some(&one.address));
-        if let Some(one) = from.filter(|one| !one.failed) {
-            one.answers += 1;
+        if let Some(one) = from.filter(|one| one.got.is_some()) {
+            one.answers.push(self.calls.len());
             one.answer = Some(match &one.answer {
                 Some(before) => after(before, &heard.text),
                 None => heard.text.clone(),
@@ -584,5 +595,31 @@ mod tests {
         assert!(!is_news(&[&retried]), "it got it after all");
         assert!(!is_news(&[&failed("3", "a", "Hi")]), "the same one");
         assert!(is_news(&[&retried, &failed("4", "b", "More")]));
+    }
+
+    /// Who got something may answer it after another one failed.
+    #[test]
+    fn an_answer_to_what_went_outlives_a_failure() {
+        let all = [
+            &sent("1", "a", "First")[..],
+            &failed("2", "a", "Second"),
+            &heard("a", "Got it"),
+        ];
+        let notice = notice(&all).unwrap();
+        let one = &notice.recipients[0];
+        assert_eq!(one.state(), State::Failed);
+        assert_eq!(one.answer.as_deref(), Some("Got it"));
+    }
+
+    /// An answer from before what was seen, once its page is loaded, isn't
+    /// news; one that comes after is.
+    #[test]
+    fn an_older_answer_is_no_news() {
+        let newer = sent("2", "a", "Second");
+        let seen = notice(&[&newer]).unwrap().seen();
+        let older = [&sent("1", "a", "First")[..], &heard("a", "Got it"), &newer].concat();
+        assert!(!notice(&[&older]).unwrap().is_news(Some(&seen)));
+        let answered = heard("a", "Also this");
+        assert!(notice(&[&older, &answered]).unwrap().is_news(Some(&seen)));
     }
 }

@@ -1856,6 +1856,8 @@ pub struct Note<K> {
     read: u64,
     /// The pointer is on it: it doesn't go.
     held: bool,
+    /// The user wrote to who sent it since: what comes next is another one.
+    over_with: bool,
 }
 
 impl<K: PartialEq> Note<K> {
@@ -2071,11 +2073,14 @@ impl<K: Clone + PartialEq> Traffic<K> {
     fn notice(&mut self, message: &Message<K>, now: u64) {
         if message.from == Party::You && message.said == Said::Message {
             self.notices.retain(|notice| notice.from != message.to);
+            let notes = self.notes.iter_mut();
+            let notes = notes.filter(|note| note.message.from == message.to);
+            notes.for_each(|note| note.over_with = true);
         }
         if !message.between_sessions() || !matches!(message.from, Party::Session(_)) {
             return;
         }
-        let from = |note: &Note<K>| note.message.from == message.from;
+        let from = |note: &Note<K>| note.message.from == message.from && !note.over_with;
         let up = self.notes.iter().any(|note| from(note) && note.up(now));
         self.notices
             .retain(|notice| now < notice.until || (up && notice.from == message.from));
@@ -2178,6 +2183,7 @@ impl<K: Clone + PartialEq> Traffic<K> {
             in_list: true,
             read,
             held: false,
+            over_with: false,
         };
         note.over = self.takes_place(note.on(), arrives, now);
         self.notes.push(note);
@@ -4338,6 +4344,27 @@ mod tests {
                 .find(|note| note.message.text == "two");
             assert_eq!(two.unwrap().told, told, "{said:?}");
         }
+    }
+
+    /// The notice of the turn before keeps its note in the list.
+    #[test]
+    fn a_turn_leaves_the_notice_before_as_it_is() {
+        let mut traffic = Traffic::default();
+        let mut tell = |from, to, text, now| {
+            traffic.tell(message(from, to, text), None, true, now);
+            traffic.step(now, ALL);
+        };
+        tell(1, 2, "one", 0);
+        tell(1, 3, "one", 0);
+        tell(0, 1, "go on", 1000);
+        tell(1, 2, "two", 1100);
+        tell(1, 5, "two", 1100);
+        let listed = traffic.listed().into_iter();
+        let listed = listed.filter(|note| note.told > 1);
+        let listed: Vec<_> = listed
+            .map(|note| (&*note.message.text, note.told))
+            .collect();
+        assert_eq!(listed, [("two", 2), ("one", 2)]);
     }
 
     /// S8: each answer has its own note, over who sent the notice, and takes
