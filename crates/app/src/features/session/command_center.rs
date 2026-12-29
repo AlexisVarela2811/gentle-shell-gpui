@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use gentle_core::activity::ThreadItem;
-use gentle_core::command_center::{AgentNumbers, Letter, ToDo, writes};
+use gentle_core::command_center::{AgentNumbers, Letter, ToDo, ssh_destinations, writes};
 use gentle_core::questionnaire;
 use gentle_core::text::first_line;
 use gentle_core::tools;
@@ -460,7 +460,8 @@ impl SessionView {
         self.identity.session_id()
     }
 
-    /// Tell who wrote to whom with this `event` of the agent, if somebody did.
+    /// Tell who wrote to whom with this `event` of the agent, if somebody did,
+    /// and where the `ssh` it runs goes: nothing else of its command.
     pub(super) fn tell_letters(&mut self, event: &Value, cx: &mut Context<Self>) {
         let part = |key: &str| event[key].as_str().unwrap_or_default();
         let (call, tool) = (part("toolCallId"), part("toolName"));
@@ -470,6 +471,13 @@ impl SessionView {
                 let launches = &mut self.activity.launches;
                 launches.started(call, tool, &event["args"], &now);
                 Vec::new()
+            }
+            "tool_execution_start" if matches!(tool, "bash" | "bash_background") => {
+                let command = event["args"]["command"].as_str();
+                for to in ssh_destinations(command.unwrap_or_default()) {
+                    cx.emit(SessionEvent::RanSsh(to));
+                }
+                return;
             }
             "tool_execution_end" if writes(tool) => {
                 let args = self.tool_args(call).cloned().unwrap_or_default();
