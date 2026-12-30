@@ -5,7 +5,7 @@ use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use pi_rpc::desktop_rpc::{VoiceMicrophoneUpdate, VoiceSettings};
 
 use super::super::SettingsView;
-use super::{Message, Test};
+use super::{Asked, Message, Test};
 use crate::features::session::SessionView;
 use crate::features::workspace::{isolate_test_homes, settings_capture_window};
 
@@ -142,11 +142,11 @@ fn a_word_added_after_a_restart_joins_what_the_new_one_has(cx: &mut TestAppConte
     probed_again(&settings, &tab, &mut cx);
     // Until the new settings are read there is no list to add to.
     add(&settings, "mine", &mut cx);
-    settings.read_with(&cx, |this, _| assert!(!this.saving_dictation()));
+    settings.read_with(&cx, |this, _| assert!(!this.dictation.asked(Asked::Save)));
     answer(&settings, &tab, &["engram", "elsewhere"], &mut cx);
     add(&settings, "mine", &mut cx);
     assert_eq!(words(&settings, &mut cx), ["engram", "elsewhere", "mine"]);
-    settings.read_with(&cx, |this, _| assert!(this.saving_dictation()));
+    settings.read_with(&cx, |this, _| assert!(this.dictation.asked(Asked::Save)));
 }
 
 #[gpui::test]
@@ -296,4 +296,62 @@ fn a_stop_that_failed_leaves_the_next_microphone_test(cx: &mut TestAppContext) {
         this.dictation.state.follow(update);
         assert_eq!(this.dictation.state.test, OPEN);
     });
+}
+
+/// The user stops the test and starts another.
+fn test_again(settings: &Entity<SettingsView>, cx: &mut VisualTestContext) {
+    settings.update(cx, |this, cx| {
+        this.stop_microphone_test(cx);
+        this.start_microphone_test(cx);
+    });
+}
+
+fn test_now(settings: &Entity<SettingsView>, cx: &mut VisualTestContext) -> Test {
+    settings.update(cx, |this, cx| {
+        this.dictation_changed(cx);
+        this.dictation.state.test
+    })
+}
+
+#[gpui::test]
+fn a_start_that_failed_leaves_the_next_microphone_test(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::settings::dictation::saves_tests::a_start_that_failed_leaves_the_next_microphone_test",
+    ) {
+        return;
+    }
+    let (settings, tab, mut cx) = dictation(cx);
+    settings.update(&mut cx, |this, cx| this.start_microphone_test(cx));
+    test_again(&settings, &mut cx);
+    tab.update(&mut cx, |tab, _| tab.refuse_dictation_request());
+    assert_eq!(test_now(&settings, &mut cx), Test::Opening);
+    settings.read_with(&cx, |this, _| assert_eq!(this.dictation.state.error, None));
+    // The stop, and the start of the test on the page, which can fail too.
+    tab.update(&mut cx, |tab, _| tab.accept_dictation_request());
+    assert_eq!(test_now(&settings, &mut cx), Test::Opening);
+    tab.update(&mut cx, |tab, _| tab.refuse_dictation_request());
+    assert_eq!(test_now(&settings, &mut cx), Test::Off);
+    settings.read_with(&cx, |this, _| assert!(this.dictation.state.error.is_some()));
+}
+
+#[gpui::test]
+fn the_last_level_of_a_test_is_not_the_next_ones(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::settings::dictation::saves_tests::the_last_level_of_a_test_is_not_the_next_ones",
+    ) {
+        return;
+    }
+    let (settings, tab, mut cx) = dictation(cx);
+    settings.update(&mut cx, |this, _| this.dictation.state.test = OPEN);
+    test_again(&settings, &mut cx);
+    tab.update(&mut cx, |tab, _| tab.hear_microphone(2, true, 7));
+    assert_eq!(test_now(&settings, &mut cx), Test::Opening);
+    tab.update(&mut cx, |tab, _| tab.hear_microphone(3, false, 0));
+    assert_eq!(test_now(&settings, &mut cx), Test::Opening);
+    for _ in ["stop", "start"] {
+        tab.update(&mut cx, |tab, _| tab.accept_dictation_request());
+        assert_eq!(test_now(&settings, &mut cx), Test::Opening);
+    }
+    tab.update(&mut cx, |tab, _| tab.hear_microphone(4, true, 4));
+    assert_eq!(test_now(&settings, &mut cx), OPEN);
 }

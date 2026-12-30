@@ -170,12 +170,16 @@ impl Dictation {
         self.settings = Some(saved);
     }
 
+    fn list(&mut self, microphones: Option<Vec<VoiceMicrophone>>) {
+        if let (Some(settings), Some(list)) = (self.settings.as_mut(), microphones) {
+            settings.microphones = Some(list);
+        }
+    }
+
     /// The microphones or the test moved. True when the microphone has just
     /// opened.
     fn follow(&mut self, update: VoiceMicrophoneUpdate) -> bool {
-        if let (Some(settings), Some(list)) = (self.settings.as_mut(), update.microphones) {
-            settings.microphones = Some(list);
-        }
+        self.list(update.microphones);
         let failed = update.error.is_some();
         if let Some(code) = update.error {
             self.error = Some(MicrophoneError::Code(code));
@@ -273,6 +277,11 @@ impl DictationUi {
         self.state.settings.is_some() || self.state.error.is_some() || !self.pending.is_empty()
     }
 
+    /// Whether an answer to `what` is still on its way.
+    fn asked(&self, what: Asked) -> bool {
+        self.pending.iter().any(|(_, asked)| *asked == what)
+    }
+
     /// Gentle Shell was replaced: its test went with it. Its settings go too,
     /// so nothing is added to an old list before the new one's are read.
     fn replaced(&mut self) {
@@ -360,6 +369,9 @@ impl SettingsView {
                 None => self.dictation.pending.push((ticket, asked)),
             }
         }
+        // Gentle Shell takes one request at a time: until it answers a start,
+        // what it says of a test is about an earlier one.
+        let starting = self.dictation.asked(Asked::Test);
         let mut reread = false;
         for (asked, outcome) in answers {
             cx.notify();
@@ -367,7 +379,7 @@ impl SettingsView {
                 ReadOutcome::VoiceSettings(saved) => {
                     // An older answer must not undo a change still on its way,
                     // nor one from before a restart pass for the new settings.
-                    if support != ReadSupport::NotReady && !self.saving_dictation() {
+                    if support != ReadSupport::NotReady && !self.dictation.asked(Asked::Save) {
                         self.dictation.state.adopt(saved);
                     }
                 }
@@ -377,6 +389,7 @@ impl SettingsView {
                         self.dictation_failed(asked, &ReadFailure::Dropped, cx);
                     }
                 }
+                ReadOutcome::Failed(_) if asked == Asked::Test && starting => {}
                 ReadOutcome::Failed(failure) => {
                     self.dictation_failed(asked, &failure, cx);
                     reread |= asked == Asked::Save;
@@ -390,7 +403,9 @@ impl SettingsView {
         }
         if let Some(update) = session.update(cx, |session, _| session.take_voice_microphone_event())
         {
-            if self.dictation.state.follow(update) {
+            if starting {
+                self.dictation.state.list(update.microphones);
+            } else if self.dictation.state.follow(update) {
                 self.dictation._quiet = cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(QUIET).await;
                     let _ = this.update(cx, |this, cx| {
@@ -401,13 +416,6 @@ impl SettingsView {
             }
             cx.notify();
         }
-    }
-
-    fn saving_dictation(&self) -> bool {
-        self.dictation
-            .pending
-            .iter()
-            .any(|(_, asked)| *asked == Asked::Save)
     }
 
     fn choose_microphone(&mut self, choice: Option<VoiceMicrophoneChoice>, cx: &mut Context<Self>) {

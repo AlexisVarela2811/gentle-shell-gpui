@@ -131,6 +131,24 @@ impl SessionView {
         self.take_slot();
     }
 
+    /// Gentle Shell takes the oldest dictation request.
+    pub(crate) fn accept_dictation_request(&mut self) {
+        self.desktop.session().abandon();
+        let send = self.desktop.reads_pump().sends.remove(0);
+        let _ = self
+            .desktop
+            .reads_apply(&response(send.request.request_id(), json!({"ok": true})));
+        self.take_slot();
+    }
+
+    /// Gentle Shell tells of its microphone test.
+    pub(crate) fn hear_microphone(&mut self, seq: u64, testing: bool, level: u8) {
+        self.desktop.ui(&widget(json!({
+            "schema": SCHEMA, "kind": "event", "seq": seq, "event": "voice_microphone",
+            "data": {"microphones": null, "testing": testing, "level": level, "error": null},
+        })));
+    }
+
     /// Gentle Shell refuses the oldest dictation request.
     pub(crate) fn refuse_dictation_request(&mut self) {
         self.desktop.session().abandon();
