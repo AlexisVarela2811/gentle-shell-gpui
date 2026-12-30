@@ -82,6 +82,19 @@ pub(crate) struct Launch {
     pub(crate) started: bool,
 }
 
+type Holds = Box<dyn Fn(&Window, &App) -> bool>;
+
+/// A sheet that closed and may still have to hand the keyboard over.
+pub(crate) struct Leaving {
+    /// Whether the sheet, which this keeps, has the keyboard.
+    pub(crate) holds: Holds,
+    /// The row that takes it, by its focus key; the active pane without one.
+    pub(crate) row: Option<String>,
+    /// While nothing has the keyboard: how long a closed dialog may take to
+    /// give it back.
+    pub(crate) wait: Option<Task<()>>,
+}
+
 /// What the sidebar's bots remember for this app run.
 #[derive(Default)]
 pub(crate) struct Bots {
@@ -98,6 +111,8 @@ pub(crate) struct Bots {
     pub(crate) new_bot: Option<(Entity<NewBotSheet>, Subscription)>,
     /// A bot's settings sheet.
     pub(crate) sheet: Option<(Entity<BotSheet>, Subscription)>,
+    /// The sheet that closed last, until its keyboard is settled.
+    pub(crate) leaving: Option<Leaving>,
     /// The machine whose group the switcher asked to show.
     pub(crate) reveal: Option<String>,
     /// Each focusable row's handle, by its key, and each machine's rows in
