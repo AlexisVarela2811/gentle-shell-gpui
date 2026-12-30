@@ -151,7 +151,9 @@ pub fn hide_vulkan_drivers_that_leave_the_window_empty() -> Option<String> {
     // (`instance::claim`) and GPUI start any thread, so nothing else reads or
     // writes the environment.
     unsafe {
-        std::env::set_var(LOADER_DRIVERS_DISABLE_ENV, &steering.drivers_disable);
+        if let Some(globs) = &steering.drivers_disable {
+            std::env::set_var(LOADER_DRIVERS_DISABLE_ENV, globs);
+        }
         if let Some(files) = &steering.driver_files {
             for name in DRIVER_FILES_ENVS {
                 std::env::set_var(name, files);
@@ -164,9 +166,9 @@ pub fn hide_vulkan_drivers_that_leave_the_window_empty() -> Option<String> {
         .map(|path| path.display().to_string())
         .collect();
     Some(format!(
-        "gentle-shell-gpui: Mesa's software Vulkan driver before 24.1 ({}) can't draw \
-         to an X11 window like this one; drawing with OpenGL instead. Set {} to choose \
-         the Vulkan drivers yourself.",
+        "gentle-shell-gpui: hid Mesa's software Vulkan driver before 24.1 ({}) from \
+         the Vulkan loader, since it leaves X11 windows like this one empty; the window \
+         can fall back to OpenGL. Set {} to choose the Vulkan drivers yourself.",
         hidden.join(", "),
         DRIVER_FILES_ENVS[0]
     ))

@@ -56,13 +56,16 @@ pub struct Steering {
     /// The manifests hidden, for the log line.
     pub hidden: Vec<PathBuf>,
     /// The new [`LOADER_DRIVERS_DISABLE_ENV`]: what the user had there and
-    /// the hidden manifests' file names.
-    pub drivers_disable: OsString,
+    /// the hidden manifests' file names. The loader matches its globs against
+    /// file names only, so `None` when a kept manifest has a hidden one's
+    /// name (a newer Mesa in `~/.local/share`): the list would hide it too.
+    pub drivers_disable: Option<OsString>,
     /// Both [`DRIVER_FILES_ENVS`]: every other manifest, for loaders older
-    /// than 1.3.234, which ignore the disable list. Only without a GPU (the
-    /// case where lavapipe would draw): with one, a manifest outside the
-    /// directories the caller searched would be hidden too. `None` when no
-    /// other manifest is left, since an empty list loads every driver.
+    /// than 1.3.234, which ignore the disable list, and for the name clash
+    /// above. Empty when no other manifest is left: an empty list loads no
+    /// driver. Without a GPU (the case where lavapipe would draw) or on a
+    /// name clash only: otherwise a manifest outside the directories the
+    /// caller searched would be hidden too.
     pub driver_files: Option<OsString>,
 }
 
@@ -128,12 +131,14 @@ fn leaves_x11_window_empty(contents: &[u8]) -> bool {
 
 /// What to change so a window on X11 draws (see the module docs), or `None`
 /// when no manifest is an old lavapipe, or when the user already chose the
-/// drivers (`VK_DRIVER_FILES`, `VK_ICD_FILENAMES`, `VK_LOADER_DRIVERS_SELECT`).
+/// drivers (`VK_DRIVER_FILES`, `VK_ICD_FILENAMES`, `VK_LOADER_DRIVERS_SELECT`;
+/// a driver file variable set to nothing chooses no driver).
 /// `manifests` are those of [`manifest_dirs`] and `VK_ADD_DRIVER_FILES`;
 /// `gpu`: the machine has a GPU device node (`/dev/dri/renderD*`, NVIDIA's).
 pub fn x11_steering(manifests: &[Manifest], env: &LoaderEnv, gpu: bool) -> Option<Steering> {
-    let chosen = |value: Option<&OsStr>| value.is_some_and(|value| !value.is_empty());
-    if env.driver_files.into_iter().any(chosen) || chosen(env.drivers_select) {
+    if env.driver_files.into_iter().any(|value| value.is_some())
+        || env.drivers_select.is_some_and(|value| !value.is_empty())
+    {
         return None;
     }
     let (hidden, kept): (Vec<&Manifest>, Vec<&Manifest>) = manifests
@@ -150,23 +155,32 @@ pub fn x11_steering(manifests: &[Manifest], env: &LoaderEnv, gpu: bool) -> Optio
         .filter(|glob| !glob.is_empty())
         .map(OsStr::from_bytes)
         .collect();
-    for name in hidden
+    let hidden_names: Vec<&OsStr> = hidden
         .iter()
         .filter_map(|manifest| manifest.path.file_name())
-    {
+        .collect();
+    let name_clash = kept
+        .iter()
+        .filter_map(|manifest| manifest.path.file_name())
+        .any(|name| hidden_names.contains(&name));
+    for name in hidden_names {
         if !globs.contains(&name) {
             globs.push(name);
         }
     }
-    let driver_files = (!gpu && !kept.is_empty())
+    let drivers_disable = (!name_clash).then(|| globs.join(OsStr::new(",")));
+    let driver_files = (!gpu || name_clash)
         .then(|| std::env::join_paths(kept.iter().map(|manifest| &manifest.path)).ok())
         .flatten();
+    if drivers_disable.is_none() && driver_files.is_none() {
+        return None;
+    }
     Some(Steering {
         hidden: hidden
             .iter()
             .map(|manifest| manifest.path.clone())
             .collect(),
-        drivers_disable: globs.join(OsStr::new(",")),
+        drivers_disable,
         driver_files,
     })
 }
@@ -213,7 +227,7 @@ mod tests {
             steering.hidden,
             [PathBuf::from("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json")]
         );
-        assert_eq!(steering.drivers_disable, "lvp_icd.x86_64.json");
+        assert_eq!(steering.drivers_disable.unwrap(), "lvp_icd.x86_64.json");
         assert_eq!(
             steering.driver_files.unwrap(),
             "/usr/share/vulkan/icd.d/intel_icd.x86_64.json:\
@@ -226,20 +240,43 @@ mod tests {
         // A GPU's manifest may live where the scan didn't look: listing
         // drivers could hide it.
         let steering = x11_steering(&bookworm(), &LoaderEnv::default(), true).unwrap();
-        assert_eq!(steering.drivers_disable, "lvp_icd.x86_64.json");
+        assert_eq!(steering.drivers_disable.unwrap(), "lvp_icd.x86_64.json");
         assert_eq!(steering.driver_files, None);
     }
 
     #[test]
-    fn lavapipe_alone_gets_no_driver_list_since_an_empty_one_loads_everything() {
+    fn lavapipe_alone_without_a_gpu_gets_an_empty_driver_list_which_loads_nothing() {
+        // Ubuntu 22.04's loader (1.3.204) ignores the disable list.
         let only = vec![manifest(
             "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json",
             "libvulkan_lvp.so",
             "1.1.255",
         )];
         let steering = x11_steering(&only, &LoaderEnv::default(), false).unwrap();
-        assert_eq!(steering.drivers_disable, "lvp_icd.x86_64.json");
-        assert_eq!(steering.driver_files, None);
+        assert_eq!(steering.drivers_disable.unwrap(), "lvp_icd.x86_64.json");
+        assert_eq!(steering.driver_files.unwrap(), "");
+    }
+
+    #[test]
+    fn a_kept_driver_named_like_the_hidden_one_is_kept_by_listing_drivers() {
+        // A newer Mesa in the home with the system's file name: the loader's
+        // disable globs match names only, so they would hide both.
+        let mut manifests = bookworm();
+        manifests.push(manifest(
+            "/home/u/.local/share/vulkan/icd.d/lvp_icd.x86_64.json",
+            "/home/u/mesa/lib/libvulkan_lvp.so",
+            "1.4.305",
+        ));
+        for gpu in [false, true] {
+            let steering = x11_steering(&manifests, &LoaderEnv::default(), gpu).unwrap();
+            assert_eq!(steering.drivers_disable, None);
+            assert_eq!(
+                steering.driver_files.unwrap(),
+                "/usr/share/vulkan/icd.d/intel_icd.x86_64.json:\
+                 /usr/share/vulkan/icd.d/radeon_icd.x86_64.json:\
+                 /home/u/.local/share/vulkan/icd.d/lvp_icd.x86_64.json"
+            );
+        }
     }
 
     #[test]
@@ -287,17 +324,30 @@ mod tests {
                 drivers_select: Some(OsStr::new("*lvp*")),
                 ..LoaderEnv::default()
             },
+            // Set to nothing, a driver file variable loads no driver.
+            LoaderEnv {
+                driver_files: [Some(OsStr::new("")), None],
+                ..LoaderEnv::default()
+            },
+            LoaderEnv {
+                driver_files: [None, Some(OsStr::new(""))],
+                ..LoaderEnv::default()
+            },
         ] {
             assert_eq!(x11_steering(&bookworm(), &env, false), None);
         }
-        // Empty values choose nothing; a disable list grows without repeats.
+        // An empty select list chooses nothing; a disable list grows without
+        // repeats.
         let env = LoaderEnv {
-            driver_files: [Some(OsStr::new("")), None],
+            drivers_select: Some(OsStr::new("")),
             drivers_disable: Some(OsStr::new("*nouveau*,lvp_icd.x86_64.json")),
             ..LoaderEnv::default()
         };
         let steering = x11_steering(&bookworm(), &env, true).unwrap();
-        assert_eq!(steering.drivers_disable, "*nouveau*,lvp_icd.x86_64.json");
+        assert_eq!(
+            steering.drivers_disable.unwrap(),
+            "*nouveau*,lvp_icd.x86_64.json"
+        );
     }
 
     #[test]
