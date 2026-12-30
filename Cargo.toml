@@ -29,6 +29,15 @@ serde_json = { version = "1", features = ["preserve_order"] }
 # which zed-xim 0.4.0-zed (`^0.3`) can't use; no 0.3.x fix is published:
 # https://github.com/Riey/xim-rs/issues/57
 xim-ctext = { path = "vendor/xim-ctext" }
+# 0.26.3 resets the window's content view to its original class when the
+# window closes, even after AppKit's Touch Bar code has observed it (KVO
+# subclassed it in turn); AppKit then throws from
+# `-[_NSTouchBarFinderObservation invalidate]` and aborts the app on Macs with
+# a Touch Bar or a mirrored iPad showing one (#1731). Upstream fixed it in
+# 0.27.2 (https://github.com/AccessKit/accesskit/pull/835), which
+# gpui_platform_macos 0.3.0 (`^0.26`) can't use; no 0.26.x fix is published.
+# `src/subclass.rs` is 0.27.2's file, unchanged.
+accesskit_macos = { path = "vendor/accesskit_macos" }
 
 [profile.dev]
 debug = "line-tables-only"
