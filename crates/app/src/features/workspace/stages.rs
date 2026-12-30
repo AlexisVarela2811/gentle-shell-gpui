@@ -327,6 +327,11 @@ impl Workspace {
                                     }
                                 }
                                 this.set_stage_shown(existing, true, window, cx);
+                                // It opened outside: the blank card had the
+                                // keyboard and no other card takes it.
+                                if external::window_on_wayland(cx) {
+                                    this.focus_active(window, cx);
+                                }
                             }
                             // Only a blank card shows on Wayland: it gives
                             // way to the browser its page opens in.
@@ -3589,6 +3594,26 @@ mod tests {
             Some("http://localhost:5173/app")
         );
         ws.read_with(&cx, |w, _| assert!(w.stages.is_empty()));
+    }
+
+    /// Typing the address of a page waiting in the tray opens it outside
+    /// too, and the app gets the keyboard the blank card had.
+    #[gpui::test]
+    fn on_wayland_a_typed_address_of_a_tray_page_gives_the_keyboard_back(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|_, cx| super::external::set_test_window_on_wayland(cx));
+        cx.update(|window, cx| gentle_open(&ws, CANVAS, window, cx));
+        open_blank(&mut cx);
+        cx.simulate_input(CANVAS);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), Some(CANVAS));
+        cx.update(|window, cx| {
+            let ws = ws.read(cx);
+            assert_eq!(ws.stages.len(), 1);
+            assert!(!ws.stages[0].shown);
+            assert!(ws.focus.is_focused(window));
+        });
     }
 
     /// `gentle-browser open` leaves no card, and says the page is where the

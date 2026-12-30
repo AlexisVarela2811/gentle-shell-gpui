@@ -2066,6 +2066,28 @@ mod tests {
         }
     }
 
+    /// The reason a page can't show follows the interface language, though
+    /// the page failed before it changed.
+    #[gpui::test]
+    fn why_a_page_cant_show_follows_the_language(cx: &mut TestAppContext) {
+        use crate::shared::language;
+        cx.update(gpui_kit::init);
+        cx.update(super::external::set_test_window_on_wayland);
+        let (surface, cx) =
+            cx.add_window_view(|_, _| super::WebSurface::new("http://localhost/".into(), None));
+        cx.run_until_parked();
+        let note = |cx: &mut gpui_kit::VisualTestContext| {
+            surface
+                .read_with(cx, |surface, cx| surface.failure_note(cx))
+                .expect("the page failed")
+        };
+        let english = note(cx);
+        cx.update(|_, cx| language::use_for_test("es", cx));
+        let spanish = cx.update(|_, cx| language::text(cx, "browser.needs_x11"));
+        assert_ne!(english, spanish);
+        assert_eq!(note(cx), spanish);
+    }
+
     /// A link the page opens in a new window loads in the card, and the
     /// header's address (what Copy copies and the editor starts from)
     /// follows it.

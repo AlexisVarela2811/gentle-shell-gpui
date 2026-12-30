@@ -262,6 +262,17 @@ impl WebSurface {
         self.failed.as_deref()
     }
 
+    /// What the page's room says when it can't run. On Wayland that is
+    /// always why, read while drawing so it follows the interface language.
+    pub(super) fn failure_note(&self, cx: &App) -> Option<String> {
+        let error = self.failed.as_ref()?;
+        Some(if external::window_on_wayland(cx) {
+            language::text(cx, "browser.needs_x11")
+        } else {
+            error.clone()
+        })
+    }
+
     /// Run `script`; `done` gets its value as JSON. False when no view runs.
     pub fn evaluate_with(&self, script: &str, done: impl Fn(String) + Send + 'static) -> bool {
         match &self.view {
@@ -508,11 +519,7 @@ impl WebSurface {
         let host = match native::host(window) {
             Ok(host) => host,
             Err(error) => {
-                self.failed = Some(if external::window_on_wayland(cx) {
-                    language::text(cx, "browser.needs_x11")
-                } else {
-                    error
-                });
+                self.failed = Some(error);
                 cx.notify();
                 return;
             }
@@ -620,7 +627,7 @@ impl Render for WebSurface {
             native::remember_app_focus(window, cx);
         }
         let this = cx.entity();
-        let note = self.failed.clone();
+        let note = self.failure_note(cx);
         // A page of its own also works outside the app; one the app serves
         // or scripts (an HTML panel, a device's viewer) doesn't.
         let outside = (self.sandbox.is_none() && self.script.is_none()).then(|| self.url.clone());
