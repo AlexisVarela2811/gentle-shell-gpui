@@ -230,6 +230,7 @@ impl ProvidersView {
                             )
                             .child(
                                 ActionButton::new("auth-submit")
+                                    .debug_selector(|| "auth-submit".into())
                                     .primary()
                                     .icon(Icon::new(IconName::ArrowRight))
                                     .label(language::text(cx, "providers.flow.continue"))

@@ -334,6 +334,10 @@ impl ProvidersView {
 
     pub(super) fn submit_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let value = self.active_input().read(cx).value().trim().to_string();
+        // An agent asks for its code only once: nothing isn't one.
+        if value.is_empty() && self.flow.as_ref().is_some_and(|flow| flow.agent.is_some()) {
+            return;
+        }
         self.respond(value, window, cx);
     }
 

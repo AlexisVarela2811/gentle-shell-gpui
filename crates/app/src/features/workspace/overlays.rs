@@ -2591,6 +2591,19 @@ mod tests {
                     cx.simulate_click(copy.center(), Default::default());
                     let copied = cx.read_from_clipboard().and_then(|item| item.text());
                     assert_eq!(copied.as_deref(), Some(page));
+                    // Continue with no code yet asks nothing and keeps the field.
+                    let prompt = json!({"type": "manual_code", "message": "Code"});
+                    says(json!({"type": "prompt", "id": 1, "prompt": prompt}));
+                    let mut submit = None;
+                    while submit.is_none() {
+                        assert!(Instant::now() < deadline, "the code isn't asked for");
+                        std::thread::sleep(Duration::from_millis(10));
+                        cx.run_until_parked();
+                        submit = cx.debug_bounds("auth-submit");
+                    }
+                    cx.simulate_click(submit.unwrap().center(), Default::default());
+                    cx.run_until_parked();
+                    assert!(cx.debug_bounds("auth-submit").is_some());
                     // Done, one click goes back to the conversation.
                     says(json!({"type": "done", "provider": "claude-code"}));
                     assert_eq!(next_record(&mut cx, &relay), asked(&LoginRequest::List));
