@@ -735,6 +735,35 @@ fn a_permission_is_a_dialog() {
     }
 }
 
+/// agy's own words then are for the model.
+#[test]
+fn what_the_user_denied_says_so() {
+    let input = json!({"CommandLine": "touch b"});
+    let why = "permission check failed. Do not attempt to circumvent this denial";
+    let refused = json!({"status": "failed", "content": output(why)});
+    for (answer, shown) in [("Deny", "The user denied this."), ("Allow once", why)] {
+        let folder = with_agy();
+        folder.script(
+            1,
+            &[
+                want_prompt("p"),
+                tool("t1", "run_command", &input, &json!({})),
+                may_i(&input, allow_or_deny()),
+                json!({"want": {"id": "r1"}}),
+                tool_ends("t1", &refused),
+                done("p", "end_turn"),
+            ],
+        );
+        let mut pi = folder.start();
+        pi.prompt("go");
+        pi.dialog(json!({"value": answer}));
+        pi.settled();
+        let end = &pi.all("tool_execution_end")[0];
+        assert_eq!(end["result"]["content"][0]["text"], shown);
+        assert_eq!(end["isError"], true);
+    }
+}
+
 /// A turn that asks two questions as `e1`.
 fn asks() -> Vec<Value> {
     let named = |names: &[&str]| -> Value {
@@ -1296,10 +1325,11 @@ fn the_plan_limits_show_at_the_start_and_after_a_turn() {
     assert_eq!(state["isStreaming"], false);
     assert_eq!(state["messageCount"], 0);
 
+    // Asked now: later it would read past the limits told by then.
+    let file = pi.file();
     pi.prompt("hi");
     pi.settled();
     let settled = pi.seen.len();
-    let file = pi.file();
     let kept = folder.read(file.to_str().unwrap());
     assert_eq!(
         limits(&mut pi),

@@ -6,7 +6,7 @@ mod limits;
 mod project;
 mod tools;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -18,7 +18,7 @@ use super::grants;
 use super::pi::{End, Pi, Usage};
 use super::questions::{Given, Next, Questions};
 use super::subagents::Task;
-use super::tools::{ENGRAM, RUN};
+use super::tools::{ENGRAM, RUN, text};
 use super::{
     ALLOW, ALLOW_SESSION, Agent, Answer, DENY, Dialog, Link, Message, Model, Options, Reply, Spec,
     mcp, permission_title, roles, uuid,
@@ -72,6 +72,8 @@ enum Asked {
 /// What agy asked and the user hasn't answered.
 enum Waiting {
     Permission {
+        /// The tool call it is for.
+        call: String,
         /// What each answer is called in agy's options.
         options: Vec<(&'static str, Value)>,
         /// What allowing it for the session is to others.
@@ -136,6 +138,8 @@ struct Agy {
     usage: Usage,
     context: u64,
     calls: HashMap<String, Call>,
+    /// The calls of them that the user denied.
+    denied: HashSet<String>,
     /// The subagent of each conversation that called a tool.
     children: HashMap<String, String>,
     /// The instructions of its role, until the first message takes them.
@@ -173,6 +177,7 @@ impl Agy {
             usage: Usage::default(),
             context: 0,
             calls: HashMap::new(),
+            denied: HashSet::new(),
             children: HashMap::new(),
             role: None,
         }
@@ -564,6 +569,7 @@ impl Agy {
             pi.publish_subagents();
         }
         self.calls.clear();
+        self.denied.clear();
         self.requests.clear();
         self.limits_due = true;
         pi.turn_over(aborted)
@@ -632,7 +638,11 @@ impl Agy {
             return;
         }
         let failed = tools::failed(update);
-        let content = tools::content(update);
+        let content = match failed && self.denied.contains(id) {
+            // agy's own words are for the model.
+            true => text("The user denied this."),
+            false => tools::content(update),
+        };
         if let Some((child, _)) = id.split_once(':') {
             let task = self.children.get(child);
             if let Some(task) = task.and_then(|task| pi.subagents.get(task)) {
@@ -816,7 +826,11 @@ impl Agy {
                     title,
                     options: options_shown,
                 });
-                let waiting = Waiting::Permission { options, grant };
+                let waiting = Waiting::Permission {
+                    call: call["toolCallId"].as_str().unwrap_or_default().into(),
+                    options,
+                    grant,
+                };
                 self.requests.insert(dialog, Request { id, waiting });
             }
             Some("elicitation/create") => {
@@ -1000,19 +1014,29 @@ impl Agent for Agy {
             return;
         };
         match waiting {
-            Waiting::Permission { options, grant } => {
+            Waiting::Permission {
+                call,
+                options,
+                grant,
+            } => {
                 let label = match &answer {
                     Answer::Value(value) => value,
                     Answer::Cancelled => DENY,
                 };
                 let chosen = options.iter().find(|(known, _)| *known == label);
                 let Some((label, option)) = chosen else {
-                    let waiting = Waiting::Permission { options, grant };
+                    let waiting = Waiting::Permission {
+                        call,
+                        options,
+                        grant,
+                    };
                     return cancel(link, &Request { id, waiting });
                 };
                 let outcome = json!({"outcome": "selected", "optionId": option});
                 respond(link, &id, json!({"outcome": outcome}));
-                if *label == ALLOW_SESSION {
+                if *label == DENY {
+                    self.denied.insert(call);
+                } else if *label == ALLOW_SESSION {
                     pi.allowed(grant.into_iter().collect());
                 }
             }
