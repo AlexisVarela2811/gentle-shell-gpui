@@ -81,8 +81,8 @@ impl BotSheet {
     }
 
     /// Whether closing it has to hand the keyboard over: it is in the sheet,
-    /// drawn or not, or nowhere (a dialog over the sheet just closed). Counts
-    /// the controls that went with the bot, which [`Self::stops`] doesn't.
+    /// drawn or not, or nowhere. Counts the controls that went with the bot,
+    /// which [`Self::stops`] doesn't.
     pub(crate) fn holds_keyboard(&self, window: &Window, cx: &App) -> bool {
         let Some(focused) = window.focused(cx) else {
             return true;
