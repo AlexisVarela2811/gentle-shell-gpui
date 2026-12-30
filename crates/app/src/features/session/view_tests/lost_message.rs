@@ -774,6 +774,47 @@ fn a_message_left_in_another_conversation_returns(cx: &mut TestAppContext) {
     }
 }
 
+/// An equal message from before is new to the tab when what it showed was not
+/// the live end of the conversation, whole from where the snapshot starts: it
+/// is not taken for the one left in the queue.
+#[gpui_kit::test]
+fn an_older_message_is_not_taken_for_the_one_left(cx: &mut TestAppContext) {
+    for shown in ["older pages", "not read yet", "a later start"] {
+        let (view, mut played, cx) = tab(vec![listed(false)], cx);
+        let from = |omitted: u64, messages: Value| {
+            let mut snapshot = snapshot(messages);
+            snapshot["omittedMessages"] = json!(omitted);
+            snapshot
+        };
+        if shown == "a later start" {
+            reattach(&mut played);
+            played.session.deliver(&from(1, json!([user("hello")])));
+            played.settle(&view, cx);
+        }
+        send_text(&view, &mut played, cx, "go");
+        answer_in_a_turn(&view, &mut played, cx);
+        view.update(cx, |view, _| match shown {
+            "older pages" => view.history.detach(&mut view.transcript),
+            "not read yet" => {
+                view.transcript = Default::default();
+                view.conversation_read = false;
+            }
+            _ => {}
+        });
+        played.session.lost();
+        played.settle(&view, cx);
+        reattach(&mut played);
+        let earlier = json!([user("go"), user("hello")]);
+        played.session.deliver(&from(0, earlier));
+        played.settle(&view, cx);
+        assert_eq!(commands(&played, "clear_queue").len(), 1, "{shown}");
+        give_back(&view, &mut played, cx, &["go"]);
+        assert_eq!(composer_text(&view, cx), "go", "{shown}");
+        assert_eq!(warnings(cx), 1, "{shown}");
+        assert_eq!(commands(&played, "prompt").len(), 1, "never sent again");
+    }
+}
+
 /// A message that waited for the connection goes after the queue is taken out:
 /// before, its turn would deliver what comes back too.
 #[gpui_kit::test]

@@ -1294,14 +1294,14 @@ impl SessionView {
         let preloaded = !starting
             && matches!(&self.backend.preload,
                 Preload::Shown(file) if all.is_some_and(|messages| same_conversation(&file.messages, messages)));
-        let continues = preloaded
-            || !self.transcript.items.is_empty()
-                && all
-                    .zip(self.remote_shown)
-                    .is_some_and(|(messages, (count, key))| {
-                        messages.len() >= count
-                            && conversation_key(session, omitted, &messages[..count]) == key
-                    });
+        // It starts where the previous snapshot did, with its messages.
+        let same_start = all
+            .zip(self.remote_shown)
+            .is_some_and(|(messages, (count, key))| {
+                messages.len() >= count
+                    && conversation_key(session, omitted, &messages[..count]) == key
+            });
+        let continues = preloaded || !self.transcript.items.is_empty() && same_start;
         self.remote_shown = all.map(|messages| {
             let count = settled(messages);
             (
@@ -1320,10 +1320,13 @@ impl SessionView {
             self.give_back_ids(&left, cx);
         }
         // What waited for a turn not seen yet, and how many times the
-        // conversation said each: the snapshot may have it.
+        // conversation said each: the snapshot may have it. Not known unless
+        // the tab showed its live end, read, from where the snapshot starts:
+        // an equal message from before would pass for it.
+        let known = same_start && self.conversation_read && !self.history.is_detached();
         let unseen = self.live.unseen.is_some().then(|| {
             let queue = std::mem::take(&mut self.activity.queue);
-            let count = |row: QueuedMessage| (self.times_shown(&row.text), row);
+            let count = |row: QueuedMessage| (known.then(|| self.times_shown(&row.text)), row);
             queue.into_iter().map(count).collect::<Vec<_>>()
         });
         // A prompt still in flight, and how many times in a row the user had
@@ -1428,18 +1431,18 @@ impl SessionView {
     }
 
     /// A snapshot came in a turn not seen yet. The messages that `waited` for
-    /// it, each with the times the conversation said it before, are those it
-    /// does not show now.
+    /// it, each with the times the conversation said it before if known, are
+    /// those it does not surely show now.
     fn unseen_after_snapshot(
         &mut self,
-        waited: Vec<(usize, QueuedMessage)>,
+        waited: Vec<(Option<usize>, QueuedMessage)>,
         cx: &mut Context<Self>,
     ) {
         let mut left: Vec<QueuedMessage> = Vec::new();
         let mut arrived: Vec<String> = Vec::new();
         for (before, row) in waited {
             let counted = arrived.iter().filter(|text| **text == row.text).count();
-            if self.times_shown(&row.text) > before + counted {
+            if before.is_some_and(|before| self.times_shown(&row.text) > before + counted) {
                 arrived.push(row.text);
             } else {
                 left.push(row);
