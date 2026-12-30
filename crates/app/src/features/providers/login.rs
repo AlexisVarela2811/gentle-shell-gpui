@@ -436,7 +436,8 @@ mod tests {
     use super::super::{Flow, Mode, ProvidersView};
     use gpui_kit::{Entity, TestAppContext, VisualTestContext};
     use pi_rpc::remote::relay::Agent;
-    use pi_rpc::{AuthEvent, LoginMessage};
+    use pi_rpc::{AuthEvent, LoginMessage, ProviderInfo};
+    use serde_json::json;
 
     fn drawn(cx: &mut TestAppContext) -> (Entity<ProvidersView>, &mut VisualTestContext) {
         cx.update(gpui_kit::init);
@@ -491,6 +492,34 @@ mod tests {
                 view.update_in(cx, |this, window, cx| this.handle(ends, window, cx));
                 assert_eq!(label(cx, button), None);
             }
+        }
+    }
+
+    /// The button of who is signed in says that it does it again.
+    #[gpui_kit::test]
+    fn who_is_signed_in_is_offered_to_sign_in_again(cx: &mut TestAppContext) {
+        let (view, cx) = drawn(cx);
+        let row = |id: &str, configured: bool, source: Option<&str>| {
+            let oauth = json!({"label": "Subscription", "subscription": true});
+            let row = json!({"id": id, "name": id, "configured": configured,
+                "source": source, "oauth": oauth});
+            serde_json::from_value::<ProviderInfo>(row).unwrap()
+        };
+        let rows = [
+            (row("claude-code", true, None), "Sign in again"),
+            (row("antigravity", true, None), "Sign in again"),
+            (row("openai-codex", true, Some("stored")), "Sign in again"),
+            // A key of the environment is nobody's sign-in.
+            (row("anthropic", true, Some("environment")), "Sign in"),
+            (row("github-copilot", false, None), "Sign in"),
+        ];
+        view.update(cx, |this, cx| {
+            this.providers = rows.iter().map(|(row, _)| row.clone()).collect();
+            cx.notify();
+        });
+        for (row, says) in &rows {
+            let shown = label(cx, &format!("oauth-{}", row.id));
+            assert_eq!(shown.as_deref(), Some(*says), "{}", row.id);
         }
     }
 

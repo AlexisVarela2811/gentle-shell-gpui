@@ -4086,6 +4086,7 @@
   "providers.row.via_prefix": "via",
   "providers.search.placeholder": "Search providers",
   "providers.sign_in": "Sign in",
+  "providers.sign_in_again": "Sign in again",
   "providers.install": "Install",
   "providers.row.not_installed": "not installed",
   "providers.row.checking": "checking…",

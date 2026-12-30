@@ -112,6 +112,12 @@ impl ProvidersView {
             _ => Some(("providers.row.signed_in", ui::success())),
         };
         let status = status.map(|(key, color)| (language::text(cx, key), color));
+        // A key of the environment is nobody's sign-in.
+        let signed_in = provider.configured && provider.source.as_deref() != Some("environment");
+        let sign_in_label = match signed_in {
+            true => "providers.sign_in_again",
+            false => "providers.sign_in",
+        };
         // What a row says under its name: how it is signed in, then where its
         // requests go — the region when the host places it in one, and the
         // host itself. Both stay on the line when both are known.
@@ -196,7 +202,7 @@ impl ProvidersView {
                             ActionButton::new(SharedString::from(format!("oauth-{}", provider.id)))
                                 .small()
                                 .icon(Icon::new(IconName::LogIn))
-                                .label(language::text(cx, "providers.sign_in"))
+                                .label(language::text(cx, sign_in_label))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.begin(&p, true, window, cx)
                                 })),

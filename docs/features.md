@@ -683,7 +683,7 @@ Under its name, each row also says where the provider's requests go: the host th
 
 Your own Claude Code and Antigravity are two more rows, **Anthropic · subscription** and **Gemini · subscription**, on this computer or on the machine the tab's session runs on:
 
-- **Sign in** opens the maker's own page in your browser. If no browser opens, **Copy address** gives you the page to open yourself. If the page gives you a code, paste it in the app. If it doesn't, the app goes on by itself when you finish there.
+- **Sign in** opens the maker's own page in your browser. If no browser opens, **Copy address** gives you the page to open yourself. If the page gives you a code, paste it in the app. If it doesn't, the app goes on by itself when you finish there. When you are signed in already, the button says **Sign in again**: use it to change the account.
 - **Install** shows when the program isn't there. It runs the maker's own install command, shows how it goes, and then offers **Sign in**, unless you were already signed in.
 - Neither needs Node.js or Gentle Shell. Signing out is done in the program itself.
 - They aren't offered when your agents run in WSL, a container or through a command of yours.

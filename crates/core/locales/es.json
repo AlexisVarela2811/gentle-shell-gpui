@@ -4086,6 +4086,7 @@
   "providers.row.via_prefix": "vía",
   "providers.search.placeholder": "Buscar proveedores",
   "providers.sign_in": "Iniciar sesión",
+  "providers.sign_in_again": "Volver a iniciar sesión",
   "providers.install": "Instalar",
   "providers.row.not_installed": "no instalado",
   "providers.row.checking": "verificando…",
