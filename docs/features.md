@@ -300,7 +300,7 @@ Take your time with a review or a question: after two and a half minutes the age
 
 <br>
 
-- **A plugin of Gentle Shell whose provider is called `claude-code` or `antigravity`**, as some bridges to Antigravity do: its models aren't offered in the app, where those names are your own `claude` and `agy`.
+- **A plugin of Gentle Shell whose provider is called `claude-code` or `antigravity`**, as some bridges to Antigravity do: its models aren't offered in the app, where those names are your own `claude` and `agy`, installed or not.
 - **In a terminal**, Gentle Shell doesn't have these providers: a default profile that uses them for its orchestrator doesn't work there.
 - **A folder you don't trust.** Claude works without the project's settings, `CLAUDE.local.md` and the `CLAUDE.md` of the folders above. Antigravity doesn't start, as it can't leave them out, and asks again next time. No screen changes the answer you gave for Claude yet.
 - **Antigravity** doesn't say what a turn cost, can't stop only one of its own subagents, and ends the turn without a word when you deny something. Its cards of read files can be empty. Recent versions (seen in 1.6.5) list folders and search only with commands: a role that can't run commands reads just the files it is told about or finds named in others, and is asked to say what it couldn't see. Super YOLO isn't offered in its tabs: when it is your default, they start in YOLO.
