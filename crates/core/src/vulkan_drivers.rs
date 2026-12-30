@@ -63,14 +63,15 @@ pub struct Steering {
     /// Both [`DRIVER_FILES_ENVS`]: every other manifest, for loaders older
     /// than 1.3.234, which ignore the disable list, and for the name clash
     /// above. Empty when no other manifest is left: an empty list loads no
-    /// driver. Without a GPU (the case where lavapipe would draw) or on a
-    /// name clash only: otherwise a manifest outside the directories the
-    /// caller searched would be hidden too.
+    /// driver. Only without a GPU (the case where lavapipe would draw): with
+    /// one, its manifest may be outside the directories the caller searched,
+    /// and would be hidden too.
     pub driver_files: Option<OsString>,
 }
 
-/// The directories the Vulkan loader searches for driver manifests on
-/// Linux, in its order: `$XDG_CONFIG_HOME` (`~/.config`), `$XDG_CONFIG_DIRS`
+/// The directories a distribution's Vulkan loader searches for driver
+/// manifests on Linux, in its order (one built with another prefix also
+/// looks in that prefix's `etc`): `$XDG_CONFIG_HOME` (`~/.config`), `$XDG_CONFIG_DIRS`
 /// (`/etc/xdg`), `/etc`, `$XDG_DATA_HOME` (`~/.local/share`) and
 /// `$XDG_DATA_DIRS` (`/usr/local/share:/usr/share`), each with
 /// `vulkan/icd.d`. Unset or empty variables take their defaults; the home
@@ -169,9 +170,11 @@ pub fn x11_steering(manifests: &[Manifest], env: &LoaderEnv, gpu: bool) -> Optio
         }
     }
     let drivers_disable = (!name_clash).then(|| globs.join(OsStr::new(",")));
-    let driver_files = (!gpu || name_clash)
+    let driver_files = (!gpu)
         .then(|| std::env::join_paths(kept.iter().map(|manifest| &manifest.path)).ok())
         .flatten();
+    // A name clash with a GPU: nothing hides only the old one, and GPUI picks
+    // the GPU before it.
     if drivers_disable.is_none() && driver_files.is_none() {
         return None;
     }
@@ -267,16 +270,16 @@ mod tests {
             "/home/u/mesa/lib/libvulkan_lvp.so",
             "1.4.305",
         ));
-        for gpu in [false, true] {
-            let steering = x11_steering(&manifests, &LoaderEnv::default(), gpu).unwrap();
-            assert_eq!(steering.drivers_disable, None);
-            assert_eq!(
-                steering.driver_files.unwrap(),
-                "/usr/share/vulkan/icd.d/intel_icd.x86_64.json:\
-                 /usr/share/vulkan/icd.d/radeon_icd.x86_64.json:\
-                 /home/u/.local/share/vulkan/icd.d/lvp_icd.x86_64.json"
-            );
-        }
+        let steering = x11_steering(&manifests, &LoaderEnv::default(), false).unwrap();
+        assert_eq!(steering.drivers_disable, None);
+        assert_eq!(
+            steering.driver_files.unwrap(),
+            "/usr/share/vulkan/icd.d/intel_icd.x86_64.json:\
+             /usr/share/vulkan/icd.d/radeon_icd.x86_64.json:\
+             /home/u/.local/share/vulkan/icd.d/lvp_icd.x86_64.json"
+        );
+        // With a GPU a list could hide its driver, and it draws first anyway.
+        assert_eq!(x11_steering(&manifests, &LoaderEnv::default(), true), None);
     }
 
     #[test]
