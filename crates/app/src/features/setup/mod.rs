@@ -841,7 +841,16 @@ pub fn install(
         CheckId::Go if cfg!(windows) => extras::install_go(log, words),
         CheckId::Go => Err(words.go_windows_only.clone()),
         CheckId::GentleShell => gentle::install_gentle_shell(log, words),
-        CheckId::Setup => gentle::run_setup(log, words),
+        CheckId::Setup => {
+            // The setup only installs Engram with Homebrew on a Mac, and stops
+            // where there is none, or it belongs to another user.
+            if matches!(extras::check_engram(words).0, Status::Missing(_))
+                && let Err(why) = extras::install_engram(log, words)
+            {
+                log(why);
+            }
+            gentle::run_setup(log, words)
+        }
         CheckId::Provider => Err(words.sign_in.clone()),
         CheckId::Git => extras::install_git(log, words),
         CheckId::Engram => extras::install_engram(log, words),
