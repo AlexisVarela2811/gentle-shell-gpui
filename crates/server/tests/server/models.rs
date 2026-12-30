@@ -66,8 +66,19 @@ impl Offers {
         std::fs::write(file, json!({"models": models}).to_string()).unwrap();
     }
 
+    /// What `program` says instead: why it can't.
+    fn refuse(scratch: &Scratch, program: &str, why: &str) {
+        let file = scratch.0.join(format!("models-{program}"));
+        std::fs::write(file, json!({"error": why}).to_string()).unwrap();
+    }
+
     /// The provider and id of each model that `session` offers now.
     fn of(&self, session: &str) -> Vec<String> {
+        self.with_missing(session).0
+    }
+
+    /// The same, and what it says of the providers whose models it lacks.
+    fn with_missing(&self, session: &str) -> (Vec<String>, Value) {
         let ask = json!({"type": "get_available_models"});
         self.client
             .send(&relay::request(session, "models", ask))
@@ -85,7 +96,8 @@ impl Offers {
             let text = |key: &str| model[key].as_str().unwrap();
             format!("{}/{}", text("provider"), text("id"))
         });
-        named.collect()
+        let missing = answer["record"]["data"]["unavailable"].clone();
+        (named.collect(), missing)
     }
 
     /// Waits until `client` hears that the models of `session` changed.
@@ -217,4 +229,46 @@ fn one_that_cannot_say_adds_nothing_until_it_is_another_version() {
     Offers::changed(&offers.client, &session);
     assert_eq!(offers.of(&session), ["openai/own"]);
     assert_eq!(offers.asked().len(), 2);
+}
+
+/// S20: whose models are missing though its program is there, why and what to
+/// run; and they come once the user signed in, with no restart.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn one_whose_models_are_missing_says_why_until_they_come() {
+    let offers = Offers::new("mod-why", &[("claude", None), ("agy", None)]);
+    let command = r#"agy acp --login --gemini-dir "/my state/gemini" --app-data-dir "../a""#;
+    let login =
+        format!("Antigravity isn't signed in. Run this in a terminal and try again: {command}");
+    Offers::refuse(&offers.scratch, "agy", &login);
+    Offers::refuse(&offers.scratch, "claude", "Claude ended: too old a system");
+    let (session, _) = open_attached(&offers.scratch, &offers.client);
+    // Nobody knows yet: nothing is said.
+    let own = vec!["openai/own".to_string()];
+    let nothing = (own.clone(), Value::Null);
+    assert_eq!(offers.with_missing(&session), nothing);
+    Offers::changed(&offers.client, &session);
+    let claude = json!({"provider": "claude-code", "why": "Claude ended: too old a system"});
+    let agy = json!({"provider": "antigravity", "why": login, "command": command});
+    let both = (own.clone(), json!([claude, agy]));
+    assert_eq!(offers.with_missing(&session), both);
+
+    // The one that isn't there any more has nothing to say.
+    std::thread::sleep(Duration::from_millis(500));
+    std::fs::remove_file(offers.scratch.0.join("agents-bin/claude")).unwrap();
+    offers.of(&session);
+    Offers::changed(&offers.client, &session);
+    assert_eq!(offers.with_missing(&session), (own, json!([agy])));
+
+    Offers::offer(&offers.scratch, "agy", &model("antigravity", "gemini"));
+    let all = ["openai/own", "antigravity/gemini"].map(String::from);
+    let started = std::time::Instant::now();
+    // As someone who opens the list now and then.
+    while offers.with_missing(&session) != (all.to_vec(), Value::Null) {
+        assert!(
+            started.elapsed() < Duration::from_secs(40),
+            "they don't come"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }

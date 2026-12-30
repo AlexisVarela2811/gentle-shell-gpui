@@ -1,7 +1,7 @@
 //! `agent-rpc claude|agy --models --harness ROOT`: prints what the user's own
 //! program offers, `{"models":[...]}` as `get_available_models` gives them, and
-//! ends. It exits with 1, and why on stderr, when the program can't say it or
-//! nobody is signed in.
+//! ends. When the program can't say it or nobody is signed in, it prints
+//! `{"error":"..."}` instead, the same on stderr, and exits with 1.
 //!
 //! The program starts as for a session, in an empty folder beside ROOT that
 //! goes afterwards: no project's settings are there to read. Nothing is sent to
@@ -23,7 +23,17 @@ use crate::harness;
 
 const WAIT: Duration = Duration::from_secs(45);
 
-pub(super) fn print(mut options: Options) -> Result<()> {
+pub(super) fn print(options: Options) -> Result<()> {
+    let listed = list(options);
+    let said = match &listed {
+        Ok(models) => json!({"models": models}),
+        Err(why) => json!({"error": format!("{why:#}")}),
+    };
+    println!("{said}");
+    listed.map(|_| ())
+}
+
+fn list(mut options: Options) -> Result<Vec<Value>> {
     let root = options.harness.clone();
     let root = root.context("There is nowhere to ask from")?;
     let folder = Kept::new(&root.with_file_name("models"))?;
@@ -42,8 +52,7 @@ pub(super) fn print(mut options: Options) -> Result<()> {
     if is_agy && let Some(native) = native {
         agy::forget(&options, &native);
     }
-    println!("{}", json!({"models": models?}));
-    Ok(())
+    models
 }
 
 /// What it offers, and its id of the conversation it opened to say it.

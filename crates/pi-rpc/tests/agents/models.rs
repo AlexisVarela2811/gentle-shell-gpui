@@ -40,6 +40,12 @@ fn list(folder: &Folder, agent: &str) -> (Option<i32>, String, String) {
     (out.status.code(), text(out.stdout), text(out.stderr))
 }
 
+/// The one line it printed.
+fn said(stdout: &str) -> Value {
+    assert_eq!(stdout.lines().count(), 1, "{stdout:?}");
+    serde_json::from_str(stdout).unwrap()
+}
+
 /// The folder it ran in is its own, new and gone; nothing was asked of the
 /// model, and nothing is left in the project.
 fn leaves_nothing(folder: &Folder) {
@@ -147,9 +153,9 @@ fn one_that_is_not_signed_in_says_so_and_lists_nothing() {
     let folder = Folder::of("claude");
     std::fs::write(folder.dir.join("signed-out"), "").unwrap();
     let (code, stdout, stderr) = list(&folder, "claude");
-    assert_eq!((code, &*stdout), (Some(1), ""));
-    let reason = "agent-rpc: Claude isn't signed in: run `claude auth login` in a terminal\n";
-    assert_eq!(stderr, reason);
+    let reason = "Claude isn't signed in: run `claude auth login` in a terminal";
+    assert_eq!((code, said(&stdout)), (Some(1), json!({"error": reason})));
+    assert_eq!(stderr, format!("agent-rpc: {reason}\n"));
     assert_eq!(tree(&folder.dir.join("models")), Vec::<String>::new());
 
     let folder = Folder::of("agy");
@@ -167,16 +173,16 @@ fn one_that_is_not_signed_in_says_so_and_lists_nothing() {
         ],
     );
     let (code, stdout, stderr) = list(&folder, "agy");
-    assert_eq!((code, &*stdout), (Some(1), ""));
-    assert!(
-        stderr.starts_with("agent-rpc: Antigravity isn't signed in."),
-        "{stderr}"
+    assert_eq!(code, Some(1));
+    // In its sessions' folders, not the ones that go, and from any folder: agy
+    // takes the second one from the first.
+    let reason = format!(
+        "Antigravity isn't signed in. Run this in a terminal and try again: agy acp --login \
+         --gemini-dir \"{}\" --app-data-dir \"../../../../antigravity\"",
+        out.join("gemini").display()
     );
-    // In its sessions' folders, not the ones that go.
-    assert!(
-        stderr.contains(out.join("gemini").to_str().unwrap()),
-        "{stderr}"
-    );
+    assert_eq!(said(&stdout), json!({"error": reason}));
+    assert_eq!(stderr, format!("agent-rpc: {reason}\n"));
     assert_eq!(tree(&folder.dir.join("models")), Vec::<String>::new());
 }
 
@@ -191,7 +197,8 @@ fn one_that_ends_or_has_no_folder_says_why() {
         ],
     );
     let (code, stdout, stderr) = list(&folder, "claude");
-    assert_eq!((code, &*stdout), (Some(1), ""));
+    let reason = json!({"error": "Claude ended: too old a system"});
+    assert_eq!((code, said(&stdout)), (Some(1), reason));
     assert!(
         stderr.ends_with("agent-rpc: Claude ended: too old a system\n"),
         "{stderr}"

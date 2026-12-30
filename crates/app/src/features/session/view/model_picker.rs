@@ -10,7 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::features::session::SessionView;
-use crate::features::session::state::{BackendStatus, ModelInfo};
+use crate::features::session::state::{BackendStatus, MissingModels, ModelInfo};
 use crate::shared::language;
 use crate::shared::ui;
 use gentle_core::transcript::format_tokens;
@@ -33,6 +33,88 @@ impl SessionView {
             .collect()
     }
 
+    /// Why the models of `missing` aren't in the list, and what to do.
+    pub(in crate::features::session) fn missing_says(
+        &self,
+        missing: &MissingModels,
+        cx: &App,
+    ) -> String {
+        if missing.command.is_none() {
+            return language::text(cx, "session.picker.not_listed").replace("{why}", &missing.why);
+        }
+        let here = gentle_core::remote_machines::THIS_MACHINE;
+        match self.remote.as_ref().filter(|at| at.machine != here) {
+            Some(at) => language::text(cx, "session.picker.sign_in_on")
+                .replace("{machine}", &at.machine_name),
+            None => language::text(cx, "session.picker.sign_in_here"),
+        }
+    }
+
+    /// The providers whose models are missing that the search finds, by the
+    /// name people read or by its id. None while the list is on its way.
+    fn filtered_missing(&self, cx: &App) -> Vec<MissingModels> {
+        let query = self.model_search.read(cx).value().trim().to_lowercase();
+        let missing = self.models.missing.iter().filter(|missing| {
+            let name = language::provider_name(cx, &missing.provider);
+            name.to_lowercase().contains(&query) || missing.provider.contains(&query)
+        });
+        missing.filter(|_| self.models.loaded).cloned().collect()
+    }
+
+    /// A provider under the models, with why it has none.
+    fn render_missing(&self, missing: &MissingModels, cx: &mut Context<Self>) -> Div {
+        let provider = missing.provider.clone();
+        let copy = missing.command.clone().map(|command| {
+            let selector = format!("model-missing-copy-{provider}");
+            let copied = command.clone();
+            h_flex()
+                .items_start()
+                .gap_1p5()
+                .child(
+                    ui::well_box()
+                        .flex_1()
+                        .min_w_0()
+                        .p_2()
+                        .whitespace_normal()
+                        .child(command),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .debug_selector(move || selector.clone())
+                        .child(
+                            Button::new(SharedString::from(format!("copy-login-{provider}")))
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::Copy))
+                                .tooltip(language::text(cx, "session.view.copy"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_text(copied.clone(), cx)
+                                })),
+                        ),
+                )
+        });
+        let selector = format!("model-missing-{provider}");
+        v_flex()
+            .debug_selector(move || selector.clone())
+            .w_full()
+            .child(provider_heading(&provider, cx))
+            .child(
+                v_flex()
+                    .px_3()
+                    .pb_2()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(rems(12. / 16.))
+                            .text_color(ui::muted())
+                            .whitespace_normal()
+                            .child(self.missing_says(missing, cx)),
+                    )
+                    .children(copy),
+            )
+    }
+
     pub(crate) fn set_model_picker(
         &mut self,
         open: bool,
@@ -44,6 +126,10 @@ impl SessionView {
         }
         self.live.model_picker = open;
         if open {
+            // Who signed in since has them now.
+            if !self.models.missing.is_empty() {
+                self.refresh_models(cx);
+            }
             self.live.effort_picker = false;
             self.usage.context_details_open = false;
             self.usage.session_details_expanded = false;
@@ -218,10 +304,10 @@ impl SessionView {
 
         // Sorted and searched only while the list shows: the closed picker
         // drew on every frame the conversation did.
-        let models = if self.live.model_picker {
-            self.filtered_models(cx)
+        let (models, missing) = if self.live.model_picker {
+            (self.filtered_models(cx), self.filtered_missing(cx))
         } else {
-            Vec::new()
+            Default::default()
         };
         let cursor = self.live.model_cursor.min(models.len().saturating_sub(1));
         let current = self.models.current.clone();
@@ -258,6 +344,13 @@ impl SessionView {
             .appearance(false)
             .content(move |_, _, cx| {
                 let weak = content_weak.clone();
+                let missing = weak.update(cx, |this, cx| {
+                    let missing = missing
+                        .iter()
+                        .map(|missing| this.render_missing(missing, cx));
+                    missing.collect::<Vec<_>>()
+                });
+                let missing = missing.unwrap_or_default();
                 let sign_in_label = language::text(
                     cx,
                     if has_any {
@@ -276,20 +369,7 @@ impl SessionView {
                 for (i, model) in models.iter().enumerate() {
                     if model.provider != provider {
                         provider = &model.provider;
-                        list = list.child(
-                            h_flex()
-                                .gap_1p5()
-                                .px_2()
-                                .pt_2()
-                                .pb_1()
-                                .child(
-                                    div()
-                                        .size(rems(6. / 16.))
-                                        .rounded_full()
-                                        .bg(ui::provider_color(provider)),
-                                )
-                                .child(ui::section_label(language::provider_name(cx, provider))),
-                        );
+                        list = list.child(provider_heading(provider, cx));
                     }
                     let is_current = current.as_ref() == Some(model);
                     let pick = model.clone();
@@ -369,7 +449,7 @@ impl SessionView {
                             .test_support(),
                     );
                 }
-                if models.is_empty() {
+                if models.is_empty() && missing.is_empty() {
                     list = list.child(
                         div()
                             .px_3()
@@ -379,6 +459,7 @@ impl SessionView {
                             .child(empty_message.clone()),
                     );
                 }
+                list = list.children(missing);
                 let sign_in = weak.clone();
                 let content = v_flex()
                     .w_full()
@@ -425,6 +506,22 @@ impl SessionView {
                     .into_any_element()
             })
     }
+}
+
+/// The name over the models of a provider.
+fn provider_heading(provider: &str, cx: &App) -> Div {
+    h_flex()
+        .gap_1p5()
+        .px_2()
+        .pt_2()
+        .pb_1()
+        .child(
+            div()
+                .size(rems(6. / 16.))
+                .rounded_full()
+                .bg(ui::provider_color(provider)),
+        )
+        .child(ui::section_label(language::provider_name(cx, provider)))
 }
 
 /// The list is still on its way only while the backend can answer; once it

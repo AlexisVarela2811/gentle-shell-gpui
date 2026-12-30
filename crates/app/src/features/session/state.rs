@@ -242,6 +242,26 @@ impl ModelInfo {
     }
 }
 
+/// A provider whose program is on the session's machine and whose models its
+/// server couldn't list.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct MissingModels {
+    pub(super) provider: String,
+    pub(super) why: String,
+    /// What signs in, when that is what it lacks.
+    pub(super) command: Option<String>,
+}
+
+impl MissingModels {
+    pub(super) fn parse(value: &Value) -> Option<Self> {
+        Some(Self {
+            provider: value["provider"].as_str()?.to_string(),
+            why: value["why"].as_str()?.to_string(),
+            command: value["command"].as_str().map(str::to_string),
+        })
+    }
+}
+
 /// The model a starting tab shows before its backend answers `get_state`:
 /// the agent home's default (`settings.json`), display only. It is never
 /// sent to the agent nor taken as the session's model.
@@ -283,6 +303,8 @@ pub(super) struct Models {
     /// Agent-home default reported by this backend's Desktop channel.
     pub(super) default: Option<String>,
     pub(super) available: Vec<ModelInfo>,
+    /// As read with `available`; none from an older server.
+    pub(super) missing: Vec<MissingModels>,
     /// `get_available_models` answered since the backend started.
     pub(super) loaded: bool,
     /// Bumped whenever `available` is replaced or the default changes.
@@ -300,6 +322,7 @@ impl Default for Models {
             provisional: Provisional::Off,
             default: None,
             available: Vec::new(),
+            missing: Vec::new(),
             loaded: false,
             rev: 0,
             thinking: "off".into(),

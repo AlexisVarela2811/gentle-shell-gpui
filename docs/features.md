@@ -282,6 +282,8 @@ Choosing a model of another of them goes on in the same tab and conversation. If
 
 It uses your own program and your own sign-in. When either is missing, the tab says so, shows the command for the system that session runs on (macOS, Linux or Windows) and **Open a terminal** types it there for you to run.
 
+If the program is there but its models can't be listed, the tab's model picker says why under the provider's name, after the other models. When you aren't signed in, it gives the command to copy and the machine to run it on. Run it there and open the picker again: the models come in a few seconds, with nothing to restart.
+
 A project can bring its own Claude or Antigravity settings, which can run commands on your computer. In a folder that Gentle Shell doesn't have as trusted, the tab asks before using them: **Trust** or **Don't trust** in Claude, **Trust and open** or **Don't open** in Antigravity.
 
 They have Gentle Shell's own tools for working with you, and you see and answer them as in any other tab, also from the Command center and the phone:

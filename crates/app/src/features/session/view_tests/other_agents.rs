@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use gentle_core::agent_help::install_command;
-use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use gpui_kit::{Entity, TestAppContext, VisualTestContext, px};
 use pi_rpc::desktop_rpc::{ConfigStore, SCHEMA, WIDGET_KEY};
 use pi_rpc::remote::plain;
 use pi_rpc::remote::relay::{self, Agent, SessionInfo};
@@ -545,4 +545,82 @@ fn the_question_of_trust_is_answered_in_its_own_words(cx: &mut TestAppContext) {
     let answers = played.sent_of("answer");
     assert_eq!(answers.len(), 1, "{answers:?}");
     assert_eq!(answers[0]["value"], "Don't trust");
+}
+
+/// S20: a provider whose program is there and whose models aren't says why in
+/// the picker, with the command to copy; and opening it asks again, only then.
+#[gpui::test]
+fn the_picker_says_why_a_providers_models_are_missing(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = remote_tab(vec![listed_by(None)], cx);
+    let folder = "/home/somebody/.local/share/gentle-shell-server/harness/versions".repeat(3);
+    let command = format!(r#"agy acp --login --gemini-dir "{folder}" --app-data-dir "../a""#);
+    let agy = json!({"provider": "antigravity", "why": "Antigravity isn't signed in.",
+        "command": command});
+    let claude = json!({"provider": "claude-code", "why": "Claude ended: too old a system"});
+    // An older server says nothing of it.
+    for missing in [json!(null), json!([claude, agy])] {
+        let is_said = missing.is_array();
+        view.update(cx, |view, cx| view.refresh_models(cx));
+        played.settle(&view, cx);
+        let models = json!([{"provider": "openai", "id": "gpt", "name": "GPT"}]);
+        let data = json!({"models": models, "unavailable": missing});
+        let answered = json!({"success": true, "data": data});
+        answer(&played, "get_available_models", answered);
+        played.settle(&view, cx);
+        played.sent.clear();
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.set_model_picker(true, window, cx));
+        });
+        played.settle(&view, cx);
+        assert_eq!(drawn(cx, "model-missing-antigravity"), is_said);
+        assert_eq!(drawn(cx, "model-missing-claude-code"), is_said);
+        assert!(
+            !drawn(cx, "model-missing-copy-claude-code"),
+            "nothing to run"
+        );
+        let asked = played.sent_of("request");
+        let again = asked
+            .iter()
+            .filter(|sent| sent["command"]["type"] == "get_available_models");
+        assert_eq!(again.count(), usize::from(is_said), "{asked:?}");
+        if is_said {
+            click(cx, "model-missing-copy-antigravity");
+            let copied = cx.update(|_, cx| cx.read_from_clipboard()?.text());
+            assert_eq!(copied.as_ref(), Some(&command));
+            // At any size, in a narrow window too, the button is in its place.
+            for (rem, width) in [(12.8, 900.), (16., 480.), (24., 700.)] {
+                cx.simulate_resize(gpui_kit::size(px(width), px(800.)));
+                cx.update(|window, _| window.set_rem_size(px(rem)));
+                cx.run_until_parked();
+                let whole = cx.debug_bounds("model-missing-antigravity").unwrap();
+                let copy = cx.debug_bounds("model-missing-copy-antigravity").unwrap();
+                assert!(copy.left() > whole.left() && copy.right() <= whole.right());
+                assert!(copy.right() <= px(width), "{rem}: {copy:?}");
+            }
+            view.read_with(cx, |view, cx| {
+                let says = view
+                    .models
+                    .missing
+                    .iter()
+                    .map(|it| view.missing_says(it, cx));
+                let expected = [
+                    "Its models couldn't be listed: Claude ended: too old a system",
+                    "Not signed in. Run this in a terminal on studio, then open this list again:",
+                ];
+                assert_eq!(says.collect::<Vec<_>>(), expected);
+            });
+            // It is found as the provider is, by the name people read.
+            for (typed, agy, claude) in [("gemini", true, false), ("gpt", false, false)] {
+                cx.update(|window, cx| {
+                    let search = view.read(cx).model_search.clone();
+                    search.update(cx, |search, cx| search.set_value(typed, window, cx));
+                });
+                assert_eq!(drawn(cx, "model-missing-antigravity"), agy, "{typed}");
+                assert_eq!(drawn(cx, "model-missing-claude-code"), claude, "{typed}");
+            }
+        }
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.set_model_picker(false, window, cx));
+        });
+    }
 }

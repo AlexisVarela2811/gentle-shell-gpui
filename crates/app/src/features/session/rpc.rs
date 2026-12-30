@@ -28,7 +28,9 @@ use super::state::desktop::subscription::Applied as SubscriptionApplied;
 use super::state::desktop::supervision::Applied as SupervisionApplied;
 use super::state::desktop::voice::Applied as VoiceApplied;
 use super::state::desktop::{self, Applied as DesktopApplied, Send as DesktopSend};
-use super::state::{BackendStatus, Link, ModelInfo, Preload, Preloaded, Provisional};
+use super::state::{
+    BackendStatus, Link, MissingModels, ModelInfo, Preload, Preloaded, Provisional,
+};
 use super::{SessionEvent, SessionView, attachments, builtins};
 use crate::features::profiles::{
     ConfigChange, ConfigFailure, ConfigOutcome, ConfigSupport, ConfigTicket, ProfileApply,
@@ -1139,6 +1141,12 @@ impl SessionView {
                         .into_iter()
                         .flatten()
                         .filter_map(ModelInfo::parse)
+                        .collect();
+                    this.models.missing = data["unavailable"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(MissingModels::parse)
                         .collect();
                 }
                 // Another agent says its models only once it has started, and

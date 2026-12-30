@@ -6211,6 +6211,40 @@ test('the profiles’ list of models names them too', async (t) => {
   assert.equal(textOf(env.chip('Model')), 'Opus of mine');
 });
 
+test('a provider whose models are missing says why in the list, and what to run on the machine of the session', async (t) => {
+  const command = 'agy acp --login --gemini-dir "/my state/gemini" --app-data-dir "../a"';
+  let data = { models: nativeModels.slice(0, 2), unavailable: [
+    { provider: 'claude-code', why: 'Claude ended: too old a system' },
+    { provider: 'antigravity', why: 'Antigravity isn’t signed in.', command },
+  ] };
+  const env = await modelPage(t, { on: { get_available_models: () => answer({ success: true, data }) } });
+  await env.chip('Model').click();
+  await settled();
+  assert.deepEqual(shownHeads(env.body()), ['OpenAI', 'Claude', 'Anthropic · subscription', 'Gemini · subscription']);
+  const hints = () => ofClass(env.body(), 'grp').filter((grp) => !grp.hidden).flatMap((grp) => ofClass(grp, 'hint')).map(textOf);
+  assert.deepEqual(hints(), [
+    'Its models couldn’t be listed: Claude ended: too old a system',
+    'Not signed in. Run this in a terminal on studio, then open this list again:',
+  ]);
+  assert.deepEqual(byTag(env.body(), 'CODE').map(textOf), [command]);
+  assert.equal(countLine(env.body()), '2 models', 'they are no models');
+  await typed(env.body, 'gemini');
+  assert.deepEqual(shownHeads(env.body()), ['Gemini · subscription']);
+  assert.equal(noMatch(env.body()).hidden, true);
+  await typed(env.body, 'gpt');
+  assert.deepEqual(shownHeads(env.body()), ['OpenAI']);
+  // Signed in: its models take the place, in the open list.
+  data = { models: nativeModels };
+  await env.hears({ type: 'available_models_changed' });
+  await clearField(env.body()).click();
+  assert.deepEqual(hints(), []);
+  assert.equal(countLine(env.body()), '6 models');
+  // With no other model it is all there is to read.
+  data = { models: [], unavailable: [{ provider: 'claude-code', why: 'x', command: 'claude auth login' }] };
+  await env.hears({ type: 'available_models_changed' });
+  assert.deepEqual(byTag(env.body(), 'CODE').map(textOf), ['claude auth login']);
+});
+
 test('an empty chat says so until there is a message', async (t) => {
   const env = await modelPage(t);
   const first = () => ofClass(env.root, 'first').length;

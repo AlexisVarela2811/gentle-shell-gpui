@@ -2,7 +2,8 @@
 //! and those of each other agent this machine has. What runs the session says
 //! its own; the rest is what this server last heard, and no answer waits for
 //! it: a thread looks whether it is still so, and tells the clients when it
-//! isn't.
+//! isn't. Of an agent this machine has whose models it couldn't hear, the
+//! answer says why.
 
 use std::process::Stdio;
 
@@ -11,8 +12,9 @@ use super::*;
 /// How long one may take to say what it offers.
 pub(super) const WAIT: Duration = Duration::from_secs(60);
 
-/// How long after it failed it may be asked again.
-const AGAIN: Duration = Duration::from_secs(60);
+/// How long after it failed it may be asked again: less than signing in takes,
+/// so that whoever did and opens the list again gets the models.
+const AGAIN: Duration = Duration::from_secs(10);
 
 /// A program, and the version it says it has.
 type Program = (PathBuf, String);
@@ -24,6 +26,8 @@ struct Offer {
     program: Option<Program>,
     models: Vec<Value>,
     failed: Option<Instant>,
+    /// Why there are none, as the clients get it.
+    missing: Option<Value>,
 }
 
 impl Offer {
@@ -75,11 +79,19 @@ impl Server {
             let provider = model["provider"].as_str().unwrap_or_default();
             Agent::of_provider(provider).is_none()
         });
+        let mut missing = Vec::new();
         for (which, offer) in Agent::ALL.into_iter().zip(&models.agents) {
-            let own = (agent == Some(which)).then_some(&own);
-            all.extend_from_slice(own.unwrap_or(&offer.models));
+            if agent == Some(which) {
+                all.extend_from_slice(&own);
+            } else {
+                all.extend_from_slice(&offer.models);
+                missing.extend(offer.missing.clone());
+            }
         }
         answer["data"]["models"] = all.into();
+        if !missing.is_empty() {
+            answer["data"]["unavailable"] = missing.into();
+        }
         if std::mem::replace(&mut models.looking, true) {
             return;
         }
@@ -123,10 +135,11 @@ impl Server {
             let offer = Offer {
                 program,
                 failed: said.is_err().then(Instant::now),
+                missing: said.as_ref().err().map(|why| missing(agent, why)),
                 models: said.unwrap_or_default(),
             };
             let known = &mut self.models.lock().unwrap().agents[at];
-            changed |= known.models != offer.models;
+            changed |= known.models != offer.models || known.missing != offer.missing;
             *known = offer;
         }
         let ask = {
@@ -165,12 +178,12 @@ impl Server {
             .current_dir(&self.paths.dir)
             .envs([("PATH", pi_rpc::child_path())])
             .stdin(Stdio::null());
-        // Why not is in its stderr, which is our log.
         let said = pi_rpc::output_within(&mut command, WAIT);
-        let (true, said) = said.ok_or("it took too long")? else {
-            return Err("it did not say them".into());
-        };
-        let said: Value = serde_json::from_str(&said).map_err(|error| error.to_string())?;
+        let (_, said) = said.ok_or("it took too long")?;
+        let said: Value = serde_json::from_str(&said).map_err(|_| "it did not say them")?;
+        if let Some(why) = said["error"].as_str() {
+            return Err(why.into());
+        }
         let models = said["models"].as_array().cloned();
         models.ok_or_else(|| "it said something else".into())
     }
@@ -198,6 +211,17 @@ impl Server {
             }
         }
     }
+}
+
+/// What the clients get of `agent`, whose models couldn't be heard: `why`, and
+/// the command that signs in when that is it.
+fn missing(agent: Agent, why: &str) -> Value {
+    use gentle_core::agent_help::{Need, need};
+    let mut missing = json!({"provider": agent.provider(), "why": why});
+    if let Some(Need::SignIn(command)) = need(agent.program(), why) {
+        missing["command"] = command.into();
+    }
+    missing
 }
 
 /// What `program` says its version is; nothing when it doesn't.

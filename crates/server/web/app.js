@@ -6,7 +6,7 @@
 // Agent text is untrusted: it only ever reaches the page as text nodes.
 
 import { h, append, icon, s } from './dom.js';
-import { markdown, setCopyLabels } from './rich.js';
+import { codeBlock, markdown, setCopyLabels } from './rich.js';
 import { surface, snapshotOf, eventMessage, kindName, diffBlock } from './surfaces.js';
 import * as rules from './profiles.js';
 
@@ -503,6 +503,8 @@ function magnifier() {
 // as they go, and the count says how many are left in words. `groups` is
 // [{label, rows}] where a row is {text, node}: a group keeps its header while
 // one of its rows is shown, and a query that matches nothing is its own state.
+// One with `about` ({text, node}) has that instead of rows: it is searched too,
+// and isn't counted.
 // `kept` holds what is typed ({text}), for a list drawn again.
 function searchable({ search, noun, headline, every, groups, kept = { text: '' }, say = {
   clear: 'Clear the search',
@@ -518,7 +520,7 @@ function searchable({ search, noun, headline, every, groups, kept = { text: '' }
     h('button', { class: 'btn', type: 'button', onclick: reset }, every));
   const blocks = groups.map((group) => {
     const list = h('ul', { class: 'opts' }, group.rows.map((row) => row.node));
-    return { rows: group.rows, block: group.label ? h('div', { class: 'grp' }, h('h3', { class: 'eyebrow' }, group.label), group.note ? h('p', { class: 'hint' }, group.note) : null, list) : list };
+    return { rows: group.rows, about: group.about, block: group.label ? h('div', { class: 'grp' }, h('h3', { class: 'eyebrow' }, group.label), group.note ? h('p', { class: 'hint' }, group.note) : null, group.about ? group.about.node : list) : list };
   });
   const total = groups.reduce((sum, group) => sum + group.rows.length, 0);
 
@@ -527,7 +529,8 @@ function searchable({ search, noun, headline, every, groups, kept = { text: '' }
     const text = input.value.trim();
     const needle = text.toLowerCase();
     let shown = 0;
-    for (const { block, rows } of blocks) {
+    let told = false;
+    for (const { block, rows, about } of blocks) {
       let here = 0;
       for (const row of rows) {
         const hit = !needle || row.text.toLowerCase().includes(needle);
@@ -535,9 +538,11 @@ function searchable({ search, noun, headline, every, groups, kept = { text: '' }
         if (hit) here += 1;
       }
       shown += here;
-      block.hidden = !here;
+      const tells = !!about && about.text.toLowerCase().includes(needle);
+      told ||= tells;
+      block.hidden = !here && !tells;
     }
-    empty.hidden = !(needle && !shown);
+    empty.hidden = !(needle && !shown && !told);
     clear.hidden = !text;
     asked.textContent = say.asked(text);
     count.textContent = say.count(shown, total, text);
@@ -5757,8 +5762,13 @@ export function conversation(machineId, sessionId) {
   // -- the model: one of another provider can wait for the session's work
 
   let models = []; // as last read
+  let missing = []; // the providers it has none of, {provider, why, command}; none from an older server
   let naming = null; // the read for the name of one that waits, only once
-  const readModels = async () => (models = (await command({ type: 'get_available_models' }))?.data?.models || []);
+  const readModels = async () => {
+    const data = (await command({ type: 'get_available_models' }))?.data;
+    missing = data?.unavailable || [];
+    return (models = data?.models || []);
+  };
   const listedName = (route) => models.find((m) => `${m.provider}/${m.id}` === route)?.name;
   const nameOf = (route) => listedName(route) || rules.shortModel(route);
   // An agent that starts says only the id.
@@ -5811,12 +5821,19 @@ export function conversation(machineId, sessionId) {
         };
       };
       const { scrollTop } = sheet.body;
-      refill(sheet.body, models.length ? searchable({
+      const why = (gone) => (gone.command
+        ? h('div', { class: 'md' }, h('p', { class: 'hint' }, ui('model_sign_in', { machine: meta().machine?.name || '' })), codeBlock(gone.command))
+        : h('p', { class: 'hint' }, ui('model_not_listed', { why: gone.why })));
+      refill(sheet.body, models.length || missing.length ? searchable({
         search: 'Search models', noun: 'models', headline: 'No model matches', every: 'Show every model', kept,
-        groups: providers.map((provider) => ({
+        groups: [...providers.map((provider) => ({
           label: PROVIDER_NAMES[provider] ? providerName(provider) : models.find((m) => m.provider === provider)?.providerName || provider,
           rows: models.filter((m) => m.provider === provider).map(row),
-        })),
+        })), ...missing.map((gone) => ({
+          label: providerName(gone.provider),
+          rows: [],
+          about: { text: `${gone.provider} ${providerName(gone.provider)}`, node: why(gone) },
+        }))],
       }) : []);
       sheet.body.scrollTop = scrollTop;
     };
