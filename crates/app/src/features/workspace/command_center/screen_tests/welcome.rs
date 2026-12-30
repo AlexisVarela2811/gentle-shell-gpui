@@ -1,14 +1,17 @@
 //! The welcome: with nothing open anywhere, a question, the box and three
 //! ideas over the rose that greets. S1-S3, S5-S9 of the first use.
 
-use gpui_kit::{Bounds, Hsla, Pixels, Quad};
+use gpui_kit::{AppContext as _, Bounds, Hsla, Pixels, Quad, WindowOptions};
 
-use super::super::super::PaletteAction;
+use super::super::super::view::tests::isolated;
 use super::super::super::welcomes::TestSettings;
+use super::super::super::{PaletteAction, ToolPlacement};
 use super::new_session::IN_B;
 use super::*;
 use crate::features::explorer::ExplorerEvent;
+use crate::features::onboarding::OnboardingEvent;
 use crate::features::remote::{self, MachineState};
+use crate::features::welcome::WelcomeEvent;
 use crate::shared::backdrop::{self, Motion};
 use crate::shared::{rose, ui};
 
@@ -44,10 +47,12 @@ impl Home {
         self.sides_settle();
     }
 
-    /// The sidebar is where it goes: it slides by the real clock.
+    /// The sidebar and the rail are where they go: they slide by the real
+    /// clock.
     fn sides_settle(&mut self) {
         act(&self.workspace, &mut self.cx, |ws, _, cx| {
             ws.tabs_sidebar_motion = Default::default();
+            ws.rails_motion = Default::default();
             cx.notify();
         });
     }
@@ -132,6 +137,20 @@ impl Home {
         act(&self.workspace, &mut self.cx, |ws, window, cx| {
             ws.run_palette_action(action, window, cx)
         });
+    }
+
+    /// The rose begins now, and the box is born with it.
+    #[track_caller]
+    fn greets(&mut self) {
+        self.redraw();
+        assert!(!self.overlay(|_| true));
+        assert_eq!(self.opened(), Some(Duration::ZERO));
+        self.after(1100);
+        assert!(self.painted(BOX, ui::popover_bg()).is_none(), "not yet");
+        self.after(300);
+        assert!(self.painted(BOX, ui::petal()).is_some(), "a line");
+        self.after(3000);
+        self.whole_box();
     }
 
     fn uncovers(&mut self) {
@@ -298,6 +317,81 @@ fn the_rose_greets_once_nothing_covers_it(cx: &mut TestAppContext) {
     home.after(1000);
     home.uncovers();
     assert_eq!(home.opened(), Some(Duration::from_secs(2)));
+}
+
+/// Opens the app for real, with nothing saved, in the process of the test
+/// `name`. Nothing if this isn't it yet.
+fn opens_app(cx: &mut TestAppContext, name: &str, first: bool) -> Option<Home> {
+    let path = "features::workspace::command_center::screen_tests::welcome::";
+    if isolated(&format!("{path}{name}")) {
+        return None;
+    }
+    if !first {
+        crate::features::setup::mark_done();
+    }
+    let mut home = Home::new(cx);
+    home.moving();
+    home.agents.clear();
+    let opening = home.cx.update(|_, cx| {
+        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| Workspace::new(None, None, None, window, cx))
+        })
+    });
+    let opened = home.cx.foreground_executor().block_test(opening);
+    let (window, workspace) = opened.unwrap();
+    home.cx.update(|window, _| window.remove_window());
+    home.workspace = workspace;
+    home.cx = VisualTestContext::from_window(window, &home.cx);
+    home.cx.update(|window, cx| {
+        window.activate_window();
+        let _ = window.draw(cx);
+    });
+    Some(home)
+}
+
+/// S2: the setup screen opens by itself, once the look at the machine that
+/// begins with the app says something is missing. The rose waits for that
+/// look, and greets with the box as the screen goes.
+#[gpui::test]
+fn the_rose_waits_for_the_setup_screen(cx: &mut TestAppContext) {
+    let name = "the_rose_waits_for_the_setup_screen";
+    let Some(mut home) = opens_app(cx, name, false) else {
+        return;
+    };
+    assert!(!home.overlay(|_| true), "it still looks");
+    assert!(!home.rose(), "a screen may come");
+    home.redraw();
+    assert!(home.overlay(|it| matches!(it, Overlay::Onboarding(_))));
+    home.after(4000);
+    assert!(!home.rose(), "it is covered");
+    home.cx.update(|_, cx| {
+        let Some((Overlay::Onboarding(view), _)) = &home.workspace.read(cx).overlay else {
+            unreachable!()
+        };
+        view.clone()
+            .update(cx, |_, cx| cx.emit(OnboardingEvent::Close))
+    });
+    home.greets();
+}
+
+/// S2: the same after the screen of the first time.
+#[gpui::test]
+fn the_rose_waits_for_the_first_screen(cx: &mut TestAppContext) {
+    let name = "the_rose_waits_for_the_first_screen";
+    let Some(mut home) = opens_app(cx, name, true) else {
+        return;
+    };
+    home.after(4000);
+    assert!(home.overlay(|it| matches!(it, Overlay::Welcome(_))));
+    assert!(!home.rose(), "it is covered");
+    home.cx.update(|_, cx| {
+        let Some((Overlay::Welcome(view), _)) = &home.workspace.read(cx).overlay else {
+            unreachable!()
+        };
+        view.clone()
+            .update(cx, |_, cx| cx.emit(WelcomeEvent::Close))
+    });
+    home.greets();
 }
 
 /// S2, S5: it closes as the first message is sent, and there is none while
@@ -560,6 +654,22 @@ fn the_box_of_before_fades_away(cx: &mut TestAppContext) {
     assert!(home.painted(BOX, ui::popover_bg()).is_none());
     home.after(3000);
     home.whole_box();
+}
+
+/// S7: the rail goes with the sidebar, not before it: the box never jumps.
+#[gpui::test]
+fn the_rail_goes_with_the_sidebar(cx: &mut TestAppContext) {
+    let mut home = Home::unknown(cx);
+    let none = MachineState::Unreachable("none".into());
+    home.cx.update(|_, cx| remote::set_this_machine(none, cx));
+    // They slide by the real clock, and have hardly begun.
+    act(&home.workspace, &mut home.cx, |ws, _, cx| {
+        ws.sync_welcomes(cx);
+        let now = std::time::Instant::now();
+        assert!(ws.rail(ToolPlacement::Right, now) > 0.);
+        let later = now + Duration::from_secs(1);
+        assert_eq!(ws.rail(ToolPlacement::Right, later), 0.);
+    });
 }
 
 /// S7: under someone who types, or pressed a key, the box stays whole and

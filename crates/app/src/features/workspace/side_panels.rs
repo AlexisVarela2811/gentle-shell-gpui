@@ -2,6 +2,8 @@
 //! which its button shows and hides, and the tool rails. Both are away while
 //! the Command center welcomes ([`Welcomes`]).
 
+use std::time::Instant;
+
 use super::view::title_button;
 use super::welcomes::Welcomes;
 use super::*;
@@ -23,6 +25,49 @@ impl Workspace {
     /// Whether the tool rail at `placement` shows. What is kept of it stays.
     pub(super) fn rail_shown(&self, placement: ToolPlacement) -> bool {
         self.welcomed != Welcomes::Yes && self.layout_profiles.current().has(placement)
+    }
+
+    /// How much of the rail at `placement` is there, 0 to 1: it slides as the
+    /// Command center begins to welcome or ends.
+    pub(super) fn rail(&self, placement: ToolPlacement, now: Instant) -> f32 {
+        if !self.layout_profiles.current().has(placement) {
+            return 0.;
+        }
+        let shown = self.welcomed != Welcomes::Yes;
+        self.rails_motion.fraction(shown, now)
+    }
+
+    /// The rail in the row, or its room under a modal, as wide as `went` of
+    /// it. It goes out by its own side of the window, with its gap.
+    pub(super) fn render_rail(
+        &self,
+        placement: ToolPlacement,
+        went: f32,
+        modal: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let width = right_sidebar::ACTIVITY_BAR_WIDTH / 16.;
+        let rail = if modal {
+            div().w(rems(width)).flex_none().into_any_element()
+        } else {
+            self.render_activity_bar(placement, cx).into_any_element()
+        };
+        if went >= 1. {
+            return rail;
+        }
+        let gap = rems(-responsive::ROW_GAP * (1. - went) / 16.);
+        let slot = div()
+            .flex()
+            .flex_none()
+            .w(rems(width * went))
+            .h_full()
+            .overflow_hidden()
+            .child(rail);
+        match placement {
+            ToolPlacement::Left => slot.justify_end().mr(gap),
+            _ => slot.ml(gap),
+        }
+        .into_any_element()
     }
 
     /// The user shows or hides the sidebar, and it stays so. Horizontal tabs

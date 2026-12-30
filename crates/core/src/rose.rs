@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use crate::contrast::{AA_TEXT, Rgb, ratio};
 
-/// The most dots of a rose, about what a theme's scene may paint.
-pub const MAX_DOTS: usize = 12_000;
+/// The most dots of a rose: up to about 1300x900 its cells are the design's.
+pub const MAX_DOTS: usize = 24_000;
 
 /// How long it takes to open and dim, and to close.
 pub const OPENS: Duration = Duration::from_millis(3200);
@@ -276,6 +276,12 @@ mod tests {
         }
         // No size, or none yet: nothing, and no endless loop.
         assert!(dots(1., (0., 0.)).is_empty());
+    }
+
+    #[test]
+    fn a_common_window_has_the_cells_of_the_design() {
+        assert_eq!(cell(WINDOW), CELL);
+        assert!(cell((2560., 1440.)) > CELL);
     }
 
     #[test]

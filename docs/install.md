@@ -51,7 +51,7 @@ Data folders stay until you delete them. Gentle Shell itself is separate: your s
    cargo run --release -- .
    ```
 
-   The first build takes a few minutes. `.` opens the current folder as a workspace; pass any folder instead, or nothing to reopen the last workspace (with none saved, the folder explorer opens to pick one). `--prompt "first message"` starts a new agent tab with that message.
+   The first build takes a few minutes. `.` opens the current folder as a workspace; pass any folder instead, or nothing to reopen the last workspace (with none saved, the Command center welcomes and asks for a folder with your first message). `--prompt "first message"` starts a new agent tab with that message.
 3. Optional, macOS: to run it as a normal app (rose icon in the Dock, Finder, Spotlight), bundle it and copy it to `~/Applications`:
 
    ```bash

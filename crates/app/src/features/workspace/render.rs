@@ -299,8 +299,6 @@ impl Render for Workspace {
         let profile = self.layout_profiles.current();
         let vertical_tabs = profile.vertical_tabs();
         let horizontal_tabs = profile.horizontal_tabs();
-        let left_rail = self.rail_shown(ToolPlacement::Left);
-        let right_rail = self.rail_shown(ToolPlacement::Right);
         let title_utilities = profile.title_utilities;
         let original_controls = profile.original_controls;
         let profile_has_title = profile.has(ToolPlacement::Title);
@@ -321,7 +319,11 @@ impl Render for Workspace {
         let now = std::time::Instant::now();
         let tabs_moving = self.tabs_sidebar_motion.advance(now, cx.reduce_motion());
         let files_moving = self.files_sidebar_motion.advance(now, cx.reduce_motion());
-        if tabs_moving || (files_moving && has_right_panel) {
+        let rails_moving = self.rails_motion.advance(now, cx.reduce_motion());
+        let left_went = self.rail(ToolPlacement::Left, now);
+        let right_went = self.rail(ToolPlacement::Right, now);
+        let (left_rail, right_rail) = (left_went > 0., right_went > 0.);
+        if tabs_moving || rails_moving || (files_moving && has_right_panel) {
             ui::request_animation_frame(window);
         }
         let plan = self.responsive_plan(window_px_at_100, scale, now, cx);
@@ -353,9 +355,8 @@ impl Render for Workspace {
             self.refocus_after_sidebar_hide(window, cx);
         }
         let rail_width = responsive::ROW_GAP + right_sidebar::ACTIVITY_BAR_WIDTH;
-        let floating_left =
-            responsive::ROW_GAP + if left_rail { rail_width } else { 0. } + tabs_width + tabs_gap;
-        let floating_right = responsive::ROW_GAP + if right_rail { rail_width } else { 0. };
+        let floating_left = responsive::ROW_GAP + rail_width * left_went + tabs_width + tabs_gap;
+        let floating_right = responsive::ROW_GAP + rail_width * right_went;
         let floating_width = (window_px_at_100 - floating_left - floating_right).max(0.);
         self.apply_responsive_docks(
             plan,
@@ -952,15 +953,8 @@ impl Render for Workspace {
                         },
                     ))
                     .when(left_rail, |row| {
-                        if workspace_modal {
-                            row.child(
-                                div()
-                                    .w(rems(right_sidebar::ACTIVITY_BAR_WIDTH / 16.))
-                                    .flex_none(),
-                            )
-                        } else {
-                            row.child(self.render_activity_bar(ToolPlacement::Left, cx))
-                        }
+                        let side = ToolPlacement::Left;
+                        row.child(self.render_rail(side, left_went, workspace_modal, cx))
                     })
                     // The vertical tab navigator remains independent of the Files panel.
                     .when(vertical_tabs && tabs_width > 0., |row| {
@@ -1042,15 +1036,8 @@ impl Render for Workspace {
                         )
                     })
                     .when(right_rail, |row| {
-                        if workspace_modal {
-                            row.child(
-                                div()
-                                    .w(rems(right_sidebar::ACTIVITY_BAR_WIDTH / 16.))
-                                    .flex_none(),
-                            )
-                        } else {
-                            row.child(self.render_activity_bar(ToolPlacement::Right, cx))
-                        }
+                        let side = ToolPlacement::Right;
+                        row.child(self.render_rail(side, right_went, workspace_modal, cx))
                     }),
             )
             .children(floating_stages)
@@ -1085,9 +1072,7 @@ impl Render for Workspace {
                         .absolute()
                         .top(rems((TITLE_BAR_HEIGHT + responsive::ROW_GAP) / 16.))
                         .bottom(rems(responsive::ROW_GAP / 16.))
-                        .right(rems(
-                            (responsive::ROW_GAP + if right_rail { rail_width } else { 0. }) / 16.,
-                        ))
+                        .right(rems(floating_right / 16.))
                         .w(rems(overlay_width / 16.))
                         .min_w_0()
                         .occlude()

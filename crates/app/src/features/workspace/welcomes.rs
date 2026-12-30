@@ -39,13 +39,15 @@ impl Workspace {
     /// Whether the Command center shows with nothing open: no tab of any
     /// kind, and no session on any machine, also as last seen on one out of
     /// reach. Once it welcomes, a machine that comes later is no reason to
-    /// stop until it lists a session.
+    /// stop until it lists a session. Nor does it welcome before the setup
+    /// screen would open over it.
     pub(super) fn welcomes(&self, cx: &App) -> Welcomes {
         if self.home.is_none() || !self.nothing_open(cx) {
             return Welcomes::No;
         }
         let machines = remote::get(cx).map_or(&[][..], |state| state.machines());
-        if self.welcomed == Welcomes::Yes || machines.iter().all(remote::Machine::resolved) {
+        let known = !self.checking_setup && machines.iter().all(remote::Machine::resolved);
+        if self.welcomed == Welcomes::Yes || known {
             Welcomes::Yes
         } else {
             Welcomes::Unknown
@@ -59,11 +61,15 @@ impl Workspace {
     }
 
     /// Keep what it says now, before the window is drawn by it. The sidebar
-    /// slides when that takes it away or brings it, and the Command center
+    /// and the rails slide when that takes them away or brings them, and the Command center
     /// greets.
     pub(super) fn sync_welcomes(&mut self, cx: &mut Context<Self>) {
         let was_open = self.navigation_visible();
+        let had_rails = self.welcomed != Welcomes::Yes;
         self.welcomed = self.welcomes(cx);
+        if had_rails != (self.welcomed != Welcomes::Yes) {
+            self.rails_motion.retarget(had_rails, cx.reduce_motion());
+        }
         if was_open != self.navigation_visible() {
             self.tabs_sidebar_motion
                 .retarget(was_open, cx.reduce_motion());
