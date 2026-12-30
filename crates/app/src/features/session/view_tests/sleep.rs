@@ -26,6 +26,8 @@ pub(super) const SESSION: &str = "s1";
 /// with.
 const TAG: u64 = 3;
 const KEY: &str = "ssh://me@studio";
+/// What [`Played::settle`] sends behind the tab's messages.
+const MARK: &str = "played_mark";
 const MACHINE: &str = "studio";
 
 /// How long a played exchange may take before the test fails.
@@ -60,6 +62,9 @@ pub(super) struct Played {
     pub(super) host: async_channel::Receiver<Value>,
     pub(super) sent: Vec<Value>,
     pub(super) _host: Connection,
+    /// The app's end of the session's connection. A machine keeps its own
+    /// while a session on it restarts, so what that one sent still goes out.
+    pub(super) app: Arc<Connection>,
     /// The machine's own connection's other end, kept open.
     _machine: Connection,
 }
@@ -94,7 +99,8 @@ pub(super) fn tab(
     });
     let (app_side, host_side) = pair();
     let (session, items) = RemoteSession::new(SESSION);
-    session.attach(Arc::new(app_side));
+    let app = Arc::new(app_side);
+    session.attach(app.clone());
     let mut built = None;
     let (_root, cx) = cx.add_window_view(|window, cx| {
         let at = remote::SessionRef {
@@ -119,6 +125,7 @@ pub(super) fn tab(
         host: host_side.incoming(),
         sent: Vec::new(),
         _host: host_side,
+        app,
         _machine: machine_host,
     };
     // The attachment the tab starts with: the host's snapshot of its
@@ -146,10 +153,18 @@ impl Played {
         answering: bool,
     ) {
         let deadline = Instant::now() + DEADLINE;
+        // What the tab sends leaves on a writer thread and crosses a loopback
+        // pair, in order: once a mark sent behind it is here, so is all of it.
+        let (mut marks, mut marked) = (0, false);
         loop {
             cx.run_until_parked();
             let mut moved = false;
+            let mut here = false;
             while let Ok(message) = self.host.try_recv() {
+                if message["type"] == MARK {
+                    here = message["n"] == marks;
+                    continue;
+                }
                 moved = true;
                 if answering {
                     for reply in desktop_answer(&message) {
@@ -163,25 +178,21 @@ impl Played {
                 moved = true;
                 view.update_in(cx, |view, window, cx| view.handle_batch(items, window, cx));
             }
-            if !moved && self.quiet(cx) {
-                return;
-            }
             assert!(Instant::now() < deadline, "the played exchange never ended");
-        }
-    }
-
-    /// Whether the connection is quiet for a moment: what the tab sends
-    /// leaves on a writer thread and crosses a loopback pair, so an empty
-    /// channel right now is not the end of what it sent.
-    fn quiet(&self, cx: &mut VisualTestContext) -> bool {
-        for _ in 0..3 {
-            std::thread::sleep(Duration::from_millis(5));
-            cx.run_until_parked();
-            if !self.host.is_empty() {
-                return false;
+            if moved {
+                // The tab may have sent more because of it.
+                marked = false;
+            } else if marked && here {
+                return;
+            } else if marked {
+                std::thread::sleep(Duration::from_millis(1));
+            } else {
+                marks += 1;
+                marked = true;
+                let mark = json!({"type": MARK, "n": marks});
+                self.app.send(&mark).expect("the played connection is open");
             }
         }
-        true
     }
 
     /// The requests the tab sent to wake its session.

@@ -98,7 +98,8 @@ fn reattach(played: &mut Played) {
     let (app, host) = pair();
     played.host = host.incoming();
     played._host = host;
-    played.session.attach(Arc::new(app));
+    played.app = Arc::new(app);
+    played.session.attach(played.app.clone());
 }
 
 /// The host's snapshot, whose conversation is `messages`.
