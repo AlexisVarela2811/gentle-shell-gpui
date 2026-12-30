@@ -15,7 +15,7 @@ const FOCUS_MESSAGE: &str = "ctrl-shift-l";
 
 impl Home {
     /// The cards a search for `text` leaves.
-    fn finds(&mut self, text: &str) -> Vec<String> {
+    pub(super) fn finds(&mut self, text: &str) -> Vec<String> {
         self.click("command-center-find");
         self.keys(SELECT_ALL);
         self.keys("backspace");

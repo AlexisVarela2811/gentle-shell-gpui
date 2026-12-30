@@ -7,7 +7,7 @@ use gentle_core::activity::{
     self, Activity, AgentTask, Progress, ProjectedProgress, ThreadItem, helper_progress,
     is_active_status, known_cost, model_effort,
 };
-use gentle_core::command_center::{AgentNumbers, one_line, subagents_shown};
+use gentle_core::command_center::{AgentNumbers, Subagents, one_line, subagents_shown};
 use gentle_core::tools;
 use pi_rpc::desktop_rpc::{DesktopAgent, DesktopRecord, WIDGET_KEY, decode_payload};
 use serde_json::{Value, json};
@@ -256,12 +256,12 @@ impl Agents {
             .map(|(_, task)| task.as_str())
     }
 
-    /// What the list says of them, as of the change `rev`: the few that show
-    /// and how many `more` there are; none without any.
+    /// What the list says of them, as of the change `rev`: the few that show,
+    /// the last launched first, and how many `more` there are; none without any.
     pub fn listed(&self, at_work: bool, rev: u64) -> Option<Value> {
         let all = self.all(at_work);
         let matter: Vec<bool> = all.iter().map(matters).collect();
-        let shown = subagents_shown(&matter, false);
+        let shown = subagents_shown(&matter, Subagents::Few);
         let more = all.len() - shown.len();
         let shown: Vec<&Value> = shown.into_iter().map(|ix| &all[ix]).collect();
         (!all.is_empty()).then(|| json!({"shown": shown, "more": more, "rev": rev}))
@@ -379,9 +379,9 @@ fn state(status: &str) -> &'static str {
     }
 }
 
-/// Whether it shows before the others: it works, asks or failed.
+/// Whether it shows however old it is: it works or asks.
 fn matters(entry: &Value) -> bool {
-    ["running", "waiting", "failed"].contains(&entry["state"].as_str().unwrap_or_default())
+    ["running", "waiting"].contains(&entry["state"].as_str().unwrap_or_default())
 }
 
 /// The question `item` is, once its session was asked: its words, if they are
@@ -479,7 +479,7 @@ pub fn checked_list(list: &Value) -> Option<Value> {
     let shown = list["shown"].as_array().into_iter().flatten();
     let shown: Vec<Value> = shown.filter_map(checked_entry).collect();
     // As many as show, whatever that server's version thinks.
-    let few = subagents_shown(&vec![false; shown.len()], false).len();
+    let few = subagents_shown(&vec![false; shown.len()], Subagents::Few).len();
     let more = list["more"].as_u64().filter(|more| *more <= 10_000)?;
     let (rev, more) = (list["rev"].as_u64()?, more + (shown.len() - few) as u64);
     (!shown.is_empty()).then(|| json!({"shown": shown[..few], "more": more, "rev": rev}))

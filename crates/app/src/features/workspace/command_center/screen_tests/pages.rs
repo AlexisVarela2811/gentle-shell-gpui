@@ -182,6 +182,29 @@ fn a_link_opens_beside_it(cx: &mut TestAppContext) {
     assert!((home.first_words().y - read_at.y).abs() < px(1.));
 }
 
+/// The panel of a session lists what its conversation points to, the last five
+/// first, and choosing one opens it as a link of what it said does.
+#[gpui::test]
+fn the_panel_lists_the_resources_of_a_session(cx: &mut TestAppContext) {
+    let mut home = Home::docked(cx);
+    home.target("command-center-target-0");
+    assert!(!home.shows("command-center-resource-0"), "none yet");
+    let pages = (1..=6).map(|n| format!("https://github.com/a/b/pull/{n}"));
+    let pages: Vec<_> = pages.collect();
+    home.said(ONE, &format!("{} {GUIDE}", pages.join(" ")));
+    assert!(home.shows("command-center-resource-4"));
+    assert!(!home.shows("command-center-resource-5"));
+    home.says("Pull request, a/b #6");
+    home.quiet_about("Pull request, a/b #1");
+    home.click("command-center-resource-0");
+    home.redraw();
+    assert!(home.stays());
+    assert_eq!(home.addresses(), [GUIDE]);
+    // Another session has its own.
+    home.target("command-center-target-1");
+    assert!(!home.shows("command-center-resource-0"));
+}
+
 /// Coming back to it narrower than it was left starts at its top: what the
 /// panel had scrolled beside the map is not where the only column is. As wide
 /// as it was left, the panel is where it was.
@@ -406,6 +429,44 @@ fn a_page_hides_under_the_menus(cx: &mut TestAppContext) {
         assert!(home.seen(1).is_some(), "{menu} menu left open");
         home.back_home();
         home.redraw();
+    }
+}
+
+/// S4: a link of a notice has the same menu, also when its session said
+/// nothing.
+#[gpui::test]
+fn a_link_of_a_notice_has_its_menu(cx: &mut TestAppContext) {
+    let mut home = Home::docked(cx);
+    let text = format!("[Read the guide]({GUIDE}) first");
+    let about = json!({"recipientSessionId": "s2", "message": text});
+    let args = json!({"recipient_session_id": "s2", "message": text});
+    let tool = "orchestrator_send_message";
+    let messages = json!([
+        {"role": "assistant", "content": [
+            {"type": "toolCall", "id": "1", "name": tool, "arguments": args}]},
+        {"role": "toolResult", "toolCallId": "1", "toolName": tool, "content": [],
+            "details": {"gentleAgents": about}}]);
+    home.attached_to(ONE, "s1", messages);
+    home.target("command-center-target-0");
+    home.redraw();
+    for says in [false, true] {
+        if says {
+            home.said(ONE, "Done");
+        }
+        assert_eq!(home.shows("command-center-said"), says);
+        home.cx
+            .write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
+        let words = home.bounds("command-center-notice-text-all");
+        let at = point(words.left() + px(12.), words.top() + px(8.));
+        home.cx
+            .simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        home.cx
+            .simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        home.redraw();
+        home.keys("down enter");
+        home.redraw();
+        let copied = home.cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some(GUIDE), "said something: {says}");
     }
 }
 

@@ -143,7 +143,7 @@ impl Render for TemplatesView {
             .child(
                 Icon::new(IconName::LayoutTemplate)
                     .small()
-                    .text_color(ui::accent()),
+                    .text_color(ui::accent_icon()),
             )
             .child(
                 div()

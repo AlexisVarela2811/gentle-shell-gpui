@@ -5351,6 +5351,55 @@ fn escape_closes_first_then_stops_the_turn(cx: &mut TestAppContext) {
     assert_eq!(stopping(cx), turn, "and a second stops the turn");
 }
 
+/// An Esc that closes a menu, a picker or a card counts as held until it
+/// comes up, whoever took the key; closing one with the pointer holds nothing.
+#[gpui::test]
+fn an_esc_that_closes_a_picker_is_held_until_released(cx: &mut TestAppContext) {
+    let (view, cx) = running_tab_with_escape(cx);
+    let held = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.escape_marks().0);
+    let mut seen = Vec::new();
+    let pickers = ["slash", "model", "history", "context"];
+    for picker in pickers {
+        match picker {
+            "slash" => {
+                view.update(cx, |view, _| {
+                    view.commands = vec![("compact".into(), "what it does".into())]
+                });
+                type_in_composer(&view, cx, "/");
+                assert!(view.read_with(cx, |view, cx| view.slash_menu_open(cx)));
+            }
+            "model" => view.update_in(cx, |view, window, cx| {
+                view.set_model_picker(true, window, cx)
+            }),
+            "history" => view.update_in(cx, |view, window, cx| {
+                view.prompt_history.record("Fix the tests");
+                view.open_history_picker(window, cx);
+                view.history_search
+                    .update(cx, |state, cx| state.focus(window, cx));
+            }),
+            _ => click(cx, "context-ring"),
+        }
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        let open = view.read_with(cx, |view, cx| {
+            view.slash_menu_open(cx)
+                || view.live.model_picker
+                || view.live.history_picker
+                || view.usage.context_details_open
+        });
+        let down = held(cx);
+        release_escape(cx);
+        seen.push((picker, open, down, held(cx)));
+    }
+    assert_eq!(seen, pickers.map(|picker| (picker, false, true, false)));
+
+    click(cx, "context-ring");
+    assert!(view.read_with(cx, |view, _| view.usage.context_details_open));
+    click(cx, "context-ring");
+    assert!(view.read_with(cx, |view, _| !view.usage.context_details_open));
+    assert!(!held(cx), "a click is no key");
+}
+
 /// With a turn running and nothing to close, the first Esc only arms the
 /// stop and shows "Press Esc again to stop"; a second within the window
 /// stops. Another key, a held key or the window passing disarm it, and ⌘.
@@ -8077,6 +8126,61 @@ fn a_running_tools_card_shows_its_growing_output(cx: &mut TestAppContext) {
     });
     assert!(drawn(cx, "fold:22 earlier lines"));
     assert!(!drawn(cx, "fold:2 earlier lines"));
+}
+
+/// A step pressed while its row still fades in opens on a release after the
+/// fade: the row keeps its elements when the animation goes.
+#[gpui::test]
+fn a_press_on_a_new_row_outlives_its_entrance(cx: &mut TestAppContext) {
+    // A machine too busy to press within the entrance tries again with a new
+    // tab.
+    assert!(
+        (0..40).any(|_| press_across_the_entrance(cx)),
+        "every press came after the entrance"
+    );
+}
+
+/// Press a new step within its row's entrance and release it after; false,
+/// with nothing checked, when the press came too late.
+fn press_across_the_entrance(cx: &mut TestAppContext) -> bool {
+    use super::view::APPEAR_WINDOW;
+    const STEP: &str = "step-row:Run npm:npm test";
+    const OPEN: &str = "fold:2 earlier lines";
+    let (view, cx) = tab(cx);
+    cx.run_until_parked();
+
+    // The row is born between `before` and `after`.
+    let before = std::time::Instant::now();
+    view.update(cx, |view, cx| {
+        view.transcript
+            .apply(&json!({"type": "tool_execution_start", "toolCallId": "r1",
+            "toolName": "bash", "args": {"command": "npm test", "description": "Run npm"}}));
+        view.transcript
+            .apply(&json!({"type": "tool_execution_update", "toolCallId": "r1",
+               "partialResult": {"content": [{"type": "text", "text": lines(10)}]}}));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let after = std::time::Instant::now();
+    let row = cx.debug_bounds(STEP).expect("the step is drawn");
+    cx.simulate_mouse_down(row.center(), MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    if before.elapsed() >= APPEAR_WINDOW {
+        return false;
+    }
+    assert!(!drawn(cx, OPEN), "a press alone opens nothing");
+
+    std::thread::sleep(APPEAR_WINDOW.saturating_sub(after.elapsed()));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds(STEP), Some(row), "the row stays in place");
+    cx.simulate_mouse_up(row.center(), MouseButton::Left, Modifiers::none());
+    assert!(drawn(cx, OPEN), "the release opens the step");
+
+    // A whole click after the entrance.
+    click(cx, STEP);
+    assert!(!drawn(cx, OPEN), "another click folds it");
+    true
 }
 
 /// A tab whose folder is gone says so and offers its ways out: trying

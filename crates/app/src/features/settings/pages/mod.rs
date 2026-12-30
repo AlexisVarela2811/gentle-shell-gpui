@@ -70,6 +70,7 @@ impl SettingsView {
             }),
             SettingsPage::DevicesDevices => Some(devices::devices(self, cx)),
             SettingsPage::DevicesBrowser => Some(page_.child(self.browser_section(cx))),
+            SettingsPage::DevicesDictation => Some(self.dictation_page(cx)),
             SettingsPage::IntegrationsMcp => {
                 snapshot.map(|s| page_.child(integrations::mcp(s, cx)))
             }
@@ -104,7 +105,7 @@ fn reading_configuration(cx: &App) -> AnyElement {
         .justify_center()
         .text_sm()
         .text_color(ui::muted())
-        .child(Spinner::new().small().color(ui::accent()))
+        .child(Spinner::new().small().color(ui::accent_icon()))
         .child(language::text(cx, "settings.reading"))
         .into_any_element()
 }

@@ -451,7 +451,7 @@ impl PaletteView {
 #[cfg(test)]
 mod tests {
     // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
-    use gpui_kit::{Entity, KeyBinding, TestAppContext, VisualTestContext};
+    use gpui_kit::{Entity, KeyBinding, Task, TestAppContext, VisualTestContext};
 
     use std::path::PathBuf;
 
@@ -475,7 +475,7 @@ mod tests {
             tabs: Vec::new(),
             commands: Vec::new(),
             workspaces,
-            recent,
+            recent: Task::ready(recent),
             root: std::env::temp_dir(),
             category,
             tab_layout: TabLayout::Horizontal,

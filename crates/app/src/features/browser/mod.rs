@@ -1332,7 +1332,7 @@ impl BrowserPanel {
                             .child(
                                 Icon::new(IconName::GripVertical)
                                     .small()
-                                    .text_color(ui::petal()),
+                                    .text_color(ui::accent_icon()),
                             )
                             .map(|grip| {
                                 self.tipped(grip, language::text(cx, "browser.dock_grip_tip"))
@@ -1340,7 +1340,7 @@ impl BrowserPanel {
                     )
             })
             .when(!docked || zoomed, |header| {
-                header.child(Icon::new(icon).small().text_color(ui::petal()))
+                header.child(Icon::new(icon).small().text_color(ui::accent_icon()))
             })
             .child(
                 // In a narrow card the title gives way before the buttons.
@@ -1420,7 +1420,7 @@ impl BrowserPanel {
                             ActionButton::new("browser-take-over")
                                 .secondary()
                                 .xsmall()
-                                .icon(Icon::new(IconName::Bot).text_color(ui::accent()))
+                                .icon(Icon::new(IconName::Bot).text_color(ui::accent_icon()))
                                 .label(language::text(cx, "browser.take_over"))
                                 .on_click(cx.listener(|this, _, _, cx| this.set_driven(false, cx)))
                                 .map(|button| {
@@ -2037,6 +2037,55 @@ mod tests {
             .advance_clock(std::time::Duration::from_secs(2));
         cx.run_until_parked();
         assert!(geometry.tooltip.get().is_none(), "dismissal frees the page");
+    }
+
+    /// Issue #632: why a page can't show wraps inside its room instead of
+    /// running past both edges, with a way to open the page elsewhere. A page
+    /// the app scripts (a device's viewer) works nowhere else: only the text.
+    #[gpui::test]
+    fn why_a_page_cant_show_wraps_and_offers_the_browser(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, px, size};
+        cx.update(gpui_kit::init);
+        cx.update(super::external::set_test_window_on_wayland);
+        let url = "http://127.0.0.1:4000/tower";
+        for script in [None, Some("viewer()".to_string())] {
+            let scripted = script.is_some();
+            let (_, cx) = cx.add_window_view(|_, _| super::WebSurface::new(url.into(), script));
+            cx.simulate_resize(size(px(320.), px(400.)));
+            cx.run_until_parked();
+            let text = cx.debug_bounds("page-failure").expect("the text");
+            assert!(text.left() >= px(0.) && text.right() <= px(320.));
+            assert!(text.size.height > px(40.), "several lines: {text:?}");
+            assert!(text.top() >= px(0.) && text.bottom() <= px(400.));
+            let open = cx.debug_bounds("page-failure-open");
+            assert_eq!(open.is_none(), scripted);
+            if let Some(open) = open {
+                cx.simulate_click(open.center(), Modifiers::none());
+                assert_eq!(cx.opened_url().as_deref(), Some(url));
+            }
+        }
+    }
+
+    /// The reason a page can't show follows the interface language, though
+    /// the page failed before it changed.
+    #[gpui::test]
+    fn why_a_page_cant_show_follows_the_language(cx: &mut TestAppContext) {
+        use crate::shared::language;
+        cx.update(gpui_kit::init);
+        cx.update(super::external::set_test_window_on_wayland);
+        let (surface, cx) =
+            cx.add_window_view(|_, _| super::WebSurface::new("http://localhost/".into(), None));
+        cx.run_until_parked();
+        let note = |cx: &mut gpui_kit::VisualTestContext| {
+            surface
+                .read_with(cx, |surface, cx| surface.failure_note(cx))
+                .expect("the page failed")
+        };
+        let english = note(cx);
+        cx.update(|_, cx| language::use_for_test("es", cx));
+        let spanish = cx.update(|_, cx| language::text(cx, "browser.needs_x11"));
+        assert_ne!(english, spanish);
+        assert_eq!(note(cx), spanish);
     }
 
     /// A link the page opens in a new window loads in the card, and the

@@ -48,7 +48,7 @@ impl OnboardingView {
                     .gap_2()
                     .text_sm()
                     .text_color(ui::muted())
-                    .child(Spinner::new().small().color(ui::petal()))
+                    .child(Spinner::new().small().color(ui::accent_icon()))
                     .child(language::text(cx, "onboarding.sequence.looking")),
             ));
         };
@@ -253,7 +253,7 @@ impl OnboardingView {
             let icon = match step {
                 Step::Installing => Spinner::new()
                     .xsmall()
-                    .color(ui::petal())
+                    .color(ui::accent_icon())
                     .into_any_element(),
                 Step::Done => Icon::new(IconName::CircleCheck)
                     .xsmall()
@@ -381,7 +381,7 @@ fn node(index: usize, step: Step) -> AnyElement {
                     .bg(ui::screen_bg())
                     .border_2()
                     .border_color(ui::petal())
-                    .child(Spinner::new().xsmall().color(ui::petal())),
+                    .child(Spinner::new().xsmall().color(ui::accent_icon())),
             )
             .into_any_element(),
         Step::Failed => circle()

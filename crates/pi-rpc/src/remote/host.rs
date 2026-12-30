@@ -529,7 +529,7 @@ impl Host {
 /// socket there with `ENOTCONN`.) Should it fail, the port is free once those
 /// children exec.
 #[cfg(target_os = "macos")]
-fn close_port(socket: &TcpListener) {
+pub fn close_port(socket: &TcpListener) {
     use std::ffi::c_int;
     use std::os::fd::AsRawFd as _;
     unsafe extern "C" {
@@ -555,7 +555,7 @@ fn close_port(socket: &TcpListener) {
 /// and, both bound with `SO_REUSEADDR` as `std` binds them, the port can be
 /// listened on again while a forked child still holds a copy.
 #[cfg(target_os = "linux")]
-fn close_port(socket: &TcpListener) {
+pub fn close_port(socket: &TcpListener) {
     use std::ffi::c_int;
     use std::os::fd::AsRawFd as _;
     unsafe extern "C" {
@@ -577,7 +577,7 @@ fn close_port(socket: &TcpListener) {
 /// Elsewhere (Windows, whose sockets `std` makes non-inheritable) the port
 /// closes with the socket's last descriptor.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn close_port(_: &TcpListener) {}
+pub fn close_port(_: &TcpListener) {}
 
 /// Tell the peer why it is refused; the error for the host's side.
 fn refuse(session: &mut Handshake, reason: &str) -> anyhow::Error {

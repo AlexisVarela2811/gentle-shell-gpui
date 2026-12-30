@@ -342,7 +342,10 @@ mod tests {
         };
         let second = super::super::tests::stat_dirty_repo("index-second").unwrap();
         let third = super::super::tests::stat_dirty_repo("index-third").unwrap();
-        let timeout = Duration::from_secs(10);
+        // Only a blocked read may reach this. The waits below cover up to seven
+        // sequential Git runs, each cut off at `passive_git`'s 5 s budget; in
+        // the full suite on Windows one run has taken almost 4 s.
+        let timeout = Duration::from_secs(60);
         let progress = std::thread::scope(|threads| {
             let (checking, blocked) = mpsc::channel();
             let mut releases = Vec::new();

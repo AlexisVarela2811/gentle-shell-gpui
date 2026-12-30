@@ -10,7 +10,9 @@ use gentle_core::skill_source::SkillSource;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 use pi_rpc::PiProcess;
-use pi_rpc::desktop_rpc::{ConfigStore, ConfigWrite, DesktopMethod, ReviewScope, Telemetry};
+use pi_rpc::desktop_rpc::{
+    ConfigStore, ConfigWrite, DesktopMethod, ReviewScope, Telemetry, VoiceMicrophoneUpdate,
+};
 use pi_rpc::remote::RequestTooLarge;
 use serde_json::{Value, json};
 
@@ -33,7 +35,7 @@ use crate::features::profiles::{
 };
 use crate::shared::language;
 use gentle_core::transcript::NoticeLevel;
-use gentle_core::voice::VoicePhase;
+use gentle_core::voice::{VoiceError, VoicePhase};
 
 /// How long a Desktop request may stay unanswered before the tab drops it.
 /// The extension answers from the same session, so this only fires when
@@ -202,6 +204,12 @@ impl SessionView {
             return Some(Refused::Unfit(why));
         }
         self.refusal(result).map(Refused::Agent)
+    }
+
+    /// The last `voice_microphone` state the backend pushed, once, if one
+    /// arrived: the Dictation page follows it.
+    pub(crate) fn take_voice_microphone_event(&mut self) -> Option<VoiceMicrophoneUpdate> {
+        self.desktop.take_voice_microphone_event()
     }
 
     /// The response data, or `None` with the error shown in the conversation.
@@ -447,7 +455,8 @@ impl SessionView {
     /// live partial into the draft's provisional region, and commit the
     /// one-shot transcript over that region. A send the user asked for while
     /// recording submits once the commit lands; an empty or failed outcome
-    /// removes the provisional, keeps the draft and never submits.
+    /// never submits. No speech removes the provisional; any other failure
+    /// keeps the text already recognized.
     pub(super) fn apply_voice(&mut self, applied: VoiceApplied, cx: &mut Context<Self>) {
         let report = applied.report.map(|report| {
             let words = desktop::voice::Words::read(cx);
@@ -471,6 +480,9 @@ impl SessionView {
             let error = applied.error.map(super::voice::error_key);
             cx.emit(SessionEvent::Dictated(super::voice::Dictated {
                 report,
+                keeps: applied
+                    .error
+                    .is_some_and(|error| error != VoiceError::NoSpeech),
                 error: error.map(|error| language::text(cx, error)),
                 partial: applied.partial,
                 transcript: applied.transcript,
@@ -482,14 +494,18 @@ impl SessionView {
         if let Some(code) = applied.error {
             let message = language::text(cx, super::voice::error_key(code));
             self.toast(Notification::warning(message), cx);
-            // A failed outcome never submits: the provisional leaves and the
-            // user's draft stays as it was.
-            if self.voice_send_pending || !self.voice_provisional.is_none() {
-                self.voice_send_pending = false;
-                self.in_window(cx, |this, window, cx| {
+            // A failed outcome never submits.
+            self.voice_send_pending = false;
+            let idle = self.desktop.voice().machine().phase() == VoicePhase::Idle;
+            self.in_window(cx, move |this, window, cx| {
+                if code == VoiceError::NoSpeech {
                     this.voice_remove_provisional(window, cx);
-                });
-            }
+                } else if idle {
+                    // The recording is over: what was recognized is all
+                    // there will be, and it is the user's now.
+                    this.voice_detach();
+                }
+            });
         }
         if let Some(partial) = applied.partial {
             self.in_window(cx, move |this, window, cx| {
@@ -932,7 +948,11 @@ impl SessionView {
             | DesktopMethod::GetAuthStatus
             | DesktopMethod::ReloadCredentials
             | DesktopMethod::GetTelemetry
-            | DesktopMethod::SetTelemetry => {
+            | DesktopMethod::SetTelemetry
+            | DesktopMethod::VoiceSettings
+            | DesktopMethod::VoiceSetSettings
+            | DesktopMethod::VoiceTestStart
+            | DesktopMethod::VoiceTestStop => {
                 let applied = self.desktop.reads_expire(generation);
                 self.apply_reads(applied, cx);
             }
@@ -1022,7 +1042,11 @@ impl SessionView {
             | DesktopMethod::GetAuthStatus
             | DesktopMethod::ReloadCredentials
             | DesktopMethod::GetTelemetry
-            | DesktopMethod::SetTelemetry => {
+            | DesktopMethod::SetTelemetry
+            | DesktopMethod::VoiceSettings
+            | DesktopMethod::VoiceSetSettings
+            | DesktopMethod::VoiceTestStart
+            | DesktopMethod::VoiceTestStop => {
                 let applied = self.desktop.reads_outer(generation, handled);
                 self.apply_reads(applied, cx);
             }
@@ -1891,17 +1915,35 @@ impl SessionView {
 
     /// RPC `set_session_name`; the tab title follows.
     pub fn rename(&mut self, name: String, cx: &mut Context<Self>) {
+        self.rename_answered(name, cx);
+    }
+
+    /// [`Self::rename`], and what the agent answers: named, or why not. The
+    /// channel closes without an answer when nothing was asked, or the agent
+    /// or the tab went before it answered. An answer is sent while this tab
+    /// is being updated: whoever waits for it reads it in a task of its own.
+    pub(crate) fn rename_answered(
+        &mut self,
+        name: String,
+        cx: &mut Context<Self>,
+    ) -> async_channel::Receiver<Result<(), String>> {
+        let (answer, answered) = async_channel::bounded(1);
         let name = name.trim().to_string();
         if name.is_empty() {
-            return;
+            return answered;
         }
         let command = json!({"type": "set_session_name", "name": name});
         self.request(command, cx, move |this, result, _| {
+            let refusal = this.refusal(&result);
             if this.report(result).is_some() {
                 // `sync_chrome` (after this) tells the window.
                 this.session_name = Some(name);
+                let _ = answer.try_send(Ok(()));
+            } else if let Some(why) = refusal {
+                let _ = answer.try_send(Err(why));
             }
         });
+        answered
     }
 
     /// The first prompt of a conversation without a name: ask the tab's

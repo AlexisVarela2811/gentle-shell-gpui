@@ -4,16 +4,19 @@
 //! Both are saved in the app's `settings.json`; the choices themselves are
 //! `gentle_core::web_browsers`.
 
+use gentle_core::display_server::DisplayServer;
 use gentle_core::web_browsers::{self, AgentPages, BROWSER_KEY, PAGES_KEY, WebBrowser};
 use gpui_kit::{App, Global};
 
-use crate::platform::browsers;
+use crate::platform::{browsers, display};
 
 #[derive(Clone, Copy, Default)]
 struct External {
     pages: AgentPages,
     /// `None`: the system's default browser.
     browser: Option<&'static WebBrowser>,
+    /// See [`window_on_wayland`].
+    on_wayland: bool,
 }
 
 impl Global for External {}
@@ -36,6 +39,8 @@ pub fn init(cx: &mut App) {
     cx.set_global(External {
         pages: AgentPages::from_setting(read(PAGES_KEY).as_ref()),
         browser: read(BROWSER_KEY).and_then(|value| web_browsers::choice(&value)),
+        // Tests choose it themselves, whatever session runs them.
+        on_wayland: !cfg!(test) && display::window() == DisplayServer::Wayland,
     });
 }
 
@@ -45,6 +50,20 @@ fn current(cx: &App) -> External {
 
 pub fn agent_pages(cx: &App) -> AgentPages {
     current(cx).pages
+}
+
+/// The app's window is on Wayland (Linux), which has no child windows: no
+/// page can show inside the app, so the ones the user looks at open outside.
+pub fn window_on_wayland(cx: &App) -> bool {
+    current(cx).on_wayland
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_window_on_wayland(cx: &mut App) {
+    cx.set_global(External {
+        on_wayland: true,
+        ..current(cx)
+    });
 }
 
 #[cfg(test)]

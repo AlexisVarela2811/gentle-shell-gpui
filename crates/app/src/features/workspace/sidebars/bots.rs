@@ -1184,7 +1184,7 @@ impl Workspace {
             machine.saved.name.clone()
         };
         let recent: Vec<String> = if here {
-            self.recent_folders()
+            workspaces::existing_folders(self.recent_folders.clone())
                 .into_iter()
                 .map(|folder| folder.to_string_lossy().into_owned())
                 .collect()
@@ -1252,7 +1252,7 @@ impl Workspace {
         let target = sheet.read(cx).target().to_owned();
         let view = if target == THIS_MACHINE {
             let dir = start.map_or_else(|| self.active_cwd(cx), PathBuf::from);
-            let recent = self.recent_folders();
+            let recent = self.recent_folders(cx);
             let backend = crate::features::backend::saved();
             cx.new(|cx| ExplorerView::new(dir, recent, backend, window, cx).picking())
         } else {
@@ -1310,6 +1310,41 @@ impl Workspace {
             },
         );
         self.bots.sheet = Some((sheet, subscription));
+        cx.notify();
+    }
+
+    /// An agent's Esc, ahead of the agent: a bot sheet drawn over the window
+    /// closes first, and its turn or question goes on (#1385). The keyboard
+    /// is the agent's already, so it stays there.
+    pub(in super::super) fn close_bot_sheet_before_abort(
+        &mut self,
+        _: &crate::features::session::Abort,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let settings =
+            (self.bots.sheet.as_ref()).is_some_and(|(sheet, _)| sheet.read(cx).is_drawn(window));
+        let new_bot = (self.bots.new_bot.as_ref())
+            .map(|(sheet, _)| sheet.clone())
+            .filter(|sheet| sheet.read(cx).is_drawn(window));
+        if !settings && new_bot.is_none() {
+            return;
+        }
+        let Some(session) = self.tab_session(cx, |session| {
+            let focus = session.read(cx).focus_handle(cx);
+            focus.contains_focused(window, cx)
+        }) else {
+            return;
+        };
+        cx.stop_propagation();
+        if !session.update(cx, |session, cx| session.escape_closes_over(cx)) {
+            return;
+        }
+        if let Some(sheet) = new_bot {
+            sheet.update(cx, |sheet, cx| sheet.closing(cx));
+        }
+        self.bots.sheet = None;
+        self.bots.new_bot = None;
         cx.notify();
     }
 
@@ -1406,13 +1441,14 @@ impl Workspace {
 #[cfg(all(test, unix))]
 mod tests {
     use super::super::super::{
-        Overlay, Space, TabLayout, Workspace, render::tests::drawn_workspace,
+        Overlay, PaneKind, SavedPane, Space, TabLayout, Workspace, leader,
+        render::tests::drawn_workspace,
     };
     use super::super::machines::launcher_tests::{next_record, redraw_until};
     use crate::features::remote::{self, AssignmentHistory, SavedMachine};
     use gentle_core::remote_machines::SshAddress;
     use gpui_kit::component::WindowExt as _;
-    use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext, px};
+    use gpui_kit::{Entity, Focusable as _, Modifiers, TestAppContext, VisualTestContext, px};
     use pi_rpc::remote::relay::{
         self as wire, Activity, AssignmentState, BotAssignment, BotDefinition, BotSpec, SessionInfo,
     };
@@ -2366,6 +2402,181 @@ mod tests {
         cx.simulate_mouse_move(at, None, Modifiers::none());
         click(cx, &format!("bot-settings-{target}-{bot}"));
         redraw_until(cx, |cx| drawn(cx, "bot-sheet"));
+    }
+
+    /// A bot of this machine and, shown, an agent tab in the middle of a
+    /// turn, with the app's own shortcuts. Its folder is gone, so no backend
+    /// starts.
+    fn bot_and_running_agent(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, VisualTestContext, Connection) {
+        let (workspace, mut cx) = window(cx, std::env::temp_dir(), 1280., 1.);
+        let relay = attach(
+            &mut cx,
+            &SavedMachine::this_machine(),
+            &json!({"botDefinitions": true}),
+        );
+        let gone = std::env::temp_dir().join(format!("gentle-bots-gone-{}", std::process::id()));
+        let saved = SavedPane {
+            kind: PaneKind::Agent,
+            cwd: gone,
+            path: None,
+            session: None,
+            title: None,
+            served: None,
+        };
+        cx.update(|window, cx| {
+            window.activate_window();
+            crate::app::bind_keys_from(gentle_core::keymap::Keymap::default(), cx);
+            let session = workspace.update(cx, |ws, cx| {
+                leader::watch_leader_keys(cx.weak_entity(), cx).detach();
+                let pane = ws.restore_pane_in_space(0, &saved, window, cx).unwrap();
+                ws.push_pane_tab(pane, window, cx);
+                ws.active_session().unwrap()
+            });
+            session.update(cx, |session, cx| {
+                let turn = pi_rpc::Incoming::Event(json!({"type": "agent_start"}));
+                session.handle_batch([turn], window, cx);
+            });
+        });
+        listed(&mut cx, &relay, LOCAL, &[bot(BOT, "Notes", "/srv")]);
+        (workspace, cx, relay)
+    }
+
+    const SHEETS: [&str; 2] = ["bot-sheet", "new-bot-sheet"];
+
+    /// Open the settings or the new-bot sheet with the pointer, then give the
+    /// composer the keyboard with its shortcut, which leaves the sheet open.
+    fn open_then_compose(cx: &mut VisualTestContext, sheet: &str) {
+        if sheet == "bot-sheet" {
+            open_sheet(cx, LOCAL, BOT);
+        } else {
+            click(cx, &format!("bots-new-{LOCAL}"));
+        }
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-l"
+        } else {
+            "ctrl-shift-l"
+        });
+        redraw_until(cx, |cx| drawn(cx, sheet));
+    }
+
+    /// Whether the shown agent has the keyboard and its turn goes on.
+    fn at_work(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, cx| {
+            let session = workspace.read(cx).active_session().unwrap();
+            let session = session.read(cx);
+            session.is_running() && session.focus_handle(cx).contains_focused(window, cx)
+        })
+    }
+
+    fn release_escape(cx: &mut VisualTestContext) {
+        cx.simulate_event(gpui_kit::KeyUpEvent {
+            keystroke: gpui_kit::Keystroke::parse("escape").unwrap(),
+        });
+    }
+
+    /// #1385: with the composer focused while a turn runs, Esc closes the bot
+    /// sheet over the window and settles the agent, as one that closes a
+    /// screen does (#1179): its repeats leave the turn alone, and the next
+    /// Esc is the agent's, as with no sheet.
+    #[gpui_kit::test]
+    fn esc_in_the_composer_closes_the_bot_sheet_before_it_reaches_the_turn(
+        cx: &mut TestAppContext,
+    ) {
+        for sheet in SHEETS {
+            let (workspace, mut cx, _relay) = bot_and_running_agent(cx);
+            open_then_compose(&mut cx, sheet);
+            assert!(at_work(&workspace, &mut cx), "{sheet}: the composer has it");
+
+            let quiet = |cx: &mut VisualTestContext, press: &str| {
+                redraw_until(cx, |cx| !drawn(cx, sheet));
+                assert!(!drawn(cx, "escape-stop-hint"), "{sheet}: {press}");
+                assert!(at_work(&workspace, cx), "{sheet}: {press}");
+            };
+            cx.simulate_keystrokes("escape");
+            quiet(&mut cx, "the first Esc only closes the sheet");
+            let marks = cx.update(|_, cx| {
+                let session = workspace.read(cx).active_session().unwrap();
+                session.read(cx).escape_marks()
+            });
+            assert_eq!(marks, (true, true), "{sheet}: the agent settles");
+            cx.simulate_keystrokes("escape");
+            quiet(&mut cx, "its repeats do nothing");
+            release_escape(&mut cx);
+
+            // Past the settle time, which runs on the real clock.
+            std::thread::sleep(std::time::Duration::from_millis(650));
+            cx.simulate_keystrokes("escape");
+            redraw_until(&mut cx, |cx| drawn(cx, "escape-stop-hint"));
+        }
+    }
+
+    /// The Esc that closes a screen over the bot sheet, held down, repeats
+    /// into the composer: the sheet and what is written in it stay until a
+    /// press of its own.
+    #[gpui_kit::test]
+    fn a_held_esc_from_a_screen_keeps_the_bot_sheet(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _relay) = bot_and_running_agent(cx);
+        click(&mut cx, &format!("bots-new-{LOCAL}"));
+        redraw_until(&mut cx, |cx| drawn(cx, "new-bot-sheet"));
+        cx.simulate_keystrokes("tab enter");
+        redraw_until(&mut cx, |cx| {
+            workspace.read_with(cx, |ws, _| ws.overlay.is_some())
+        });
+        cx.simulate_keystrokes("escape");
+        redraw_until(&mut cx, |cx| drawn(cx, "new-bot-sheet"));
+        assert!(at_work(&workspace, &mut cx));
+        cx.simulate_keystrokes("escape");
+        redraw_until(&mut cx, |_| true);
+        assert!(drawn(&mut cx, "new-bot-sheet"), "a repeat closes nothing");
+        release_escape(&mut cx);
+        cx.simulate_keystrokes("escape");
+        redraw_until(&mut cx, |cx| !drawn(cx, "new-bot-sheet"));
+        assert!(at_work(&workspace, &mut cx));
+    }
+
+    /// The Esc that closes a menu of the composer (`@`'s), held down, leaves
+    /// the sheet and its draft open; a press of its own closes it.
+    #[gpui_kit::test]
+    fn a_held_esc_from_a_composer_menu_keeps_the_bot_sheet(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _relay) = bot_and_running_agent(cx);
+        open_then_compose(&mut cx, "new-bot-sheet");
+        // Its folder is gone, so the composer takes no typing: a draft does.
+        cx.update(|window, cx| {
+            let session = workspace.read(cx).active_session().unwrap();
+            let composer = session.read(cx).composer();
+            composer.update(cx, |state, cx| {
+                state.set_value("@a", window, cx);
+                let end = gpui_kit::component::input::Position::new(0, 2);
+                state.set_cursor_position(end, window, cx);
+            });
+        });
+        for press in ["the menu's Esc", "its repeat", "another repeat"] {
+            cx.simulate_keystrokes("escape");
+            redraw_until(&mut cx, |_| true);
+            assert!(drawn(&mut cx, "new-bot-sheet"), "{press}");
+        }
+        release_escape(&mut cx);
+        cx.simulate_keystrokes("escape");
+        redraw_until(&mut cx, |cx| !drawn(cx, "new-bot-sheet"));
+        assert!(at_work(&workspace, &mut cx));
+    }
+
+    /// A sheet nobody sees (the tabs went horizontal) doesn't take the
+    /// agent's Esc.
+    #[gpui_kit::test]
+    fn a_bot_sheet_out_of_sight_leaves_esc_to_the_agent(cx: &mut TestAppContext) {
+        for sheet in SHEETS {
+            let (workspace, mut cx, _relay) = bot_and_running_agent(cx);
+            open_then_compose(&mut cx, sheet);
+            cx.update(|_, cx| {
+                workspace.update(cx, |ws, cx| ws.set_tab_layout(TabLayout::Horizontal, cx))
+            });
+            redraw_until(&mut cx, |cx| !drawn(cx, sheet));
+            cx.simulate_keystrokes("escape");
+            redraw_until(&mut cx, |cx| drawn(cx, "escape-stop-hint"));
+        }
     }
 
     fn asking(cx: &mut VisualTestContext) -> bool {

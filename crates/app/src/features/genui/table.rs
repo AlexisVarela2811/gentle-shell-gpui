@@ -447,7 +447,7 @@ impl PanelView {
                     .hover(|d| d.text_color(ui::fg()))
                     .when(arrow.is_some(), |d| d.text_color(ui::fg()))
                     .child(div().min_w_0().truncate().child(column.label.clone()))
-                    .children(arrow.map(|a| Icon::new(a).xsmall().text_color(ui::accent())))
+                    .children(arrow.map(|a| Icon::new(a).xsmall().text_color(ui::accent_icon())))
                     .on_click(cx.listener(move |this, _, _, cx| this.cycle_sort(&key, cx)))
                     .test_support()
             }))

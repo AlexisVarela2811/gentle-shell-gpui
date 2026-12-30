@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
-use gpui_kit::{Bounds, Entity, Pixels, TestAppContext, VisualTestContext, point, px, rems, size};
+use gpui_kit::{
+    Bounds, Entity, Pixels, Task, TestAppContext, VisualTestContext, point, px, rems, size,
+};
 
 use gentle_core::backend::Backend;
 
@@ -68,8 +70,9 @@ fn open_on(
     backend: Backend,
 ) -> (Entity<ExplorerView>, &mut VisualTestContext) {
     init(cx);
-    let (view, cx) =
-        cx.add_window_view(|window, cx| ExplorerView::new(dir, recent, backend, window, cx));
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        ExplorerView::new(dir, Task::ready(recent), backend, window, cx)
+    });
     cx.run_until_parked();
     (view, cx)
 }
@@ -160,7 +163,13 @@ fn nothing_opens_before_the_first_folder_is_read(cx: &mut TestAppContext) {
     let root = temp("first");
     init(cx);
     let window = cx.add_window(|window, cx| {
-        ExplorerView::new(root.0.clone(), Vec::new(), Backend::Local, window, cx)
+        ExplorerView::new(
+            root.0.clone(),
+            Task::ready(Vec::new()),
+            Backend::Local,
+            window,
+            cx,
+        )
     });
     let view = window.root(cx).unwrap();
     let opened = Rc::new(RefCell::new(Vec::new()));
@@ -386,6 +395,39 @@ fn recent_folders_top_the_folder_it_opened_on(cx: &mut TestAppContext) {
     assert_eq!(opens(&view, cx), [root.0.join("src")]);
 }
 
+/// Issue #1816: recent folders on a slow disk come after the folder is
+/// listed. They top it with the first one selected, as when they come with
+/// it, unless a row was picked meanwhile: ⌘↵ still opens that one.
+#[gpui_kit::test]
+fn recent_folders_that_come_late_keep_the_picked_row(cx: &mut TestAppContext) {
+    let root = temp("recent-late");
+    project(&root.0);
+    let recent = root.0.join("repo");
+    init(cx);
+    // The first entry, picked by going down and back up to it.
+    for picked in [false, true] {
+        let (answer, answered) = async_channel::bounded(1);
+        let checked = cx
+            .executor()
+            .spawn(async move { answered.recv().await.unwrap() });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ExplorerView::new(root.0.clone(), checked, Backend::Local, window, cx)
+        });
+        assert!(drawn("explorer-row-0", cx), "the folder doesn't wait");
+        assert!(!drawn("explorer-recent-0", cx));
+        let first = root.0.join(shown(&view, cx)[0].trim_end_matches('/'));
+        if picked {
+            cx.simulate_keystrokes("down up");
+        }
+        assert_eq!(opens(&view, cx), std::slice::from_ref(&first));
+
+        answer.try_send(vec![recent.clone()]).unwrap();
+        assert!(drawn("explorer-recent-0", cx));
+        let expected = if picked { &first } else { &recent };
+        assert_eq!(opens(&view, cx), std::slice::from_ref(expected));
+    }
+}
+
 /// With no recent folder the list is the folder's entries alone.
 #[gpui_kit::test]
 fn without_recent_folders_no_header_shows(cx: &mut TestAppContext) {
@@ -535,7 +577,14 @@ fn picking_never_chooses_a_folder_that_couldnt_be_listed(cx: &mut TestAppContext
     std::fs::create_dir_all(&empty).unwrap();
     init(cx);
     let (view, cx) = cx.add_window_view(|window, cx| {
-        ExplorerView::new(missing.clone(), Vec::new(), Backend::Local, window, cx).picking()
+        ExplorerView::new(
+            missing.clone(),
+            Task::ready(Vec::new()),
+            Backend::Local,
+            window,
+            cx,
+        )
+        .picking()
     });
     cx.run_until_parked();
     let picked = Rc::new(RefCell::new(Vec::new()));
@@ -581,7 +630,14 @@ fn picking_a_folder_from_its_parents_listing_needs_its_own(cx: &mut TestAppConte
     std::fs::create_dir_all(&empty).unwrap();
     init(cx);
     let (view, cx) = cx.add_window_view(|window, cx| {
-        ExplorerView::new(root.0.clone(), Vec::new(), Backend::Local, window, cx).picking()
+        ExplorerView::new(
+            root.0.clone(),
+            Task::ready(Vec::new()),
+            Backend::Local,
+            window,
+            cx,
+        )
+        .picking()
     });
     cx.run_until_parked();
     let picked = Rc::new(RefCell::new(Vec::new()));
@@ -728,7 +784,14 @@ fn a_pick_waiting_on_its_listing_ends_with_close_or_another_pick(cx: &mut TestAp
     std::fs::create_dir_all(root.0.join("child")).unwrap();
     init(cx);
     let (view, cx) = cx.add_window_view(|window, cx| {
-        ExplorerView::new(root.0.clone(), Vec::new(), Backend::Local, window, cx).picking()
+        ExplorerView::new(
+            root.0.clone(),
+            Task::ready(Vec::new()),
+            Backend::Local,
+            window,
+            cx,
+        )
+        .picking()
     });
     cx.run_until_parked();
     let picked = Rc::new(RefCell::new(Vec::new()));

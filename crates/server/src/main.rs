@@ -13,7 +13,8 @@
 //! machine, it also listens on the machine's Tailscale addresses, for its
 //! owner (`tailnet.rs`). Made host, it keeps the owner's machine list
 //! (`role.rs`), keeps those machines connected (`hub.rs`) and, with
-//! `--web`, serves the phone on loopback for `tailscale serve` (`web.rs`).
+//! `--web`, serves the phone on loopback for `tailscale serve`, or on
+//! one address for the owner's own reverse proxy (`web.rs`).
 //! From a
 //! terminal, `list` names its sessions and `rpc <id>` speaks Pi's RPC
 //! protocol for one of them (`rpc.rs`).
@@ -105,12 +106,28 @@ Options (run, start, install):
                               behind `tailscale serve` (secret path); only this
                               machine's owner in Tailscale gets in
   --web-local                 Also serve requests that don't come through
-                              tailscale serve (testing on this machine)
+                              tailscale serve (testing on this machine); does
+                              nothing once --web-identity-header is set
+  --web-bind=ADDRESS          Listen on this one address (not a wildcard)
+                              instead of loopback, for your own reverse proxy
+  --web-trusted-proxy=IP|CIDR Serve this proxy besides this machine (repeat);
+                              needed with a --web-bind other than loopback
+  --web-identity-header=NAME  The header your proxy names the signed-in user
+                              with, instead of Tailscale-User-Login; another
+                              header or owner changes the <secret> path
+  --web-owner=LOGIN           The login that header must carry
+  --web-host=NAME             The public host name your proxy serves it as
+                              (phone-url prints https://NAME/<secret>/)
 
 Without --tailnet, the server listens on the tailnet when Gentle Shell Desktop
 on this machine switched it on (Configuration > Remote access > Reachable from
 the tailnet); it keeps that choice across restarts. Phone access is kept the
-same way (Configuration > Remote access > Phone access).
+same way (Configuration > Remote access > Phone access), in
+<server state>/web.json: install saves the --web, --web-bind,
+--web-trusted-proxy, --web-identity-header, --web-owner and --web-host it is
+given there, not in the service's command line, so a later change in Gentle
+Shell Desktop survives a restart; start passes them to the server it starts,
+which saves them, and changes nothing when a server already runs.
 
 The server listens on its own machine only (a socket in its state folder, or
 on Windows a loopback port with a private token). Connect from Gentle Shell

@@ -348,6 +348,18 @@ impl Workspace {
                     view.update(cx, |view, cx| view.heard(&key, session, letter, cx));
                 }
             }
+            SessionEvent::UserWrote => {
+                if let Some((view, _)) = &self.command_center {
+                    let key = SessionKey::Pane(id);
+                    view.update(cx, |view, cx| view.user_wrote(&key, cx));
+                }
+            }
+            SessionEvent::RanSsh { to, sessions } => {
+                if let Some((view, _)) = &self.command_center {
+                    let key = SessionKey::Pane(id);
+                    view.update(cx, |view, cx| view.ran_ssh(&key, to, sessions, cx));
+                }
+            }
             SessionEvent::Settled { message, refused } => {
                 // A new session may not be listed there yet.
                 self.sync_command_center(cx);
@@ -924,25 +936,25 @@ impl Workspace {
             } else {
                 crate::cli::default_cwd()
             };
-            window.push_notification(
-                Notification::warning(format!(
-                    "{} {}. {} {} {} {}",
-                    language::text(cx, "workspace.restore.missing.prefix"),
-                    saved.cwd.display(),
-                    language::text(
-                        cx,
-                        match saved.kind {
-                            PaneKind::History => "workspace.restore.missing.git",
-                            PaneKind::Tower => "workspace.restore.missing.tower",
-                            _ => "workspace.restore.missing.terminal",
-                        }
-                    ),
-                    language::text(cx, "workspace.restore.missing.opened_in"),
-                    instead.display(),
-                    language::text(cx, "workspace.restore.missing.instead")
-                )),
-                cx,
-            );
+            let note = Notification::warning(format!(
+                "{} {}. {} {} {} {}",
+                language::text(cx, "workspace.restore.missing.prefix"),
+                saved.cwd.display(),
+                language::text(
+                    cx,
+                    match saved.kind {
+                        PaneKind::History => "workspace.restore.missing.git",
+                        PaneKind::Tower => "workspace.restore.missing.tower",
+                        _ => "workspace.restore.missing.terminal",
+                    }
+                ),
+                language::text(cx, "workspace.restore.missing.opened_in"),
+                instead.display(),
+                language::text(cx, "workspace.restore.missing.instead")
+            ));
+            // At launch the shown tab is restored while the window is being
+            // built, before it has the root that shows notifications.
+            window.defer(cx, move |window, cx| window.push_notification(note, cx));
             instead
         };
         let id = match saved.kind {

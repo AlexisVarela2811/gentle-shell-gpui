@@ -21,7 +21,8 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use pi_rpc::remote::relay::{NotifyChannel, NtfySetting};
+use pi_rpc::remote::proxy::WebProxy;
+use pi_rpc::remote::relay::{NotifyChannel, NtfySetting, WebStatus};
 
 use super::SettingsView;
 use super::layout::{control, field, section, section_described, setting, stacked, switch};
@@ -337,7 +338,53 @@ fn phone_target(cx: &App) -> Option<String> {
         return None;
     }
     let web = state.web().filter(|web| web.on && web.error.is_none())?;
-    Some(format!("http://127.0.0.1:{}/{}", web.port, web.prefix))
+    Some(remote::web_serve_target(web))
+}
+
+/// The serving status' key: behind the owner's own proxy while the server
+/// serves with an identity header, else the tailscale serve wording.
+fn web_serving_key(web: &WebStatus) -> &'static str {
+    if web.proxy.identity_header.is_some() {
+        "settings.remote.web.serving_proxy"
+    } else {
+        "settings.remote.web.serving"
+    }
+}
+
+/// The switch's hint key: the owner's own proxy while the server serves
+/// with an identity header, else the tailscale serve wording — and that
+/// one while the server has said nothing yet.
+fn web_switch_hint_key(web: Option<&WebStatus>) -> &'static str {
+    if web.is_some_and(|web| web.proxy.identity_header.is_some()) {
+        "settings.remote.web.switch_hint_proxy"
+    } else {
+        "settings.remote.web.switch_hint"
+    }
+}
+
+/// The status under the Phone access switch: why the last change didn't
+/// take — `web`'s error, on or off, so a save the server couldn't write is
+/// told even while Phone access is off; while the switch is on and the
+/// previous listener still serves (`prefix` is set only while one runs, so
+/// that is a save that failed while the old configuration keeps serving),
+/// the notice says what remains accessible instead of claiming Phone
+/// access is off — or, while it is on and has no error, that it serves.
+fn web_status(web: &WebStatus, cx: &App) -> Option<Div> {
+    match &web.error {
+        Some(error) if web.on && !web.prefix.is_empty() => Some(error_notice(
+            language::text(cx, "settings.remote.web.still_serving").replace("{}", error),
+        )),
+        Some(error) => Some(error_notice(
+            language::text(cx, "settings.remote.web.not_serving").replace("{}", error),
+        )),
+        None => web.on.then(|| {
+            status_line(
+                IconName::CircleCheck,
+                ui::success(),
+                language::text(cx, web_serving_key(web)),
+            )
+        }),
+    }
 }
 
 pub(super) struct RemoteUi {
@@ -368,7 +415,76 @@ pub(super) struct RemoteUi {
     ntfy_refused: Option<&'static str>,
     /// ntfy's URL as the server last said it: a new one fills `ntfy_url`.
     seen_ntfy_url: Option<String>,
+    /// Phone access's proxy fields, as typed, in [`ProxyField::ALL`]'s order.
+    proxy: [Entity<InputState>; ProxyField::ALL.len()],
+    /// Why the proxy settings typed were refused (the model's message).
+    proxy_refused: Option<String>,
+    /// The proxy settings as the server last said them: others fill
+    /// `proxy`.
+    seen_proxy: Option<WebProxy>,
     _inputs: Vec<Subscription>,
+}
+
+/// The fields of "Behind your own proxy", in the order shown.
+#[derive(Clone, Copy)]
+enum ProxyField {
+    Bind,
+    Trusted,
+    Header,
+    Owner,
+    Host,
+}
+
+impl ProxyField {
+    const ALL: [ProxyField; 5] = [
+        ProxyField::Bind,
+        ProxyField::Trusted,
+        ProxyField::Header,
+        ProxyField::Owner,
+        ProxyField::Host,
+    ];
+
+    /// The catalog keys of its label and of its placeholder.
+    fn keys(self) -> (&'static str, &'static str) {
+        match self {
+            ProxyField::Bind => (
+                "settings.remote.web.proxy.bind",
+                "settings.remote.web.proxy.bind_placeholder",
+            ),
+            ProxyField::Trusted => (
+                "settings.remote.web.proxy.trusted",
+                "settings.remote.web.proxy.trusted_placeholder",
+            ),
+            ProxyField::Header => (
+                "settings.remote.web.proxy.header",
+                "settings.remote.web.proxy.header_placeholder",
+            ),
+            ProxyField::Owner => (
+                "settings.remote.web.proxy.owner",
+                "settings.remote.web.proxy.owner_placeholder",
+            ),
+            ProxyField::Host => (
+                "settings.remote.web.proxy.host",
+                "settings.remote.web.proxy.host_placeholder",
+            ),
+        }
+    }
+
+    /// What `proxy` holds for this field, as it is typed.
+    fn text(self, proxy: &WebProxy) -> String {
+        match self {
+            ProxyField::Bind => proxy.bind.map(|bind| bind.to_string()).unwrap_or_default(),
+            ProxyField::Trusted => proxy
+                .trusted
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+            ProxyField::Header => proxy.identity_header.clone().unwrap_or_default(),
+            ProxyField::Owner => proxy.owner.clone().unwrap_or_default(),
+            ProxyField::Host => proxy.host.clone().unwrap_or_default(),
+        }
+    }
 }
 
 impl RemoteUi {
@@ -421,6 +537,26 @@ impl RemoteUi {
                     "settings.remote.notify.ntfy.token_placeholder",
                 ))
         });
+        let said = remote::get(cx).and_then(|state| Some(state.web()?.proxy.clone()));
+        let proxy = ProxyField::ALL.map(|field| {
+            let text = said
+                .as_ref()
+                .map(|proxy| field.text(proxy))
+                .unwrap_or_default();
+            cx.new(|cx| {
+                let mut state =
+                    InputState::new(window, cx).placeholder(language::text(cx, field.keys().1));
+                state.set_value(text, window, cx);
+                state
+            })
+        });
+        for input in &proxy {
+            subscriptions.push(cx.subscribe(input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.apply_web_proxy(cx);
+                }
+            }));
+        }
         for input in [&ntfy_url, &ntfy_token] {
             subscriptions.push(cx.subscribe_in(
                 input,
@@ -460,6 +596,7 @@ impl RemoteUi {
                     this.remote.phone_task = None;
                     cx.notify();
                 }
+                this.show_web_proxy(window, cx);
             }),
         );
         // How many phones subscribed changes on the phone: asked afresh.
@@ -480,6 +617,9 @@ impl RemoteUi {
             seen_ntfy_url: None,
             phone_checks: PhoneChecks::default(),
             phone_task: None,
+            proxy,
+            proxy_refused: None,
+            seen_proxy: said,
             _inputs: subscriptions,
         }
     }
@@ -546,6 +686,42 @@ impl SettingsView {
         self.remote.ntfy_url.update(cx, |state, cx| {
             state.set_value(said.unwrap_or_default(), window, cx)
         });
+    }
+
+    /// The server said other proxy settings for phone access: show them.
+    fn show_web_proxy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let said = remote::get(cx).and_then(|state| Some(state.web()?.proxy.clone()));
+        if said.is_none() || said == self.remote.seen_proxy {
+            return;
+        }
+        self.remote.seen_proxy = said.clone();
+        self.remote.proxy_refused = None;
+        let said = said.unwrap_or_default();
+        for (field, input) in ProxyField::ALL.iter().zip(&self.remote.proxy) {
+            input.update(cx, |state, cx| {
+                state.set_value(field.text(&said), window, cx)
+            });
+        }
+        cx.notify();
+    }
+
+    /// Send the proxy settings as typed. What the model refuses is shown
+    /// under the fields and sends nothing.
+    fn apply_web_proxy(&mut self, cx: &mut Context<Self>) {
+        let [bind, trusted, header, owner, host] = ProxyField::ALL.map(|field| {
+            self.remote.proxy[field as usize]
+                .read(cx)
+                .value()
+                .to_string()
+        });
+        match remote::web_proxy_from_text(&bind, &trusted, &header, &owner, &host) {
+            Ok(proxy) => {
+                self.remote.proxy_refused = None;
+                remote::set_web_proxy(proxy, cx);
+            }
+            Err(why) => self.remote.proxy_refused = Some(why),
+        }
+        cx.notify();
     }
 
     /// Send ntfy as typed: when `switch_on`, or while it is on and the
@@ -947,19 +1123,7 @@ impl SettingsView {
         }
         let web = state.web().cloned();
         let on = web.as_ref().map(|web| web.on);
-        let status = match &web {
-            Some(web) if web.on => Some(match &web.error {
-                Some(error) => error_notice(
-                    language::text(cx, "settings.remote.web.not_serving").replace("{}", error),
-                ),
-                None => status_line(
-                    IconName::CircleCheck,
-                    ui::success(),
-                    language::text(cx, "settings.remote.web.serving"),
-                ),
-            }),
-            _ => None,
-        };
+        let status = web.as_ref().and_then(|web| web_status(web, cx));
         let switch = cx.listener(|this, index: &usize, _, cx| {
             this.remote.phone_checks.invalidate_unless(None);
             this.remote.phone_task = None;
@@ -988,11 +1152,34 @@ impl SettingsView {
                     .pt_2()
                     .text_xs()
                     .text_color(ui::faint())
-                    .child(language::text(cx, "settings.remote.web.switch_hint")),
+                    .child(language::text(cx, web_switch_hint_key(web.as_ref()))),
             );
+        let rows = rows.when(web.is_some(), |rows| {
+            rows.child(self.remote_web_proxy_block(cx))
+        });
         let Some(target) = phone_target(cx) else {
             return Some(rows);
         };
+        if let Some(serving) = web.filter(|web| web.proxy.identity_header.is_some()) {
+            let forward = remote::web_forward_url(&serving);
+            let mut rows = rows.child(copyable(
+                "remote-web-forward",
+                language::text(cx, "settings.remote.web.proxy.forward"),
+                forward,
+                language::text(cx, "settings.remote.web.proxy.copy"),
+                cx,
+            ));
+            if let Some(public) = remote::web_public_url(&serving) {
+                rows = rows.child(copyable(
+                    "remote-web-public",
+                    language::text(cx, "settings.remote.web.proxy.public"),
+                    public,
+                    language::text(cx, "settings.remote.web.proxy.copy"),
+                    cx,
+                ));
+            }
+            return Some(rows);
+        }
         let command = format!("tailscale serve --bg {target}");
         let checking = self
             .remote
@@ -1060,6 +1247,43 @@ impl SettingsView {
                 ),
             )
             .child(phone_check_step(check, outcome, cx)),
+        )
+    }
+
+    /// "Behind your own proxy": the fields of phone access's proxy
+    /// settings, prefilled from what the server says, and Save.
+    fn remote_web_proxy_block(&self, cx: &mut Context<Self>) -> Div {
+        let fields = ProxyField::ALL
+            .iter()
+            .zip(&self.remote.proxy)
+            .map(|(which, input)| {
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(ui::muted())
+                            .child(language::text(cx, which.keys().0)),
+                    )
+                    .child(field(Input::new(input).appearance(false).small(), false))
+            });
+        let refused = self
+            .remote
+            .proxy_refused
+            .clone()
+            .map(|why| status_line(IconName::CircleAlert, ui::danger(), why));
+        stacked(
+            language::text(cx, "settings.remote.web.proxy.title"),
+            Some(language::text(cx, "settings.remote.web.proxy.hint").into()),
+            v_flex().gap_2().children(fields).children(refused).child(
+                h_flex().child(
+                    Button::new("remote-web-proxy-save")
+                        .primary()
+                        .small()
+                        .label(language::text(cx, "settings.remote.web.proxy.save"))
+                        .on_click(cx.listener(|this, _, _, cx| this.apply_web_proxy(cx))),
+                ),
+            ),
         )
     }
 
@@ -2008,6 +2232,55 @@ fn pairing_request(request: &pi_rpc::remote::PairingRequest, cx: &App) -> Div {
         )
 }
 
+/// A line of explanation, the text it is about in a well and the button
+/// that copies it.
+fn copyable(
+    id: &'static str,
+    explanation: impl Into<SharedString>,
+    text: String,
+    button: impl Into<SharedString>,
+    cx: &App,
+) -> Div {
+    let copied = language::text(cx, "session.view.copied");
+    let copy = text.clone();
+    v_flex()
+        .child(
+            div()
+                .pt_2()
+                .text_xs()
+                .text_color(ui::muted())
+                .child(explanation.into()),
+        )
+        .child(
+            h_flex()
+                .pt_2()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    div()
+                        .id(id)
+                        .p_2()
+                        .rounded_md()
+                        .bg(ui::well())
+                        .text_size(ui::code_rems(12.))
+                        .font_family(ui::mono())
+                        .text_color(ui::fg())
+                        .child(text),
+                )
+                .child(
+                    Button::new((id, 1usize))
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(IconName::Copy))
+                        .label(button.into())
+                        .on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                            window.push_notification(Notification::success(copied.clone()), cx);
+                        }),
+                ),
+        )
+}
+
 /// A Remote-only tinted notice; Settings' shared notes remain unchanged.
 fn remote_notice(icon: IconName, color: Hsla, text: impl Into<SharedString>) -> Div {
     let text = text.into();
@@ -2065,3 +2338,5 @@ fn status_line(icon: IconName, color: Hsla, text: String) -> Div {
 mod notice_alignment_tests;
 #[cfg(test)]
 mod phone_access_tests;
+#[cfg(test)]
+mod web_status_tests;

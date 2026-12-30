@@ -6,11 +6,15 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use gentle_core::activity::ThreadItem;
-use gentle_core::command_center::{AgentNumbers, Letter, ToDo, writes};
+use gentle_core::command_center::{
+    AgentNumbers, Letter, ToDo, rpc_sessions, ssh_destinations, writes,
+};
+use gentle_core::notices::{self, Mark, Notice};
 use gentle_core::questionnaire;
+use gentle_core::resources::{self, Kind, Resource};
 use gentle_core::text::first_line;
 use gentle_core::tools;
-use gentle_core::transcript::{Block, Dirty, Item};
+use gentle_core::transcript::{Block, Dirty, Item, ToolStatus, is_agent_wake};
 use gpui_kit::*;
 use pi_rpc::UiMethod;
 use pi_rpc::desktop_rpc::SessionQuestionContext;
@@ -23,6 +27,7 @@ use super::state::{BackendStatus, Preload};
 use super::submit::shell_command;
 pub(crate) use super::view::{checkbox_box, checkbox_option};
 use super::{SessionEvent, SessionView};
+use crate::features::browser::external;
 use crate::shared::language;
 
 /// The windows that show the Command center now.
@@ -460,7 +465,9 @@ impl SessionView {
         self.identity.session_id()
     }
 
-    /// Tell who wrote to whom with this `event` of the agent, if somebody did.
+    /// Tell who wrote to whom with this `event` of the agent, if somebody did,
+    /// what the user wrote to it, and where the `ssh` it runs goes and the ids of
+    /// the sessions it names: nothing else of its command.
     pub(super) fn tell_letters(&mut self, event: &Value, cx: &mut Context<Self>) {
         let part = |key: &str| event[key].as_str().unwrap_or_default();
         let (call, tool) = (part("toolCallId"), part("toolName"));
@@ -470,6 +477,14 @@ impl SessionView {
                 let launches = &mut self.activity.launches;
                 launches.started(call, tool, &event["args"], &now);
                 Vec::new()
+            }
+            "tool_execution_start" if matches!(tool, "bash" | "bash_background") => {
+                let command = event["args"]["command"].as_str().unwrap_or_default();
+                for to in ssh_destinations(command) {
+                    let sessions = rpc_sessions(command);
+                    cx.emit(SessionEvent::RanSsh { to, sessions });
+                }
+                return;
             }
             "tool_execution_end" if writes(tool) => {
                 let args = self.tool_args(call).cloned().unwrap_or_default();
@@ -484,6 +499,13 @@ impl SessionView {
                 let text = content_text(&message["content"]);
                 let letter = Letter::received(kind, &message["details"], &text);
                 letter.into_iter().collect()
+            }
+            "message_end" if event["message"]["role"] == "user" => {
+                let text = content_text(&event["message"]["content"]);
+                if !is_agent_wake(text.trim()) {
+                    cx.emit(SessionEvent::UserWrote);
+                }
+                return;
             }
             _ => return,
         };
@@ -768,9 +790,65 @@ impl SessionView {
         at.and_then(said).or_else(|| self.history.last_said())
     }
 
-    /// Bring [`Self::last_said`] up to date with what changed in the
-    /// conversation: `dirty` on screen, or in the live end while older pages
-    /// are.
+    /// The pages its conversation names and the files it wrote, as far as it is
+    /// loaded.
+    pub(crate) fn points(&self) -> Vec<Resource> {
+        let live = self.points.iter().map(|(_, resource)| resource);
+        let mut latest = resources::latest(self.history.points().iter().chain(live));
+        // One file may be written by two paths.
+        let mut files = HashSet::new();
+        latest.retain(|one| {
+            let file = (one.kind == Kind::File).then(|| self.paths.of_tool(&one.at));
+            file.flatten().is_none_or(|file| files.insert(file.path))
+        });
+        latest
+    }
+
+    /// The last notice it wrote to other sessions, as far as its conversation
+    /// is loaded.
+    pub(crate) fn notice(&self) -> Option<Notice> {
+        notices::latest(self.marks())
+    }
+
+    /// What its machine calls this session, once one of another machine wrote
+    /// to it.
+    pub(crate) fn activation(&self) -> Option<&str> {
+        let heard = self.marks().filter_map(|mark| match mark {
+            Mark::Heard(heard) => heard.activation.as_deref(),
+            _ => None,
+        });
+        heard.last()
+    }
+
+    fn marks(&self) -> impl Iterator<Item = &Mark> {
+        let live = self.marks.iter().map(|(_, mark)| mark);
+        self.history.marks().iter().chain(live)
+    }
+
+    /// Open `resource` where the links of its conversation do. A file or a
+    /// local page of another machine isn't here: its address is copied.
+    pub(crate) fn open_resource(&mut self, resource: &Resource, cx: &mut Context<Self>) {
+        let at = resource.at.clone();
+        match resource.kind {
+            Kind::File | Kind::Local if self.is_remote() => self.copy_text(at, cx),
+            Kind::File => {
+                if let Some(found) = self.paths.of_tool(&at) {
+                    cx.emit(SessionEvent::OpenFile {
+                        path: found.path,
+                        line: found.line,
+                    });
+                }
+            }
+            _ if self.is_remote() || external::agent_pages(cx).outside() => {
+                external::open(&at, cx);
+            }
+            _ => cx.emit(SessionEvent::OpenWeb(at)),
+        }
+    }
+
+    /// Bring [`Self::last_said`], [`Self::points`] and [`Self::notice`] up to
+    /// date with what changed in the conversation: `dirty` on screen, or in the
+    /// live end while older pages are.
     pub(super) fn sync_last_said(&mut self, dirty: Option<Dirty>) {
         let (transcript, dirty) = match self.history.detached() {
             Some(live) => {
@@ -785,6 +863,14 @@ impl SessionView {
         let find = |items: &[Item]| items.iter().rposition(|item| said(item).is_some());
         let from = dirty.from.min(transcript.items.len());
         let (before, changed) = transcript.items.split_at(from);
+        self.points.retain(|(ix, _)| *ix < from);
+        self.marks.retain(|(ix, _)| *ix < from);
+        for (ix, item) in changed.iter().enumerate() {
+            let points = points_to(item).into_iter();
+            self.points.extend(points.map(|to| (from + ix, to)));
+            let marks = notices::marks(item).into_iter();
+            self.marks.extend(marks.map(|mark| (from + ix, mark)));
+        }
         self.said_at = match (find(changed), self.said_at) {
             (Some(ix), _) => Some(from + ix),
             (None, Some(ix)) if ix < from => Some(ix),
@@ -881,6 +967,32 @@ fn step(item: &ThreadItem) -> Option<Step> {
 pub(crate) fn listed_failure(info: &SessionInfo, cx: &App) -> String {
     let stopped = || language::text(cx, "session.view.stopped");
     info.error.clone().unwrap_or_else(stopped)
+}
+
+/// The pages that `item` names, when somebody wrote it, or the file it wrote.
+/// What a command prints or a file holds isn't the session's.
+pub(super) fn points_to(item: &Item) -> Vec<Resource> {
+    match item {
+        Item::User { text, .. } | Item::Custom { text, .. } => resources::links(text),
+        Item::Assistant { blocks, .. } => {
+            let texts = blocks.iter().filter_map(|block| match block {
+                Block::Text(text) => Some(resources::links(text)),
+                _ => None,
+            });
+            texts.flatten().collect()
+        }
+        Item::Tool {
+            name,
+            args,
+            status: ToolStatus::Done,
+            ..
+        } if matches!(name.as_str(), "edit" | "write") => {
+            let path = args["path"].as_str().map(str::trim);
+            let path = path.filter(|path| !path.is_empty());
+            path.map(Resource::file).into_iter().collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// What an assistant message says: its last text that isn't blank.

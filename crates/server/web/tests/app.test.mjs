@@ -7082,6 +7082,83 @@ test('the wait for a switched conversation ends when it is drawn, not when it ar
   assert.equal(await sends('once it is drawn'), true);
 });
 
+test('a conversation being resumed says so: in the sheet while it switches, then under the one it left', async (t) => {
+  let finish;
+  const env = await slashOf(t, { desktop: (method) => (method === 'list_sessions'
+    ? listing(past('b'))
+    : new Promise((resolve) => { finish = resolve; })) });
+  const row = () => byTag(sheetBodyOf(env), 'BUTTON').find((b) => hasClass(b, 'opt'));
+  const spins = () => [classed(row(), 'spin').length > 0, row().getAttribute('aria-busy')];
+  const pick = async () => {
+    row().click();
+    await settle();
+  };
+  await env.submit('/resume');
+  assert.deepEqual(spins(), [false, null]);
+  await pick();
+  assert.deepEqual(spins(), [true, 'true'], 'while it switches');
+  assert.match(env.transcript(), /the first talk/);
+  finish({ ok: true, data: { cancelled: true } });
+  await settle();
+  assert.deepEqual(spins(), [false, null], 'cancelled');
+  assert.match(env.transcript(), /the first talk/, 'it stays open');
+
+  await pick();
+  finish({ ok: true, data: { id: 'b', changed: true } });
+  await settle();
+  await settle(); // and it is drawn
+  const tx = classed(env.root, 'tx')[0];
+  const waits = () => {
+    assert.match(textOf(tx), /^the first talk.*Loading the conversation…$/s);
+    assert.equal(classed(tx.childNodes.at(-1), 'spin').length, 1);
+  };
+  waits();
+  const shown = tx.childNodes.at(-1);
+  env.streams().at(-1).fire('record', { type: 'message_start', message: { role: 'user', content: 'left behind' } });
+  await settle();
+  waits();
+  assert.equal(tx.childNodes.at(-1), shown, 'it spins on');
+  await env.says('talk b');
+  assert.match(env.transcript(), /talk b/);
+  assert.doesNotMatch(env.transcript(), /Loading|the first talk/);
+});
+
+for (const [how, lose] of [
+  ['its machine stopped', (env) => env.streams().at(-1).fire('ended', { reason: 'the machine stopped' })],
+  ['its host no longer lists it', (env) => {
+    app.state.machines = [studio([])];
+    for (let i = 0; i < 9; i++) drop(env.streams().at(-1), 2);
+  }],
+]) {
+  test(`a resumed conversation that never comes stops loading: ${how}`, async (t) => {
+    const env = await slashOf(t, { desktop: switching });
+    await switched(env);
+    assert.match(env.transcript(), /Loading the conversation…/);
+    lose(env);
+    await settle();
+    assert.doesNotMatch(env.transcript(), /Loading/);
+    assert.match(env.transcript(), /the first talk/, 'what it last had');
+    assert.equal(classed(env.root, 'ended')[0].hidden, false);
+  });
+}
+
+test('a session that ends while it switches shows nothing loading once the switch is answered', async (t) => {
+  let finish;
+  const env = await slashOf(t, { desktop: (method) => (method === 'list_sessions'
+    ? listing(past('b'))
+    : new Promise((resolve) => { finish = resolve; })) });
+  await env.submit('/resume');
+  byTag(sheetBodyOf(env), 'BUTTON').find((b) => hasClass(b, 'opt')).click();
+  await settle();
+  env.streams().at(-1).fire('ended', { reason: 'the machine stopped' });
+  finish({ ok: true, data: { id: 'b', changed: true } });
+  await settle();
+  await settle(); // and it is drawn
+  assert.doesNotMatch(env.transcript(), /Loading/);
+  assert.match(env.transcript(), /the first talk/, 'what it last had');
+  assert.equal(classed(env.root, 'ended')[0].hidden, false);
+});
+
 // The page's streams, with time in the test's hands.
 function streamsOf(t) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -9281,7 +9358,7 @@ test('Command center: subagents hang under their session as agents of their own,
   assert.deepEqual(c.reads, ['w']);
   const listed = () => classed(c.panel(), 'subagent').map(textOf);
   assert.equal(listed().length, 5);
-  assert.deepEqual(listed().slice(3), ['DocsTask dfinished', 'ScoutTask sstopped']);
+  assert.deepEqual(listed().slice(0, 2), ['ScoutTask sstopped', 'DocsTask dfinished']);
   // Another change of theirs is read again, though none of the shown changed.
   c.details.w = { subagents: all.slice(0, 4) };
   c.feed(boxed([doing('w', 'working', { todo: plan, ...crew(three, { more: 1, rev: 2 }) })]));
@@ -9462,7 +9539,7 @@ test('Command center: the open panel’s subagents agree with the list when thei
   c.details.rest = { subagents: all };
   await c.tap(c.row('rest'));
   const states = () => classed(c.panel(), 'subagent').map((one) => textOf(classed(one, 'center-state')[0]));
-  assert.deepEqual(states(), ['finished', 'finished', 'finished', 'finished', 'working']);
+  assert.deepEqual(states(), ['working', 'finished', 'finished', 'finished', 'finished']);
   // It rests, and the read of that is on its way, then it fails.
   const fetched = globalThis.fetch;
   let fail;
@@ -9475,7 +9552,7 @@ test('Command center: the open panel’s subagents agree with the list when thei
   globalThis.fetch = fetched;
   c.feed(working);
   await settled();
-  assert.equal(states().at(-1), 'working');
+  assert.equal(states()[0], 'working');
 });
 
 test('Command center: a chosen subagent at work is read again every 30 s, until it ends or is dropped, and not by a hidden page', async (t) => {
@@ -9516,7 +9593,7 @@ test('Command center: a chosen subagent the list only counts keeps what was read
   const fetched = globalThis.fetch;
   const hang = () => { globalThis.fetch = (path, options) => (path.startsWith('api/session-details?') ? new Promise(() => {}) : fetched(path, options)); };
   c.details['count/d'] = { subagent: { ...all[3], needs: 'nothing', said: 'The guide is ready' } };
-  await pick(3);
+  await pick(1);
   assert.match(textOf(c.panel()), /The guide is ready/);
   hang();
   c.feed(listed('working', 2));
@@ -9525,7 +9602,7 @@ test('Command center: a chosen subagent the list only counts keeps what was read
   globalThis.fetch = fetched;
   await c.tap('Close');
   c.details['count/w4'] = { subagent: { ...all[4], needs: 'nothing', said: 'Half way' } };
-  await pick(4);
+  await pick(0);
   assert.match(textOf(c.panel()), /Half way/);
   hang();
   c.feed(listed('idle', 3));
