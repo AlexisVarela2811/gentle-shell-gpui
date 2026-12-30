@@ -198,6 +198,52 @@ fn a_refusal_from_before_a_restart_waits_for_the_new_one(cx: &mut TestAppContext
     assert_eq!(words(&settings, &mut cx), ["engram"]);
 }
 
+#[gpui::test]
+fn a_restart_right_after_the_first_answer_reads_again(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::settings::dictation::saves_tests::a_restart_right_after_the_first_answer_reads_again",
+    ) {
+        return;
+    }
+    let (settings, tab, mut cx) = dictation(cx);
+    settings.update(&mut cx, |this, cx| {
+        this.dictation.state.settings = None;
+        this.ask_dictation(cx);
+    });
+    // Both happen before the page hears of either.
+    tab.update(&mut cx, |tab, _| {
+        tab.answer_dictation_settings(&["engram"]);
+        tab.restart_desktop();
+    });
+    settings.update(&mut cx, |this, cx| this.dictation_changed(cx));
+    probed_again(&settings, &tab, &mut cx);
+    answer(&settings, &tab, &["elsewhere"], &mut cx);
+    assert_eq!(words(&settings, &mut cx), ["elsewhere"]);
+}
+
+#[gpui::test]
+fn a_restart_after_a_failed_first_read_reads_again(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::settings::dictation::saves_tests::a_restart_after_a_failed_first_read_reads_again",
+    ) {
+        return;
+    }
+    let (settings, tab, mut cx) = dictation(cx);
+    settings.update(&mut cx, |this, cx| {
+        this.dictation.state.settings = None;
+        this.ask_dictation(cx);
+    });
+    tab.update(&mut cx, |tab, _| tab.refuse_dictation_request());
+    settings.update(&mut cx, |this, cx| {
+        this.dictation_changed(cx);
+        assert!(this.dictation.state.error.is_some());
+    });
+    restart(&settings, &tab, &mut cx);
+    probed_again(&settings, &tab, &mut cx);
+    answer(&settings, &tab, &["elsewhere"], &mut cx);
+    assert_eq!(words(&settings, &mut cx), ["elsewhere"]);
+}
+
 const OPEN: Test = Test::Open {
     level: 4,
     heard: true,

@@ -267,6 +267,12 @@ impl DictationUi {
         }
     }
 
+    /// Whether the page asked Gentle Shell for anything: it has the settings,
+    /// why they could not be read, or an answer on its way.
+    fn has_asked(&self) -> bool {
+        self.state.settings.is_some() || self.state.error.is_some() || !self.pending.is_empty()
+    }
+
     /// Gentle Shell was replaced: its test went with it. Its settings go too,
     /// so nothing is added to an old list before the new one's are read.
     fn replaced(&mut self) {
@@ -341,7 +347,7 @@ impl SettingsView {
                 self.ask_dictation(cx);
                 cx.notify();
             }
-        } else if self.dictation.state.settings.is_some() && !self.dictation.awaiting {
+        } else if self.dictation.has_asked() && !self.dictation.awaiting {
             self.dictation.replaced();
             cx.notify();
         }
