@@ -306,3 +306,55 @@ fn a_docs_request_from_a_surface_notices_without_crashing_the_conversation(
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// The path the 0.1.37 crash reports decode to (#1418, #1439, #1663): the
+/// backend's answer to a surface's docs request lands inside the tab's own
+/// update, where the notice used to update the tab again.
+#[cfg(unix)]
+#[gpui::test]
+fn a_docs_request_answered_by_the_backend_notices_without_crashing_the_conversation(
+    cx: &mut TestAppContext,
+) {
+    use crate::features::genui::{DiagramEvent, Surface};
+    use serde_json::json;
+
+    // Not isolated like the test above: the fake backend's shell needs the
+    // system PATH. Settling it runs until nothing is left: no animation frames.
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (dir, tab, cx) = conversation(cx, "genui-docs-answered", false);
+    let backend = super::Backend::start(&tab, cx);
+    let spec = json!({"nodes": [{"id": "api", "label": "API"}], "edges": []});
+    let view = tab.update(cx, |tab, cx| {
+        tab.transcript.load_messages(&[json!({
+            "role": "custom", "customType": gentle_core::genui::EVENT_MESSAGE,
+            "content": [{"type": "text", "text": "Flow"}],
+            "details": {"inserted": true, "id": "flow", "version": 1, "kind": "diagram",
+                "spec": spec}
+        })]);
+        tab.sync_view(cx);
+        tab.genui.set_expanded(Some("flow".into()), cx);
+        cx.notify();
+        let Some(Surface::Diagram(view)) = tab.genui.expanded() else {
+            panic!("expected a diagram")
+        };
+        view
+    });
+    let command = gentle_core::genui::export::docs_command("flow", "diagram", "Flow", &spec)
+        .expect("a diagram has a docs command");
+    let before = super::warnings(cx);
+    view.update(cx, |_, cx| cx.emit(DiagramEvent::Request(command)));
+    // The fake backend answers the prompt without `handled`: a warning.
+    backend.settle(&tab, cx, |read| {
+        read.iter().any(|command| command == "prompt")
+    });
+    assert_eq!(
+        super::warnings(cx),
+        before + 1,
+        "the tab stays alive and notices the answer"
+    );
+    backend.stop(&tab, cx);
+    std::fs::remove_dir_all(dir).unwrap();
+}
