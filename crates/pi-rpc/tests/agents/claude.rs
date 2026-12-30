@@ -1573,6 +1573,74 @@ fn a_saved_session_goes_on_where_it_was() {
     assert_eq!(messages["messages"].as_array().unwrap().len(), 4);
 }
 
+/// As with a full disk: what was said meanwhile is lost, and nothing else.
+#[test]
+fn what_could_not_be_saved_hides_nothing_of_the_rest() {
+    let folder = with_claude();
+    let steps = ["One", "Two", "Three", "Four"].map(answers);
+    folder.script(1, &steps.concat());
+    let mut pi = folder.start();
+    let file = pi.file();
+    let mut say = |text: &str| {
+        pi.prompt(text);
+        pi.settled();
+        pi.get(json!({"type": "get_state"}));
+    };
+    say("first");
+    // A folder in its place takes no writing on any system.
+    let aside = file.with_extension("aside");
+    std::fs::rename(&file, &aside).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    say("second");
+    std::fs::remove_dir(&file).unwrap();
+    // What a write cut short leaves.
+    let mut whole = std::fs::read(&aside).unwrap();
+    whole.extend(br#"{"type":"message","id":"ha"#);
+    std::fs::write(&file, whole).unwrap();
+    say("third");
+    say("fourth");
+    let warned = pi.all("extension_ui_request").into_iter();
+    let warned = warned.filter(|it| it["notifyType"] == "warning");
+    assert!(warned.count() > 0, "it says so");
+    pi.finish();
+
+    let mut pi = folder.start_with(&["--session", file.to_str().unwrap()]);
+    let messages = pi.get(json!({"type": "get_messages"}));
+    let messages = messages["messages"].as_array().unwrap().iter();
+    let said: Vec<_> = messages
+        .map(|message| match &message["content"] {
+            Value::String(text) => text.clone(),
+            blocks => blocks[0]["text"].as_str().unwrap().to_string(),
+        })
+        .collect();
+    assert_eq!(said, ["first", "One", "third", "Three", "fourth", "Four"]);
+}
+
+/// What lists the sessions only reads the first line.
+#[test]
+fn a_new_file_cut_short_is_written_again_whole() {
+    let folder = with_claude();
+    let mut steps = answers("One");
+    steps.insert(1, json!({"file": "go"}));
+    folder.script(1, &steps);
+    let mut pi = folder.start();
+    let file = pi.file();
+    std::fs::create_dir_all(&file).unwrap();
+    // Cut short as its first message is saved.
+    pi.prompt("first");
+    pi.until(json!({"method": "notify", "notifyType": "warning"}));
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, r#"{"type":"session","ver"#).unwrap();
+    std::fs::write(folder.dir.join("go"), "").unwrap();
+    pi.settled();
+    pi.finish();
+    let entries = entries(&file);
+    assert_eq!(entries[0]["type"], "session");
+    let said = entries.iter().filter(|it| it["type"] == "message");
+    let said: Vec<_> = said.map(|it| &it["message"]["role"]).collect();
+    assert_eq!(said, ["user", "assistant"]);
+}
+
 #[test]
 fn a_saved_session_keeps_the_permission_mode_the_user_chose() {
     let folder = with_claude();

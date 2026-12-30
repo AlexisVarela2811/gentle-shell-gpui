@@ -79,6 +79,8 @@ pub(super) struct Log {
     /// What waits for the first message: until then there is no file, so an
     /// untouched session leaves nothing behind.
     unwritten: Option<Vec<Value>>,
+    /// The last write failed: the file can end in a part of it.
+    cut: bool,
 }
 
 impl Log {
@@ -105,6 +107,7 @@ impl Log {
             leaf: None,
             ids: HashSet::new(),
             unwritten: Some(Vec::new()),
+            cut: false,
         }
     }
 
@@ -281,7 +284,8 @@ impl Log {
         }
     }
 
-    /// Adds an entry of the type `kind` with the fields of `fields`.
+    /// Adds an entry of the type `kind` with the fields of `fields`. When it
+    /// can't be saved, the next one goes after the last that was.
     pub fn append(&mut self, kind: &str, fields: Value) -> Result<()> {
         let id = loop {
             let id = uuid()[..8].to_string();
@@ -294,9 +298,14 @@ impl Log {
         for (key, value) in fields.as_object().into_iter().flatten() {
             entry[key] = value.clone();
         }
+        let last = self.leaf.clone();
         self.read(&entry);
         let Some(waiting) = &mut self.unwritten else {
-            return self.write(&format!("{entry}\n"));
+            let written = self.write(&format!("{entry}\n"));
+            if written.is_err() {
+                self.leaf = last;
+            }
+            return written;
         };
         waiting.push(entry);
         if kind != "message" {
@@ -381,11 +390,22 @@ impl Log {
         self.append("custom", json!({"customType": kind, "data": data}))
     }
 
-    fn write(&self, text: &str) -> Result<()> {
+    fn write(&mut self, text: &str) -> Result<()> {
         let mut folder = DirBuilder::new();
         let mut file = OpenOptions::new();
         folder.recursive(true);
-        file.append(true).create(true);
+        file.create(true);
+        let mut start = "";
+        if self.cut && self.unwritten.is_some() {
+            // All there is in it is ours, and goes again.
+            file.write(true).truncate(true);
+        } else {
+            file.append(true);
+            let ends = |file: Vec<u8>| file.last().is_none_or(|last| *last == b'\n');
+            if self.cut && !std::fs::read(&self.path).is_ok_and(ends) {
+                start = "\n";
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
@@ -393,9 +413,12 @@ impl Log {
             file.mode(0o600);
         }
         let parent = self.path.parent().ok_or_else(|| anyhow!("no folder"));
-        parent
+        let text = format!("{start}{text}");
+        let written = parent
             .and_then(|parent| Ok(folder.create(parent)?))
-            .and_then(|()| Ok(file.open(&self.path)?.write_all(text.as_bytes())?))
+            .and_then(|()| Ok(file.open(&self.path)?.write_all(text.as_bytes())?));
+        self.cut = written.is_err();
+        written
             .with_context(|| format!("Couldn't save the conversation in {}", self.path.display()))
     }
 
