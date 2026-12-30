@@ -33,6 +33,15 @@ mod identity;
 pub mod input_style;
 mod lifecycle;
 
+/// A conversation a tab's running backend had open at some moment: that
+/// backend, not kept alive, and the conversation and file it showed.
+pub(crate) struct RunningConversation {
+    pub(crate) file: PathBuf,
+    backend: state::WeakLink,
+    /// [`identity::Identity::shown`] then.
+    conversation: u64,
+}
+
 // A UI test can keep a real session view without launching an RPC process.
 #[cfg(test)]
 pub(crate) struct InertTestBackend(pub std::rc::Rc<std::cell::Cell<usize>>);
@@ -1235,6 +1244,33 @@ impl SessionView {
             return None;
         }
         self.session_file.as_ref()
+    }
+
+    /// The conversation its running backend has open now, to ask later
+    /// whether it still does ([`Self::still_runs`]). `None` as in
+    /// [`Self::live_session_file`].
+    pub(crate) fn running_conversation(&self) -> Option<RunningConversation> {
+        Some(RunningConversation {
+            file: self.live_session_file()?.clone(),
+            backend: self.link()?.downgrade(),
+            conversation: self.identity.shown(),
+        })
+    }
+
+    /// Whether the same backend still has `running` open, with no switch to
+    /// another conversation asked of it since.
+    pub(crate) fn still_runs(&self, running: &RunningConversation) -> bool {
+        self.live_session_file() == Some(&running.file)
+            && self.link().is_some_and(|link| running.backend.is(&link))
+            && self.conversation() == running.conversation
+    }
+
+    /// The backend says it shows session `id`, kept in `file`, as its
+    /// `get_state` answer does: for tests of what a window does meanwhile.
+    #[cfg(all(test, unix))]
+    pub(crate) fn shows_for_test(&mut self, id: &str, file: PathBuf) {
+        self.identity.identified(id);
+        self.session_file = Some(file);
     }
 
     /// See the field: which conversation the tab shows, so the window can

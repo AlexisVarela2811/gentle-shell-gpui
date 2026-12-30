@@ -4516,6 +4516,8 @@
   "sessions.rename.failed": "Couldn't rename the session",
   "sessions.rename.not_a_session": "its file isn't a Gentle Shell session.",
   "sessions.rename.busy": "its Gentle Shell kept writing to it. Try again.",
+  "sessions.rename.tab_changed": "the tab that has it open closed or changed meanwhile. Open Sessions again and retry.",
+  "sessions.rename.no_answer": "its agent stopped before confirming the new name.",
   "sessions.delete.tooltip": "Move to Trash",
   "sessions.delete.title_prefix": "Delete session",
   "sessions.delete.why": "It moves to the Trash, where you can still restore it. Gentle Shell stops listing it, here and in the terminal's /resume.",

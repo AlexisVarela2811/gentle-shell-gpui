@@ -1161,7 +1161,7 @@ impl Workspace {
                             .or_else(|| agent.launching_session().cloned())
                     };
                     file.map(|file| {
-                        let session = Some(session.clone());
+                        let session = Some(session.downgrade());
                         (SessionKey::Pane(*id), OpenTab { file, session })
                     })
                 }
