@@ -298,12 +298,12 @@ impl Log {
         for (key, value) in fields.as_object().into_iter().flatten() {
             entry[key] = value.clone();
         }
-        let last = self.leaf.clone();
+        let last = (self.leaf.clone(), self.read.clone());
         self.read(&entry);
         let Some(waiting) = &mut self.unwritten else {
             let written = self.write(&format!("{entry}\n"));
             if written.is_err() {
-                self.leaf = last;
+                (self.leaf, self.read) = last;
             }
             return written;
         };
@@ -396,13 +396,14 @@ impl Log {
         folder.recursive(true);
         file.create(true);
         let mut start = "";
-        if self.cut && self.unwritten.is_some() {
-            // All there is in it is ours, and goes again.
+        let saved = self.cut.then(|| std::fs::read(&self.path).ok()).flatten();
+        let saved = saved.unwrap_or_default();
+        if self.unwritten.is_some() && !saved.is_empty() && text.as_bytes().starts_with(&saved) {
+            // The part that was saved of this same text, which goes again.
             file.write(true).truncate(true);
         } else {
             file.append(true);
-            let ends = |file: Vec<u8>| file.last().is_none_or(|last| *last == b'\n');
-            if self.cut && !std::fs::read(&self.path).is_ok_and(ends) {
+            if saved.last().is_some_and(|last| *last != b'\n') {
                 start = "\n";
             }
         }
@@ -496,4 +497,64 @@ fn active(mut entries: Vec<Value>) -> Vec<Value> {
     }
     path.reverse();
     path
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    fn said(role: &str, text: &str) -> Value {
+        json!({"message": {"role": role, "content": text,
+            "provider": claude::SPEC.provider, "timestamp": 1}})
+    }
+
+    fn new(name: &str) -> (PathBuf, Log) {
+        let folder = std::env::temp_dir().join(format!("{name}-{}", uuid()));
+        let log = Log::create(&folder, &claude::SPEC, Path::new("/w"));
+        (folder, log)
+    }
+
+    #[test]
+    fn a_first_write_that_opened_nothing_erases_nothing() {
+        let (folder, mut ours) = new("log-first");
+        let parent = ours.path.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&parent).unwrap();
+        let allow = |mode| {
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o500);
+        assert!(ours.append("message", said("user", "A1")).is_err());
+        allow(0o700);
+        // Another process saves there meanwhile.
+        let mut other = Log::open(&ours.path, &claude::SPEC, Path::new("/w")).unwrap();
+        other.append("message", said("user", "B1")).unwrap();
+        ours.append("message", said("user", "A2")).unwrap();
+        let saved = std::fs::read_to_string(&ours.path).unwrap();
+        assert!(["A1", "A2", "B1"].iter().all(|it| saved.contains(it)));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// What the agent already has isn't told again.
+    #[test]
+    fn an_answer_not_saved_is_not_the_last_one_read() {
+        let (folder, mut log) = new("log-read");
+        log.append("message", said("user", "FIRST")).unwrap();
+        log.native = Some("n1".into());
+        log.catch_up().unwrap();
+        log.append("message", said("assistant", "one")).unwrap();
+        let aside = log.path.with_extension("aside");
+        std::fs::rename(&log.path, &aside).unwrap();
+        std::fs::create_dir(&log.path).unwrap();
+        assert!(log.append("message", said("assistant", "lost")).is_err());
+        std::fs::remove_dir(&log.path).unwrap();
+        std::fs::rename(&aside, &log.path).unwrap();
+        let ran = json!({"message": {"role": "bashExecution", "command": "ls",
+            "output": "x", "timestamp": 1}});
+        log.append("message", ran).unwrap();
+        let told = log.handover(Path::new("/w")).unwrap().unwrap();
+        assert!(!told.contains("FIRST"), "{told}");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 }
