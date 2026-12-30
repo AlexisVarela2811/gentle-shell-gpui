@@ -143,6 +143,7 @@ pub fn run(
     app.run(move |cx| {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
+        crate::features::setup::choose_first_theme();
         themes::init(cx);
         crate::features::browser::init(cx);
         #[cfg(target_os = "macos")]
