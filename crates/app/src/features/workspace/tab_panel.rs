@@ -12,8 +12,10 @@ fn platform_select_modifier(event: &ClickEvent, cx: &App) -> bool {
 
 impl Workspace {
     /// The main navigator stays on the left; this button only switches
-    /// between the expanded panel and the narrow icon rail. Tabs stay visible.
+    /// between the expanded panel and the narrow icon rail. Tabs stay visible,
+    /// and hidden ones come back.
     pub(super) fn toggle_sidebar_compact(&mut self, cx: &mut Context<Self>) {
+        self.need_tabs_sidebar(cx);
         self.set_sidebar_compact(!self.sidebar_compact, cx);
     }
 

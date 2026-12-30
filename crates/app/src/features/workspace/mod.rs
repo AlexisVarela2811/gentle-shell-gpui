@@ -72,6 +72,7 @@ mod render;
 mod responsive;
 mod right_sidebar;
 mod shell_watch;
+mod side_panels;
 mod sidebar_motion;
 pub mod sidebars;
 mod spaces;

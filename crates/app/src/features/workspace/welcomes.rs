@@ -34,9 +34,15 @@ impl Workspace {
         }
     }
 
-    /// Keep what it says now, before the window is drawn by it.
+    /// Keep what it says now, before the window is drawn by it. The sidebar
+    /// slides when that takes it away or brings it.
     pub(super) fn sync_welcomes(&mut self, cx: &mut Context<Self>) {
+        let was_open = self.navigation_visible();
         self.welcomed = self.welcomes(cx);
+        if was_open != self.navigation_visible() {
+            self.tabs_sidebar_motion
+                .retarget(was_open, cx.reduce_motion());
+        }
     }
 }
 

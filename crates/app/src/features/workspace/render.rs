@@ -181,8 +181,8 @@ impl Workspace {
         }
         let scale = f32::from(window.rem_size()) / 16.;
         let x = event.event.position.x;
-        let left_rail = self.layout_profiles.current().has(ToolPlacement::Left);
-        let right_rail = self.layout_profiles.current().has(ToolPlacement::Right);
+        let left_rail = self.rail_shown(ToolPlacement::Left);
+        let right_rail = self.rail_shown(ToolPlacement::Right);
         let (distance, open, revision) = match drag.side {
             Side::Tabs if self.sidebar_compact => return,
             Side::Tabs => (
@@ -299,8 +299,8 @@ impl Render for Workspace {
         let profile = self.layout_profiles.current();
         let vertical_tabs = profile.vertical_tabs();
         let horizontal_tabs = profile.horizontal_tabs();
-        let left_rail = profile.has(ToolPlacement::Left);
-        let right_rail = profile.has(ToolPlacement::Right);
+        let left_rail = self.rail_shown(ToolPlacement::Left);
+        let right_rail = self.rail_shown(ToolPlacement::Right);
         let title_utilities = profile.title_utilities;
         let original_controls = profile.original_controls;
         let profile_has_title = profile.has(ToolPlacement::Title);
@@ -724,6 +724,9 @@ impl Render for Workspace {
                                             cx,
                                         ))
                                     })
+                                    .when(vertical_tabs, |row| {
+                                        row.child(self.tabs_sidebar_button(cx))
+                                    })
                                     .child(self.render_workspace_chip(cx))
                                     // New tabs sit at the sidebar's foot (Agent,
                                     // Terminal) and on each rail workspace's +.
@@ -890,21 +893,7 @@ impl Render for Workspace {
                                                 )
                                             })),
                                     )
-                                    .child(
-                                        ActionButton::new("open-palette")
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(Icon::new(IconName::Command))
-                                            .action_tooltip(
-                                                language::text(cx, "workspace.palette.commands"),
-                                                &OpenPalette,
-                                                None,
-                                                cx,
-                                            )
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.on_open_palette(&OpenPalette, window, cx)
-                                            })),
-                                    )
+                                    .child(self.palette_button(cx))
                                     // The screens behind one menu; it's lit while
                                     // one of them is open.
                                     .when(original_controls, |d| {
