@@ -230,11 +230,12 @@ pub fn run(
                 // It holds still while that tab's agent works.
                 let shown = workspace.clone();
                 let working = workspace.clone();
-                cx.new(|_| {
+                cx.new(|cx| {
                     crate::shared::backdrop::Shell::new(
                         workspace,
                         move |cx| shown.read(cx).scene_app(cx),
                         move |cx| working.read(cx).scene_working(cx),
+                        cx,
                     )
                 })
             }

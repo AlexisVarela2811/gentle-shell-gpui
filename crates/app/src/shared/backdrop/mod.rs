@@ -31,6 +31,7 @@ use gpui_kit::*;
 use crate::platform::power::{self, Power};
 use crate::platform::underlay::Underlay;
 use crate::platform::video::{PlayOptions, VideoError, VideoFrame, VideoPlayer};
+use crate::shared::rose::Rose;
 use crate::shared::themes::Themes;
 use crate::shared::ui;
 pub use model::{Backdrop, SHARE_EXTENSION};
@@ -762,6 +763,8 @@ const DRIFT_STEP: f32 = 1. / 30.;
 /// the picture or video drifts against the pointer, eased; the shell
 /// redraws only while it drifts.
 pub struct Shell {
+    /// Between the theme's background and the content.
+    rose: Entity<Rose>,
     content: AnyView,
     app: Box<dyn Fn(&App) -> AppState>,
     working: Box<dyn Fn(&App) -> bool>,
@@ -790,8 +793,10 @@ impl Shell {
         content: impl Into<AnyView>,
         app: impl Fn(&App) -> AppState + 'static,
         working: impl Fn(&App) -> bool + 'static,
+        cx: &mut Context<Self>,
     ) -> Self {
         Self {
+            rose: cx.new(Rose::new),
             content: content.into(),
             app: Box::new(app),
             working: Box::new(working),
@@ -806,6 +811,11 @@ impl Shell {
             drift: (0., 0.),
             drift_at: Instant::now(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn rose(&self) -> &Entity<Rose> {
+        &self.rose
     }
 
     fn touched(&mut self, cx: &mut Context<Self>) {
@@ -900,6 +910,11 @@ impl Render for Shell {
             }))
             .on_scroll(cx.listener(|this, _: &ScrollEvent, _, cx| this.touched(cx)))
             .children(layer.map(|l| l.element))
+            // Cached: a scene's frames don't paint a still rose again.
+            .child(
+                AnyView::from(self.rose.clone())
+                    .cached(StyleRefinement::default().absolute().inset_0()),
+            )
             .child(content(&self.content))
     }
 }
