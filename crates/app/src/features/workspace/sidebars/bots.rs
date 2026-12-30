@@ -1073,6 +1073,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.settle_bot_sheets(window, cx);
         self.settle_bot_deletions(window, cx);
         if self.bots.launches.is_empty()
             && self.bots.composer.as_ref().is_none_or(|c| c.sent.is_none())
@@ -1200,22 +1201,19 @@ impl Workspace {
                 NewBotEvent::Browse(start) => {
                     this.pick_bot_folder(sheet.clone(), start.clone(), window, cx)
                 }
-                NewBotEvent::Created(id) => {
-                    let target = sheet.read(cx).target().to_owned();
-                    this.bots.new_bot = None;
-                    let key = (target, id.clone());
-                    this.bots.expanded.insert(key.clone());
-                    this.bots
-                        .focus_handle(&Row::Bot(key).focus_key(), cx)
-                        .focus(window, cx);
-                    cx.notify();
-                }
+                // `settle_bot_sheets` closes it.
+                NewBotEvent::Created => cx.notify(),
+                // A press on a dialog over it isn't meant for the sheet.
+                NewBotEvent::Close if window.has_active_dialog(cx) => {}
                 NewBotEvent::Close => {
+                    let held = sheet.read(cx).holds_keyboard(window, cx);
                     let target = sheet.read(cx).target().to_owned();
                     this.bots.new_bot = None;
-                    this.bots
-                        .focus_handle(&Row::Header(target).focus_key(), cx)
-                        .focus(window, cx);
+                    if held {
+                        this.bots
+                            .focus_handle(&Row::Header(target).focus_key(), cx)
+                            .focus(window, cx);
+                    }
                     cx.notify();
                 }
             },
@@ -1295,15 +1293,19 @@ impl Workspace {
         let place = Self::machine_place(machine, cx);
         let sheet = cx.new(|cx| BotSheet::new(key.0.clone(), key.1.clone(), place, cx));
         sheet.read(cx).first_focus().focus(window, cx);
-        let row = Row::Bot(key.clone()).focus_key();
         let bot = key.clone();
         let subscription = cx.subscribe_in(
             &sheet,
             window,
-            move |this, _, event: &BotSheetEvent, window, cx| match event {
+            move |this, sheet, event: &BotSheetEvent, window, cx| match event {
+                // A press on a dialog over it isn't meant for the sheet.
+                BotSheetEvent::Close if window.has_active_dialog(cx) => {}
                 BotSheetEvent::Close => {
+                    let held = sheet.read(cx).holds_keyboard(window, cx);
                     this.bots.sheet = None;
-                    this.bots.focus_handle(&row, cx).focus(window, cx);
+                    if held {
+                        this.focus_bot(&bot, window, cx);
+                    }
                     cx.notify();
                 }
                 BotSheetEvent::Delete => this.confirm_delete_bot(&bot, window, cx),
@@ -1389,21 +1391,65 @@ impl Workspace {
         });
     }
 
-    /// What deleting a bot leaves behind in the sidebar: its sheet and its
-    /// field go once its server no longer lists it, and a refusal is shown.
-    fn settle_bot_deletions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let gone = |target: &str, bot: &str, cx: &App| {
-            bots::machine(target, cx)
-                .and_then(|m| m.bots.listed.as_ref())
-                .is_some_and(|bots| bots.iter().all(|listed| listed.id != bot))
-        };
-        if (self.bots.sheet.as_ref()).is_some_and(|(sheet, _)| {
-            let (target, bot) = sheet.read(cx).key();
-            gone(target, bot, cx)
-        }) {
+    /// Whether the server of machine `target` no longer lists `bot`.
+    fn bot_gone(target: &str, bot: &str, cx: &App) -> bool {
+        bots::machine(target, cx)
+            .and_then(|m| m.bots.listed.as_ref())
+            .is_some_and(|bots| bots.iter().all(|listed| listed.id != bot))
+    }
+
+    /// The keyboard goes to bot `key`'s row, or to the active pane when the
+    /// bot is gone.
+    fn focus_bot(&self, key: &BotKey, window: &mut Window, cx: &mut Context<Self>) {
+        if Self::bot_gone(&key.0, &key.1, cx) {
+            self.focus_active(window, cx);
+        } else {
+            self.bots
+                .focus_handle(&Row::Bot(key.clone()).focus_key(), cx)
+                .focus(window, cx);
+        }
+    }
+
+    /// The sheets with nothing left to do close: the one that made its bot,
+    /// and the settings of a bot that is gone. A dialog over them first gives
+    /// the keyboard back, a moment after it closes: until then nothing has it.
+    fn settle_bot_sheets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let made = self.bots.new_bot.as_ref().and_then(|(sheet, _)| {
+            let sheet = sheet.read(cx);
+            let key = (sheet.target().to_owned(), sheet.created()?.to_owned());
+            Some((key, sheet.holds_keyboard(window, cx)))
+        });
+        let gone = self.bots.sheet.as_ref().and_then(|(sheet, _)| {
+            let sheet = sheet.read(cx);
+            let (target, bot) = sheet.key();
+            Self::bot_gone(target, bot, cx).then(|| {
+                let key = (target.to_owned(), bot.to_owned());
+                (key, sheet.holds_keyboard(window, cx))
+            })
+        });
+        if made.is_none() && gone.is_none()
+            || window.has_active_dialog(cx)
+            || window.focused(cx).is_none()
+        {
+            return;
+        }
+        if let Some((key, _)) = &made {
+            self.bots.new_bot = None;
+            self.bots.expanded.insert(key.clone());
+        }
+        if gone.is_some() {
             self.bots.sheet = None;
         }
-        if (self.bots.composer.as_ref()).is_some_and(|c| gone(&c.key.0, &c.key.1, cx)) {
+        // Only one of them is ever open.
+        if let Some((key, true)) = made.or(gone) {
+            self.focus_bot(&key, window, cx);
+        }
+    }
+
+    /// What deleting a bot leaves behind in the sidebar: its field goes once
+    /// its server no longer lists it, and a refusal is shown.
+    fn settle_bot_deletions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if (self.bots.composer.as_ref()).is_some_and(|c| Self::bot_gone(&c.key.0, &c.key.1, cx)) {
             self.bots.composer = None;
         }
         if let Some(reason) = remote::take_bot_delete_refusal(cx) {
@@ -2415,7 +2461,7 @@ mod tests {
         let relay = attach(
             &mut cx,
             &SavedMachine::this_machine(),
-            &json!({"botDefinitions": true}),
+            &json!({"botDefinitions": true, "botDelete": true}),
         );
         let gone = std::env::temp_dir().join(format!("gentle-bots-gone-{}", std::process::id()));
         let saved = SavedPane {
@@ -2808,5 +2854,197 @@ mod tests {
             0,
             "cancelling sends nothing"
         );
+    }
+
+    fn focus_search(cx: &mut VisualTestContext, workspace: &Entity<Workspace>) {
+        cx.update(|window, cx| {
+            let search = workspace.read(cx).tab_search.clone();
+            search.update(cx, |search, cx| search.focus(window, cx));
+        });
+    }
+
+    fn search_focused(cx: &mut VisualTestContext, workspace: &Entity<Workspace>) -> bool {
+        cx.update(|window, cx| {
+            let search = workspace.read(cx).tab_search.read(cx).focus_handle(cx);
+            search.is_focused(window)
+        })
+    }
+
+    fn row_focused(cx: &mut VisualTestContext, workspace: &Entity<Workspace>, row: &str) -> bool {
+        cx.update(|window, cx| {
+            let row = workspace.read(cx).bots.focus_handle(row, cx);
+            row.is_focused(window)
+        })
+    }
+
+    /// Another device deletes `BOT`: this machine's next list comes without it.
+    fn unlist(cx: &mut VisualTestContext, relay: &Connection) {
+        cx.update(|_, cx| remote::refresh_bots(LOCAL, cx));
+        let request = next_of(cx, relay, "bot_list");
+        relay.send(&wire::bots(id(&request), &[])).unwrap();
+        redraw_until(cx, |cx| !drawn(cx, &format!("bot-{LOCAL}-{BOT}")));
+    }
+
+    #[gpui_kit::test]
+    fn a_sheet_whose_bot_is_gone_leaves_the_keyboard_where_the_person_moved_it(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, mut cx, relay) = bot_and_running_agent(cx);
+        open_sheet(&mut cx, LOCAL, BOT);
+        focus_search(&mut cx, &workspace);
+        unlist(&mut cx, &relay);
+        redraw_until(&mut cx, |cx| !drawn(cx, "bot-sheet"));
+        assert!(search_focused(&mut cx, &workspace));
+    }
+
+    #[gpui_kit::test]
+    fn a_sheet_whose_bot_is_gone_hands_its_keyboard_over(cx: &mut TestAppContext) {
+        let (workspace, mut cx, relay) = bot_and_running_agent(cx);
+        open_sheet(&mut cx, LOCAL, BOT);
+        assert!(!at_work(&workspace, &mut cx));
+        unlist(&mut cx, &relay);
+        redraw_until(&mut cx, |cx| !drawn(cx, "bot-sheet"));
+        assert!(at_work(&workspace, &mut cx));
+    }
+
+    /// The question "Delete bot…" asks belongs to the sheet: it keeps the
+    /// keyboard while it is open, and what closes the sheet then hands it over.
+    #[gpui_kit::test]
+    fn a_sheet_whose_bot_is_gone_leaves_its_question_the_keyboard(cx: &mut TestAppContext) {
+        let (workspace, mut cx, relay) = bot_and_running_agent(cx);
+        open_sheet(&mut cx, LOCAL, BOT);
+        click(&mut cx, "bot-sheet-delete");
+        redraw_until(&mut cx, asking);
+        unlist(&mut cx, &relay);
+        assert!(asking(&mut cx));
+        assert!(!at_work(&workspace, &mut cx));
+        cx.simulate_keystrokes("escape");
+        redraw_until(&mut cx, |cx| !asking(cx) && !drawn(cx, "bot-sheet"));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        redraw_until(&mut cx, |cx| at_work(&workspace, cx));
+    }
+
+    /// A press outside the question is outside the sheet too: the question
+    /// keeps the keyboard, and its sheet gets it back.
+    #[gpui_kit::test]
+    fn a_press_beside_the_question_leaves_it_the_keyboard(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _relay) = bot_and_running_agent(cx);
+        open_sheet(&mut cx, LOCAL, BOT);
+        click(&mut cx, "bot-sheet-delete");
+        redraw_until(&mut cx, asking);
+        cx.simulate_click(gpui_kit::point(px(1200.), px(580.)), Modifiers::none());
+        cx.simulate_keystrokes("escape");
+        redraw_until(&mut cx, |cx| !asking(cx));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        redraw_until(&mut cx, |cx| !drawn(cx, "bot-sheet"));
+        assert!(row_focused(
+            &mut cx,
+            &workspace,
+            &format!("bot:{LOCAL}:{BOT}")
+        ));
+    }
+
+    /// An alert that has nothing to do with the sheet opens over it, with
+    /// motion: while it leaves, nothing has the keyboard.
+    fn alert(cx: &mut VisualTestContext) {
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        cx.update(|window, cx| window.open_alert_dialog(cx, |alert, _, _| alert));
+        redraw_until(cx, asking);
+    }
+
+    /// Accept the alert, which unlike Esc gives the keyboard back only a
+    /// moment later, and draw meanwhile.
+    fn dismiss_alert(cx: &mut VisualTestContext) {
+        cx.simulate_keystrokes("enter");
+        redraw_until(cx, |cx| !asking(cx));
+        for _ in 0..10 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(100));
+            redraw_until(cx, |_| true);
+        }
+    }
+
+    /// The new-bot sheet makes `OTHER`, whose reply comes under an alert.
+    fn create_under_alert(cx: &mut VisualTestContext, relay: &Connection) {
+        click(cx, &format!("bots-new-{LOCAL}"));
+        redraw_until(cx, |cx| drawn(cx, "new-bot-sheet"));
+        cx.simulate_input("Other");
+        click(cx, "new-bot-create");
+        let create = next_of(cx, relay, "bot_create");
+        alert(cx);
+        let made = bot(OTHER, "Other", "/srv");
+        relay.send(&wire::bot_created(id(&create), &made)).unwrap();
+        redraw_until(cx, |cx| drawn(cx, &format!("bot-{LOCAL}-{OTHER}")));
+        assert!(asking(cx));
+    }
+
+    #[gpui_kit::test]
+    fn a_bot_created_under_an_alert_gets_the_keyboard_after_it(cx: &mut TestAppContext) {
+        let (workspace, mut cx, relay) = bot_and_running_agent(cx);
+        create_under_alert(&mut cx, &relay);
+        let row = format!("bot:{LOCAL}:{OTHER}");
+        assert!(!row_focused(&mut cx, &workspace, &row));
+        dismiss_alert(&mut cx);
+        assert!(!drawn(&mut cx, "new-bot-sheet"));
+        assert!(row_focused(&mut cx, &workspace, &row));
+    }
+
+    #[gpui_kit::test]
+    fn a_created_bot_already_gone_leaves_the_keyboard_to_the_pane(cx: &mut TestAppContext) {
+        let (workspace, mut cx, relay) = bot_and_running_agent(cx);
+        create_under_alert(&mut cx, &relay);
+        unlist(&mut cx, &relay);
+        dismiss_alert(&mut cx);
+        assert!(!drawn(&mut cx, "new-bot-sheet"));
+        assert!(at_work(&workspace, &mut cx));
+    }
+
+    #[gpui_kit::test]
+    fn an_alert_gives_the_keyboard_back_past_a_sheet_whose_bot_is_gone(cx: &mut TestAppContext) {
+        let (workspace, mut cx, relay) = bot_and_running_agent(cx);
+        open_sheet(&mut cx, LOCAL, BOT);
+        focus_search(&mut cx, &workspace);
+        alert(&mut cx);
+        unlist(&mut cx, &relay);
+        dismiss_alert(&mut cx);
+        assert!(!drawn(&mut cx, "bot-sheet"));
+        assert!(search_focused(&mut cx, &workspace));
+    }
+
+    #[gpui_kit::test]
+    fn a_created_bot_takes_the_keyboard_only_from_its_sheet(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = window(cx, std::env::temp_dir(), 1280., 1.);
+        let relay = attach(&mut cx, &studio(), &json!({"botDefinitions": true}));
+        listed(&mut cx, &relay, STUDIO, &[]);
+        let mut session = SessionInfo::named("0000000000000009", "App");
+        session.cwd = Some("/srv/app".into());
+        sessions(&mut cx, &relay, STUDIO, &[session]);
+        for (made, moved) in [(BOT, false), (OTHER, true)] {
+            click(&mut cx, &format!("bots-new-{STUDIO}"));
+            redraw_until(&mut cx, |cx| drawn(cx, "new-bot-sheet"));
+            cx.simulate_input("Notes");
+            click(&mut cx, "new-bot-recent-0");
+            click(&mut cx, "new-bot-create");
+            let create = next_of(&mut cx, &relay, "bot_create");
+            if moved {
+                focus_search(&mut cx, &workspace);
+            }
+            relay
+                .send(&wire::bot_created(
+                    id(&create),
+                    &bot(made, "Notes", "/srv/app"),
+                ))
+                .unwrap();
+            redraw_until(&mut cx, |cx| {
+                !drawn(cx, "new-bot-sheet") && drawn(cx, &format!("bot-{STUDIO}-{made}"))
+            });
+            assert_eq!(search_focused(&mut cx, &workspace), moved);
+            let row = format!("bot:{STUDIO}:{made}");
+            assert_eq!(row_focused(&mut cx, &workspace, &row), !moved);
+        }
     }
 }

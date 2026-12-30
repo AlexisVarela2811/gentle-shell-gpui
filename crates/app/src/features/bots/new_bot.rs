@@ -21,8 +21,8 @@ pub(crate) const SHEET_WIDTH: f32 = 336.;
 pub(crate) enum NewBotEvent {
     /// Pick the folder with the explorer, from the one chosen so far.
     Browse(Option<String>),
-    /// The bot was created: its id.
-    Created(String),
+    /// The bot was created ([`NewBotSheet::created`]).
+    Created,
     Close,
 }
 
@@ -39,7 +39,9 @@ pub(crate) struct NewBotSheet {
     folder_focus: FocusHandle,
     recent_focus: Vec<FocusHandle>,
     create_focus: FocusHandle,
+    /// Its request is on its way, or made the bot.
     saving: bool,
+    created: Option<String>,
     error: Option<BotCreateError>,
     _subscriptions: Vec<Subscription>,
 }
@@ -91,6 +93,7 @@ impl NewBotSheet {
             folder_focus: cx.focus_handle(),
             create_focus: cx.focus_handle(),
             saving: false,
+            created: None,
             error: None,
             _subscriptions: subscriptions,
         }
@@ -98,6 +101,11 @@ impl NewBotSheet {
 
     pub(crate) fn target(&self) -> &str {
         &self.target
+    }
+
+    /// The id of the bot it made: it has nothing left to do.
+    pub(crate) fn created(&self) -> Option<&str> {
+        self.created.as_deref()
     }
 
     /// The folder the explorer picked: chosen, and the keyboard moves on to
@@ -124,6 +132,14 @@ impl NewBotSheet {
         stops.push(self.instructions.read(cx).focus_handle(cx));
         stops.push(self.create_focus.clone());
         stops
+    }
+
+    /// Whether closing it has to hand the keyboard over: it is in the sheet,
+    /// drawn or not, or nowhere.
+    pub(crate) fn holds_keyboard(&self, window: &Window, cx: &App) -> bool {
+        window
+            .focused(cx)
+            .is_none_or(|focused| (self.stops(cx).iter()).any(|s| s.contains(&focused, window)))
     }
 
     fn step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -178,10 +194,15 @@ impl NewBotSheet {
                         .unwrap_or(Err(BotCreateError::Unconfirmed));
                     // A sheet closed meanwhile is gone: nothing to tell.
                     let _ = sheet.update(cx, |this, cx| {
-                        this.saving = false;
                         match outcome {
-                            Ok(id) => cx.emit(NewBotEvent::Created(id)),
-                            Err(error) => this.error = Some(error),
+                            Ok(id) => {
+                                this.created = Some(id);
+                                cx.emit(NewBotEvent::Created);
+                            }
+                            Err(error) => {
+                                this.saving = false;
+                                this.error = Some(error);
+                            }
                         }
                         cx.notify();
                     });
