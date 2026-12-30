@@ -1,5 +1,6 @@
 //! Runs gentle-ai once, in a home of its own, to generate the untouched base
-//! of the harness. The user's own Claude and Gemini folders are never used.
+//! of the harness, or to install Engram (`engram.rs`). The user's own Claude
+//! and Gemini folders are never used.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -11,6 +12,10 @@ use super::binaries::GentleAi;
 
 /// It takes about a second; this only ends a run that hangs.
 const TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// The same when it installs Engram: gentle-ai gives each download 5 minutes,
+/// and Homebrew may update itself first.
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// How much of gentle-ai's output an error shows.
 const OUTPUT_LINES: usize = 20;
@@ -33,13 +38,23 @@ pub fn base(gentle_ai: &GentleAi, engram: Option<&Path>, destination: &Path) -> 
             home.display()
         );
     }
-    install(gentle_ai, engram, &home).map_err(|error| match std::fs::remove_dir_all(&home) {
+    run(gentle_ai, Some(engram), &home).map_err(|error| match std::fs::remove_dir_all(&home) {
         Ok(()) => error,
         Err(kept) => anyhow!("{error}\nCouldn't remove {}: {kept}", home.display()),
     })
 }
 
-fn install(gentle_ai: &GentleAi, engram: &Path, home: &Path) -> Result<()> {
+/// Has gentle-ai generate the base in `home`, an empty folder, with `engram`;
+/// or, without one, only install Engram.
+pub(super) fn run(gentle_ai: &GentleAi, engram: Option<&Path>, home: &Path) -> Result<()> {
+    let (components, timeout, purpose): (&[&str], _, _) = match engram {
+        Some(_) => (
+            &["persona", "engram", "skills"],
+            TIMEOUT,
+            "generate the harness",
+        ),
+        None => (&["engram"], INSTALL_TIMEOUT, "install Engram"),
+    };
     // Where gentle-ai works and its stderr is kept; not part of the base.
     let run = home.join("run");
     std::fs::create_dir(&run).with_context(|| format!("Couldn't create {}", run.display()))?;
@@ -56,8 +71,7 @@ fn install(gentle_ai: &GentleAi, engram: &Path, home: &Path) -> Result<()> {
             "--agent",
             "antigravity",
         ])
-        .args(["--component", "persona", "--component", "engram"])
-        .args(["--component", "skills"])
+        .args(components.iter().flat_map(|name| ["--component", name]))
         .current_dir(&run)
         .env("PATH", crate::child_path())
         .env("HOME", home)
@@ -72,13 +86,19 @@ fn install(gentle_ai: &GentleAi, engram: &Path, home: &Path) -> Result<()> {
         .env("GENTLE_AI_TELEMETRY", "0")
         .env("GENTLE_AI_NO_SELF_UPDATE", "1")
         .env("GENTLE_AI_ENGRAM_SETUP_MODE", "off")
-        .env("GENTLE_AI_ENGRAM_BIN", engram)
         .stdin(Stdio::null())
         .stderr(stderr);
+    match engram {
+        Some(engram) => command.env("GENTLE_AI_ENGRAM_BIN", engram),
+        // The user's own would keep it from installing, or have Go build it.
+        None => command
+            .env_remove("GENTLE_AI_ENGRAM_BIN")
+            .env_remove("GENTLE_AI_CHANNEL"),
+    };
     // A run that hangs is ended with everything it started.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    let ran = crate::output_within(&mut command, TIMEOUT);
+    let ran = crate::output_within(&mut command, timeout);
     // Windows can't remove a file that is still open here.
     drop(command);
 
@@ -87,10 +107,10 @@ fn install(gentle_ai: &GentleAi, engram: &Path, home: &Path) -> Result<()> {
             return std::fs::remove_dir_all(&run)
                 .with_context(|| format!("Couldn't remove {}", run.display()));
         }
-        Some((false, _)) => "couldn't generate the harness:".to_owned(),
+        Some((false, _)) => format!("couldn't {purpose}:"),
         None => format!(
             "couldn't start, or didn't finish in {} minutes.",
-            TIMEOUT.as_secs() / 60
+            timeout.as_secs() / 60
         ),
     };
     let mut output = ran.map(|(_, stdout)| stdout).unwrap_or_default();
@@ -202,6 +222,8 @@ mod tests {
                 .env("CODEX_HOME", "/user")
                 .env("GENTLE_AI_INSTALL_SCOPE", "workspace")
                 .env("GENTLE_AI_TELEMETRY", "1")
+                .env("GENTLE_AI_ENGRAM_BIN", "/user")
+                .env("GENTLE_AI_CHANNEL", "beta")
                 .status()
                 .unwrap();
             assert!(status.success());
@@ -221,13 +243,13 @@ mod tests {
             "install\n--agent\nclaude-code\n--agent\nantigravity\n--component\npersona\n\
              --component\nengram\n--component\nskills\n"
         );
-        let variables = stand_in.recorded("variables");
         let value = |name: &str| {
+            let variables = stand_in.recorded("variables");
             variables.lines().find_map(|line| {
                 let (known, value) = line.split_once('=')?;
                 // Windows' own name for PATH is Path.
                 let same = known == name || cfg!(windows) && known.eq_ignore_ascii_case(name);
-                same.then_some(value)
+                same.then(|| value.to_owned())
             })
         };
         let home_text = home.to_str().unwrap();
@@ -240,21 +262,38 @@ mod tests {
             ("GENTLE_AI_ENGRAM_SETUP_MODE", "off"),
             ("GENTLE_AI_ENGRAM_BIN", "/opt/engram"),
         ] {
-            assert_eq!(value(name), Some(expected), "{name}");
+            assert_eq!(value(name).as_deref(), Some(expected), "{name}");
         }
-        for name in [
+        let removed = [
             "GENTLE_AI_HOME",
             "GENTLE_AI_PI_CONFIG_DIR",
             "CLAUDE_CONFIG_DIR",
             "CODEX_HOME",
             "GENTLE_AI_INSTALL_SCOPE",
-        ] {
+        ];
+        for name in removed {
             assert_eq!(value(name), None, "{name}");
         }
         assert_eq!(stand_in.recorded("cwd"), home.join("run").to_str().unwrap());
         assert_eq!(stand_in.recorded("stdin"), "");
         // Only gentle-ai's own files stay in the base.
         assert_eq!(names(&home), ["made"]);
+
+        // To install Engram: only that, its release, and as apart from the
+        // user's folders.
+        let home = home.with_file_name("engram-install");
+        std::fs::create_dir(&home).unwrap();
+        run(&stand_in.gentle_ai, None, &home).unwrap();
+        assert_eq!(
+            stand_in.recorded("args"),
+            "install\n--agent\nclaude-code\n--agent\nantigravity\n--component\nengram\n"
+        );
+        assert_eq!(value("HOME").as_deref(), home.to_str());
+        assert_eq!(value("USERPROFILE").as_deref(), home.to_str());
+        let given = ["GENTLE_AI_ENGRAM_BIN", "GENTLE_AI_CHANNEL"];
+        for name in removed.into_iter().chain(given) {
+            assert_eq!(value(name), None, "{name}");
+        }
     }
 
     #[test]

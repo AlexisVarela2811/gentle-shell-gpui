@@ -291,7 +291,7 @@ They have Gentle Shell's own tools for working with you, and you see and answer 
 - **Surfaces and designs.** Diagrams, tables, forms, reviews and the rest of `gentle_ui`, and the Gentle Design canvas, which the agent opens. Agent UI (Configuration) counts here too.
 - **Questions.** The agent asks you with options to choose from, or you type your answer. When a question isn't needed any more, it closes by itself.
 - **Roles.** The agent gives tasks to your profile's roles (see Agents of other providers). One that ends after the turn shows its result as a card and the agent goes on with it. If you stopped the turn, it hears of it with your next message.
-- **Memory.** Both use your Engram.
+- **Memory.** Both use your Engram. If this computer has none, Gentle AI installs it by itself when a session first needs it, and your first messages wait until it's done. If it can't, the tab says why. On a Mac this needs Homebrew.
 
 These tools don't ask for permission: they only show you something, ask you or write in the project's `design` folder, and a role asks for whatever it does. Reading, saving and updating memories doesn't ask either. Deleting, joining or judging them does. Where Antigravity loads settings from the project's folders, it asks for all of them, because those settings could have put another program under Engram's name.
 

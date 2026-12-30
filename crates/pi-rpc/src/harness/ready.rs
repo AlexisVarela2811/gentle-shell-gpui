@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 
 use super::binaries::{self, Binaries};
-use super::{build, versions};
+use super::{build, engram, versions};
 
 /// The blocks we replace in gentle-ai's instructions, each with our body.
 const OVERLAY: &[(&str, &str)] = &[];
@@ -61,32 +61,42 @@ impl Harness {
 
 /// The harness in `root` (created when missing), generated first when there is
 /// none or it was made with other things. `cwd` finds the Gentle Shell in use.
-/// Blocks for seconds when it generates, and while another process does. The
-/// version stays for as long as this process runs.
+/// Blocks for seconds when it generates, for minutes when it has to install
+/// Engram first, and while another process does either. The version stays for
+/// as long as this process runs.
 pub fn ready(root: &Path, cwd: &Path) -> Result<Harness> {
     let user = crate::find_program("gentle-ai");
-    let (harness, in_use) = ready_with(root, || binaries::find(cwd), user.as_deref(), OVERLAY)?;
+    let home = crate::home::home_dir();
+    let find = || binaries::find(cwd);
+    let (harness, in_use) = ready_with(root, &home, find, user.as_deref(), OVERLAY)?;
     // Whoever asks reads it until it ends, and the system closes it then.
     std::mem::forget(in_use);
     Ok(harness)
 }
 
-/// Also gives what keeps the version from being removed, until it is dropped.
+/// The same, for the user whose home is `home` and with the programs `find`
+/// gives. Also gives what keeps the version from being removed, until it is
+/// dropped.
 fn ready_with(
     root: &Path,
-    find: impl FnOnce() -> Result<Binaries>,
+    home: &Path,
+    find: impl Fn() -> Result<Binaries>,
     user: Option<&Path>,
     overlay: &[(&str, &str)],
 ) -> Result<(Harness, Option<File>)> {
     let (_held, root) = lock(root)?;
     // Looked at only now: whoever had the lock may have just made it.
-    let made =
-        find().and_then(
-            |binaries| match versions::current(&root, &binaries, user, overlay) {
-                Some(out) => Ok(out),
-                None => versions::update(&root, &binaries, user, overlay),
-            },
-        );
+    let made = find().and_then(|mut binaries| {
+        if binaries.engram.is_none() {
+            engram::install(&binaries.gentle_ai, &root, home)?;
+            // Where the next one will find it too.
+            binaries = find()?;
+        }
+        match versions::current(&root, &binaries, user, overlay) {
+            Some(out) => Ok(out),
+            None => versions::update(&root, &binaries, user, overlay),
+        }
+    });
     let (out, update_error) = match made {
         Ok(out) => (out, None),
         Err(error) => match versions::active(&root) {
@@ -123,12 +133,12 @@ fn lock(root: &Path) -> Result<(File, PathBuf)> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::fixture::{StandIn, at, read, write};
+    use super::super::fixture::{ENGRAM, StandIn, at, read, stand_in_program, write};
     use super::*;
 
     fn ready(stand_in: &StandIn) -> Result<Harness> {
-        let find = || Ok(stand_in.binaries.clone());
-        ready_with(&stand_in.root, find, None, &[]).map(|(harness, _)| harness)
+        let find = || stand_in.find();
+        ready_with(&stand_in.root, &stand_in.home, find, None, &[]).map(|(harness, _)| harness)
     }
 
     #[test]
@@ -173,9 +183,11 @@ mod tests {
         for (n, (what, change)) in changes.into_iter().enumerate() {
             change(&mut stand_in, &mut user, &mut overlay);
             let find = || Ok(stand_in.binaries.clone());
-            let (made, _) = ready_with(&stand_in.root, find, user, overlay).unwrap();
+            let (made, _) =
+                ready_with(&stand_in.root, &stand_in.home, find, user, overlay).unwrap();
             assert_eq!(stand_in.runs(), n + 1, "{what}");
-            let (again, _) = ready_with(&stand_in.root, find, user, overlay).unwrap();
+            let (again, _) =
+                ready_with(&stand_in.root, &stand_in.home, find, user, overlay).unwrap();
             assert_eq!(stand_in.runs(), n + 1, "{what}, asked again");
             assert_eq!(made, again, "{what}");
             assert_eq!(made.update_error, None, "{what}");
@@ -277,7 +289,7 @@ mod tests {
     fn a_failure_gives_the_active_version_and_says_why() {
         let mut stand_in = StandIn::new();
         let gone = || anyhow::bail!("Reinstall Gentle Shell.");
-        let error = ready_with(&stand_in.root, gone, None, &[]).unwrap_err();
+        let error = ready_with(&stand_in.root, &stand_in.home, gone, None, &[]).unwrap_err();
         assert_eq!(error.to_string(), "Reinstall Gentle Shell.");
 
         let first = ready(&stand_in).unwrap();
@@ -286,15 +298,92 @@ mod tests {
             ..first.clone()
         };
         assert_eq!(
-            ready_with(&stand_in.root, gone, None, &[]).unwrap().0,
+            ready_with(&stand_in.root, &stand_in.home, gone, None, &[])
+                .unwrap()
+                .0,
             kept("Reinstall Gentle Shell.")
         );
+        // Engram is gone, and can't be installed.
         stand_in.binaries.engram = None;
-        assert_eq!(
-            ready(&stand_in).unwrap(),
-            kept("The harness needs Engram, and none was found. Install Engram and try again.")
-        );
+        stand_in.binaries.gentle_ai.path = stand_in_program(&stand_in.dir.0, "fails");
+        assert_eq!(ready(&stand_in).unwrap(), kept(&not_installed()));
         assert_eq!(stand_in.versions().len(), 1);
+    }
+
+    /// What is said when the stand-in that `fails` has to install Engram.
+    fn not_installed() -> String {
+        let lines: Vec<String> = (12..=30).map(|n| n.to_string()).collect();
+        format!(
+            "gentle-ai 5.1.0 couldn't install Engram:\n{}\nError: the state is locked\n\
+             The harness needs Engram, and it couldn't be installed. Install Engram and try again.",
+            lines.join("\n")
+        )
+    }
+
+    #[test]
+    fn a_missing_engram_is_installed_once_where_it_lasts() {
+        let mut stand_in = StandIn::new();
+        stand_in.binaries.engram = None;
+        let start = std::sync::Barrier::new(2);
+        let run = || {
+            start.wait();
+            ready(&stand_in).unwrap()
+        };
+        let (one, other) = std::thread::scope(|scope| {
+            let other = scope.spawn(run);
+            (run(), other.join().unwrap())
+        });
+        assert_eq!(one, other);
+        assert_eq!(one.update_error, None);
+        // Installed first, then used, and there for the next one.
+        assert_eq!(ready(&stand_in).unwrap(), one);
+        assert_eq!(read(&stand_in.dir.0, "runs"), "engram\nrun\n");
+        let id = read(&stand_in.root, "active");
+        let record = read(&stand_in.root, &format!("versions/{id}/made-with.json"));
+        let record: serde_json::Value = serde_json::from_str(&record).unwrap();
+        let engram = at(&stand_in.home, ENGRAM);
+        assert_eq!(record["engram"], engram.to_str().unwrap());
+        // It is all there is in the home, and none of it is in the harness.
+        let files = |dir: &Path| super::build::files(dir).unwrap();
+        assert_eq!(files(&stand_in.home), [engram]);
+        assert_eq!(read(&stand_in.home, ENGRAM), "Engram");
+        let inside = files(&stand_in.root);
+        let name = Path::new(ENGRAM).file_name();
+        assert!(inside.iter().all(|path| path.file_name() != name));
+        assert!(!stand_in.root.join("engram-install").exists());
+    }
+
+    #[test]
+    fn an_engram_that_cant_be_installed_leaves_nothing() {
+        let mut stand_in = StandIn::new();
+        stand_in.binaries.engram = None;
+        stand_in.binaries.gentle_ai.path = stand_in_program(&stand_in.dir.0, "fails");
+        assert_eq!(ready(&stand_in).unwrap_err().to_string(), not_installed());
+        assert!(!stand_in.home.exists());
+        let left = super::build::files(&stand_in.root).unwrap();
+        assert_eq!(left, [stand_in.root.join("lock")]);
+    }
+
+    #[test]
+    fn a_file_in_engrams_place_is_never_replaced() {
+        let mut stand_in = StandIn::new();
+        stand_in.binaries.engram = None;
+        write(&stand_in.home, ENGRAM, "mine");
+        // As one that can't run, which isn't found.
+        let find = || Ok(stand_in.binaries.clone());
+        let made = ready_with(&stand_in.root, &stand_in.home, find, None, &[]);
+        let place = at(&stand_in.home, ENGRAM);
+        assert_eq!(
+            made.unwrap_err().to_string(),
+            format!(
+                "{} is there already, but it isn't a program that can run.\nThe harness needs \
+                 Engram, and it couldn't be installed. Install Engram and try again.",
+                place.display()
+            )
+        );
+        assert_eq!(read(&stand_in.home, ENGRAM), "mine");
+        assert_eq!(super::build::files(&stand_in.home).unwrap(), [place]);
+        assert!(!stand_in.root.join("engram-install").exists());
     }
 
     #[test]
@@ -325,7 +414,7 @@ mod tests {
         let mut made = |version: &str| {
             stand_in.binaries.gentle_ai.version = version.into();
             let find = || Ok(stand_in.binaries.clone());
-            ready_with(&stand_in.root, find, None, &[]).unwrap()
+            ready_with(&stand_in.root, &stand_in.home, find, None, &[]).unwrap()
         };
         let (first, held) = made("5.1.0");
         let (same, also) = made("5.1.0");

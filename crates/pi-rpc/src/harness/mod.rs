@@ -4,6 +4,7 @@
 
 pub mod binaries;
 mod build;
+mod engram;
 #[cfg(test)]
 mod fixture;
 pub mod generate;

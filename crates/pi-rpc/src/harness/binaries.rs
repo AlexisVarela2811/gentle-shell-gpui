@@ -24,7 +24,8 @@ pub struct GentleAi {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binaries {
     pub gentle_ai: GentleAi,
-    /// `None` when the user has no Engram and Gentle Shell bundles none.
+    /// `None` when the user has no Engram and Gentle Shell bundles none:
+    /// `ready.rs` has it installed.
     pub engram: Option<PathBuf>,
 }
 
@@ -41,7 +42,10 @@ pub fn find(cwd: &Path) -> Result<Binaries> {
     let home = crate::home::home_dir();
     Ok(Binaries {
         gentle_ai: gentle_ai_of(&spec, |name| std::env::var_os(name), &home)?,
-        engram: engram(crate::find_program("engram"), &spec, cfg!(windows)),
+        engram: engram(crate::find_program("engram"), &spec, cfg!(windows)).or_else(|| {
+            let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+            installed_engram(&home, local)
+        }),
     })
 }
 
@@ -204,6 +208,24 @@ pub fn gentle_ai(package: &Path, windows: bool) -> Result<GentleAi> {
 /// The user's own Engram, else the one Gentle Shell bundles.
 pub fn engram(user: Option<PathBuf>, spec: &LaunchSpec, windows: bool) -> Option<PathBuf> {
     user.or_else(|| bundled_engram(spec, windows))
+}
+
+/// The Engram gentle-ai installed, where it may not be on the PATH: in the
+/// user's `home` (see `engram.rs`), in Windows' `local_app_data`, or where
+/// Homebrew and gentle-ai put it on the other systems.
+fn installed_engram(home: &Path, local_app_data: Option<PathBuf>) -> Option<PathBuf> {
+    let mut folders = vec![home.join(".local").join("bin")];
+    folders.extend(local_app_data.map(|folder| folder.join("engram").join("bin")));
+    if cfg!(unix) {
+        let shared = [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/home/linuxbrew/.linuxbrew/bin",
+        ];
+        folders.extend(shared.map(PathBuf::from));
+    }
+    let folders = std::env::join_paths(folders).ok()?;
+    which::which_in("engram", Some(folders), home).ok()
 }
 
 /// Both kinds of install keep their launcher in `<root>/bin`. gentle-ai's
@@ -426,6 +448,25 @@ mod tests {
         let spec = dir.spec("bin/gentle-shell", None);
         dir.write("runtime/engram-3.7.2/engram", "");
         assert_eq!(engram(None, &spec, false), None);
+    }
+
+    /// They may be missing from the PATH.
+    #[test]
+    fn engram_is_found_where_gentle_ai_installs_it() {
+        let dir = TempDir::new();
+        let (home, local) = (dir.0.join("home"), dir.0.join("Local"));
+        let find = || installed_engram(&home, Some(local.clone()));
+        let exe = std::env::consts::EXE_SUFFIX;
+        // The place of Windows' own.
+        for folder in ["Local/engram/bin", "home/.local/bin"] {
+            let path = dir.write(&format!("{folder}/engram{exe}"), "");
+            #[cfg(unix)]
+            {
+                let runs = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+                std::fs::set_permissions(&path, runs).unwrap();
+            }
+            assert_eq!(find(), Some(path));
+        }
     }
 
     const DEV: &str = "GENTLE_PI_GENTLE_AI_DEV_BINARY";

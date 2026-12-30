@@ -226,15 +226,20 @@ extern "C" fn before_main() {
 }
 
 /// Copies the `fixture` beside it into its home, slowly enough to overlap
-/// another run.
+/// another run. Given no Engram, it only installs one, where gentle-ai does
+/// when it can't write in `/usr/local/bin`.
 fn generates(here: &Path) {
     let runs = std::fs::File::options()
         .append(true)
         .create(true)
         .open(here.join("runs"));
-    writeln!(runs.unwrap(), "run").unwrap();
+    let installs = std::env::var_os("GENTLE_AI_ENGRAM_BIN").is_none();
+    writeln!(runs.unwrap(), "{}", if installs { "engram" } else { "run" }).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(200));
     let (fixture, home) = (here.join("fixture"), std::env::home_dir().unwrap());
+    if installs {
+        return write(&home, ENGRAM, "Engram");
+    }
     let Ok(files) = super::build::files(&fixture) else {
         eprintln!("There is no fixture.");
         std::process::exit(1);
@@ -264,11 +269,18 @@ fn records(here: &Path) {
     std::fs::write(home.join("made"), "made\n").unwrap();
 }
 
-/// The harness folder, and a stand-in for gentle-ai that generates the
-/// fixture.
+/// Engram in a home.
+#[cfg(not(windows))]
+pub const ENGRAM: &str = ".local/bin/engram";
+#[cfg(windows)]
+pub const ENGRAM: &str = ".local/bin/engram.exe";
+
+/// The harness folder, the user's home (not made yet), and a stand-in for
+/// gentle-ai that generates the fixture.
 pub struct StandIn {
     pub dir: TempDir,
     pub root: PathBuf,
+    pub home: PathBuf,
     pub binaries: super::binaries::Binaries,
 }
 
@@ -279,6 +291,7 @@ impl StandIn {
         let path = stand_in_program(&dir.0, "generates");
         Self {
             root: dir.0.join("harness"),
+            home: dir.0.join("home"),
             binaries: super::binaries::Binaries {
                 gentle_ai: super::binaries::GentleAi {
                     path,
@@ -289,6 +302,14 @@ impl StandIn {
             },
             dir,
         }
+    }
+
+    /// Its programs, with the Engram of its home when it has no other.
+    pub fn find(&self) -> anyhow::Result<super::binaries::Binaries> {
+        let mut found = self.binaries.clone();
+        let own = Some(at(&self.home, ENGRAM)).filter(|path| path.is_file());
+        found.engram = found.engram.or(own);
+        Ok(found)
     }
 
     pub fn update(&self, overlay: &[(&str, &str)]) -> anyhow::Result<PathBuf> {
