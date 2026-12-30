@@ -69,6 +69,12 @@ impl Server {
             models.gentle_shell = Some(own.clone());
         }
         let mut all = models.gentle_shell.clone().unwrap_or_default();
+        // A plugin of its can name its provider as an agent's: chosen here, the
+        // agent would get models it doesn't know.
+        all.retain(|model| {
+            let provider = model["provider"].as_str().unwrap_or_default();
+            Agent::of_provider(provider).is_none()
+        });
         for (which, offer) in Agent::ALL.into_iter().zip(&models.agents) {
             let own = (agent == Some(which)).then_some(&own);
             all.extend_from_slice(own.unwrap_or(&offer.models));

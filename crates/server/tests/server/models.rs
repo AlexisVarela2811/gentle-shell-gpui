@@ -160,6 +160,23 @@ fn every_session_offers_the_models_of_all() {
     assert_eq!(agents_started(&offers.scratch), started);
 }
 
+/// A plugin of Gentle Shell can have a provider named as ours, whose models we
+/// would give to the user's own Antigravity, which doesn't know them.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_plugins_provider_named_as_ours_is_not_offered() {
+    let offers = Offers::new(
+        "mod-plugin",
+        &[("agy", Some(model("antigravity", "gemini")))],
+    );
+    let theirs = r#",{"id":"gemini-acp","provider":"antigravity","name":"Theirs"}"#;
+    std::fs::write(offers.project.join("more-models"), theirs).unwrap();
+    let (session, _) = open_attached(&offers.scratch, &offers.client);
+    assert_eq!(offers.of(&session), ["openai/own"]);
+    Offers::changed(&offers.client, &session);
+    assert_eq!(offers.of(&session), ["openai/own", "antigravity/gemini"]);
+}
+
 /// With no Gentle Shell session to hear them from, one is asked and ended.
 #[test]
 #[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]

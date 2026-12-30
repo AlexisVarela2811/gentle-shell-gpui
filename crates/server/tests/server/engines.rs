@@ -13,6 +13,7 @@ use super::*;
 /// `mode-NAME`, the permission mode it starts in; `chosen-NAME` (JSON in a
 /// string), the one it says was chosen; `hides-NAME`, it doesn't tell;
 /// `mute-NAME`, it never answers a `get_messages`;
+/// `more-models`, what it offers after its own;
 /// `keeps-NAME`, it takes no other; `only`, the one it takes; `late`, it
 /// answers that in a second; `hangs-NAME`, it never answers a `set_model`;
 /// `slow-NAME`, it takes 3 s to stop, after a line in `stops`; `busy`, it
@@ -124,7 +125,7 @@ while IFS= read -r line; do
       else answer "$id" x '{"disposition":"handled"}'; fi ;;
     *'"type":"bash"'*) ;;
     *'"type":"get_available_models"'*)
-      answer "$id" get_available_models "{\"models\":[{\"id\":\"own\",\"provider\":\"$provider\",\"name\":\"Own\"}]}" ;;
+      answer "$id" get_available_models "{\"models\":[{\"id\":\"own\",\"provider\":\"$provider\",\"name\":\"Own\"}$(cat more-models 2>/dev/null)]}" ;;
     *'"type":"new_session"'*)
       file=$PWD/another.jsonl; : > "$file"
       answer "$id" new_session "{\"cancelled\":$([ -f stays ] && echo true || echo false)}" ;;
