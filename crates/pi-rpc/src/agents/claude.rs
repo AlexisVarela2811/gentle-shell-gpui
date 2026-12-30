@@ -716,6 +716,8 @@ impl Agent for Claude {
         }
         if let Some(native) = &pi.log.native {
             command.args(["--resume", native]);
+            // Each process counts its cost from zero.
+            pi.log.own_cost = 0.0;
         } else {
             let native = uuid();
             command.args(["--session-id", &native]);

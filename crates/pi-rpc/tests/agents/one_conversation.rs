@@ -275,10 +275,10 @@ fn the_cost_is_of_everyone_who_answered() {
     pi.finish();
     let mut pi = open(&folder, &file);
     assert_eq!(cost(&mut pi), 0.75);
-    // It tells what its conversation cost, not what one turn did.
+    // This claude is another process, which counts from zero.
     pi.prompt("And now?");
     pi.settled();
-    assert_eq!(cost(&mut pi), 0.75);
+    assert_eq!(cost(&mut pi), 1.0);
 }
 
 /// Antigravity doesn't show its summary, so the next one has to read it all.

@@ -21,7 +21,7 @@ use crate::remote::relay;
 /// `parentId` is the last of it.
 const ENGINE: &str = "gentle-agent.engine";
 /// The running cost: of the whole conversation (`total`), and the part that
-/// claude counts in its own (`own`). The same way.
+/// the claude process running then counts (`own`). The same way.
 const COST: &str = "gentle-agent.cost";
 /// The tokens in the context, when the messages don't tell; the same way.
 const CONTEXT: &str = "gentle-agent.context";
@@ -69,8 +69,8 @@ pub(super) struct Log {
     /// The model that last answered.
     pub last_model: Option<String>,
     pub totals: Totals,
-    /// The part of the cost that is of the conversation `native`.
-    own_cost: f64,
+    /// The part of the cost that the agent's process counts.
+    pub own_cost: f64,
     kind: &'static str,
     provider: &'static str,
     pub cwd: PathBuf,
@@ -321,7 +321,7 @@ impl Log {
         Ok(())
     }
 
-    /// What the agent's own conversation has cost so far.
+    /// What the agent's process has cost so far.
     pub fn cost(&mut self, own: f64) -> Result<()> {
         if own == self.own_cost {
             return Ok(());

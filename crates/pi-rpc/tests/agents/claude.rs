@@ -1641,6 +1641,39 @@ fn a_saved_session_goes_on_where_it_was() {
     assert_eq!(messages["messages"].as_array().unwrap().len(), 4);
 }
 
+/// Each claude process counts from zero, also one that resumes.
+#[test]
+fn what_a_conversation_cost_before_it_was_resumed_still_counts() {
+    let folder = with_claude();
+    let turns = |costs: [f64; 2]| {
+        let turn = |cost| {
+            let mut steps = answers("Hi");
+            steps.pop();
+            steps.push(done(cost));
+            steps
+        };
+        costs.map(turn).concat()
+    };
+    folder.script(1, &turns([0.25, 0.5]));
+    folder.script(3, &turns([0.125, 0.25]));
+    let mut pi = folder.start();
+    let file = pi.file();
+    let mut costs = Vec::new();
+    for resumes in [false, true] {
+        if resumes {
+            pi.get(json!({"type": "new_session"}));
+            pi.get(json!({"type": "get_available_models"}));
+            pi.get(json!({"type": "switch_session", "sessionPath": file}));
+        }
+        for _ in 0..2 {
+            pi.prompt("go");
+            pi.settled();
+            costs.push(pi.get(json!({"type": "get_session_stats"}))["cost"].clone());
+        }
+    }
+    assert_eq!(costs, [0.25, 0.5, 0.625, 0.75]);
+}
+
 /// As with a full disk: what was said meanwhile is lost, and nothing else.
 #[test]
 fn what_could_not_be_saved_hides_nothing_of_the_rest() {
