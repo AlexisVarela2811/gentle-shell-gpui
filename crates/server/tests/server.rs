@@ -7162,6 +7162,10 @@ fn a_session_finds_node_once_the_login_shell_answers() {
             .env("SHELL", &shell)
             .env("GENTLE_SHELL_SERVER_TEST_LOGIN_RETRY_SECS", "0");
     });
+    // The page offers to start one only on a connected machine; until the hub
+    // reaches its own server, that is refused as not reachable.
+    let mut events = Events::open((port, prefix.as_str()), "/api/events");
+    while events.next_of("machines")[0]["status"] != "connected" {}
     let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
     let project = project.to_str().unwrap();
     let from_phone = || {
