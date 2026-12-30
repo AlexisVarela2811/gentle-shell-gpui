@@ -7396,22 +7396,31 @@ function statsScreen() {
     const entry = { loading: true, error: '', usage: asked.get(machine.id)?.usage || null, stats: asked.get(machine.id)?.stats || null, session: null };
     asked.set(machine.id, entry);
     draw();
-    try {
-      // The first whose agent says it.
-      let offered = null;
-      for (const { id } of sessions) {
-        const methods = await announcedBy(machine.id, id);
-        if (!methods.has('get_subscription_usage')) continue;
+    // The first whose agent says it.
+    let failed = null;
+    let without = false;
+    for (const { id } of sessions) {
+      try {
+        const offered = await announcedBy(machine.id, id);
+        if (!offered.has('get_subscription_usage')) {
+          without = true;
+          continue;
+        }
         entry.session = id;
-        offered = methods;
+        const read = (method) => desktop(machine.id, id, method, {});
+        if (refresh && offered.has('refresh_subscription_usage')) await read('refresh_subscription_usage');
+        entry.usage = usageRows(await read('get_subscription_usage'));
+        entry.stats = offered.has('get_usage_stats') ? await read('get_usage_stats').catch(() => null) : null;
+        entry.loading = false;
         break;
+      } catch (error) {
+        failed ??= error;
       }
-      const read = (method) => desktop(machine.id, entry.session, method, {});
-      if (refresh && offered?.has('refresh_subscription_usage')) await read('refresh_subscription_usage');
-      entry.usage = offered ? usageRows(await read('get_subscription_usage')) : [];
-      entry.stats = offered?.has('get_usage_stats') ? await read('get_usage_stats').catch(() => null) : null;
-    } catch (error) {
-      entry.error = error.message;
+    }
+    // None gave it. One that has it and fails isn't one without it.
+    if (entry.loading) {
+      if (failed && (entry.session || !without)) entry.error = failed.message;
+      else [entry.usage, entry.stats] = [[], null];
     }
     entry.loading = false;
     if (!left) draw();

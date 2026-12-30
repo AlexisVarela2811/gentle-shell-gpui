@@ -10721,3 +10721,35 @@ test('Stats asks a session that announces the usage, and none that doesn’t', a
   assert.match(textOf(root), /OpenAI/);
   assert.match(textOf(root), /No subscription usage reported/);
 });
+
+test('Stats goes on to the next session when one fails, and tells why only when none answers', async (t) => {
+  const usage = ['get_subscription_usage'];
+  const fails = (why) => answer({ ok: false, error: { message: why } });
+  const { root, sources, go } = await phoneViews(t, 'en-x-stats-fails', (path, options) => {
+    if (path === 'api/workspaces') return answer({ workspaces: [] });
+    const { session, method } = JSON.parse(options.body);
+    if (session.startsWith('lost')) return fails(`${session} is gone`);
+    if (method === 'capabilities') return answer({ ok: true, data: { methods: session === 'none' ? [] : usage } });
+    if (session === 'broken') return fails('broken has none');
+    return answer({ ok: true, data: { providers: [{ provider: session === 'gs' ? 'openai' : 'anthropic', limits: [] }] } });
+  });
+  const sessions = (...ids) => ids.map((id) => ({ id, state: 'idle' }));
+  const shown = async (machine, ...ids) => {
+    sources[0].fire('machines', [studio(sessions(...ids), { id: machine, host: false })]);
+    go('#/machines');
+    await settled();
+    go('#/stats');
+    await settled();
+    return textOf(root);
+  };
+  assert.match(await shown('a', 'lost', 'gs'), /OpenAI/);
+  assert.match(await shown('b', 'broken', 'gs'), /OpenAI/);
+  const refused = await shown('c', 'lost', 'none');
+  assert.match(refused, /No subscription usage reported/);
+  assert.doesNotMatch(refused, /is gone/);
+  const lost = await shown('d', 'lost', 'lost2');
+  assert.match(lost, /lost is gone/);
+  assert.doesNotMatch(lost, /lost2/);
+  // One that has it and can't say it isn't one without it.
+  assert.match(await shown('e', 'broken', 'none'), /broken has none/);
+});
