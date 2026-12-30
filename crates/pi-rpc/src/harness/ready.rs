@@ -182,6 +182,52 @@ mod tests {
         }
     }
 
+    /// The program is built again in the same place, and an older one can write
+    /// what we can't use.
+    #[test]
+    fn an_override_built_again_makes_another_version() {
+        let mut stand_in = StandIn::new();
+        let program = stand_in.binaries.gentle_ai.path.clone();
+        let build = |stand_in: &mut StandIn| {
+            // A new file, as a build leaves it, with other bytes at its end.
+            let new = program.with_file_name("new");
+            std::fs::copy(&program, &new).unwrap();
+            let mut file = File::options().append(true).open(&new).unwrap();
+            std::io::Write::write_all(&mut file, b"more").unwrap();
+            drop(file);
+            std::fs::rename(&new, &program).unwrap();
+            let built = binaries::dev_binary("the variable", &program).unwrap();
+            stand_in.binaries.gentle_ai = built;
+        };
+        build(&mut stand_in);
+        let first = ready(&stand_in).unwrap();
+        assert_eq!(ready(&stand_in).unwrap(), first);
+        assert_eq!(stand_in.runs(), 1);
+        let id = read(&stand_in.root, "active");
+        let own = &stand_in.binaries.gentle_ai;
+        assert!(id.starts_with(&format!("{}-", own.version)), "{id}");
+        let record = read(&stand_in.root, &format!("versions/{id}/made-with.json"));
+        let record: serde_json::Value = serde_json::from_str(&record).unwrap();
+        assert_eq!(record["gentleAi"], own.version);
+        assert_eq!(record["gentleAiSha256"], own.sha256);
+        assert_eq!(record["gentleAiPath"], program.to_str().unwrap());
+
+        build(&mut stand_in);
+        let second = ready(&stand_in).unwrap();
+        assert!(second != first && second.update_error.is_none());
+        assert_eq!(stand_in.runs(), 2);
+
+        let prompt = super::super::fixture::block("persona", "Old.");
+        write(&stand_in.dir.0, "fixture/.claude/CLAUDE.md", &prompt);
+        build(&mut stand_in);
+        let why = "Claude: gentle-ai block \"engram-protocol\" is missing";
+        let kept = Harness {
+            update_error: Some(why.into()),
+            ..second
+        };
+        assert_eq!(ready(&stand_in).unwrap(), kept);
+    }
+
     /// Changes, or removes, what the active version says it was made with.
     fn edit_record(stand_in: &StandIn, edit: fn(String) -> Option<String>) {
         let id = read(&stand_in.root, "active");

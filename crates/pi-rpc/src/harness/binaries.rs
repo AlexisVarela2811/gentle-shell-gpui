@@ -1,6 +1,8 @@
 //! Finds the programs the harness is generated with: the gentle-ai Gentle
-//! Shell bundles, verified, and the Engram to use. Nothing is downloaded.
+//! Shell runs, its verified one or the user's override, and the Engram to use.
+//! Nothing is downloaded.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -8,10 +10,12 @@ use ring::digest::{SHA256, digest};
 
 use crate::LaunchSpec;
 
-/// The verified gentle-ai of a `gentle-pi` package.
+/// The gentle-ai to generate with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GentleAi {
     pub path: PathBuf,
+    /// The one its package pins, or `dev-` and the start of its SHA-256 for an
+    /// override, which has none that can be known without running it.
     pub version: String,
     /// Its SHA-256, in hexadecimal.
     pub sha256: String,
@@ -24,20 +28,136 @@ pub struct Binaries {
     pub engram: Option<PathBuf>,
 }
 
+/// The variable that names an override of gentle-ai for one run.
+const DEV_BINARY: &str = "GENTLE_PI_GENTLE_AI_DEV_BINARY";
+
+/// What its file, `dev-binary.json`, says it is.
+const DEV_SCHEMA: &str = "gentle-pi.dev-binary/v1";
+
 /// The programs of the Gentle Shell this computer runs. Hashes gentle-ai
 /// (about 20 MB), so call it off any thread that must stay quick.
 pub fn find(cwd: &Path) -> Result<Binaries> {
     let spec = crate::resolve_backend(cwd)?;
-    let package = crate::gentle_pi_root(&spec).ok_or_else(|| {
+    let home = crate::home::home_dir();
+    Ok(Binaries {
+        gentle_ai: gentle_ai_of(&spec, |name| std::env::var_os(name), &home)?,
+        engram: engram(crate::find_program("engram"), &spec, cfg!(windows)),
+    })
+}
+
+/// The gentle-ai the Gentle Shell of `spec` runs, started with the variables
+/// `inherited`.
+fn gentle_ai_of(
+    spec: &LaunchSpec,
+    inherited: impl Fn(&str) -> Option<OsString>,
+    home: &Path,
+) -> Result<GentleAi> {
+    if let Some((origin, path)) = dev_override(spec, inherited, home)? {
+        return dev_binary(&origin, &path);
+    }
+    let package = crate::gentle_pi_root(spec).ok_or_else(|| {
         anyhow!(
             "Couldn't find the gentle-pi package {} runs.",
             spec.launcher.display()
         )
     })?;
-    Ok(Binaries {
-        gentle_ai: gentle_ai(&package, cfg!(windows))?,
-        engram: engram(crate::find_program("engram"), &spec, cfg!(windows)),
+    gentle_ai(&package, cfg!(windows))
+}
+
+/// The override of gentle-ai that is declared, and where, by the rules of
+/// gentle-pi's `lib/gentle-ai-binary.ts`: the variable, then the file in its
+/// config folder, which is the install's own when it is self-contained. An
+/// isolated Gentle Shell's isn't looked at, as gentle-pi doesn't.
+fn dev_override(
+    spec: &LaunchSpec,
+    inherited: impl Fn(&str) -> Option<OsString>,
+    home: &Path,
+) -> Result<Option<(String, PathBuf)>> {
+    let variable = |name: &str| {
+        let own = spec.env.iter().find(|(known, _)| known == name);
+        let value = own.map(|(_, value)| value.clone());
+        value
+            .or_else(|| inherited(name))
+            .filter(|value| !value.is_empty())
+    };
+    if let Some(path) = variable(DEV_BINARY) {
+        return Ok(Some((DEV_BINARY.into(), path.into())));
+    }
+    let own = spec.bundled.as_ref().filter(|install| !install.managed);
+    let config = match own.and_then(|_| spec.launcher.parent()?.parent()) {
+        Some(prefix) => prefix.join("config").join("gentle-ai"),
+        None => variable("GENTLE_PI_CONFIG_HOME")
+            .map_or_else(|| home.join(".pi").join("gentle-ai"), PathBuf::from),
+    };
+    let file = config.join("dev-binary.json");
+    if !file.exists() {
+        return Ok(None);
+    }
+    let origin = file.display().to_string();
+    match registered(&file) {
+        Ok(path) => Ok(Some((origin, path))),
+        Err(why) => Err(refused(&origin, &why)),
+    }
+}
+
+/// The path that `file`, a `dev-binary.json`, declares.
+fn registered(file: &Path) -> Result<PathBuf, String> {
+    let text = std::fs::read_to_string(file).map_err(|error| format!("can't be read: {error}"))?;
+    let said: serde_json::Value =
+        serde_json::from_str(&text).map_err(|_| "isn't valid JSON".to_owned())?;
+    let keys = said.as_object().filter(|keys| keys.len() == 2);
+    if !keys.is_some_and(|keys| keys.contains_key("schema") && keys.contains_key("path")) {
+        return Err(r#"must have exactly the keys "schema" and "path""#.into());
+    }
+    if said["schema"] != DEV_SCHEMA {
+        return Err(format!("must have the schema {DEV_SCHEMA}"));
+    }
+    let path = said["path"].as_str().filter(|path| !path.is_empty());
+    path.map(PathBuf::from).ok_or("must have a path".into())
+}
+
+/// The override at `path`, which `origin` declares. It is built again in the
+/// same place, so it is read each time.
+pub(super) fn dev_binary(origin: &str, path: &Path) -> Result<GentleAi> {
+    let sha256 = read_dev_binary(path).map_err(|why| refused(origin, &why))?;
+    Ok(GentleAi {
+        path: path.to_owned(),
+        version: format!("dev-{}", &sha256[..8]),
+        sha256,
     })
+}
+
+/// The SHA-256 of the override at `path`, once it is a program that can run.
+fn read_dev_binary(path: &Path) -> Result<String, String> {
+    let shown = path.display();
+    // As Node's `isAbsolute`: on Windows a path without its drive is too.
+    if !path.has_root() {
+        return Err(format!("must name an absolute path, not \"{shown}\""));
+    }
+    let details = std::fs::symlink_metadata(path)
+        .map_err(|_| format!("names {shown}, which doesn't exist"))?;
+    if !details.is_file() {
+        return Err(format!("names {shown}, which isn't a regular file"));
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::PermissionsExt::mode(&details.permissions()) & 0o111 == 0 {
+        return Err(format!("names {shown}, which isn't executable"));
+    }
+    let binary = std::fs::read(path)
+        .map_err(|error| format!("names {shown}, which can't be read: {error}"))?;
+    Ok(sha256(&binary))
+}
+
+fn refused(origin: &str, why: &str) -> anyhow::Error {
+    anyhow!(
+        "{origin} {why}. Fix or remove this override of gentle-ai: the bundled one isn't used \
+         instead."
+    )
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    let digest = digest(&SHA256, bytes);
+    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The gentle-ai `package` pins, once it matches the `integrity.json` its
@@ -66,11 +186,7 @@ pub fn gentle_ai(package: &Path, windows: bool) -> Result<GentleAi> {
                 integrity.display()
             )
         })?;
-    let actual: String = digest(&SHA256, &binary)
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let actual = sha256(&binary);
     if actual != expected {
         bail!(
             "{} doesn't match its integrity.json: its SHA-256 is {actual}, expected {expected}. \
@@ -310,5 +426,178 @@ mod tests {
         let spec = dir.spec("bin/gentle-shell", None);
         dir.write("runtime/engram-3.7.2/engram", "");
         assert_eq!(engram(None, &spec, false), None);
+    }
+
+    const DEV: &str = "GENTLE_PI_GENTLE_AI_DEV_BINARY";
+
+    impl TempDir {
+        /// An executable that says `text`.
+        fn program(&self, path: &str, text: &str) -> PathBuf {
+            let path = self.write(path, text);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = std::fs::Permissions::from_mode(0o755);
+                std::fs::set_permissions(&path, mode).unwrap();
+            }
+            path
+        }
+
+        /// Declares `program` in `folder`, as `gentle-pi` writes it.
+        fn declare(&self, folder: &str, program: &Path) -> PathBuf {
+            let text = serde_json::json!({"schema": "gentle-pi.dev-binary/v1", "path": program});
+            self.write(&format!("{folder}/dev-binary.json"), &text.to_string())
+        }
+
+        /// The gentle-ai of `spec`, with these variables and its home here.
+        fn chosen(&self, spec: &LaunchSpec, env: &[(&str, &Path)]) -> Result<GentleAi> {
+            let inherited = |name: &str| {
+                let found = env.iter().find(|(known, _)| *known == name)?;
+                Some(found.1.into())
+            };
+            gentle_ai_of(spec, inherited, &self.0.join("home"))
+        }
+
+        /// A package that has its gentle-ai, "abc".
+        fn whole(&self, package: &str) -> PathBuf {
+            let exe = exe("gentle-ai", cfg!(windows));
+            let folder = format!("{package}/.gentle-ai/v5.1.0");
+            self.write(&format!("{folder}/{exe}"), "abc");
+            self.write(&format!("{folder}/integrity.json"), &manifest(ABC));
+            self.pins(package)
+        }
+    }
+
+    /// Each install reads the one of its own config folder, in gentle-pi's
+    /// order.
+    #[test]
+    fn the_declared_dev_binary_of_each_install_is_used() {
+        let own = Path::new("own");
+        // A self-contained install: its folder, whatever the variable says.
+        let dir = TempDir::new();
+        let package = dir.whole("current/node_modules/gentle-pi");
+        let spec = dir.spec("bin/gentle-shell", Some((package, false)));
+        let (mine, other) = (dir.program("mine", "mine"), dir.program("other", "other"));
+        let there = dir.0.join("elsewhere");
+        dir.declare("elsewhere", &other);
+        let env = [("GENTLE_PI_CONFIG_HOME", &*there)];
+        assert_eq!(dir.chosen(&spec, &env).unwrap().version, "5.1.0");
+        dir.declare("config/gentle-ai", &mine);
+        assert_eq!(dir.chosen(&spec, &env).unwrap().path, mine);
+
+        // The managed one starts with its own variables.
+        let dir = TempDir::new();
+        let package = dir.whole("prefix/node_modules/gentle-pi");
+        let mut spec = dir.spec("bin/gentle-shell", Some((package, true)));
+        let config = dir.0.join("config");
+        spec.env = vec![("GENTLE_PI_CONFIG_HOME".into(), config.into())];
+        let mine = dir.program("mine", "mine");
+        dir.declare("config", &mine);
+        let env = [("GENTLE_PI_CONFIG_HOME", own)];
+        assert_eq!(dir.chosen(&spec, &env).unwrap().path, mine);
+
+        // npm's: the variable's folder, else the one in the home; never the
+        // one of an isolated Gentle Shell.
+        let dir = TempDir::new();
+        dir.whole("lib/node_modules/gentle-pi");
+        let package = r#"{"name": "gentle-pi"}"#;
+        dir.write("lib/node_modules/gentle-pi/package.json", package);
+        let spec = dir.spec("lib/node_modules/gentle-pi/bin/gentle-shell.mjs", None);
+        let (mine, other) = (dir.program("mine", "mine"), dir.program("other", "other"));
+        dir.declare("home/.gentle-shell/gentle-ai", &other);
+        let marker = dir.0.join("home/.gentle-shell/gentle-ai");
+        let marker = ("GENTLE_SHELL_CONFIG_HOME", &*marker);
+        assert_eq!(dir.chosen(&spec, &[marker]).unwrap().sha256, ABC);
+        dir.declare("home/.pi/gentle-ai", &mine);
+        let empty = ("GENTLE_PI_CONFIG_HOME", Path::new(""));
+        assert_eq!(dir.chosen(&spec, &[marker, empty]).unwrap().path, mine);
+        let there = dir.0.join("elsewhere");
+        dir.declare("elsewhere", &other);
+        let env = [("GENTLE_PI_CONFIG_HOME", &*there)];
+        assert_eq!(dir.chosen(&spec, &env).unwrap().path, other);
+    }
+
+    /// The variable goes before the file. The package needs no gentle-ai then,
+    /// and what is recorded is the override's.
+    #[test]
+    fn the_dev_binary_of_the_variable_goes_first_and_needs_no_bundled_one() {
+        let dir = TempDir::new();
+        let package = dir.pins("current/node_modules/gentle-pi");
+        let spec = dir.spec("bin/gentle-shell", Some((package, false)));
+        let program = dir.program("dev/gentle-ai", "abc");
+        dir.write("config/gentle-ai/dev-binary.json", "{");
+        let expected = GentleAi {
+            path: program.clone(),
+            version: "dev-ba7816bf".into(),
+            sha256: ABC.into(),
+        };
+        assert_eq!(dir.chosen(&spec, &[(DEV, &program)]).unwrap(), expected);
+        // Built again there: it is another one.
+        dir.program("dev/gentle-ai", "abcd");
+        let again = dir.chosen(&spec, &[(DEV, &program)]).unwrap();
+        assert_eq!(again.path, program);
+        assert!(again.sha256 != ABC && again.version != expected.version);
+    }
+
+    #[test]
+    fn a_dev_binary_that_cannot_be_used_is_an_error_that_names_it() {
+        let dir = TempDir::new();
+        // There is a good one, which nobody gets.
+        let package = dir.whole("current/node_modules/gentle-pi");
+        let spec = dir.spec("bin/gentle-shell", Some((package, false)));
+        let refused = |env: &[(&str, &Path)], origin: &str, why: &str| {
+            let error = dir.chosen(&spec, env).unwrap_err().to_string();
+            let rest =
+                "Fix or remove this override of gentle-ai: the bundled one isn't used instead.";
+            assert_eq!(error, format!("{origin} {why}. {rest}"));
+        };
+        let (gone, folder) = (dir.0.join("gone"), dir.0.join("bin"));
+        let program = dir.program("mine", "mine");
+        let relative = r#"must name an absolute path, not "mine""#.to_owned();
+        let missing = format!("names {}, which doesn't exist", gone.display());
+        let no_file = |path: &Path| format!("names {}, which isn't a regular file", path.display());
+        #[cfg_attr(windows, allow(unused_mut))]
+        let mut cases = vec![
+            (PathBuf::from("mine"), relative),
+            (gone, missing),
+            (folder.clone(), no_file(&folder)),
+        ];
+        #[cfg(unix)]
+        {
+            let link = dir.0.join("link");
+            std::os::unix::fs::symlink(&program, &link).unwrap();
+            let why = no_file(&link);
+            cases.push((link, why));
+            let plain = dir.write("plain", "mine");
+            let why = format!("names {}, which isn't executable", plain.display());
+            cases.push((plain, why));
+        }
+        for (path, why) in &cases {
+            refused(&[(DEV, path)], DEV, why);
+            let file = dir.declare("config/gentle-ai", path);
+            refused(&[], &file.display().to_string(), why);
+        }
+        let mine = serde_json::json!(program).to_string();
+        let keys = r#"must have exactly the keys "schema" and "path""#;
+        let schema = "must have the schema gentle-pi.dev-binary/v1";
+        let path = "must have a path";
+        for (text, why) in [
+            ("{", "isn't valid JSON"),
+            ("[]", keys),
+            (r#"{"schema": "gentle-pi.dev-binary/v1"}"#, keys),
+            (
+                &format!(r#"{{"schema": "gentle-pi.dev-binary/v1", "path": {mine}, "x": 1}}"#),
+                keys,
+            ),
+            (
+                &format!(r#"{{"schema": "gentle-pi.dev-binary/v2", "path": {mine}}}"#),
+                schema,
+            ),
+            (r#"{"schema": "gentle-pi.dev-binary/v1", "path": ""}"#, path),
+            (r#"{"schema": "gentle-pi.dev-binary/v1", "path": 1}"#, path),
+        ] {
+            let file = dir.write("config/gentle-ai/dev-binary.json", text);
+            refused(&[], &file.display().to_string(), why);
+        }
     }
 }
