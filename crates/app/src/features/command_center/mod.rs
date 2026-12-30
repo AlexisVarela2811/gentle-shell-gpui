@@ -15,6 +15,7 @@ mod notice;
 mod traffic;
 mod view;
 mod voice;
+mod welcome;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -48,6 +49,7 @@ use map::Map;
 use motion::{Turn, Unfolding};
 use notice::NoticeText;
 use voice::{Destination, Dictation};
+use welcome::{Move, Placed, Welcome};
 
 pub use view::{NEW_MENU, PROFILE_MENU, TARGET_MENU, needs_you_text};
 
@@ -87,6 +89,10 @@ pub enum CommandCenterEvent {
     LoadAll,
     /// Open the panel of the workspaces over this screen.
     Workspaces,
+    /// Ask for the folder of the first session. Nothing opens in it.
+    Folder,
+    /// Open the profiles.
+    Profiles,
     /// What is written and not sent, or who it is for, changed: it is to be
     /// saved ([`CommandCenter::unsent`]).
     Unsent,
@@ -205,7 +211,7 @@ pub struct CommandCenter {
     /// The options of a question that have a number.
     option_focus: [FocusHandle; KEYS],
     /// The parts of the panel that hold its buttons ([`Part`]).
-    part_focus: [FocusHandle; 5],
+    part_focus: [FocusHandle; 6],
     /// The rows of the subagents listed, by their id, of the resources, by
     /// where they are, and what the notice has.
     agent_focus: HashMap<String, FocusHandle>,
@@ -223,6 +229,22 @@ pub struct CommandCenter {
     drawn: OnScreen,
     /// The screen's measured size, px at 100 %.
     size: Rc<Cell<Size<f32>>>,
+    /// Where it begins in the window.
+    screen_top: Rc<Cell<Pixels>>,
+    /// The welcome, while nothing is open anywhere.
+    welcome: Option<Welcome>,
+    /// The rose greeted, and nothing was opened since.
+    greeted: bool,
+    /// The user pressed something while the screen had only the box, before
+    /// the welcome.
+    used: bool,
+    /// That was what it had on the last frame.
+    bare_drawn: bool,
+    /// Where the box was on the last frame, and its way to another place.
+    boxed: Rc<Cell<Option<Placed>>>,
+    moving: Option<Move>,
+    /// The default model of a new session, as the welcome says it.
+    model: Option<String>,
     map: Map,
     /// What the sessions, their subagents and the user tell each other, by
     /// the milliseconds since `began`.
@@ -342,6 +364,8 @@ enum Part {
     /// What folds the subagents away, over them.
     Fold,
     Subagents,
+    /// The ones of the welcome.
+    Ideas,
 }
 
 struct Said {
@@ -554,6 +578,14 @@ impl CommandCenter {
             press: None,
             drawn: (None, None, None),
             size: Rc::default(),
+            screen_top: Rc::default(),
+            welcome: None,
+            greeted: false,
+            used: false,
+            bare_drawn: false,
+            boxed: Rc::default(),
+            moving: None,
+            model: None,
             map: Map::new(window, cx),
             traffic: Traffic::default(),
             noted_beside: false,
@@ -1032,6 +1064,10 @@ impl CommandCenter {
             self.leave_dictation(cx);
         }
         self.picks_profile = None;
+        self.used = false;
+        self.bare_drawn = false;
+        self.boxed.set(None);
+        self.moving = None;
         self.lighting = None;
         self.traffic.unseen();
         self.read_agent(false, cx);
@@ -1341,8 +1377,13 @@ impl CommandCenter {
         (Some(talk.clone()), subagent.map(str::to_string), reading)
     }
 
-    fn on_mouse_press(&mut self, event: &MouseDownEvent) {
+    fn on_mouse_press(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         self.load.take_if(|load| !load.going);
+        if self.shows_whole(cx) {
+            // Nothing that couldn't be seen is pressed.
+            cx.stop_propagation();
+            return;
+        }
         self.press = (event.click_count <= 1).then(|| Press {
             on: self.drawn.clone(),
             key: None,
@@ -1350,6 +1391,7 @@ impl CommandCenter {
     }
 
     fn on_key_press(&mut self, event: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) {
+        self.shows_whole(cx);
         if !self.message_focused(window, cx) {
             self.load.take_if(|load| !load.going);
         }

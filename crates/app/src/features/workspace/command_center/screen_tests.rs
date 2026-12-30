@@ -30,6 +30,7 @@ mod traffic;
 mod truth;
 mod unopened;
 mod voice;
+mod welcome;
 
 use std::cell::Cell;
 use std::path::PathBuf;

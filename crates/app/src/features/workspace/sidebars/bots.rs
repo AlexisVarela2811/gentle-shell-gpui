@@ -1427,6 +1427,7 @@ impl Workspace {
     ) {
         self.close_popups(window, cx);
         self.set_tab_layout(TabLayout::Vertical, cx);
+        self.need_tabs_sidebar(cx);
         self.set_sidebar_compact(false, cx);
         self.bots
             .focus_handle(&Row::Header(target.clone()).focus_key(), cx)

@@ -72,6 +72,7 @@ pub mod remote_machines;
 pub mod remote_path;
 pub mod remote_tab_close;
 pub mod resources;
+pub mod rose;
 pub mod screen;
 pub mod scroll;
 pub mod session_stats;

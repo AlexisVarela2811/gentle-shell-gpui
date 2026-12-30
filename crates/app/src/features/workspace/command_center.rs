@@ -271,6 +271,8 @@ impl Workspace {
                 self.open_workspace_switcher(window, cx);
                 self.wait_for_pick(cx);
             }
+            CommandCenterEvent::Folder => self.choose_first_folder(window, cx),
+            CommandCenterEvent::Profiles => self.open_profiles_of_new(window, cx),
             CommandCenterEvent::NewSession(message, space) => {
                 let sites = self.spaces.iter().map(all_sessions::space_site);
                 let place = |id: &String| sites.clone().position(|site| site.id == *id);
@@ -325,6 +327,28 @@ impl Workspace {
                 cx.notify();
             }
         }
+    }
+
+    /// The explorer, to pick the folder the first session goes to: it becomes a
+    /// workspace, and nothing opens in it until something is sent.
+    fn choose_first_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (dir, recent) = (self.active_cwd(cx), self.recent_folders(cx));
+        let backend = crate::features::backend::saved();
+        let view = cx.new(|cx| ExplorerView::new(dir, recent, backend, window, cx).picking());
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &ExplorerEvent, window, cx| match event {
+                ExplorerEvent::Pick(folder) => {
+                    let space = this.workspace_at(folder.clone(), cx);
+                    this.close_overlay(window, cx);
+                    this.pick_space(space, window, cx);
+                }
+                ExplorerEvent::Close => this.close_overlay(window, cx),
+                _ => {}
+            },
+        );
+        self.show_overlay(Overlay::Explorer(view), subscription, window, cx);
     }
 
     /// The message that waits for a folder to be chosen, now that one was.
@@ -855,11 +879,15 @@ impl Workspace {
     pub(super) fn render_command_center(&self, cx: &mut Context<Self>) -> AnyElement {
         self.sync_command_center(cx);
         let view = self.command_center.as_ref().map(|(view, _)| view.clone());
+        // The welcome asks for the folder in its box.
+        let welcomes = view
+            .as_ref()
+            .is_some_and(|it| it.read(cx).draws_welcome(cx));
         v_flex()
             .size_full()
             .min_w_0()
             .children(view.map(|view| div().flex_1().min_h_0().min_w_0().child(view)))
-            .when(self.spaces.is_empty(), |screen| {
+            .when(self.spaces.is_empty() && !welcomes, |screen| {
                 screen.child(self.no_workspace(cx).flex_none().pb_4())
             })
             .into_any_element()
@@ -1024,7 +1052,7 @@ pub(super) mod tests {
         OpenTerminalAt, Overlay, PaletteAction, PaneFactories, PaneItem, PaneKind, SessionView,
         SplitRight, Tab, TabLayout, TabState, Workspace,
     };
-    use crate::features::remote::{OpenSession, SessionRef};
+    use crate::features::remote::{self, MachineState, OpenSession, SessionRef};
     use crate::features::session::InertTestBackend;
     use crate::features::sessions::SessionsEvent;
     use crate::features::workspaces::{SavedPane, SavedTab};
@@ -1266,8 +1294,18 @@ pub(super) mod tests {
         workspace.read_with(&cx, |ws, _| {
             assert!(matches!(ws.overlay, Some((Overlay::Welcome(_), _))));
         });
-        cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
+        // Its end leaves the Command center, with no folder asked for over it.
+        cx.update(|_, cx| {
+            let Some((Overlay::Welcome(view), _)) = &workspace.read(cx).overlay else {
+                panic!("no welcome screen");
+            };
+            view.clone().update(cx, |_, cx| {
+                cx.emit(crate::features::welcome::WelcomeEvent::Close)
+            });
+        });
+        cx.run_until_parked();
         workspace.read_with(&cx, |ws, _| {
+            assert!(ws.spaces.is_empty());
             assert!(ws.overlay.is_none());
             assert!(ws.home.is_some());
         });
@@ -1539,18 +1577,28 @@ pub(super) mod tests {
         assert_eq!(started.get(), 0);
     }
 
-    /// S1: with no workspace the screen still offers to open a folder.
+    /// S1: with no workspace the screen still offers to open a folder, and
+    /// opens none by itself: under the box, or in the box of the welcome.
     #[gpui::test]
     fn without_a_workspace_it_offers_to_open_a_folder(cx: &mut TestAppContext) {
-        let (workspace, mut cx) = workspace_window(cx);
-        act(&workspace, &mut cx, |ws, window, cx| {
-            ws.spaces.clear();
-            ws.show_launch(None, None, window, cx);
-            assert!(matches!(ws.overlay, Some((Overlay::Explorer(_), _))));
-            ws.close_overlay(window, cx);
-        });
-        assert!(at_home(&workspace, &mut cx));
-        assert_eq!(nodes("empty-open-folder", &mut cx).len(), 1);
+        for (known, under, inside) in [(true, 0, 1), (false, 1, 0)] {
+            let (workspace, mut cx) = workspace_window(cx);
+            act(&workspace, &mut cx, |ws, window, cx| {
+                cx.set_reduce_motion(true);
+                if !known {
+                    remote::load(None, None, false, cx);
+                    remote::set_this_machine(MachineState::Connecting, cx);
+                }
+                ws.spaces.clear();
+                ws.show_launch(None, None, window, cx);
+                assert!(ws.overlay.is_none());
+            });
+            assert!(at_home(&workspace, &mut cx));
+            assert_eq!(nodes("empty-open-folder", &mut cx).len(), under);
+            let asks = nodes("command-center-target", &mut cx).into_iter();
+            let asks = asks.filter(|it| it["aria"]["label"] == "in a folder you choose");
+            assert_eq!(asks.count(), inside);
+        }
     }
 
     /// S1: the count is of every workspace's sessions, and the entry says it.

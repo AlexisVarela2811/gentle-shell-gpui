@@ -532,10 +532,6 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn navigation_visible(&self) -> bool {
-        self.layout_profiles.current().navigation_visible()
-    }
-
     /// Capture live resize/visibility changes in just the active preset.
     pub(crate) fn presentation_snapshot(&self, cx: &App) -> LayoutProfiles {
         let mut profiles = self.layout_profiles.clone();

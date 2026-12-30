@@ -56,7 +56,7 @@ cargo build --profile dist -p gentle-shell-gpui   # as in a release
 
 | Argument | Effect |
 | --- | --- |
-| `FOLDER` | Selects (or creates) the workspace with that root. Ignored if it is not a directory. Without a folder, the last workspace is restored; with none saved, none is created and the folder explorer opens (on the launch folder, `cli::default_cwd`) to choose the first one. Closing it leaves the window empty, with **Open folder** to reopen it. |
+| `FOLDER` | Selects (or creates) the workspace with that root. Ignored if it is not a directory. Without a folder, the last workspace is restored; with none saved, none is created: the Command center welcomes, and asks for the folder (its explorer starts on the launch folder, `cli::default_cwd`) when the first message is sent, or from **in a folder you choose**. |
 | `--cwd` | Without `FOLDER`, opens the folder the app was launched in (`cli::launch_dir`) as a workspace instead of restoring the last one. It is what `gsd` passes; a plain launch (Start menu, Finder, Dock) never uses its launch folder this way. A `FOLDER` that doesn't exist is ignored without falling back to the launch folder. |
 | `--tab t`, `--tab a` (hidden) | Used by `gsd t` and `gsd a` to open one terminal or agent tab in the caller’s current folder. A positional `t` or `a` passed directly to the app still means a folder. |
 | `-p TEXT`, `--prompt TEXT` | Opens a new agent tab and, once the backend starts, runs the text as if it had been typed in the composer (`SessionView::run_text` in `features/session/submit.rs`). |

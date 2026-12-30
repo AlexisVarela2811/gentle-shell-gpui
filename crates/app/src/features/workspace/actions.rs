@@ -933,6 +933,10 @@ impl Workspace {
         };
         self.overlay = None;
         self.no_folder_chosen(cx);
+        // The screen may have changed it.
+        if self.welcomed == welcomes::Welcomes::Yes {
+            self.read_default_model(cx);
+        }
         if retry {
             self.retry_failed_sessions(window, cx);
         }
