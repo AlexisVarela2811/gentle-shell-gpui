@@ -75,8 +75,8 @@ fn sign_in_or_install(mut options: Options) -> Result<()> {
         } else {
             command.args(claude::LOGIN);
         }
-        // The app opens the page, on the person's computer. Windows' programs
-        // don't look at this.
+        // The app opens the page, on the person's computer. Nothing stops
+        // Windows' programs: there they say that they `opened` it.
         #[cfg(unix)]
         command
             .env("BROWSER", "true")
@@ -323,7 +323,11 @@ impl Running {
                 return Ok(());
             };
             self.has_page = true;
-            say(&json!({"type": "event", "event": {"type": "auth_url", "url": page}}))?;
+            let mut event = json!({"type": "auth_url", "url": page});
+            if cfg!(windows) {
+                event["opened"] = json!(true);
+            }
+            say(&json!({"type": "event", "event": event}))?;
             // Not each says when it reads one.
             return self.ask();
         }

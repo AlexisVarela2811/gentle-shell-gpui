@@ -2571,7 +2571,10 @@ mod tests {
                     cx.simulate_click(next.center(), Default::default());
                 }
                 assert_eq!(next_record(&mut cx, &relay), asked(&login));
-                says(json!({"type": "event", "event": {"type": "auth_url", "url": url}}));
+                // What the other machine opened there is opened here all the same.
+                says(
+                    json!({"type": "event", "event": {"type": "auth_url", "url": url, "opened": true}}),
+                );
                 if url == page {
                     let deadline = Instant::now() + Duration::from_secs(5);
                     while cx.opened_url().as_deref() != Some(page) {

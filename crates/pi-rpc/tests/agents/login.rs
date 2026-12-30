@@ -125,7 +125,11 @@ impl SignIn {
 
     /// The page and the question for the code, which come together; its id.
     fn asked(&self, page: &str) -> Value {
-        let event = json!({"type": "auth_url", "url": page});
+        let mut event = json!({"type": "auth_url", "url": page});
+        // Windows' programs can't be kept from opening it.
+        if cfg!(windows) {
+            event["opened"] = json!(true);
+        }
         assert_eq!(self.next(), json!({"type": "event", "event": event}));
         self.asked_code()
     }

@@ -174,14 +174,21 @@ impl ProvidersView {
             LoginMessage::Event(event) => {
                 if let Some(flow) = &mut self.flow {
                     match event {
-                        AuthEvent::AuthUrl { url, instructions } => {
+                        AuthEvent::AuthUrl {
+                            url,
+                            instructions,
+                            opened,
+                        } => {
                             // An agent's is checked here too, whoever says it.
                             let page = match flow.agent {
                                 Some(agent) => page_to_open(agent.program(), &url),
                                 None => Some(url),
                             };
                             if let Some(url) = page {
-                                cx.open_url(&url);
+                                // What another machine opened isn't here.
+                                if !opened || self.machine.is_some() {
+                                    cx.open_url(&url);
+                                }
                                 flow.auth_url = Some((url, instructions));
                             } else {
                                 let why = language::text(cx, "providers.agent.other_page");
@@ -421,5 +428,45 @@ impl ProvidersView {
         }
         self.flow = None;
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Flow, Mode, ProvidersView};
+    use pi_rpc::remote::relay::Agent;
+    use pi_rpc::{AuthEvent, LoginMessage};
+
+    /// The page the program opened on this computer isn't opened again.
+    #[gpui_kit::test]
+    fn a_page_opened_here_already_is_only_shown(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let page = "https://claude.ai/oauth/authorize?code=true";
+        let view = cx.add_window(|window, cx| ProvidersView::blank(Mode::Login, window, cx));
+        for (opened, opens) in [(true, None), (false, Some(page))] {
+            view.update(cx, |this, window, cx| {
+                this.flow = Some(Flow {
+                    provider: "Claude".into(),
+                    agent: Some(Agent::Claude),
+                    install: false,
+                    answered: false,
+                    log: Vec::new(),
+                    auth_url: None,
+                    device: None,
+                    prompt: None,
+                    finished: None,
+                });
+                let event = AuthEvent::AuthUrl {
+                    url: page.into(),
+                    instructions: None,
+                    opened,
+                };
+                this.handle(LoginMessage::Event(event), window, cx);
+                let shown = this.flow.as_ref().and_then(|flow| flow.auth_url.as_ref());
+                assert_eq!(shown.map(|(url, _)| url.as_str()), Some(page));
+            })
+            .unwrap();
+            assert_eq!(cx.opened_url().as_deref(), opens);
+        }
     }
 }

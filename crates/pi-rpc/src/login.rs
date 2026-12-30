@@ -93,6 +93,10 @@ pub enum AuthEvent {
     AuthUrl {
         url: String,
         instructions: Option<String>,
+        /// Whether the program that signs in opened it already, on the
+        /// computer it runs on.
+        #[serde(default)]
+        opened: bool,
     },
     DeviceCode {
         #[serde(rename = "userCode")]
