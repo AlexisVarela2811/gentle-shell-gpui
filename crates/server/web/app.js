@@ -5912,7 +5912,9 @@ export function conversation(machineId, sessionId) {
           return h('li', { class: live ? 'live' : '' },
             h('div', { class: 'rh' }, h('b', {}, a.agent || a.id), h('span', { class: `st ${live ? 'working' : a.status === 'failed' ? 'error' : 'on'}` }, a.status)),
             does.get(a.id),
-            h('p', { class: 'meta' }, [a.model && withNames(a.model), a.thinking, a.turns != null ? `${a.turns} turns` : '', a.toolCalls != null ? `${a.toolCalls} tools` : '', money(a.usage?.cost)].filter(Boolean).join(' · ')),
+            h('p', { class: 'meta' }, [a.model && withNames(a.model), a.thinking, a.turns != null ? `${a.turns} turns` : '', a.toolCalls != null ? `${a.toolCalls} tools` : '',
+              // 0 while it works is one not known yet, as in the app.
+              live && !a.usage?.cost ? '' : money(a.usage?.cost)].filter(Boolean).join(' · ')),
             live && offers('cancel_subagent') ? h('button', { class: 'btn sec small warn', type: 'button', onclick: async (e) => {
               e.currentTarget.disabled = true;
               try {

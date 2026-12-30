@@ -22,6 +22,8 @@ pub(super) struct Task {
     /// answer), `completed`, `failed` or `cancelled`.
     pub status: &'static str,
     pub tokens: u64,
+    /// In dollars, once it is known: never a guess.
+    pub cost: Option<f64>,
     pub model: Option<String>,
     /// Why it failed, when that is known.
     pub error: Option<String>,
@@ -49,6 +51,7 @@ impl Task {
             prompt: prompt.map(Into::into),
             status: "running",
             tokens: 0,
+            cost: None,
             model: None,
             error: None,
             ours: false,
@@ -131,7 +134,7 @@ impl Task {
     pub fn listed(&self) -> Value {
         let mut entry = json!({"id": self.id, "agent": self.agent, "status": self.status,
             "lastStep": self.status, "turns": self.turns, "toolCalls": self.tool_calls,
-            "usage": {"total": self.tokens, "cost": 0}});
+            "usage": {"total": self.tokens, "cost": self.cost}});
         if let Some(model) = &self.model {
             entry["model"] = json!(model);
         }

@@ -461,9 +461,10 @@ fn a_prompt_streams_and_is_saved() {
     let file = pi.file();
     pi.get(json!({"type": "get_available_models"}));
     assert_eq!(pi.prompt("hi"), json!({"disposition": "started"}));
+    // Whoever started it as a role reads its cost here.
     assert_eq!(
         pi.settled(),
-        json!({"type": "agent_settled", "aborted": false})
+        json!({"type": "agent_settled", "aborted": false, "cost": 0.25})
     );
     // Before the run, the effort claude has.
     assert_eq!(
@@ -1823,7 +1824,8 @@ fn subagents_show_apart_and_can_be_stopped() {
         .collect();
     let last = &lists.last().unwrap()["data"]["agents"][0];
     assert_eq!(last["lastStep"], "cancelled");
-    assert_eq!(last["usage"], json!({"total": 77, "cost": 0}));
+    // Claude doesn't tell what each of its own cost.
+    assert_eq!(last["usage"], json!({"total": 77, "cost": null}));
     let answer = pi.desktop("list_subagents", json!({}));
     assert_eq!(answer["data"]["agents"][0]["status"], "cancelled");
     let end = pi.all("tool_execution_end")[0];

@@ -842,6 +842,12 @@ impl Children {
                     error.unwrap_or("the model gave an error").into()
                 });
                 task.tokens += message["usage"]["totalTokens"].as_u64().unwrap_or_default();
+                // The messages of the others always say 0: they don't know it.
+                if let Runner::GentleShell = child.role.runner
+                    && let Some(cost) = message["usage"]["cost"]["total"].as_f64()
+                {
+                    task.cost = Some(task.cost.unwrap_or_default() + cost);
+                }
                 task.model = message["model"].as_str().map(Into::into);
             }
             Some("tool_execution_start") => {
@@ -862,6 +868,10 @@ impl Children {
                 task.tool_end(&word(&record["toolCallId"]), &output, is_error);
             }
             Some("agent_settled") => {
+                // Claude's, of all it did.
+                if let Some(cost) = record["cost"].as_f64() {
+                    task.cost = Some(cost);
+                }
                 let outcome = match child.error.take() {
                     _ if record["aborted"] == true => {
                         Outcome::Failed("it was stopped before it finished".into())

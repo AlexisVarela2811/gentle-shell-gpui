@@ -2338,7 +2338,7 @@ mod tests {
             Some("anthropic/claude-sonnet-4"),
             DesktopAgentUsage {
                 total: 15234,
-                cost: 0.0421,
+                cost: Some(0.0421),
                 input: Some(12000),
                 output: Some(3234),
                 cache: Some(5000),
@@ -2362,7 +2362,7 @@ mod tests {
             None,
             DesktopAgentUsage {
                 total: 0,
-                cost: 0.0,
+                cost: Some(0.0),
                 input: None,
                 output: None,
                 cache: None,
@@ -2389,7 +2389,7 @@ mod tests {
             reasoning: None,
         };
 
-        let mut in_flight = agent(None, usage(0.0));
+        let mut in_flight = agent(None, usage(Some(0.0)));
         let helper = Helper::Structured(&in_flight, None);
         assert_eq!(helper.cost(), None);
         assert_eq!(helper.figures(0), "188k");
@@ -2400,9 +2400,19 @@ mod tests {
         assert_eq!(settled.cost(), Some(0.0));
         assert_eq!(settled.figures(0), "188k · $0.0000");
 
+        // One that says it doesn't know it isn't free, though it ended.
+        let told_none = agent(None, usage(None));
+        let told_none = DesktopAgent {
+            status: "completed".into(),
+            ..told_none
+        };
+        let unknown = Helper::Structured(&told_none, None);
+        assert_eq!(unknown.cost(), None);
+        assert_eq!(unknown.figures(0), "188k");
+
         // A cost already reported while it runs is shown.
         in_flight.status = "running".into();
-        in_flight.usage.cost = 0.0421;
+        in_flight.usage.cost = Some(0.0421);
         let priced = Helper::Structured(&in_flight, None);
         assert_eq!(priced.cost(), Some(0.0421));
         assert_eq!(priced.figures(0), "188k · $0.0421");

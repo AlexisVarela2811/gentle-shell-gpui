@@ -904,7 +904,13 @@ impl Pi {
             self.dialogs.clear();
         }
         self.emit(&json!({"type": "agent_end", "messages": [], "willRetry": false}));
-        self.emit(&json!({"type": "agent_settled", "aborted": aborted}));
+        let mut settled = json!({"type": "agent_settled", "aborted": aborted});
+        // For who started it as a role: its messages don't tell.
+        let cost = self.log.totals.cost;
+        if cost > 0.0 {
+            settled["cost"] = json!(cost);
+        }
+        self.emit(&settled);
         self.answer_aborts();
     }
 

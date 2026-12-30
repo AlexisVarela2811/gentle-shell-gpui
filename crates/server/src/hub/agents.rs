@@ -547,7 +547,46 @@ pub fn checked_about(about: &Value) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    use pi_rpc::desktop_rpc::{DesktopAgentStep, DesktopAgentUsage};
+
     use super::*;
+
+    #[test]
+    fn a_subagents_cost_is_left_out_when_nobody_knows_it() {
+        for (cost, shown) in [(None, None), (Some(0.), Some(json!(0.)))] {
+            let one = DesktopAgent {
+                id: "a".into(),
+                agent: "worker".into(),
+                status: "completed".into(),
+                model: None,
+                model_source: None,
+                fallback_from: None,
+                thinking: None,
+                last_step: DesktopAgentStep::Completed,
+                turns: None,
+                tool_calls: None,
+                active_tool: None,
+                usage: DesktopAgentUsage {
+                    total: 5,
+                    cost,
+                    input: None,
+                    output: None,
+                    cache: None,
+                    reasoning: None,
+                },
+            };
+            let helper = Helper {
+                id: &one.id,
+                agent: &one.agent,
+                status: &one.status,
+                live: None,
+                listed: Some(&one),
+            };
+            let mut about = json!({});
+            figures(&helper, &mut about);
+            assert_eq!(about.get("cost"), shown.as_ref());
+        }
+    }
 
     #[test]
     fn subagents_from_any_server_are_cut_and_only_what_is_known() {

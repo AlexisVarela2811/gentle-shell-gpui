@@ -396,6 +396,28 @@ fn it_shows_as_a_subagent() {
     assert_eq!(task.thread.items[1], said);
 }
 
+/// Claude tells its cost as it ends, and not in its messages.
+#[test]
+fn claudes_cost_shows_once_it_tells_it() {
+    let child = Folder::of("claude");
+    let mut steps = holds("Done");
+    steps.pop();
+    steps.push(claude::done(0.25));
+    child.script(0, &steps);
+    let folder = session("claude", &[&child]);
+    let mut pi = folder.start_with(&["--wait-ms", LONG]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    let call = mcp.call("run_agent", task("explorer", "Look"));
+    let agents = listed(&mut pi, |agents| are(agents, &["running"]));
+    assert_eq!(agents[0]["usage"], json!({"total": 0, "cost": null}));
+    std::fs::write(child.dir.join("go"), "").unwrap();
+    mcp.result(call);
+    let agents = listed(&mut pi, |agents| are(agents, &["completed"]));
+    assert_eq!(agents[0]["usage"], json!({"total": 100, "cost": 0.25}));
+    // The session's own total is of its own conversation.
+    assert_eq!(pi.get(json!({"type": "get_session_stats"}))["cost"], 0.0);
+}
+
 /// The end of agy's turn ends its own subagents, not these.
 #[test]
 fn the_user_can_stop_one_and_the_end_of_a_turn_does_not() {
@@ -956,6 +978,9 @@ fn antigravity_is_refused_what_the_role_does_not_have() {
         "model": "claude-small"});
     let (said, _) = mcp.run("run_agent", ask);
     assert!(said.ends_with("finished.\n\nDone"), "{said}");
+    // It never tells its cost.
+    let agents = listed(&mut pi, |_| true);
+    assert_eq!(agents[0]["usage"]["cost"], Value::Null);
     for id in ["r1", "r2"] {
         let outcome = json!({"outcome": "selected", "optionId": "deny"});
         assert_eq!(child.reply_to(id)["result"], json!({"outcome": outcome}));
@@ -1282,6 +1307,37 @@ fn any_other_provider_runs_in_gentle_shell() {
     }
     let got = args(&shell, 6);
     assert!(got.contains(&"--no-tools".to_string()), "{got:?}");
+}
+
+/// Each of its messages tells its cost; one of a free model, that it is none.
+#[test]
+fn gentle_shells_cost_is_the_sum_of_its_messages() {
+    let shell = Folder::of("gentle-shell");
+    let says = |cost: f64| {
+        let [mut message, settled] = gentle_shell_says(json!("Done"));
+        message["say"]["message"]["usage"]["cost"] = json!({"total": cost});
+        [message, settled]
+    };
+    let mut steps = takes_the_prompt().to_vec();
+    steps.push(says(0.5)[0].clone());
+    steps.extend(says(0.25));
+    shell.script(1, &steps);
+    let mut steps = takes_the_prompt().to_vec();
+    steps.extend(says(0.0));
+    shell.script(2, &steps);
+    let mut folder = session("claude", &[]);
+    let program = shell.program().into();
+    folder.vars.push(("GENTLE_SHELL_BIN", program));
+    let mut pi = folder.start_with(&["--wait-ms", LONG]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    for _ in 0..2 {
+        let ask = json!({"role": "explorer", "task": "x", "provider": "openai", "model": "gpt"});
+        let (said, failed) = mcp.run("run_agent", ask);
+        assert!(!failed, "{said}");
+    }
+    let agents = listed(&mut pi, |_| true);
+    assert_eq!(agents[0]["usage"], json!({"total": 14, "cost": 0.75}));
+    assert_eq!(agents[1]["usage"], json!({"total": 7, "cost": 0.0}));
 }
 
 /// What Pi takes for one MCP tool, for a server's and for all; `asks.test.mjs`

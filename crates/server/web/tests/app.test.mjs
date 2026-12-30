@@ -9855,6 +9855,23 @@ for (const [what, subagents, tasks] of [
   });
 }
 
+test('a conversation’s subagents say their cost only when it is known', async (t) => {
+  const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
+  const agents = [['completed', null], ['running', 0], ['completed', 0], ['completed', 0.27]]
+    .map(([status, cost], n) => ({ id: `a${n}`, agent: 'worker', status, lastStep: status, turns: 1, usage: { total: 5, cost } }));
+  t.mock.method(globalThis, 'fetch', async (path, options) => {
+    if (path.startsWith('api/session-details?')) return answer({ error: 'unknown request' });
+    if (JSON.parse(options.body).method === 'capabilities') return gentleShellSays();
+    return answer({ ok: true, success: true, data: JSON.parse(options.body).method === 'list_subagents' ? { agents } : {} });
+  });
+  env.stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });
+  await settled();
+  await all(env.root).find((n) => n.getAttribute?.('aria-label')?.startsWith('Subagents:')).click();
+  await settled();
+  const said = byTag(sheetBodyOf(env), 'LI').map((li) => classed(li, 'meta').map(textOf)[0]);
+  assert.deepEqual(said, ['1 turns', '1 turns', '1 turns · $0.000', '1 turns · $0.270']);
+});
+
 test('a conversation’s subagents are listed, and can be stopped, before their tasks arrive', async (t) => {
   const env = conversationOf(t, { id: 's1', state: 'working', title: 'Work', cwd: '/work/x' });
   let tell;
@@ -10368,7 +10385,7 @@ test('Command center: a subagent’s card says what it runs on, spent and took, 
   const rows = () => classed(c.panel(), 'kv').map((row) => row.childNodes.map(textOf).join(': '));
   assert.deepEqual(rows(), ['Model: lab/big-1 · high', 'Tokens: 34,210', 'Cost: $0.270', 'Time: 1m 5s', 'Turns: 3', 'Tools used: 7']);
   assert.match(textOf(c.panel()), /What it did isn’t known here/);
-  c.details['z/w1'] = { subagent: { ...one, needs: 'nothing' } };
+  c.details['z/w1'] = { subagent: { ...one, needs: 'nothing', cost: null } };
   await c.tap(buttonNamed(c.panel(), 'Back to “Talk z”') || 'See “Talk z”');
   await c.tap(classed(c.panel(), 'subagent')[0]);
   assert.deepEqual(rows(), []);
