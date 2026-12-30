@@ -2428,9 +2428,8 @@ mod tests {
 
     #[gpui::test]
     fn a_scene_holding_still_is_one_picture_and_asks_for_no_draws(cx: &mut TestAppContext) {
-        if crate::features::workspace::isolated_with_shell(
+        if crate::features::workspace::isolate_test_homes(
             "shared::backdrop::tests::a_scene_holding_still_is_one_picture_and_asks_for_no_draws",
-            false,
         ) {
             return;
         }

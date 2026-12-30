@@ -40,7 +40,7 @@ pub struct Still {
 pub fn draw(commands: &[f64], points: &[f64], size: (f32, f32), scale: f32) -> Option<Still> {
     let mut canvas = Canvas::new(snap(size.0, scale), snap(size.1, scale))?;
     let mut rest = Vec::new();
-    let mut kept = Kept::new(size);
+    let mut kept = Kept::new(canvas.width as usize, canvas.height as usize);
     let mut glows = HashMap::new();
     let started = Instant::now();
     for command in commands.as_chunks::<STRIDE>().0 {
@@ -48,7 +48,7 @@ pub fn draw(commands: &[f64], points: &[f64], size: (f32, f32), scale: f32) -> O
             return None;
         }
         let glyph = command[0] as u32 == 3;
-        if let Some(area) = area(command, points)
+        if let Some(area) = area(command, points, scale)
             && (glyph || kept.touches(area))
         {
             kept.add(area);
@@ -74,47 +74,63 @@ fn snap(at: f32, scale: f32) -> i32 {
     (at.abs() - 0.5).ceil().copysign(at) as i32
 }
 
-/// The left, top, right and bottom a command may draw in, in logical pixels;
-/// `None` when it draws nothing.
-fn area(c: &Command, points: &[f64]) -> Option<[f64; 4]> {
-    let around = |x: f64, y: f64, rx: f64, ry: f64| [x - rx, y - ry, x + rx, y + ry];
+/// The left, top, right and bottom device pixels a command may draw on, as
+/// [`Canvas::draw`] places it; `None` when it draws nothing.
+fn area(c: &Command, points: &[f64], scale: f32) -> Option<[i32; 4]> {
+    let at = |i: usize| c[i] as f32;
+    // What isn't snapped covers every pixel it reaches into.
+    let reached = |[l, t, r, b]: [f32; 4]| {
+        [
+            (l * scale).floor() as i32,
+            (t * scale).floor() as i32,
+            (r * scale).ceil() as i32,
+            (b * scale).ceil() as i32,
+        ]
+    };
     Some(match c[0] as u32 {
-        1 | 5 => [c[1], c[2], c[1] + c[3], c[2] + c[4]],
-        2 => around(c[1], c[2], c[3], c[4]),
+        1 | 5 => pixels_of([at(1), at(2), at(3), at(4)], scale),
+        2 => {
+            let (x, y, rx, ry) = (at(1), at(2), at(3), at(4));
+            pixels_of([x - rx, y - ry, rx * 2., ry * 2.], scale)
+        }
         // The glyph's line: a monospace font's is at most 1.4 em tall.
         3 => {
-            let half = c[3].clamp(4., 200.) * 0.7;
-            around(c[1], c[2], half, half)
+            let (x, y, half) = (at(1), at(2), at(3).clamp(4., 200.) * 0.7);
+            reached([x - half, y - half, x + half, y + half])
         }
-        4 => around(c[1], c[2], c[3], c[3]),
+        4 => {
+            let (x, y, r) = (at(1), at(2), at(3));
+            pixels_of([x - r, y - r, r * 2., r * 2.], scale)
+        }
         6 => {
-            let half = c[5].max(0.5) / 2.;
-            [
-                c[1].min(c[3]) - half,
-                c[2].min(c[4]) - half,
-                c[1].max(c[3]) + half,
-                c[2].max(c[4]) + half,
-            ]
+            let half = at(5).max(0.5) / 2.;
+            reached([
+                at(1).min(at(3)) - half,
+                at(2).min(at(4)) - half,
+                at(1).max(at(3)) + half,
+                at(2).max(at(4)) + half,
+            ])
         }
         7 | 8 => {
             // A miter reaches as far as twice the line's width.
-            let reach = if c[0] == 7. { c[3].max(0.) * 2. } else { 0. };
-            let mut around: Option<[f64; 4]> = None;
+            let reach = if c[0] == 7. { at(3).max(0.) * 2. } else { 0. };
+            let mut around: Option<[f32; 4]> = None;
             for (run, _) in subpaths(points, c[1], c[2]) {
-                for &[x, y] in run {
+                for p in run {
+                    let (x, y) = (p[0] as f32, p[1] as f32);
                     let [l, t, r, b] = around.unwrap_or([x, y, x, y]);
                     around = Some([l.min(x), t.min(y), r.max(x), b.max(y)]);
                 }
             }
             let [l, t, r, b] = around?;
-            [l - reach, t - reach, r + reach, b + reach]
+            reached([l - reach, t - reach, r + reach, b + reach])
         }
         _ => return None,
     })
 }
 
-/// Where the commands left to the window draw, a logical pixel each: what
-/// touches one must stay over it.
+/// The device pixels the commands left to the window draw on: what touches
+/// one must stay over it.
 struct Kept {
     width: usize,
     height: usize,
@@ -123,24 +139,24 @@ struct Kept {
 }
 
 impl Kept {
-    fn new(size: (f32, f32)) -> Self {
+    fn new(width: usize, height: usize) -> Self {
         Self {
-            width: size.0.ceil() as usize,
-            height: size.1.ceil() as usize,
+            width,
+            height,
             pixels: Vec::new(),
         }
     }
 
     /// The columns and rows of `area` inside the window.
-    fn inside(&self, [l, t, r, b]: [f64; 4]) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
-        let clip = |from: f64, to: f64, end: usize| {
-            let to = (to.ceil().max(0.) as usize).min(end);
-            (from.floor().max(0.) as usize).min(to)..to
+    fn inside(&self, [l, t, r, b]: [i32; 4]) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+        let clip = |from: i32, to: i32, end: usize| {
+            let to = (to.max(0) as usize).min(end);
+            (from.max(0) as usize).min(to)..to
         };
         (clip(l, r, self.width), clip(t, b, self.height))
     }
 
-    fn add(&mut self, area: [f64; 4]) {
+    fn add(&mut self, area: [i32; 4]) {
         if self.pixels.is_empty() {
             self.pixels = vec![false; self.width * self.height];
         }
@@ -151,7 +167,7 @@ impl Kept {
         }
     }
 
-    fn touches(&self, area: [f64; 4]) -> bool {
+    fn touches(&self, area: [i32; 4]) -> bool {
         if self.pixels.is_empty() {
             return false;
         }
@@ -569,6 +585,23 @@ mod tests {
         assert_eq!(pixel(&still, 10, 10), [0, 0, 255, 255]);
         assert_eq!(pixel(&still, 25, 25), [0, 0, 255, 255]);
         assert_eq!(pixel(&still, 35, 4), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn shapes_apart_that_share_a_device_pixel_keep_their_order() {
+        // Kept for the glyph it covers, and ending halfway into the 32nd
+        // device pixel, where the rect right after it starts.
+        let points = [[10., 8.], [21., 8.], [21., 12.], [10., 12.], [f64::NAN, 1.]];
+        let over = [7., 0., 5., 0., RED, 1., 0., 0., 0., 0.];
+        let beside = rect(21., 8., 5., 4., BLUE, 1.);
+        let commands = [glyph(10., 10.), over, beside];
+        let draw = |scale| {
+            let (commands, points) = (commands.as_flattened(), points.as_flattened());
+            draw(commands, points, (40., 40.), scale).unwrap().rest
+        };
+        assert_eq!(draw(1.5), commands.as_flattened());
+        // On whole pixels they don't touch.
+        assert_eq!(draw(2.), commands[..2].as_flattened());
     }
 
     #[test]
