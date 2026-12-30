@@ -251,6 +251,19 @@ fn idle_sweep_floor() -> u64 {
     IDLE_SWEEP_FLOOR
 }
 
+/// Read the login shell again when its last read failed, before an agent
+/// starts. It may take 5 s: never under a lock other sessions wait for.
+fn retry_failed_login_path() {
+    #[cfg(debug_assertions)]
+    if let Some(seconds) = std::env::var("GENTLE_SHELL_SERVER_TEST_LOGIN_RETRY_SECS")
+        .ok()
+        .and_then(|seconds| seconds.parse().ok())
+    {
+        return pi_rpc::retry_failed_login_path(Duration::from_secs(seconds));
+    }
+    pi_rpc::retry_failed_login_path(pi_rpc::FAILED_READ_RETRY);
+}
+
 /// The seconds saved in `file` of the state folder, or `default`.
 fn load_seconds(dir: &Path, file: &str, default: u64) -> u64 {
     let path = dir.join(file);
@@ -3826,10 +3839,13 @@ impl Server {
         }
         eprintln!("session {id}: waking");
         let spawned = match bot {
-            Some(bot_id) => bot_backend(&cwd).and_then(|spec| {
-                self.spawn_bot(&spec, &bot_id, resume.as_deref())
-                    .map(|(process, incoming, file)| (process, incoming, Some(file)))
-            }),
+            Some(bot_id) => {
+                retry_failed_login_path();
+                bot_backend(&cwd).and_then(|spec| {
+                    self.spawn_bot(&spec, &bot_id, resume.as_deref())
+                        .map(|(process, incoming, file)| (process, incoming, Some(file)))
+                })
+            }
             None => Self::spawn_agent(&cwd, launch.as_ref(), resume.as_deref())
                 .map(|(process, incoming)| (process, incoming, resume)),
         };
@@ -4315,6 +4331,9 @@ impl Server {
     ) -> Result<Option<Run>, String> {
         let bot = assignments::definition(&self.paths, bot_id)?;
         let history = self.paths.bot_assignments(bot_id);
+        if start {
+            retry_failed_login_path();
+        }
         let (assignment, mut run, cwd, spec) = {
             let mut launching = self.assignment_writes.lock().unwrap();
             let assignment = assignments::list(&history, bot_id)?
@@ -4542,6 +4561,7 @@ impl Server {
         launch: Option<&Launch>,
         resume: Option<&str>,
     ) -> Result<(Arc<PiProcess>, async_channel::Receiver<Incoming>), String> {
+        retry_failed_login_path();
         let mut spec = match launch {
             Some(launch) => pi_rpc::resolve_backend_with(cwd, &launch.options()),
             None => pi_rpc::resolve_backend(cwd),
@@ -4559,6 +4579,7 @@ impl Server {
     /// follow its agent.
     fn start(self: &Arc<Self>, mut start: Start) -> Result<(), String> {
         let (process, incoming) = if let Some(bot_id) = &start.bot_id {
+            retry_failed_login_path();
             let spec = bot_backend(&start.cwd)?;
             let (process, incoming, file) =
                 self.spawn_bot(&spec, bot_id, start.resume.as_deref())?;
@@ -4670,6 +4691,8 @@ impl Server {
         // owns.
         let gate = self.wake_gate(id)?;
         let _restarting = gate.lock().unwrap();
+        // Now: a bot's launch is resolved below under the state lock.
+        retry_failed_login_path();
         // Asked of an awake agent under the lock its clients' writes hold: a
         // remembered file may be of a conversation it left. Asleep, its saved
         // file is the one it has.
@@ -5223,7 +5246,8 @@ pub(super) fn folder(cwd: &str) -> Result<PathBuf, String> {
 }
 
 /// A bot starts as `open` starts an agent with no launch of its own: the
-/// account's `gentle-shell`, with its home and sign-ins.
+/// account's `gentle-shell`, with its home and sign-ins. Its callers may hold
+/// server-wide locks: they call [`retry_failed_login_path`] before those.
 fn bot_backend(cwd: &Path) -> Result<LaunchSpec, String> {
     pi_rpc::resolve_backend(cwd).map_err(|err| format!("{err:#}"))
 }

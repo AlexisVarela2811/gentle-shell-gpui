@@ -1035,6 +1035,71 @@ fn bot_run_never_replays_an_unacknowledged_prompt() {
     assert_assignment_list(&again, &bot, &[assignment]);
 }
 
+/// A login shell read again for a bot's start (the last read failed) doesn't
+/// hold up the other assignments meanwhile, and the bot starts once it ends.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only login retry")]
+fn a_bot_start_reads_the_login_shell_without_holding_up_other_assignments() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = Scratch::new("br-shell");
+    bot_launcher(&scratch);
+    let shell = scratch.0.join("login-shell");
+    let file = |name: &str| scratch.0.join(name);
+    // It fails until `hold` is there; then it says its pid and answers only
+    // once `release` is.
+    std::fs::write(
+        &shell,
+        format!(
+            "#!/bin/sh\ncd '{}'\n[ -e hold ] || exit 1\n\
+             echo $$ > pid.new; mv pid.new reading\n\
+             while [ ! -e release ]; do sleep 0.02; done\n\
+             printf '__GENTLE_PATH_START__%s__GENTLE_PATH_END__' /usr/bin:/bin\n",
+            scratch.0.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let started = scratch
+        .command("start")
+        .env("SHELL", &shell)
+        .env("GENTLE_SHELL_SERVER_TEST_LOGIN_RETRY_SECS", "0")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let (client, other) = (scratch.client(), scratch.client());
+    let bot = assignment_bot(&scratch, &client);
+    let [first, second] = ["first", "second"]
+        .map(|name| submitted_assignment(&client, &assignment_submit(&bot, name, name, "Do it")));
+    // The first start reads the shell, which fails.
+    let run = run_request(&client, &bot_run("bot_assignment_start", &bot, &first));
+    assert_eq!(run["state"], "delivered", "{run}");
+
+    std::fs::write(file("hold"), "").unwrap();
+    let start = bot_run("bot_assignment_start", &bot, &second);
+    client.send(&start).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !file("reading").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the shell is not read"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let status = run_request(&other, &bot_run("bot_assignment_status", &bot, &second));
+    assert_eq!(status["state"], "queued", "{status}");
+    let pid = std::fs::read_to_string(file("reading")).unwrap();
+    assert!(running(pid.trim()), "answered only after the shell's read");
+
+    std::fs::write(file("release"), "").unwrap();
+    let run = loop {
+        let reply = plain::first_message(&client, Duration::from_secs(10)).unwrap();
+        if reply["id"] == start["id"] {
+            break reply;
+        }
+    };
+    assert_eq!(run["state"], "delivered", "{run}");
+}
+
 #[test]
 fn bot_assignment_list_summarizes_each_run_without_starting_anything() {
     let scratch = Scratch::new("br-list");
@@ -7056,6 +7121,88 @@ fn phone_access_gives_an_open_questions_context_when_asked() {
     told.emit(&[done("c2"), done("c3"), dialog("q3", "Same?")]);
     told.listed(|session| session["question"]["id"] == "q3");
     assert_eq!(told.details(), json!({}));
+}
+
+/// The login shell couldn't be read when the server first needed its PATH
+/// (a busy machine), and `gentle-shell` is found without that PATH, as a
+/// self-contained install is: a session started once the shell answers, from
+/// the phone or the app, finds the Node only the login shell knows (#1424).
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only login retry")]
+fn a_session_finds_node_once_the_login_shell_answers() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = Scratch::new("webnode");
+    let bin = scratch.0.join("mise");
+    std::fs::create_dir_all(&bin).unwrap();
+    let (node, shell) = (bin.join("node"), scratch.0.join("login-shell"));
+    let busy = scratch.0.join("busy");
+    std::fs::write(&busy, "").unwrap();
+    std::fs::write(&node, "#!/bin/sh\n").unwrap();
+    std::fs::write(
+        &shell,
+        format!(
+            "#!/bin/sh\n[ ! -e '{}' ] || exit 1\n\
+             printf '__GENTLE_PATH_START__%s__GENTLE_PATH_END__' '{}'\n",
+            busy.display(),
+            bin.display()
+        ),
+    )
+    .unwrap();
+    for script in [&node, &shell] {
+        std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // The agent's one message is the `node` it finds.
+    std::fs::write(
+        scratch.project().join("project/startup"),
+        "message=$(command -v node || echo none)\n",
+    )
+    .unwrap();
+    let (client, port, prefix) = phone_host(&scratch, &[], |start| {
+        start
+            .env("SHELL", &shell)
+            .env("GENTLE_SHELL_SERVER_TEST_LOGIN_RETRY_SECS", "0");
+    });
+    // The page offers to start one only on a connected machine; until the hub
+    // reaches its own server, that is refused as not reachable.
+    let mut events = Events::open((port, prefix.as_str()), "/api/events");
+    while events.next_of("machines")[0]["status"] != "connected" {}
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let project = project.to_str().unwrap();
+    let from_phone = || {
+        let body = json!({"machine": "this", "cwd": project});
+        let (status, answer) = http(
+            (port, prefix.as_str()),
+            "POST",
+            "/api/open",
+            None,
+            Some(&body),
+        );
+        assert_eq!(status, 200, "{answer}");
+        answer["session"].as_str().expect("a session").to_string()
+    };
+    let node_of = |session: &str| {
+        client.send(&relay::attach(session)).unwrap();
+        next(&client, "snapshot")["messages"][0]["content"].clone()
+    };
+    let found = json!(node.to_str().unwrap());
+    assert_ne!(node_of(&from_phone()), found, "the shell isn't read yet");
+
+    std::fs::remove_file(&busy).unwrap();
+    assert_eq!(node_of(&from_phone()), found, "from the phone");
+    client
+        .send(&relay::open_with(
+            "app",
+            project,
+            &relay::Launch::default(),
+            None,
+        ))
+        .unwrap();
+    let session = next(&client, "opened")["session"].clone();
+    assert_eq!(
+        node_of(session.as_str().unwrap()),
+        found,
+        "from the app, the same"
+    );
 }
 
 /// The new agent can't start: the phone is told why, not that it restarted.
