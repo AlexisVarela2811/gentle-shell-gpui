@@ -126,6 +126,14 @@ impl NewBotSheet {
         stops
     }
 
+    /// Whether closing it has to hand the keyboard over: it is in the sheet,
+    /// drawn or not, or nowhere (a dialog over the sheet just closed).
+    pub(crate) fn holds_keyboard(&self, window: &Window, cx: &App) -> bool {
+        window
+            .focused(cx)
+            .is_none_or(|focused| (self.stops(cx).iter()).any(|s| s.contains(&focused, window)))
+    }
+
     fn step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let stops = self.stops(cx);
         let at = stops
