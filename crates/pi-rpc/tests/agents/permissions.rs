@@ -155,8 +155,11 @@ fn turn(folder: &Folder, grants: &Value, mode: Option<&str>) -> Option<Value> {
             return allowed;
         }
         if record["method"] == "select" {
+            let mut options = record["options"].as_array().unwrap().iter();
+            let session = options.find(|it| it.as_str().unwrap().ends_with("for this session"));
+            let session = session.map_or(json!("Deny"), Value::clone);
             pi.send(json!({"type": "extension_ui_response", "id": record["id"],
-                "value": "Allow for this session"}));
+                "value": session}));
             allowed = Some(json!([]));
         } else if record["widgetKey"] == "gentle-desktop-rpc" {
             let mut said = desktop_payload(&record);

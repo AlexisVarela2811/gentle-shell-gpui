@@ -917,8 +917,11 @@ fn a_permission_without_rules_offers_what_claude_suggests() {
     folder.script(1, &asks_permission("Edit", input, json!([mode])));
     let mut pi = folder.start();
     pi.prompt("go");
-    let dialog = pi.dialog(json!({"value": "Allow for this session"}));
+    // It is every edit, not only of that file: its name says so.
+    let edits = "Allow all edits for this session";
+    let dialog = pi.dialog(json!({"value": edits}));
     assert_eq!(dialog["title"], "Allow Edit? /w/a.txt");
+    assert_eq!(dialog["options"], json!(["Allow once", edits, "Deny"]));
     pi.settled();
     assert_eq!(folder.answered("r1")["updatedPermissions"], json!([mode]));
 

@@ -501,6 +501,8 @@ enum Reply {
 /// What the user can answer to a tool that asks for permission.
 const ALLOW: &str = "Allow once";
 const ALLOW_SESSION: &str = "Allow for this session";
+/// What Claude offers of an edit is of every edit.
+const ALLOW_EDITS: &str = "Allow all edits for this session";
 const DENY: &str = "Deny";
 
 /// The title of that dialog, for a tool under Pi's name and arguments;

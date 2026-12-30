@@ -19,8 +19,8 @@ use super::questions::{Next, Questions};
 use super::subagents::Task;
 use super::tools::{ENGRAM, STOPPED, is_memory};
 use super::{
-    ALLOW, ALLOW_SESSION, Agent, Answer, DENY, Dialog, Link, Message, Model, NotSignedIn, Options,
-    Reply, Spec, permission_title, roles, uuid,
+    ALLOW, ALLOW_EDITS, ALLOW_SESSION, Agent, Answer, DENY, Dialog, Link, Message, Model,
+    NotSignedIn, Options, Reply, Spec, permission_title, roles, uuid,
 };
 
 pub(super) const SPEC: Spec = Spec {
@@ -284,17 +284,19 @@ impl Claude {
             allow(link, id, &input, &[]);
             return;
         }
+        let is_edits = always.iter().any(|update| update["mode"] == "acceptEdits");
         let mut grants = Vec::new();
         if is_plain {
             grants.push(json!({"claude": always}));
             grants.extend(grants::of_call(name, &args, guards.as_ref()));
-            if always.iter().any(|update| update["mode"] == "acceptEdits") {
+            if is_edits {
                 grants.extend(grants::of_folder(Path::new(&pi.log.cwd)));
             }
         }
         let mut options = vec![ALLOW.to_string(), DENY.to_string()];
         if !always.is_empty() {
-            options.insert(1, ALLOW_SESSION.into());
+            let name = if is_edits { ALLOW_EDITS } else { ALLOW_SESSION };
+            options.insert(1, name.into());
         }
         let dialog = pi.ask(Dialog::Select { title, options });
         let waiting = Waiting::Permission {
@@ -859,7 +861,7 @@ impl Agent for Claude {
                 grants,
             } => match answer {
                 Answer::Value(value) if value == ALLOW => allow(link, &id, &input, &[]),
-                Answer::Value(value) if value == ALLOW_SESSION => {
+                Answer::Value(value) if value == ALLOW_SESSION || value == ALLOW_EDITS => {
                     allow(link, &id, &input, &always);
                     pi.allowed(grants);
                 }
