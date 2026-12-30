@@ -94,8 +94,10 @@ fn a_word_not_sent_leaves_once_the_tab_answers_again(cx: &mut TestAppContext) {
         return;
     }
     let (settings, tab, mut cx) = dictation(cx);
-    restart(&settings, &tab, &mut cx);
+    // Added before the page heard that Gentle Shell went.
+    tab.update(&mut cx, |tab, _| tab.restart_desktop());
     add(&settings, "lost", &mut cx);
+    settings.update(&mut cx, |this, cx| this.dictation_changed(cx));
     probed_again(&settings, &tab, &mut cx);
     answer(&settings, &tab, &["engram"], &mut cx);
     assert_eq!(words(&settings, &mut cx), ["engram"]);
@@ -126,6 +128,25 @@ fn a_word_whose_save_was_dropped_is_not_said_to_be_added(cx: &mut TestAppContext
             Some(Message::Failed(_))
         ));
     });
+}
+
+#[gpui::test]
+fn a_word_added_after_a_restart_joins_what_the_new_one_has(cx: &mut TestAppContext) {
+    if isolate_test_homes(
+        "features::settings::dictation::saves_tests::a_word_added_after_a_restart_joins_what_the_new_one_has",
+    ) {
+        return;
+    }
+    let (settings, tab, mut cx) = dictation(cx);
+    restart(&settings, &tab, &mut cx);
+    probed_again(&settings, &tab, &mut cx);
+    // Until the new settings are read there is no list to add to.
+    add(&settings, "mine", &mut cx);
+    settings.read_with(&cx, |this, _| assert!(!this.saving_dictation()));
+    answer(&settings, &tab, &["engram", "elsewhere"], &mut cx);
+    add(&settings, "mine", &mut cx);
+    assert_eq!(words(&settings, &mut cx), ["engram", "elsewhere", "mine"]);
+    settings.read_with(&cx, |this, _| assert!(this.saving_dictation()));
 }
 
 const OPEN: Test = Test::Open {
@@ -168,12 +189,16 @@ fn a_stop_that_failed_leaves_the_next_microphone_test(cx: &mut TestAppContext) {
     tab.update(&mut cx, |tab, _| tab.refuse_dictation_request());
     settings.update(&mut cx, |this, cx| {
         this.dictation_changed(cx);
-        this.dictation.state.follow(VoiceMicrophoneUpdate {
+        let mut update = VoiceMicrophoneUpdate {
             microphones: None,
-            testing: true,
-            level: 4,
+            testing: false,
+            level: 0,
             error: None,
-        });
+        };
+        // The list can answer while the next test is still opening.
+        this.dictation.state.follow(update.clone());
+        (update.testing, update.level) = (true, 4);
+        this.dictation.state.follow(update);
         assert_eq!(this.dictation.state.test, OPEN);
     });
 }

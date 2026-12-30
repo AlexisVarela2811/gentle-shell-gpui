@@ -176,13 +176,14 @@ impl Dictation {
         if let (Some(settings), Some(list)) = (self.settings.as_mut(), update.microphones) {
             settings.microphones = Some(list);
         }
+        let failed = update.error.is_some();
         if let Some(code) = update.error {
             self.error = Some(MicrophoneError::Code(code));
         }
         let before = self.test;
         self.test = match (update.testing, before) {
             // The list can answer while the test is still opening.
-            (false, Test::Opening) if self.error.is_none() => Test::Opening,
+            (false, Test::Opening) if !failed => Test::Opening,
             // Stopped here while its last levels were on their way.
             (false, _) | (true, Test::Off) => Test::Off,
             (true, Test::Opening) => Test::Open {
@@ -266,6 +267,14 @@ impl DictationUi {
         }
     }
 
+    /// Gentle Shell was replaced: its test went with it. Its settings go too,
+    /// so nothing is added to an old list before the new one's are read.
+    fn replaced(&mut self) {
+        self.state.test = Test::Off;
+        self.state.settings = None;
+        self.awaiting = true;
+    }
+
     pub(super) fn refresh_placeholder(&self, window: &mut Window, cx: &mut App) {
         let text = language::text(cx, "settings.dictation.words.placeholder");
         self.word
@@ -333,10 +342,7 @@ impl SettingsView {
                 cx.notify();
             }
         } else if self.dictation.state.settings.is_some() && !self.dictation.awaiting {
-            // Gentle Shell was replaced: its test went with it, and what the
-            // page shows is read again from the new one.
-            self.dictation.state.test = Test::Off;
-            self.dictation.awaiting = true;
+            self.dictation.replaced();
             cx.notify();
         }
         // Every answer is taken before any is adopted: what is left in
@@ -359,8 +365,7 @@ impl SettingsView {
                     }
                 }
                 ReadOutcome::Failed(ReadFailure::Dropped) => {
-                    self.dictation.state.test = Test::Off;
-                    self.dictation.awaiting = true;
+                    self.dictation.replaced();
                     if asked == Asked::Save {
                         self.dictation_failed(asked, &ReadFailure::Dropped, cx);
                     }
