@@ -66,10 +66,16 @@ fn both_agents_start_with_its_paths() {
 /// Without the hooks of Momentum, which are for who has the whole request.
 #[test]
 fn a_role_starts_with_its_own_settings() {
+    // On Windows a path is absolute only with its drive.
+    let mine = if cfg!(windows) {
+        "C:/mine.json"
+    } else {
+        "/mine.json"
+    };
     for (agent, given, expected) in [
         ("claude", None, "role-settings.json"),
         ("agy", None, "role-settings.json"),
-        ("claude", Some("/mine.json"), "/mine.json"),
+        ("claude", Some(mine), mine),
     ] {
         let child = Folder::of("claude");
         child.script(0, &answers("Hi"));
