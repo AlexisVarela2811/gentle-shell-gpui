@@ -26,7 +26,9 @@ use gpui_kit::component::diff::{
 };
 use gpui_kit::component::input::{Editor, EditorState, InputEvent, Rope, RopeExt as _};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::text::{FrontmatterPlugin, MarkdownExtensions, TextView, TextViewState};
+use gpui_kit::component::text::{
+    FrontmatterPlugin, MarkdownExtensions, TextView, TextViewState, TextViewStyle,
+};
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -1153,6 +1155,7 @@ impl FileView {
             .scrollable(true)
             .selectable(true)
             .stream_fade(false)
+            .style(TextViewStyle::default().table_cell(ui::prose_table_cell()))
             .image_source(move |uri| {
                 diagrams.image(uri).unwrap_or_else(|| {
                     if here {
