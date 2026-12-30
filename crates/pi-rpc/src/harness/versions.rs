@@ -2,9 +2,10 @@
 //!
 //! The harness folder holds `versions/<id>/{base,out}` and two files with the
 //! id of a version: `active` and `previous`. Each version says what it was made
-//! with in `made-with.json`. Only `ready.rs` calls this, holding the folder's
-//! lock.
+//! with in `made-with.json`, and whoever reads it has its `in-use` locked.
+//! Only `ready.rs` calls this, holding the folder's lock.
 
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,6 +20,8 @@ const ACTIVE: &str = "active";
 const PREVIOUS: &str = "previous";
 /// Beside `out`, so the clients never see it.
 const MADE_WITH: &str = "made-with.json";
+/// Beside it: whoever reads the version has it locked.
+const IN_USE: &str = "in-use";
 
 /// Makes a version with `binaries` and `overlay` (block names and the bodies
 /// that replace them), activates it and returns its `out`. A failure removes
@@ -179,15 +182,35 @@ fn out(root: &Path, id: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
-/// Removes every version but `active` and the previous one. One that can't be
-/// removed now (Windows, while a client has it open) goes after a later update.
+/// Keeps the version of `out` from being removed until the file is dropped or
+/// the process ends. None where files can't be locked.
+pub fn hold(out: &Path) -> Option<File> {
+    let mut file = File::options();
+    file.create(true).truncate(false).read(true).write(true);
+    let file = file.open(out.with_file_name(IN_USE)).ok()?;
+    file.try_lock_shared().is_ok().then_some(file)
+}
+
+/// Whether a process holds the version in `folder`.
+fn is_held(folder: &Path) -> bool {
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .open(folder.join(IN_USE));
+    file.is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+}
+
+/// Removes every version but `active`, the previous one and those in use. One
+/// that can't be removed now (Windows, while a client has it open) goes after
+/// a later update, as one that isn't used any more.
 fn remove_old(root: &Path, versions: &Path, active: &str) {
     let (Ok(previous), Ok(entries)) = (pointer(root, PREVIOUS), std::fs::read_dir(versions)) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if name != active && previous.as_deref().is_none_or(|previous| name != previous) {
+        let kept = name == active || previous.as_deref().is_some_and(|it| name == it);
+        if !kept && !is_held(&entry.path()) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }

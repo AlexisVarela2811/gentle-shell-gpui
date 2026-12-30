@@ -61,18 +61,23 @@ impl Harness {
 
 /// The harness in `root` (created when missing), generated first when there is
 /// none or it was made with other things. `cwd` finds the Gentle Shell in use.
-/// Blocks for seconds when it generates, and while another process does.
+/// Blocks for seconds when it generates, and while another process does. The
+/// version stays for as long as this process runs.
 pub fn ready(root: &Path, cwd: &Path) -> Result<Harness> {
     let user = crate::find_program("gentle-ai");
-    ready_with(root, || binaries::find(cwd), user.as_deref(), OVERLAY)
+    let (harness, in_use) = ready_with(root, || binaries::find(cwd), user.as_deref(), OVERLAY)?;
+    // Whoever asks reads it until it ends, and the system closes it then.
+    std::mem::forget(in_use);
+    Ok(harness)
 }
 
+/// Also gives what keeps the version from being removed, until it is dropped.
 fn ready_with(
     root: &Path,
     find: impl FnOnce() -> Result<Binaries>,
     user: Option<&Path>,
     overlay: &[(&str, &str)],
-) -> Result<Harness> {
+) -> Result<(Harness, Option<File>)> {
     let (_held, root) = lock(root)?;
     // Looked at only now: whoever had the lock may have just made it.
     let made =
@@ -82,13 +87,14 @@ fn ready_with(
                 None => versions::update(&root, &binaries, user, overlay),
             },
         );
-    match made {
-        Ok(out) => Ok(Harness::new(&out, None)),
+    let (out, update_error) = match made {
+        Ok(out) => (out, None),
         Err(error) => match versions::active(&root) {
-            Ok(Some(out)) => Ok(Harness::new(&out, Some(format!("{error:#}")))),
-            _ => Err(error),
+            Ok(Some(out)) => (out, Some(format!("{error:#}"))),
+            _ => return Err(error),
         },
-    }
+    };
+    Ok((Harness::new(&out, update_error), versions::hold(&out)))
 }
 
 /// Goes back to the version before the active one, which then stays until
@@ -121,7 +127,8 @@ mod tests {
     use super::*;
 
     fn ready(stand_in: &StandIn) -> Result<Harness> {
-        ready_with(&stand_in.root, || Ok(stand_in.binaries.clone()), None, &[])
+        let find = || Ok(stand_in.binaries.clone());
+        ready_with(&stand_in.root, find, None, &[]).map(|(harness, _)| harness)
     }
 
     #[test]
@@ -166,9 +173,9 @@ mod tests {
         for (n, (what, change)) in changes.into_iter().enumerate() {
             change(&mut stand_in, &mut user, &mut overlay);
             let find = || Ok(stand_in.binaries.clone());
-            let made = ready_with(&stand_in.root, find, user, overlay).unwrap();
+            let (made, _) = ready_with(&stand_in.root, find, user, overlay).unwrap();
             assert_eq!(stand_in.runs(), n + 1, "{what}");
-            let again = ready_with(&stand_in.root, find, user, overlay).unwrap();
+            let (again, _) = ready_with(&stand_in.root, find, user, overlay).unwrap();
             assert_eq!(stand_in.runs(), n + 1, "{what}, asked again");
             assert_eq!(made, again, "{what}");
             assert_eq!(made.update_error, None, "{what}");
@@ -233,7 +240,7 @@ mod tests {
             ..first.clone()
         };
         assert_eq!(
-            ready_with(&stand_in.root, gone, None, &[]).unwrap(),
+            ready_with(&stand_in.root, gone, None, &[]).unwrap().0,
             kept("Reinstall Gentle Shell.")
         );
         stand_in.binaries.engram = None;
@@ -263,6 +270,31 @@ mod tests {
         let third = ready(&stand_in).unwrap();
         assert!(third != first && third != second);
         assert_eq!(stand_in.runs(), 3);
+    }
+
+    /// A long session goes on reading its version, whatever is made meanwhile.
+    #[test]
+    fn a_version_in_use_stays_until_nobody_uses_it() {
+        let mut stand_in = StandIn::new();
+        let mut made = |version: &str| {
+            stand_in.binaries.gentle_ai.version = version.into();
+            let find = || Ok(stand_in.binaries.clone());
+            ready_with(&stand_in.root, find, None, &[]).unwrap()
+        };
+        let (first, held) = made("5.1.0");
+        let (same, also) = made("5.1.0");
+        assert_eq!(first, same);
+        made("5.4.0");
+        made("5.5.0");
+        assert!(first.claude_settings.is_file());
+        // Two sessions had it: one goes.
+        drop(held);
+        made("5.6.0");
+        assert!(first.claude_settings.is_file());
+        drop(also);
+        made("5.7.0");
+        assert!(!first.claude_settings.exists());
+        assert_eq!(stand_in.versions().len(), 2);
     }
 
     #[test]

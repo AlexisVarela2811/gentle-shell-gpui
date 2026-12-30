@@ -119,6 +119,21 @@ fn the_session_shows_while_it_is_made() {
     assert_eq!(models["models"].as_array().unwrap().len(), 2);
 }
 
+/// So that no other process removes it.
+#[test]
+fn a_session_holds_its_version_until_it_ends() {
+    let folder = Folder::of("claude");
+    let (root, out) = harness(&folder);
+    let mut pi = folder.start_with(&["--harness", &root]);
+    pi.get(json!({"type": "get_available_models"}));
+    // It opens its options again.
+    pi.get(json!({"type": "new_session"}));
+    let held = std::fs::File::open(out.with_file_name("in-use")).unwrap();
+    assert!(held.try_lock().is_err());
+    pi.finish();
+    assert!(soon(|| held.try_lock().is_ok()));
+}
+
 #[test]
 fn a_harness_from_before_is_said() {
     let folder = Folder::of("claude");
