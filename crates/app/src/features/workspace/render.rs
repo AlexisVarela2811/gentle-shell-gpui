@@ -609,6 +609,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_open_workspaces))
             .on_action(cx.listener(Self::on_open_explorer))
             .on_action(cx.listener(Self::on_close_overlay))
+            .capture_action(cx.listener(Self::close_bot_sheet_before_abort))
             .on_action(cx.listener(Self::behind_screen(Self::on_focus_pane_left)))
             .on_action(cx.listener(Self::behind_screen(Self::on_focus_pane_right)))
             .on_action(cx.listener(Self::behind_screen(Self::on_focus_pane_up)))

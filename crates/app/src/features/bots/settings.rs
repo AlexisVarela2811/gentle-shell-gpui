@@ -74,6 +74,12 @@ impl BotSheet {
         self.close_focus.clone()
     }
 
+    /// Whether the last frame drew it: its bot's row can be folded, filtered
+    /// out or covered while it stays open.
+    pub(crate) fn is_drawn(&self, window: &Window) -> bool {
+        self.close_focus.is_rendered(window)
+    }
+
     /// Whether the bot can be deleted here: its server says so, and it is listed.
     fn can_delete(&self, cx: &App) -> bool {
         super::machine(&self.target, cx).is_some_and(|m| {

@@ -1473,6 +1473,21 @@ impl SessionView {
         self.live.escape_down = true;
     }
 
+    /// An Esc typed here is about to close something open over this tab,
+    /// which keeps the keyboard: it settles as [`Self::escape_closed_over`]
+    /// says, and a first press armed before goes with it. False for a key
+    /// repeat, which closes nothing.
+    pub(crate) fn escape_closes_over(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.live.escape_down {
+            return false;
+        }
+        self.escape_closed_over();
+        if self.live.escape_stop.reset() {
+            cx.notify();
+        }
+        true
+    }
+
     /// Whether an Esc counts as held here, and whether one closed something
     /// over this tab ([`Self::escape_closed_over`]).
     #[cfg(test)]
