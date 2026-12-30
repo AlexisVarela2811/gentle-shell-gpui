@@ -462,8 +462,7 @@ impl Claude {
         if std::mem::replace(&mut self.failed, true) {
             return;
         }
-        if error.contains("/login") || error.contains("OAuth session expired") {
-            // Its own words are for its own screen, or don't say what to do.
+        if needs_login(&error) {
             error
                 .push_str("\nRun `claude auth login` in a terminal, then send your message again.");
         }
@@ -730,12 +729,7 @@ impl Agent for Claude {
         if options.models {
             command.arg("--no-session-persistence");
         }
-        // We say who we are, not Anthropic's own client nor its SDK.
-        command.env("CLAUDE_CODE_ENTRYPOINT", "gentle-shell");
-        command.env_remove("CLAUDE_AGENT_SDK_VERSION");
-        // Set when Gentle Shell itself was started from claude, which then
-        // takes this one for a nested session.
-        command.env_remove("CLAUDECODE");
+        started_by_us(&mut command);
         Ok(command)
     }
 
@@ -881,6 +875,57 @@ impl Agent for Claude {
     }
 }
 
+fn started_by_us(command: &mut Command) {
+    // We say who we are, not Anthropic's own client nor its SDK.
+    command.env("CLAUDE_CODE_ENTRYPOINT", "gentle-shell");
+    command.env_remove("CLAUDE_AGENT_SDK_VERSION");
+    // Set when Gentle Shell itself was started from claude, which then
+    // takes this one for a nested session.
+    command.env_remove("CLAUDECODE");
+}
+
+/// How to start `program` in the empty folder `cwd` for one review, whose text
+/// goes to its input: with no tools, MCP servers, settings of anybody (their
+/// hooks and plugins among them) nor saved session, as gentle-ai's own
+/// reviewer. It streams, so that whoever waits knows it is alive.
+pub(super) fn reviewer(
+    program: &Path,
+    cwd: &Path,
+    system: &str,
+    model: &str,
+    level: Option<&str>,
+) -> Command {
+    let mut command = crate::command(program);
+    command.current_dir(cwd);
+    command.args(["-p", "--verbose", "--output-format", "stream-json"]);
+    command.arg("--include-partial-messages");
+    command.args(["--thinking-display", "summarized"]);
+    command.args(["--tools", "", "--permission-mode", "dontAsk"]);
+    command.arg("--no-session-persistence");
+    command.args(["--setting-sources", "", "--strict-mcp-config"]);
+    command.args(["--system-prompt", system, "--model", model]);
+    if let Some(level) = level.and_then(effort) {
+        command.args(["--effort", level]);
+    }
+    started_by_us(&mut command);
+    command
+}
+
+/// Claude's effort for one of Gentle Shell's: it has neither of the lowest.
+pub(super) fn effort(level: &str) -> Option<&str> {
+    match level {
+        "off" => None,
+        "minimal" => Some("low"),
+        level => Some(level),
+    }
+}
+
+/// Whether `error` is that nobody is signed in: its own words are for its own
+/// screen, or don't say what to do.
+pub(super) fn needs_login(error: &str) -> bool {
+    error.contains("/login") || error.contains("OAuth session expired")
+}
+
 /// Whether somebody is, as `program` says it. It lists models either way.
 pub(super) fn signed_in(program: &Path) -> bool {
     let mut command = crate::command(program);
@@ -1017,7 +1062,7 @@ fn respond(link: &mut Link, id: &str, answer: Value) {
         "response": {"subtype": "success", "request_id": id, "response": answer}}));
 }
 
-fn usage(usage: &Value) -> Usage {
+pub(super) fn usage(usage: &Value) -> Usage {
     let count = |key: &str| usage[key].as_u64().unwrap_or_default();
     Usage {
         input: count("input_tokens"),

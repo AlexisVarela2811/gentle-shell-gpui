@@ -32,6 +32,22 @@
 //!   nobody waits for that call, and it is never answered. Its agent goes on:
 //!   only `cancel_agent`, `cancel_subagent` and `abort` stop one.
 //!
+//! **The reviews** that Claude does are asked in the same way.
+//! - `{"jsonrpc":"2.0","id":ID,"method":"review/run","params":{"model":M,
+//!   "effort":LEVEL,"system":TEXT,"prompt":TEXT,"_meta":{"progressToken":TOKEN}}}`:
+//!   one `claude` with no tools, hooks, MCP servers, settings nor saved session
+//!   answers `prompt`. M is without its provider, and the effort can be left
+//!   out. It gives `{...,"id":ID,"result":{"text":TEXT,"usage":{"input":N,
+//!   "output":N,"cacheRead":N,"cacheWrite":N},"cost":USD|null}}`, or an `error`
+//!   whose `message` says why and whose `data` is claude's word for it
+//!   (`authentication_failed`, `rate_limit`...) or null. Each piece of the
+//!   answer comes before as progress, with its `"kind"`: `text` or `thinking`.
+//!   `notifications/cancelled` ends it.
+//! - `{"jsonrpc":"2.0","id":ID,"method":"review/models","params":{"profile":
+//!   PROFILE|null}}` gives `{...,"id":ID,"result":{"models":["PROVIDER/ID"]}}`:
+//!   those of Claude and Antigravity that a role, PROFILE (as in `set_profile`)
+//!   or Gentle Shell's own files name, whoever has them there.
+//!
 //! **What the user sees** comes as Pi's own records, as in any `--mode rpc`.
 //! - Tasks: `{"type":"extension_ui_request","id":...,"method":"setWidget",
 //!   "widgetKey":"gentle-agents","widgetLines":[LINE]}` each time one changes.
@@ -76,7 +92,7 @@ use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::children::Children;
 #[cfg(unix)]
@@ -84,8 +100,9 @@ use super::host::on_signal;
 use super::host::{GRACE, Input, read_commands};
 use super::log::Log;
 use super::mcp::{self, Server};
-use super::pi::Pi;
+use super::pi::{self, Pi};
 use super::profile::Profile;
+use super::reviewer::{self, Reviews};
 use super::{Options, Reply, Spec};
 use crate::desktop_rpc::PermissionMode;
 
@@ -111,6 +128,7 @@ struct Engine {
     pi: Pi,
     server: Server,
     children: Children,
+    reviews: Reviews,
 }
 
 /// Runs until its input ends; the exit code.
@@ -127,6 +145,7 @@ pub(super) fn run(options: Options) -> Result<i32> {
         pi: Pi::new(log, SPEC.provider),
         server: Server::on_stdout(),
         children: Children::new(options, &cwd, &sessions, input.clone()),
+        reviews: Reviews::new(&sessions),
     };
     read_commands(input)?;
     let code = loop {
@@ -138,12 +157,25 @@ pub(super) fn run(options: Options) -> Result<i32> {
             pi,
             server,
             children,
+            reviews,
         } = &mut engine;
         match next {
             Ok(Input::Command(line)) if line["type"].is_string() => {
                 engine.command(line);
             }
+            Ok(Input::Command(record)) if record["method"] == "review/run" => {
+                reviews.start(&record);
+            }
+            Ok(Input::Command(record)) if record["method"] == "review/models" => {
+                let given = json!([record["params"], children.roles()]);
+                let models = reviewer::models(&given, &children.places().config);
+                let _ = pi::write(&json!({"jsonrpc": "2.0", "id": record["id"],
+                    "result": {"models": models}}));
+            }
             Ok(Input::Command(record)) => {
+                if record["method"] == "notifications/cancelled" {
+                    reviews.stop(&record["params"]["requestId"]);
+                }
                 if let Some(request) = server.received(mcp::Event::Line { conn: 0, record }) {
                     children.requested(request, pi, server);
                 }
@@ -165,6 +197,7 @@ pub(super) fn run(options: Options) -> Result<i32> {
     };
     let deadline = Instant::now() + GRACE + Duration::from_millis(600);
     engine.children.end();
+    engine.reviews.end();
     engine.children.wait_ended(&inputs, deadline);
     Ok(code)
 }

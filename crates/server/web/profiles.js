@@ -169,10 +169,12 @@ const known = (models, route) => models.find((model) => routeOf(model) === route
 // The providers of a subscription, each run by the user's own program: Claude
 // and Antigravity.
 export const SUBSCRIPTIONS = ['claude-code', 'antigravity'];
-export const isOfSubscription = (route) => SUBSCRIPTIONS.includes(route.split('/')[0]);
-// Gentle Shell runs its reviews itself, so they can't be on one of them.
+// A review has no tools, and Antigravity can't start without its own.
+const NO_REVIEWS = 'antigravity';
 export const isReview = (key) => JOBS.find(([job]) => job === 'review')[1].includes(key);
-export const canSubscribe = (keys) => !keys.every(isReview);
+export const canReview = (route) => route.split('/')[0] !== NO_REVIEWS;
+// Whether any of `keys` can have the model `route`.
+export const canTake = (keys, route) => canReview(route) || !keys.every(isReview);
 // Whether Gentle Shell takes `route` as a model.
 export const isRoute = (route) => /^[A-Za-z0-9._~:@/+%-]+$/.test(route);
 
@@ -228,11 +230,11 @@ export const takesEffort = (config, key) => key !== ORCHESTRATOR || Boolean(text
 
 const shared = (values) => (values.every((value) => value === values[0]) ? values[0] ?? null : MIXED);
 // The model, or the effort, all of `keys` have: null when they inherit it. One
-// of a subscription is shared by those that can have it.
+// that can't review is shared by those that can have it.
 export function sharedModel(config, keys) {
   const modelOf = (key) => text(entryOf(config, key).model);
   const able = keys.filter((key) => !isReview(key)).map(modelOf);
-  return able[0] && isOfSubscription(able[0]) ? shared(able) : shared(keys.map(modelOf));
+  return able[0] && !canReview(able[0]) ? shared(able) : shared(keys.map(modelOf));
 }
 export const sharedThinking = (config, keys) => shared(keys.filter((key) => takesEffort(config, key)).map((key) => text(entryOf(config, key).thinking)));
 
@@ -267,11 +269,11 @@ function withFields(entry, fields) {
 // `model` (null: inherit) on every one of `keys`. Each keeps its effort, or the
 // nearest one the model takes; a route that changes model loses its speed. The
 // orchestrator that inherits has no route. The reviews keep theirs when the
-// model is of a subscription.
+// model can't do them.
 export function setModel(config, keys, model, levels) {
   const next = { ...config };
   const supported = levels(model);
-  for (const key of model && isOfSubscription(model) ? keys.filter((name) => !isReview(name)) : keys) {
+  for (const key of model && !canReview(model) ? keys.filter((name) => !isReview(name)) : keys) {
     const entry = entryOf(next, key);
     if (key === ORCHESTRATOR && !model) {
       delete next[key];

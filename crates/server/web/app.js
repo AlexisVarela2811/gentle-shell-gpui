@@ -61,7 +61,6 @@ function sizeText(bytes) {
 // subscription say so: the same company can be there by API key too.
 const PROVIDER_NAMES = { anthropic: 'Claude', 'claude-code': 'Anthropic', openai: 'OpenAI', 'openai-codex': 'ChatGPT (Codex)', google: 'Gemini', antigravity: 'Gemini', 'google-gemini-cli': 'Gemini CLI', 'github-copilot': 'GitHub Copilot', xai: 'Grok' };
 const providerName = (id) => (rules.SUBSCRIPTIONS.includes(id) ? ui('provider_subscription', { name: PROVIDER_NAMES[id] }) : PROVIDER_NAMES[id] || id);
-const subscriptionNames = () => rules.SUBSCRIPTIONS.map(providerName).join(', ');
 // `text` with the subscriptions' `provider/model` as people know them.
 const withNames = (text) => String(text).replace(/\b(claude-code|antigravity)\/(?=\S)/g, (_, id) => `${providerName(id)} · `);
 
@@ -1033,10 +1032,9 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
         return { text: [text, detail].filter(Boolean).join(' '), node: h('li', {}, button) };
       };
       const catalog = (models || []).map((model) => ({ ...model, route: `${model.provider}/${model.id}` })).filter((model) => rules.isRoute(model.route));
-      const subscribes = rules.canSubscribe(keys);
-      const offered = catalog.filter(({ route }) => subscribes || !rules.isOfSubscription(route));
-      const here = [...new Set(Object.values(edit.draft.config).map((entry) => entry?.model).filter(Boolean))].filter((route) => subscribes || !rules.isOfSubscription(route));
-      const reviews = keys.some(rules.isReview) && [...catalog.map(({ route }) => route), ...here].some(rules.isOfSubscription);
+      const offered = catalog.filter(({ route }) => rules.canTake(keys, route));
+      const here = [...new Set(Object.values(edit.draft.config).map((entry) => entry?.model).filter(Boolean))].filter((route) => rules.canTake(keys, route));
+      const left = keys.some(rules.isReview) && [...catalog.map(({ route }) => route), ...here].find((route) => !rules.canReview(route));
       const nameOf = (route) => catalog.find((model) => model.route === route)?.name || rules.shortModel(route);
       const groups = [
         { rows: [modelRow(null, all ? ui('profiles_inherit') : inheritedModel(agent))] },
@@ -1053,7 +1051,7 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
         choices,
         h('h3', { class: 'eyebrow' }, ui('profiles_model')),
         models ? null : h('p', { class: 'line warn' }, ui('profiles_models_failed', place)),
-        reviews ? h('p', { class: 'hint' }, ui('profiles_reviews_own', { names: subscriptionNames() })) : null,
+        left ? h('p', { class: 'hint' }, ui('profiles_reviews_own', { names: providerName(left.split('/')[0]) })) : null,
         searchable({
           search: ui('profiles_search_models'), headline: ui('profiles_no_model'), every: ui('profiles_every_model'), groups, kept,
           say: {

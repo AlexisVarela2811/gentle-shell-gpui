@@ -3,7 +3,7 @@
 //! ↑/↓/Enter/Esc.
 
 use crate::shared::button::ActionButton;
-use gentle_core::profiles::{Shared, is_of_run_agent, normalize_model_id};
+use gentle_core::profiles::{Shared, normalize_model_id};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -12,6 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::features::profiles::ProfilesView;
+use crate::features::profiles::draft::can_review;
 use crate::shared::language;
 use crate::shared::ui;
 
@@ -37,7 +38,7 @@ enum Row {
 impl ProfilesView {
     /// The list for the current search: the inherit choice (only while not
     /// searching), the matching models under their provider (in a row of
-    /// reviews, why the ones that can't do them aren't there), then the
+    /// reviews, why one that can't do them isn't there), then the
     /// custom id.
     fn model_rows(&self, key: &str, cx: &App) -> Vec<Row> {
         let query = self.model_search.read(cx).value().to_string();
@@ -56,7 +57,7 @@ impl ProfilesView {
             if !found || normalize_model_id(&route).is_none() {
                 continue;
             }
-            if only_reviews && is_of_run_agent(&route) {
+            if only_reviews && !can_review(&route) {
                 if !left_out.contains(&model.provider) {
                     left_out.push(model.provider.clone());
                 }

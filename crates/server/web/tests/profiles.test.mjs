@@ -233,14 +233,21 @@ test('edits go on top of a version saved elsewhere, and undo nothing of it', () 
   assert.equal(rules.changeCount(draft, rules.rebase(base, draft, draft)), 0);
 });
 
-test('the models of a subscription go to every agent but the reviews, which Gentle Shell runs itself', () => {
+test('the models of Claude go to every agent, and those of Antigravity to all but the reviews', () => {
   const all = [ORCHESTRATOR, 'a', 'review-risk', 'review-refuter'];
   const before = { [ORCHESTRATOR]: route(ASTRA, 'high'), 'review-risk': route(OPUS, 'low') };
-  const mine = 'claude-code/opus';
+  const claude = 'claude-code/opus';
+  const everywhere = rules.setModel(before, all, claude, levels);
+  assert.deepEqual(everywhere, { [ORCHESTRATOR]: route(claude, 'high'), a: route(claude), 'review-risk': route(claude, 'low'), 'review-refuter': route(claude) });
+  assert.equal(rules.sharedModel(everywhere, all), claude);
+  const mine = 'antigravity/gemini';
   const draft = rules.setModel(before, all, mine, levels);
   assert.deepEqual(draft, { [ORCHESTRATOR]: route(mine, 'high'), a: route(mine), 'review-risk': route(OPUS, 'low') });
   assert.equal(rules.sharedModel(draft, all), mine, 'all that can have it do');
   assert.equal(rules.sharedModel({ ...draft, a: route(ASTRA) }, all), rules.MIXED);
   assert.equal(rules.sharedModel(rules.setModel(draft, all, ASTRA, levels), all), ASTRA);
-  for (const [keys, runs] of [[[ORCHESTRATOR], true], [all, true], [['a'], true], [['review-refuter', 'review-risk'], false]]) assert.equal(rules.canSubscribe(keys), runs, keys.join());
+  for (const [keys, runs] of [[[ORCHESTRATOR], true], [all, true], [['a'], true], [['review-refuter', 'review-risk'], false]]) {
+    assert.equal(rules.canTake(keys, mine), runs, keys.join());
+    for (const other of [claude, ASTRA]) assert.equal(rules.canTake(keys, other), true, `${other} ${keys.join()}`);
+  }
 });

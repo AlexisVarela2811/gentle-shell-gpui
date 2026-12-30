@@ -9,7 +9,7 @@ use crate::mcp::Mcp;
 use crate::stand_in::*;
 
 /// Starts it with the sessions folder a tab of `folder` has.
-fn engine(folder: &Folder, wait_ms: &str) -> Translator {
+pub fn engine(folder: &Folder, wait_ms: &str) -> Translator {
     let sessions = folder.dir.join("sessions").display().to_string();
     let args = json!([
         "gentle-shell",
@@ -23,7 +23,7 @@ fn engine(folder: &Folder, wait_ms: &str) -> Translator {
     Translator::spawn(folder, &args.to_string())
 }
 
-fn ask(pi: &mut Translator, id: &str, method: &str, params: Value) {
+pub fn ask(pi: &mut Translator, id: &str, method: &str, params: Value) {
     pi.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
 }
 
@@ -33,7 +33,7 @@ fn call(pi: &mut Translator, id: &str, tool: &str, args: Value) {
 }
 
 /// The answer to the request `id`, which can have come already.
-fn reply(pi: &mut Translator, id: &str) -> Value {
+pub fn reply(pi: &mut Translator, id: &str) -> Value {
     let come = pi.seen.iter().find(|line| line["id"] == id).cloned();
     come.unwrap_or_else(|| pi.until(json!({"jsonrpc": "2.0", "id": id})))
 }

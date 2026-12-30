@@ -308,6 +308,17 @@ impl Children {
         tools
     }
 
+    /// The model of each role that says one, as `provider/id`.
+    pub fn roles(&self) -> Vec<String> {
+        let tools = self.tools();
+        let roles = tools[0]["_meta"]["roles"].as_object().into_iter().flatten();
+        let models = roles.filter_map(|(_, by)| {
+            let (provider, model) = (by["provider"].as_str()?, by["model"].as_str()?);
+            Some(format!("{provider}/{model}"))
+        });
+        models.collect()
+    }
+
     /// The project's own definitions count only when the user trusts it.
     pub fn places(&self) -> Places {
         let homes = crate::resolve_homes();
@@ -662,9 +673,7 @@ impl Children {
         args.extend(["--permission-mode".into(), mode.into()]);
         let effort = role.effort.as_deref();
         let effort = match effort {
-            // Claude has neither.
-            Some("off") if agent.kind == claude::SPEC.kind => None,
-            Some("minimal") if agent.kind == claude::SPEC.kind => Some("low"),
+            Some(level) if agent.kind == claude::SPEC.kind => claude::effort(level),
             effort => effort,
         };
         let tools = role.tools.as_ref().map(|tools| tools.join(","));

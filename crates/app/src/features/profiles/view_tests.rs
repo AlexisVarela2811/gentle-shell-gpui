@@ -395,9 +395,9 @@ fn tone(view: &Entity<ProfilesView>, cx: &mut VisualTestContext) -> Option<&'sta
 }
 
 /// S14: they are offered as any other provider, by name and never as an id to
-/// type, for the orchestrator, every agent at once and each role. Gentle Shell
-/// runs its reviews itself: there it says why they aren't. A session that has
-/// none (in WSL, a container) offers none.
+/// type, for the orchestrator, every agent at once and each role. Antigravity
+/// can't do the reviews: there it says why it isn't. A session that has none
+/// (in WSL, a container) offers none.
 #[gpui::test]
 fn the_providers_by_subscription_are_offered_as_any_other(cx: &mut TestAppContext) {
     let before = ["Inherit", "# anthropic", OPUS, "# openai-codex", SOL];
@@ -417,21 +417,22 @@ fn the_providers_by_subscription_are_offered_as_any_other(cx: &mut TestAppContex
             for key in ["orchestrator", ALL_ROW, "gentle-ai-worker"] {
                 assert_eq!(view.offered(key, cx), with(&theirs), "{key}");
             }
-            assert_eq!(view.offered("review-risk", cx), with(&["! reviews"]));
+            let claude = [theirs[0], theirs[1], "! reviews"];
+            assert_eq!(view.offered("review-risk", cx), with(&claude));
         });
     }
 }
 
-/// S14: any agent but the reviews takes one, the orchestrator too; the row of
-/// all sets it on the rest and says so.
+/// S14 and S16: any agent takes Claude, the reviews too, which don't take
+/// Antigravity; the row of all sets that one on the rest and says so.
 #[gpui::test]
-fn every_agent_but_the_reviews_takes_one(cx: &mut TestAppContext) {
+fn every_agent_takes_claude_and_the_reviews_no_antigravity(cx: &mut TestAppContext) {
     let (view, cx) = beside_subscriptions(true, cx);
     typed(&view, "orchestrator", SONNET, cx);
     assert_eq!(model_of(&view, "orchestrator", cx).as_deref(), Some(SONNET));
     assert_eq!(tone(&view, cx), Some("info"));
     // Refused, and nothing changes.
-    typed(&view, "review-risk", SONNET, cx);
+    typed(&view, "review-risk", GEMINI, cx);
     assert_eq!(model_of(&view, "review-risk", cx), None);
     assert_eq!(tone(&view, cx), Some("bad"));
     typed(&view, ALL_ROW, GEMINI, cx);
@@ -440,6 +441,12 @@ fn every_agent_but_the_reviews_takes_one(cx: &mut TestAppContext) {
     }
     assert_eq!(model_of(&view, "review-risk", cx), None);
     assert_eq!(tone(&view, cx), Some("warn"));
+    typed(&view, ALL_ROW, SONNET, cx);
+    for key in ["orchestrator", "gentle-ai-worker", "review-risk"] {
+        assert_eq!(model_of(&view, key, cx).as_deref(), Some(SONNET), "{key}");
+    }
+    assert_eq!(tone(&view, cx), Some("info"));
+    typed(&view, "my-agent", GEMINI, cx);
     // A provider alone is no model.
     typed(&view, "my-agent", "claude-code/", cx);
     assert_eq!(model_of(&view, "my-agent", cx).as_deref(), Some(GEMINI));
@@ -449,8 +456,10 @@ fn every_agent_but_the_reviews_takes_one(cx: &mut TestAppContext) {
 #[gpui::test]
 fn one_this_session_cant_run_is_told(cx: &mut TestAppContext) {
     let (view, cx) = beside_subscriptions(false, cx);
-    typed(&view, "gentle-ai-worker", SONNET, cx);
-    assert_eq!(tone(&view, cx), Some("warn"));
+    for key in ["gentle-ai-worker", "review-risk"] {
+        typed(&view, key, SONNET, cx);
+        assert_eq!(tone(&view, cx), Some("warn"), "{key}");
+    }
     typed(&view, "gentle-ai-worker", "somewhere/else", cx);
     assert_eq!(tone(&view, cx), Some("info"));
 }

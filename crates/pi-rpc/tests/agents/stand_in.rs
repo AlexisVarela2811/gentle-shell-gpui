@@ -131,7 +131,8 @@ fn running(dir: &Path, start: usize) -> PathBuf {
 /// "as": name}` (wait for a line that has `part`), `{"say": record}` (with
 /// `$name/pointer` filled in from what was wanted), `{"file": name}` (wait
 /// until the test makes it), `{"then": name}` (go on with the steps the test
-/// writes in it), `"leave a helper"`, or `{"exit": code}`. What
+/// writes in it), `"leave a helper"`, on Unix also `"leave a helper apart"` (in
+/// a process group of its own), or `{"exit": code}`. What
 /// `usual_answer` answers is answered by itself unless the script opens with
 /// `"by hand"`. Then it reads until its input ends.
 pub fn play(dir: &Path, mut usual_answer: impl FnMut(&Value) -> Option<Vec<Value>>) {
@@ -189,12 +190,16 @@ pub fn play(dir: &Path, mut usual_answer: impl FnMut(&Value) -> Option<Vec<Value
                 }
             };
             steps.extend(more);
-        } else if step == "leave a helper" {
+        } else if step == "leave a helper" || step == "leave a helper apart" {
             // With our stdout and stderr, until the test makes `go`: on
             // Windows it has them whatever it is given.
             let program = std::env::current_exe().unwrap();
             let mut helper = Command::new(program);
             helper.arg("helper").stdin(Stdio::null());
+            #[cfg(unix)]
+            if step == "leave a helper apart" {
+                std::os::unix::process::CommandExt::process_group(&mut helper, 0);
+            }
             #[expect(clippy::zombie_processes, reason = "it is left on purpose")]
             helper.spawn().unwrap();
         } else if let Some(code) = step["exit"].as_i64() {

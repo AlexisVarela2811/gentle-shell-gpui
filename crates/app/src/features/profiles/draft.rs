@@ -7,9 +7,14 @@ use gpui_kit::*;
 use super::{ProfilesView, Tone, supported_levels};
 use crate::shared::language;
 
+/// Whether `model` can do a review, which has no tools: Antigravity can't start
+/// without its own.
+pub(super) fn can_review(model: &str) -> bool {
+    !model.starts_with("antigravity/")
+}
+
 impl ProfilesView {
-    /// Whether `agent` is one of the reviews, which Gentle Shell runs itself:
-    /// never with the user's own Claude or Antigravity.
+    /// Whether `agent` is one of the reviews.
     fn is_review(&self, agent: &str) -> bool {
         let jobs = self.jobs();
         let reviews = jobs.iter().find(|(job, _)| *job == Job::Review);
@@ -36,7 +41,7 @@ impl ProfilesView {
         let mut trouble = None;
         if let Some(model) = model.as_deref().filter(|model| is_of_run_agent(model)) {
             let all = keys.len();
-            keys.retain(|key| !self.is_review(key));
+            keys.retain(|key| can_review(model) || !self.is_review(key));
             if keys.is_empty() {
                 self.say(
                     language::text(cx, "profiles.say.reviews_refused"),

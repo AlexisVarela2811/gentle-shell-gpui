@@ -6,6 +6,7 @@
 // of their own, because Gentle Shell's always has its whole list.
 // It also tells the session's model, once and unseen, that another agent went on
 // with the conversation meanwhile (`handover`).
+// And it lets the user's Claude do Gentle Shell's own reviews (`reviewer`).
 // Written by the server at each start: changes made here are lost.
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -26,6 +27,8 @@ const STOP_COMMAND = 'gentle-run-agents:stop';
 const QUESTION_MARK = 'gentle-run-agents:question:';
 /** Who Gentle Shell can't run: only the engine knows these. */
 const OTHERS = ['claude-code', 'antigravity'];
+/** The tools of Gentle Shell that run its reviewers. */
+const REVIEWS = ['gentle_review_run', 'gentle_review_capture', 'gentle_review_capture_group'];
 const ACTIVE = ['running', 'queued', 'waiting'];
 /** The most a session's message waits for the engine to say its tools. */
 const LIST_MS = 10_000;
@@ -61,6 +64,52 @@ function oddDocument(value, cwd) {
     const found = [folder + path, path].find((path) => existsSync(resolvePath(cwd, path)));
     if (found) return found;
   }
+}
+
+/** A provider of Pi with the models `ids`, for the reviews: each is one answer
+ * of the user's own Claude, which the engine runs. Pi has no credentials of it,
+ * so nobody is offered its models: gentle-pi only looks for the one it was
+ * told. */
+function reviewer(provider, ids, engine) {
+  async function answer(model, { systemPrompt, messages }, { signal, reasoning }, progress) {
+    const message = { role: 'assistant', api: model.api, provider, model: model.id, timestamp: Date.now(), content: [], usage: {} };
+    try {
+      if (provider !== 'claude-code') throw new Error("Antigravity can't do reviews: it can't run without its tools. Choose another model for this role.");
+      const prompt = messages.flatMap(({ content }) => content).map(({ text }) => text).join('');
+      const { text, usage, cost } = await engine.request('review/run', { model: model.id, effort: reasoning, system: systemPrompt, prompt }, {
+        signal,
+        progress,
+        left: (requestId) => engine.tell({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId } }),
+      });
+      const totalTokens = Object.values(usage).reduce((sum, tokens) => sum + tokens, 0);
+      return { ...message, stopReason: 'stop', content: [{ type: 'text', text }], usage: { ...usage, totalTokens, cost: { total: cost } } };
+    } catch ({ message: errorMessage, reason }) {
+      return { ...message, stopReason: signal?.aborted ? 'aborted' : 'error', errorMessage, rawStopReason: reason };
+    }
+  }
+  /** What gentle-pi reads: each piece, by which it knows it isn't stuck, and
+   * the whole at the end. */
+  function streamSimple(model, context, options = {}) {
+    const pieces = [];
+    let over = false;
+    let wake;
+    const whole = answer(model, context, options, (delta, kind) => { pieces.push({ type: `${kind}_delta`, contentIndex: 0, delta }); wake?.(); });
+    whole.then(() => { over = true; wake?.(); });
+    return {
+      result: () => whole,
+      async* [Symbol.asyncIterator]() {
+        for (;;) {
+          while (pieces.length) yield pieces.shift();
+          if (over) return;
+          await new Promise((resolve) => { wake = resolve; });
+        }
+      },
+    };
+  }
+  const nothing = async () => undefined;
+  // What isn't known of a model is 0.
+  const models = ids.map((id) => ({ id, name: id, provider, api: provider, baseUrl: '', reasoning: true, input: ['text'], contextWindow: 0, maxTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }));
+  return { id: provider, name: provider, auth: { apiKey: { name: provider, check: nothing, resolve: nothing } }, getModels: () => models, stream: streamSimple, streamSimple };
 }
 
 class Engine {
@@ -110,12 +159,12 @@ class Engine {
       else if (this.activity) tasks(this.activity, JSON.parse(record.widgetLines[0]));
       return;
     }
-    if (record.method === 'notifications/progress') return this.#waiting.get(record.params.progressToken)?.progress?.(record.params.message);
+    if (record.method === 'notifications/progress') return this.#waiting.get(record.params.progressToken)?.progress?.(record.params.message, record.params.kind);
     const waiting = !record.type && this.#waiting.get(record.id);
     if (!waiting) return;
     this.#waiting.delete(record.id);
     this.answered = true;
-    if (record.error) waiting.reject(new Error(record.error.message));
+    if (record.error) waiting.reject(Object.assign(new Error(record.error.message), { reason: record.error.data ?? undefined }));
     else waiting.resolve(record.result);
   }
 
@@ -172,6 +221,7 @@ export default function runAgent(pi) {
   let shown; // the last tasks told
   let modes; // who knows the permission mode
   let telling = Promise.resolve();
+  let reviewers = []; // the providers there are while a review runs
   const dialogs = new Map();
 
   function show(activity, update) {
@@ -358,6 +408,26 @@ You go on with this same conversation. Before you answer, read what Engram has a
     listed = tools[0] === UNAVAILABLE ? undefined : said;
   }
 
+  /** Lets a review find the models of others that the user's routing names. */
+  async function offerReviewers() {
+    withdrawReviewers();
+    if (silent) return;
+    const asked = running();
+    const { models } = await asked.request('review/models', { profile: JSON.parse(profile()) }, { signal: AbortSignal.timeout(LIST_MS) });
+    for (const provider of OTHERS) {
+      const ids = models.filter((model) => model.startsWith(`${provider}/`)).map((model) => model.slice(provider.length + 1));
+      // One of a plugin has that name: it stays.
+      if (!ids.length || session.modelRegistry.getProvider(provider)) continue;
+      pi.registerProvider(reviewer(provider, ids, asked));
+      reviewers.push(provider);
+    }
+  }
+
+  function withdrawReviewers() {
+    for (const provider of reviewers) pi.unregisterProvider(provider);
+    reviewers = [];
+  }
+
   pi.registerCommand(STOP_COMMAND, {
     description: 'Used by the app: stops an agent of run_agent',
     handler: async (id) => engine?.command({ type: 'cancel_subagent', taskId: id.trim() }),
@@ -371,6 +441,11 @@ You go on with this same conversation. Before you answer, read what Engram has a
   pi.on('model_select', ({ model }) => tellModel(model));
   // Gentle Shell would look for a provider it doesn't have.
   pi.on('tool_call', async ({ toolName, input }) => {
+    if (REVIEWS.includes(toolName)) {
+      // Without them it runs as it always did: an error here would stop it.
+      try { await offerReviewers(); } catch { /* nobody to ask */ }
+      return;
+    }
     if (toolName !== 'subagent_run') return;
     // Another profile was chosen since the engine said who runs each role.
     if (rolesOf !== profile()) await offer();
@@ -379,6 +454,7 @@ You go on with this same conversation. Before you answer, read what Engram has a
     const model = by.model ? ` and model ${JSON.stringify(by.model)}` : '';
     return { block: true, reason: `${JSON.stringify(input.agent)} runs in ${by.provider}, which subagent_run can't start. Call run_agent instead, with role ${JSON.stringify(input.agent)}, provider ${JSON.stringify(by.provider)}${model}, and a task that says everything it needs.` };
   });
+  pi.on('tool_execution_end', ({ toolName }) => { if (REVIEWS.includes(toolName)) withdrawReviewers(); });
   // Also the questions of agents nobody waits for: the app closes them all.
   pi.on('agent_settled', ({ aborted }) => { if (aborted) engine?.command({ type: 'abort' }); });
   pi.on('session_shutdown', async ({ reason }) => {

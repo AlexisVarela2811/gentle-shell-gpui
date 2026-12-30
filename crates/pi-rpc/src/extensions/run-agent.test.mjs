@@ -10,8 +10,9 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
+import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { delimiter, dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const EXTENSION = new URL('./run-agent.mjs', import.meta.url);
 const SHELL = [process.env.GENTLE_PI_DIR, join(homedir(), '.npm-global/lib/node_modules/gentle-pi'), join(homedir(), '.local/lib/node_modules/gentle-pi')]
@@ -64,6 +65,17 @@ process.stdin.on('data', (data) => {
       else if (task.startsWith('{')) say({ type: 'extension_ui_request', id: 'd1', ...JSON.parse(task) });
       else if (task === 'close') { say({ type: 'extension_ui_request', id: 'd1', method: 'select', title: 'reviewer: Go?', options: ['Yes'] }); setTimeout(() => { say({ type: 'extension_ui_response', id: 'd1', cancelled: true }); answer(id, 'closed'); }, 50); }
       else { tasks('completed'); answer(id, 'result of ' + task); }
+    } else if (method === 'review/models') say({ jsonrpc: '2.0', id, result: { models: ['antigravity/gemini', 'claude-code/next', 'claude-code/opus'] } });
+    else if (method === 'review/run') {
+      const [progressToken, { model, prompt }] = [params._meta.progressToken, params];
+      const tell = (kind, message) => say({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken, progress: 1, kind, message } });
+      if (prompt === 'limit' && model === 'opus') say({ jsonrpc: '2.0', id, error: { code: 1, message: "You've hit your limit", data: 'rate_limit' } });
+      else {
+        tell('thinking', 'Hm');
+        if (prompt === 'half') tell('text', 'Half');
+        else if (prompt !== 'hold') say({ jsonrpc: '2.0', id, result: { text: model + ' says ' + prompt, usage: { input: 3, output: 4, cacheRead: 5, cacheWrite: 6 }, cost: 0.5 } });
+        if (prompt === 'half') say({ jsonrpc: '2.0', id, error: { code: 1, message: 'Claude ended: no reason given', data: null } });
+      }
     }
   }
 });
@@ -114,7 +126,7 @@ async function until(is, what) {
 
 let loads = 0;
 /** The extension in a session that is only what it uses of one. */
-async function session(t, { env = {}, ui = {}, mode, cwd, branch = [] } = {}) {
+async function session(t, { env = {}, ui = {}, mode, cwd, branch = [], registry } = {}) {
   // Nothing of the extension keeps this process open.
   const open = setInterval(() => {}, 1000);
   let tell;
@@ -128,13 +140,15 @@ async function session(t, { env = {}, ui = {}, mode, cwd, branch = [] } = {}) {
   const { default: extension } = await import(`${EXTENSION}?${loads += 1}`);
   const [hooks, tools, commands, widgets, told] = [new Map(), new Map(), new Map(), [], []];
   const adapter = mode && { readMode: async () => mode.now, observe: (told) => { mode.changed = told; }, dispose: () => { mode.disposed = true; } };
-  const context = { cwd: cwd ?? work, model: { provider: 'openai', id: 'gpt-5' }, sessionManager: { getSessionId: () => 'here', getBranch: () => branch },
+  const context = { cwd: cwd ?? work, modelRegistry: registry, model: { provider: 'openai', id: 'gpt-5' }, sessionManager: { getSessionId: () => 'here', getBranch: () => branch },
     ui: { setWidget: (key, lines) => widgets.push({ key, lines }), ...ui } };
   extension({
     on: (event, run) => hooks.set(event, run),
     registerTool: (tool) => tools.set(tool.name, tool),
     registerCommand: (name, { handler }) => commands.set(name, handler),
     sendMessage: (message, options) => told.push({ message, options }),
+    registerProvider: (provider) => registry.registerProvider(provider),
+    unregisterProvider: (name) => registry.unregisterProvider(name),
     events: { emit: (channel, { respond }) => { if (adapter && channel === 'gentle:yolo:host-ui') respond(adapter); } },
   });
   tell = (event, more = {}) => hooks.get(event)?.({ type: event, ...more }, context);
@@ -506,6 +520,122 @@ test('it is told the ODD document the conversation named or touched last', alone
   assert.ok(pi.told[0].message.content.includes(`the ODD document ${path.replaceAll('\\', '/')}:`), pi.told[0].message.content);
 });
 
+// ── The reviews ───────────────────────────────────────────────────────────
+
+const real = { skip: SHELL ? false : 'no gentle-pi installed', timeout: 120_000 };
+
+/** Gentle Shell's own reviewer, and a registry of models as a session has. */
+async function reviewer() {
+  const root = dirname(dirname(SHELL));
+  // Node reads no TypeScript of an installed package.
+  const hooks = registerHooks({ load: (url, context, next) => (url.endsWith('.ts')
+    ? { format: 'module', shortCircuit: true, source: stripTypeScriptTypes(readFileSync(new URL(url), 'utf8')) } : next(url, context)) });
+  const file = (...path) => import(pathToFileURL(join(root, ...path)));
+  const core = (name) => file('node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'core', name);
+  try {
+    const { runInProcessReviewer } = await file('lib', 'inprocess-reviewer.ts');
+    const [{ ModelRuntime }, { ModelRegistry }, { AuthStorage }] = await Promise.all(['model-runtime.js', 'model-registry.js', 'auth-storage.js'].map(core));
+    const registry = new ModelRegistry(await ModelRuntime.create({ credentials: AuthStorage.inMemory({ openai: { type: 'api_key', key: 'x' } }), modelsPath: null }));
+    const review = (prompt, more = {}) => runInProcessReviewer({ selection: 'claude-code/opus', prompt: Buffer.from(prompt), timeoutMs: 60_000, routingKey: 'review-risk', ...more },
+      { registry, complete: () => assert.fail('it has a provider') });
+    return { registry, review };
+  } finally { hooks.deregister(); }
+}
+
+/** What a session shows of its models and providers. */
+const shows = (registry) => [registry.getAvailable(), registry.getAll()].map((models) => models.map(({ provider, id }) => `${provider}/${id}`));
+
+test('Claude does a review of Gentle Shell, and only there is it a provider', real, async (t) => {
+  const { registry, review } = await reviewer();
+  const pi = await session(t, { registry });
+  const before = shows(registry);
+  assert.ok(before[0].length);
+  assert.match((await review('x')).message, /No model matches/);
+  await pi.tell('tool_call', { toolName: 'read', input: {} });
+  assert.deepEqual(pi.seen(), []);
+  for (const toolName of ['gentle_review_run', 'gentle_review_capture', 'gentle_review_capture_group']) {
+    assert.equal(await pi.tell('tool_call', { toolName, input: {} }), undefined);
+    const [said, other] = await Promise.all([review('x', { thinking: 'high' }), review('y')]);
+    assert.deepEqual([said.kind, said.text, said.reviewerModel, other.text], ['text', 'opus says x', 'claude-code/opus', 'opus says y']);
+    const { usage, cost, reasoning, requestedMaxTokens } = said.evidence;
+    assert.deepEqual([usage, cost, reasoning, requestedMaxTokens], [{ input: 3, output: 4, cacheRead: 5, cacheWrite: 6, totalTokens: 18 }, { total: 0.5 }, 'high', undefined]);
+    const { _meta, ...asked } = pi.seen().findLast(({ params }) => params?.prompt === 'x').params;
+    assert.deepEqual([asked.model, asked.effort, asked.prompt, typeof asked.system], ['opus', 'high', 'x', 'string']);
+    // Nobody can choose it meanwhile, and its credentials are nowhere.
+    await registry.refresh({ allowNetwork: false });
+    assert.deepEqual([shows(registry)[0], registry.hasConfiguredAuth({ provider: 'claude-code' })], [before[0], false]);
+    await pi.tell('tool_execution_end', { toolName });
+    assert.deepEqual(shows(registry), before);
+    assert.deepEqual([registry.getProvider('claude-code'), registry.getProvider('antigravity')], [undefined, undefined]);
+  }
+});
+
+test('a review Claude cannot do says why, and one that is stopped ends', real, async (t) => {
+  const { registry, review } = await reviewer();
+  const pi = await session(t, { registry });
+  await pi.tell('tool_call', { toolName: 'gentle_review_run', input: {} });
+  for (const [prompt, why] of [['limit', "You've hit your limit"], ['half', 'Claude ended: no reason given']]) {
+    const { kind, code, message } = await review(prompt);
+    assert.deepEqual([kind, code, message], ['refused', 'provider-failed', `Reviewer completion failed for review-risk: ${why}`]);
+  }
+  // The user's own next step, which gentle-pi only takes for some reasons.
+  assert.equal((await review('limit', { fallbacks: [{ model: 'claude-code/next' }] })).text, 'next says limit');
+  const agy = await review('x', { selection: 'antigravity/gemini' });
+  assert.deepEqual([agy.kind, agy.message], ['refused', "Reviewer completion failed for review-risk: Antigravity can't do reviews: it can't run without its tools. Choose another model for this role."]);
+
+  const ended = (id) => until(() => pi.seen().find(({ method, params }) => method === 'notifications/cancelled' && params.requestId === id), `the end of ${id}`);
+  const last = () => pi.seen().findLast(({ method }) => method === 'review/run').id;
+  const stop = new AbortController();
+  const stopped = review('hold', { signal: stop.signal });
+  await until(() => pi.seen().at(-1).params?.prompt === 'hold', 'the review');
+  stop.abort();
+  assert.equal((await stopped).code, 'aborted');
+  await ended(last());
+  // It thought, and then said nothing more.
+  const { code, evidence } = await review('hold', { idleTimeoutMs: 300 });
+  assert.deepEqual([code, evidence.timeoutPhase], ['timed-out', 'stream-idle']);
+  await ended(last());
+});
+
+test('a review goes on as before with a plugin of that name, or no engine', real, async (t) => {
+  const { registry } = await reviewer();
+  const plugin = { id: 'claude-code', name: 'Bridge', auth: { apiKey: { name: 'x', resolve: async () => undefined } }, getModels: () => [] };
+  registry.registerProvider(plugin);
+  const pi = await session(t, { registry });
+  await pi.tell('tool_call', { toolName: 'gentle_review_run', input: {} });
+  assert.equal(registry.getProvider('claude-code'), plugin);
+  await pi.tell('tool_execution_end', { toolName: 'gentle_review_run' });
+  assert.equal(registry.getProvider('claude-code'), plugin);
+  const broken = await session(t, { registry, env: { GENTLE_SHELL_AGENTS_SESSIONS: 'broken' } });
+  assert.equal(await broken.tell('tool_call', { toolName: 'gentle_review_run', input: {} }), undefined);
+});
+
+/** A Claude that answers one prompt of a review. */
+const REVIEWER = `#!${process.execPath}
+const say = (record) => console.log(JSON.stringify(record));
+let prompt = '';
+process.stdin.on('data', (data) => { prompt += data; }).on('end', () => {
+  say({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'It' } } });
+  say({ type: 'result', subtype: 'success', is_error: false, result: 'It read: ' + prompt + ' in ' + require('node:fs').readdirSync('.').length, usage: { input_tokens: 3, output_tokens: 4 } });
+});
+`;
+
+test('with the real engine Claude does a review of Gentle Shell', { ...real, skip: real.skip || (ENGINE ? process.platform === 'win32' : 'no engine given') }, async (t) => {
+  const { registry, review } = await reviewer();
+  const dir = folder(t);
+  mkdirSync(join(dir, 'config'));
+  writeFileSync(join(dir, 'config', 'models.json'), '{"review-risk": "claude-code/opus"}');
+  writeFileSync(join(dir, 'claude'), REVIEWER, { mode: 0o755 });
+  const mine = { PATH: `${dir}:/usr/bin:/bin`, GENTLE_PI_CONFIG_HOME: join(dir, 'config'), GENTLE_SHELL_HOME: join(dir, 'agent') };
+  const before = Object.fromEntries(Object.keys(mine).map((name) => [name, process.env[name]]));
+  t.after(() => { for (const [name, value] of Object.entries(before)) if (value === undefined) delete process.env[name]; else process.env[name] = value; });
+  const pi = await session(t, { registry, env: { ...mine, GENTLE_SHELL_AGENTS_PROGRAM: ENGINE, GENTLE_SHELL_AGENTS_SESSIONS: join(dir, 'sessions') } });
+  await pi.tell('tool_call', { toolName: 'gentle_review_run', input: {} });
+  const prompt = 'Review\nthis "ñ"';
+  const said = await review(prompt);
+  assert.deepEqual([said.kind, said.text], ['text', `It read: ${prompt} in 0`], JSON.stringify(said));
+});
+
 // ── The real Gentle Shell ─────────────────────────────────────────────────
 
 /** A model that calls what the user's message says, then says what it got. */
@@ -552,7 +682,7 @@ async function over(child, exited, said) {
 }
 
 /** A tab's Gentle Shell, with nothing of the user's. */
-async function shell(t, { program = process.execPath, env = {}, before = () => {}, extension = true, saved } = {}) {
+async function shell(t, { program = process.execPath, env = {}, before = () => {}, extension = true, saved, more = [] } = {}) {
   let child, exited;
   // Before the folder goes.
   atEnd(t, () => child && over(child, exited, () => `${JSON.stringify(seen).slice(-3000)}\n${stderr}`));
@@ -570,7 +700,7 @@ async function shell(t, { program = process.execPath, env = {}, before = () => {
   writeFileSync(join(home, 'config', 'profiles.json'), JSON.stringify(profiles));
   const found = before({ dir, work, home });
   const args = [SHELL, '--mode', 'rpc', '--session-dir', join(dir, 'sessions'), '--model', 'fake/m',
-    ...(saved ? ['--session', join(dir, saved)] : []), ...(extension ? ['--extension', fileURLToPath(EXTENSION)] : [])];
+    ...(saved ? ['--session', join(dir, saved)] : []), ...(extension ? ['--extension', fileURLToPath(EXTENSION)] : []), ...more.flatMap((file) => ['--extension', join(dir, file)])];
   child = spawn(process.execPath, args, { cwd: work, detached: process.platform !== 'win32', env: {
     PATH: [dirname(process.execPath), '/usr/bin', '/bin'].join(delimiter), HOME: home, TMPDIR: dir,
     USERPROFILE: home, TEMP: dir, TMP: dir, // Windows' own
@@ -601,7 +731,6 @@ async function shell(t, { program = process.execPath, env = {}, before = () => {
   return { dir, work, home, child, send, next, run, settled, exited, requests, talks, seen, stderr: () => stderr };
 }
 
-const real = { skip: SHELL ? false : 'no gentle-pi installed', timeout: 120_000 };
 const OURS = ['cancel_agent', 'run_agent', 'wait_agent'];
 
 test('in Gentle Shell the first message already has the tools, and one runs', real, async (t) => {
@@ -677,6 +806,34 @@ test('Gentle Shell works as before when the engine cannot start', real, async (t
   const { result, isError } = await broken.run('run_agent', { role: 'reviewer', task: 'x' });
   assert.equal(isError, true);
   assert.match(result.content[0].text, /nowhere/);
+});
+
+test('in Gentle Shell nothing shows the providers of a review', real, async (t) => {
+  // It looks after ours, in the same session.
+  const probe = `import { appendFileSync } from 'node:fs';
+export default (pi) => {
+  const look = (when) => (event, { modelRegistry: all }) => {
+    if (event.toolName === 'gentle_review_capture') appendFileSync('looked', JSON.stringify([when, ['claude-code', 'antigravity'].map((name) => Boolean(all.getProvider(name))), all.find('claude-code', 'opus')?.id ?? null, all.getAvailable().map(({ provider, id }) => provider + '/' + id)]) + '\\n');
+  };
+  pi.on('tool_call', look('during'));
+  pi.on('tool_execution_end', look('after'));
+};`;
+  const pi = await shell(t, { more: ['probe.mjs'], before: ({ dir }) => writeFileSync(join(dir, 'probe.mjs'), probe) });
+  const lists = async (id) => {
+    pi.send({ type: 'get_available_models', id });
+    pi.send({ type: 'prompt', id: `${id}-auth`, message: `/gentle:desktop ${JSON.stringify({ schema: 'gentle-shell.desktop-rpc/v1', requestId: id, method: 'get_auth_status', params: {} })}` });
+    const { data } = await pi.next((record) => record.id === id, 'the models');
+    const said = await pi.next(({ widgetLines }) => widgetLines?.[0]?.includes(`"requestId":"${id}"`), 'the providers');
+    return [data.models, JSON.parse(said.widgetLines[0]).result ?? JSON.parse(said.widgetLines[0])].map((value) => JSON.stringify(value).replaceAll(id, ''));
+  };
+  const before = await lists('b1');
+  assert.doesNotMatch(before.join(), /claude-code|antigravity/);
+  assert.match(before[1], /"provider":"fake"/);
+  await pi.run('gentle_review_capture', { lineageId: 'x', collectBinding: '{}' });
+  await pi.settled();
+  const looked = readFileSync(join(pi.work, 'looked'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.deepEqual(looked, [['during', [true, true], 'opus', ['fake/m']], ['after', [false, false], null, ['fake/m']]]);
+  assert.deepEqual(await lists('b2'), before);
 });
 
 /** What a model is sent of `messages`, each as its text. */

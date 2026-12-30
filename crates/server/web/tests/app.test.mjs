@@ -6561,10 +6561,10 @@ test('a job sets all its agents, and one of them on its own; effort and inherit 
   assert.deepEqual([draft.config['gentle-ai-worker'].thinking, draft.config['jd-fix-agent']], ['medium', { model: SOL }]);
 });
 
-test('a profile offers Anthropic and Gemini by subscription to the orchestrator, to all and to each role, but not to the reviews', async (t) => {
+test('a profile offers Anthropic and Gemini by subscription to the orchestrator, to all and to each role, and only Anthropic to the reviews', async (t) => {
   const mine = { provider: 'claude-code', id: 'opus', name: 'Opus of mine', reasoning: true };
   const phone = await profilesPage(t, { models: () => answer({ success: true, data: { models: [...profileModels, mine, { provider: 'antigravity', id: 'gemini', name: 'Gemini of mine' }] } }) });
-  const reason = /The reviews don’t run on Anthropic · subscription, Gemini · subscription: Gentle Shell runs them itself\./;
+  const reason = /The reviews can’t run on Gemini · subscription: it needs its tools to start, and a review has none\./;
   await phone.open('work', 'Orchestrator');
   assert.deepEqual(shownHeads(phone.body()).slice(-2), ['Anthropic · subscription', 'Gemini · subscription']);
   assert.doesNotMatch(textOf(phone.body()), reason);
@@ -6576,7 +6576,8 @@ test('a profile offers Anthropic and Gemini by subscription to the orchestrator,
   await phone.tap('Gemini of mine');
   await phone.tap('Back to work');
   await phone.tap('Review2 agents');
-  assert.doesNotMatch(textOf(phone.body()), /of mine/);
+  assert.match(textOf(phone.body()), /Opus of mine/);
+  assert.doesNotMatch(textOf(phone.body()), /Gemini of mine/);
   assert.match(textOf(phone.body()), reason);
   await phone.tap('Back to work');
   await phone.tap('Save 2 changes');
@@ -6588,7 +6589,7 @@ test('a profile offers Anthropic and Gemini by subscription to the orchestrator,
   assert.equal(phone.button('Opus of mine').getAttribute('aria-pressed'), 'true');
   await phone.tap('Back to work');
   assert.match(phone.says('All agents'), /^opus/);
-  assert.match(phone.says('Review2 agents'), /Pi default|inherit/, 'left as they were');
+  assert.match(phone.says('Review2 agents'), /^opus/);
 });
 
 test('a machine without those models offers the ones it always did', async (t) => {

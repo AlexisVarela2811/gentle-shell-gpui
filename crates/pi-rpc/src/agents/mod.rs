@@ -11,7 +11,8 @@
 //! with one of Pi's definitions (`roles`); gentle_ui, Gentle Design and the
 //! questions run in a Node process (`tools_host`). `models` only says what an
 //! agent offers. A Gentle Shell session, which has no
-//! translator, gets the same from `engine`.
+//! translator, gets the same from `engine`, and the reviews that Claude does
+//! for it from `reviewer`.
 
 mod agy;
 mod children;
@@ -28,6 +29,7 @@ mod models;
 mod pi;
 mod profile;
 mod questions;
+mod reviewer;
 mod roles;
 mod sessions;
 mod shell;

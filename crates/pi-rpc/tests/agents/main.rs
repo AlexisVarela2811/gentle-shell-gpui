@@ -14,6 +14,7 @@ mod models;
 mod one_conversation;
 mod permissions;
 mod profiles;
+mod reviewer;
 mod roles;
 mod session_profile;
 mod sessions;
