@@ -400,6 +400,12 @@ Under the slider, **Thinking in the chat** shows or hides the model's thinking i
 
 ---
 
+### Dictation — Talk instead of typing
+
+The composer's microphone button, or Ctrl+Shift+Space, writes what you say in your draft; nothing is sent on its own, and the speech is recognized on your computer. **Configuration → Devices → Dictation** chooses the microphone (the system's default otherwise), tests it with a live level that saves nothing, and keeps up to 100 names and terms to write exactly as you list them. If the microphone you chose is not connected, dictation says so instead of recording from another one. The page needs a Gentle Shell that offers these settings.
+
+---
+
 ### Attachments — Files, images and long pastes
 
 Attach files and images with 📎, by pasting (screenshots or copied files), by dragging them from the sidebar's file tree, or by dropping them anywhere on the agent tab: while a file is dragged over it, the tab veils itself (inbox icon and "Drop files here"). Images go to the agent with the prompt: PNG, JPEG, GIF and WebP as they are; BMP and TIFF (what Windows' Snipping Tool and Print Screen copy) are converted to PNG. Any other file goes by path, and the agent reads it with its own tools. Folders are refused.
@@ -840,7 +846,7 @@ Four themes are made of GPU layers: Boreal (northern lights over a lake), Deep F
 
 ### Music (♪) — Endless music, composed live
 
-Gentle Shell's `/gentle:music` player, gentle-stream, in the title bar: endless music composed live (lo-fi by default, plus ambient, jazz, synthwave, chiptune, rock and more). The app follows and controls it over its own socket, and starts it and sends moods through `gentle-stream ctl … --json` (gentle-stream#29); a player installed before that (Gentle Shell's own `/gentle:music` pin, as of 4.8.0) is shown in Configuration → Music as too old, and Install puts the current one in the app's own folder (uv, Python 3.13 and the player, about 150 MB; sampled instruments are an optional 120 MB).
+Gentle Shell's `/gentle:music` player, gentle-stream, in the title bar: endless music composed live (lo-fi by default, plus ambient, jazz, synthwave, chiptune, rock and more). The app follows and controls it over its own socket, and starts it and sends moods through `gentle-stream ctl … --json` (gentle-stream#29); a player installed before that (Gentle Shell's own `/gentle:music` pin, as of 4.8.0) is shown in Configuration → Music as too old, and Install puts the current one in the app's own folder (uv, Python 3.13 and the player, about 150 MB; sampled instruments are an optional 120 MB). When the app brings a newer gentle-stream than the one it installed, Update there replaces it and stops the music.
 
 <details>
 <summary><kbd>More</kbd> <strong>The player and its install</strong></summary>
@@ -848,6 +854,14 @@ Gentle Shell's `/gentle:music` player, gentle-stream, in the title bar: endless 
 <br>
 
 The ♪ button opens a small player: the piece and its key and tempo, a live rose spectrum, play/pause, next piece, volume, and a mood field ("rainy night in a small café", any language) that recomposes the music at the next bar. A mood is one call to Gentle Shell's default model (its tokens and cost show after). The music keeps playing with the player closed; quitting the app stops music the app started. macOS and Linux.
+
+With a gentle-stream that keeps pieces, the player also has:
+
+- **Save** (beside the controls) keeps the piece you hear; a check shows once it is kept. **Export…** asks where and writes it as a WAV file.
+- **Groove** changes the rhythm and keeps the rest, for the genres that have some. The one you chose reads "next bar" until the player gets to it.
+- **Library** lists your playlists and saved pieces. Play one from its row (this starts the player when none runs); its ⋯ menu renames it, adds it to a playlist or a new one, exports it or deletes it. Unfold a playlist to take pieces out of it. Deleting asks first.
+
+An older gentle-stream shows none of this. When agents run in a backend such as WSL, the app can't tell which piece plays, so there you export from the library and Save doesn't show whether the piece is already kept.
 
 </details>
 

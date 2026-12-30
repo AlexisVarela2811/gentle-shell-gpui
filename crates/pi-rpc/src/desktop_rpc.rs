@@ -165,7 +165,9 @@ pub use updates::{
     ShellChannel, ShellUpdate, UpdateState, UpdateStatus,
 };
 pub use voice::{
-    VoiceDownload, VoiceInstallResult, VoiceOkResult, VoiceStatus, VoiceTranscript, VoiceUpdate,
+    VoiceDownload, VoiceInstallResult, VoiceMicrophone, VoiceMicrophoneChoice,
+    VoiceMicrophoneUpdate, VoiceOkResult, VoiceSettings, VoiceSettingsChange, VoiceStatus,
+    VoiceTranscript, VoiceUpdate,
 };
 
 /// Schema of the inner request, response and event records.
@@ -215,6 +217,10 @@ pub enum DesktopMethod {
     VoiceStart,
     VoiceStop,
     VoiceCancel,
+    VoiceSettings,
+    VoiceSetSettings,
+    VoiceTestStart,
+    VoiceTestStop,
     GetSubagentThread,
     ListSessions,
     SwitchSession,
@@ -242,7 +248,7 @@ impl DesktopMethod {
     /// main lists it, and the voice slice follows `get_job_output`). Which
     /// ones a peer offers is only what its `capabilities` say: Gentle Shell
     /// 4.8.0 offers fourteen of them.
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 43] = [
         Self::Capabilities,
         Self::GetSnapshot,
         Self::GetConfig,
@@ -260,6 +266,10 @@ impl DesktopMethod {
         Self::VoiceStart,
         Self::VoiceStop,
         Self::VoiceCancel,
+        Self::VoiceSettings,
+        Self::VoiceSetSettings,
+        Self::VoiceTestStart,
+        Self::VoiceTestStop,
         Self::ApplyProfile,
         Self::ListSubagents,
         Self::CancelSubagent,
@@ -307,6 +317,10 @@ impl DesktopMethod {
             Self::VoiceStart => "voice_start",
             Self::VoiceStop => "voice_stop",
             Self::VoiceCancel => "voice_cancel",
+            Self::VoiceSettings => "voice_settings",
+            Self::VoiceSetSettings => "voice_set_settings",
+            Self::VoiceTestStart => "voice_test_start",
+            Self::VoiceTestStop => "voice_test_stop",
             Self::GetSubagentThread => "get_subagent_thread",
             Self::ListSessions => "list_sessions",
             Self::SwitchSession => "switch_session",
@@ -333,7 +347,7 @@ impl DesktopMethod {
     /// constructor: the config methods name a store, never a path,
     /// `apply_profile` takes exactly its documented keys, and the methods with
     /// a required param (an id, a root and path, a review or
-    /// background-subagents change, a telemetry write) would only be refused by the server with
+    /// background-subagents change, a telemetry or voice settings write) would only be refused by the server with
     /// `{}`, so the generic `params` path is closed to them.
     fn requires_typed_params(self) -> bool {
         matches!(
@@ -348,6 +362,7 @@ impl DesktopMethod {
                 | Self::SetReviewMode
                 | Self::SetBackgroundSubagents
                 | Self::SetTelemetry
+                | Self::VoiceSetSettings
         )
     }
 
@@ -374,6 +389,10 @@ impl DesktopMethod {
             "voice_start" => Ok(Self::VoiceStart),
             "voice_stop" => Ok(Self::VoiceStop),
             "voice_cancel" => Ok(Self::VoiceCancel),
+            "voice_settings" => Ok(Self::VoiceSettings),
+            "voice_set_settings" => Ok(Self::VoiceSetSettings),
+            "voice_test_start" => Ok(Self::VoiceTestStart),
+            "voice_test_stop" => Ok(Self::VoiceTestStop),
             "get_subagent_thread" => Ok(Self::GetSubagentThread),
             "list_sessions" => Ok(Self::ListSessions),
             "switch_session" => Ok(Self::SwitchSession),
@@ -1278,6 +1297,18 @@ impl DesktopResponse {
         VoiceOkResult::from_data(self.data()?)
     }
 
+    /// The response to `voice_settings`, and to `voice_set_settings`: what
+    /// is saved now.
+    pub fn voice_settings(&self) -> Result<VoiceSettings, DesktopRpcError> {
+        VoiceSettings::from_data(self.data()?)
+    }
+
+    /// The response to `voice_test_start` and `voice_test_stop`; the test
+    /// itself travels in `voice_microphone`.
+    pub fn voice_test(&self) -> Result<VoiceOkResult, DesktopRpcError> {
+        VoiceOkResult::from_data(self.data()?)
+    }
+
     /// The response to `get_subagent_thread`.
     pub fn subagent_thread(&self) -> Result<SubagentThread, DesktopRpcError> {
         SubagentThread::from_data(self.data()?)
@@ -1421,6 +1452,13 @@ impl DesktopEvent {
     pub fn voice_update(&self) -> Result<VoiceUpdate, DesktopRpcError> {
         expect_event(self, "voice_update")?;
         VoiceUpdate::from_data(&self.data)
+    }
+
+    /// Decode the data of a `voice_microphone` event, verifying the exact
+    /// event name before the shape, exactly like [`Self::agents_update`].
+    pub fn voice_microphone(&self) -> Result<VoiceMicrophoneUpdate, DesktopRpcError> {
+        expect_event(self, "voice_microphone")?;
+        VoiceMicrophoneUpdate::from_data(&self.data)
     }
 
     /// Decode the data of a `rate_limit` event, verifying the exact event
@@ -4022,6 +4060,14 @@ impl DesktopSession {
     /// transcribing, ok even when not recording.
     pub fn issue_voice_cancel(&mut self) -> Result<DesktopRequest, DesktopRpcError> {
         self.issue_with(DesktopMethod::VoiceCancel, json!({}))
+    }
+
+    /// Issue `voice_set_settings` with exactly the setting that changes.
+    pub fn issue_voice_set_settings(
+        &mut self,
+        change: &VoiceSettingsChange,
+    ) -> Result<DesktopRequest, DesktopRpcError> {
+        self.issue_with(DesktopMethod::VoiceSetSettings, change.params())
     }
 
     /// Issue `get_subagent_thread` with `{ id }` and, when given,

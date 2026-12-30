@@ -44,7 +44,7 @@ fn has_cross_document_construct(node: &Node) -> bool {
 /// Plan rendering from the input's own byte offsets. This deliberately does not
 /// claim semantic equivalence for every Markdown construct.
 pub fn segment_source(source: &str) -> MarkdownPlan {
-    let Ok(root) = markdown::to_mdast(source, &markdown::ParseOptions::gfm()) else {
+    let Some(root) = super::to_mdast(source, &markdown::ParseOptions::gfm()) else {
         return MarkdownPlan::Native;
     };
     if has_cross_document_construct(&root) {

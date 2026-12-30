@@ -12,12 +12,19 @@
 //! A player in a backend (WSL) has no socket here: everything goes through the
 //! CLI.
 //!
+//! An engine that keeps pieces also offers its library, exports and grooves
+//! ([`library`]); with an older one none of that shows.
+//!
 //! Cheap when idle: the state is polled every few seconds (to follow a player
 //! started elsewhere); the popover polls a little faster while it is open.
 
-mod client;
+pub mod client;
+mod library;
+mod library_view;
 #[cfg(unix)]
 mod socket;
+#[cfg(all(test, unix))]
+mod tests;
 mod view;
 
 pub use view::title_button;
@@ -100,7 +107,7 @@ fn answered(
     match result {
         Ok(state) => Ok(state),
         Err(client::Error::NoPlayer) => Ok(None),
-        Err(client::Error::Failed(error)) => Err(error),
+        Err(client::Error::Failed(error) | client::Error::Unknown(error)) => Err(error),
     }
 }
 
@@ -109,6 +116,8 @@ fn answered(
 pub enum Job {
     Starting,
     Composing(String),
+    /// A saved piece or a playlist, by its name.
+    Playing(String),
 }
 
 /// The title-bar button's look changed (installed, playing, paused).
@@ -136,6 +145,7 @@ pub struct Music {
     volume_touched: Option<Instant>,
     /// This app started the player, so quitting the app stops it.
     started_here: bool,
+    shelf: library::Shelf,
     _poll: Task<()>,
     _job: Task<()>,
     _status: Task<()>,
@@ -191,6 +201,7 @@ impl Music {
             volume_pending: None,
             volume_touched: None,
             started_here: false,
+            shelf: library::Shelf::new(cx),
             _poll: Task::ready(()),
             _job: Task::ready(()),
             _status: Task::ready(()),
@@ -240,6 +251,7 @@ impl Music {
 
     /// Look for the player again (after Configuration installs or removes it).
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.shelf.forget_engine();
         self._status = cx.spawn(async move |this, cx| {
             let status = cx
                 .background_executor()
@@ -276,6 +288,9 @@ impl Music {
         }
         self.watching = open;
         crate::features::browser::popover_open("music", open, window, cx);
+        if open {
+            self.opened(cx);
+        }
         cx.emit(MusicChanged);
         cx.notify();
     }
@@ -329,6 +344,10 @@ impl Music {
                         .update(cx, |s, cx| s.set_value(volume, window, cx));
                 }
                 changed |= self.state.as_ref() != Some(&state);
+                let audible = state.audible.as_ref();
+                self.shelf
+                    .pending_groove
+                    .take_if(|pending| !audible.is_some_and(|audible| pending.waits(audible)));
                 self.state = Some(state);
             }
             Ok(None) => {
@@ -348,6 +367,10 @@ impl Music {
         }
         if before != (self.state.is_some(), self.playing()) {
             cx.emit(MusicChanged);
+        }
+        // Listing them needs a player.
+        if !before.0 {
+            self.read_cli_grooves(cx);
         }
         // Polls mostly bring the same state: redraw only for news.
         if changed {
@@ -537,27 +560,9 @@ impl Music {
                 };
                 // Show the new piece now rather than at the next slow poll.
                 this.send_status(cx);
+                this.read_cli_grooves(cx);
                 cx.notify();
             });
         });
-    }
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::{Backend, socket_request};
-
-    #[test]
-    fn only_a_local_player_is_reached_over_its_socket() {
-        let wsl = Backend::Wsl {
-            distro: "Ubuntu".into(),
-        };
-        for (action, value) in [("status", None), ("toggle", None), ("volume", Some("60"))] {
-            let local = socket_request(&Backend::Local, action, value);
-            assert!(local.is_some(), "{action}");
-            assert_eq!(socket_request(&wsl, action, value), None, "{action}");
-        }
-        assert_eq!(socket_request(&Backend::Local, "start", None), None);
-        assert_eq!(socket_request(&Backend::Local, "mood", Some("rain")), None);
     }
 }

@@ -190,10 +190,11 @@ pub enum SessionsEvent {
 
 /// A conversation a tab of this window shows: built (`session`, its agent)
 /// or not yet, running or waiting to resume. A rename goes through the agent
-/// that runs it; a delete waits until no tab shows it.
+/// that runs it; a delete waits until no tab shows it. It doesn't keep the
+/// tab: one closed meanwhile is gone, with its agent.
 pub struct OpenTab {
     pub file: PathBuf,
-    pub session: Option<Entity<SessionView>>,
+    pub session: Option<WeakEntity<SessionView>>,
 }
 
 /// Which row an action is about, from either source.
@@ -290,7 +291,8 @@ pub struct SessionsView {
     _load: Task<()>,
     /// The other agents' conversations, read beside Gentle Shell's list.
     _others: Task<()>,
-    /// The rename or delete in flight.
+    /// The rename or delete in flight, until a rename through a tab is sent:
+    /// its answer is waited for apart, so the next one doesn't cancel it.
     _manage: Task<()>,
     _subscriptions: Vec<Subscription>,
 }

@@ -605,7 +605,6 @@ mod tests {
                     right_sidebar_focus: cx.focus_handle(),
                 });
                 workspace.update(cx, |workspace, cx| workspace.reopen_closed(window, cx));
-                let notices = window.notifications(cx).len();
                 let workspace = workspace.read(cx);
                 assert_eq!(workspace.spaces[0].active, 0);
                 if missing_file {
@@ -622,13 +621,16 @@ mod tests {
                     // Its folder is gone: the terminal opens in the
                     // workspace's, says so, and is still saved with its own.
                     assert_eq!(*builds.borrow(), std::slice::from_ref(&root));
-                    assert_eq!(notices, 1);
                     let pane = workspace.panes.values().next().unwrap();
                     assert_eq!(pane.cwd, root.join("deleted-cwd"));
                 }
             })
         })
         .unwrap();
+        let notices = cx
+            .update(|cx| handle.update(cx, |_, window, cx| window.notifications(cx).len()))
+            .unwrap();
+        assert_eq!(notices, usize::from(!missing_file));
     }
 
     #[gpui::test]

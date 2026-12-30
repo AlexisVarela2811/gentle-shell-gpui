@@ -49,7 +49,7 @@ pub fn literal_html(text: &str) -> Cow<'_, str> {
     // Text before `from` is final.
     let mut from = 0;
     loop {
-        let Ok(root) = markdown::to_mdast(&text, &options) else {
+        let Some(root) = super::to_mdast(&text, &options) else {
             return text;
         };
         let (mut html, mut raw) = (Vec::new(), Vec::new());
@@ -390,6 +390,14 @@ mod tests {
         let markdown = sent_message("<div>\na\n \t\nb\n</div>");
         let end = markdown.find("\nb").unwrap();
         assert_eq!(trim_folded(&markdown[..end]), "\\<div\\>  \na");
+    }
+
+    /// `markdown` 1.0.0 panics on this input (wooorm/markdown-rs#275).
+    #[test]
+    fn a_parser_panic_keeps_the_message_as_typed() {
+        let source = "a\n=\n=\nb <i>\n=";
+        assert_eq!(literal_html(source), source);
+        assert_eq!(sent_message(source), "a  \n=  \n=  \nb <i>  \n=");
     }
 
     #[test]

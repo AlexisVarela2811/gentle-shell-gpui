@@ -475,6 +475,20 @@ pub fn handed_off(w: &Window, app: Option<&str>, running: &[u32]) -> bool {
     app.is_some() && matches(w, app, None) && !running.contains(&w.pid)
 }
 
+/// The one of `waiting` (what the launches running at the same time started)
+/// that a new window of `pid` comes from, unless it comes from `started`,
+/// this launch's own. That other launch is to answer it, not this one.
+pub fn other_launch(
+    pid: u32,
+    started: u32,
+    waiting: &[u32],
+    parent: impl Fn(u32) -> Option<u32>,
+) -> Option<u32> {
+    let from = |launch| may_drive(pid, &[launch], &parent);
+    let other = waiting.iter().copied().find(|launch| from(*launch))?;
+    (!from(started)).then_some(other)
+}
+
 /// The process to quit an app by, when starting `started` showed a window of
 /// `window`: the one started, or the window's when the command only handed
 /// off to it (`open -a`) and ends by itself.
@@ -1502,6 +1516,38 @@ mod tests {
         assert!(!handed_off(&w, Some("textedit"), &[100, 300]));
         assert!(!handed_off(&w, Some("Calculator"), &[]));
         assert!(!handed_off(&w, None, &[]));
+    }
+
+    #[test]
+    fn launches_at_once_each_answer_their_own_window() {
+        // 100 and 200 were started at once; 110 and 210 are their children.
+        let parent = |pid| match pid {
+            110 => Some(100),
+            210 => Some(200),
+            _ => Some(1),
+        };
+        // A launch may note itself among the ones waiting.
+        let waiting = [100, 200];
+        for (started, own, other) in [(100, 110, 210), (200, 210, 110)] {
+            for pid in [started, own] {
+                assert_eq!(other_launch(pid, started, &waiting, parent), None);
+            }
+            assert_eq!(
+                other_launch(other, started, &waiting, parent),
+                parent(other)
+            );
+        }
+    }
+
+    #[test]
+    fn a_launch_answers_apps_launched_before_and_the_ones_it_hands_off_to() {
+        let parent = |_| Some(1);
+        // 100 already answered its window; 200 only told it to open another.
+        for waiting in [[].as_slice(), &[200], &[200, 300]] {
+            assert_eq!(other_launch(100, 200, waiting, parent), None);
+        }
+        // 200 handed off to 400, which isn't its child, while 300 waits.
+        assert_eq!(other_launch(400, 200, &[200, 300], parent), None);
     }
 
     #[test]

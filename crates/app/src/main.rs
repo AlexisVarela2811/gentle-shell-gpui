@@ -127,6 +127,10 @@ fn main() {
     if platform::redirection_guard::restart_unguarded() {
         return;
     }
+    // Still the only thread: may set the Vulkan loader's variables, which
+    // GPUI reads when it opens the window. Only the app itself needs them.
+    #[cfg(target_os = "linux")]
+    let vulkan_note = platform::display::hide_vulkan_drivers_that_leave_the_window_empty();
     // Only one app per user: a second launch hands its request over and exits.
     let request = instance::OpenRequest {
         folder: folder.clone(),
@@ -151,6 +155,10 @@ fn main() {
         }
         instance::Role::Primary(requests) => requests,
     };
+    #[cfg(target_os = "linux")]
+    if let Some(note) = vulkan_note {
+        eprintln!("{note}");
+    }
     // The login PATH the last launch read: the first agent starts on it
     // while the login shell runs again in the background.
     pi_rpc::set_login_path_file(shared::data_dir::app().map(|dir| dir.join("login-path.json")));

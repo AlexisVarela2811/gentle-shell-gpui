@@ -8,13 +8,13 @@ use std::time::{Duration, Instant};
 use gentle_core::screen::elements::{Listed, Numbering, is_bare, list, list_all, outline, shows};
 use gentle_core::screen::{
     Mode, Op, Step, Still, Until, Wait, Window, app_pid, error, handed_off, matches, may_drive, ok,
-    on_top, parse_args, parse_keys, pick, picture_size, run_steps,
+    on_top, other_launch, parse_args, parse_keys, pick, picture_size, run_steps,
 };
 use image::RgbImage;
 use serde_json::{Value, json};
 
 use super::elements::{self, Place};
-use super::{NO_ELEMENTS, native, numbers};
+use super::{NO_ELEMENTS, native, numbers, waiting};
 
 /// `gentle-shell-gpui --screen <args>`: the exit code (1 for an error, 2
 /// for bad arguments, 124 for a timeout).
@@ -549,6 +549,18 @@ fn launch(
     app: Option<&str>,
     wait: f64,
 ) -> Result<Value, Value> {
+    let dir = numbers::dir();
+    let mut others = Vec::new();
+    let note = |others: &mut Vec<u32>| {
+        if let Some(dir) = &dir {
+            waiting::note(dir, others);
+        }
+    };
+    // First: the window of one that no longer waits is in `before`.
+    note(&mut others);
+    if let Some(dir) = &dir {
+        waiting::forget(dir);
+    }
     let before: Vec<u64> = windows().unwrap_or_default().iter().map(|w| w.id).collect();
     let running = app.map(|_| running()).unwrap_or_default();
     let mut theirs = false;
@@ -562,9 +574,14 @@ fn launch(
         process.current_dir(cwd);
     }
     detach(&mut process);
-    let child = process
+    let mut child = process
         .spawn()
         .map_err(|e| error("failed", format!("couldn't start {}: {e}", command[0])))?;
+    // Before it is on the list, where another launch would take it for an
+    // app launched earlier.
+    let mut waiting = dir
+        .as_deref()
+        .and_then(|dir| waiting::Waiting::start(dir, child.id()).ok());
     let pid = child.id();
     launched.pids.push(pid);
     launched.save();
@@ -573,6 +590,10 @@ fn launch(
         // Checked every 50 ms: a new window shows up within a frame or two
         // of the check that first can see it.
         std::thread::sleep(Duration::from_millis(50));
+        // Later launches aren't on this one's list, but can match `app`.
+        if app.is_some() {
+            note(&mut others);
+        }
         let Ok(list) = native::windows() else {
             continue;
         };
@@ -580,11 +601,26 @@ fn launch(
         // of it, or (when the command hands off, `open -a`) from `app`.
         let mut new = list.into_iter().filter(|w| !before.contains(&w.id));
         let found = new.find(|w| {
+            // Another launch's app opened it: this one's only when its
+            // command ended, handing off to that app, and the other launch
+            // has its own.
+            if let Some(other) = other_launch(w.pid, pid, &others, native::parent)
+                && !(matches(w, app, None)
+                    && matches!(child.try_wait(), Ok(Some(_)))
+                    && dir
+                        .as_deref()
+                        .is_some_and(|dir| waiting::leaves(dir, other, w.id)))
+            {
+                return false;
+            }
             let ours = launched.allows(w.pid) || handed_off(w, app, &running);
             theirs |= !ours && app.is_some() && matches(w, app, None);
             ours
         });
         if let Some(w) = found {
+            if let Some(waiting) = &mut waiting {
+                let _ = waiting.answer(w.id);
+            }
             // Even a child of the process started, which may end before it.
             if !launched.pids.contains(&w.pid) {
                 launched.pids.push(w.pid);

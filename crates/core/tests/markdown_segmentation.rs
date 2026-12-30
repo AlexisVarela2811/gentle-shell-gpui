@@ -78,3 +78,10 @@ fn ordinary_gfm_remains_segmentable() {
     assert_eq!(segments.len(), 2);
     assert_eq!(segments[1], (SegmentKind::Code, "~~~text\nx\n~~~"));
 }
+
+/// `markdown` 1.0.0 panics on this input (wooorm/markdown-rs#275).
+#[test]
+fn a_parser_panic_falls_back_to_the_whole_document() {
+    let source = "a\n===\n---\nb\n===";
+    assert_eq!(segment_source(source), MarkdownPlan::Native);
+}
