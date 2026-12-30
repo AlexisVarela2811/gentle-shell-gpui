@@ -1168,6 +1168,15 @@ impl SessionView {
                 this.backend.startup.state_answered(first_record);
                 this.apply_state(&state);
                 this.session_file = state["sessionFile"].as_str().map(PathBuf::from);
+                // A conversation it switched to may start before the part of
+                // it that is loaded: with nothing else naming the tab, its
+                // file does (see [`Self::named_title`]).
+                if this.session_name.is_none()
+                    && this.title.is_none()
+                    && this.restored_title.is_none()
+                {
+                    this.set_restored_title(None, cx);
+                }
             }
             // One with images waited for its model.
             if up && !this.awaiting_workspace_snapshot && !this.reconnecting {

@@ -7421,6 +7421,220 @@ fn opening_a_saved_session_loads_its_conversation(cx: &mut TestAppContext) {
     backend.stop(&view, cx);
 }
 
+/// A tab of this computer with its backend across a loopback connection the
+/// test plays as the host would: what the tab asks reaches `host`, the test
+/// answers, and the tab applies what comes back.
+struct Loopback {
+    session: std::sync::Arc<pi_rpc::remote::RemoteSession>,
+    items: async_channel::Receiver<pi_rpc::Incoming>,
+    host: async_channel::Receiver<Value>,
+    _host: pi_rpc::remote::Connection,
+}
+
+impl Loopback {
+    fn attach(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Self {
+        use pi_rpc::remote::{Connection, RemoteSession, Stream};
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (host, _) = listener.accept().unwrap();
+        let plain =
+            |stream, name: &str| Connection::plain(Stream::Tcp(stream), name.into()).unwrap();
+        let (session, items) = RemoteSession::new("7");
+        session.attach(std::sync::Arc::new(plain(app, "studio")));
+        view.update(cx, |view, _| {
+            view.backend.status =
+                super::state::BackendStatus::Ready(super::state::Link::Remote(session.clone()));
+        });
+        let host = plain(host, "tab");
+        Self {
+            session,
+            items,
+            host: host.incoming(),
+            _host: host,
+        }
+    }
+
+    /// Answer what the tab asked (`answer`: none leaves it unanswered) and
+    /// hand it what its host sent; `true` when something moved.
+    fn step(
+        &self,
+        view: &Entity<SessionView>,
+        cx: &mut VisualTestContext,
+        answer: &dyn Fn(&Value) -> Option<Value>,
+    ) -> bool {
+        use pi_rpc::Incoming;
+
+        let mut moved = false;
+        while let Ok(message) = self.host.try_recv() {
+            moved = true;
+            if let Some(reply) = answer(&message) {
+                self.session.deliver(&reply);
+            }
+        }
+        let items: Vec<Incoming> = std::iter::from_fn(|| self.items.try_recv().ok()).collect();
+        if !items.is_empty() {
+            moved = true;
+            view.update_in(cx, |view, window, cx| view.handle_batch(items, window, cx));
+        }
+        cx.run_until_parked();
+        moved
+    }
+}
+
+/// The played host's answer to `message`: `state` to `get_state`,
+/// `messages` to `get_messages`, and nothing to anything that isn't a
+/// request.
+fn reply(message: &Value, state: &Value, messages: &Value) -> Option<Value> {
+    use pi_rpc::remote::relay;
+
+    if message["type"] != "request" {
+        return None;
+    }
+    let id = message["id"].as_str().unwrap_or_default();
+    let data = match message["command"]["type"].as_str() {
+        Some("get_state") => state.clone(),
+        Some("get_messages") => messages.clone(),
+        _ => json!({}),
+    };
+    Some(relay::response(
+        "7",
+        id,
+        json!({"type": "response", "command": "x", "success": true, "data": data}),
+    ))
+}
+
+/// The title the tab shows once the played exchange settles on `want`, or
+/// what it shows ten seconds later.
+fn settled_title(
+    played: &Loopback,
+    view: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+    answer: &dyn Fn(&Value) -> Option<Value>,
+    want: Option<&str>,
+) -> Option<String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        while played.step(view, cx, answer) {}
+        let title = view.read_with(cx, |view, _| view.named_title());
+        if title.as_deref() == want || std::time::Instant::now() > deadline {
+            return title;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// A session file in `dir` whose conversation is the user prompts `prompts`,
+/// in order.
+fn session_with(dir: &std::path::Path, name: &str, prompts: &[&str]) -> std::path::PathBuf {
+    let mut lines = vec![
+        r#"{"type":"session","version":3,"id":"s1","timestamp":"2024-12-03T14:00:00.000Z","cwd":"/w"}"#
+            .to_string(),
+    ];
+    for (n, prompt) in prompts.iter().enumerate() {
+        lines.push(
+            json!({
+                "type": "message", "id": format!("u{n}"), "parentId": null,
+                "timestamp": "2024-12-03T14:00:01.000Z",
+                "message": {"role": "user", "content": [{"type": "text", "text": prompt}],
+                    "timestamp": n + 1}
+            })
+            .to_string(),
+        );
+    }
+    let path = dir.join(name);
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+    path
+}
+
+/// Issue #1957: resuming a conversation with no name titles the tab with its
+/// first prompt, not the first message of the part of the transcript loaded
+/// for it.
+#[gpui::test]
+fn a_resumed_conversation_is_titled_from_its_first_prompt(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let played = Loopback::attach(&view, cx);
+    let dir = crate::TestDir::new();
+    let file = session_with(
+        &dir.0,
+        "saved.jsonl",
+        &["the first prompt", "a later prompt"],
+    );
+    let state = json!({"sessionFile": file.to_string_lossy()});
+    let messages = json!({"messages": [{"role": "user", "content": "a later prompt"}]});
+    let answer = |message: &Value| reply(message, &state, &messages);
+
+    view.update(cx, |view, cx| view.open_session(file.clone(), cx));
+    let title = settled_title(&played, &view, cx, &answer, Some("the first prompt"));
+    assert_eq!(
+        user_texts(&view, cx),
+        ["a later prompt"],
+        "the transcript loaded starts at a later message"
+    );
+    assert_eq!(title.as_deref(), Some("the first prompt"));
+    assert_eq!(
+        view.read_with(cx, |view, _| view.title()),
+        "the first prompt"
+    );
+}
+
+/// A resumed conversation the backend named keeps that name as its title.
+#[gpui::test]
+fn a_resumed_conversation_with_a_name_keeps_it(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let played = Loopback::attach(&view, cx);
+    let dir = crate::TestDir::new();
+    let file = session_with(&dir.0, "named.jsonl", &["the first prompt"]);
+    let state = json!({"sessionFile": file.to_string_lossy(), "sessionName": "Auth fixes"});
+    let messages = json!({"messages": [{"role": "user", "content": "the first prompt"}]});
+    let answer = |message: &Value| reply(message, &state, &messages);
+
+    view.update(cx, |view, cx| view.open_session(file.clone(), cx));
+    let title = settled_title(&played, &view, cx, &answer, Some("Auth fixes"));
+    assert_eq!(title.as_deref(), Some("Auth fixes"));
+}
+
+/// A new conversation on its own blank session file takes no title from the
+/// conversation it replaced.
+#[gpui::test]
+fn a_new_conversation_keeps_no_title_of_the_one_it_replaced(cx: &mut TestAppContext) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let (view, cx) = tab(cx);
+    let played = Loopback::attach(&view, cx);
+    let dir = crate::TestDir::new();
+    let old = session_with(&dir.0, "old.jsonl", &["the first prompt"]);
+    let blank = dir.0.join("blank.jsonl");
+    let state = Rc::new(RefCell::new(json!({"sessionFile": old.to_string_lossy()})));
+    let messages = Rc::new(RefCell::new(
+        json!({"messages": [{"role": "user", "content": "the first prompt"}]}),
+    ));
+    let answer = |message: &Value| reply(message, &state.borrow(), &messages.borrow());
+
+    view.update(cx, |view, cx| view.open_session(old.clone(), cx));
+    assert_eq!(
+        settled_title(&played, &view, cx, &answer, Some("the first prompt")).as_deref(),
+        Some("the first prompt")
+    );
+
+    // /new: the backend switched to a blank session of its own.
+    *state.borrow_mut() = json!({"sessionFile": blank.to_string_lossy()});
+    *messages.borrow_mut() = json!({"messages": []});
+    view.update(cx, |view, cx| {
+        view.replace_session(json!({"type": "new_session"}), cx)
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+    while std::time::Instant::now() < deadline {
+        played.step(&view, cx, &answer);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let folder = crate::shared::ui::split_path(&std::env::temp_dir()).1;
+    assert_eq!(view.read_with(cx, |view, _| view.named_title()), None);
+    assert_eq!(view.read_with(cx, |view, _| view.title()), folder);
+}
+
 /// The window's startup checks wait for a tab's backend to settle: not
 /// while it is only spawned, but once it answers; one that exited or failed
 /// to start counts too. Only a started, unsettled backend holds them.
