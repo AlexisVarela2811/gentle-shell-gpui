@@ -23,6 +23,7 @@ pub mod grants;
 mod handover;
 mod host;
 mod kept;
+mod link;
 mod log;
 mod mcp;
 mod models;
@@ -41,9 +42,8 @@ mod trust;
 pub use log::last_agent;
 pub use profile::starting_model;
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, Command};
+use std::process::Command;
 
 use gentle_core::profiles::THINKING_LEVELS;
 use gentle_core::tools::summarize;
@@ -52,6 +52,7 @@ use serde_json::{Map, Value, json};
 use crate::desktop_rpc::PermissionMode;
 use crate::harness::Harness;
 use children::Waits;
+use link::Link;
 use pi::Pi;
 use roles::Tools;
 
@@ -186,18 +187,21 @@ impl Options {
                 mode.map_err(|_| format!("there is no permission mode {value:?}"))?;
                 self.mode = Some(value);
             }
-            // `RUN,WAIT[,START]`, for the tests, which can't wait as long.
+            // `RUN,WAIT[,START[,STOP]]`, for the tests, which can't wait as
+            // long.
             _ => {
                 let ms = |text: &str| text.parse().ok().map(std::time::Duration::from_millis);
-                let waits = value.split_once(',').and_then(|(run, wait)| {
-                    let (wait, start) = wait.split_once(',').unwrap_or((wait, ""));
-                    Some(Waits {
-                        run: ms(run)?,
-                        wait: ms(wait)?,
-                        start: ms(start).unwrap_or(Waits::default().start),
-                    })
-                });
-                self.waits = waits.ok_or("--wait-ms takes RUN,WAIT[,START]")?;
+                let given: Option<Vec<_>> = value.split(',').map(ms).collect();
+                let usual = Waits::default();
+                self.waits = match given.as_deref() {
+                    Some(&[run, wait, ref rest @ ..]) if rest.len() <= 2 => Waits {
+                        run,
+                        wait,
+                        start: rest.first().copied().unwrap_or(usual.start),
+                        stop: rest.get(1).copied().unwrap_or(usual.stop),
+                    },
+                    _ => return Err("--wait-ms takes RUN,WAIT[,START[,STOP]]".into()),
+                };
             }
         }
         Ok(())
@@ -416,19 +420,6 @@ trait Agent {
     /// Why it died, when it said so on stdout.
     fn last_error(&self) -> Option<&str> {
         None
-    }
-}
-
-/// The way to the agent's stdin; none before it starts.
-struct Link(Option<ChildStdin>);
-
-impl Link {
-    /// Writes one line. A failure is left alone: the program is gone then,
-    /// and the end of its output says so.
-    fn send(&mut self, record: &Value) {
-        if let Some(stdin) = &mut self.0 {
-            let _ = writeln!(stdin, "{record}").and_then(|()| stdin.flush());
-        }
     }
 }
 

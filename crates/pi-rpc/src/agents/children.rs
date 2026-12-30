@@ -53,6 +53,8 @@ pub(super) struct Waits {
     pub wait: Duration,
     /// How long the program of the other tools has to be ready.
     pub start: Duration,
+    /// How long the agent has to stop its turn when the user says so.
+    pub stop: Duration,
 }
 
 impl Default for Waits {
@@ -62,6 +64,8 @@ impl Default for Waits {
             wait: Duration::from_secs(150),
             // It takes about a second, but over 10 were seen on a busy computer.
             start: Duration::from_secs(60),
+            // Long, as one that is only slow must not cost the session.
+            stop: Duration::from_secs(120),
         }
     }
 }

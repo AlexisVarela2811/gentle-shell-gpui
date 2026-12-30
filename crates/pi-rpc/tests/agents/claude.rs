@@ -1238,6 +1238,71 @@ fn stopping_settles_before_it_answers() {
     assert_eq!(pi.all("agent_settled").len(), 2);
 }
 
+/// Claude, which works and reads nothing until the test makes `read`, and what
+/// it does then. `BIG` is more than any system keeps for it.
+fn busy_claude(then: &[Value], options: &[&str]) -> (Folder, Translator) {
+    let folder = with_claude();
+    let mut steps = vec![want_user("p"), replay("p")];
+    steps.extend(message("m", &[text("Working")]));
+    steps.push(json!({"file": "read"}));
+    steps.extend_from_slice(then);
+    folder.script(1, &steps);
+    let mut pi = folder.start_with(options);
+    pi.prompt("work");
+    pi.until(json!({"type": "message_end", "message": {"role": "assistant"}}));
+    let steer = json!({"type": "steer", "message": "x".repeat(BIG)});
+    assert_eq!(pi.get(steer), json!({"disposition": "queued"}));
+    (folder, pi)
+}
+
+const BIG: usize = 4 << 20;
+
+#[test]
+fn a_claude_that_does_not_read_can_be_stopped() {
+    let steps = [
+        want_user("s"),
+        replay("s"),
+        want_control("interrupt", "x"),
+        say_ok("x", json!({"still_queued": []})),
+        stopped(),
+    ];
+    let (folder, mut pi) = busy_claude(&steps, &[]);
+    pi.send(json!({"id": "stop", "type": "abort"}));
+    // It listens to the user all the time.
+    assert_eq!(pi.get(json!({"type": "get_state"}))["isStreaming"], true);
+    // One that only takes its time isn't ended.
+    std::fs::write(folder.dir.join("read"), "").unwrap();
+    pi.until(json!({"type": "response", "id": "stop", "success": true}));
+    assert_eq!(pi.all("agent_settled")[0]["aborted"], true);
+    // Whole, and in the order they were said.
+    let users = folder.received_users();
+    let steer = &users[1]["content"];
+    assert_eq!(steer.as_str().unwrap().len(), BIG);
+    let sent = folder.received();
+    let at = |it: &dyn Fn(&Value) -> bool| sent.iter().position(it).unwrap();
+    let steer = at(&|line| line["message"]["content"] == *steer);
+    assert!(steer < at(&|line| line["request"]["subtype"] == "interrupt"));
+    assert_eq!(pi.finish().0, Some(0));
+}
+
+#[test]
+fn a_claude_that_does_not_read_does_not_hold_the_end() {
+    let (folder, pi) = busy_claude(&[], &[]);
+    assert_eq!(pi.finish().0, Some(0));
+    assert!(folder.agent_ends(1));
+}
+
+#[test]
+fn a_claude_that_never_stops_is_ended() {
+    let (folder, mut pi) = busy_claude(&[], &["--wait-ms", "0,0,60000,500"]);
+    pi.get(json!({"type": "abort"}));
+    assert_eq!(pi.all("agent_settled")[0]["aborted"], true);
+    let (code, stderr) = pi.exit();
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("Claude ended: it didn't stop"), "{stderr}");
+    assert!(folder.agent_ends(1));
+}
+
 /// Claude ends a call that never reached us with words for the model. Those of
 /// its own tools stay.
 #[test]

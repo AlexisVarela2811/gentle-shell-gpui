@@ -31,6 +31,8 @@ use crate::harness::{self, Harness};
 /// How long the agent has to end by itself. Whoever started us waits 3 s
 /// before it kills everything.
 pub(super) const GRACE: Duration = Duration::from_secs(2);
+/// How much of it goes, at most, in writing what it hasn't read yet.
+const LAST_LINES: Duration = Duration::from_millis(500);
 
 pub(super) enum Input {
     /// A line from whoever started us.
@@ -92,6 +94,8 @@ struct Host {
     /// The commands of the user that run, and how many there were.
     shells: Vec<(Shell, Reply)>,
     ran: u32,
+    /// Until when the agent can take to stop its turn.
+    stop_by: Option<Instant>,
 }
 
 struct Asking {
@@ -162,7 +166,7 @@ pub(super) fn run(mut options: Options) -> Result<i32> {
         options,
         pi,
         child: None,
-        link: Link(None),
+        link: Link::none(),
         start: 0,
         cwd,
         sessions,
@@ -173,6 +177,7 @@ pub(super) fn run(mut options: Options) -> Result<i32> {
         later: Vec::new(),
         shells: Vec::new(),
         ran: 0,
+        stop_by: None,
     };
     match host.options.harness.clone() {
         // It can take seconds, and the session has to show meanwhile.
@@ -253,7 +258,8 @@ pub(super) fn start(
         .with_context(|| format!("Couldn't start {program}"))?;
     crate::contain(&child);
     let pipe = || anyhow!("{program} has no pipes");
-    let link = Link(Some(child.stdin.take().ok_or_else(pipe)?));
+    let stdin = child.stdin.take().ok_or_else(pipe)?;
+    let link = Link::new(stdin, start, input.clone())?;
     let stdout = child.stdout.take().ok_or_else(pipe)?;
     let stderr = child.stderr.take().ok_or_else(pipe)?;
     let errors = std::thread::Builder::new()
@@ -290,19 +296,30 @@ pub(super) fn start(
 /// Ends the agent: asked first, so that it stops what it runs, then killed.
 #[cfg_attr(not(unix), allow(unused_mut))]
 pub(super) fn stop(mut child: Child, link: Link) {
-    drop(link);
+    let deadline = Instant::now() + GRACE;
+    // What it was told goes first, as the signal can end it at once.
+    let writer = link.close();
+    while let Some(writer) = &writer
+        && !writer.is_finished()
+        && deadline.saturating_duration_since(Instant::now()) > GRACE - LAST_LINES
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     #[cfg(unix)]
     if matches!(child.try_wait(), Ok(None))
         && let Some(mut term) = crate::signal("-TERM", &child.id().to_string())
     {
         let _ = term.wait();
     }
-    end(child);
+    end_by(child, deadline);
 }
 
 /// Waits for `child`, which has to end by itself, and kills it if it doesn't.
-pub(super) fn end(mut child: Child) {
-    let deadline = Instant::now() + GRACE;
+pub(super) fn end(child: Child) {
+    end_by(child, Instant::now() + GRACE);
+}
+
+fn end_by(mut child: Child, deadline: Instant) {
     while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -442,7 +459,7 @@ impl Host {
             let calls = calls
                 .flat_map(|gentle| [gentle.children.deadline(), gentle.tools.deadline()])
                 .flatten();
-            let input = match calls.min() {
+            let input = match calls.chain(self.stop_by).min() {
                 Some(at) => inputs.recv_timeout(at.saturating_duration_since(Instant::now())),
                 None => inputs.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
@@ -454,6 +471,7 @@ impl Host {
                         gentle.children.answer_waiting(now, pi, server);
                         gentle.tools.answer_waiting(now, pi, server);
                     }
+                    self.still_stopping()?;
                     self.tend();
                     continue;
                 }
@@ -525,6 +543,7 @@ impl Host {
                 }
                 Input::Agent { .. } | Input::Ended { .. } => {}
             }
+            self.still_stopping()?;
             let pi = &self.pi;
             let closed = self.asking.take_if(|asking| !pi.asks(&asking.dialog));
             if let Some(asking) = closed {
@@ -540,6 +559,19 @@ impl Host {
                 return Ok(0);
             }
         }
+    }
+
+    /// An agent that doesn't stop would show as working for ever: it ends.
+    fn still_stopping(&mut self) -> Result<()> {
+        if !self.pi.stopping() {
+            self.stop_by = None;
+        }
+        if self.stop_by.is_some_and(|by| by <= Instant::now()) {
+            self.pi.cut(true);
+            let (name, waited) = (self.options.spec.name, self.options.waits.stop);
+            bail!("{name} ended: it didn't stop in {} s", waited.as_secs());
+        }
+        Ok(())
     }
 
     /// What goes on by itself after anything that happens.
@@ -863,6 +895,8 @@ impl Host {
             "abort" => {
                 if self.pi.busy() {
                     self.pi.stop(reply);
+                    let by = Instant::now() + self.options.waits.stop;
+                    self.stop_by.get_or_insert(by);
                     self.agent.interrupt(link);
                     if let Some(gentle) = &mut self.gentle {
                         let (pi, server) = (&mut self.pi, &mut gentle.server);
@@ -1209,7 +1243,7 @@ impl Host {
         self.pi.cut(true);
         self.start += 1;
         self.pi.replace_log(log);
-        let link = std::mem::replace(&mut self.link, Link(None));
+        let link = std::mem::replace(&mut self.link, Link::none());
         if let Some(child) = self.child.take() {
             std::thread::spawn(move || stop(child, link));
         }
