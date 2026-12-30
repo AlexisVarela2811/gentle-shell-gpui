@@ -1921,8 +1921,20 @@ struct BasePath {
     on_fallback: bool,
 }
 
-/// How long after a failed login shell read a miss reads it again.
+/// How long after a failed login shell read a miss, or an agent about to
+/// start ([`retry_failed_login_path`]), reads it again.
 const FAILED_READ_RETRY: Duration = Duration::from_secs(30);
+
+fn failed_read_retry() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(seconds) = std::env::var("GENTLE_SHELL_TEST_LOGIN_RETRY_SECS")
+        .ok()
+        .and_then(|seconds| seconds.parse().ok())
+    {
+        return Duration::from_secs(seconds);
+    }
+    FAILED_READ_RETRY
+}
 
 impl BasePath {
     const fn new() -> Self {
@@ -2044,7 +2056,7 @@ fn confirm_base(
     if !base.provisional
         || base
             .failed_at
-            .is_some_and(|failed| failed.elapsed() < FAILED_READ_RETRY)
+            .is_some_and(|failed| failed.elapsed() < failed_read_retry())
     {
         return false;
     }
@@ -2076,14 +2088,33 @@ fn find_on_path_in<T>(
     path: impl Fn() -> OsString,
     find: impl Fn(&OsString) -> Option<T>,
 ) -> Option<T> {
-    let confirm = || {
-        let file = LOGIN_PATH_FILE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        confirm_base(&BASE_PATH, file, login_source(), login_path);
-    };
-    retry_when_changed(path, confirm, find)
+    retry_when_changed(path, confirm_login_path, find)
+}
+
+/// [`confirm_base`] for this process's PATH.
+fn confirm_login_path() {
+    let file = LOGIN_PATH_FILE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    confirm_base(&BASE_PATH, file, login_source(), login_path);
+}
+
+/// Read the login PATH again if its last read failed at least
+/// [`FAILED_READ_RETRY`] ago, waiting for it (up to [`LOGIN_PATH_TIMEOUT`]).
+/// For a host about to start an agent, which keeps the PATH it starts with:
+/// a self-contained `gentle-shell` is found without the PATH, so no lookup
+/// would miss and read it again (#1424).
+pub fn retry_failed_login_path() {
+    let failed = BASE_PATH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .failed_at
+        .is_some();
+    // A saved PATH whose first background read still runs is no failure.
+    if failed {
+        confirm_login_path();
+    }
 }
 
 /// `find` on `path()`; after a miss, `confirm` (which may read the login

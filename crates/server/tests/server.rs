@@ -7058,6 +7058,83 @@ fn phone_access_gives_an_open_questions_context_when_asked() {
     assert_eq!(told.details(), json!({}));
 }
 
+/// The login shell couldn't be read when the server first needed its PATH
+/// (a busy machine), and `gentle-shell` is found without that PATH, as a
+/// self-contained install is: a session started once the shell answers, from
+/// the phone or the app, finds the Node only the login shell knows (#1424).
+#[test]
+fn a_session_finds_node_once_the_login_shell_answers() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let scratch = Scratch::new("webnode");
+    let bin = scratch.0.join("mise");
+    std::fs::create_dir_all(&bin).unwrap();
+    let (node, shell) = (bin.join("node"), scratch.0.join("login-shell"));
+    let busy = scratch.0.join("busy");
+    std::fs::write(&busy, "").unwrap();
+    std::fs::write(&node, "#!/bin/sh\n").unwrap();
+    std::fs::write(
+        &shell,
+        format!(
+            "#!/bin/sh\n[ ! -e '{}' ] || exit 1\n\
+             printf '__GENTLE_PATH_START__%s__GENTLE_PATH_END__' '{}'\n",
+            busy.display(),
+            bin.display()
+        ),
+    )
+    .unwrap();
+    for script in [&node, &shell] {
+        std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // The agent's one message is the `node` it finds.
+    std::fs::write(
+        scratch.project().join("project/startup"),
+        "message=$(command -v node || echo none)\n",
+    )
+    .unwrap();
+    let (client, port, prefix) = phone_host(&scratch, &[], |start| {
+        start
+            .env("SHELL", &shell)
+            .env("GENTLE_SHELL_TEST_LOGIN_RETRY_SECS", "0");
+    });
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let project = project.to_str().unwrap();
+    let from_phone = || {
+        let body = json!({"machine": "this", "cwd": project});
+        let (status, answer) = http(
+            (port, prefix.as_str()),
+            "POST",
+            "/api/open",
+            None,
+            Some(&body),
+        );
+        assert_eq!(status, 200, "{answer}");
+        answer["session"].as_str().expect("a session").to_string()
+    };
+    let node_of = |session: &str| {
+        client.send(&relay::attach(session)).unwrap();
+        next(&client, "snapshot")["messages"][0]["content"].clone()
+    };
+    let found = json!(node.to_str().unwrap());
+    assert_ne!(node_of(&from_phone()), found, "the shell isn't read yet");
+
+    std::fs::remove_file(&busy).unwrap();
+    assert_eq!(node_of(&from_phone()), found, "from the phone");
+    client
+        .send(&relay::open_with(
+            "app",
+            project,
+            &relay::Launch::default(),
+            None,
+        ))
+        .unwrap();
+    let session = next(&client, "opened")["session"].clone();
+    assert_eq!(
+        node_of(session.as_str().unwrap()),
+        found,
+        "from the app, the same"
+    );
+}
+
 /// The new agent can't start: the phone is told why, not that it restarted.
 /// Whoever followed the session gets the `detached` it always got.
 #[test]

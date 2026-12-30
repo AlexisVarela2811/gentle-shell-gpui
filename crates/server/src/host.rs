@@ -4542,6 +4542,7 @@ impl Server {
         launch: Option<&Launch>,
         resume: Option<&str>,
     ) -> Result<(Arc<PiProcess>, async_channel::Receiver<Incoming>), String> {
+        pi_rpc::retry_failed_login_path();
         let mut spec = match launch {
             Some(launch) => pi_rpc::resolve_backend_with(cwd, &launch.options()),
             None => pi_rpc::resolve_backend(cwd),
@@ -4663,6 +4664,8 @@ impl Server {
         as_it_is: Option<&str>,
     ) -> Result<(), String> {
         let cwd = folder(cwd)?;
+        // Now, not while a bot's launch is resolved under the state lock.
+        pi_rpc::retry_failed_login_path();
         // Its wake lock, as hibernate, wake and the clients' writes hold it:
         // a restart, a sleep and a wake of the same session are serialized
         // per session, so one never starts an agent while another stops the
@@ -5225,6 +5228,7 @@ pub(super) fn folder(cwd: &str) -> Result<PathBuf, String> {
 /// A bot starts as `open` starts an agent with no launch of its own: the
 /// account's `gentle-shell`, with its home and sign-ins.
 fn bot_backend(cwd: &Path) -> Result<LaunchSpec, String> {
+    pi_rpc::retry_failed_login_path();
     pi_rpc::resolve_backend(cwd).map_err(|err| format!("{err:#}"))
 }
 
