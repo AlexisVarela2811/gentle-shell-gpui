@@ -70,7 +70,8 @@ struct RemoteMachine {
 pub struct ExplorerView {
     /// The folder it opened on: the recent folders show there.
     start: PathBuf,
-    /// Folders last opened or closed as workspaces, most recent first.
+    /// Folders last opened or closed as workspaces, most recent first; none
+    /// until they are checked on disk ([`Self::set_recent`]).
     recent: Vec<PathBuf>,
     /// How many of `recent` show now, before the entries: all of them on
     /// `start` with nothing typed, else none. Selection indices count them
@@ -100,6 +101,9 @@ pub struct ExplorerView {
     /// `entries` matching the filter, as shown.
     shown: Vec<Entry>,
     selected: usize,
+    /// The selected row was picked (a key, a click, the folder left), not
+    /// just the first one.
+    picked_row: bool,
     filter: Entity<InputState>,
     /// Why `dir` couldn't be listed.
     error: Option<String>,
@@ -107,22 +111,21 @@ pub struct ExplorerView {
     /// The folder being read off the UI thread; a newer navigation replaces
     /// it, which drops the older read.
     listing: Task<()>,
+    _recent: Task<()>,
     _subscription: Subscription,
 }
 
 impl ExplorerView {
     /// Opens on `dir`, with `recent` folders (most recent first) on top of
-    /// it; `dir` itself is left out of them, as Open here opens it. `backend`
-    /// is where agents run.
+    /// it once they are known; `dir` itself is left out of them, as Open here
+    /// opens it. `backend` is where agents run.
     pub fn new(
         dir: PathBuf,
-        mut recent: Vec<PathBuf>,
+        recent: Task<Vec<PathBuf>>,
         backend: Backend,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let shown = crate::features::workspaces::root_key(dir.clone());
-        recent.retain(|folder| *folder != shown);
         // Agents in a WSL distro: browse its tree, unless the folder it opens
         // on is already there. The distro's home is found off the UI thread,
         // and the folder first shown becomes the start.
@@ -134,7 +137,20 @@ impl ExplorerView {
         } else {
             dir.clone()
         };
-        let mut this = Self::empty(start, recent, backend, None, window, cx);
+        let mut this = Self::empty(start, backend, None, window, cx);
+        let shown = dir.clone();
+        this._recent = cx.spawn(async move |this, cx| {
+            let recent = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut recent = recent.await;
+                    let shown = crate::features::workspaces::root_key(shown);
+                    recent.retain(|folder| *folder != shown);
+                    recent
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| this.set_recent(recent, cx));
+        });
         if to_distro {
             this.go_distro(window, cx);
         } else {
@@ -159,14 +175,7 @@ impl ExplorerView {
             name,
             for_tab: tab.is_some(),
         };
-        let mut this = Self::empty(
-            PathBuf::new(),
-            Vec::new(),
-            Backend::default(),
-            Some(remote),
-            window,
-            cx,
-        );
+        let mut this = Self::empty(PathBuf::new(), Backend::default(), Some(remote), window, cx);
         this.list_remote(tab.unwrap_or_else(|| "~".into()), None, window, cx);
         this
     }
@@ -181,7 +190,6 @@ impl ExplorerView {
     /// Nothing read yet, the filter focused.
     fn empty(
         start: PathBuf,
-        recent: Vec<PathBuf>,
         backend: Backend,
         remote: Option<RemoteMachine>,
         window: &mut Window,
@@ -205,7 +213,7 @@ impl ExplorerView {
         );
         Self {
             start,
-            recent,
+            recent: Vec::new(),
             recent_shown: 0,
             backend,
             remote,
@@ -219,10 +227,12 @@ impl ExplorerView {
             repos: HashSet::new(),
             shown: Vec::new(),
             selected: 0,
+            picked_row: false,
             filter,
             error: None,
             scroll: UniformListScrollHandle::new(),
             listing: Task::ready(()),
+            _recent: Task::ready(()),
             _subscription: subscription,
         }
     }
@@ -414,14 +424,37 @@ impl ExplorerView {
             }
             (true, None) => Vec::new(),
         };
-        self.recent_shown = if filter.is_empty() && self.dir == self.start {
+        self.recent_shown = self.recent_here(cx);
+        let picked = select.and_then(|name| self.shown.iter().position(|e| e.name == name));
+        self.picked_row = picked.is_some();
+        self.selected = picked.map_or(0, |i| i + self.recent_shown);
+        self.scroll
+            .scroll_to_item(self.list_index(self.selected), ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// How many recent folders top the list now ([`Self::recent_shown`]).
+    fn recent_here(&self, cx: &App) -> usize {
+        if self.filter.read(cx).value().is_empty() && self.dir == self.start {
             self.recent.len()
         } else {
             0
-        };
-        self.selected = select
-            .and_then(|name| self.shown.iter().position(|e| e.name == name))
-            .map_or(0, |i| i + self.recent_shown);
+        }
+    }
+
+    /// The recent folders, checked on disk. When the folder they top was
+    /// listed first they join it, the first one selected as when they come
+    /// together, unless a row was picked meanwhile: that one stays selected.
+    fn set_recent(&mut self, recent: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.recent = recent;
+        // Not listed yet: they show with it.
+        if self.dir.as_os_str().is_empty() {
+            return;
+        }
+        self.recent_shown = self.recent_here(cx);
+        if self.picked_row {
+            self.selected += self.recent_shown;
+        }
         self.scroll
             .scroll_to_item(self.list_index(self.selected), ScrollStrategy::Nearest);
         cx.notify();
@@ -517,6 +550,7 @@ impl ExplorerView {
         }
         let len = self.rows() as isize;
         self.selected = (self.selected as isize + delta).rem_euclid(len) as usize;
+        self.picked_row = true;
         self.scroll
             .scroll_to_item(self.list_index(self.selected), ScrollStrategy::Nearest);
         cx.notify();
@@ -897,6 +931,7 @@ impl ExplorerView {
             .when(!selected, |d| d.hover(|s| s.bg(ui::surface_hover())))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.selected = row;
+                this.picked_row = true;
                 if event.click_count() > 1 {
                     this.enter(row, window, cx);
                 }

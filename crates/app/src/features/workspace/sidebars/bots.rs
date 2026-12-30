@@ -1184,7 +1184,7 @@ impl Workspace {
             machine.saved.name.clone()
         };
         let recent: Vec<String> = if here {
-            self.recent_folders()
+            workspaces::existing_folders(self.recent_folders.clone())
                 .into_iter()
                 .map(|folder| folder.to_string_lossy().into_owned())
                 .collect()
@@ -1252,7 +1252,7 @@ impl Workspace {
         let target = sheet.read(cx).target().to_owned();
         let view = if target == THIS_MACHINE {
             let dir = start.map_or_else(|| self.active_cwd(cx), PathBuf::from);
-            let recent = self.recent_folders();
+            let recent = self.recent_folders(cx);
             let backend = crate::features::backend::saved();
             cx.new(|cx| ExplorerView::new(dir, recent, backend, window, cx).picking())
         } else {
