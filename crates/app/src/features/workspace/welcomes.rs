@@ -96,7 +96,7 @@ impl Workspace {
 
     /// The folder the Command center's new session starts in, as far as this
     /// computer knows.
-    fn new_session_cwd(&self, cx: &App) -> PathBuf {
+    pub(super) fn new_session_cwd(&self, cx: &App) -> PathBuf {
         let view = self.command_center.as_ref().map(|(view, _)| view.read(cx));
         let into = view.and_then(|view| view.new_session_in());
         let mut spaces = self.spaces.iter();
