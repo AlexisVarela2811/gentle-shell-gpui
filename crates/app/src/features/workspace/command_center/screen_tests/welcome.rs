@@ -235,6 +235,28 @@ fn it_says_with_what_model_and_opens_profiles(cx: &mut TestAppContext) {
     assert_eq!(home.heard_of(WITH), [("with claude-two".into(), false)]);
 }
 
+/// Each folder can have its own agents, as one in WSL does.
+#[gpui::test]
+fn it_says_the_model_of_where_the_session_goes(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    act(&home.workspace, &mut home.cx, |ws, _, cx| {
+        let settings = json!({"defaultProvider": "anthropic", "defaultModel": "{cwd}"});
+        cx.set_global(TestSettings(settings.to_string()));
+        for (space, root) in ws.spaces.iter_mut().zip(["/first", "/second"]) {
+            space.root = root.into();
+        }
+    });
+    home.closes_all();
+    home.redraw();
+    for (space, says) in [(1, "with /second"), (0, "with /first")] {
+        act(&home.workspace, &mut home.cx, |ws, window, cx| {
+            ws.pick_space(space, window, cx)
+        });
+        home.redraw();
+        assert_eq!(home.heard_of(WITH), [(says.into(), false)]);
+    }
+}
+
 /// Two reads can end in any order: what it says is what the last one read.
 #[gpui::test(iterations = 20)]
 fn the_last_read_of_the_model_is_the_one_it_says(cx: &mut TestAppContext) {

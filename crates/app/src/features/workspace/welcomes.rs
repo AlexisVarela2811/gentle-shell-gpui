@@ -22,13 +22,14 @@ fn agent_settings(cwd: PathBuf, _: &App) -> impl FnOnce() -> Option<String> + Se
 }
 
 #[cfg(all(test, unix))]
-fn agent_settings(_: PathBuf, cx: &App) -> impl FnOnce() -> Option<String> + Send + 'static {
-    let settings = cx.try_global::<TestSettings>().map(|it| it.0.clone());
+fn agent_settings(cwd: PathBuf, cx: &App) -> impl FnOnce() -> Option<String> + Send + 'static {
+    let settings = cx.try_global::<TestSettings>();
+    let settings = settings.map(|it| it.0.replace("{cwd}", &cwd.to_string_lossy()));
     move || settings
 }
 
 /// What the agents' `settings.json` says in a test, which never reads the one
-/// of whoever runs it.
+/// of whoever runs it. `{cwd}` is the folder they are read for.
 #[cfg(all(test, unix))]
 pub(super) struct TestSettings(pub String);
 
@@ -86,9 +87,21 @@ impl Workspace {
         let begins = view.update(cx, |view, cx| {
             view.follow_welcomes(welcomes, nothing_open, covers, cx)
         });
-        if begins {
+        let read = self.default_model_read.as_ref();
+        let elsewhere = || read.is_some_and(|(cwd, _)| *cwd != self.new_session_cwd(cx));
+        if begins || welcomes && elsewhere() {
             self.read_default_model(cx);
         }
+    }
+
+    /// The folder the Command center's new session starts in, as far as this
+    /// computer knows.
+    fn new_session_cwd(&self, cx: &App) -> PathBuf {
+        let view = self.command_center.as_ref().map(|(view, _)| view.read(cx));
+        let into = view.and_then(|view| view.new_session_in());
+        let mut spaces = self.spaces.iter();
+        let space = spaces.find(|space| into == Some(&all_sessions::space_site(space).id));
+        space.map_or_else(|| self.active_cwd(cx), |space| space.root.clone())
     }
 
     /// Tell the welcome the default model of a new session, read off the UI
@@ -98,15 +111,17 @@ impl Workspace {
             return;
         };
         let view = view.downgrade();
-        let settings = agent_settings(self.active_cwd(cx), cx);
+        let cwd = self.new_session_cwd(cx);
+        let settings = agent_settings(cwd.clone(), cx);
         let read = cx.background_executor().spawn(async move {
             let settings = serde_json::from_str(&settings()?).ok()?;
             gentle_core::agent_settings::default_model(&settings)
         });
-        self.default_model_read = Some(cx.spawn(async move |_, cx| {
+        let tell = cx.spawn(async move |_, cx| {
             let model = read.await.map(|found| found.model);
             let _ = view.update(cx, |view, cx| view.set_model(model, cx));
-        }));
+        });
+        self.default_model_read = Some((cwd, tell));
     }
 }
 

@@ -461,6 +461,11 @@ impl CommandCenter {
         self.focus_message(window, cx);
     }
 
+    /// The id of the workspace or machine a new session goes to.
+    pub fn new_session_in(&self) -> Option<&str> {
+        self.new_in().map(|site| site.id.as_str())
+    }
+
     /// The default model a new session starts on, once it was read.
     pub fn set_model(&mut self, model: Option<String>, cx: &mut Context<Self>) {
         if self.model != model {
