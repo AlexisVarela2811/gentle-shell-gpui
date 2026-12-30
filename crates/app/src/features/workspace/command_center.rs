@@ -18,7 +18,7 @@ use crate::features::session::message::Message;
 pub(super) const TITLE_NAME_MIN_WIDTH: f32 = 1000.;
 
 /// That the machine whose key is `machine` isn't connected, unless it is.
-fn not_connected(machine: &str, cx: &App) -> Option<String> {
+pub(super) fn not_connected(machine: &str, cx: &App) -> Option<String> {
     let mut machines = remote::get(cx).into_iter().flat_map(|it| it.machines());
     let found = machines.find(|it| it.saved.fingerprint == machine);
     if found.is_some_and(|it| it.state == remote::MachineState::Connected) {
@@ -2008,6 +2008,58 @@ pub(super) mod tests {
             let open = workspace.read_with(&cx, |ws, _| ws.spaces[0].tabs.len());
             assert_eq!(open, tabs, "chosen at the Command center: {at_home}");
         }
+    }
+
+    /// A conversation picked from its file never takes the place of another:
+    /// it opens in a new tab, and the open ones stay with theirs. A blank tab
+    /// takes it, also while its agent is still starting.
+    #[gpui::test]
+    fn a_conversation_opens_in_place_only_of_a_blank_tab(cx: &mut TestAppContext) {
+        let dir = crate::TestDir::new();
+        let [open, picked] = ["open", "picked"].map(|name| {
+            let file = dir.0.join(format!("{name}.jsonl"));
+            std::fs::write(&file, "").unwrap();
+            file
+        });
+        for blank in [false, true] {
+            let (workspace, mut cx, _) = restored(cx);
+            act(&workspace, &mut cx, |ws, window, cx| {
+                change_saved(ws, 11, |pane| pane.session = Some(open.clone()));
+                ws.go_to_tab(if blank { 12 } else { 11 }, window, cx);
+                ws.open_conversation(picked.clone(), std::env::temp_dir(), window, cx);
+            });
+            workspace.read_with(&cx, |ws, cx| {
+                let tabs: Vec<_> = ws.spaces[0].tabs.iter().map(|tab| tab.id).collect();
+                assert_eq!(tabs[..2], [11, 12], "blank: {blank}");
+                assert_eq!(tabs.len(), if blank { 2 } else { 3 }, "blank: {blank}");
+                let shown = if blank { 12 } else { tabs[2] };
+                assert_eq!(ws.tab().unwrap().id, shown, "blank: {blank}");
+                let front = ws.active_session().unwrap();
+                assert_eq!(front.read(cx).session_file().as_ref(), Some(&picked));
+                let mut files = ws.open_conversations(cx).into_iter().map(|tab| tab.file);
+                assert!(files.any(|file| file == open), "blank: {blank}");
+            });
+        }
+    }
+
+    /// One that a tab of another workspace has shows there: the tabs of the
+    /// workspace it was picked in are out of sight, not closed.
+    #[gpui::test]
+    fn a_conversation_open_in_another_workspace_closes_no_tab_here(cx: &mut TestAppContext) {
+        let dir = crate::TestDir::new();
+        let held = dir.0.join("held.jsonl");
+        std::fs::write(&held, "").unwrap();
+        let (workspace, mut cx, _) = restored(cx);
+        act(&workspace, &mut cx, |ws, window, cx| {
+            change_saved(ws, 21, |pane| pane.session = Some(held.clone()));
+            ws.go_to_tab(11, window, cx);
+            ws.open_conversation(held.clone(), std::env::temp_dir(), window, cx);
+        });
+        workspace.read_with(&cx, |ws, _| {
+            assert_eq!((ws.current, ws.tab().unwrap().id), (1, 21));
+            let tabs: Vec<_> = ws.spaces[0].tabs.iter().map(|tab| tab.id).collect();
+            assert_eq!(tabs, [11, 12]);
+        });
     }
 
     /// The files the shown agent tabs 11 and 12, and six more, all have: one

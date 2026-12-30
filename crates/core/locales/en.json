@@ -1051,6 +1051,7 @@
   "session.submit.attach_prompt": "Attach",
   "session.submit.coming_soon": "is coming soon to Gentle Desktop.",
   "session.submit.fork_pending": "Wait for the conversation fork to finish.",
+  "session.submit.resume_pending": "Wait for the conversation to open.",
   "session.submit.images_refused": "does not accept images. Switch to a model with image input, or remove the attachments.",
   "session.submit.maybe_delivered": "The agent did not confirm your message, so it may have been delivered. It is back in the composer: check the conversation before you send it again.",
   "session.submit.named.prefix": "This session is named",

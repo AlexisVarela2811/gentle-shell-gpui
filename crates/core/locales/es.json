@@ -1051,6 +1051,7 @@
   "session.submit.attach_prompt": "Adjuntar",
   "session.submit.coming_soon": "va a llegar pronto a Gentle Desktop.",
   "session.submit.fork_pending": "Espera a que termine el fork de la conversación.",
+  "session.submit.resume_pending": "Espera a que se abra la conversación.",
   "session.submit.images_refused": "no acepta imágenes. Cambia a un modelo con entrada de imágenes o quita los adjuntos.",
   "session.submit.maybe_delivered": "El agente no confirmó tu mensaje, así que es posible que haya llegado. Volvió al compositor: revisa la conversación antes de enviarlo otra vez.",
   "session.submit.named.prefix": "Esta sesión se llama",

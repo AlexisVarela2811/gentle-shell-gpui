@@ -431,6 +431,7 @@ fn resume(
         cx.subscribe(&screen, move |_, event: &SessionsEvent, _| {
             log.borrow_mut().push(match event {
                 SessionsEvent::Open { .. } => "open",
+                SessionsEvent::OpenById { .. } => "open by id",
                 SessionsEvent::NewSession => "new",
                 SessionsEvent::Renamed { .. } => "renamed",
                 SessionsEvent::Close => "close",
@@ -507,6 +508,68 @@ fn resume_on_a_remote_tab_lists_and_switches_on_its_machine(cx: &mut TestAppCont
     assert_eq!(*asked.borrow(), ["close"]);
 }
 
+/// `/resume` in a tab with a conversation leaves it there: the one chosen is
+/// asked of the window for another tab, and this one's Shell switches nothing.
+#[gpui::test]
+fn resume_never_replaces_a_conversation(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let busy = |message: &Value| {
+        let mut replies = studio(message);
+        if message["type"] == "attach" {
+            replies[0]["messages"] = json!([{"role": "user", "content": "kept"}]);
+        }
+        replies
+    };
+    played.play(&view, cx, &busy, |cx| probed(&view, cx));
+    let (screen, asked) = resume(&view, cx);
+    played.play(&view, cx, &busy, |cx| lists(&screen, 2, cx));
+    screen.update(cx, |screen, cx| screen.press_open("b", cx));
+    played.play(&view, cx, &busy, |_| !asked.borrow().is_empty());
+    assert_eq!(*asked.borrow(), ["open by id"]);
+    assert!(played.asked("switch_session").is_empty());
+    view.read_with(cx, |view, _| assert_eq!(view.transcript.items.len(), 1));
+}
+
+/// A tab opened for a conversation known by its id sends nothing until it is
+/// there, and says why when its Shell can't go to it: from then on it is a
+/// tab like any other.
+#[gpui::test]
+fn a_tab_opened_for_a_conversation_waits_for_it(cx: &mut TestAppContext) {
+    use gentle_core::transcript::Item;
+
+    for sessions in [true, false] {
+        let (view, cx) = remote_tab(cx);
+        let mut played = Played::attach(&view, cx);
+        view.update(cx, |view, cx| {
+            view.resume_by_id("b".into(), None, cx);
+            assert!(!view.is_blank(), "another pick leaves it alone");
+            assert!(view.shows_conversation("b"));
+            view.run_prompt("too soon".into(), cx);
+        });
+        let answer = |message: &Value| studio_with(sessions, message);
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |view, _| view.awaited.is_none())
+        });
+        let asked = played.asked("switch_session");
+        assert_eq!(asked.len(), usize::from(sessions), "{asked:?}");
+        let is = |message: &Value, text: &str| message["command"]["message"] == text;
+        assert!(!played.sent.iter().any(|message| is(message, "too soon")));
+        let last = view.read_with(cx, |view, _| match view.transcript.items.last() {
+            Some(Item::Notice { text, .. }) => Some(text.clone()),
+            _ => None,
+        });
+        assert_eq!(last.is_some(), !sessions, "why it isn't there: {last:?}");
+        view.update(cx, |view, cx| view.run_prompt("now".into(), cx));
+        let arrived = std::cell::Cell::new(false);
+        let answer = |message: &Value| {
+            arrived.set(arrived.get() || is(message, "now"));
+            studio_with(sessions, message)
+        };
+        played.play(&view, cx, &answer, |_| arrived.get());
+    }
+}
+
 #[gpui::test]
 fn resume_on_a_served_workspace_shows_the_selected_history(cx: &mut TestAppContext) {
     use gentle_core::transcript::{Item, NoticeLevel};
@@ -532,9 +595,7 @@ fn resume_on_a_served_workspace_shows_the_selected_history(cx: &mut TestAppConte
             [Item::User { text, .. }, Item::Notice { level: NoticeLevel::Warning, .. }]
             if text == "anterior"));
     });
-    let (screen, asked) = resume(&view, cx);
-    played.play(&view, cx, &studio, |cx| lists(&screen, 2, cx));
-    screen.update(cx, |screen, cx| screen.press_open("b", cx));
+    view.update(cx, |view, cx| view.resume_by_id("b".into(), None, cx));
     let selected = |message: &Value| {
         let mut replies = studio(message);
         if message["command"]["type"] == "get_messages" {
@@ -545,9 +606,10 @@ fn resume_on_a_served_workspace_shows_the_selected_history(cx: &mut TestAppConte
         replies
     };
     played.play(&view, cx, &selected, |cx| {
-        !asked.borrow().is_empty() && view.read_with(cx, |view, _| view.transcript.items.len() == 2)
+        view.read_with(cx, |view, _| {
+            view.awaited.is_none() && view.transcript.items.len() == 2
+        })
     });
-    assert_eq!(*asked.borrow(), ["close"]);
     assert_eq!(played.asked("switch_session"), [json!({"id":"b"})]);
     view.read_with(cx, |view, _| {
         assert!(matches!(view.transcript.items.as_slice(),
@@ -604,9 +666,7 @@ fn resume_omitted_history_is_reported_once_even_when_no_message_fits(cx: &mut Te
     });
     check_suffix(cx);
 
-    let (screen, asked) = resume(&view, cx);
-    played.play(&view, cx, &studio, |cx| lists(&screen, 2, cx));
-    screen.update(cx, |screen, cx| screen.press_open("b", cx));
+    view.update(cx, |view, cx| view.resume_by_id("b".into(), None, cx));
     let empty = |message: &Value| {
         let mut replies = studio(message);
         if message["command"]["type"] == "get_messages" {
@@ -615,8 +675,9 @@ fn resume_omitted_history_is_reported_once_even_when_no_message_fits(cx: &mut Te
         replies
     };
     played.play(&view, cx, &empty, |cx| {
-        !asked.borrow().is_empty()
-            && view.read_with(cx, |view, _| !view.transcript.items.is_empty())
+        view.read_with(cx, |view, _| {
+            view.awaited.is_none() && !view.transcript.items.is_empty()
+        })
     });
     view.read_with(cx, |view, _| {
         assert!(matches!(view.transcript.items.as_slice(),

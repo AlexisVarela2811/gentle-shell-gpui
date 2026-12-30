@@ -66,6 +66,8 @@ mod menu;
 mod overlays;
 mod panes;
 mod persistence;
+#[cfg(all(test, unix))]
+mod picked_session_tests;
 mod quit;
 pub(crate) mod remote_close;
 mod render;

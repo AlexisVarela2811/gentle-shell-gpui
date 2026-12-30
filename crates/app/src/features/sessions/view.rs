@@ -3,7 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
-use gentle_core::sessions::{SessionSummary, listed_matches, project_name};
+use gentle_core::backend::Backend;
+use gentle_core::sessions::{SessionSummary, file_session_id, listed_matches, project_name};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 use pi_rpc::desktop_rpc::{
@@ -185,6 +186,12 @@ impl SessionsView {
         this
     }
 
+    /// The conversations of the other machine browsed that the window's tabs
+    /// show, by id.
+    pub fn set_shown_there(&mut self, ids: Vec<String>) {
+        self.shown_there = ids;
+    }
+
     /// The screen with nothing listed or asked yet.
     pub(super) fn empty(
         cwd: PathBuf,
@@ -227,6 +234,7 @@ impl SessionsView {
             loading: false,
             filter,
             open_tabs: Vec::new(),
+            shown_there: Vec::new(),
             renaming: None,
             _load: Task::ready(()),
             _manage: Task::ready(()),
@@ -542,8 +550,18 @@ impl SessionsView {
         });
     }
 
+    /// Whether a tab of the window shows the listed session `id`.
+    fn in_a_tab(&self, id: &str) -> bool {
+        if self.machine.is_some() {
+            return self.shown_there.iter().any(|shown| shown == id);
+        }
+        let mut files = self.open_tabs.iter().map(|tab| &tab.file);
+        files.any(|file| file_session_id(file) == Some(id))
+    }
+
     /// Open a session Gentle Shell listed: `switch_session` by id in the
-    /// agent tab, or a new tab when it is another project's.
+    /// agent tab while it is blank, or another tab when it isn't, when one
+    /// shows that session already, or when it is another project's.
     pub(super) fn open_entry(&mut self, entry: &SessionEntry, cx: &mut Context<Self>) {
         if entry.current {
             cx.emit(SessionsEvent::Close);
@@ -559,6 +577,9 @@ impl SessionsView {
         ) else {
             return self.open_from_file(entry.clone(), cx);
         };
+        if !session.read(cx).is_blank() || self.in_a_tab(&entry.id) {
+            return self.open_apart(entry, scope, cx);
+        }
         let request = ReadRequest::SwitchSession {
             id: entry.id.clone(),
             scope,
@@ -580,6 +601,45 @@ impl SessionsView {
             Err(_) => self.open_from_file(entry.clone(), cx),
         }
         cx.notify();
+    }
+
+    /// Open `entry`, one of the browsed folder's that the Shell finds in
+    /// `scope`, leaving the agent tab as it is. In a new tab, from its file
+    /// when this computer has it: an agent launched on it keeps the saved
+    /// permission mode, which one that switches to it doesn't.
+    fn open_apart(
+        &mut self,
+        entry: &SessionEntry,
+        scope: Option<SessionsScope>,
+        cx: &mut Context<Self>,
+    ) {
+        let (id, cwd) = (entry.id.clone(), self.cwd.clone());
+        if self.machine.is_some() || self.in_a_tab(&id) {
+            cx.emit(SessionsEvent::OpenById { id, scope, cwd });
+            return;
+        }
+        let agent = pi_rpc::resolve_homes().agent;
+        self._load = cx.spawn(async move |this, cx| {
+            let (id, cwd, found) = cx
+                .background_executor()
+                .spawn(async move {
+                    let here = crate::features::backend::for_tab(&cwd) == Backend::Local;
+                    let found = here.then(|| find_session(&agent, &id)).flatten();
+                    (id, cwd, found)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match found {
+                Some(mut session) => {
+                    // The Shell listed it for this folder, however its file
+                    // spells it.
+                    if scope.is_none() {
+                        session.cwd = cwd;
+                    }
+                    this.open(&session, cx);
+                }
+                None => cx.emit(SessionsEvent::OpenById { id, scope, cwd }),
+            });
+        });
     }
 
     /// Whether this is another machine's tab, where a session that doesn't

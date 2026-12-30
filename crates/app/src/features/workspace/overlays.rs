@@ -2,8 +2,17 @@
 //! usage, memory, profiles, onboarding; and the surge. Floating web and
 //! device cards live in `stages.rs`.
 
+use pi_rpc::desktop_rpc::SessionsScope;
+
 use super::*;
 use crate::shared::language;
+
+/// The machine session `at` runs on, unless it is this computer: a tab can
+/// follow one of its own server's too.
+fn another_machine(at: &crate::features::remote::SessionRef) -> Option<&str> {
+    let machine = at.machine.as_str();
+    (machine != gentle_core::remote_machines::THIS_MACHINE).then_some(machine)
+}
 
 /// The keymap pop-up: a new one replaces the previous one.
 struct KeymapToast;
@@ -1060,20 +1069,30 @@ impl Workspace {
         let remote = session
             .as_ref()
             .and_then(|t| t.read(cx).remote_session().cloned());
-        let (cwd, current) = match (&session, remote) {
+        let (cwd, current) = match (&session, &remote) {
             (Some(_), Some(at)) => (
-                crate::features::remote::session_cwd(&at, cx).unwrap_or_default(),
+                crate::features::remote::session_cwd(at, cx).unwrap_or_default(),
                 None,
             ),
             (Some(t), None) => (t.read(cx).cwd().clone(), t.read(cx).session_file()),
             (None, _) => (self.root(), None),
         };
         let open_tabs = self.open_conversations(cx);
-        let view = cx.new(|cx| SessionsView::new(cwd, current, session, open_tabs, window, cx));
+        let shown_there = remote.as_ref().map_or_else(Vec::new, |at| {
+            let agents = self.agents_on(another_machine(at), cx);
+            agents
+                .filter_map(|(_, agent)| agent.pi_id().map(str::to_string))
+                .collect()
+        });
+        let view = cx.new(|cx| {
+            let mut view = SessionsView::new(cwd, current, session, open_tabs, window, cx);
+            view.set_shown_there(shown_there);
+            view
+        });
         let subscription = cx.subscribe_in(
             &view,
             window,
-            |this, _, event: &SessionsEvent, window, cx| match event {
+            move |this, _, event: &SessionsEvent, window, cx| match event {
                 SessionsEvent::Close => this.close_overlay(window, cx),
                 // With no agent in front (the Command center) it is a new tab.
                 SessionsEvent::NewSession => {
@@ -1086,6 +1105,10 @@ impl Workspace {
                 SessionsEvent::Open { path, cwd } => {
                     this.close_overlay(window, cx);
                     this.open_conversation(path.clone(), cwd.clone(), window, cx);
+                }
+                SessionsEvent::OpenById { id, scope, cwd } => {
+                    this.close_overlay(window, cx);
+                    this.open_by_id(remote.clone(), id.clone(), *scope, cwd.clone(), window, cx);
                 }
                 SessionsEvent::Renamed { files, name } => this.show_renamed(files, name, cx),
             },
@@ -1103,8 +1126,9 @@ impl Workspace {
 
     /// Open the conversation saved in `path`, worked on in `cwd`. The tab
     /// that has it shows, also when it spells the file differently. Else the
-    /// agent in that folder switches to it; with none there (another
-    /// project's, or the only agent was closed) it opens in a new agent tab.
+    /// agent in that folder goes to it while it is blank; it never leaves a
+    /// conversation for another, so otherwise, or with no agent there (another
+    /// project's, or the only one was closed), it opens in a new agent tab.
     /// Of several tabs that have it, the one in front shows, else the first.
     pub(super) fn open_conversation(
         &mut self,
@@ -1155,15 +1179,121 @@ impl Workspace {
                 }
                 // Closed meanwhile, it has no tab to show it in.
                 let mut panes = this.panes.values();
-                let agent =
-                    agent.filter(|agent| panes.any(|pane| pane.session.as_ref() == Some(agent)));
+                let agent = agent.filter(|agent| {
+                    panes.any(|pane| pane.session.as_ref() == Some(agent))
+                        && agent.read(cx).is_blank()
+                });
                 match agent {
-                    Some(tab) => tab.update(cx, |s, cx| s.open_session(path, cx)),
+                    Some(tab) => tab.update(cx, |s, cx| s.resume_when_ready(path, cx)),
                     None => this.open_tab(PaneKind::Agent, cwd, None, Some(path), window, cx),
                 }
             });
         })
         .detach();
+    }
+
+    /// Open the conversation `id` that the Shell of an agent tab listed for
+    /// its folder `cwd` and finds in `scope`: the tab that shows it, else a
+    /// new one on the same machine (`at`: the session that tab follows on
+    /// another one), whose agent goes to it by its id.
+    fn open_by_id(
+        &mut self,
+        at: Option<crate::features::remote::SessionRef>,
+        id: String,
+        scope: Option<SessionsScope>,
+        cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::features::remote;
+        let machine = at.as_ref().and_then(another_machine);
+        if let Some(key) = self.tab_showing(&id, machine, cx) {
+            self.open_by_key(&key, window, cx);
+            return;
+        }
+        let Some(machine) = machine else {
+            let pane = self.new_agent_pane(cwd, None, None, true, window, cx);
+            self.push_pane_tab(pane, window, cx);
+            self.resume_in(pane, id, scope, cx);
+            return;
+        };
+        let answer = match remote::start_there(machine, &cwd.to_string_lossy(), cx) {
+            Ok(answer) => answer,
+            Err(why) => {
+                window.push_notification(Notification::warning(why), cx);
+                return;
+            }
+        };
+        let machine = machine.to_owned();
+        cx.spawn_in(window, async move |this, cx| {
+            let started = answer.recv().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let started = match started {
+                    Ok(Ok(session)) => all_sessions::session_ref(&machine, &session, cx)
+                        .ok_or_else(|| language::text(cx, "command_center.closed")),
+                    Ok(Err(why)) => Err(why),
+                    // The connection ended first.
+                    Err(_) => Err(command_center::not_connected(&machine, cx)
+                        .unwrap_or_else(|| language::text(cx, "command_center.closed"))),
+                };
+                let at = match started {
+                    Ok(at) => at,
+                    Err(why) => {
+                        window.push_notification(Notification::warning(why), cx);
+                        return;
+                    }
+                };
+                this.open_relay_session(at.clone(), false, window, cx);
+                if let Some(pane) = this.remote_session_pane(&at.machine, &at.session, cx) {
+                    this.resume_in(pane, id, scope, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The agent of `pane` goes to the conversation `id` once it can.
+    fn resume_in(
+        &mut self,
+        pane: PaneId,
+        id: String,
+        scope: Option<SessionsScope>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(agent) = self.panes.get(&pane).and_then(|pane| pane.session.clone()) {
+            agent.update(cx, |agent, cx| agent.resume_by_id(id, scope, cx));
+        }
+    }
+
+    /// The agents of the panes that follow a session of `machine` (this
+    /// computer's own with none).
+    fn agents_on<'a>(
+        &'a self,
+        machine: Option<&'a str>,
+        cx: &'a App,
+    ) -> impl Iterator<Item = (PaneId, &'a SessionView)> {
+        self.panes.iter().filter_map(move |(id, pane)| {
+            let agent = pane.session.as_ref()?.read(cx);
+            let on = agent.remote_session().and_then(another_machine);
+            (on == machine).then_some((*id, agent))
+        })
+    }
+
+    /// The tab that shows the conversation `id` of `machine` (this computer
+    /// with none), or is about to.
+    fn tab_showing(&self, id: &str, machine: Option<&str>, cx: &App) -> Option<SessionKey> {
+        let agents = self.agents_on(machine, cx);
+        let shown = agents.filter(|(_, agent)| agent.shows_conversation(id));
+        if let Some(pane) = shown.map(|(pane, _)| pane).min() {
+            return Some(SessionKey::Pane(pane));
+        }
+        // By their files, the ones not built or not up yet.
+        let open = machine
+            .is_none()
+            .then(|| self.keyed_conversations(None, cx))?;
+        let mut open = open.into_iter();
+        open.find(|(_, tab)| gentle_core::sessions::file_session_id(&tab.file) == Some(id))
+            .map(|(key, _)| key)
     }
 
     /// [`Self::open_conversations`], each with how its tab opens: pane
