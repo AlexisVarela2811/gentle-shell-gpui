@@ -2528,19 +2528,23 @@ pub(in crate::features::session) mod desktop {
             }
         }
 
+        /// Only a timeout allows a later full update to stand in for the seed.
+        /// A rejection keeps the legacy source; neither failure loops on retries.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ListSeed {
+            Needed,
+            Ready,
+            TimedOut,
+            Rejected,
+        }
+
         /// The structured subagent and job state, plus the one pending cancel.
         pub(in crate::features::session) struct Agents {
             capabilities: Option<Capabilities>,
             subagents: Vec<DesktopAgent>,
             jobs: Vec<DesktopJob>,
-            /// A valid `list_subagents`/`agents_update` arrived for this backend.
-            subagents_fetched: bool,
-            /// A valid `list_jobs`/`jobs_update` arrived for this backend.
-            jobs_fetched: bool,
-            /// `list_subagents` failed once: stop retrying, keep the legacy widget.
-            subagents_unavailable: bool,
-            /// `list_jobs` failed once: stop retrying, keep `details.gentleJobs`.
-            jobs_unavailable: bool,
+            subagents_seed: ListSeed,
+            jobs_seed: ListSeed,
             /// The cancel request in flight, if any.
             pending_cancel: Option<CancelTarget>,
             /// Bumped per request, so an old timer cannot drop a newer one.
@@ -2559,10 +2563,8 @@ pub(in crate::features::session) mod desktop {
                     capabilities: None,
                     subagents: Vec::new(),
                     jobs: Vec::new(),
-                    subagents_fetched: false,
-                    jobs_fetched: false,
-                    subagents_unavailable: false,
-                    jobs_unavailable: false,
+                    subagents_seed: ListSeed::Needed,
+                    jobs_seed: ListSeed::Needed,
                     pending_cancel: None,
                     generation: 0,
                 }
@@ -2595,12 +2597,13 @@ pub(in crate::features::session) mod desktop {
             /// Whether the structured subagent list is the preferred source
             /// (the peer offers it and a list has arrived).
             pub(in crate::features::session) fn subagents_ready(&self) -> bool {
-                self.supports(DesktopMethod::ListSubagents) && self.subagents_fetched
+                self.supports(DesktopMethod::ListSubagents)
+                    && self.subagents_seed == ListSeed::Ready
             }
 
             /// Whether the structured job list is the preferred source.
             pub(in crate::features::session) fn jobs_ready(&self) -> bool {
-                self.supports(DesktopMethod::ListJobs) && self.jobs_fetched
+                self.supports(DesktopMethod::ListJobs) && self.jobs_seed == ListSeed::Ready
             }
 
             /// Whether `cancel_subagent` is offered by the peer.
@@ -2632,15 +2635,11 @@ pub(in crate::features::session) mod desktop {
                     return Applied::default();
                 }
                 if self.supports(DesktopMethod::ListSubagents)
-                    && !self.subagents_fetched
-                    && !self.subagents_unavailable
+                    && self.subagents_seed == ListSeed::Needed
                 {
                     return self.issue_list(session, DesktopMethod::ListSubagents);
                 }
-                if self.supports(DesktopMethod::ListJobs)
-                    && !self.jobs_fetched
-                    && !self.jobs_unavailable
-                {
+                if self.supports(DesktopMethod::ListJobs) && self.jobs_seed == ListSeed::Needed {
                     return self.issue_list(session, DesktopMethod::ListJobs);
                 }
                 Applied::default()
@@ -2675,7 +2674,7 @@ pub(in crate::features::session) mod desktop {
                 if handled || generation != self.generation || !owns_pending(session) {
                     return Applied::default();
                 }
-                self.rollback(session);
+                self.rollback(session, ListSeed::Rejected);
                 Applied {
                     sends: Vec::new(),
                     report: Some(Report::Failure(DesktopRpcError::UnexpectedDisposition {
@@ -2720,10 +2719,8 @@ pub(in crate::features::session) mod desktop {
                     // re-seed once the channel resyncs. The record was already
                     // accepted, so it must not be accepted again.
                     Err(DesktopRpcError::OutOfOrderSequence { .. }) => {
-                        self.subagents_fetched = false;
-                        self.jobs_fetched = false;
-                        self.subagents_unavailable = false;
-                        self.jobs_unavailable = false;
+                        self.subagents_seed = ListSeed::Needed;
+                        self.jobs_seed = ListSeed::Needed;
                         Applied {
                             sends: Vec::new(),
                             report: Some(Report::OutOfOrderSequence),
@@ -2751,7 +2748,7 @@ pub(in crate::features::session) mod desktop {
                     session.pending().map(|(_, method)| method),
                     Some(DesktopMethod::CancelSubagent) | Some(DesktopMethod::CancelJob)
                 );
-                self.rollback(session);
+                self.rollback(session, ListSeed::TimedOut);
                 Applied {
                     sends: Vec::new(),
                     report: was_cancel.then_some(Report::Timeout),
@@ -2764,10 +2761,8 @@ pub(in crate::features::session) mod desktop {
                 self.capabilities = None;
                 self.subagents.clear();
                 self.jobs.clear();
-                self.subagents_fetched = false;
-                self.jobs_fetched = false;
-                self.subagents_unavailable = false;
-                self.jobs_unavailable = false;
+                self.subagents_seed = ListSeed::Needed;
+                self.jobs_seed = ListSeed::Needed;
                 self.pending_cancel = None;
                 self.generation += 1;
             }
@@ -2860,12 +2855,11 @@ pub(in crate::features::session) mod desktop {
                 match response.list_subagents() {
                     Ok(list) => {
                         self.subagents = list.agents;
-                        self.subagents_fetched = true;
-                        self.subagents_unavailable = false;
+                        self.subagents_seed = ListSeed::Ready;
                         Applied::default()
                     }
                     Err(_) => {
-                        self.subagents_unavailable = true;
+                        self.subagents_seed = ListSeed::Rejected;
                         Applied::default()
                     }
                 }
@@ -2875,12 +2869,11 @@ pub(in crate::features::session) mod desktop {
                 match response.list_jobs() {
                     Ok(list) => {
                         self.jobs = list.jobs;
-                        self.jobs_fetched = true;
-                        self.jobs_unavailable = false;
+                        self.jobs_seed = ListSeed::Ready;
                         Applied::default()
                     }
                     Err(_) => {
-                        self.jobs_unavailable = true;
+                        self.jobs_seed = ListSeed::Rejected;
                         Applied::default()
                     }
                 }
@@ -2954,8 +2947,8 @@ pub(in crate::features::session) mod desktop {
             /// An `agents_update`/`jobs_update` event, applied only when the peer
             /// advertised that exact name. Foreign names and unadvertised events
             /// never touch the lists. The event is a full bounded projection, so
-            /// it replaces the list (missing ids drop) but never marks it
-            /// fetched: only the full `list_subagents`/`list_jobs` seed does.
+            /// it replaces the list (missing ids drop). Only an update after
+            /// a timeout can replace the initial seed, never a pre-seed event.
             fn apply_event(&mut self, event: DesktopEvent) -> Applied {
                 match event.event.as_str() {
                     AGENTS_UPDATE => {
@@ -2965,6 +2958,9 @@ pub(in crate::features::session) mod desktop {
                         match event.agents_update() {
                             Ok(list) => {
                                 self.subagents = list.agents;
+                                if self.subagents_seed == ListSeed::TimedOut {
+                                    self.subagents_seed = ListSeed::Ready;
+                                }
                                 Applied::default()
                             }
                             Err(error) => Applied {
@@ -2980,6 +2976,9 @@ pub(in crate::features::session) mod desktop {
                         match event.jobs_update() {
                             Ok(list) => {
                                 self.jobs = list.jobs;
+                                if self.jobs_seed == ListSeed::TimedOut {
+                                    self.jobs_seed = ListSeed::Ready;
+                                }
                                 Applied::default()
                             }
                             Err(error) => Applied {
@@ -2994,15 +2993,15 @@ pub(in crate::features::session) mod desktop {
 
             /// Drop the request in flight and the intent behind it. The
             /// generation moves, so a late timer or disposition is stale.
-            fn rollback(&mut self, session: &mut DesktopSession) {
+            fn rollback(&mut self, session: &mut DesktopSession, failure: ListSeed) {
                 let method = session.pending().map(|(_, method)| method);
                 session.abandon();
                 match method {
                     Some(DesktopMethod::CancelSubagent) | Some(DesktopMethod::CancelJob) => {
                         self.pending_cancel = None;
                     }
-                    Some(DesktopMethod::ListSubagents) => self.subagents_unavailable = true,
-                    Some(DesktopMethod::ListJobs) => self.jobs_unavailable = true,
+                    Some(DesktopMethod::ListSubagents) => self.subagents_seed = failure,
+                    Some(DesktopMethod::ListJobs) => self.jobs_seed = failure,
                     _ => {}
                 }
                 self.generation += 1;
@@ -6210,6 +6209,75 @@ mod tests {
         assert_eq!(supervision.subagents().len(), 1);
         assert_eq!(supervision.subagents()[0].id, "a1");
         assert_eq!(supervision.subagents()[0].status, "completed");
+    }
+
+    #[test]
+    fn supervision_timeout_needs_a_new_valid_advertised_projection() {
+        let (mut supervision, mut session) = supervision_ready();
+        let list = supervision.seed(&mut session).sends.remove(0);
+        let update = |seq| desktop_widget(agents_update_lines(seq, json!([agent_json("running")])));
+        supervision.apply(&mut session, &update(1));
+        supervision.expire(&mut session, list.generation);
+        assert!(!supervision.subagents_ready());
+        supervision.apply(&mut session, &update(1));
+        assert!(!supervision.subagents_ready());
+        let invalid = desktop_widget(agents_update_lines(2, json!([{}])));
+        supervision.apply(&mut session, &invalid);
+        assert!(!supervision.subagents_ready());
+        assert_eq!(supervision.subagents()[0].id, "a1");
+        supervision.apply(&mut session, &update(3));
+        assert!(supervision.subagents_ready());
+        assert!(!supervision.jobs_ready());
+
+        supervision.reset();
+        supervision.set_capabilities(supervision_capabilities(&["list_subagents"], &[]));
+        let list = supervision.seed(&mut session).sends.remove(0);
+        supervision.expire(&mut session, list.generation);
+        supervision.apply(&mut session, &update(4));
+        assert!(!supervision.subagents_ready());
+        assert!(supervision.subagents().is_empty());
+        assert!(supervision.seed(&mut session).sends.is_empty());
+    }
+
+    #[test]
+    fn supervision_rejected_lists_do_not_recover_from_updates() {
+        let (mut supervision, mut session) = supervision_ready();
+        let agents = supervision.seed(&mut session).sends.remove(0);
+        supervision.outer(&mut session, agents.generation, false);
+        let jobs = supervision.seed(&mut session).sends.remove(0);
+        let rejected = error_lines(
+            jobs.request.request_id(),
+            "unsupported_method",
+            "unsupported",
+        );
+        supervision.apply(&mut session, &desktop_widget(rejected));
+        supervision.apply(
+            &mut session,
+            &desktop_widget(agents_update_lines(1, json!([]))),
+        );
+        let update = desktop_widget(record(json!({
+            "schema": SCHEMA, "kind": "event", "seq": 2, "event": "jobs_update",
+            "data": {"jobs": [job_json("running")]},
+        })));
+        supervision.apply(&mut session, &update);
+        assert!(!supervision.subagents_ready());
+        assert!(!supervision.jobs_ready());
+        assert!(supervision.seed(&mut session).sends.is_empty());
+    }
+
+    #[test]
+    fn supervision_gap_forgets_a_list_timeout() {
+        let (mut supervision, mut session) = supervision_ready();
+        let list = supervision.seed(&mut session).sends.remove(0);
+        supervision.expire(&mut session, list.generation);
+        let update = |seq| desktop_widget(agents_update_lines(seq, json!([])));
+        session.accept(&update(1)).unwrap();
+        let gap = supervision.apply(&mut session, &update(3));
+        assert_eq!(gap.report, Some(SupervisionReport::OutOfOrderSequence));
+        supervision.apply(&mut session, &update(2));
+        assert!(!supervision.subagents_ready());
+        let next = supervision.seed(&mut session).sends.remove(0);
+        assert_eq!(next.request.method(), DesktopMethod::ListSubagents);
     }
 
     #[test]
