@@ -8,34 +8,50 @@
 use super::{
     SessionView, composer_text, drawn, press_enter, response, rooted_tab, type_text, widget,
 };
-use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use crate::features::session::state::desktop::{Desktop, Send};
+use gpui_kit::{Entity, TestAppContext, VisualTestContext, rems, size};
 use pi_rpc::desktop_rpc::{DesktopMethod, PROMPT_COMMAND, SCHEMA, WIDGET_KEY};
 use serde_json::{Value, json};
 
-fn status(installed: bool, recording: bool, transcribing: bool) -> Value {
+pub(crate) fn status(installed: bool, recording: bool, transcribing: bool) -> Value {
     json!({
         "installed": installed, "installing": false, "download": null,
         "recording": recording, "transcribing": transcribing, "error": null,
     })
 }
 
-fn event(seq: u64, data: Value) -> pi_rpc::UiRequest {
+/// Gentle Shell takes the request `id`.
+#[cfg(unix)]
+pub(crate) fn accepted(id: &str) -> pi_rpc::UiRequest {
+    answered(id, json!({"ok": true}))
+}
+
+/// Gentle Shell answers the request `id` with `data`.
+#[cfg(unix)]
+pub(crate) fn answered(id: &str, data: Value) -> pi_rpc::UiRequest {
+    response(id, data)
+}
+
+/// Gentle Shell refuses the request `id`.
+#[cfg(unix)]
+pub(crate) fn refused(id: &str, code: &str) -> pi_rpc::UiRequest {
+    widget(json!({
+        "schema": SCHEMA, "kind": "response", "requestId": id, "ok": false,
+        "error": {"code": code, "message": "no"},
+    }))
+}
+
+pub(crate) fn event(seq: u64, data: Value) -> pi_rpc::UiRequest {
     widget(json!({
         "schema": SCHEMA, "kind": "event", "seq": seq, "event": "voice_update", "data": data,
     }))
 }
 
-/// A tab whose channel advertises the voice domain and whose first status
-/// read has landed.
-fn voice_tab(
-    installed: bool,
-    cx: &mut TestAppContext,
-) -> (Entity<SessionView>, &mut VisualTestContext) {
-    let (view, cx) = rooted_tab(cx);
-    view.update(cx, |view, _| {
-        let desktop = &mut view.desktop;
-        let probe = desktop.ready(true).sends.remove(0);
-        let snapshot = desktop
+impl Desktop {
+    /// It offers dictation: the first status it is asked, not answered yet.
+    fn ask_voice(&mut self) -> Send {
+        let probe = self.ready(true).sends.remove(0);
+        let snapshot = self
             .ui(&response(
                 probe.request.request_id(),
                 json!({
@@ -47,17 +63,42 @@ fn voice_tab(
             ))
             .sends
             .remove(0);
-        desktop.ui(&response(
+        self.ui(&response(
             snapshot.request.request_id(),
             json!({"schema": SCHEMA, "sequence": 1, "state": {}}),
         ));
-        let seed = desktop.voice_pump().sends.remove(0);
+        let seed = self.voice_pump().sends.remove(0);
         assert_eq!(seed.request.method().as_str(), "voice_status");
-        desktop.voice_apply(&response(
+        seed
+    }
+}
+
+impl SessionView {
+    /// Its channel offers dictation, and its first status was read.
+    pub(crate) fn offer_voice(&mut self, installed: bool) {
+        let seed = self.desktop.ask_voice();
+        self.desktop.voice_apply(&response(
             seed.request.request_id(),
             status(installed, false, false),
         ));
-    });
+    }
+
+    /// The request of its channel that waits for an answer: id and method.
+    #[cfg(unix)]
+    pub(crate) fn asked_desktop(&mut self) -> Option<(String, &'static str)> {
+        let (id, method) = self.desktop.session().pending()?;
+        Some((id.to_string(), method.as_str()))
+    }
+}
+
+/// A tab whose channel advertises the voice domain and whose first status
+/// read has landed.
+fn voice_tab(
+    installed: bool,
+    cx: &mut TestAppContext,
+) -> (Entity<SessionView>, &mut VisualTestContext) {
+    let (view, cx) = rooted_tab(cx);
+    view.update(cx, |view, _| view.offer_voice(installed));
     (view, cx)
 }
 
@@ -91,11 +132,10 @@ fn answer(view: &Entity<SessionView>, cx: &mut VisualTestContext, id: &str, data
     feed(view, cx, &response(id, data));
 }
 
-/// Feed one record through the slice and the wiring's effects.
+/// Route the widget through the same stream and repaint path as the backend.
 fn feed(view: &Entity<SessionView>, cx: &mut VisualTestContext, request: &pi_rpc::UiRequest) {
-    view.update(cx, |view, cx| {
-        let applied = view.desktop.voice_apply(request);
-        view.apply_voice(applied, cx);
+    view.update_in(cx, |view, window, cx| {
+        view.stream_batch([pi_rpc::Incoming::Ui(request.clone())], window, cx);
     });
     cx.run_until_parked();
 }
@@ -111,14 +151,21 @@ fn caret_to_end(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
     });
 }
 
-/// Start a recording on the tab: toggle, take the start request, answer it,
-/// and open the mic with a recording event.
-fn recording(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+/// Accept a start and retain its deadline token without a live transport.
+fn accepted_start(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> u64 {
     occupy(view, cx);
     view.update(cx, |view, cx| view.toggle_voice(cx));
-    let (id, method) = pump(view, cx);
-    assert_eq!(method, "voice_start");
-    answer(view, cx, &id, json!({"ok": true}));
+    let start = view.update(cx, |view, _| {
+        view.desktop.session().abandon();
+        view.desktop.voice_pump().sends.remove(0)
+    });
+    assert_eq!(start.request.method(), DesktopMethod::VoiceStart);
+    answer(view, cx, start.request.request_id(), json!({"ok": true}));
+    start.generation
+}
+
+fn recording(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+    accepted_start(view, cx);
     feed(view, cx, &event(2, status(true, true, false)));
 }
 
@@ -131,16 +178,259 @@ fn stop(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
     answer(view, cx, &id, json!({"ok": true}));
 }
 
-fn partial_event(seq: u64, text: &str) -> pi_rpc::UiRequest {
+pub(crate) fn partial_event(seq: u64, text: &str) -> pi_rpc::UiRequest {
     let mut speaking = status(true, true, false);
     speaking["partial"] = json!(text);
     event(seq, speaking)
 }
 
-fn final_event(seq: u64, text: &str) -> pi_rpc::UiRequest {
+pub(crate) fn final_event(seq: u64, text: &str) -> pi_rpc::UiRequest {
     let mut idle = status(true, false, false);
     idle["transcript"] = json!({"text": text, "truncated": false});
     event(seq, idle)
+}
+
+/// The mic keeps one full-size place: opening, listening and transcribing
+/// never shrink it or move it.
+#[gpui::test]
+fn the_mic_keeps_its_size_and_place_in_every_state(cx: &mut TestAppContext) {
+    let (view, cx) = voice_tab(true, cx);
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let idle = cx.debug_bounds("voice-button").unwrap();
+    let full = cx.update(|window, _| rems(28. / 16.).to_pixels(window.rem_size()));
+    assert_eq!(idle.size, size(full, full));
+
+    occupy(&view, cx);
+    view.update(cx, |view, cx| view.toggle_voice(cx));
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("voice-starting").unwrap(), idle);
+    let (id, _) = pump(&view, cx);
+    answer(&view, cx, &id, json!({"ok": true}));
+    feed(&view, cx, &event(2, status(true, true, false)));
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("voice-button").unwrap(), idle);
+    feed(&view, cx, &event(3, status(true, false, true)));
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("voice-button").unwrap(), idle);
+}
+
+/// The halo behind the open mic grows with the voice, so the user sees they
+/// are heard. A Shell that reports no level keeps the breathing halo.
+#[gpui::test]
+fn the_halo_grows_with_the_voice(cx: &mut TestAppContext) {
+    let (view, cx) = voice_tab(true, cx);
+    recording(&view, cx);
+    assert!(drawn(cx, "voice-recording-pulse"));
+    let mic = cx.debug_bounds("voice-button").unwrap();
+    let mut halo = |seq, level: u64| {
+        let mut heard = status(true, true, false);
+        heard["level"] = json!(level);
+        feed(&view, cx, &event(seq, heard));
+        assert!(!drawn(cx, "voice-recording-pulse"));
+        assert_eq!(cx.debug_bounds("voice-button").unwrap(), mic);
+        cx.debug_bounds("voice-level").unwrap().size.width
+    };
+    let quiet = halo(3, 2);
+    let loud = halo(4, 9);
+    let silent = halo(5, 0);
+    assert!(silent == mic.size.width && silent < quiet && quiet < loud);
+
+    // The next recording starts without the last one's level.
+    feed(&view, cx, &event(6, status(true, false, false)));
+    feed(&view, cx, &event(7, status(true, true, false)));
+    assert!(drawn(cx, "voice-recording-pulse"));
+}
+
+/// The dictation keys go down, as a press or as the keyboard repeating them.
+fn voice_keys(cx: &mut VisualTestContext) {
+    cx.simulate_keystrokes("ctrl-shift-space");
+}
+
+/// How long the dictation keys stayed down, then up.
+fn release_voice_keys(cx: &mut VisualTestContext, held: u64) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(held));
+    cx.simulate_event(gpui_kit::KeyUpEvent {
+        keystroke: gpui_kit::Keystroke::parse("ctrl-shift-space").unwrap(),
+    });
+    cx.run_until_parked();
+}
+
+/// A tab with the keyboard in the composer and the dictation keys bound.
+fn keyed_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
+    let (view, cx) = voice_tab(true, cx);
+    cx.update(|_, cx| {
+        cx.bind_keys([gpui_kit::KeyBinding::new(
+            "ctrl-shift-space",
+            super::super::ToggleVoice,
+            Some(super::super::CONTEXT),
+        )]);
+    });
+    view.update(cx, |view, cx| view.enable_test_composer(cx));
+    cx.run_until_parked();
+    view.update_in(cx, |view, window, cx| {
+        window.activate_window();
+        view.focus_composer(window, cx);
+    });
+    cx.run_until_parked();
+    occupy(&view, cx);
+    (view, cx)
+}
+
+#[gpui::test]
+fn holding_the_keys_records_until_they_are_released(cx: &mut TestAppContext) {
+    let (view, cx) = keyed_tab(cx);
+    voice_keys(cx);
+    let (id, method) = pump(&view, cx);
+    assert_eq!(method, "voice_start");
+    answer(&view, cx, &id, json!({"ok": true}));
+    feed(&view, cx, &event(2, status(true, true, false)));
+    occupy(&view, cx);
+    // The keyboard repeats held keys: they are still the same press.
+    voice_keys(cx);
+    voice_keys(cx);
+    view.update(cx, |view, _| {
+        view.desktop.session().abandon();
+        assert!(view.desktop.voice_pump().sends.is_empty());
+    });
+    occupy(&view, cx);
+    // Ctrl and Shift may come up first: the space still down types nothing.
+    let space = |is_held| gpui_kit::KeyDownEvent {
+        keystroke: gpui_kit::Keystroke::parse("space").unwrap(),
+        is_held,
+        prefer_character_input: false,
+    };
+    let mut types = |event: gpui_kit::KeyDownEvent| {
+        cx.update(|window, cx| {
+            window
+                .dispatch_event(gpui_kit::InputEvent::to_platform_input(event), cx)
+                .propagate
+        })
+    };
+    assert!(!types(space(true)));
+    assert!(types(space(false)), "a new press is typing");
+    release_voice_keys(cx, 900);
+    let (_, method) = pump(&view, cx);
+    assert_eq!(method, "voice_stop");
+    assert_eq!(composer_text(&view, cx), "");
+}
+
+/// A person's own shortcut adds to the default one: while one is held, the
+/// other's key is only a letter.
+#[gpui::test]
+fn holding_one_shortcut_ignores_the_key_of_another(cx: &mut TestAppContext) {
+    let (view, cx) = keyed_tab(cx);
+    cx.update(|_, cx| {
+        cx.bind_keys([gpui_kit::KeyBinding::new(
+            "ctrl-alt-v",
+            super::super::ToggleVoice,
+            Some(super::super::CONTEXT),
+        )]);
+    });
+    voice_keys(cx);
+    let (id, _) = pump(&view, cx);
+    answer(&view, cx, &id, json!({"ok": true}));
+    feed(&view, cx, &event(2, status(true, true, false)));
+    occupy(&view, cx);
+    let v = gpui_kit::Keystroke::parse("v").unwrap();
+    cx.simulate_keystrokes("v");
+    let typed = cx.update(|window, cx| {
+        let repeat = gpui_kit::KeyDownEvent {
+            keystroke: v.clone(),
+            is_held: true,
+            prefer_character_input: false,
+        };
+        window
+            .dispatch_event(gpui_kit::InputEvent::to_platform_input(repeat), cx)
+            .propagate
+    });
+    assert!(typed, "a held letter repeats");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(900));
+    cx.simulate_event(gpui_kit::KeyUpEvent { keystroke: v });
+    cx.run_until_parked();
+    view.update(cx, |view, _| {
+        view.desktop.session().abandon();
+        assert!(view.desktop.voice_pump().sends.is_empty());
+    });
+    occupy(&view, cx);
+    release_voice_keys(cx, 0);
+    let (_, method) = pump(&view, cx);
+    assert_eq!(method, "voice_stop");
+}
+
+/// With a longer shortcut that starts the same, the press waits for the next
+/// key: that one isn't what holds the dictation.
+#[gpui::test]
+fn a_shortcut_that_waited_ends_with_its_own_key(cx: &mut TestAppContext) {
+    let (view, cx) = keyed_tab(cx);
+    cx.update(|_, cx| {
+        cx.bind_keys([gpui_kit::KeyBinding::new(
+            "ctrl-shift-space x",
+            super::super::ToggleVoice,
+            Some(super::super::CONTEXT),
+        )]);
+    });
+    voice_keys(cx);
+    cx.simulate_keystrokes("v");
+    let (id, method) = pump(&view, cx);
+    assert_eq!(method, "voice_start");
+    answer(&view, cx, &id, json!({"ok": true}));
+    feed(&view, cx, &event(2, status(true, true, false)));
+    occupy(&view, cx);
+    release_voice_keys(cx, 900);
+    let (_, method) = pump(&view, cx);
+    assert_eq!(method, "voice_stop");
+}
+
+#[gpui::test]
+fn a_tap_keeps_listening_until_the_next_one(cx: &mut TestAppContext) {
+    let (view, cx) = keyed_tab(cx);
+    voice_keys(cx);
+    let (id, _) = pump(&view, cx);
+    answer(&view, cx, &id, json!({"ok": true}));
+    feed(&view, cx, &event(2, status(true, true, false)));
+    release_voice_keys(cx, 150);
+    let phase = |view: &Entity<SessionView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| view.desktop.voice().machine().phase())
+    };
+    assert_eq!(phase(&view, cx), gentle_core::voice::VoicePhase::Recording);
+    occupy(&view, cx);
+    voice_keys(cx);
+    let (_, method) = pump(&view, cx);
+    assert_eq!(method, "voice_stop");
+    // Letting go late of the tap that stopped it does nothing more.
+    release_voice_keys(cx, 900);
+}
+
+/// The release goes to whatever has the keyboard then.
+#[gpui::test]
+fn leaving_the_window_while_holding_ends_the_dictation(cx: &mut TestAppContext) {
+    let (view, cx) = keyed_tab(cx);
+    voice_keys(cx);
+    let (id, _) = pump(&view, cx);
+    answer(&view, cx, &id, json!({"ok": true}));
+    feed(&view, cx, &event(2, status(true, true, false)));
+    occupy(&view, cx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(900));
+    cx.deactivate_window();
+    cx.run_until_parked();
+    let (_, method) = pump(&view, cx);
+    assert_eq!(method, "voice_stop");
+}
+
+#[gpui::test]
+fn releasing_before_the_mic_opened_leaves_it_closed(cx: &mut TestAppContext) {
+    let (view, cx) = keyed_tab(cx);
+    voice_keys(cx);
+    let (id, _) = pump(&view, cx);
+    answer(&view, cx, &id, json!({"ok": true}));
+    occupy(&view, cx);
+    release_voice_keys(cx, 900);
+    let (_, method) = pump(&view, cx);
+    assert_eq!(method, "voice_cancel");
 }
 
 #[gpui::test]
@@ -152,10 +442,17 @@ fn the_toggle_round_trip_inserts_the_transcript_without_sending(cx: &mut TestApp
 
     occupy(&view, cx);
     view.update(cx, |view, cx| view.toggle_voice(cx));
+    cx.run_until_parked();
+    assert!(drawn(cx, "voice-starting"));
+    assert!(!drawn(cx, "voice-recording-pulse"));
     let (id, method) = pump(&view, cx);
     assert_eq!(method, "voice_start");
+    view.update(cx, |view, cx| view.toggle_voice(cx));
     answer(&view, cx, &id, json!({"ok": true}));
+    assert!(drawn(cx, "voice-starting"));
     feed(&view, cx, &event(2, status(true, true, false)));
+    assert!(!drawn(cx, "voice-starting"));
+    assert!(drawn(cx, "voice-recording-pulse"));
 
     occupy(&view, cx);
     view.update(cx, |view, cx| view.toggle_voice(cx));
@@ -181,29 +478,58 @@ fn the_toggle_round_trip_inserts_the_transcript_without_sending(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn a_long_transcript_becomes_a_paste_chip(cx: &mut TestAppContext) {
+fn a_start_without_worker_updates_offers_a_status_check_not_another_start(cx: &mut TestAppContext) {
     let (view, cx) = voice_tab(true, cx);
-    occupy(&view, cx);
-    view.update(cx, |view, cx| view.toggle_voice(cx));
-    let (id, _) = pump(&view, cx);
-    answer(&view, cx, &id, json!({"ok": true}));
-    feed(&view, cx, &event(2, status(true, true, false)));
-    occupy(&view, cx);
-    view.update(cx, |view, cx| view.toggle_voice(cx));
-    let (id, _) = pump(&view, cx);
-    answer(&view, cx, &id, json!({"ok": true}));
+    type_text(&view, cx, "draft");
+    let generation = accepted_start(&view, cx);
+    feed(&view, cx, &event(2, status(true, false, false)));
+    assert!(drawn(cx, "voice-starting"));
 
-    let long = "dictated line\n".repeat(8);
-    let mut idle = status(true, false, false);
-    idle["transcript"] = json!({"text": long, "truncated": true});
-    feed(&view, cx, &event(3, idle));
-    // The paste path's own semantics: the token chip at the cursor, the
-    // text kept for the send, nothing auto-sent.
-    assert!(composer_text(&view, cx).contains("[Pasted text #1]"));
-    view.read_with(cx, |view, _| {
-        assert_eq!(view.pasted.len(), 1);
-        assert_eq!(view.pasted[0].text, long);
+    // The worker exits without a recording or terminal event. Fire the
+    // original request's deadline while another slice holds the slot.
+    occupy(&view, cx);
+    view.update(cx, |view, cx| {
+        let applied = view.desktop.voice_expire(generation);
+        view.apply_voice(applied, cx);
+        view.sync_voice(cx);
+        assert_eq!(
+            view.desktop.session().pending().unwrap().1,
+            DesktopMethod::GetSnapshot
+        );
     });
+    assert!(drawn(cx, "voice-starting"));
+    let (id, method) = pump(&view, cx);
+    assert_eq!(method, "voice_status");
+    answer(&view, cx, &id, status(true, false, false));
+    assert!(!drawn(cx, "voice-starting"));
+    assert!(drawn(cx, "voice-button"));
+    assert_eq!(composer_text(&view, cx), "draft");
+    occupy(&view, cx);
+    view.update(cx, |view, cx| view.toggle_voice(cx));
+    assert_eq!(pump(&view, cx).1, "voice_status");
+}
+
+#[gpui::test]
+fn a_failed_start_check_offers_status_not_a_second_start(cx: &mut TestAppContext) {
+    let (view, cx) = voice_tab(true, cx);
+    let generation = accepted_start(&view, cx);
+    view.update(cx, |view, cx| {
+        view.desktop.voice_expire(generation);
+        // No transport: the normal send path expires the check immediately.
+        view.sync_voice(cx);
+    });
+    assert!(!drawn(cx, "voice-starting"));
+    assert!(drawn(cx, "voice-button"));
+    occupy(&view, cx);
+    view.update(cx, |view, cx| {
+        assert!(view.desktop.voice().recording(), "Esc still owns the mic");
+        assert!(!view.desktop.voice_stop());
+        view.toggle_voice(cx);
+    });
+    let (id, method) = pump(&view, cx);
+    assert_eq!(method, "voice_status");
+    answer(&view, cx, &id, status(true, true, false));
+    assert!(drawn(cx, "voice-recording-pulse"));
 }
 
 #[gpui::test]
@@ -258,10 +584,17 @@ fn esc_while_recording_cancels_and_preserves_the_draft(cx: &mut TestAppContext) 
     view.update_in(cx, |view, window, cx| {
         view.abort(&super::super::Abort, window, cx);
     });
+    // Enter must neither overwrite a queued cancel nor arm a later
+    // transcript for submission while cancel is on the wire.
+    press_enter(&view, cx);
+    view.read_with(cx, |view, _| assert!(!view.voice_send_pending));
     let (id, method) = pump(&view, cx);
     assert_eq!(method, "voice_cancel");
+    press_enter(&view, cx);
+    view.read_with(cx, |view, _| assert!(!view.voice_send_pending));
     answer(&view, cx, &id, json!({"ok": true}));
-    view.read_with(cx, |view, _| {
+    view.update(cx, |view, _| {
+        assert!(view.desktop.voice_pump().sends.is_empty());
         assert_eq!(
             view.desktop.voice().machine().phase(),
             gentle_core::voice::VoicePhase::Idle
@@ -302,28 +635,36 @@ fn a_peer_without_voice_or_before_the_seed_shows_no_mic(cx: &mut TestAppContext)
     // The domain offered, but the first status not answered yet.
     let (view, cx) = rooted_tab(cx);
     view.update(cx, |view, _| {
-        let desktop = &mut view.desktop;
-        let probe = desktop.ready(true).sends.remove(0);
-        let snapshot = desktop
-            .ui(&response(
-                probe.request.request_id(),
-                json!({
-                    "schema": SCHEMA, "command": PROMPT_COMMAND, "widget": WIDGET_KEY,
-                    "methods": ["capabilities", "get_snapshot", "voice_status",
-                                "voice_install", "voice_start", "voice_stop", "voice_cancel"],
-                    "events": ["voice_update"],
-                }),
-            ))
-            .sends
-            .remove(0);
-        desktop.ui(&response(
-            snapshot.request.request_id(),
-            json!({"schema": SCHEMA, "sequence": 1, "state": {}}),
-        ));
-        assert!(!desktop.voice().available(), "no mic before the seed");
-        let seed = desktop.voice_pump().sends.remove(0);
-        assert_eq!(seed.request.method().as_str(), "voice_status");
+        view.desktop.ask_voice();
+        assert!(!view.desktop.voice().available(), "no mic before the seed");
     });
+}
+
+/// The first status that comes after its deadline still brings the button,
+/// also while the channel waits for something else.
+#[gpui::test]
+fn a_late_first_status_shows_the_button(cx: &mut TestAppContext) {
+    for busy in [false, true] {
+        let (view, cx) = rooted_tab(cx);
+        let id = view.update(cx, |view, cx| {
+            let seed = view.desktop.ask_voice();
+            let applied = view.desktop.voice_expire(seed.generation);
+            view.apply_voice(applied, cx);
+            view.sync_voice(cx);
+            assert!(view.desktop.session().pending().is_none(), "asked again");
+            seed.request.request_id().to_string()
+        });
+        assert!(!drawn(cx, "voice-button"));
+        if busy {
+            occupy(&view, cx);
+        }
+        answer(&view, cx, &id, status(true, false, false));
+        assert!(drawn(cx, "voice-button"), "{busy}");
+        view.update(cx, |view, _| {
+            let waits = view.desktop.session().pending().map(|(_, method)| method);
+            assert_eq!(waits, busy.then_some(DesktopMethod::GetSnapshot));
+        });
+    }
 }
 
 #[gpui::test]
@@ -367,9 +708,9 @@ fn partials_live_inside_the_draft_as_a_provisional_region(cx: &mut TestAppContex
     // The first partial inserts at the cursor; each later one replaces
     // exactly that region, never appending.
     feed(&view, cx, &partial_event(3, "hola"));
-    assert_eq!(composer_text(&view, cx), "draft texthola");
+    assert_eq!(composer_text(&view, cx), "draft text hola");
     feed(&view, cx, &partial_event(4, "hola mundo"));
-    assert_eq!(composer_text(&view, cx), "draft texthola mundo");
+    assert_eq!(composer_text(&view, cx), "draft text hola mundo");
 
     // Text the user types after the region survives the next replacement.
     view.update_in(cx, |view, window, cx| {
@@ -378,14 +719,14 @@ fn partials_live_inside_the_draft_as_a_provisional_region(cx: &mut TestAppContex
         });
     });
     feed(&view, cx, &partial_event(5, "hola mundo cruel"));
-    assert_eq!(composer_text(&view, cx), "draft texthola mundo cruel tail");
+    assert_eq!(composer_text(&view, cx), "draft text hola mundo cruel tail");
 
     // Stop: the pulse leaves, the provisional stays until the final commit.
     stop(&view, cx);
     assert!(!drawn(cx, "voice-recording-pulse"));
-    assert_eq!(composer_text(&view, cx), "draft texthola mundo cruel tail");
+    assert_eq!(composer_text(&view, cx), "draft text hola mundo cruel tail");
     feed(&view, cx, &final_event(6, "final text"));
-    assert_eq!(composer_text(&view, cx), "draft textfinal text tail");
+    assert_eq!(composer_text(&view, cx), "draft text final text tail");
     view.read_with(cx, |view, _| {
         assert!(view.voice_provisional.is_none(), "committed, tracking gone");
     });
@@ -482,7 +823,7 @@ fn a_no_speech_send_keeps_the_draft_and_does_not_submit(cx: &mut TestAppContext)
     caret_to_end(&view, cx);
     recording(&view, cx);
     feed(&view, cx, &partial_event(3, "hola"));
-    assert_eq!(composer_text(&view, cx), "keep mehola");
+    assert_eq!(composer_text(&view, cx), "keep me hola");
 
     occupy(&view, cx);
     press_enter(&view, cx);
@@ -512,7 +853,7 @@ fn esc_removes_the_provisional_and_preserves_the_draft(cx: &mut TestAppContext) 
     caret_to_end(&view, cx);
     recording(&view, cx);
     feed(&view, cx, &partial_event(3, "hola"));
-    assert_eq!(composer_text(&view, cx), "draft texthola");
+    assert_eq!(composer_text(&view, cx), "draft text hola");
 
     occupy(&view, cx);
     view.update_in(cx, |view, window, cx| {
@@ -527,7 +868,7 @@ fn esc_removes_the_provisional_and_preserves_the_draft(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
-fn a_long_final_replaces_the_region_with_a_paste_chip(cx: &mut TestAppContext) {
+fn a_long_dictation_stays_as_text_the_user_can_edit(cx: &mut TestAppContext) {
     let (view, cx) = voice_tab(true, cx);
     type_text(&view, cx, "keep ");
     caret_to_end(&view, cx);
@@ -535,39 +876,165 @@ fn a_long_final_replaces_the_region_with_a_paste_chip(cx: &mut TestAppContext) {
     feed(&view, cx, &partial_event(3, "short"));
     stop(&view, cx);
 
-    let long = "dictated line\n".repeat(8);
+    let long = "dictated words ".repeat(80).trim_end().to_string();
+    assert!(gentle_core::attachments::is_long_paste(&long));
     feed(&view, cx, &final_event(4, &long));
-    let text = composer_text(&view, cx);
-    assert!(text.contains("[Pasted text #1]"), "{text}");
-    assert!(text.starts_with("keep "), "{text}");
-    assert!(!text.contains("short"), "{text}");
+    assert_eq!(composer_text(&view, cx), format!("keep {long}"));
     view.read_with(cx, |view, _| {
-        assert_eq!(view.pasted.len(), 1);
-        assert_eq!(view.pasted[0].text, long);
+        assert!(view.pasted.is_empty());
         assert!(view.voice_provisional.is_none());
     });
 }
 
-#[gpui::test]
-fn a_user_edit_inside_the_region_detaches_without_clobbering(cx: &mut TestAppContext) {
-    let (view, cx) = voice_tab(true, cx);
-    caret_to_end(&view, cx);
-    recording(&view, cx);
-    feed(&view, cx, &partial_event(3, "hola"));
-    assert_eq!(composer_text(&view, cx), "hola");
-
-    // The user edits inside the provisional region: tracking detaches and
-    // their text is never clobbered by the next partial.
+/// Edit the draft as the user would: replace `range`, caret after `text`.
+fn edit(
+    view: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+    range: std::ops::Range<usize>,
+    text: &str,
+) {
     view.update_in(cx, |view, window, cx| {
         view.composer.update(cx, |state, cx| {
-            state.set_selected_range(0..4, cx);
-            state.replace("X", window, cx);
+            state.set_selected_range(range, cx);
+            state.replace(text.to_string(), window, cx);
         });
     });
     cx.run_until_parked();
-    view.read_with(cx, |view, _| assert!(view.voice_provisional.is_none()));
-    feed(&view, cx, &partial_event(4, "nuevo"));
-    let text = composer_text(&view, cx);
-    assert!(text.contains('X'), "{text}");
-    assert!(text.contains("nuevo"), "{text}");
+}
+
+#[gpui::test]
+fn editing_the_live_text_keeps_the_edit_and_adds_only_new_words(cx: &mut TestAppContext) {
+    let (view, cx) = voice_tab(true, cx);
+    recording(&view, cx);
+    feed(&view, cx, &partial_event(3, "hola mundo"));
+    edit(&view, cx, 0..4, "Buenas");
+    assert_eq!(composer_text(&view, cx), "Buenas mundo");
+
+    feed(&view, cx, &partial_event(4, "hola mundo cruel"));
+    assert_eq!(composer_text(&view, cx), "Buenas mundo cruel");
+    feed(&view, cx, &partial_event(5, "hola mundo cruel y frío"));
+    assert_eq!(composer_text(&view, cx), "Buenas mundo cruel y frío");
+    stop(&view, cx);
+    feed(&view, cx, &final_event(6, "hola mundo cruel y frío."));
+    assert_eq!(composer_text(&view, cx), "Buenas mundo cruel y frío.");
+}
+
+#[gpui::test]
+fn esc_after_an_edit_removes_only_what_voice_still_owns(cx: &mut TestAppContext) {
+    let (view, cx) = voice_tab(true, cx);
+    recording(&view, cx);
+    feed(&view, cx, &partial_event(3, "hola mundo"));
+    // The edit replaces the end of the live text and the user types on.
+    edit(&view, cx, 5..10, "a todos,");
+    feed(&view, cx, &partial_event(4, "hola mundo cruel"));
+    assert_eq!(composer_text(&view, cx), "hola a todos, cruel");
+
+    occupy(&view, cx);
+    view.update_in(cx, |view, window, cx| {
+        view.abort(&super::super::Abort, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(composer_text(&view, cx), "hola a todos,");
+}
+
+#[gpui::test]
+fn editing_before_the_live_text_keeps_replacing_it_in_place(cx: &mut TestAppContext) {
+    let (view, cx) = voice_tab(true, cx);
+    type_text(&view, cx, "uno");
+    caret_to_end(&view, cx);
+    recording(&view, cx);
+    feed(&view, cx, &partial_event(3, "hola"));
+    edit(&view, cx, 0..3, "primero");
+    feed(&view, cx, &partial_event(4, "hola mundo"));
+    assert_eq!(composer_text(&view, cx), "primero hola mundo");
+
+    // The caret stays where the user is typing instead of jumping to the end.
+    view.read_with(cx, |view, cx| {
+        assert_eq!(view.composer.read(cx).cursor(), "primero".len());
+    });
+}
+
+#[gpui::test]
+fn dictation_inside_a_sentence_is_spaced_on_both_sides(cx: &mut TestAppContext) {
+    let (view, cx) = voice_tab(true, cx);
+    type_text(&view, cx, "abre archivo");
+    edit(&view, cx, 4..5, "");
+    recording(&view, cx);
+    feed(&view, cx, &partial_event(3, "el"));
+    assert_eq!(composer_text(&view, cx), "abre el archivo");
+}
+
+#[gpui::test]
+fn a_failed_decode_keeps_the_text_already_shown_and_never_submits(cx: &mut TestAppContext) {
+    let (view, cx) = voice_tab(true, cx);
+    type_text(&view, cx, "draft");
+    caret_to_end(&view, cx);
+    recording(&view, cx);
+    feed(&view, cx, &partial_event(3, "hola mundo"));
+    occupy(&view, cx);
+    press_enter(&view, cx);
+    let (id, _) = pump(&view, cx);
+    answer(&view, cx, &id, json!({"ok": true}));
+
+    let mut failed = status(true, false, false);
+    failed["error"] = json!("decode_failed");
+    feed(&view, cx, &event(4, failed));
+    assert_eq!(composer_text(&view, cx), "draft hola mundo");
+    view.read_with(cx, |view, _| {
+        assert!(!view.voice_send_pending);
+        assert!(view.voice_provisional.is_none());
+    });
+}
+
+/// Text an input method is still composing (a dead key, pinyin) is never
+/// written over: live text waits, and the final text keeps it.
+#[gpui::test]
+fn dictation_never_overwrites_text_being_composed(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler as _;
+    let (view, cx) = voice_tab(true, cx);
+    recording(&view, cx);
+    feed(&view, cx, &partial_event(3, "ok"));
+    view.update_in(cx, |view, window, cx| {
+        view.composer.update(cx, |state, cx| {
+            // A tab without a backend keeps the keyboard out of its composer.
+            state.set_disabled(false, cx);
+            state.set_selected_range(0..0, cx);
+            state.replace_and_mark_text_in_range(None, "zhongwen", None, window, cx);
+            assert!(state.is_composing());
+        });
+    });
+    cx.run_until_parked();
+    feed(&view, cx, &partial_event(4, "ok ya"));
+    feed(&view, cx, &partial_event(5, "ok ya mas"));
+    assert_eq!(composer_text(&view, cx), "zhongwenok");
+    stop(&view, cx);
+    feed(&view, cx, &final_event(6, "ok ya mas"));
+    assert_eq!(composer_text(&view, cx), "zhongwen ok ya mas");
+}
+
+#[gpui::test]
+fn dictation_does_not_join_the_selection_it_started_with(cx: &mut TestAppContext) {
+    let (view, cx) = voice_tab(true, cx);
+    type_text(&view, cx, "foo");
+    view.update(cx, |view, cx| {
+        view.composer
+            .update(cx, |state, cx| state.set_selected_range(0..3, cx));
+    });
+    recording(&view, cx);
+    feed(&view, cx, &partial_event(3, "hola"));
+    assert_eq!(composer_text(&view, cx), "foo hola");
+    view.read_with(cx, |view, cx| {
+        assert_eq!(view.composer.read(cx).selected_range(), 8..8);
+    });
+}
+
+#[gpui::test]
+fn repeating_the_live_text_after_it_keeps_what_was_typed(cx: &mut TestAppContext) {
+    let (view, cx) = voice_tab(true, cx);
+    recording(&view, cx);
+    feed(&view, cx, &partial_event(3, "no"));
+    edit(&view, cx, 2..2, " no");
+    edit(&view, cx, 5..5, "!");
+    feed(&view, cx, &partial_event(4, "no puedo"));
+    assert_eq!(composer_text(&view, cx), "no puedo no!");
 }

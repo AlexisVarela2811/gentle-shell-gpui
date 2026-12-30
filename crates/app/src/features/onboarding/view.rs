@@ -106,7 +106,10 @@ impl OnboardingView {
             Tone::Bad => ui::danger(),
         };
         let icon = if mine {
-            Spinner::new().small().color(ui::petal()).into_any_element()
+            Spinner::new()
+                .small()
+                .color(ui::accent_icon_tinted())
+                .into_any_element()
         } else {
             Icon::new(match tone {
                 Tone::Good => IconName::CircleCheck,
@@ -505,7 +508,7 @@ impl Render for OnboardingView {
                 .gap_2()
                 .text_sm()
                 .text_color(ui::muted())
-                .child(Spinner::new().small().color(ui::petal()))
+                .child(Spinner::new().small().color(ui::accent_icon()))
                 .child(language::text(cx, "onboarding.looking"))
                 .into_any_element(),
             Some(checks) => self.render_checks(checks, cx).into_any_element(),
@@ -521,6 +524,7 @@ impl Render for OnboardingView {
         let (backdrop, panel) = ui::screen(Some(720.));
         backdrop
             .occlude()
+            .debug_selector(|| "setup-screen".into())
             .child(ui::pop_in(
                 "onboarding-screen",
                 panel

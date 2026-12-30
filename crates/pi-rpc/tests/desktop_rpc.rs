@@ -2163,6 +2163,7 @@ fn voice_update_verifies_the_exact_event_name_and_carries_the_one_shot_transcrip
                 truncated: false,
             }),
             partial: None,
+            level: None,
         }
     );
 
@@ -2190,6 +2191,32 @@ fn voice_update_verifies_the_exact_event_name_and_carries_the_one_shot_transcrip
     assert_eq!(decoded.partial.as_deref(), Some("hola"));
     assert!(decoded.status.recording);
     assert_eq!(decoded.transcript, None);
+
+    // So does how loud the voice is, from 0 to 10; anything else is refused.
+    for (level, expected) in [
+        (json!(7), Some(7)),
+        (json!(0), Some(0)),
+        (json!(null), None),
+    ] {
+        let mut heard = voice_status_data();
+        heard["level"] = level;
+        let heard = record_event(
+            decode_widget(&widget(&event_line(7, "voice_update", heard)))
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(heard.voice_update().unwrap().level, expected);
+    }
+    for level in [json!(11), json!(-1), json!("7")] {
+        let mut heard = voice_status_data();
+        heard["level"] = level;
+        let heard = record_event(
+            decode_widget(&widget(&event_line(8, "voice_update", heard)))
+                .unwrap()
+                .unwrap(),
+        );
+        assert!(heard.voice_update().is_err());
+    }
 
     // An explicit null is absence, like the transcript's optional fields.
     let mut null_partial = voice_status_data();
@@ -2433,6 +2460,7 @@ fn full_provider() -> ProviderUsage {
                 UsageWindow {
                     label: "5h/week".into(),
                     used_percent: 42.5,
+                    unlimited: false,
                     window_seconds: 18000.0,
                     reset_at: UsageResetAt::At(1789200000000.0),
                     used: Some(76.5),
@@ -2441,6 +2469,7 @@ fn full_provider() -> ProviderUsage {
                 UsageWindow {
                     label: "48h/month".into(),
                     used_percent: 0.0,
+                    unlimited: false,
                     window_seconds: 172800.0,
                     reset_at: UsageResetAt::Null,
                     used: None,
@@ -2618,6 +2647,58 @@ fn subscription_usage_and_rate_limit_allow_empty_window_label() {
     .rate_limit()
     .unwrap();
     assert_eq!(event.snapshots, vec![provider]);
+}
+
+#[test]
+fn subscription_usage_accepts_an_unlimited_window_without_a_percentage() {
+    // `gentle-pi:usage-source/v1` projects an unlimited window as
+    // `{ unlimited: true }` and drops any numeric percentage for it, so a
+    // window without `usedPercent` is well formed exactly when it is
+    // unlimited. Refusing it rejected the whole record and blanked every
+    // provider in the panel.
+    let provider = single_usage_provider(json!({
+        "provider": "opencode-go",
+        "status": "ok",
+        "limits": [{
+            "name": "plan",
+            "limitReached": false,
+            "windows": [{
+                "label": "month",
+                "unlimited": true,
+                "windowSeconds": 2_592_000,
+                "resetAt": 1789200000000u64,
+            }],
+        }],
+    }));
+    assert_eq!(provider.limits.len(), 1);
+    let window = &provider.limits[0].windows[0];
+    assert_eq!(window.label, "month");
+    assert!(window.unlimited);
+    // The absent percentage reads as zero and the reset point is kept, so the
+    // row still renders its timing.
+    assert_eq!(window.used_percent, 0.0);
+    assert_eq!(window.reset_at, UsageResetAt::At(1789200000000.0));
+
+    // The exemption is the flag, not the missing percentage: a window that
+    // does not claim to be unlimited still has to carry one, and the flag
+    // stays a boolean.
+    for data in [
+        json!({ "provider": "x", "status": "ok", "limits": [{ "name": "n", "limitReached": false, "windows": [{ "label": "w", "unlimited": false, "windowSeconds": 60, "resetAt": null }] }] }),
+        json!({ "provider": "x", "status": "ok", "limits": [{ "name": "n", "limitReached": false, "windows": [{ "label": "w", "unlimited": "yes", "usedPercent": 10, "windowSeconds": 60, "resetAt": null }] }] }),
+    ] {
+        let response = record_response(
+            decode_widget(&widget(&response_line(
+                "desktop-1",
+                json!({ "providers": [data.clone()] }),
+            )))
+            .unwrap()
+            .unwrap(),
+        );
+        assert!(
+            response.subscription_usage().is_err(),
+            "{data} should not decode as subscription usage"
+        );
+    }
 }
 
 #[test]

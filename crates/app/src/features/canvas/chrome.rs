@@ -628,6 +628,7 @@ impl CanvasView {
                             self.agent_shown(),
                             language::text(cx, "canvas.agent.tip"),
                         )
+                        .debug_selector(|| "canvas-agent".into())
                         .role(Role::Switch)
                         .aria_label(language::text(cx, "canvas.agent.title"))
                         .aria_toggled(toggled(self.agent_shown()))
@@ -1198,7 +1199,7 @@ fn tool_button(
         .when(active, |d| d.bg(ui::accent().opacity(0.16)))
         .when(!active, |d| d.hover(|s| s.bg(ui::surface_hover())))
         .child(Icon::new(icon).size(px(16.)).text_color(if active {
-            ui::accent()
+            ui::accent_icon_tinted()
         } else {
             ui::fg().opacity(0.85)
         }))

@@ -18,6 +18,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gentle_core::workspace_commands::{Command as WorkspaceCommand, Reply as WorkspaceReply};
+use pi_rpc::workspace_ipc::{
+    Create, CreateOutcome, INSTANCE_FILE, InstanceRecord, Operation, Rename, RenameOutcome,
+};
 use serde::{Deserialize, Serialize};
 
 /// What a second launch asks the running app to do.
@@ -34,10 +37,10 @@ pub struct OpenRequest {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Record {
-    port: u16,
-    token: String,
-    pid: u32,
+#[serde(untagged)]
+enum WorkspaceRequest {
+    Cli(WorkspaceCommand),
+    Guarded(Operation),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -50,7 +53,7 @@ struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     browser: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    workspace: Option<WorkspaceCommand>,
+    workspace: Option<WorkspaceRequest>,
 }
 
 /// What reaches the running app from a later launch or a command.
@@ -59,6 +62,14 @@ pub enum Incoming {
     Workspace {
         command: WorkspaceCommand,
         reply: std::sync::mpsc::Sender<WorkspaceReply>,
+    },
+    GuardedRename {
+        request: Rename,
+        reply: std::sync::mpsc::Sender<RenameOutcome>,
+    },
+    GuardedCreate {
+        request: Create,
+        reply: std::sync::mpsc::Sender<CreateOutcome>,
     },
     /// A `gentle-browser` operation and where its answer goes.
     Browser {
@@ -81,7 +92,7 @@ pub const AGENT_ENV: &str = "GENTLE_SHELL_GPUI_INSTANCE";
 /// This app's record: what its own launch claims, and what its agents get
 /// in [`AGENT_ENV`].
 pub fn record_path() -> Option<PathBuf> {
-    crate::shared::data_dir::app().map(|dir| dir.join("instance.json"))
+    crate::shared::data_dir::app().map(|dir| dir.join(INSTANCE_FILE))
 }
 
 /// The record of the app a command talks to: the data folder the user chose
@@ -131,7 +142,7 @@ pub fn send(request: &OpenRequest) -> bool {
 /// The running app's address and token, or why they can't be read: a
 /// missing record is told apart from one nothing answers at, since it
 /// usually means the command looks in another data folder than the app.
-fn read_record(path: &Path) -> Result<Record, String> {
+fn read_record(path: &Path) -> Result<InstanceRecord, String> {
     let unreadable = |error: &dyn std::fmt::Display| {
         format!(
             "can't read the Gentle Shell app's record {}: {error}",
@@ -150,7 +161,7 @@ fn read_record(path: &Path) -> Result<Record, String> {
 }
 
 /// The running app's address and token, if one is recorded.
-fn record(path: &Path) -> Option<Record> {
+fn record(path: &Path) -> Option<InstanceRecord> {
     read_record(path).ok()
 }
 
@@ -253,7 +264,7 @@ fn workspace_at(path: &Path, command: &WorkspaceCommand) -> Result<Option<Worksp
         token: record.token,
         request: OpenRequest::default(),
         browser: None,
-        workspace: Some(command.clone()),
+        workspace: Some(WorkspaceRequest::Cli(command.clone())),
     };
     let mut line = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
     line.push(b'\n');
@@ -293,7 +304,7 @@ fn listen(path: &Path) -> std::io::Result<async_channel::Receiver<Incoming>> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let body = serde_json::to_string(&Record {
+    let body = serde_json::to_string(&InstanceRecord {
         port,
         token: token.clone(),
         pid: std::process::id(),
@@ -324,11 +335,33 @@ fn listen(path: &Path) -> std::io::Result<async_channel::Receiver<Incoming>> {
                 if message.token != token {
                     continue;
                 }
-                if let Some(command) = message.workspace {
+                if let Some(request) = message.workspace {
                     let tx = tx.clone();
                     let _ = std::thread::Builder::new()
                         .name("workspace-op".into())
-                        .spawn(move || answer_workspace(stream, command, &tx));
+                        .spawn(move || match request {
+                            WorkspaceRequest::Cli(command) => {
+                                answer_workspace(stream, command, &tx);
+                            }
+                            WorkspaceRequest::Guarded(Operation::RenameGuarded(request)) => {
+                                answer_guarded(
+                                    stream,
+                                    &tx,
+                                    |reply| Incoming::GuardedRename { request, reply },
+                                    RenameOutcome::Unavailable,
+                                    RenameOutcome::Unknown,
+                                );
+                            }
+                            WorkspaceRequest::Guarded(Operation::CreateGuarded(request)) => {
+                                answer_guarded(
+                                    stream,
+                                    &tx,
+                                    |reply| Incoming::GuardedCreate { request, reply },
+                                    CreateOutcome::Unavailable,
+                                    CreateOutcome::Unknown,
+                                );
+                            }
+                        });
                     continue;
                 }
                 if let Some(op) = message.browser {
@@ -366,6 +399,27 @@ fn answer_workspace(
             .unwrap_or_else(|_| {
                 Err("Request outcome unknown; check the workspace before retrying".into())
             })
+    };
+    if let Ok(mut line) = serde_json::to_vec(&result) {
+        line.push(b'\n');
+        let _ = stream.write_all(&line);
+    }
+}
+
+fn answer_guarded<T: Serialize>(
+    mut stream: TcpStream,
+    tx: &async_channel::Sender<Incoming>,
+    incoming: impl FnOnce(std::sync::mpsc::Sender<T>) -> Incoming,
+    unavailable: T,
+    unknown: T,
+) {
+    let (reply, answer) = std::sync::mpsc::channel();
+    let result = if tx.send_blocking(incoming(reply)).is_err() {
+        unavailable
+    } else {
+        answer
+            .recv_timeout(Duration::from_secs(25))
+            .unwrap_or(unknown)
     };
     if let Ok(mut line) = serde_json::to_vec(&result) {
         line.push(b'\n');
@@ -429,6 +483,107 @@ mod tests {
     }
 
     #[test]
+    fn guarded_workspace_rename_requires_the_instance_token() {
+        use std::io::{Read as _, Write as _};
+
+        use pi_rpc::workspace_ipc::{self, Rename, RenameOutcome};
+        use serde_json::json;
+
+        let scratch = crate::TestDir::new();
+        let path = scratch.0.join(workspace_ipc::INSTANCE_FILE);
+        let rx = listen(&path).unwrap();
+        let port = super::record(&path).unwrap().port;
+        let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        writeln!(
+            socket,
+            "{}",
+            json!({
+                "token":"invalid-fixture-token",
+                "workspace":{
+                    "command":"rename_guarded", "name":"Before",
+                    "root":"/synthetic/private", "newName":"After"
+                }
+            })
+        )
+        .unwrap();
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).unwrap();
+        assert!(reply.is_empty());
+        assert!(rx.is_empty());
+
+        // With the correct token the listener accepts the operation, even
+        // when the closed UI cannot act on it. No launch request is sent.
+        drop(rx);
+        assert_eq!(
+            workspace_ipc::rename(
+                &scratch.0,
+                Rename {
+                    name: "Before".into(),
+                    root: "/synthetic/private".into(),
+                    new_name: "After".into(),
+                },
+            ),
+            RenameOutcome::Unavailable
+        );
+    }
+
+    #[test]
+    fn guarded_workspace_create_requires_the_token_and_waits_for_the_typed_selection() {
+        use std::io::{Read as _, Write as _};
+
+        use pi_rpc::workspace_ipc::{self, Create, CreateOutcome, SelectedWorkspace};
+        use serde_json::json;
+
+        let scratch = crate::TestDir::new();
+        let path = scratch.0.join(workspace_ipc::INSTANCE_FILE);
+        let rx = listen(&path).unwrap();
+        let record = super::record(&path).unwrap();
+        for (token, workspace) in [
+            (
+                "wrong-token",
+                json!({"command":"create_guarded", "name":"New"}),
+            ),
+            (
+                record.token.as_str(),
+                json!({"command":"create_guarded", "name":"New", "root":"/wrong"}),
+            ),
+        ] {
+            let mut socket = std::net::TcpStream::connect(("127.0.0.1", record.port)).unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            writeln!(socket, "{}", json!({"token":token,"workspace":workspace})).unwrap();
+            let mut reply = String::new();
+            socket.read_to_string(&mut reply).unwrap();
+            assert!(reply.is_empty());
+            assert!(rx.is_empty());
+        }
+
+        let root = "/synthetic/requested";
+        let client = std::thread::spawn(move || {
+            workspace_ipc::create(&scratch.0, Create::Folder { root: root.into() })
+        });
+        let selected = || {
+            CreateOutcome::Selected(SelectedWorkspace {
+                name: "Existing alias".into(),
+                root: "/synthetic/actual".into(),
+            })
+        };
+        match rx.recv_blocking().unwrap() {
+            Incoming::GuardedCreate { request, reply } => {
+                assert_eq!(request, Create::Folder { root: root.into() });
+                reply.send(selected()).unwrap();
+            }
+            _ => panic!("expected guarded create, not CLI workspace or open"),
+        }
+        assert_eq!(client.join().unwrap(), selected());
+        assert!(rx.is_empty());
+    }
+
+    #[test]
     fn workspace_request_waits_for_real_reply() {
         use gentle_core::workspace_commands::{Command, Output};
         let path = std::env::temp_dir()
@@ -466,9 +621,7 @@ mod tests {
         assert!(forward(&path, &request), "a live primary accepts");
         match rx.recv_blocking().unwrap() {
             Incoming::Open(received) => assert_eq!(received, request),
-            Incoming::Browser { .. } | Incoming::Workspace { .. } => {
-                panic!("an open request arrives as Open")
-            }
+            _ => panic!("an open request arrives as Open"),
         }
 
         // A record pointing at a dead listener means "become primary".

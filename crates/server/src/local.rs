@@ -42,9 +42,9 @@ pub struct Listener {
     /// What clients must present first (Windows).
     token: Option<String>,
     endpoint: std::path::PathBuf,
-    /// Exclusive OS lock held for the server's lifetime (kept last so it is
-    /// released after `Drop` removes the endpoint file).
-    _lock: std::fs::File,
+    /// Exclusive OS lock held for the server's lifetime: `Drop` releases it
+    /// after removing the endpoint file.
+    lock: std::fs::File,
 }
 
 impl Listener {
@@ -53,24 +53,30 @@ impl Listener {
     /// answers there.
     #[cfg(test)]
     pub fn bind(paths: &Paths) -> Result<Self> {
-        Self::bind_inner(paths, true, || {})
+        Self::bind_inner(paths, true, || {}, || {})
     }
 
     /// Like [`Self::bind`], when the caller already verified
     /// [`ensure_available`] while holding the state-directory lock.
     pub(crate) fn bind_checked(paths: &Paths) -> Result<Self> {
-        Self::bind_inner(paths, false, || {})
+        Self::bind_inner(paths, false, || {}, || {})
     }
 
     #[cfg(test)]
     pub(crate) fn bind_with_hook(paths: &Paths, before_publish: impl FnOnce()) -> Result<Self> {
-        Self::bind_inner(paths, true, before_publish)
+        Self::bind_inner(paths, true, before_publish, || {})
+    }
+
+    #[cfg(test)]
+    fn bind_with_lock_retry_hook(paths: &Paths, on_would_block: impl FnMut()) -> Result<Self> {
+        Self::bind_inner(paths, true, || {}, on_would_block)
     }
 
     fn bind_inner(
         paths: &Paths,
         check_available: bool,
         before_publish: impl FnOnce(),
+        on_endpoint_lock_would_block: impl FnMut(),
     ) -> Result<Self> {
         if check_available {
             ensure_available(paths)?;
@@ -98,9 +104,15 @@ impl Listener {
                 .publish(&paths.endpoint)?;
             (inner, Some(token))
         };
-        let lock = match open_lock_file(&paths.lock())
-            .and_then(|file| acquire_exclusive_lock(&file, &paths.lock(), paths).map(|()| file))
-        {
+        let lock = match open_lock_file(&paths.lock()).and_then(|file| {
+            acquire_exclusive_lock_with_hook(
+                &file,
+                &paths.lock(),
+                paths,
+                on_endpoint_lock_would_block,
+            )
+            .map(|()| file)
+        }) {
             Ok(lock) => lock,
             Err(error) => {
                 let _ = std::fs::remove_file(&paths.endpoint);
@@ -111,7 +123,7 @@ impl Listener {
             inner,
             token,
             endpoint: paths.endpoint.clone(),
-            _lock: lock,
+            lock,
         })
     }
 
@@ -137,6 +149,8 @@ impl Listener {
 impl Drop for Listener {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.endpoint);
+        // Closing the file isn't enough: a process being spawned has a copy.
+        let _ = self.lock.unlock();
     }
 }
 
@@ -199,11 +213,21 @@ pub fn acquire_state_lock(paths: &Paths) -> Result<std::fs::File> {
 /// Acquire an exclusive lock on `file`, retrying briefly so a transient shared
 /// probe in [`lock_held`] or [`bind_in_progress`] never aborts a real startup.
 fn acquire_exclusive_lock(file: &std::fs::File, lock_path: &Path, paths: &Paths) -> Result<()> {
+    acquire_exclusive_lock_with_hook(file, lock_path, paths, || {})
+}
+
+fn acquire_exclusive_lock_with_hook(
+    file: &std::fs::File,
+    lock_path: &Path,
+    paths: &Paths,
+    mut on_would_block: impl FnMut(),
+) -> Result<()> {
     let until = std::time::Instant::now() + LOCK_RETRY_DEADLINE;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(()),
             Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                on_would_block();
                 std::thread::sleep(Duration::from_millis(1));
             }
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -438,24 +462,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A process being spawned has a copy of every open file until it runs its
+    /// program: a listener dropped right then still frees its lock.
+    #[test]
+    fn a_dropped_listener_frees_its_lock_whoever_has_a_copy_of_the_file() {
+        let dir = std::env::temp_dir().join(format!("gss-lock-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::in_dir(&dir);
+
+        let listener = Listener::bind(&paths).unwrap();
+        let copy = listener.lock.try_clone().unwrap();
+        drop(listener);
+        assert!(!lock_held(&paths));
+        drop(copy);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn bind_succeeds_during_concurrent_lock_held_polling() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
 
         let dir = std::env::temp_dir().join(format!("gss-lock-poll-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let paths = Paths::in_dir(&dir);
-        // Pre-create server.lock as left behind by a previous run.
+        // Pre-create the endpoint lock file as left behind by a previous run.
         std::fs::File::create(paths.lock()).unwrap();
 
+        // 1. Deterministically exercise exclusive-lock retry: release the
+        //    shared lock only after `acquire_exclusive_lock_with_hook` observes
+        //    `WouldBlock`, and verify retry actually happened.
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let holder_lock = paths.lock();
+        let holder = std::thread::spawn(move || {
+            let file = open_lock_file(&holder_lock).unwrap();
+            file.try_lock_shared().unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            drop(file);
+        });
+        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let saw_would_block = AtomicBool::new(false);
+        let listener = Listener::bind_with_lock_retry_hook(&paths, || {
+            if !saw_would_block.swap(true, Ordering::SeqCst) {
+                release_tx.send(()).unwrap();
+            }
+        })
+        .expect("bind must retry until the transient shared lock is released");
+        holder.join().unwrap();
+        assert!(
+            saw_would_block.load(Ordering::SeqCst),
+            "endpoint-lock acquisition must observe WouldBlock before succeeding"
+        );
+        assert!(lock_held(&paths));
+        drop(listener);
+
+        // 2. Repeated binds under concurrent `lock_held` polling (50x faster
+        //    than the 50 ms loops in `service.rs` / `bridge.rs`, without
+        //    starving macOS `flock(LOCK_EX)` in a zero-sleep tight loop).
         let stop = Arc::new(AtomicBool::new(false));
         let stop_poller = stop.clone();
         let poll_paths = paths.clone();
         let poller = std::thread::spawn(move || {
             while !stop_poller.load(Ordering::Relaxed) {
                 let _ = lock_held(&poll_paths);
+                std::thread::sleep(Duration::from_millis(1));
             }
         });
 

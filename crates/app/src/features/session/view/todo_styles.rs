@@ -73,7 +73,7 @@ impl Render for TodoCornerDrag {
             .child(
                 Icon::new(IconName::ListTodo)
                     .xsmall()
-                    .text_color(ui::petal()),
+                    .text_color(ui::accent_icon()),
             )
             .child(self.0.clone())
     }
@@ -105,11 +105,13 @@ fn heading(progress: Progress, cx: &App) -> Div {
     h_flex()
         .gap_1p5()
         .items_center()
-        .child(
-            Icon::new(IconName::ListTodo)
-                .xsmall()
-                .text_color(tone(progress)),
-        )
+        .child(Icon::new(IconName::ListTodo).xsmall().text_color(
+            if progress.finished() || progress.blocked > 0 {
+                tone(progress)
+            } else {
+                ui::accent_icon()
+            },
+        ))
         .child(
             div()
                 .text_size(rems(11.5 / 16.))
@@ -492,7 +494,7 @@ impl SessionView {
         if self.todo.drawing() {
             self.repaint_for(super::super::state::TODO_FRESH, cx);
         }
-        if changes.is_empty() || !todo_style::toasts(cx) {
+        if changes.is_empty() || !todo_style::toasts(cx) || self.told_by_command_center(cx) {
             return;
         }
         let progress = Progress::of(&self.todo.tasks);
@@ -882,7 +884,7 @@ impl SessionView {
                     // job's output unfolded.
                     let id = row.id().to_string();
                     let marker = if row.is_running() {
-                        ui::spinner(gpui_kit::component::Size::XSmall, ui::accent())
+                        ui::spinner(gpui_kit::component::Size::XSmall, ui::accent_icon())
                             .into_any_element()
                     } else if row.failed() {
                         Icon::new(IconName::X)
@@ -961,9 +963,15 @@ impl SessionView {
                 .with_animation(
                     "todo-panel-in",
                     Animation::new(Duration::from_millis(280)),
-                    |panel, t| {
+                    move |panel, t| {
                         let s = ui::spring(t);
-                        panel.opacity(s.min(1.)).ml(px(24. * (1. - s)))
+                        // The column only fades in: a margin would change
+                        // the room it takes beside the conversation, which
+                        // `todo_pane_width` counts as `PANEL_W`, and flip
+                        // the panel and the island every frame (#681).
+                        panel
+                            .opacity(s.min(1.))
+                            .when(floats, |panel| panel.ml(px(24. * (1. - s))))
                     },
                 )
                 .into_any_element(),

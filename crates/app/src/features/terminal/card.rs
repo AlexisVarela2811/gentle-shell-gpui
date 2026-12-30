@@ -63,7 +63,7 @@ impl<'a> PastedPaths<'a> {
 
 /// What `path_spans` reads of the rows and of the pasted paths: the same
 /// key means the same spans.
-fn spans_key(rows: &[Row<Square>], paths: &[PastedImage]) -> u64 {
+pub(super) fn spans_key(rows: &[Row<Square>], paths: &[PastedImage]) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher as _};
     let mut hash = DefaultHasher::new();
     for cells in rows {
@@ -71,6 +71,10 @@ fn spans_key(rows: &[Row<Square>], paths: &[PastedImage]) -> u64 {
             square.c().hash(&mut hash);
             std::mem::discriminant(&square.wide()).hash(&mut hash);
             square.wrapline().hash(&mut hash);
+            // PR #1310, round 5: a changed OSC 8 hyperlink on the same text
+            // reads as other rows, so its links are looked for again.
+            square.has_hyperlink().hash(&mut hash);
+            square.extras_id_checked().hash(&mut hash);
         }
     }
     for path in paths {
@@ -91,17 +95,43 @@ pub(super) struct PathPaint {
     pub(super) style: RunStyle,
 }
 
-/// Where the visible rows show each pasted image's path: every place it
-/// occurs, across the soft wrap of a line too.
-pub(super) fn path_spans(rows: &[Row<Square>], pasted: &[PastedImage]) -> Vec<PathSpan> {
-    let mut spans = Vec::new();
+/// One logical line of the visible rows: the row and every row it
+/// soft-wraps into, as its characters and the cell of each
+/// (`row`, `column`, `cells`).
+pub(super) struct LogicalLine {
+    pub(super) text: Vec<char>,
+    pub(super) cells: Vec<(usize, usize, usize)>,
+    /// PR #1310, round 5: the hyperlink (an OSC 8 link's `extras` id) each
+    /// character's cell carries, or `None`.
+    pub(super) hyperlinks: Vec<Option<u16>>,
+}
+
+/// S5: a joined line is read for links up to this many rows and this many
+/// characters, as in Orca; over either, it has no links at all.
+const MAX_LINK_ROWS: usize = 200;
+const MAX_LINK_CHARS: usize = 20_000;
+
+/// The visible rows, as logical lines.
+pub(super) fn logical_lines(rows: &[Row<Square>]) -> Vec<LogicalLine> {
+    joined(rows, None)
+}
+
+/// The visible rows as logical lines, for the links: a line that joins
+/// more rows or characters than the caps is left out. The pasted paths
+/// read every row (`logical_lines`).
+pub(super) fn link_lines(rows: &[Row<Square>]) -> Vec<LogicalLine> {
+    joined(rows, Some((MAX_LINK_ROWS, MAX_LINK_CHARS)))
+}
+
+fn joined(rows: &[Row<Square>], cap: Option<(usize, usize)>) -> Vec<LogicalLine> {
+    let mut lines = Vec::new();
     let mut first = 0;
     while first < rows.len() {
-        // One logical line: this row and every row it soft-wraps into, as
-        // its characters and the cell of each.
         let mut text = Vec::new();
         let mut cells = Vec::new();
+        let mut hyperlinks = Vec::new();
         let mut last = first;
+        let mut over = false;
         loop {
             for (col, square) in rows[last].inner.iter().enumerate() {
                 if matches!(square.wide(), Wide::Spacer | Wide::LeadingSpacer) {
@@ -116,16 +146,66 @@ pub(super) fn path_spans(rows: &[Row<Square>], pasted: &[PastedImage]) -> Vec<Pa
                 };
                 text.push(if c.is_control() { ' ' } else { c });
                 cells.push((last, col, width));
+                hyperlinks.push(square.has_hyperlink().then(|| square.extras_id()).flatten());
             }
-            let wrapped = rows[last]
+            let mut wrapped = rows[last]
                 .inner
                 .last()
                 .is_some_and(|square| square.wrapline());
             last += 1;
+            if let Some((max_rows, max_chars)) = cap {
+                over = last - first > max_rows || text.len() > max_chars;
+                if over {
+                    // The line has no links at all: its other rows are no
+                    // new line.
+                    while wrapped && last < rows.len() {
+                        wrapped = rows[last]
+                            .inner
+                            .last()
+                            .is_some_and(|square| square.wrapline());
+                        last += 1;
+                    }
+                    break;
+                }
+            }
             if !wrapped || last == rows.len() {
                 break;
             }
         }
+        if !over {
+            lines.push(LogicalLine {
+                text,
+                cells,
+                hyperlinks,
+            });
+        }
+        first = last;
+    }
+    lines
+}
+
+/// `cells`, as a run per row: `(row, first column, cells)`.
+pub(super) fn runs(cells: &[(usize, usize, usize)]) -> Vec<(usize, usize, usize)> {
+    let mut parts: Vec<(usize, usize, usize)> = Vec::new();
+    let mut end = None;
+    for &(row, col, width) in cells {
+        if end != Some((row, col)) {
+            parts.push((row, col, 0));
+        }
+        if let Some((_, _, count)) = parts.last_mut() {
+            *count += width;
+        }
+        end = Some((row, col + width));
+    }
+    parts
+}
+
+/// Where the visible rows show each pasted image's path: every place it
+/// occurs, across the soft wrap of a line too.
+pub(super) fn path_spans(rows: &[Row<Square>], pasted: &[PastedImage]) -> Vec<PathSpan> {
+    let mut spans = Vec::new();
+    for line in logical_lines(rows) {
+        let (text, cells) = (line.text, line.cells);
         for (image, pasted) in pasted.iter().enumerate() {
             let needle: Vec<char> = pasted.path.chars().collect();
             if needle.is_empty() || text.len() < needle.len() {
@@ -135,21 +215,10 @@ pub(super) fn path_spans(rows: &[Row<Square>], pasted: &[PastedImage]) -> Vec<Pa
                 if text[start..start + needle.len()] != needle[..] {
                     continue;
                 }
-                let mut parts: Vec<(usize, usize, usize)> = Vec::new();
-                let mut end = None;
-                for (row, col, width) in cells[start..start + needle.len()].iter().copied() {
-                    if end != Some((row, col)) {
-                        parts.push((row, col, 0));
-                    }
-                    if let Some((_, _, count)) = parts.last_mut() {
-                        *count += width;
-                    }
-                    end = Some((row, col + width));
-                }
+                let parts = runs(&cells[start..start + needle.len()]);
                 spans.push(PathSpan { image, parts });
             }
         }
-        first = last;
     }
     spans
 }
@@ -261,6 +330,34 @@ pub(super) fn paint_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// S5: a joined line is read for links up to 200 rows and 20,000
+    /// characters, as in Orca: over either cap it has no links at all,
+    /// while the pasted paths (the hover card) still read every row.
+    #[test]
+    fn a_joined_line_is_linked_up_to_200_rows_and_20000_characters() {
+        let wrapped = |count: usize, width: usize| -> Vec<Row<Square>> {
+            (0..count)
+                .map(|at| {
+                    let mut row = Row::<Square>::new(width);
+                    if at + 1 < count {
+                        row.last_mut().unwrap().set_wrapline(true);
+                    }
+                    row
+                })
+                .collect()
+        };
+        assert_eq!(logical_lines(&wrapped(201, 4)).len(), 1);
+        assert!(link_lines(&wrapped(200, 4)).len() == 1);
+        assert!(link_lines(&wrapped(200, 100)).len() == 1);
+        assert!(link_lines(&wrapped(201, 4)).is_empty());
+        assert!(link_lines(&wrapped(200, 101)).is_empty());
+        // The row after the capped line is a line of its own, not its rest.
+        let mut rows = wrapped(201, 4);
+        rows.push(Row::<Square>::new(4));
+        assert_eq!(link_lines(&rows).len(), 1);
+        assert_eq!(link_lines(&rows)[0].cells[0].0, 201);
+    }
 
     /// The pointer picks the path whose cells hold it, and gets the rectangle
     /// it is on for the card.

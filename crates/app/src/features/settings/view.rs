@@ -13,11 +13,16 @@ use gpui_kit::*;
 use super::{SettingsEvent, SettingsView, navigation};
 use crate::shared::{language, ui};
 
+/// Keep settings usable when there is not enough horizontal space for both a
+/// category rail and the existing settings controls: the rail (and its search)
+/// gives way to the inline category picker.
+pub(super) fn compact(window: &Window) -> bool {
+    window.viewport_size().width < rems(820. / 16.).to_pixels(window.rem_size())
+}
+
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Keep settings usable when there is not enough horizontal space
-        // for both a category rail and the existing settings controls.
-        let compact = window.viewport_size().width < rems(820. / 16.).to_pixels(window.rem_size());
+        let compact = compact(window);
         let page = self.page;
         let body = self.render_page(page, self.snapshot.as_ref(), cx);
         let (backdrop, panel) = ui::workspace_screen(Some(960.));

@@ -60,10 +60,20 @@ mod macos {
             // The layer first: the view then hosts it instead of making its own.
             view.setLayer(Some(&layer));
             view.setWantsLayer(true);
+            // GPUI keeps the web pages it draws over in containers right under
+            // its view: a backdrop goes under them too.
+            let views = content.subviews();
+            let rearmost_page = views
+                .iter()
+                .find(|view| view.class().name() == c"GPUINativeViewContainer");
+            let front = match over {
+                Some(over) => &over.view,
+                None => rearmost_page.as_deref().unwrap_or(gpui),
+            };
             content.addSubview_positioned_relativeTo(
                 &view,
                 NSWindowOrderingMode::Below,
-                Some(over.map_or(gpui, |over| &over.view)),
+                Some(front),
             );
             Some(Self {
                 view,

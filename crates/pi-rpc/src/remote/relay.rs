@@ -10,6 +10,14 @@
 //! - With `"idleTimeout": true` ([`supports_idle_timeout`]), the machine's
 //!   owner may read `{"type":"idle_timeout","id":"…"}` or add `"seconds"`
 //!   to set it. Both answer `idle_timeout` with `id` and `seconds`.
+//! - With `"closeAsleep": true` ([`supports_close_asleep`]), the owner may
+//!   read or set, with `close_asleep` and the same fields, how long a session
+//!   stays asleep before the server closes it (`0`: never).
+//! - To a server whose `hello` says `"holdsAsleep": true`
+//!   ([`supports_hold`]), `{"type":"hold","session":"…"}`: a tab of this
+//!   client is on that session, left asleep instead of attached, so the server
+//!   doesn't close it for sleeping too long. It lasts until the client
+//!   attaches, sends `detach`, or its connection ends.
 //! - To a headless server whose `hello` says `"botDefinitions": true`
 //!   ([`supports_bot_definitions`]), the machine's owner may send
 //!   `{"type":"bot_create","id":"…","bot":{"name":"…","instructions":"…","cwd":"…"}}`
@@ -66,8 +74,11 @@
 //!   widget record that answers it reaches only this attachment, with its
 //!   `requestId` back as sent. Another client's answers never reach it.
 //! - `{"type":"answer","session":"…","id":"…","confirmed":true}` (or
-//!   `"value":"…"`, or `"cancelled":true`): answers the attached session's
-//!   question `id`. The first answer wins, from any client.
+//!   `"value":"…"`, or `"cancelled":true`): answers the session's question
+//!   `id`, answered `resolved` once its agent was given it. The first answer
+//!   wins, from any client. A server whose `hello` says
+//!   `"answerListed": true` ([`super::plain::answers_listed`]) takes it from
+//!   one that isn't attached too; any other refuses it.
 //! - `{"type":"open","id":"…","cwd":"…"}`: start a session in the host's
 //!   folder `cwd`; the host answers `opened` with the device's `id`. The
 //!   host (`gentle-shell-server`) starts an agent there. A client on its
@@ -80,7 +91,14 @@
 //! - `{"type":"restart","session":"…","cwd":"…"}` (with `launch` and
 //!   `resume` as in `open`), to a server: stop the session's agent and start
 //!   it again, in `cwd`, under the same id. Attached clients get `detached`
-//!   and attach again for the new agent's snapshot.
+//!   and attach again for the new agent's snapshot. A client that is not on
+//!   the server's machine may send `resume` here only without `launch`, and
+//!   it is then refused as with `ifIdle`. To a server whose `hello` says
+//!   `"restartIfIdle": true` ([`supports_restart_if_idle`]), with
+//!   `"ifIdle":true` it is answered `error`, nothing stopped or detached,
+//!   while the session works or waits for an answer (as `hibernate` is), or
+//!   when `cwd` and `resume` aren't the folder and conversation it has now. A
+//!   server that doesn't say so ignores `ifIdle` and restarts it at once.
 //! - `{"type":"close","session":"…"}`: stop the session's agent; every
 //!   device attached to it gets `detached`. To a server whose `hello` says
 //!   `"closeUndo": true` ([`super::plain::closes_with_undo`]), with
@@ -90,6 +108,9 @@
 //! - `{"type":"browse","id":"…","path":"…"}`: list the host's folder `path`
 //!   (`~` or empty is the account's home); the host answers `folder` with
 //!   the device's `id`, so a device can pick where to `open`.
+//! - To a server whose `hello` says `"theme": true` ([`supports_theme`]):
+//!   `{"type":"theme","id":"…"}` asks for the theme its machine's desktop
+//!   app wears, answered by the host's `theme`.
 //! - To a server whose `hello` says `"exec": true`
 //!   ([`super::plain::runs_exec`]), from the machine's owner only (its own
 //!   programs, SSH, a paired device, its owner over the tailnet):
@@ -168,7 +189,9 @@
 //!   `{"type":"web"}` asks how phone access stands (the host's HTTP
 //!   endpoint for the phone, on loopback, behind `tailscale serve`) and
 //!   `{"type":"web","enabled":true,"port":47472}` switches it, the port
-//!   optional, kept across restarts; answered `hosting`, whose `web` is
+//!   optional, kept across restarts; `"proxy":{…}` with them, or alone,
+//!   puts it behind the owner's own reverse proxy instead
+//!   ([`super::proxy::WebProxy`]); answered `hosting`, whose `web` is
 //!   [`WebStatus`].
 //! - To a server, from its own machine's clients or its owner over the
 //!   tailnet only, the notification channels it sends through besides Web
@@ -197,13 +220,36 @@
 //!   changes. A server's entries also carry `cwd`, `state` ([`Activity`]),
 //!   `since` (Unix milliseconds the state began), for `error`, `error`,
 //!   `restored` while a session it brought back after a restart hasn't run,
-//!   and `closed` while one closed with `undo` waits to stop.
+//!   `closed` while one closed with `undo` waits to stop, and `activationId`,
+//!   what linked machines call it, once its agent said so.
+//!   For the Command center it adds, all of it bounded and optional:
+//!   `question` ([`Question`]: `id`, `method`, `title`, `message`, `options`,
+//!   when it was `asked`, and `cut` when it is longer than this says), the one
+//!   it waits on. For the phone's, and read by `gentle-shell-server`
+//!   (`hub/center.rs`), not here: `todo` (`done`, `doing`, `blocked` and `total` counts, the task under
+//!   way as `now`, and `rev`, which changes each time it is written), while it
+//!   works or waits; `failed`, why its last turn failed, while it is idle;
+//!   `subagents` (up to three `shown`, each with `id`, `name`, `agent`,
+//!   `state` and `task`, how many `more` there are, and `rev`), while its
+//!   agent is awake; and `messages`, what it, its subagents, the user and
+//!   other sessions told each other since the last list (`from` and `to`,
+//!   each `{}` for the session itself, `{"you":true}`,
+//!   `{"subagent":"…","name":"…"}` or `{"session":"<Pi id>","name":"…"}`;
+//!   `said`: `task`, `message`, `reply`, `question`, `result` or `failure`;
+//!   `text`; and `id` when both ends know it). Each message goes in one list,
+//!   to the clients there then, and never in the answer to `list`.
 //! - `{"type":"opened","id":"…","session":"…"}`: the session `open` `id`
 //!   started, listed before this.
 //! - `{"type":"folder","id":"…","path":"…","entries":[{"name":"…","dir":true,"repo":false}]}`:
 //!   what `browse` `id` found: the folder's absolute path (with `/`
 //!   between its parts, on any system) and its entries, at most
 //!   [`FOLDER_LIMIT`].
+//! - `{"type":"theme","id":"…","theme":{"name":"Nord","light":false,"vars":{"bg":"#2e3440",…}}}`:
+//!   the theme `theme` `id` asked for, a name and its colors as
+//!   `#rrggbb` ([`THEME_ROLES`]), and `"scene":{"name":"rosefall",
+//!   "sky":["#281622",…],"speed":1,"veil":0.34}` when it has one of the
+//!   scenes the app ships (its name, never code); `"theme":null` when that
+//!   machine has no desktop app.
 //! - `{"type":"snapshot","session":"…","messages":[…],"state":{…},"questions":[…]}`:
 //!   the backend's `get_messages` and `get_state` data and the open
 //!   questions (`extension_ui_request` records). With `historyPaging:true` on
@@ -211,13 +257,34 @@
 //!   (generation, start, total, before/after cursors). Use host-only
 //!   `get_history_page` with a cursor, or `get_history_chunk` with a
 //!   placeholder's historyRef as ref and byte offset (initially 0).
-//!   A fresh history invalidates both. Without negotiation, if history would
+//!   A fresh history invalidates both. The pages go back to the first
+//!   message in the conversation's file, past its compactions, so a
+//!   compacted history is paged however short. Without negotiation, if history would
 //!   exceed the line limit, the server sends a suffix of whole messages
 //!   and the count `omittedMessages` alongside `messages`. The same applies
-//!   inside `record.data` for a successful `get_messages` response. Other
+//!   inside `record.data` for a successful `get_messages` response. When
+//!   the conversation's file holds messages before those a snapshot without
+//!   negotiation carries (a compaction summarized them, or the line limit
+//!   left them out), `historyBefore` says where: an opaque cursor for the
+//!   host-only `{"type":"get_earlier_history","before":"…"}`, answered
+//!   `{"messages":[…],"historyBefore":"…"}` with the page before it, oldest
+//!   first (at most 50 messages and 1 MiB; one larger than that alone, its
+//!   texts cut and ending in "…"; large images by `ref`, as in a snapshot),
+//!   and the next cursor, or `null` at the first message. It reads the
+//!   file's current branch, so a later compaction doesn't expire a cursor;
+//!   one from another conversation or branch fails. A server also answers
+//!   `{"type":"save_file","name":"report.pdf","data":"<base64>"}` itself,
+//!   without its agent: it keeps the file (at most 15 MiB, under a name safe
+//!   on every system) until it forgets the session, and says where,
+//!   `{"path":"…"}`, absolute as its system spells it, for a prompt to name.
+//!   A server from before it passes it to the agent, which refuses it as an
+//!   unknown command. Other
 //!   oversized session records yield a session error with the request id
 //!   when applicable.
 //! - `{"type":"event","session":"…","record":{…}}`
+//! - `{"type":"agent_replaced","session":"…"}`: a hibernated session woke for
+//!   an attached device and its new agent gave no snapshot. What follows is
+//!   that agent's, from its start: it numbers its Desktop events from 1 again.
 //! - `{"type":"response","session":"…","id":"…","record":{…}}`: the
 //!   backend's response record, its `id` the device's.
 //! - `{"type":"resolved","session":"…","id":"…"}`: a question was answered,
@@ -225,7 +292,8 @@
 //! - `{"type":"detached","session":"…","reason":"…"}`: on `detach`, when the
 //!   session closes or its backend stops, when a hibernated session wakes for
 //!   a client whose forwarder could not be started (it is let go of instead of
-//!   staying attached to nothing), and when the host stops. When the backend
+//!   staying attached to nothing), and when the host stops. After a `restart`
+//!   whose new agent could not start, `error` says why. When the backend
 //!   stopped, it may also carry `exitCode` (number, left out when unknown) and
 //!   `stderr` (the last lines it wrote to stderr, left out when empty and sent
 //!   only to clients that may run programs here).
@@ -277,6 +345,9 @@ use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
 pub mod listing;
+mod question;
+
+pub use question::Question;
 
 /// The longest session or request id a device may send.
 const ID_LIMIT: usize = 256;
@@ -455,9 +526,22 @@ impl Launch {
 #[derive(Debug, Clone)]
 pub enum DeviceMessage {
     List,
+    /// Linking its agents with another machine's ([`super::intercom`]).
+    Intercom {
+        id: String,
+        ask: super::intercom::Ask,
+    },
     IdleTimeout {
         id: String,
         seconds: Option<u64>,
+    },
+    CloseAsleep {
+        id: String,
+        seconds: Option<u64>,
+    },
+    /// A tab of the client is on this sleeping session, not attached.
+    Hold {
+        session: String,
     },
     BotCreate {
         id: String,
@@ -549,11 +633,18 @@ pub enum DeviceMessage {
         cwd: String,
         launch: Option<Launch>,
         resume: Option<String>,
+        /// Only while it neither works nor waits, and with the folder and
+        /// conversation it has.
+        if_idle: bool,
     },
     /// `path` may be empty: the home.
     Browse {
         id: String,
         path: String,
+    },
+    /// The theme the machine's desktop app wears.
+    Theme {
+        id: String,
     },
     /// `undo`: seconds the agent keeps running, hidden, before it stops.
     Close {
@@ -617,10 +708,11 @@ pub enum DeviceMessage {
     Tailnet {
         enabled: Option<bool>,
     },
-    /// Phone access: both `None` asks how it stands.
+    /// Phone access: all `None` asks how it stands.
     Web {
         enabled: Option<bool>,
         port: Option<u16>,
+        proxy: Option<super::proxy::WebProxy>,
     },
     /// Each machine an object with `name`, `host`, `port` and `fingerprint`.
     MakeHost {
@@ -1740,18 +1832,26 @@ pub struct TailnetStatus {
 /// Phone access, as `hosting`'s `web` says it: switched on or off, on
 /// which loopback port, and why it doesn't serve although it is on (this
 /// machine isn't the host, the port is taken); while it serves, the secret
-/// path `prefix` `tailscale serve` forwards to (told only to local clients).
+/// path `prefix` `tailscale serve` forwards to (told only to local clients);
+/// and how it sits behind the owner's own proxy (`proxy`, default without).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebStatus {
     pub on: bool,
     pub port: u16,
     pub error: Option<String>,
     pub prefix: String,
+    pub proxy: super::proxy::WebProxy,
 }
 
 impl WebStatus {
     pub fn to_json(&self) -> Value {
-        json!({"on": self.on, "port": self.port, "error": self.error, "prefix": self.prefix})
+        json!({
+            "on": self.on,
+            "port": self.port,
+            "error": self.error,
+            "prefix": self.prefix,
+            "proxy": self.proxy.to_json(),
+        })
     }
 
     /// A `hosting` message's `web`; `None` from a server without it.
@@ -1764,6 +1864,7 @@ impl WebStatus {
                 .and_then(|port| u16::try_from(port).ok())?,
             error: web["error"].as_str().map(str::to_string),
             prefix: web["prefix"].as_str().unwrap_or_default().to_string(),
+            proxy: super::proxy::WebProxy::from_json(&web["proxy"]).unwrap_or_default(),
         })
     }
 }
@@ -1891,6 +1992,18 @@ pub struct MachineList {
     pub machines: Vec<Value>,
 }
 
+/// The optional `seconds` of a setting: absent, the message only reads it.
+fn seconds(message: &Value) -> Result<Option<u64>, String> {
+    message
+        .get("seconds")
+        .map(|seconds| {
+            seconds
+                .as_u64()
+                .ok_or_else(|| "seconds must be a non-negative integer".to_string())
+        })
+        .transpose()
+}
+
 impl DeviceMessage {
     /// Validate a message from a client: every field it needs, with its
     /// type; why not, otherwise.
@@ -1898,16 +2011,20 @@ impl DeviceMessage {
         let kind = message["type"].as_str().ok_or("a message needs a type")?;
         Ok(match kind {
             "list" => Self::List,
+            "intercom" => Self::Intercom {
+                id: id(message, "id")?,
+                ask: super::intercom::Ask::parse(message)?,
+            },
             "idle_timeout" => Self::IdleTimeout {
                 id: id(message, "id")?,
-                seconds: message
-                    .get("seconds")
-                    .map(|seconds| {
-                        seconds
-                            .as_u64()
-                            .ok_or("seconds must be a non-negative integer")
-                    })
-                    .transpose()?,
+                seconds: seconds(message)?,
+            },
+            "close_asleep" => Self::CloseAsleep {
+                id: id(message, "id")?,
+                seconds: seconds(message)?,
+            },
+            "hold" => Self::Hold {
+                session: id(message, "session")?,
             },
             "bot_create" => {
                 let id = id(message, "id")?;
@@ -2101,6 +2218,7 @@ impl DeviceMessage {
                 cwd: cwd(message)?,
                 launch: launch(message)?,
                 resume: resume(message)?,
+                if_idle: message["ifIdle"] == true,
             },
             "browse" => Self::Browse {
                 id: id(message, "id")?,
@@ -2111,6 +2229,9 @@ impl DeviceMessage {
                         return Err(format!("path must be text of up to {PATH_LIMIT} bytes"));
                     }
                 },
+            },
+            "theme" => Self::Theme {
+                id: id(message, "id")?,
             },
             "close" => Self::Close {
                 session: id(message, "session")?,
@@ -2199,6 +2320,10 @@ impl DeviceMessage {
                             .filter(|port| *port > 0)
                             .ok_or("port must be a number from 1 to 65535")?,
                     ),
+                },
+                proxy: match message.get("proxy").filter(|proxy| !proxy.is_null()) {
+                    None => None,
+                    Some(proxy) => Some(super::proxy::WebProxy::from_json(proxy)?),
                 },
             },
             "make_host" => Self::MakeHost {
@@ -2646,6 +2771,9 @@ pub struct SessionInfo {
     /// Its conversation file on the server's machine: what a tab on that
     /// machine shows at once while the agent wakes.
     pub session_file: Option<String>,
+    /// What it waits on, which a client answers without attaching when the
+    /// server takes that ([`super::plain::answers_listed`]).
+    pub question: Option<Question>,
 }
 
 impl SessionInfo {
@@ -2662,6 +2790,7 @@ impl SessionInfo {
             closed: false,
             hibernated: false,
             session_file: None,
+            question: None,
         }
     }
 
@@ -2690,6 +2819,9 @@ impl SessionInfo {
         }
         if let Some(file) = &self.session_file {
             entry["sessionFile"] = json!(file);
+        }
+        if let Some(question) = &self.question {
+            entry["question"] = question.to_json();
         }
         entry
     }
@@ -2721,6 +2853,7 @@ pub fn parse_sessions(message: &Value) -> Vec<SessionInfo> {
                 closed: entry["closed"] == true,
                 hibernated: entry["hibernated"] == true,
                 session_file: text(entry, "sessionFile"),
+                question: Question::parse(&entry["question"]),
             })
         })
         .collect()
@@ -2747,6 +2880,20 @@ pub fn open_with(id: &str, cwd: &str, launch: &Launch, resume: Option<&str>) -> 
 pub fn restart(session: &str, cwd: &str, launch: Option<&Launch>, resume: Option<&str>) -> Value {
     json!({"type": "restart", "session": session, "cwd": cwd,
         "launch": launch.map(Launch::to_json), "resume": resume})
+}
+
+/// `restart` of a session as it is, in its folder `cwd` with its conversation
+/// `resume`, refused unless it is idle: only to a server that
+/// [`supports_restart_if_idle`].
+pub fn restart_if_idle(session: &str, cwd: &str, resume: &str) -> Value {
+    let mut message = restart(session, cwd, None, Some(resume));
+    message["ifIdle"] = Value::Bool(true);
+    message
+}
+
+/// Whether this server honors `ifIdle` in `restart`.
+pub fn supports_restart_if_idle(hello: &Value) -> bool {
+    hello["restartIfIdle"] == true
 }
 
 /// `close`, from a device: stop the session's agent.
@@ -2783,6 +2930,37 @@ pub fn idle_timeout(id: &str, seconds: Option<u64>) -> Value {
 /// A server's configured idle timeout, in seconds (before applying its sweep floor).
 pub fn idle_timeout_value(id: &str, seconds: u64) -> Value {
     json!({"type": "idle_timeout", "id": id, "seconds": seconds})
+}
+
+/// Whether an owner connection can read and write how long a session stays
+/// asleep before the server closes it.
+pub fn supports_close_asleep(hello: &Value) -> bool {
+    hello["closeAsleep"] == true
+}
+
+/// Query or set how long a session stays asleep before the server closes it.
+/// Zero never closes one.
+pub fn close_asleep(id: &str, seconds: Option<u64>) -> Value {
+    match seconds {
+        Some(seconds) => close_asleep_value(id, seconds),
+        None => json!({"type": "close_asleep", "id": id}),
+    }
+}
+
+/// A server's configured time asleep before a close, in seconds (before
+/// applying its sweep floor).
+pub fn close_asleep_value(id: &str, seconds: u64) -> Value {
+    json!({"type": "close_asleep", "id": id, "seconds": seconds})
+}
+
+/// Whether the server takes `hold`.
+pub fn supports_hold(hello: &Value) -> bool {
+    hello["holdsAsleep"] == true
+}
+
+/// `hold`, from a client: a tab of it is on session `session`, left asleep.
+pub fn hold(session: &str) -> Value {
+    json!({"type": "hold", "session": session})
 }
 
 /// `host`, to a server: set its pairing host, or with `None` ask how it
@@ -2876,6 +3054,12 @@ pub fn web(enabled: Option<bool>) -> Value {
         Some(enabled) => json!({"type": "web", "enabled": enabled}),
         None => json!({"type": "web"}),
     }
+}
+
+/// `web`, to a server: put phone access behind the owner's own proxy as
+/// `proxy` says (the default: back on `tailscale serve`).
+pub fn web_proxy(proxy: &super::proxy::WebProxy) -> Value {
+    json!({"type": "web", "proxy": proxy.to_json()})
 }
 
 /// `notify`, to a server: how its notification channels stand.
@@ -3098,11 +3282,100 @@ pub fn folder(id: &str, path: &str, entries: &[FolderEntry]) -> Value {
     json!({"type": "folder", "id": id, "path": path, "entries": entries})
 }
 
-/// `cwd` as typed, with `~` as `home`, when it is a folder: its absolute
+/// The colors of a `theme` answer, as `crates/server/web/app.css` names them.
+pub const THEME_ROLES: [&str; 9] = [
+    "bg", "fg", "muted", "petal", "raised", "warning", "success", "info", "error",
+];
+
+/// The longest theme name taken from another machine, in bytes.
+pub const THEME_NAME_LIMIT: usize = 256;
+
+/// The most colors the sky behind a theme's scene has.
+pub const THEME_SKY_LIMIT: usize = 16;
+
+/// Whether the server whose `hello` this is says what its machine's desktop
+/// app wears (`"theme": true`): one that doesn't say so answers `theme`
+/// "unknown message type".
+pub fn supports_theme(hello: &Value) -> bool {
+    hello["theme"] == true
+}
+
+/// `theme`, to a server: what its machine's desktop app wears, answered
+/// under `id`.
+pub fn theme(id: &str) -> Value {
+    json!({"type": "theme", "id": id})
+}
+
+/// `theme`, from a server: `theme` `id`'s answer, `None` without the app.
+pub fn theme_answer(id: &str, theme: Option<Value>) -> Value {
+    json!({"type": "theme", "id": id, "theme": theme})
+}
+
+/// The theme a server's `theme` answer carries, down to its name and
+/// [`THEME_ROLES`], and its scene when that is whole ([`parse_theme_scene`]):
+/// `Some(None)` when that machine has no app, `None` when `message` isn't a
+/// whole answer.
+pub fn parse_theme(message: &Value) -> Option<Option<Value>> {
+    if message["type"] != "theme" {
+        return None;
+    }
+    let theme = message.get("theme")?;
+    if theme.is_null() {
+        return Some(None);
+    }
+    let name = theme["name"]
+        .as_str()
+        .filter(|name| !name.is_empty() && name.len() <= THEME_NAME_LIMIT)?;
+    let light = theme["light"].as_bool()?;
+    let mut vars = serde_json::Map::new();
+    for role in THEME_ROLES {
+        vars.insert(role.into(), json!(theme_color(&theme["vars"][role])?));
+    }
+    let mut parsed = json!({"name": name, "light": light, "vars": vars});
+    if let Some(scene) = parse_theme_scene(&theme["scene"]) {
+        parsed["scene"] = scene;
+    }
+    Some(Some(parsed))
+}
+
+/// `value` when it is a `#rrggbb` color.
+fn theme_color(value: &Value) -> Option<&str> {
+    let digits = value.as_str()?.strip_prefix('#')?;
+    (digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| value.as_str())
+        .flatten()
+}
+
+/// What a theme says of the scene behind it, never its code: the name of one
+/// the app ships, its sky's colors, its speed and its veil. Whether this
+/// server has that scene is its own to check.
+fn parse_theme_scene(scene: &Value) -> Option<Value> {
+    let name = scene["name"].as_str().filter(|name| {
+        (1..=64).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })?;
+    let sky = scene["sky"]
+        .as_array()
+        .filter(|sky| sky.len() <= THEME_SKY_LIMIT)?
+        .iter()
+        .map(theme_color)
+        .collect::<Option<Vec<_>>>()?;
+    let number = |key: &str, most: f64| {
+        scene[key]
+            .as_f64()
+            .filter(|number| (0. ..=most).contains(number))
+    };
+    let (speed, veil) = (number("speed", 16.)?, number("veil", 1.)?);
+    Some(json!({"name": name, "sky": sky, "speed": speed, "veil": veil}))
+}
+
+/// `cwd` as given, with `~` as `home`, when it is a folder: its absolute
 /// path (without Windows' `\\?\` prefix, which tools started there may not
-/// take); why not, otherwise.
+/// take); why not, otherwise. Spaces are part of the path, never trimmed
+/// (a folder may end in one), so a blank `cwd` isn't absolute.
 pub fn resolve_folder(cwd: &str, home: Option<&Path>) -> Result<PathBuf, String> {
-    let cwd = cwd.trim();
     let path = match (cwd.strip_prefix('~'), home) {
         (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
             home.join(rest.trim_start_matches(['/', '\\']))
@@ -3121,12 +3394,13 @@ pub fn resolve_folder(cwd: &str, home: Option<&Path>) -> Result<PathBuf, String>
     }
 }
 
-/// What `browse` answers for `path` (empty is `home`): the folder's
+/// What `browse` answers for `path` (empty is `home`; a blank one is
+/// refused, spaces being part of a path): the folder's
 /// absolute path with `/` between its parts, and its entries, at most
 /// [`FOLDER_LIMIT`], links followed, folders holding a `.git` marked as
 /// repositories.
 pub fn read_folder(path: &str, home: Option<&Path>) -> Result<(String, Vec<FolderEntry>), String> {
-    let path = if path.trim().is_empty() { "~" } else { path };
+    let path = if path.is_empty() { "~" } else { path };
     let dir = resolve_folder(path, home)?;
     let entries = std::fs::read_dir(&dir)
         .map_err(|error| format!("{}: {error}", dir.display()))?
@@ -3269,6 +3543,12 @@ pub fn resolved(session: &str, id: &str) -> Value {
     json!({"type": "resolved", "session": session, "id": id})
 }
 
+/// A new agent answers `session` from here on, with no snapshot of it. Older
+/// clients ignore it.
+pub fn agent_replaced(session: &str) -> Value {
+    json!({"type": "agent_replaced", "session": session})
+}
+
 pub fn detached(session: &str, reason: &str) -> Value {
     json!({"type": "detached", "session": session, "reason": reason})
 }
@@ -3316,7 +3596,7 @@ pub fn paged_attach(session: &str) -> Value {
 pub fn history_read(command: &Value) -> bool {
     matches!(
         command["type"].as_str(),
-        Some("get_history_page" | "get_history_chunk")
+        Some("get_history_page" | "get_history_chunk" | "get_earlier_history")
     )
 }
 
@@ -3534,16 +3814,38 @@ mod tests {
             DeviceMessage::parse(&web(None)),
             Ok(DeviceMessage::Web {
                 enabled: None,
-                port: None
+                port: None,
+                proxy: None
             })
         ));
         assert!(matches!(
             DeviceMessage::parse(&json!({"type": "web", "enabled": true, "port": 8080})),
             Ok(DeviceMessage::Web {
                 enabled: Some(true),
-                port: Some(8080)
+                port: Some(8080),
+                proxy: None
             })
         ));
+        // Behind the owner's own proxy, checked as it is read.
+        let proxy = super::super::proxy::WebProxy {
+            identity_header: Some("Cf-Access-Authenticated-User-Email".into()),
+            owner: Some("me@example.com".into()),
+            host: Some("phone.example.com".into()),
+            ..Default::default()
+        };
+        match DeviceMessage::parse(&web_proxy(&proxy)) {
+            Ok(DeviceMessage::Web {
+                enabled: None,
+                port: None,
+                proxy: Some(read),
+            }) => assert_eq!(read, proxy),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            DeviceMessage::parse(&json!({"type": "web", "proxy": {"owner": "me@example.com"}}))
+                .err(),
+            Some("an identity header and an owner go together".into())
+        );
         for bad in [
             json!({"type": "web", "enabled": "yes"}),
             json!({"type": "web", "port": 0}),
@@ -3556,9 +3858,17 @@ mod tests {
             port: 47472,
             error: Some("this machine isn't the host".into()),
             prefix: "ab".repeat(32),
+            proxy: proxy.clone(),
         };
         let hosting = json!({"type": "hosting", "web": status.to_json()});
-        assert_eq!(WebStatus::parse(&hosting), Some(status));
+        assert_eq!(WebStatus::parse(&hosting), Some(status.clone()));
+        // A server from before the proxy settings: on tailscale serve.
+        let mut older = hosting.clone();
+        older["web"].as_object_mut().unwrap().remove("proxy");
+        assert_eq!(
+            WebStatus::parse(&older).map(|status| status.proxy),
+            Some(Default::default())
+        );
         assert_eq!(WebStatus::parse(&json!({"type": "hosting"})), None);
     }
 
@@ -4242,6 +4552,9 @@ mod tests {
         assert_eq!(tagged_command(other.clone(), 4).unwrap(), other);
         let broken = json!({"type": "prompt", "message": "/gentle-ui:event nope"});
         assert!(tagged_command(broken, 4).is_err());
+        // A host read never reaches the agent.
+        let read = json!({"type": "get_earlier_history", "before": "e1"});
+        assert!(tagged_command(read, 4).is_err());
 
         let outcome = |line: Value| {
             json!({"type": "extension_ui_request", "id": "w", "method": "setWidget",
@@ -4341,6 +4654,29 @@ mod tests {
         assert_eq!(undo(Some(Value::Null)), Ok(None));
         assert_eq!(undo(None), Ok(None));
         assert_eq!(undo(Some(json!(600))), Ok(Some(600)));
+    }
+
+    #[test]
+    fn closing_sleeping_sessions_is_read_or_set_and_a_hold_names_its_session() {
+        for seconds in [None, Some(0), Some(86400)] {
+            assert!(matches!(
+                DeviceMessage::parse(&close_asleep("c", seconds)),
+                Ok(DeviceMessage::CloseAsleep { id, seconds: read }) if id == "c" && read == seconds
+            ));
+        }
+        let bad = json!({"type": "close_asleep", "id": "c", "seconds": "1"});
+        assert_eq!(
+            DeviceMessage::parse(&bad).unwrap_err(),
+            "seconds must be a non-negative integer"
+        );
+        assert!(matches!(
+            DeviceMessage::parse(&hold("s")),
+            Ok(DeviceMessage::Hold { session }) if session == "s"
+        ));
+        assert!(DeviceMessage::parse(&json!({"type": "hold"})).is_err());
+        // A server from before either says nothing of them.
+        let older = json!({"type": "hello", "idleTimeout": true});
+        assert!(!supports_close_asleep(&older) && !supports_hold(&older));
     }
 
     #[test]
@@ -4481,8 +4817,13 @@ mod tests {
                 closed: true,
                 hibernated: false,
                 session_file: None,
+                question: Question::parse(
+                    &json!({"id": "q", "method": "select", "title": "Which?",
+                    "options": ["A", "B"], "asked": 7}),
+                ),
             },
         ];
+        assert!(list[1].question.is_some());
         assert_eq!(parse_sessions(&sessions(&list)), list);
         let odd = json!({"type": "sessions", "sessions": [
             {"id": "c", "title": "t", "state": "dreaming", "since": "soon"},
@@ -4829,6 +5170,93 @@ mod tests {
                 panic!("{read:?} refused");
             };
             assert_eq!(parsed.path(), path);
+        }
+    }
+
+    #[test]
+    fn a_theme_answer_is_a_name_and_nine_colors_or_nothing() {
+        assert!(!supports_theme(&json!({"type": "hello", "version": 1})));
+        assert!(!supports_theme(&json!({"theme": "yes"})));
+        assert!(supports_theme(&json!({"theme": true})));
+        assert!(matches!(
+            DeviceMessage::parse(&theme("t1")),
+            Ok(DeviceMessage::Theme { id }) if id == "t1"
+        ));
+        assert!(DeviceMessage::parse(&json!({"type": "theme"})).is_err());
+
+        let vars: serde_json::Map<String, Value> = THEME_ROLES
+            .iter()
+            .map(|role| (role.to_string(), json!("#0a0b0c")))
+            .collect();
+        let nord = json!({"name": "Nord", "light": false, "vars": vars});
+        let read = |theme: &Value| parse_theme(&theme_answer("t1", Some(theme.clone())));
+        assert_eq!(read(&nord), Some(Some(nord.clone())));
+        assert_eq!(parse_theme(&theme_answer("t1", None)), Some(None));
+        // Only what the phone wears is passed on.
+        let mut more = nord.clone();
+        more["path"] = json!("/home/me/.pi");
+        more["vars"]["scene"] = json!("#000000");
+        assert_eq!(read(&more), Some(Some(nord.clone())));
+        let mut longest = nord.clone();
+        longest["name"] = json!("n".repeat(THEME_NAME_LIMIT));
+        assert_eq!(read(&longest), Some(Some(longest.clone())));
+
+        let with = |pointer: &str, value: Value| {
+            let mut theme = nord.clone();
+            *theme.pointer_mut(pointer).unwrap() = value;
+            theme
+        };
+        for bad in [
+            json!("Nord"),
+            with("/name", json!("")),
+            with("/name", json!("n".repeat(THEME_NAME_LIMIT + 1))),
+            with("/light", json!("no")),
+            with("/vars", json!({"bg": "#0a0b0c"})),
+            with("/vars/fg", json!("red")),
+            with("/vars/fg", json!("#fff")),
+            with("/vars/fg", json!("#0a0b0c;x")),
+            with("/vars/fg", json!("#0a0bég")),
+        ] {
+            assert_eq!(read(&bad), None, "{bad}");
+        }
+
+        // A scene is plain data too; one that isn't whole leaves the colors.
+        let scene =
+            json!({"name": "koi-pond", "sky": ["#0a0b0c", "#0d0e0f"], "speed": 1.5, "veil": 0.5});
+        let wearing = |scene: &Value| {
+            let mut theme = nord.clone();
+            theme["scene"] = scene.clone();
+            theme
+        };
+        assert_eq!(read(&wearing(&scene)), Some(Some(wearing(&scene))));
+        let mut more = scene.clone();
+        more["code"] = json!("alert(1)");
+        assert_eq!(read(&wearing(&more)), Some(Some(wearing(&scene))));
+        let with = |key: &str, value: Value| {
+            let mut scene = scene.clone();
+            scene[key] = value;
+            scene
+        };
+        for bad in [
+            json!("koi-pond"),
+            json!({"name": "koi-pond"}),
+            with("name", json!("")),
+            with("name", json!("../koi")),
+            with("name", json!("n".repeat(65))),
+            with("sky", json!("#0a0b0c")),
+            with("sky", json!(["#0a0b0c", "url(x)"])),
+            with("sky", json!(vec!["#0a0b0c"; THEME_SKY_LIMIT + 1])),
+            with("speed", json!(17)),
+            with("speed", json!("1")),
+            with("veil", json!(-0.1)),
+        ] {
+            assert_eq!(read(&wearing(&bad)), Some(Some(nord.clone())), "{bad}");
+        }
+        for other in [
+            json!({"type": "theme", "id": "t1"}),
+            json!({"type": "error", "id": "t1", "message": "no", "theme": nord}),
+        ] {
+            assert_eq!(parse_theme(&other), None, "{other}");
         }
     }
 

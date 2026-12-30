@@ -34,6 +34,38 @@ pub const EMBEDDED: &[&str] = &[
 /// The extension of a shared theme: one JSON file with its scene and image inside.
 pub const SHARE_EXTENSION: &str = "gentletheme";
 
+/// The example themes the app ships (its `theme-examples`), embedded so
+/// every client's catalog holds them; the user's or the agent's own app
+/// themes of the same name replace them.
+pub const EXAMPLES: &[&str] = &[
+    include_str!("../themes/examples/boreal.json"),
+    include_str!("../themes/examples/deep-field.json"),
+    include_str!("../themes/examples/rainy-window.json"),
+    include_str!("../themes/examples/hanami.json"),
+    include_str!("../themes/examples/aurora.json"),
+    include_str!("../themes/examples/petals.json"),
+    include_str!("../themes/examples/moonlit.json"),
+    include_str!("../themes/examples/koi-pond.json"),
+    include_str!("../themes/examples/sakura-dusk.json"),
+    include_str!("../themes/examples/neon-rain.json"),
+    include_str!("../themes/examples/jellyfish.json"),
+    include_str!("../themes/examples/lantern-night.json"),
+    include_str!("../themes/examples/fireflies.json"),
+    include_str!("../themes/examples/snow-cabin.json"),
+    include_str!("../themes/examples/star-voyage.json"),
+    include_str!("../themes/examples/honu-lagoon.json"),
+    include_str!("../themes/examples/cloud-drift.json"),
+    include_str!("../themes/examples/rosefall.json"),
+    include_str!("../themes/examples/rosefall-pink.json"),
+    include_str!("../themes/examples/heavy-rain-forest.json"),
+    include_str!("../themes/examples/tube-amp.json"),
+    include_str!("../themes/examples/context-rain.json"),
+    include_str!("../themes/examples/egdev-pulso.json"),
+    include_str!("../themes/examples/panda.json"),
+    include_str!("../themes/examples/gentle-panda.json"),
+    include_str!("../themes/examples/gentle-panda-yozakura.json"),
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     /// `<gentle-pi>/themes/`.
@@ -141,6 +173,26 @@ fn parse_hex(text: &str) -> Option<u32> {
         }
         _ => None,
     }
+}
+
+/// Every `#rrggbb` in `text`, in order (a CSS gradient's stops, say).
+pub fn hex_colors(text: &str) -> Vec<u32> {
+    let bytes = text.as_bytes();
+    let mut colors = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#'
+            && bytes.len() >= i + 7
+            && bytes[i + 1..i + 7].iter().all(u8::is_ascii_hexdigit)
+            && !bytes.get(i + 7).is_some_and(u8::is_ascii_hexdigit)
+        {
+            colors.extend(u32::from_str_radix(&text[i + 1..i + 7], 16).ok());
+            i += 7;
+        } else {
+            i += 1;
+        }
+    }
+    colors
 }
 
 // ── Pi theme files ─────────────────────────────────────────────────────────
@@ -537,6 +589,21 @@ pub fn embedded_gentle<Background>() -> Vec<Theme<Background>> {
         .collect()
 }
 
+/// The example app themes ([`EXAMPLES`]), each parsed with `background` as
+/// the backdrop hook (`parse_pi_theme` takes it by value, so a fresh
+/// closure per call) — the app passes its backdrop parser, the rest none.
+pub fn example_themes<Background>(
+    background: impl Fn(&Value, Option<&Path>, &dyn Fn(&Value) -> Option<u32>) -> Option<Background>,
+) -> Vec<Theme<Background>> {
+    EXAMPLES
+        .iter()
+        .map(|text| {
+            parse_pi_theme(text, Source::App, None, |v, d, r| background(v, d, r))
+                .expect("example theme parses")
+        })
+        .collect()
+}
+
 /// Merge a catalog: `base` first (the embedded Gentle themes), the installed
 /// `gentle` files replacing them by name (or appending), then `rest` (the
 /// user's themes, the app's examples and the popular schemes, in that order)
@@ -586,6 +653,23 @@ mod tests {
     /// A color-only parse, as the server does.
     fn parse(text: &str, source: Source) -> Option<Theme> {
         parse_pi_theme(text, source, None, |_, _, _| None)
+    }
+
+    #[test]
+    fn hex_colors_are_the_whole_six_digit_ones_in_order() {
+        let css = "linear-gradient(#1A2a5e, red, #fff, #12345678, #090f24 60%) é#0d1530";
+        assert_eq!(hex_colors(css), [0x1a2a5e, 0x090f24, 0x0d1530]);
+        assert!(hex_colors("#12345").is_empty());
+    }
+
+    #[test]
+    fn example_themes_yield_color_only_themes_without_a_backdrop_hook() {
+        let examples: Vec<Theme> = example_themes(|_, _, _| None);
+        assert_eq!(examples.len(), 26);
+        assert!(examples.iter().all(|t| t.background.is_none()));
+        assert!(examples.iter().all(|t| !t.name.trim().is_empty()));
+        let aurora = examples.iter().find(|t| t.name == "Aurora").unwrap();
+        assert_eq!(aurora.bg, 0x070a14);
     }
 
     #[test]

@@ -309,6 +309,18 @@ impl Transcript {
                 self.message_update(&event["assistantMessageEvent"]);
             }
             "message_end" => self.message_end(&event["message"]),
+            // A call the history brought already ([`Self::resume`]).
+            "tool_execution_start"
+                if matches!(
+                    self.tool_mut(&str_field(event, "toolCallId")),
+                    Some((
+                        _,
+                        Item::Tool {
+                            status: ToolStatus::Running,
+                            ..
+                        }
+                    ))
+                ) => {}
             "tool_execution_start" => {
                 self.running_tools += 1;
                 self.push(Item::Tool {
@@ -545,6 +557,22 @@ impl Transcript {
     /// retain their identities even as the user loads earlier messages.
     pub fn replace_history(&mut self, old_len: usize, mut history: Transcript) {
         let start = old_len.min(self.items.len());
+        // The events heard since say more of a call than its messages, read
+        // while it was open.
+        for old in &self.items[..start] {
+            let Item::Tool {
+                call_id, status, ..
+            } = old
+            else {
+                continue;
+            };
+            if *status != ToolStatus::Failed
+                && let Some((_, new)) = history.tool_mut(call_id)
+                && matches!(new, Item::Tool { status, .. } if *status != ToolStatus::Done)
+            {
+                *new = old.clone();
+            }
+        }
         self.streaming = self
             .streaming
             .and_then(|ix| ix.checked_sub(start))
@@ -615,7 +643,7 @@ impl Transcript {
                             images: result
                                 .map(|r| content_images(&r["content"]))
                                 .unwrap_or_default(),
-                            details: result.map(|r| r["details"].clone()).unwrap_or_default(),
+                            details: result.map(|r| result_details(r)).unwrap_or_default(),
                             duration_ms: None,
                             call_id: id,
                         });
@@ -635,7 +663,7 @@ impl Transcript {
                         },
                         output: content_text(&message["content"]),
                         images: content_images(&message["content"]),
-                        details: message["details"].clone(),
+                        details: result_details(message),
                         duration_ms: None,
                         call_id: id,
                     });
@@ -648,6 +676,32 @@ impl Transcript {
                     running: false,
                 }),
                 _ => {}
+            }
+        }
+    }
+
+    /// The turn of the conversation just loaded from `messages` is running:
+    /// the calls of its last answer with no result yet are at work, not cut.
+    pub fn resume(&mut self, messages: &[Value]) {
+        self.running = true;
+        let Some(last) = messages.iter().rposition(|m| m["role"] == "assistant") else {
+            return;
+        };
+        let calls = messages[last]["content"].as_array();
+        for call in calls.into_iter().flatten() {
+            let id = str_field(call, "id");
+            let answered = messages[last..]
+                .iter()
+                .any(|m| m["role"] == "toolResult" && m["toolCallId"] == id.as_str());
+            if call["type"] != "toolCall" || answered {
+                continue;
+            }
+            if let Some((ix, Item::Tool { status, .. })) = self.tool_mut(&id)
+                && *status == ToolStatus::Failed
+            {
+                *status = ToolStatus::Running;
+                self.running_tools += 1;
+                self.touch(ix);
             }
         }
     }
@@ -785,6 +839,19 @@ impl Transcript {
     }
 }
 
+/// The record a loaded result keeps of the calls its tool made to others: none
+/// of them is a message of the conversation. It goes with its `details`.
+pub(crate) const NESTED_CALLS: &str = "nestedCalls";
+
+fn result_details(message: &Value) -> Value {
+    let mut details = message["details"].clone();
+    let nested = &message[NESTED_CALLS];
+    if nested.is_object() && (details.is_object() || details.is_null()) {
+        details[NESTED_CALLS] = nested.clone();
+    }
+    details
+}
+
 fn parse_blocks(content: &Value) -> Vec<Block> {
     content
         .as_array()
@@ -831,7 +898,7 @@ const AGENT_WAKE: &str = "[System-generated Gentle Agents notification, not writ
 
 /// Whether a user message is that wake: [`AGENT_WAKE`] alone, or followed by
 /// its session's identity, ` [gentle-agents wake: <uuid>]`.
-fn is_agent_wake(text: &str) -> bool {
+pub fn is_agent_wake(text: &str) -> bool {
     let Some(rest) = text.strip_prefix(AGENT_WAKE) else {
         return false;
     };
@@ -1270,6 +1337,67 @@ mod tests {
         };
         assert_eq!((*status, output.as_str()), (ToolStatus::Done, "done"));
         assert_eq!(details["diff"], "+x");
+    }
+
+    fn call(ids: &[&str]) -> Value {
+        let calls: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({"type":"toolCall","id":id,"name":"ask_user_question","arguments":{}}))
+            .collect();
+        json!({"role":"assistant","stopReason":"toolUse","content":calls})
+    }
+
+    fn statuses(t: &Transcript) -> Vec<(&str, ToolStatus)> {
+        let tools = t.items.iter().filter_map(|item| match item {
+            Item::Tool {
+                call_id, status, ..
+            } => Some((call_id.as_str(), *status)),
+            _ => None,
+        });
+        tools.collect()
+    }
+
+    /// S47: loaded while its turn runs, a call with no result is still at
+    /// work; one an earlier turn left without a result was cut.
+    #[test]
+    fn a_running_turn_loaded_from_history_keeps_its_open_calls_running() {
+        use ToolStatus::{Done, Failed, Running};
+        let messages = [
+            json!({"role":"user","content":"go"}),
+            call(&["cut"]),
+            json!({"role":"user","content":"again"}),
+            call(&["read", "ask"]),
+            json!({"role":"toolResult","toolCallId":"read","isError":true,"content":[]}),
+        ];
+        let mut t = Transcript::default();
+        t.load_messages(&messages);
+        let cut = [("cut", Failed), ("read", Failed), ("ask", Failed)];
+        assert_eq!(statuses(&t), cut, "with no turn running");
+        t.resume(&messages);
+        assert!(t.running);
+        let open = [("cut", Failed), ("read", Failed), ("ask", Running)];
+        assert_eq!(statuses(&t), open);
+        assert_eq!(t.running_tools(), 1);
+        // The start of a call the history brought adds no second row.
+        t.apply(&json!({"type":"tool_execution_start","toolCallId":"ask","toolName":"ask_user_question","args":{}}));
+        assert_eq!((statuses(&t).len(), t.running_tools()), (3, 1));
+        t.apply(&json!({"type":"tool_execution_end","toolCallId":"ask","result":{"content":[]}}));
+        assert_eq!(statuses(&t)[2], ("ask", Done));
+        assert_eq!(t.running_tools(), 0);
+
+        // The same messages read again (earlier ones loaded with them) are
+        // from before the call ended.
+        let mut again = Transcript::default();
+        again.load_messages(&messages);
+        t.replace_history(t.items.len(), again);
+        assert_eq!(statuses(&t)[2], ("ask", Done));
+
+        // The turn that ends with a call still open cut it.
+        let mut t = Transcript::default();
+        t.load_messages(&messages);
+        t.resume(&messages);
+        t.apply(&json!({"type":"agent_settled"}));
+        assert_eq!(statuses(&t), cut);
     }
 
     #[test]

@@ -326,7 +326,7 @@ impl Drop for NativeView {
 
 /// The page lives in its own native window here, which gives the keyboard
 /// back when the app's window is clicked.
-pub(super) fn reclaim_keyboard(_window: &Window) {}
+pub(super) fn reclaim_keyboard(_window: &mut Window, _cx: &mut gpui_kit::App) {}
 
 /// Everything written to `stream`, from the start.
 fn read_stream(stream: &windows::Win32::System::Com::IStream) -> Result<Vec<u8>, String> {

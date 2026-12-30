@@ -41,6 +41,7 @@ use gentle_core::backdrop_layout::MAX_PARALLAX;
 /// The extension of a shared theme: one JSON file with its scene and image
 /// inside. The constant lives in `gentle_core::theme`.
 pub use gentle_core::theme::SHARE_EXTENSION;
+use gentle_core::theme::hex_colors;
 
 /// Larger scene files are refused.
 const MAX_SCENE: u64 = 1 << 20;
@@ -508,26 +509,6 @@ pub struct SceneCode {
     /// The built-in scene's name or the file's stem.
     pub name: String,
     pub code: Arc<str>,
-}
-
-/// Every `#rrggbb` in `text`, in order (a CSS gradient's stops, say).
-fn hex_colors(text: &str) -> Vec<u32> {
-    let bytes = text.as_bytes();
-    let mut colors = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'#'
-            && bytes.len() >= i + 7
-            && bytes[i + 1..i + 7].iter().all(u8::is_ascii_hexdigit)
-            && !bytes.get(i + 7).is_some_and(u8::is_ascii_hexdigit)
-        {
-            colors.extend(u32::from_str_radix(&text[i + 1..i + 7], 16).ok());
-            i += 7;
-        } else {
-            i += 1;
-        }
-    }
-    colors
 }
 
 /// A plain file name beside the theme (no folders, nothing hidden): a

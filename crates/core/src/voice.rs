@@ -110,9 +110,8 @@ pub struct VoiceSnapshot {
     pub error: Option<VoiceError>,
 }
 
-/// The composer mic's state. `Starting` covers the async gap between an
-/// accepted `voice_start` and the microphone opening; the UI shows it as
-/// recording intent, and only a snapshot moves it on.
+/// The composer mic's state. `Starting` spans local start intent through
+/// microphone opening, including time waiting for the shared RPC slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VoicePhase {
     #[default]
@@ -136,6 +135,9 @@ pub struct VoiceMachine {
     /// The live recognized text while the mic is open: replaced by each
     /// partial, cleared on every exit from recording. Never the draft.
     partial: Option<String>,
+    /// How loud the voice is while the mic is open, 0 to 10; `None` until the
+    /// backend reports it.
+    level: Option<u8>,
 }
 
 impl VoiceMachine {
@@ -165,8 +167,8 @@ impl VoiceMachine {
         self.error
     }
 
-    /// `voice_start` answered `{ ok: true }`: the session starts in the
-    /// background. Only from idle; a second start is refused.
+    /// The composer accepted a start intent. Only from idle; a second
+    /// start is refused. The RPC acknowledgement must not replay it.
     pub fn start_accepted(&mut self) -> bool {
         if self.phase != VoicePhase::Idle {
             return false;
@@ -186,6 +188,7 @@ impl VoiceMachine {
         self.phase = VoicePhase::Transcribing;
         self.error = None;
         self.partial = None;
+        self.level = None;
         true
     }
 
@@ -195,6 +198,7 @@ impl VoiceMachine {
         self.phase = VoicePhase::Idle;
         self.error = None;
         self.partial = None;
+        self.level = None;
         true
     }
 
@@ -232,7 +236,7 @@ impl VoiceMachine {
             VoicePhase::Recording
         } else if snapshot.transcribing {
             VoicePhase::Transcribing
-        } else if snapshot.error.is_some() {
+        } else if snapshot.error.is_some() || transcript.is_some() {
             VoicePhase::Idle
         } else if self.phase == VoicePhase::Starting {
             VoicePhase::Starting
@@ -246,6 +250,7 @@ impl VoiceMachine {
         // recording (stop, cancel, finish, failure) clears it.
         if self.phase != VoicePhase::Recording {
             self.partial = None;
+            self.level = None;
         }
     }
 
@@ -259,6 +264,19 @@ impl VoiceMachine {
     /// quiet line above the input shows it, replaced by each partial.
     pub fn partial(&self) -> Option<&str> {
         self.partial.as_deref()
+    }
+
+    /// How loud the voice is, 0 to 10, while the mic is open and the backend
+    /// reports it.
+    pub fn level(&self) -> Option<u8> {
+        self.level
+    }
+
+    /// A new voice level. Only while recording, like the live partial.
+    pub fn apply_level(&mut self, level: u8) {
+        if self.phase == VoicePhase::Recording {
+            self.level = Some(level);
+        }
     }
 
     /// A live partial from the worker: the full recognized text so far,
@@ -376,6 +394,16 @@ mod tests {
         assert_eq!(machine.take_transcript(), None);
         // A later snapshot never re-delivers it.
         machine.apply_status(idle(), None);
+        assert_eq!(machine.take_transcript(), None);
+    }
+
+    #[test]
+    fn a_final_without_an_open_snapshot_ends_starting() {
+        let mut machine = VoiceMachine::default();
+        assert!(machine.start_accepted());
+        machine.apply_status(idle(), Some(transcript("done")));
+        assert_eq!(machine.phase(), VoicePhase::Idle);
+        assert_eq!(machine.take_transcript(), Some(transcript("done")));
         assert_eq!(machine.take_transcript(), None);
     }
 

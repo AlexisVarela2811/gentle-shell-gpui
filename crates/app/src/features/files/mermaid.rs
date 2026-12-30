@@ -111,7 +111,7 @@ pub fn banner(blocks: usize, id: impl Into<ElementId>, cx: &App) -> Option<Div> 
             .child(if installing {
                 Spinner::new()
                     .xsmall()
-                    .color(ui::accent())
+                    .color(ui::accent_icon())
                     .into_any_element()
             } else {
                 Icon::new(IconName::Workflow)
@@ -315,6 +315,33 @@ static FONT: LazyLock<Option<(String, PathBuf)>> = LazyLock::new(|| {
     Some(face)
 });
 
+/// `source` with the app's `init` directive. Mermaid only reads a front
+/// matter (a title, a config) that comes first, so it goes after one. It ends
+/// where a `---` is as far in as the one that opens it: another one may be
+/// part of a value.
+fn with_init(source: &str, init: &str) -> String {
+    let directive = format!("%%{{init: {{{init}}}}}%%");
+    let lines = source.split_inclusive('\n');
+    // The blank lines before it, which the renderer doesn't take.
+    let blank = |line: &&str| line.trim().is_empty();
+    let start: usize = lines.clone().take_while(blank).map(str::len).sum();
+    let mut end = start;
+    let mut opening = None;
+    for line in lines.skip_while(blank) {
+        end += line.len();
+        let line = line.trim_end();
+        match opening {
+            None if line.trim_start() == "---" => opening = Some(line),
+            None => break,
+            Some(opening) if line == opening => {
+                return format!("{}{directive}\n{}", &source[start..end], &source[end..]);
+            }
+            Some(_) => {}
+        }
+    }
+    format!("{directive}\n{source}")
+}
+
 /// Draw `job` as SVG with the renderer. Tens of milliseconds: call it off
 /// the UI thread.
 pub fn draw(job: &Job) -> Result<Vec<u8>, String> {
@@ -344,7 +371,7 @@ pub fn draw(job: &Job) -> Result<Vec<u8>, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("couldn't start the diagram renderer: {e}"))?;
-    let source = format!("%%{{init: {{{}}}}}%%\n{}", init.join(", "), job.source);
+    let source = with_init(&job.source, &init.join(", "));
     child
         .stdin
         .take()
@@ -368,7 +395,7 @@ pub fn draw(job: &Job) -> Result<Vec<u8>, String> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Diagrams, draw};
+    use super::{Diagrams, draw, with_init};
 
     const DOC: &str = "# Flow\n\n```mermaid\nflowchart LR\n  a[Start] --> b[End]\n```\n\nafter\n";
 
@@ -399,6 +426,42 @@ mod tests {
         assert!(diagrams.image(&uri.to_string().into()).is_some());
         // The other theme is another drawing.
         assert_eq!(diagrams.prepare(DOC, false, Some(&cli)).jobs.len(), 1);
+    }
+
+    #[test]
+    fn the_apps_directive_goes_after_a_front_matter() {
+        let init = "%%{init: {\"theme\": \"dark\"}}%%\n";
+        let with = |source: &str| with_init(source, "\"theme\": \"dark\"");
+        let plain = "flowchart LR\n  a --> b";
+        assert_eq!(with(plain), format!("{init}{plain}"));
+        for front in [
+            "---\ntitle: Buy\n---\n",
+            "\n---  \r\ntitle: Buy\r\n--- \r\n",
+        ] {
+            assert_eq!(
+                with(&format!("{front}{plain}")),
+                format!("{}{init}{plain}", front.trim_start())
+            );
+        }
+        // In a list item every line keeps its indent.
+        let front = "   ---\n   title: Buy\n   ---\n";
+        assert_eq!(
+            with(&format!("\n{front}   {plain}")),
+            format!("{front}{init}   {plain}")
+        );
+        // A `---` further in is part of a value, not its end.
+        for (indent, line_end) in [("", "\n"), ("", "  \r\n"), ("   ", "\n")] {
+            let front: String = ["---", "title: |", "  ---", "  Checkout", "---"]
+                .map(|line| format!("{indent}{line}{line_end}"))
+                .concat();
+            assert_eq!(
+                with(&format!("{front}{indent}{plain}")),
+                format!("{front}{init}{indent}{plain}")
+            );
+        }
+        // One that never closes isn't a front matter.
+        let open = "---\ntitle: Buy\n";
+        assert_eq!(with(open), format!("{init}{open}"));
     }
 
     #[test]

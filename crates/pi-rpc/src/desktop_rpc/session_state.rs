@@ -428,6 +428,22 @@ pub struct SessionQuestion {
     pub options: Vec<SessionQuestionOption>,
     pub multi: bool,
     pub custom: bool,
+    /// Missing on older peers, which is the same as `null`.
+    #[serde(default)]
+    pub context: Option<SessionQuestionContext>,
+}
+
+/// What the agent said about a question, to answer it without opening the
+/// session; none of what it didn't say.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionQuestionContext {
+    pub happening: Option<String>,
+    pub done: Option<String>,
+    /// What can go wrong.
+    pub risk: Option<String>,
+    pub recommendation: Option<String>,
+    pub if_unanswered: Option<String>,
 }
 
 /// The question the session waits on. The first (or only) question is
@@ -444,6 +460,9 @@ pub struct SessionPendingQuestion {
     pub options: Vec<SessionQuestionOption>,
     pub multi: bool,
     pub custom: bool,
+    /// The first question's. Missing on older peers, as `null`.
+    #[serde(default)]
+    pub context: Option<SessionQuestionContext>,
     pub questions: Vec<SessionQuestion>,
     /// Pi's dialog kind for a `prompt` (select, confirm, input, editor, custom).
     pub prompt_kind: Option<String>,
@@ -485,5 +504,62 @@ impl SessionSnapshotEvent {
         Ok(Self {
             sections: SessionSections::from_data(sections)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// What the agent said about each question; what it didn't is `null`, and
+    /// an older Gentle Shell sends none of it.
+    #[test]
+    fn a_question_carries_what_the_agent_said_about_it() {
+        let asked = |context: Option<Value>| {
+            let mut question = json!({ "question": "Ship?", "header": null, "options": [],
+                "multi": false, "custom": true });
+            let mut other = question.clone();
+            if let Some(context) = context {
+                question["context"] = context;
+                other["context"] = Value::Null;
+            }
+            let mut pending = question.clone();
+            for (key, value) in [
+                ("kind", json!("choice")),
+                ("tool", json!("ask_user_choice")),
+                ("toolCallId", json!("t")),
+                ("questions", json!([question, other])),
+                ("promptKind", Value::Null),
+                ("terminalOnly", json!(false)),
+                ("openedAt", json!("2026-11-17T12:00:00.000Z")),
+            ] {
+                pending[key] = value;
+            }
+            let data = json!({ "sections": { "pendingQuestion": pending } });
+            let sections = SessionSnapshotEvent::from_data(&data).unwrap().sections;
+            sections.pending_question.unwrap().unwrap()
+        };
+        let pending = asked(Some(
+            json!({ "happening": "It is ready", "done": null, "risk": null,
+            "recommendation": "Ship it", "ifUnanswered": "It waits" }),
+        ));
+        let context = SessionQuestionContext {
+            happening: Some("It is ready".into()),
+            recommendation: Some("Ship it".into()),
+            if_unanswered: Some("It waits".into()),
+            ..Default::default()
+        };
+        assert_eq!(pending.context.as_ref(), Some(&context));
+        assert_eq!(pending.questions[0].context, Some(context));
+        assert_eq!(pending.questions[1].context, None);
+        for none in [None, Some(Value::Null)] {
+            let pending = asked(none);
+            assert_eq!(
+                (&pending.context, &pending.questions[0].context),
+                (&None, &None)
+            );
+        }
     }
 }

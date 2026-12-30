@@ -90,7 +90,7 @@ impl SettingsView {
                 .py_3()
                 .text_xs()
                 .text_color(ui::muted())
-                .child(Spinner::new().small().color(ui::accent()))
+                .child(Spinner::new().small().color(ui::accent_icon()))
                 .child(language::text(cx, "settings.updates.notes.loading"))
                 .into_any_element()
         } else {

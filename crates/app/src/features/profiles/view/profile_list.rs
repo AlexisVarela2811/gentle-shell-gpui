@@ -1,346 +1,413 @@
-//! The profile list: one row per profile with its default and pin marks and
-//! the Claude account Gentle Shell binds it to, the name entry and the New,
-//! Duplicate, Rename and Delete buttons.
+//! The profile list: search, makers, the profiles in use and the groups.
 
 use crate::shared::button::ActionButton;
-use gentle_core::profiles::PinRead;
+use gentle_core::profiles::{
+    GroupRow, LibraryRow, PinRead, Routing, maker_name, makers, parse_model_ref,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::features::profiles::{Leave, NameMode, ProfilesView};
+use crate::features::profiles::row::{AccountTone, RowMarks, row_marks};
+use crate::features::profiles::{Leave, ProfilesView};
 use crate::shared::language;
 use crate::shared::ui;
-use crate::shared::ui::ScrollArea as _;
+
+/// The model a profile's orchestrator runs on, without its provider.
+fn model_name(config: &Routing) -> Option<String> {
+    let model = config.orchestrator()?.model.clone()?;
+    Some(parse_model_ref(&model).map_or(model, |(_, id)| id))
+}
 
 impl ProfilesView {
-    pub(super) fn render_profile_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let pin_winner = self.pin_winner();
-        let declared = match self.pin.as_ref().map(|p| &p.repo) {
-            Some(PinRead::Valid(name)) => Some(name.clone()),
-            _ => None,
+    pub(in crate::features::profiles) fn marks(&self, name: &str) -> RowMarks {
+        let declared = match self.pin.as_ref().map(|pin| &pin.repo) {
+            Some(PinRead::Valid(declared)) => declared == name,
+            _ => false,
         };
-        let has_selection = self.selected.is_some();
-        let count = self.file.profiles.len();
-        v_flex()
-            .w(rems(210. / 16.))
-            .flex_none()
-            .h_full()
-            .border_r_1()
-            .border_color(ui::border())
+        row_marks(
+            declared,
+            self.pin_winner().as_deref() == Some(name),
+            self.in_session.as_deref() == Some(name),
+            self.file.active.as_deref() == Some(name),
+            self.claude_accounts.as_ref(),
+            name,
+        )
+    }
+
+    /// Where a profile is in use, one tag each.
+    pub(in crate::features::profiles) fn tags(marks: &RowMarks, cx: &App) -> Vec<(String, Hsla)> {
+        [
+            (
+                marks.in_session,
+                "profiles.chip.this_session",
+                ui::success(),
+            ),
+            (marks.active, "profiles.chip.default", ui::accent()),
+            (marks.pinned, "profiles.chip.this_repo", ui::warning()),
+            (marks.declared, "profiles.chip.declared", ui::info()),
+        ]
+        .into_iter()
+        .filter(|(on, ..)| *on)
+        .map(|(_, key, color)| (language::text(cx, key), color))
+        .collect()
+    }
+
+    /// The Claude account a profile is bound to: what it says and its color.
+    pub(in crate::features::profiles) fn account(
+        marks: &RowMarks,
+        cx: &App,
+    ) -> Option<(String, Hsla)> {
+        let account = marks.account.as_ref()?;
+        let text = account.description(
+            &language::text(cx, "profiles.list.claude_account"),
+            &language::text(cx, "profiles.chip.account_missing"),
+        );
+        let color = match account.tone {
+            AccountTone::Muted => ui::muted(),
+            AccountTone::Warning => ui::warning(),
+        };
+        Some((text, color))
+    }
+
+    fn render_search(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let searching = !self.profile_search.read(cx).value().is_empty();
+        ui::field()
+            .w_full()
+            // The field's own Cut/Copy/Paste menu is the only one.
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(Icon::new(IconName::Search).small().text_color(ui::faint()))
             .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.profile_search).appearance(false).small()),
+            )
+            .when(searching, |d| {
+                d.child(ui::tab_stop(
+                    ActionButton::new("profiles-search-clear")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::X))
+                        .tooltip(language::text(cx, "profiles.list.search_clear"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.profile_search.update(cx, |search, cx| {
+                                search.set_value("", window, cx);
+                                search.focus(window, cx);
+                            });
+                            cx.notify();
+                        })),
+                ))
+            })
+    }
+
+    /// The makers behind the listed profiles; one filters by it, again shows
+    /// every one. A list with a single maker has nothing to filter.
+    fn render_makers(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let makers = makers(&self.file.profiles);
+        (makers.len() > 1).then(|| {
+            h_flex()
+                .gap_1()
+                .flex_wrap()
+                .children(makers.into_iter().enumerate().map(|(ix, (maker, count))| {
+                    let on = self.library.maker == Some(maker);
+                    ui::tab_stop(
+                        ActionButton::new(("profiles-maker", ix))
+                            .xsmall()
+                            .selected(on)
+                            .label(format!("{} {count}", maker_name(maker)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.library.maker = (!on).then_some(maker);
+                                cx.notify();
+                            })),
+                    )
+                }))
+        })
+    }
+
+    pub(in crate::features::profiles) fn render_heading(
+        title: String,
+        count: Option<usize>,
+    ) -> Div {
+        h_flex()
+            .w_full()
+            .gap_1p5()
+            .px_2()
+            .pt_2()
+            .pb_1()
+            .child(ui::section_label(title))
+            .children(count.map(|count| {
+                div()
+                    .text_xs()
+                    .text_color(ui::faint())
+                    .child(count.to_string())
+            }))
+    }
+
+    pub(in crate::features::profiles) fn group_title(group: &GroupRow, cx: &App) -> String {
+        match &group.word {
+            Some(word) => word.clone(),
+            None if group.folds => language::text(cx, "profiles.list.others"),
+            None => language::text(cx, "profiles.list.all"),
+        }
+    }
+
+    /// What follows a profile's name in a list: where it is in use, or else
+    /// the model of its orchestrator.
+    pub(in crate::features::profiles) fn render_detail(
+        tags: Vec<(String, Hsla)>,
+        config: &Routing,
+    ) -> Option<Div> {
+        if !tags.is_empty() {
+            return Some(
                 h_flex()
-                    .pl_4()
-                    .pr_2()
-                    .pt_3()
-                    .pb_1()
+                    .flex_none()
+                    .gap_1()
+                    .children(tags.into_iter().map(|(tag, color)| ui::chip(tag, color))),
+            );
+        }
+        model_name(config).map(|model| {
+            div()
+                .max_w(relative(0.5))
+                .truncate()
+                .font_family(ui::mono())
+                .text_size(ui::code_rems(11.))
+                .text_color(ui::faint())
+                .child(model)
+        })
+    }
+
+    fn render_group(
+        &self,
+        ix: usize,
+        group: GroupRow,
+        stop: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let title = Self::group_title(&group, cx);
+        let heading = Self::render_heading(title.clone(), Some(group.count));
+        let row = LibraryRow::Group(group.clone());
+        let Some(key) = self.row_key(&row) else {
+            return heading.into_any_element();
+        };
+        let open = group.open;
+        heading
+            .id(("profile-group", ix))
+            .role(Role::Button)
+            .aria_label(format!("{title}, {}", group.count))
+            .aria_expanded(open)
+            .track_focus(&self.library.row_focus(&key, cx).tab_index(0).tab_stop(stop))
+            .rounded_md()
+            .border_1()
+            .border_color(gpui_kit::transparent_black())
+            .focus_visible(|s| s.border_color(ui::petal()))
+            .cursor_pointer()
+            .hover(|s| s.bg(ui::surface_hover()))
+            .on_click(cx.listener(move |this, _, _, cx| this.fold(group.word.clone(), open, cx)))
+            .child(div().flex_1())
+            .child(
+                Icon::new(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .xsmall()
+                .text_color(ui::faint()),
+            )
+            .test_support()
+            .into_any_element()
+    }
+
+    fn render_profile(&self, ix: usize, stop: bool, cx: &mut Context<Self>) -> AnyElement {
+        let (name, config) = &self.file.profiles[ix];
+        let selected = self.selected.as_deref() == Some(name.as_str());
+        let marks = self.marks(name);
+        let tags = Self::tags(&marks, cx);
+        let account = Self::account(&marks, cx);
+        let spoken = std::iter::once(name.clone())
+            .chain(tags.iter().map(|(tag, _)| tag.clone()))
+            .chain(account.iter().map(|(text, _)| text.clone()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let key = self.row_key(&LibraryRow::Profile(ix)).unwrap_or_default();
+        let target = name.clone();
+        h_flex()
+            .id(("profile", ix))
+            .role(Role::Tab)
+            .aria_label(spoken)
+            .aria_selected(selected)
+            .track_focus(&self.library.row_focus(&key, cx).tab_index(0).tab_stop(stop))
+            .w_full()
+            // Several tags go under a name they leave no room for; a model
+            // shares its line.
+            .when(!tags.is_empty(), |d| d.flex_wrap())
+            .gap_x_2()
+            .gap_y_1()
+            .px_2()
+            .py(rems(5. / 16.))
+            .rounded_md()
+            .border_1()
+            .border_color(gpui_kit::transparent_black())
+            .focus_visible(|s| s.border_color(ui::petal()))
+            .cursor_pointer()
+            .hover(|s| s.bg(ui::surface_hover()))
+            .when(selected, |d| d.bg(ui::accent().opacity(0.12)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.selected.as_deref() == Some(target.as_str()) {
+                    this.library.editing = true;
+                    cx.notify();
+                } else {
+                    this.leave(Leave::Switch(target.clone()), window, cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(rems(96. / 16.))
+                    .truncate()
+                    .text_sm()
+                    .text_color(if selected { ui::fg() } else { ui::muted() })
+                    .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .child(name.clone()),
+            )
+            .children(account.map(|(_, color)| {
+                Icon::new(IconName::User)
+                    .xsmall()
+                    .flex_none()
+                    .text_color(color)
+            }))
+            .children(Self::render_detail(tags, config))
+            .test_support()
+            .into_any_element()
+    }
+
+    fn render_no_match(&self, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .items_center()
+            .px_2()
+            .py_8()
+            .gap_2()
+            .child(Icon::new(IconName::Search).text_color(ui::faint()))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(ui::muted())
+                    .child(language::text(cx, "profiles.list.no_match")),
+            )
+            .child(ui::tab_stop(
+                ActionButton::new("profiles-show-all")
+                    .small()
+                    .label(
+                        language::text(cx, "profiles.list.show_all")
+                            .replace("{n}", &self.file.profiles.len().to_string()),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.show_all(window, cx))),
+            ))
+    }
+
+    /// The list, `width` wide (px at 100 %) beside the editor, or as wide as
+    /// the screen.
+    pub(super) fn render_profile_list(
+        &mut self,
+        width: Option<f32>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let rows = self.rows(cx);
+        let shown = |row: &LibraryRow| {
+            matches!(row, LibraryRow::Profile(ix)
+            if self.selected.as_deref() == Some(self.file.profiles[*ix].0.as_str()))
+        };
+        // Tab stops once in the list, on the shown profile; the arrows move
+        // from there.
+        let stop = rows
+            .iter()
+            .position(shown)
+            .or_else(|| rows.iter().position(|row| self.row_key(row).is_some()));
+        if !std::mem::replace(&mut self.library.revealed, true)
+            && let Some(at) = rows.iter().position(|row| {
+                matches!(row, LibraryRow::Profile(ix)
+                    if self.selected.as_deref() == Some(self.file.profiles[*ix].0.as_str()))
+            })
+        {
+            self.library.scroll.scroll_to_item(at);
+        }
+        let total = self.file.profiles.len();
+        let searching =
+            self.library.maker.is_some() || !self.profile_search.read(cx).value().trim().is_empty();
+        let matches = rows
+            .iter()
+            .filter(|row| matches!(row, LibraryRow::Profile(_)))
+            .count();
+        let empty = rows.is_empty() && total > 0;
+        let drawn: Vec<AnyElement> = rows
+            .into_iter()
+            .enumerate()
+            .map(|(at, row)| match row {
+                LibraryRow::InUse => {
+                    Self::render_heading(language::text(cx, "profiles.list.in_use"), None)
+                        .into_any_element()
+                }
+                LibraryRow::Group(group) => self.render_group(at, group, stop == Some(at), cx),
+                LibraryRow::Profile(ix) => self.render_profile(ix, stop == Some(at), cx),
+            })
+            .collect();
+        v_flex()
+            .map(|d| match width {
+                Some(width) => d.w(rems(width / 16.)).flex_none(),
+                None => d.flex_1().min_w_0(),
+            })
+            .h_full()
+            .min_h_0()
+            .debug_selector(|| "profiles-list-pane".into())
+            .bg(ui::surface())
+            .child(
+                v_flex()
+                    .flex_none()
+                    .px_3()
+                    .pt_4()
+                    .pb_2()
                     .gap_2()
-                    .child(ui::section_label(language::text(cx, "profiles.list.title")))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_xs()
-                            .text_color(ui::faint())
-                            .child(count.to_string()),
-                    )
-                    .child(
-                        ActionButton::new("profile-import")
-                            .xsmall()
-                            .ghost()
-                            .icon(Icon::new(IconName::Download))
-                            .tooltip(language::text(cx, "profiles.list.import"))
-                            .disabled(self.busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.import_profile(cx))),
-                    )
-                    .child(
-                        ActionButton::new("profile-export")
-                            .xsmall()
-                            .ghost()
-                            .icon(Icon::new(IconName::Upload))
-                            .tooltip(language::text(cx, "profiles.list.export"))
-                            .disabled(self.busy || !has_selection)
-                            .on_click(cx.listener(|this, _, _, cx| this.export_profile(cx))),
-                    ),
+                    .child(self.render_search(cx))
+                    .children(self.render_makers(cx))
+                    .when(searching && !empty, |d| {
+                        d.child(
+                            div()
+                                .id("profiles-matches")
+                                .role(Role::Status)
+                                .text_xs()
+                                .text_color(ui::muted())
+                                .child(
+                                    language::text(cx, "profiles.list.matches")
+                                        .replace("{n}", &matches.to_string())
+                                        .replace("{total}", &total.to_string()),
+                                ),
+                        )
+                    }),
             )
             .child(
                 div()
-                    .id("profiles-list")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .scroll_y()
-                    .px_2()
-                    .pb_2()
                     .child(
                         v_flex()
+                            .id("profiles-list")
+                            .role(Role::TabList)
+                            .aria_label(language::text(cx, "profiles.list.title"))
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.library.scroll)
+                            .px_2()
+                            .pb_2()
                             .gap_0p5()
-                            .children(self.file.profiles.iter().enumerate().map(
-                                |(ix, (name, config))| {
-                                    let selected = self.selected.as_deref() == Some(name.as_str());
-                                    let active = self.file.active.as_deref() == Some(name.as_str());
-                                    let in_session =
-                                        self.in_session.as_deref() == Some(name.as_str());
-                                    let pinned = pin_winner.as_deref() == Some(name.as_str());
-                                    let is_declared = declared.as_deref() == Some(name.as_str());
-                                    let roles = config.roles().count();
-                                    let account = self.claude_accounts.as_ref().and_then(|a| {
-                                        a.account_for(name).map(|account| {
-                                            (
-                                                language::text(cx, "profiles.list.claude_account")
-                                                    .replace("{}", account),
-                                                a.is_configured(account),
-                                            )
-                                        })
-                                    });
-                                    let target = name.clone();
-                                    let row = v_flex()
-                                        .id(("profile", ix))
-                                        .role(Role::Tab)
-                                        .aria_label(SharedString::from(name.clone()))
-                                        .aria_selected(selected)
-                                        .px_2()
-                                        .py_1p5()
-                                        .gap_1()
-                                        .rounded_lg()
-                                        .cursor_pointer()
-                                        .when(selected, |d| d.bg(ui::raised()))
-                                        .when(!selected, |d| d.hover(|s| s.bg(ui::surface_hover())))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            if this.selected.as_deref() != Some(target.as_str()) {
-                                                this.leave(
-                                                    Leave::Switch(target.clone()),
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
-                                        }))
-                                        .child(
-                                            h_flex()
-                                                .gap_1p5()
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .text_sm()
-                                                        .text_color(if selected {
-                                                            ui::fg()
-                                                        } else {
-                                                            ui::muted()
-                                                        })
-                                                        .child(name.clone()),
-                                                )
-                                                .when(active, |d| {
-                                                    d.child(
-                                                        Icon::new(IconName::Star)
-                                                            .xsmall()
-                                                            .text_color(ui::accent()),
-                                                    )
-                                                })
-                                                .when(pinned, |d| {
-                                                    d.child(
-                                                        Icon::new(IconName::GitBranch)
-                                                            .xsmall()
-                                                            .text_color(ui::warning()),
-                                                    )
-                                                }),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .flex_wrap()
-                                                .gap_1()
-                                                .child(
-                                                    div().text_xs().text_color(ui::faint()).child(
-                                                        format!(
-                                                            "{roles} {}",
-                                                            if roles == 1 {
-                                                                language::text(
-                                                                    cx,
-                                                                    "profiles.list.role",
-                                                                )
-                                                            } else {
-                                                                language::text(
-                                                                    cx,
-                                                                    "profiles.list.roles",
-                                                                )
-                                                            }
-                                                        ),
-                                                    ),
-                                                )
-                                                .when(in_session, |d| {
-                                                    d.child(ui::chip(
-                                                        language::text(
-                                                            cx,
-                                                            "profiles.chip.this_session",
-                                                        ),
-                                                        ui::success(),
-                                                    ))
-                                                })
-                                                .when(active, |d| {
-                                                    d.child(ui::chip(
-                                                        language::text(cx, "profiles.chip.default"),
-                                                        ui::accent(),
-                                                    ))
-                                                })
-                                                .when(pinned, |d| {
-                                                    d.child(ui::chip(
-                                                        language::text(
-                                                            cx,
-                                                            "profiles.chip.this_repo",
-                                                        ),
-                                                        ui::warning(),
-                                                    ))
-                                                })
-                                                .when(is_declared && !pinned, |d| {
-                                                    d.child(ui::chip(
-                                                        language::text(
-                                                            cx,
-                                                            "profiles.chip.declared",
-                                                        ),
-                                                        ui::info(),
-                                                    ))
-                                                }),
-                                        )
-                                        .when_some(account, |d, (label, configured)| {
-                                            d.child(
-                                                h_flex()
-                                                    .min_w_0()
-                                                    .gap_1()
-                                                    .child(
-                                                        div()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .text_xs()
-                                                            .text_color(ui::muted())
-                                                            .child(label),
-                                                    )
-                                                    .when(!configured, |d| {
-                                                        d.child(
-                                                            ui::chip(
-                                                                language::text(
-                                                                    cx,
-                                                                    "profiles.chip.account_missing",
-                                                                ),
-                                                                ui::warning(),
-                                                            )
-                                                            .flex_none(),
-                                                        )
-                                                    }),
-                                            )
-                                        })
-                                        .test_support();
-                                    ui::appear(("profile-in", ix), div().child(row))
-                                },
-                            )),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .p_2()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(ui::border())
-                    .when_some(self.name_mode, |d, mode| {
-                        let title = match mode {
-                            NameMode::New => language::text(cx, "profiles.name.new"),
-                            NameMode::Duplicate => format!(
-                                "{}{}{}",
-                                language::text(cx, "profiles.name.duplicate_prefix"),
-                                self.selected.as_deref().unwrap_or_default(),
-                                language::text(cx, "profiles.name.duplicate_suffix")
-                            ),
-                            NameMode::Rename => format!(
-                                "{}{}{}",
-                                language::text(cx, "profiles.name.rename_prefix"),
-                                self.selected.as_deref().unwrap_or_default(),
-                                language::text(cx, "profiles.name.rename_suffix")
-                            ),
-                        };
-                        d.child(
-                            v_flex()
-                                .gap_1p5()
-                                .child(div().text_xs().text_color(ui::muted()).child(title))
-                                .child(
-                                    ui::field().child(
-                                        Input::new(&self.name_input).appearance(false).small(),
-                                    ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_1()
-                                        .child(
-                                            ActionButton::new("name-ok")
-                                                .small()
-                                                .outline()
-                                                .icon(Icon::new(IconName::Check))
-                                                .label(language::text(cx, "profiles.name.ok"))
-                                                .disabled(self.busy)
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.submit_name(window, cx)
-                                                })),
-                                        )
-                                        .child(
-                                            ActionButton::new("name-cancel")
-                                                .small()
-                                                .label(language::text(cx, "profiles.cancel"))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.name_mode = None;
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                ),
-                        )
-                    })
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .flex_wrap()
-                            .child(
-                                ActionButton::new("profile-new")
-                                    .small()
-                                    .icon(Icon::new(IconName::Plus))
-                                    .label(language::text(cx, "profiles.list.new"))
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.leave(Leave::New, window, cx)
-                                    })),
-                            )
-                            .child(div().flex_1())
-                            .child(
-                                ActionButton::new("profile-duplicate")
-                                    .small()
-                                    .ghost()
-                                    .icon(Icon::new(IconName::Copy))
-                                    .tooltip(language::text(cx, "profiles.list.duplicate"))
-                                    .disabled(self.busy || !has_selection)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.leave(Leave::Duplicate, window, cx)
-                                    })),
-                            )
-                            .child(
-                                ActionButton::new("profile-rename")
-                                    .small()
-                                    .ghost()
-                                    .icon(Icon::new(IconName::Replace))
-                                    .tooltip(language::text(cx, "profiles.list.rename"))
-                                    .disabled(self.busy || !has_selection)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_name(NameMode::Rename, window, cx)
-                                    })),
-                            )
-                            .child(
-                                ActionButton::new("profile-delete")
-                                    .small()
-                                    .ghost()
-                                    .icon(Icon::new(IconName::Trash))
-                                    .tooltip(language::text(cx, "profiles.list.delete"))
-                                    .disabled(self.busy || !has_selection)
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.request_delete(cx)),
-                                    ),
-                            ),
-                    ),
+                            .on_key_down(cx.listener(Self::list_key))
+                            .children(drawn.into_iter().map(|row| div().flex_none().child(row)))
+                            .when(empty, |d| d.child(self.render_no_match(cx))),
+                    )
+                    .vertical_scrollbar(&self.library.scroll),
             )
     }
 }

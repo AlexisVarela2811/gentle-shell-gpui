@@ -29,6 +29,7 @@ gpui_kit::assets::icon_assets!(
         OctagonX,
         Columns2,
         Rows2,
+        Rows3,
         GripHorizontal,
         Pencil,
         Bot,
@@ -53,6 +54,8 @@ gpui_kit::assets::icon_assets!(
         X,
         Zap,
         Paperclip,
+        // The Command center.
+        Radar,
         // Configuration → Agent UI.
         Shapes,
         // Configuration → Water reminder.
@@ -75,6 +78,7 @@ gpui_kit::assets::icon_assets!(
         Scissors,
         ClipboardPaste,
         ChevronsDownUp,
+        ChevronsUpDown,
         Diff,
         // Changes and Branches tabs.
         List,
@@ -406,6 +410,12 @@ mod tests {
                 "{path} must be embedded for the voice states"
             );
         }
+    }
+
+    #[test]
+    fn minimal_view_icon_is_bundled() {
+        let path = gpui_kit::assets::IconName::Rows3.path();
+        assert!(AppAssets.load(&path).is_ok_and(|svg| svg.is_some()));
     }
 
     #[test]

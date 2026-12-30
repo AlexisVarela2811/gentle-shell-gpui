@@ -3,7 +3,7 @@
 //! When the backend's `capabilities` advertise `voice_status` and the
 //! `voice_update` event, this slice seeds the status once the probe lands
 //! and keeps the server's word as the truth: the pure recording/install
-//! machine (`gentle_core::voice`) moves on accepted responses and
+//! machine (`gentle_core::voice`) moves on start intent, accepted responses and
 //! `voice_update` payloads, including the recording-limit auto-stop and a
 //! reconnect mid-decode. The contract is async (spec L5): `voice_start` and
 //! `voice_stop` answer immediately, and the recording state, failures and
@@ -92,6 +92,16 @@ enum Action {
     Cancel,
 }
 
+/// The start reply frees the slot before the worker reports its first
+/// state. Keep the original deadline even across intervening status reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartCheck {
+    Waiting(u64),
+    Due,
+    Reading,
+    Unconfirmed,
+}
+
 /// The dictation state: the pure machine plus the one request this slice
 /// may have on the wire, the app-owned install confirmation and the seed
 /// read the probe owes.
@@ -103,6 +113,9 @@ pub(in crate::features::session) struct Voice {
     seeded: bool,
     /// The seed read failed once: no affordance, no retry loop.
     unavailable: bool,
+    /// The id of the seed read that timed out: a loaded computer answers it
+    /// late, and the answer still counts.
+    late: Option<String>,
     /// A `voice_status` read is owed: the probe landed, a refusal or an
     /// unknown outcome left the machine's word stale.
     read_due: bool,
@@ -114,6 +127,12 @@ pub(in crate::features::session) struct Voice {
     pending: Option<Action>,
     /// Bumped per request, so an old timer cannot drop a newer one.
     generation: u64,
+    start_check: Option<StartCheck>,
+    /// Resync reads, like the deadline check, can race the worker opening.
+    status_for_start: bool,
+    /// How many backends or conversations it was forgotten with: what one of
+    /// them was recording never ends in another.
+    run: u64,
 }
 
 impl Voice {
@@ -138,9 +157,20 @@ impl Voice {
         self.supported() && self.seeded && !self.unavailable
     }
 
-    /// The recording/install machine, as the server last moved it.
+    /// The recording/install machine, including local start intent.
     pub(in crate::features::session) fn machine(&self) -> &VoiceMachine {
         &self.machine
+    }
+
+    /// An inconclusive check cannot prove the mic closed. Keep Esc available
+    /// and let the user ask for status again, never a second start.
+    pub(in crate::features::session) fn start_unconfirmed(&self) -> bool {
+        self.start_check == Some(StartCheck::Unconfirmed)
+    }
+
+    /// Which backend and conversation it is of, as a number never used again.
+    pub(in crate::features::session) fn run(&self) -> u64 {
+        self.run
     }
 
     /// Whether the install confirmation is showing.
@@ -148,12 +178,16 @@ impl Voice {
         self.confirming
     }
 
-    /// The mic toggle (button or key): start when idle, stop when the mic is
-    /// opening or open, the install confirmation on first use. `false` when
-    /// nothing can be asked (no domain, installing, transcribing).
+    /// Start when idle, stop only once the mic is open. Reserve Starting
+    /// before the shared slot is free so repeated toggles cannot enqueue
+    /// another start or cut off a mic that is still opening.
     pub(in crate::features::session) fn toggle(&mut self) -> bool {
         if !self.available() || self.machine.installing() {
             return false;
+        }
+        if self.start_unconfirmed() {
+            self.start_check = Some(StartCheck::Due);
+            return true;
         }
         if self.confirming {
             self.confirming = false;
@@ -164,9 +198,15 @@ impl Voice {
             return true;
         }
         match self.machine.phase() {
-            VoicePhase::Idle => self.queued = Some(Action::Start),
-            VoicePhase::Starting | VoicePhase::Recording => self.queued = Some(Action::Stop),
-            VoicePhase::Transcribing => return false,
+            VoicePhase::Idle => {
+                if self.pending == Some(Action::Start) {
+                    return false;
+                }
+                self.machine.start_accepted();
+                self.queued = Some(Action::Start);
+            }
+            VoicePhase::Recording => return self.stop(),
+            VoicePhase::Starting | VoicePhase::Transcribing => return false,
         }
         true
     }
@@ -191,14 +231,25 @@ impl Voice {
         if !self.recording() {
             return false;
         }
-        self.queued = Some(Action::Cancel);
+        if self.queued == Some(Action::Start) {
+            self.queued = None;
+            return self.machine.cancel_accepted();
+        }
+        // One on its way isn't followed by another.
+        if self.pending != Some(Action::Cancel) {
+            self.queued = Some(Action::Cancel);
+        }
         true
     }
 
-    /// A send while the mic is opening or open: cut the transcription so
-    /// its final text can be committed and sent.
+    /// Only an open mic can be cut. Once Esc owns the recording, neither
+    /// the toggle nor Enter may override it or arm a later auto-submit.
     pub(in crate::features::session) fn stop(&mut self) -> bool {
-        if !self.recording() {
+        if !self.available()
+            || self.machine.phase() != VoicePhase::Recording
+            || self.queued == Some(Action::Cancel)
+            || self.pending == Some(Action::Cancel)
+        {
             return false;
         }
         self.queued = Some(Action::Stop);
@@ -220,6 +271,7 @@ impl Voice {
         if session.pending().is_some() || !self.supported() {
             return Applied::default();
         }
+        let check_due = self.start_check == Some(StartCheck::Due);
         let request = if let Some(action) = self.queued.take() {
             self.pending = Some(action);
             match action {
@@ -228,7 +280,11 @@ impl Voice {
                 Action::Stop => session.issue_voice_stop(),
                 Action::Cancel => session.issue_voice_cancel(),
             }
-        } else if self.read_due && !self.unavailable {
+        } else if check_due || (self.read_due && !self.unavailable) {
+            if check_due {
+                self.start_check = Some(StartCheck::Reading);
+            }
+            self.status_for_start = self.machine.phase() == VoicePhase::Starting;
             self.read_due = false;
             session.issue_voice_status()
         } else {
@@ -246,7 +302,8 @@ impl Voice {
                 }
             }
             Err(error) => {
-                self.pending = None;
+                self.fail_pending();
+                self.fail_check();
                 report(Report::Failure(error))
             }
         }
@@ -262,34 +319,48 @@ impl Voice {
         if handled || generation != self.generation || !owns_pending(session) {
             return Applied::default();
         }
-        let was_action = self.pending.is_some();
         self.rollback(session);
-        if !was_action {
-            self.unavailable = true;
-        }
         report(Report::Failure(DesktopRpcError::UnexpectedDisposition {
             disposition: None,
         }))
     }
 
     /// The pending timeout for `generation` fired. An action is rolled back
-    /// and reported; the seed read silently hides the mic, never retried.
+    /// and reported; the seed read silently hides the mic, never retried,
+    /// until its answer comes.
     pub(in crate::features::session) fn expire(
         &mut self,
         session: &mut DesktopSession,
         generation: u64,
     ) -> Applied {
+        if self.start_check == Some(StartCheck::Waiting(generation)) {
+            self.start_check = Some(StartCheck::Due);
+            return Applied::default();
+        }
         if generation != self.generation || !owns_pending(session) {
             return Applied::default();
         }
         let was_action = self.pending.is_some();
+        let asked = session.pending().map(|(id, _)| id.to_string());
         self.rollback(session);
-        if was_action {
+        if was_action || self.seeded {
             report(Report::Timeout)
         } else {
-            self.unavailable = true;
+            self.late = asked;
             Applied::default()
         }
+    }
+
+    /// Whether `decoded` answers the seed read after its deadline, with
+    /// nothing heard of the voice since. Request ids are never used again.
+    pub(in crate::features::session) fn answers_late(
+        &self,
+        decoded: &Result<Option<DesktopRecord>, DesktopRpcError>,
+    ) -> bool {
+        !self.seeded
+            && self.late.is_some()
+            && matches!(decoded, Ok(Some(DesktopRecord::Response(response)))
+                if response.request_id() == self.late.as_deref())
     }
 
     /// [`Self::apply_decoded`] for the raw request.
@@ -311,6 +382,13 @@ impl Voice {
         session: &mut DesktopSession,
         decoded: Result<Option<DesktopRecord>, DesktopRpcError>,
     ) -> Applied {
+        // The session gave up on that request, and would refuse its answer.
+        if self.answers_late(&decoded)
+            && let Ok(Some(DesktopRecord::Response(response))) = decoded
+        {
+            self.late = None;
+            return self.apply_status_response(response);
+        }
         // The session clears the pending request while correlating, so the
         // method it answered is read first.
         let awaiting = session.pending().map(|(_, method)| method);
@@ -338,9 +416,10 @@ impl Voice {
     }
 
     /// Events were lost: a `voice_update` may be among them, so the status
-    /// is read again behind the channel's resync.
+    /// is read again behind the channel's resync; with the seed unanswered,
+    /// once its answer comes.
     pub(in crate::features::session) fn rearm(&mut self) {
-        self.read_due = self.supported() && !self.unavailable;
+        self.read_due = self.supported();
     }
 
     /// The backend was replaced or exited: nothing it said applies, and the
@@ -348,6 +427,7 @@ impl Voice {
     pub(in crate::features::session) fn reset(&mut self) {
         *self = Self {
             generation: self.generation + 1,
+            run: self.run + 1,
             ..Self::default()
         };
     }
@@ -358,14 +438,43 @@ impl Voice {
             .is_some_and(|capabilities| capabilities.emits(event))
     }
 
+    /// A worker event can overtake the check, even allowing the user to
+    /// queue a new start before the old status answer arrives.
+    fn check_superseded(&self) -> bool {
+        self.machine.phase() != VoicePhase::Starting || self.queued == Some(Action::Start)
+    }
+
+    fn fail_check(&mut self) {
+        if self.start_check == Some(StartCheck::Reading) {
+            self.start_check = (!self.check_superseded()).then_some(StartCheck::Unconfirmed);
+        }
+    }
+
     /// The `voice_status` answer: the machine reconciles with the server.
     fn apply_status_response(&mut self, response: DesktopResponse) -> Applied {
-        self.pending = None;
+        let checking = self.start_check == Some(StartCheck::Reading);
+        if self.status_for_start && self.check_superseded() {
+            self.start_check = None;
+            return Applied::default();
+        }
         match response.voice_status() {
             Ok(status) => {
                 self.seeded = true;
                 self.unavailable = false;
-                self.apply_snapshot(status, None, None)
+                if checking {
+                    self.start_check = None;
+                }
+                let applied = self.apply_snapshot(status, None, None, None);
+                // Even a fresh idle answer can mean the mic is still opening.
+                // Keep Esc and block duplicate starts until we have confirmation.
+                if checking && self.machine.phase() == VoicePhase::Starting {
+                    self.start_check = Some(StartCheck::Unconfirmed);
+                }
+                applied
+            }
+            Err(error) if self.seeded => {
+                self.fail_check();
+                report(Report::Failure(error))
             }
             // A seed that cannot be read hides the mic; never retried.
             Err(_) => {
@@ -377,7 +486,6 @@ impl Voice {
 
     /// One `voice_install`/`voice_start`/`voice_stop`/`voice_cancel` answer.
     fn apply_action(&mut self, action: Action, response: DesktopResponse) -> Applied {
-        self.pending = None;
         let accepted = match action {
             Action::Install => response.voice_install().map(|_| ()),
             Action::Start => response.voice_start().map(|_| ()),
@@ -386,15 +494,30 @@ impl Voice {
         };
         match accepted {
             Ok(()) => {
+                self.pending = None;
                 match action {
                     Action::Install => self.machine.install_accepted(),
-                    Action::Start => self.machine.start_accepted(),
+                    // An event may already have opened or ended the session.
+                    Action::Start => {
+                        if self.machine.phase() == VoicePhase::Starting {
+                            self.start_check = Some(StartCheck::Waiting(self.generation));
+                        }
+                        return Applied::default();
+                    }
                     Action::Stop => self.machine.stop_accepted(),
-                    Action::Cancel => self.machine.cancel_accepted(),
+                    // The next take, asked for meanwhile, is not the one it ended.
+                    Action::Cancel if self.queued == Some(Action::Start) => true,
+                    Action::Cancel => {
+                        self.start_check = None;
+                        self.machine.cancel_accepted()
+                    }
                 };
                 Applied::default()
             }
-            Err(error) => self.refusal(error),
+            Err(error) => {
+                self.fail_pending();
+                self.refusal(error)
+            }
         }
     }
 
@@ -407,6 +530,7 @@ impl Voice {
         status: VoiceStatus,
         transcript: Option<pi_rpc::desktop_rpc::VoiceTranscript>,
         partial: Option<String>,
+        level: Option<u8>,
     ) -> Applied {
         let error = match status.error {
             None => None,
@@ -441,10 +565,25 @@ impl Voice {
                 truncated: transcript.truncated,
             }),
         );
+        // A snapshot can overtake the queued request or its reply.
+        if self.machine.phase() != VoicePhase::Starting {
+            if self.start_check != Some(StartCheck::Reading) {
+                self.start_check = None;
+            }
+            if self.queued == Some(Action::Start) {
+                self.queued = None;
+            }
+        }
+        if !self.recording() && matches!(self.queued, Some(Action::Cancel | Action::Stop)) {
+            self.queued = None;
+        }
         // The live text only applies while recording; the machine ignores
         // it in any other phase and clears it on every exit.
         if let Some(text) = partial.clone() {
             self.machine.apply_partial(text);
+        }
+        if let Some(level) = level {
+            self.machine.apply_level(level);
         }
         Applied {
             transcript: self.machine.take_transcript(),
@@ -464,7 +603,12 @@ impl Voice {
             Ok(update) => {
                 self.seeded = true;
                 self.unavailable = false;
-                self.apply_snapshot(update.status, update.transcript, update.partial)
+                self.apply_snapshot(
+                    update.status,
+                    update.transcript,
+                    update.partial,
+                    update.level,
+                )
             }
             Err(error) => report(Report::Failure(error)),
         }
@@ -486,13 +630,32 @@ impl Voice {
         report(Report::Failure(error))
     }
 
+    /// Release only an unconfirmed start. Never undo a recording event
+    /// that reached us before the reply or timeout.
+    fn fail_pending(&mut self) {
+        if self.pending.take() != Some(Action::Start) {
+            return;
+        }
+        // Keep Esc for an open mic, not whatever a status read discovers.
+        if self.machine.phase() != VoicePhase::Recording && self.queued == Some(Action::Cancel) {
+            self.queued = None;
+        }
+        if self.machine.phase() == VoicePhase::Starting {
+            self.machine.cancel_accepted();
+        }
+    }
+
     /// Drop the request in flight. An action's outcome is unknown, so the
     /// status is read again; the generation moves, so a late timer is stale.
     fn rollback(&mut self, session: &mut DesktopSession) {
         session.abandon();
         self.generation += 1;
-        if self.pending.take().is_some() {
+        if self.pending.is_some() {
+            self.fail_pending();
             self.read_due = self.supported();
+        } else {
+            self.unavailable = !self.seeded;
+            self.fail_check();
         }
     }
 }
@@ -653,8 +816,15 @@ mod tests {
         assert!(voice.toggle());
         let (id, method) = sent(&voice.pump(&mut session));
         assert_eq!(method, "voice_start");
+        assert!(
+            !voice.toggle(),
+            "ignore a second click before the start reply"
+        );
         let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
+        assert!(voice.pump(&mut session).sends.is_empty());
         assert_eq!(voice.machine().phase(), VoicePhase::Starting);
+        assert!(!voice.toggle(), "the mic is still opening");
+        assert!(voice.pump(&mut session).sends.is_empty());
         let _ = voice.apply(
             &mut session,
             &event(1, VOICE_UPDATE, status(true, true, false)),
@@ -680,6 +850,201 @@ mod tests {
             &event(3, VOICE_UPDATE, status(true, false, false)),
         );
         assert!(applied.transcript.is_none());
+    }
+
+    #[test]
+    fn a_queued_start_can_be_dismissed_without_touching_the_mic() {
+        let (mut voice, mut session) = seeded();
+        assert!(voice.toggle());
+        assert!(!voice.toggle());
+        assert!(!voice.stop(), "send must not overwrite a queued start");
+        assert!(voice.cancel());
+        assert_eq!(voice.machine().phase(), VoicePhase::Idle);
+        assert!(voice.pump(&mut session).sends.is_empty());
+    }
+
+    #[test]
+    fn escape_during_start_cancels_only_an_accepted_request() {
+        let (mut voice, mut session) = seeded();
+        assert!(voice.toggle());
+        let (id, _) = sent(&voice.pump(&mut session));
+        assert!(voice.cancel());
+        let _ = voice.apply(&mut session, &error(&id, "already_recording"));
+        let (id, method) = sent(&voice.pump(&mut session));
+        assert_eq!(method, "voice_status", "do not cancel another recording");
+        let _ = voice.apply(&mut session, &ok(&id, status(true, false, false)));
+
+        assert!(voice.toggle());
+        let (id, _) = sent(&voice.pump(&mut session));
+        assert!(voice.cancel());
+        let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
+        assert_eq!(sent(&voice.pump(&mut session)).1, "voice_cancel");
+    }
+
+    #[test]
+    fn start_timeout_preserves_escape_after_the_mic_opens() {
+        let (mut voice, mut session) = seeded();
+        assert!(voice.toggle());
+        let generation = voice.pump(&mut session).sends[0].generation;
+        let _ = voice.apply(
+            &mut session,
+            &event(1, VOICE_UPDATE, status(true, true, false)),
+        );
+        assert!(voice.cancel());
+        let _ = voice.expire(&mut session, generation);
+        assert_eq!(sent(&voice.pump(&mut session)).1, "voice_cancel");
+    }
+
+    #[test]
+    fn an_uncertain_start_reconciles_without_cancelling_another_recording() {
+        for timeout in [true, false] {
+            let (mut voice, mut session) = seeded();
+            assert!(voice.toggle());
+            let generation = voice.pump(&mut session).sends[0].generation;
+            assert!(voice.cancel());
+            let applied = if timeout {
+                voice.expire(&mut session, generation)
+            } else {
+                voice.outer(&mut session, generation, false)
+            };
+            assert!(applied.report.is_some());
+            let (id, method) = sent(&voice.pump(&mut session));
+            assert_eq!(method, "voice_status");
+            let _ = voice.apply(&mut session, &ok(&id, status(true, true, false)));
+            assert!(voice.pump(&mut session).sends.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_start_deadline_survives_an_early_resync_but_not_a_new_take() {
+        let (mut voice, mut session) = seeded();
+        assert!(voice.toggle());
+        let start = voice.pump(&mut session);
+        let generation = start.sends[0].generation;
+        voice.apply(&mut session, &ok(&sent(&start).0, json!({"ok": true})));
+        voice.rearm();
+        let (early, _) = sent(&voice.pump(&mut session));
+        voice.expire(&mut session, generation);
+        voice.apply(&mut session, &ok(&early, status(true, false, false)));
+        assert_eq!(voice.machine().phase(), VoicePhase::Starting);
+        let (check, method) = sent(&voice.pump(&mut session));
+        assert_eq!(method, "voice_status");
+        voice.apply(&mut session, &ok(&check, status(true, true, false)));
+        assert_eq!(voice.machine().phase(), VoicePhase::Recording);
+        assert!(voice.cancel());
+        let (cancel, _) = sent(&voice.pump(&mut session));
+        voice.apply(&mut session, &ok(&cancel, json!({"ok": true})));
+        assert!(voice.toggle());
+        let (next, _) = sent(&voice.pump(&mut session));
+        voice.apply(&mut session, &ok(&next, json!({"ok": true})));
+        voice.expire(&mut session, generation);
+        assert!(voice.pump(&mut session).sends.is_empty());
+    }
+
+    /// The take ended before its cancel was answered, and the next one was
+    /// asked for meanwhile: the answer isn't about that one.
+    #[test]
+    fn a_late_cancel_answer_leaves_the_next_take_opening() {
+        let (mut voice, mut session) = seeded();
+        voice.apply(
+            &mut session,
+            &event(1, VOICE_UPDATE, status(true, true, false)),
+        );
+        assert!(voice.cancel());
+        let (cancel, _) = sent(&voice.pump(&mut session));
+        voice.apply(
+            &mut session,
+            &event(2, VOICE_UPDATE, status(true, false, false)),
+        );
+        assert!(voice.toggle());
+        voice.apply(&mut session, &ok(&cancel, json!({"ok": true})));
+        assert_eq!(voice.machine().phase(), VoicePhase::Starting);
+        assert_eq!(sent(&voice.pump(&mut session)).1, "voice_start");
+        assert!(voice.recording(), "Esc cancels it");
+    }
+
+    #[test]
+    fn an_inconclusive_start_check_preserves_esc_until_cancel_is_acknowledged() {
+        let (mut voice, mut session) = seeded();
+        assert!(voice.toggle());
+        let start = voice.pump(&mut session);
+        voice.apply(&mut session, &ok(&sent(&start).0, json!({"ok": true})));
+        voice.expire(&mut session, start.sends[0].generation);
+        let (check, _) = sent(&voice.pump(&mut session));
+        assert!(voice.cancel());
+        voice.apply(&mut session, &ok(&check, status(true, false, false)));
+        assert!(voice.recording(), "idle also describes a slow startup");
+        let (cancel, method) = sent(&voice.pump(&mut session));
+        assert_eq!(method, "voice_cancel");
+        voice.apply(&mut session, &ok(&cancel, json!({"ok": true})));
+        assert_eq!(voice.machine().phase(), VoicePhase::Idle);
+        assert!(voice.pump(&mut session).sends.is_empty());
+    }
+
+    #[test]
+    fn a_startup_resync_cannot_override_a_newer_recording_event_or_esc() {
+        let (mut voice, mut session) = seeded();
+        assert!(voice.toggle());
+        let (start, _) = sent(&voice.pump(&mut session));
+        voice.apply(&mut session, &ok(&start, json!({"ok": true})));
+        voice.rearm();
+        let (read, method) = sent(&voice.pump(&mut session));
+        assert_eq!(method, "voice_status");
+        voice.apply(
+            &mut session,
+            &event(1, VOICE_UPDATE, status(true, true, false)),
+        );
+        assert!(voice.cancel());
+        voice.apply(&mut session, &ok(&read, status(true, false, false)));
+        assert_eq!(voice.machine().phase(), VoicePhase::Recording);
+        assert_eq!(sent(&voice.pump(&mut session)).1, "voice_cancel");
+    }
+
+    #[test]
+    fn a_late_check_cannot_hide_an_open_mic_or_cancel_the_next_take() {
+        for finished in [false, true] {
+            let (mut voice, mut session) = seeded();
+            assert!(voice.toggle());
+            let start = voice.pump(&mut session);
+            voice.apply(&mut session, &ok(&sent(&start).0, json!({"ok": true})));
+            voice.expire(&mut session, start.sends[0].generation);
+            let (check, _) = sent(&voice.pump(&mut session));
+            voice.apply(
+                &mut session,
+                &event(1, VOICE_UPDATE, status(true, true, false)),
+            );
+            assert!(voice.cancel());
+            if finished {
+                voice.apply(
+                    &mut session,
+                    &event(2, VOICE_UPDATE, status(true, false, false)),
+                );
+                assert!(voice.toggle());
+            }
+            voice.apply(&mut session, &ok(&check, status(true, false, false)));
+            let expected = if finished {
+                "voice_start"
+            } else {
+                "voice_cancel"
+            };
+            assert_eq!(sent(&voice.pump(&mut session)).1, expected);
+        }
+    }
+
+    #[test]
+    fn an_early_failure_is_not_reopened_by_the_start_reply() {
+        let (mut voice, mut session) = seeded();
+        assert!(voice.toggle());
+        let (id, _) = sent(&voice.pump(&mut session));
+        assert!(!voice.stop());
+        let mut failed = status(true, false, false);
+        failed["error"] = json!("capture_failed");
+        let applied = voice.apply(&mut session, &event(1, VOICE_UPDATE, failed));
+        assert_eq!(applied.error, Some(VoiceError::CaptureFailed));
+        let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
+        assert_eq!(voice.machine().phase(), VoicePhase::Idle);
+        assert!(voice.pump(&mut session).sends.is_empty());
+        assert!(voice.toggle(), "a new start is possible");
     }
 
     #[test]
@@ -806,14 +1171,20 @@ mod tests {
         assert!(voice.toggle());
         let applied = voice.pump(&mut session);
         let generation = applied.sends[0].generation;
+        let (start, _) = sent(&applied);
         assert!(voice.expire(&mut session, generation + 1).report.is_none());
         assert_eq!(
             voice.expire(&mut session, generation).report,
             Some(Report::Timeout)
         );
         assert!(session.pending().is_none());
-        let (_, method) = sent(&voice.pump(&mut session));
+        assert_eq!(voice.machine().phase(), VoicePhase::Idle);
+        let (id, method) = sent(&voice.pump(&mut session));
         assert_eq!(method, "voice_status", "the unknown outcome is read");
+        let _ = voice.apply(&mut session, &ok(&start, json!({"ok": true})));
+        assert_eq!(voice.machine().phase(), VoicePhase::Idle);
+        let _ = voice.apply(&mut session, &ok(&id, status(true, true, false)));
+        assert_eq!(voice.machine().phase(), VoicePhase::Recording);
     }
 
     #[test]
@@ -825,6 +1196,72 @@ mod tests {
         assert!(!voice.available());
         assert!(voice.pump(&mut session).sends.is_empty(), "never retried");
         assert!(!voice.toggle());
+    }
+
+    /// On a loaded computer the first status comes after its deadline: it
+    /// counts then, once, whatever else waits for its answer. No other
+    /// answer does, and neither does it for the next backend.
+    #[test]
+    fn a_seed_that_answers_late_shows_the_mic() {
+        let late = || {
+            let (mut voice, mut session) = ready();
+            let seed = voice.pump(&mut session);
+            assert!(
+                voice
+                    .expire(&mut session, seed.sends[0].generation)
+                    .report
+                    .is_none()
+            );
+            let _busy = session
+                .issue(pi_rpc::desktop_rpc::DesktopMethod::GetSnapshot)
+                .unwrap();
+            (voice, session, sent(&seed).0)
+        };
+        let (mut voice, mut session, id) = late();
+        let busy = session.pending().unwrap().0.to_string();
+        voice.apply(&mut session, &ok("desktop-99", status(true, false, false)));
+        assert!(!voice.available(), "not the answer to it");
+        let applied = voice.apply(&mut session, &ok(&id, status(true, false, false)));
+        assert!(applied.report.is_none());
+        assert!(voice.available());
+        assert!(voice.machine().installed());
+        assert_eq!(session.pending().unwrap().0, busy, "it still waits");
+        voice.apply(&mut session, &ok(&id, status(true, true, false)));
+        assert_eq!(voice.machine().phase(), VoicePhase::Idle, "only once");
+        session.abandon();
+        assert!(voice.pump(&mut session).sends.is_empty(), "nothing asked");
+
+        // What the voice told meanwhile is newer.
+        let (mut voice, mut session, id) = late();
+        voice.apply(
+            &mut session,
+            &event(1, VOICE_UPDATE, status(true, true, false)),
+        );
+        voice.apply(&mut session, &ok(&id, status(true, false, false)));
+        assert_eq!(voice.machine().phase(), VoicePhase::Recording);
+
+        // With events lost meanwhile it may be old: the status is read again,
+        // once it came.
+        let (mut voice, mut session, id) = late();
+        voice.rearm();
+        session.abandon();
+        assert!(voice.pump(&mut session).sends.is_empty(), "not before");
+        voice.apply(&mut session, &ok(&id, status(true, false, false)));
+        assert_eq!(sent(&voice.pump(&mut session)).1, "voice_status");
+
+        // One that says it has no voice stays quiet.
+        let (mut voice, mut session, id) = late();
+        let applied = voice.apply(&mut session, &error(&id, "voice_unavailable"));
+        assert!(applied.report.is_none() && applied.error.is_none());
+        session.abandon();
+        assert!(!voice.available());
+        assert!(voice.pump(&mut session).sends.is_empty());
+
+        let (mut voice, mut session, id) = late();
+        voice.reset();
+        voice.set_capabilities(capabilities(VOICE_METHODS, &[VOICE_UPDATE]));
+        voice.apply(&mut session, &ok(&id, status(true, false, false)));
+        assert!(!voice.available(), "another backend's");
     }
 
     #[test]
@@ -881,7 +1318,13 @@ mod tests {
         assert!(voice.toggle());
         let (id, _) = sent(&voice.pump(&mut session));
         let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
-        assert!(voice.stop(), "the mic is opening: a send cuts it");
+        assert!(!voice.stop(), "a start reply does not mean the mic is open");
+        assert!(voice.pump(&mut session).sends.is_empty());
+        let _ = voice.apply(
+            &mut session,
+            &event(1, VOICE_UPDATE, status(true, true, false)),
+        );
+        assert!(voice.stop(), "a send cuts the open mic");
         let (id, method) = sent(&voice.pump(&mut session));
         assert_eq!(method, "voice_stop");
         let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
@@ -961,8 +1404,10 @@ mod tests {
         assert_eq!(voice.machine().partial(), Some("hola"));
         // Esc's cancel discards the audio and the live text with it.
         assert!(voice.cancel());
+        assert!(!voice.toggle(), "do not overwrite the queued cancel");
         let (id, method) = sent(&voice.pump(&mut session));
         assert_eq!(method, "voice_cancel");
+        assert!(!voice.toggle(), "do not stop behind a pending cancel");
         let _ = voice.apply(&mut session, &ok(&id, json!({"ok": true})));
         assert_eq!(voice.machine().partial(), None);
     }

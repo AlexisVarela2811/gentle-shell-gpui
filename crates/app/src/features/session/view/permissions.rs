@@ -147,7 +147,9 @@ impl SessionView {
                             )
                             .when(is_current, |this| {
                                 this.child(
-                                    Icon::new(IconName::Check).small().text_color(ui::accent()),
+                                    Icon::new(IconName::Check)
+                                        .small()
+                                        .text_color(ui::accent_icon()),
                                 )
                             })
                             .on_click(cx.listener(

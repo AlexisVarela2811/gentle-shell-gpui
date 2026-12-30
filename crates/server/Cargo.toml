@@ -18,6 +18,11 @@ anyhow.workspace = true
 async-channel.workspace = true
 serde_json.workspace = true
 pi-rpc = { path = "../pi-rpc" }
+# The phone client's theme (`theme.rs`): gentle-core's pure theme model, and
+# the app's data folder its settings and themes live in. Both already in
+# Cargo.lock.
+gentle-core = { path = "../core" }
+dirs = "7"
 dunce = "1"
 # Windows: the local endpoint's token, random and compared in constant time.
 # Both already in Cargo.lock through pi-rpc.
@@ -31,6 +36,10 @@ httparse = "1.10"
 # through pi-rpc and the app.
 base64 = "0.22"
 ureq = { version = "3", features = ["platform-verifier"] }
+
+# Windows version info (`build.rs`); already in Cargo.lock through the app.
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
 
 [target.'cfg(unix)'.dependencies]
 # PTY and controlling-terminal syscalls (Linux and macOS terminals); already

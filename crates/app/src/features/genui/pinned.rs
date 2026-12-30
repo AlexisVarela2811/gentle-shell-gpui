@@ -12,14 +12,8 @@ use super::Surface;
 use super::diagram::DiagramEvent;
 use crate::shared::{language, ui};
 
-/// `pinned` as (id, surface, title), `shown` the tab on top; a surface
-/// shown expanded gets a note in its place (a view is drawn in one place).
-pub fn panel(
-    pinned: &[(String, Surface, String)],
-    shown: &str,
-    expanded: Option<&str>,
-    cx: &App,
-) -> AnyElement {
+/// `pinned` as (id, surface, title), `shown` the tab on top.
+pub fn panel(pinned: &[(String, Surface, String)], shown: &str, cx: &App) -> AnyElement {
     let unpin_tip = language::text(cx, "genui.pinned.unpin");
     let tabs = h_flex()
         .id("genui-pinned-tabs")
@@ -87,20 +81,11 @@ pub fn panel(
     let body = pinned
         .iter()
         .find(|(id, ..)| id == shown)
-        .map(|(id, surface, _)| {
-            if expanded == Some(id.as_str()) {
-                div()
-                    .p_4()
-                    .text_size(rems(12. / 16.))
-                    .text_color(ui::faint())
-                    .child(language::text(cx, "genui.pinned.expanded"))
-                    .into_any_element()
-            } else {
-                surface
-                    .view()
-                    .cached(StyleRefinement::default().size_full())
-                    .into_any_element()
-            }
+        .map(|(_, surface, _)| {
+            surface
+                .view()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element()
         });
     v_flex()
         .id("genui-pinned")

@@ -145,6 +145,28 @@ pub fn clock(ms: i64, offset_secs: i64) -> String {
     format!("{hour}:{minute:02} {meridiem}")
 }
 
+/// [`clock`] as the interface language writes it: `5:30 p.m.` on a 12-hour clock
+/// (`usage.clock.hours` is `12`), `17:30` on a 24-hour one.
+pub fn clock_text(ms: i64, offset_secs: i64, text: &dyn Fn(&'static str) -> String) -> String {
+    let time_of_day = (ms.div_euclid(1000) + offset_secs).rem_euclid(DAY);
+    let (mut hour, minute) = (time_of_day / HOUR, (time_of_day % HOUR) / MINUTE);
+    if text("usage.clock.hours") == "24" {
+        return format!("{hour}:{minute:02}");
+    }
+    let meridiem = text(if hour >= 12 {
+        "usage.clock.pm"
+    } else {
+        "usage.clock.am"
+    });
+    if hour >= 12 {
+        hour -= 12;
+    }
+    if hour == 0 {
+        hour = 12;
+    }
+    format!("{hour}:{minute:02} {meridiem}")
+}
+
 /// "Mar 4" in English, for the remote session status, which is not in the
 /// catalog yet; everything else draws dates with [`short_date`].
 pub fn day_label(day: i64) -> String {
@@ -242,16 +264,19 @@ mod tests {
         assert_eq!(parse_iso_ms("2025-11-06"), Some(1_762_387_200_000));
         assert_eq!(parse_iso_ms("nope"), None);
         assert_eq!(civil_from_days(days_from_civil(2024, 2, 29)), (2024, 2, 29));
-        assert_eq!(format_reset(Some(NOW + 30 * 60_000), NOW), "resets in 30m");
         assert_eq!(
-            format_reset(Some(NOW + (2 * 3600 + 5 * 60) * 1000), NOW),
+            format_reset(Some(NOW + 30 * 60_000), NOW, &read("en")),
+            "resets in 30m"
+        );
+        assert_eq!(
+            format_reset(Some(NOW + (2 * 3600 + 5 * 60) * 1000), NOW, &read("en")),
             "resets in 2h 5m"
         );
         assert_eq!(
-            format_reset(Some(NOW + (3 * 86400 + 4 * 3600) * 1000), NOW),
+            format_reset(Some(NOW + (3 * 86400 + 4 * 3600) * 1000), NOW, &read("en")),
             "resets in 3d 4h"
         );
-        assert_eq!(format_reset(Some(NOW - 1), NOW), "resets now");
+        assert_eq!(format_reset(Some(NOW - 1), NOW, &read("en")), "resets now");
         assert_eq!(window_label(18_000), "5h");
         assert_eq!(window_label(604_800), "week");
     }
