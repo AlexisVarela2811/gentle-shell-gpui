@@ -610,15 +610,18 @@ struct Theirs {
 }
 
 impl Theirs {
-    fn start(machine: &Machine, port: u16) -> Self {
+    fn start(machine: &Machine) -> Self {
         machine.put("theirs", "");
+        // Any free port: a fixed one may be some other connection's.
+        let listener = std::net::TcpListener::bind((machine.address, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
         std::fs::create_dir_all(machine.dir.join("state")).unwrap();
         let saved = json!({"port": port, "machines": []}).to_string();
         std::fs::write(machine.dir.join("state/intercom.json"), saved).unwrap();
         let socket = machine.dir.join("home/theirs.sock");
         Self {
             _socket: std::os::unix::net::UnixListener::bind(socket).unwrap(),
-            port: Some(std::net::TcpListener::bind((machine.address, port)).unwrap()),
+            port: Some(listener),
         }
     }
 }
@@ -690,7 +693,7 @@ fn a_process_that_may_not_be_its_own_is_left_alone() {
 #[test]
 fn what_a_person_turned_on_by_hand_stays() {
     let (a, b) = two("hand");
-    let _theirs = Theirs::start(&a, 47481);
+    let _theirs = Theirs::start(&a);
     // Even under the name this server would give it.
     a.put("by-hand", "project\n");
     a.put("peers/two", "by hand\n");
@@ -993,7 +996,7 @@ fn a_session_of_an_intercom_cut_off_is_asked_again() {
 fn an_off_that_could_not_be_saved_is_saved_by_the_next() {
     let (a, b) = two("unsaved");
     // A person's intercom, which isn't stopped, so nothing else saves it.
-    let _theirs = Theirs::start(&a, 47484);
+    let _theirs = Theirs::start(&a);
     let (on_a, on_b) = (a.client(), b.client());
     turn_on((&a, &on_a), (&b, &on_b));
     let file = a.dir.join("state/intercom.json");
@@ -1014,7 +1017,7 @@ fn an_off_that_could_not_be_saved_is_saved_by_the_next() {
 #[test]
 fn a_persons_intercom_that_ends_is_replaced() {
     let (a, b) = two("ends");
-    let theirs = Theirs::start(&a, 47482);
+    let theirs = Theirs::start(&a);
     let (on_a, on_b) = (a.client(), b.client());
     a.open(&on_a);
     let sides = [((&a, &on_a), (&b, &on_b)), ((&b, &on_b), (&a, &on_a))];
@@ -1041,7 +1044,7 @@ fn a_persons_intercom_that_ends_is_replaced() {
 #[test]
 fn a_persons_intercom_at_another_address_is_said_and_left_alone() {
     let (a, b) = two("away");
-    let mut theirs = Theirs::start(&a, 47483);
+    let mut theirs = Theirs::start(&a);
     let (on_a, on_b) = (a.client(), b.client());
     a.open(&on_a);
     turn_on((&a, &on_a), (&b, &on_b));
