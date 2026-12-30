@@ -4519,6 +4519,8 @@
   "sessions.rename.failed": "No se pudo renombrar la sesión",
   "sessions.rename.not_a_session": "su archivo no es una sesión de Gentle Shell.",
   "sessions.rename.busy": "su Gentle Shell siguió escribiendo en ella. Inténtalo de nuevo.",
+  "sessions.rename.tab_changed": "la pestaña que la tiene abierta se cerró o cambió mientras tanto. Vuelve a abrir Sesiones e inténtalo de nuevo.",
+  "sessions.rename.no_answer": "su agente se detuvo antes de confirmar el nuevo nombre.",
   "sessions.delete.tooltip": "Mover a la papelera",
   "sessions.delete.title_prefix": "¿Eliminar la sesión",
   "sessions.delete.why": "Se mueve a la papelera, donde aún puedes recuperarla. Gentle Shell deja de listarla, aquí y en /resume de la terminal.",

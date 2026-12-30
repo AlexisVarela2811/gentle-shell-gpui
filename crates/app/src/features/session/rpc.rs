@@ -1915,17 +1915,35 @@ impl SessionView {
 
     /// RPC `set_session_name`; the tab title follows.
     pub fn rename(&mut self, name: String, cx: &mut Context<Self>) {
+        self.rename_answered(name, cx);
+    }
+
+    /// [`Self::rename`], and what the agent answers: named, or why not. The
+    /// channel closes without an answer when nothing was asked, or the agent
+    /// or the tab went before it answered. An answer is sent while this tab
+    /// is being updated: whoever waits for it reads it in a task of its own.
+    pub(crate) fn rename_answered(
+        &mut self,
+        name: String,
+        cx: &mut Context<Self>,
+    ) -> async_channel::Receiver<Result<(), String>> {
+        let (answer, answered) = async_channel::bounded(1);
         let name = name.trim().to_string();
         if name.is_empty() {
-            return;
+            return answered;
         }
         let command = json!({"type": "set_session_name", "name": name});
         self.request(command, cx, move |this, result, _| {
+            let refusal = this.refusal(&result);
             if this.report(result).is_some() {
                 // `sync_chrome` (after this) tells the window.
                 this.session_name = Some(name);
+                let _ = answer.try_send(Ok(()));
+            } else if let Some(why) = refusal {
+                let _ = answer.try_send(Err(why));
             }
         });
+        answered
     }
 
     /// The first prompt of a conversation without a name: ask the tab's
