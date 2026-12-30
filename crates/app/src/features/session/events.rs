@@ -297,6 +297,10 @@ impl SessionView {
                 );
             }
         }
+        if effects.settled || event["type"] == "compaction_end" {
+            // It waited for the agent to be idle.
+            self.sync_models_reload(cx);
+        }
         if effects.settled {
             // A read started before this turn ended may not include its last edits.
             self.refresh_git_after(Some(Instant::now()), cx);

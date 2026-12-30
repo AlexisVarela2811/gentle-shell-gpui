@@ -32,6 +32,40 @@ impl SessionView {
             .collect()
     }
 
+    /// The row `model` is on.
+    fn model_row(&self, model: &ModelInfo, cx: &App) -> Option<usize> {
+        self.filtered_models(cx).iter().position(|m| m.same(model))
+    }
+
+    /// The row an opened list highlights: the session's model, else the first.
+    fn first_row(&self, cx: &App) -> usize {
+        let current = self.models.current.as_ref();
+        current
+            .and_then(|current| self.model_row(current, cx))
+            .unwrap_or(0)
+    }
+
+    /// Offer `available`. A list replaced while the picker shows it keeps
+    /// the highlight on its model, which may be on another row now: Enter
+    /// picks what is highlighted.
+    pub(in crate::features::session) fn offer_models(
+        &mut self,
+        available: Vec<ModelInfo>,
+        cx: &App,
+    ) {
+        let highlighted = self
+            .live
+            .model_picker
+            .then(|| self.filtered_models(cx))
+            .and_then(|models| models.into_iter().nth(self.live.model_cursor));
+        self.models.available = available;
+        if self.live.model_picker {
+            self.live.model_cursor = highlighted
+                .and_then(|model| self.model_row(&model, cx))
+                .unwrap_or_else(|| self.first_row(cx));
+        }
+    }
+
     pub(crate) fn set_model_picker(
         &mut self,
         open: bool,
@@ -51,12 +85,8 @@ impl SessionView {
                 state.set_value("", window, cx);
                 state.focus(window, cx);
             });
-            self.live.model_cursor = self
-                .models
-                .current
-                .as_ref()
-                .and_then(|current| self.filtered_models(cx).iter().position(|m| m == current))
-                .unwrap_or(0);
+            self.live.model_cursor = self.first_row(cx);
+            self.want_models_reload(cx);
         } else {
             self.focus_composer(window, cx);
         }
@@ -272,7 +302,7 @@ impl SessionView {
                                 .child(ui::section_label(provider.to_string())),
                         );
                     }
-                    let is_current = current.as_ref() == Some(model);
+                    let is_current = current.as_ref().is_some_and(|m| m.same(model));
                     let pick = model.clone();
                     let weak = weak.clone();
                     list = list.child(
