@@ -716,6 +716,12 @@ impl Machine {
         self.state == State::Connected && self.listed
     }
 
+    /// Nothing more is awaited to know its sessions: it listed them, or it
+    /// can't be reached.
+    pub(crate) fn resolved(&self) -> bool {
+        self.sessions_known() || matches!(self.state, State::Unreachable(_) | State::Refused(_))
+    }
+
     /// All it runs is known: its sessions and, when it offers terminals,
     /// its shells, listed apart. Until then none listed doesn't mean none.
     pub(crate) fn inventory_known(&self) -> bool {

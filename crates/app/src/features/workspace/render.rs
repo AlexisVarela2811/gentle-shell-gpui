@@ -261,6 +261,7 @@ impl Render for Workspace {
         // Tabs opened since the last frame get their opening stamp.
         self.sync_tab_stamps();
         self.expire_tab_anchor();
+        self.sync_welcomes(cx);
         // A workspace restored with no tabs has no pane to take the keyboard and
         // never passes through `activate`, so the window is left with nothing
         // focused: the leader's guide opens (it is a window-level interceptor)

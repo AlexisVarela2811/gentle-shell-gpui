@@ -80,6 +80,7 @@ pub(crate) mod tab_order;
 mod tab_panel;
 mod tabs;
 mod view;
+mod welcomes;
 mod which_key;
 
 pub(crate) use all_sessions::SessionKey;
@@ -645,6 +646,8 @@ pub struct Workspace {
     /// When the Command center went on screen, while it is there
     /// ([`Self::show_command_center`]). Never saved: every launch shows it.
     home: Option<std::time::Instant>,
+    /// Whether the Command center welcomed when the window was last drawn.
+    welcomed: welcomes::Welcomes,
     /// Its screen, made the first time it shows and kept: what is chosen and
     /// written there outlives leaving it.
     command_center: Option<(
@@ -961,6 +964,7 @@ impl Workspace {
             tab_stamps: HashMap::new(),
             last_stamp: 0,
             home: None,
+            welcomed: Default::default(),
             command_center: None,
             overlay: None,
             floating_terminal: None,

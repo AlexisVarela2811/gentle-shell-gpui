@@ -1431,6 +1431,7 @@ pub(super) mod tests {
                         tab_stamps: HashMap::new(),
                         last_stamp: 0,
                         home: None,
+                        welcomed: Default::default(),
                         command_center: None,
                         overlay: None,
                         floating_terminal: None,
