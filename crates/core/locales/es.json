@@ -3373,6 +3373,7 @@
   "browser.profile_tip": "Donde esta página guarda sus cookies y sesiones",
   "browser.reload": "Recargar",
   "browser.open_external": "Abrir en tu navegador",
+  "browser.needs_x11": "Las páginas no pueden mostrarse dentro de esta ventana: el navegador integrado necesita X11 y la ventana está en Wayland. Si tu sesión tiene XWayland, inicia la app con GENTLE_SHELL_GPUI_WAYLAND=0 para usarlo.",
   "browser.mode.float": "Flotar",
   "browser.mode.keep_floating": "Mantener flotando",
   "browser.mode.dock": "Anclar a la derecha",
