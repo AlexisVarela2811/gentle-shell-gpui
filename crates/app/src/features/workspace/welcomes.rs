@@ -14,19 +14,37 @@ pub(super) enum Welcomes {
     Unknown,
 }
 
+/// What reads the `settings.json` of the agents that run for `cwd`.
+#[cfg(not(all(test, unix)))]
+fn agent_settings(cwd: PathBuf, _: &App) -> impl FnOnce() -> Option<String> + Send + 'static {
+    use crate::features::backend;
+    move || backend::agent_settings(&backend::for_tab(&cwd))
+}
+
+#[cfg(all(test, unix))]
+fn agent_settings(_: PathBuf, cx: &App) -> impl FnOnce() -> Option<String> + Send + 'static {
+    let settings = cx.try_global::<TestSettings>().map(|it| it.0.clone());
+    move || settings
+}
+
+/// What the agents' `settings.json` says in a test, which never reads the one
+/// of whoever runs it.
+#[cfg(all(test, unix))]
+pub(super) struct TestSettings(pub String);
+
+#[cfg(all(test, unix))]
+impl Global for TestSettings {}
+
 impl Workspace {
     /// Whether the Command center shows with nothing open: no tab of any
     /// kind, and no session on any machine, also as last seen on one out of
     /// reach. Once it welcomes, a machine that comes later is no reason to
     /// stop until it lists a session.
     pub(super) fn welcomes(&self, cx: &App) -> Welcomes {
-        let machines = remote::get(cx).map_or(&[][..], |state| state.machines());
-        if self.home.is_none()
-            || self.spaces.iter().any(|space| !space.tabs.is_empty())
-            || machines.iter().any(|machine| !machine.sessions.is_empty())
-        {
+        if self.home.is_none() || !self.nothing_open(cx) {
             return Welcomes::No;
         }
+        let machines = remote::get(cx).map_or(&[][..], |state| state.machines());
         if self.welcomed == Welcomes::Yes || machines.iter().all(remote::Machine::resolved) {
             Welcomes::Yes
         } else {
@@ -34,8 +52,15 @@ impl Workspace {
         }
     }
 
+    fn nothing_open(&self, cx: &App) -> bool {
+        let machines = remote::get(cx).map_or(&[][..], |state| state.machines());
+        self.spaces.iter().all(|space| space.tabs.is_empty())
+            && machines.iter().all(|machine| machine.sessions.is_empty())
+    }
+
     /// Keep what it says now, before the window is drawn by it. The sidebar
-    /// slides when that takes it away or brings it.
+    /// slides when that takes it away or brings it, and the Command center
+    /// greets.
     pub(super) fn sync_welcomes(&mut self, cx: &mut Context<Self>) {
         let was_open = self.navigation_visible();
         self.welcomed = self.welcomes(cx);
@@ -43,6 +68,36 @@ impl Workspace {
             self.tabs_sidebar_motion
                 .retarget(was_open, cx.reduce_motion());
         }
+        let Some((view, _)) = &self.command_center else {
+            return;
+        };
+        let welcomes = self.welcomed == Welcomes::Yes && self.selected_machine.is_none();
+        let (nothing_open, covers) = (self.nothing_open(cx), self.overlay.is_some());
+        let begins = view.update(cx, |view, cx| {
+            view.follow_welcomes(welcomes, nothing_open, covers, cx)
+        });
+        if begins {
+            self.read_default_model(cx);
+        }
+    }
+
+    /// Tell the welcome the default model of a new session, read off the UI
+    /// thread from where its agent will run.
+    pub(super) fn read_default_model(&self, cx: &mut Context<Self>) {
+        let Some((view, _)) = self.command_center.as_ref() else {
+            return;
+        };
+        let view = view.downgrade();
+        let settings = agent_settings(self.active_cwd(cx), cx);
+        let read = cx.background_executor().spawn(async move {
+            let settings = serde_json::from_str(&settings()?).ok()?;
+            gentle_core::agent_settings::default_model(&settings)
+        });
+        cx.spawn(async move |_, cx| {
+            let model = read.await.map(|found| found.model);
+            let _ = view.update(cx, |view, cx| view.set_model(model, cx));
+        })
+        .detach();
     }
 }
 

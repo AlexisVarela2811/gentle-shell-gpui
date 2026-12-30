@@ -1121,11 +1121,7 @@ impl Workspace {
                     return;
                 }
                 let _ = this.update_in(cx, |this, window, cx| {
-                    // The explorer a launch without workspaces opened gives
-                    // way: its empty state reopens it.
-                    let asking = this.spaces.is_empty()
-                        && matches!(this.overlay, Some((Overlay::Explorer(_), _)));
-                    if this.overlay.is_none() || asking {
+                    if this.overlay.is_none() {
                         this.open_onboarding(Some(probe), window, cx);
                     }
                 });

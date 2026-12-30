@@ -36,30 +36,34 @@ fn since(at: Instant, cx: &App) -> Duration {
     cx.background_executor().now().saturating_duration_since(at)
 }
 
-/// Reduced motion, Scene motion Still or power saving.
-fn still(cx: &App) -> bool {
+/// Whether nothing moves: reduced motion, Scene motion Still or power saving.
+pub fn still(cx: &App) -> bool {
     cx.reduce_motion() || backdrop::motion_now(cx) == Motion::Still
 }
 
-/// Open the rose, unless there is one, also closing.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the welcome will greet with it")
-)]
+/// Open the rose, unless there is one. One that closes gives way.
 pub fn greet(cx: &mut App) {
-    if is_in_view(cx) {
+    show(still(cx), cx);
+}
+
+/// The same, open and at rest from the start: it greeted before.
+pub fn at_rest(cx: &mut App) {
+    show(true, cx);
+}
+
+fn show(still: bool, cx: &mut App) {
+    if bloom(cx).is_some_and(|bloom| bloom.closing.is_none()) {
         return;
     }
     let bloom = Bloom {
         since: cx.background_executor().now(),
-        still: still(cx),
+        still,
         closing: None,
     };
     cx.set_global(InView(Some(bloom)));
 }
 
 /// Close the rose and let go of it.
-#[cfg_attr(not(test), expect(dead_code, reason = "the welcome will close it"))]
 pub fn close(cx: &mut App) {
     let Some(bloom) = bloom(cx).filter(|bloom| bloom.closing.is_none()) else {
         return;
@@ -68,29 +72,35 @@ pub fn close(cx: &mut App) {
         cx.set_global(InView(None));
         return;
     }
-    let closing = Some((cx.background_executor().now(), bloom.moment(cx).0));
+    let began = cx.background_executor().now();
+    let closing = Some((began, bloom.moment(cx).0));
     cx.set_global(InView(Some(Bloom { closing, ..bloom })));
     // By the clock: a window nobody sees paints no frames.
     cx.spawn(async move |cx| {
         cx.background_executor().timer(CLOSES).await;
-        cx.update(|cx| cx.set_global(InView(None)));
+        cx.update(|cx| {
+            // Not one that came meanwhile.
+            let closing = self::bloom(cx).and_then(|bloom| bloom.closing);
+            if closing.is_some_and(|(at, _)| at == began) {
+                cx.set_global(InView(None));
+            }
+        });
     })
     .detach();
 }
 
 /// Whether there is a rose: opening, at rest or closing.
-#[cfg_attr(not(test), expect(dead_code, reason = "the welcome will ask"))]
+#[cfg(test)]
 pub fn is_in_view(cx: &App) -> bool {
     bloom(cx).is_some()
 }
 
-/// How long ago the rose began to open, by the executor's clock.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the welcome's box will follow it")
-)]
+/// How long ago the rose began to open, by the executor's clock: at least all
+/// it takes for one that was at rest from the start.
 pub fn opened_for(cx: &App) -> Option<Duration> {
-    Some(since(bloom(cx)?.since, cx))
+    let bloom = bloom(cx)?;
+    let long = since(bloom.since, cx);
+    Some(if bloom.still { long.max(OPENS) } else { long })
 }
 
 impl Bloom {
@@ -124,6 +134,21 @@ fn rest_over(palette: &ui::Palette, sky: &[u32]) -> f32 {
     let mut grounds = vec![rgb(palette.window_bg)];
     grounds.extend(sky.iter().map(|&color| Rgb::hex(color)));
     rose::readable_rest(rgb(palette.muted), rgb(palette.accent), &grounds)
+}
+
+/// How strong [`veil`] is.
+const VEIL: f64 = 0.8;
+
+/// A soft patch of ground behind text over the rose, whatever the theme has
+/// for a sky.
+pub fn veil() -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: ui::popover_bg().opacity(VEIL as f32),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(16.),
+        spread_radius: px(6.),
+        inset: false,
+    }]
 }
 
 /// The rose's own view, so its frames paint nothing else.
@@ -194,13 +219,13 @@ mod tests {
     use std::time::Duration;
 
     use gentle_core::contrast::{AA_TEXT, Rgb, ratio};
-    use gentle_core::rose::{self, CLOSES, Dot};
+    use gentle_core::rose::{self, CLOSES, Dot, OPENS};
     use gpui_kit::{
         App, AppContext as _, Context, Entity, Hsla, IntoElement, Quad, Render, Rgba, Styled as _,
         TestAppContext, VisualTestContext, Window, div, px, size,
     };
 
-    use super::{close, greet, is_in_view, opened_for, rest_over};
+    use super::{VEIL, at_rest, close, greet, is_in_view, opened_for, rest_over};
     use crate::shared::backdrop::{self, AppState, Motion, Shell};
     use crate::shared::themes::{self, Fonts, Glass, Themes};
     use crate::shared::ui;
@@ -360,6 +385,32 @@ mod tests {
         assert_eq!(home.later(100), 0);
     }
 
+    /// One that greeted before comes back open and at rest, also while it
+    /// closes, and the end of that takes nothing away.
+    #[gpui_kit::test]
+    fn it_comes_back_at_rest(cx: &mut TestAppContext) {
+        let mut home = Home::new(cx);
+        home.cx.update(|_, cx| greet(cx));
+        home.later(4000);
+        home.later(0);
+        let whole = home.quads().len();
+        home.cx.update(|_, cx| close(cx));
+        home.later(300);
+        home.cx.update(|_, cx| at_rest(cx));
+        home.later(0);
+        assert_eq!(home.quads().len(), whole);
+        assert_eq!(home.cx.update(|_, cx| opened_for(cx)), Some(OPENS));
+        home.later(1000);
+        assert!(home.cx.update(|_, cx| is_in_view(cx)));
+        assert_eq!(home.later(0), 0, "no frames");
+        // One that closes gives way to a greeting too.
+        home.cx.update(|_, cx| {
+            close(cx);
+            greet(cx);
+            assert_eq!(opened_for(cx), Some(Duration::ZERO));
+        });
+    }
+
     /// Behind other windows no frame is painted: it goes by the clock.
     #[gpui_kit::test]
     fn it_lets_go_without_a_frame(cx: &mut TestAppContext) {
@@ -423,6 +474,14 @@ mod tests {
                 assert!(!reads || over(ground) >= AA_TEXT, "{}", theme.name);
             }
             assert!(rest > 0., "{}: it goes", theme.name);
+            // The welcome's question is `fg`, with its veil.
+            let question = rgb(palette.fg);
+            let skies = sky.iter().map(|&sky| Rgb::hex(sky));
+            for ground in skies.chain([window]) {
+                let dotted = dot.over(f64::from(rest), ground);
+                let reads = ratio(question, rgb(palette.popover).over(VEIL, dotted));
+                assert!(reads >= AA_TEXT, "{}: {reads}", theme.name);
+            }
         }
     }
 }

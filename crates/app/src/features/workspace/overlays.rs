@@ -1687,11 +1687,7 @@ impl Workspace {
             &view,
             window,
             |this, view, event: &WelcomeEvent, window, cx| match event {
-                // First run has no workspace yet: the explorer follows.
-                WelcomeEvent::Close => {
-                    this.close_overlay(window, cx);
-                    this.ask_for_workspace(window, cx);
-                }
+                WelcomeEvent::Close => this.close_overlay(window, cx),
                 // Providers takes the window; closing it returns to the welcome.
                 WelcomeEvent::Setup(OnboardingEvent::SignIn) => {
                     this.resume_welcome = Some(view.clone());

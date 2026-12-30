@@ -116,6 +116,8 @@ impl CommandCenter {
         for start in &mut self.starting {
             start.left = false;
         }
+        // Also written with no key: dictated, or by an input method.
+        self.shows_whole(cx);
         cx.emit(CommandCenterEvent::Unsent);
         cx.notify();
     }
