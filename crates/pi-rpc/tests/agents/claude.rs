@@ -1861,6 +1861,40 @@ fn the_plan_limits_are_the_ones_claude_tells() {
     );
 }
 
+/// Claude tells its limits only when they change, and an app that opens again
+/// a session that never stopped, or another conversation in it, wasn't there.
+#[test]
+fn who_opens_the_session_again_is_told_the_plan_limits() {
+    let folder = with_claude();
+    let windows = json!({"five_hour": {"utilization": 0.35, "resetsAt": 1_798_800_000}});
+    let mut steps = vec![json!({"say": {"type": "rate_limit_event",
+        "rate_limit_info": {"status": "allowed", "unifiedWindows": windows}}})];
+    steps.extend(answers("Hi"));
+    folder.script(1, &steps);
+    let mut pi = folder.start();
+    pi.prompt("go");
+    pi.settled();
+    let event = |pi: &mut Translator| {
+        let part = json!({"method": "setWidget", "widgetKey": "gentle-desktop-rpc"});
+        desktop_payload(&pi.until(part))
+    };
+    let told = pi.all("extension_ui_request").into_iter();
+    let told = told.filter(|it| it["widgetKey"] == "gentle-desktop-rpc");
+    let mut told = told.map(desktop_payload);
+    let first = told.find(|said| said["event"] == "rate_limit").unwrap();
+    for new in [false, true] {
+        if new {
+            pi.get(json!({"type": "new_session"}));
+        }
+        let sequence = pi.desktop("get_snapshot", json!({}))["data"]["sequence"].clone();
+        let again = event(&mut pi);
+        assert_eq!(again["event"], "rate_limit");
+        // The next one, or the app would take it for a gap.
+        assert_eq!(again["seq"], sequence.as_u64().unwrap() + 1);
+        assert_eq!(again["data"], first["data"]);
+    }
+}
+
 // ── Claude's own subagents ────────────────────────────────────────────────
 
 #[test]

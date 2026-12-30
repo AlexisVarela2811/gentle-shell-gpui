@@ -139,6 +139,8 @@ pub(super) struct Pi {
     next_ui: u64,
     /// The Desktop RPC events sent.
     pub events: u64,
+    /// The plan's limits as last told.
+    limits: Option<Value>,
 }
 
 /// Writes a record, whole: any thread can.
@@ -193,6 +195,7 @@ impl Pi {
             retrying: false,
             next_ui: 0,
             events: 0,
+            limits: None,
         }
     }
 
@@ -203,6 +206,8 @@ impl Pi {
         self.next_ui = old.next_ui;
         self.events = old.events;
         self.broken = old.broken;
+        // The plan is the user's, not the conversation's.
+        self.limits = old.limits;
     }
 
     // ── Writing ──────────────────────────────────────────────────────────
@@ -321,8 +326,15 @@ impl Pi {
     pub fn plan_limits(&mut self, limits: Value) {
         let snapshot = json!({"provider": self.provider, "status": "ok", "fetchedAt": now_ms(),
             "limits": limits});
-        let data = json!({"source": "response", "snapshots": [snapshot]});
-        self.desktop_event("rate_limit", data);
+        self.limits = Some(json!({"source": "response", "snapshots": [snapshot]}));
+        self.tell_limits();
+    }
+
+    /// Tells the last known limits, when there are any.
+    pub fn tell_limits(&mut self) {
+        if let Some(limits) = self.limits.clone() {
+            self.desktop_event("rate_limit", limits);
+        }
     }
 
     /// Something the user should know that is no part of the talk.

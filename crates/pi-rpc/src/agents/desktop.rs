@@ -215,7 +215,11 @@ pub(super) fn request(
         }
         Some("get_snapshot") => {
             let data = json!({"sequence": pi.events, "state": {}});
-            (reply(""), Ok(data))
+            pi.reply(reply(""), Ok(data));
+            // An app that opens the session again asks this, and claude says
+            // its limits only when they change.
+            pi.tell_limits();
+            return None;
         }
         Some("get_permission_mode") => {
             // What the user chose: "Allow for this session" can leave claude
