@@ -114,9 +114,11 @@ pub(super) fn run(gentle_ai: &GentleAi, engram: Option<&Path>, home: &Path) -> R
         ),
     };
     let mut output = ran.map(|(_, stdout)| stdout).unwrap_or_default();
-    output.push_str(&String::from_utf8_lossy(
-        &std::fs::read(&log).unwrap_or_default(),
-    ));
+    let errors = std::fs::read(&log).unwrap_or_default();
+    let errors = String::from_utf8_lossy(&errors);
+    // It warns first that it writes in the user's folders. Here it doesn't.
+    let warned = errors.split_once("rerun with --scope=workspace.\n");
+    output.push_str(warned.map_or(&errors, |(_, rest)| rest.trim_start()));
     let lines: Vec<&str> = output.trim_end().lines().collect();
     let end = lines[lines.len().saturating_sub(OUTPUT_LINES)..].join("\n");
     let error = format!("gentle-ai {} {failure}\n{end}", gentle_ai.version);

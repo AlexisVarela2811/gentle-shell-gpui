@@ -217,6 +217,7 @@ extern "C" fn before_main() {
             for n in 1..=30 {
                 println!("{n}");
             }
+            eprintln!("WARNING: this will affect ALL workspaces; rerun with --scope=workspace.\n");
             eprintln!("Error: the state is locked");
             std::process::exit(3);
         }
