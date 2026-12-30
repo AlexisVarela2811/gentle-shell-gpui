@@ -247,7 +247,8 @@ export default function runAgent(pi) {
   function running() {
     if (engine) return engine;
     const started = engine = new Engine(session.cwd, {
-      asked: (dialog) => ask(started, dialog),
+      // One that ends has nobody to ask for.
+      asked: (dialog) => { if (engine === started) ask(started, dialog); },
       closed: (id) => {
         dialogs.get(id)?.abort();
         dialogs.delete(id);

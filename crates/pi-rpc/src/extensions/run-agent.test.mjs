@@ -67,7 +67,11 @@ process.stdin.on('data', (data) => {
     }
   }
 });
-process.stdin.on('end', () => { note('ended'); process.exit(0); });
+process.stdin.on('end', () => {
+  note('ended');
+  if (existsSync('asks-late')) say({ type: 'extension_ui_request', id: 'late', method: 'select', title: 'reviewer: Go?', options: ['Yes'] });
+  process.exitCode = 0;
+});
 `;
 
 const endings = new WeakMap();
@@ -251,6 +255,16 @@ test('an answered question keeps its mark, and one never shown has none', alone,
   await pi.tell('before_agent_start');
   for (const method of ['confirm', 'editor', 'unknown']) await pi.call('run_agent', { role: 'reviewer', task: JSON.stringify({ id: method, method, title: 'T' }) });
   assert.deepEqual(pi.widgets, ['confirm', 'editor'].map((id) => ({ key: `gentle-run-agents:question:${id}`, lines: [] })));
+});
+
+test('an engine that ends asks nothing in the next conversation', alone, async (t) => {
+  const asked = [];
+  const pi = await session(t, { ui: { select: async (title) => { asked.push(title); } } });
+  writeFileSync(join(pi.work, 'asks-late'), '');
+  await pi.tell('before_agent_start');
+  await pi.call('run_agent', { role: 'reviewer', task: 'x' });
+  await pi.tell('session_shutdown', { reason: 'new' });
+  assert.deepEqual([pi.seen().at(-1), asked], ['ended', []]);
 });
 
 test('a stop ends the agents a call waits for; a call nobody waits for is only left', alone, async (t) => {
