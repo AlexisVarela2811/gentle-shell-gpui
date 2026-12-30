@@ -8,11 +8,12 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const ASKS = fileURLToPath(new URL('../../src/agents/asks.mjs', import.meta.url));
-const { default: asks } = await import(ASKS);
+const SOURCE = new URL('../../src/agents/asks.mjs', import.meta.url);
+const ASKS = fileURLToPath(SOURCE);
+const { default: asks } = await import(SOURCE);
 const SHELL = [process.env.GENTLE_PI_DIR, join(homedir(), '.npm-global/lib/node_modules/gentle-pi'), join(homedir(), '.local/lib/node_modules/gentle-pi')]
   .filter(Boolean).map((dir) => join(dir, 'bin', 'gentle-shell.mjs')).find(existsSync);
 
@@ -126,6 +127,10 @@ async function model(t) {
 
 /** A Gentle Shell started as `run_agent` does, with nothing of the user's. */
 async function shell(t, mode, { extension = ASKS, tools = 'read,grep,edit,write,bash,codemode', without = ['--exclude-tools', 'mcp__*'], before = () => {} } = {}) {
+  let child, exited;
+  // Before the folder goes, and by its input: on Windows a kill leaves the Pi
+  // that it started.
+  t.after(async () => { child?.stdin.end(); await exited; }, { timeout: 30_000 });
   const dir = folder(t);
   const [work, home] = [join(dir, 'work'), join(dir, 'home')];
   mkdirSync(join(home, 'agent'), { recursive: true });
@@ -133,16 +138,18 @@ async function shell(t, mode, { extension = ASKS, tools = 'read,grep,edit,write,
   const provider = { baseUrl: await model(t), api: 'openai-completions', apiKey: 'none', models: [{ id: 'm' }] };
   writeFileSync(join(home, 'agent', 'models.json'), JSON.stringify({ providers: { fake: provider } }));
   const env = {
-    PATH: [dirname(process.execPath), '/usr/bin', '/bin'].join(':'), HOME: home, TMPDIR: dir,
+    PATH: [dirname(process.execPath), '/usr/bin', '/bin'].join(delimiter), HOME: home, TMPDIR: dir,
+    // Windows' own; its Git Bash is found by the last.
+    USERPROFILE: home, TEMP: dir, TMP: dir, ProgramFiles: process.env.ProgramFiles,
     GENTLE_SHELL_HOME: join(home, 'agent'), GENTLE_PI_CONFIG_HOME: join(home, 'config'), PI_OFFLINE: '1',
+    GENTLE_SHELL_NO_AUTO_SETUP: '1', // it would install from the network
     GENTLE_PI_AGENTS_CHILD: '1', GENTLE_SHELL_INTERACTIVE_HOST: '0', GENTLE_PI_PATH_CONSENT_PARENT_ASKS: '1',
     GENTLE_PI_PARENT_SUPER_YOLO: '0', GENTLE_SHELL_CHILD_MODE: mode,
   };
   const args = [SHELL, '--mode', 'rpc', '--session-dir', join(dir, 'sessions'), '--model', 'fake/m',
     ...without, '--tools', tools, ...(extension ? ['--extension', extension] : [])];
-  const child = spawn(process.execPath, args, { cwd: work, env });
-  const exited = new Promise((resolve) => child.on('exit', resolve));
-  t.after(async () => { child.kill(); await exited; });
+  child = spawn(process.execPath, args, { cwd: work, env });
+  exited = new Promise((resolve) => child.on('exit', resolve));
   let [rest, stderr] = ['', ''];
   const seen = [];
   let look = () => {};

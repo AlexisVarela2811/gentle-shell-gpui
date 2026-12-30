@@ -10,7 +10,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const EXTENSION = new URL('./run-agent.mjs', import.meta.url);
@@ -97,6 +97,12 @@ let loads = 0;
 async function session(t, { env = {}, ui = {}, mode, cwd, branch = [] } = {}) {
   // Nothing of the extension keeps this process open.
   const open = setInterval(() => {}, 1000);
+  let tell;
+  // Before the folder goes, where its engine works: Windows removes none in use.
+  t.after(async () => {
+    await tell?.('session_shutdown', { reason: 'quit' });
+    clearInterval(open);
+  });
   const work = join(folder(t), 'work');
   Object.assign(process.env, { GENTLE_SHELL_AGENTS_PROGRAM: process.execPath, GENTLE_SHELL_AGENTS_SESSIONS: '/s', GENTLE_SHELL_AGENTS_HARNESS: '/h', GENTLE_PI_AGENTS_CHILD: '' }, env);
   const { default: extension } = await import(`${EXTENSION}?${loads += 1}`);
@@ -111,13 +117,9 @@ async function session(t, { env = {}, ui = {}, mode, cwd, branch = [] } = {}) {
     sendMessage: (message, options) => told.push({ message, options }),
     events: { emit: (channel, { respond }) => { if (adapter && channel === 'gentle:yolo:host-ui') respond(adapter); } },
   });
-  const tell = (event, more = {}) => hooks.get(event)?.({ type: event, ...more }, context);
+  tell = (event, more = {}) => hooks.get(event)?.({ type: event, ...more }, context);
   const call = (name, args, { signal, turn = signal, onUpdate } = {}) => tools.get(name).execute('c', args, signal, onUpdate, { ...context, signal: turn });
   const tasks = () => widgets.at(-1)?.lines?.map((line) => JSON.parse(line));
-  t.after(async () => {
-    await tell('session_shutdown', { reason: 'quit' });
-    clearInterval(open);
-  });
   await tell('session_start', { reason: 'startup' });
   return { work, tools, commands, widgets, told, hooks, tell, call, tasks, seen: () => seenIn(work) };
 }
@@ -480,6 +482,10 @@ async function model(t) {
 
 /** A tab's Gentle Shell, with nothing of the user's. */
 async function shell(t, { program = process.execPath, env = {}, before = () => {}, extension = true, saved } = {}) {
+  let child, exited;
+  // Before the folder goes, and by its input: on Windows a kill leaves the Pi
+  // that it started.
+  t.after(async () => { child?.stdin.end(); await exited; }, { timeout: 30_000 });
   const dir = folder(t);
   const [work, home] = [join(dir, 'work'), join(dir, 'home')];
   mkdirSync(join(home, 'agent', 'agents'), { recursive: true });
@@ -493,13 +499,13 @@ async function shell(t, { program = process.execPath, env = {}, before = () => {
   const found = before({ dir, work, home });
   const args = [SHELL, '--mode', 'rpc', '--session-dir', join(dir, 'sessions'), '--model', 'fake/m',
     ...(saved ? ['--session', join(dir, saved)] : []), ...(extension ? ['--extension', fileURLToPath(EXTENSION)] : [])];
-  const child = spawn(process.execPath, args, { cwd: work, env: {
-    PATH: [dirname(process.execPath), '/usr/bin', '/bin'].join(':'), HOME: home, TMPDIR: dir,
+  child = spawn(process.execPath, args, { cwd: work, env: {
+    PATH: [dirname(process.execPath), '/usr/bin', '/bin'].join(delimiter), HOME: home, TMPDIR: dir,
+    USERPROFILE: home, TEMP: dir, TMP: dir, // Windows' own
     GENTLE_SHELL_HOME: join(home, 'agent'), GENTLE_PI_CONFIG_HOME: join(home, 'config'), PI_OFFLINE: '1',
     GENTLE_SHELL_INTERACTIVE_HOST: '1', GENTLE_SHELL_NO_AUTO_SETUP: '1',
     GENTLE_SHELL_AGENTS_PROGRAM: program, GENTLE_SHELL_AGENTS_SESSIONS: join(dir, 'agent-sessions'), GENTLE_SHELL_AGENTS_HARNESS: join(dir, 'harness'), ...env, ...found } });
-  const exited = new Promise((resolve) => child.on('exit', resolve));
-  t.after(async () => { child.kill(); await exited; });
+  exited = new Promise((resolve) => child.on('exit', resolve));
   let [rest, stderr] = ['', ''];
   const seen = [];
   child.stderr.setEncoding('utf8').on('data', (text) => { stderr += text; });

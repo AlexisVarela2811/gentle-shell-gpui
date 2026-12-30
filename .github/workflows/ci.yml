@@ -83,6 +83,7 @@ jobs:
       # install script runs (it brings gentle-ai), none of its dependencies'.
       - name: Tests in the real Gentle Shell
         shell: bash
+        timeout-minutes: 20 # its tests took 6 on macOS
         run: |
           set -euo pipefail
           # The version, and every dependency by its hash: .github/gentle-shell.
