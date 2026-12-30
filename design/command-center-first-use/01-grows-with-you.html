@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Command center · It grows with you</title>
+<style>
+:root{--bg:#060407;--fg:#F6EFF3;--muted:#A78E9B;--petal:#F095C8;--raised:#2A1523;--warning:#F2B86D;--success:#B4E7C7;--info:#A9C7EE;
+--tint:color-mix(in srgb,var(--fg) 40%,var(--petal));--window:color-mix(in srgb,var(--bg) 97%,var(--fg));--panel:color-mix(in srgb,var(--bg) 95.5%,var(--tint));
+--surface:color-mix(in srgb,var(--bg) 91%,var(--tint));--hover:color-mix(in srgb,var(--bg) 85%,var(--tint));--well:color-mix(in srgb,var(--bg) 98%,var(--tint));--edge:rgb(255 255 255 / 14%);
+--ui:system-ui,sans-serif;--mono:ui-monospace,monospace;--group-size:.625rem;--meta-size:.65625rem;--tab-size:.78125rem;--body-size:.875rem;--title-size:1rem;
+--gutter:.375rem;--gap:.5rem;--inset:.75rem;--section:1rem;--small-radius:.375rem;--row-radius:.5rem;--panel-radius:.75rem}
+*{box-sizing:border-box}[hidden]{display:none!important}
+html,body{margin:0;height:100%}
+body{background:var(--window);color:var(--fg);font:var(--body-size)/1.5 var(--ui);display:grid;grid-template-rows:2.25rem minmax(0,1fr);gap:var(--gutter);padding:var(--gutter)}
+h1,h2,h3,p,ul,ol{margin:0;padding:0}ul,ol{list-style:none}h2,h3{font-size:var(--body-size);font-weight:650}
+button,textarea,input{font:inherit;color:inherit}button{cursor:pointer;background:none;border:0;text-align:left}
+:focus-visible{outline:2px solid var(--petal);outline-offset:2px}
+svg{width:1.05rem;height:1.05rem;flex:none;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.chev{width:.85rem;height:.85rem;color:var(--muted)}
+.quiet{color:var(--muted);font-size:var(--tab-size)}
+.btn{display:inline-flex;align-items:center;gap:.45rem;min-height:2rem;padding:.3rem .7rem;border-radius:var(--row-radius);font-size:var(--tab-size)}
+.btn:hover{background:var(--hover)}
+.top{display:flex;align-items:center;gap:var(--gap);padding:0 .3rem;position:relative;z-index:3}.grow{flex:1}
+.work{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--gutter);min-height:0}
+.panel{background:var(--panel);border:1px solid var(--edge);border-radius:var(--panel-radius);min-width:0;min-height:0}
+
+/* The rose that greets: the ground of the first moment */
+#rose{position:fixed;inset:0;width:100%;height:100%;z-index:-1}
+[data-step="1"] main{background:none;border-color:transparent}
+[data-step="1"] .top .btn{background:var(--surface)}[data-step="1"] .top strong{text-shadow:0 0 .5rem var(--bg),0 0 .5rem var(--bg)}
+[data-step="1"] h1{text-shadow:0 0 1.25rem var(--bg),0 0 .5rem var(--bg)}
+.first{background:var(--surface);border-radius:var(--panel-radius);padding:var(--inset)}
+/* The box is born in the heart of the rose: a line that widens, then opens */
+.greets .box{animation:unfold 1s 1.2s both}
+.greets .box>*{animation:rise .45s 1.95s cubic-bezier(.22,1,.36,1) both}
+.greets h1{animation:rise .6s 1.9s cubic-bezier(.22,1,.36,1) both}
+.greets .first{animation:rise .6s 2.15s cubic-bezier(.22,1,.36,1) both}
+@keyframes unfold{0%{clip-path:inset(49.2% 50% round .75rem);background:var(--petal);border-color:var(--petal);animation-timing-function:cubic-bezier(.65,0,.35,1)}
+45%{clip-path:inset(49.2% 0 round .75rem);background:var(--petal);border-color:var(--petal);animation-timing-function:cubic-bezier(.22,1,.36,1)}
+100%{clip-path:inset(0 round .75rem)}}
+@keyframes rise{from{opacity:0;transform:translateY(.75rem)}}
+
+/* What there is at each moment */
+.has-side .work{grid-template-columns:15rem minmax(0,1fr)}
+[data-step="3"] .work{grid-template-columns:minmax(0,1fr) 3rem}
+[data-step="3"].has-side .work{grid-template-columns:15rem minmax(0,1fr) 3rem}
+.side,.rail,.now,.many{display:none}
+.has-side .side{display:block}
+[data-step="1"] .started,[data-step="2"] .none,[data-step="3"] .none{display:none}
+[data-step="3"] .rail{display:flex}
+[data-step="2"] .now{display:block}
+[data-step="3"] .many{display:grid}
+[data-step="2"] .first,[data-step="3"] .first{display:none}
+
+main{overflow:auto;padding:0 1.5rem 4.5rem}
+.talk{width:min(42rem,100%);margin:0 auto;padding-top:clamp(2rem,24vh,14rem);transition:padding-top .42s cubic-bezier(.22,1,.36,1)}
+[data-step="2"] .talk{padding-top:1.5rem}
+[data-step="3"] .talk{padding-top:1.5rem;width:100%}
+h1{font-size:1.625rem;line-height:1.25;font-weight:650;letter-spacing:-.015em;margin-bottom:1rem;text-wrap:balance}
+[data-step="2"] h1,[data-step="3"] h1{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);margin:0}
+.box{background:var(--surface);border:1px solid var(--edge);border-radius:var(--panel-radius);padding:var(--inset)}
+.box:focus-within{border-color:var(--petal)}
+.box textarea{display:block;width:100%;resize:none;border:0;background:none;padding:.25rem .3rem;min-height:4.5rem;outline:0;font-size:var(--title-size)}
+[data-step="2"] textarea,[data-step="3"] textarea{min-height:2.4rem}
+::placeholder{color:var(--muted);opacity:1}
+.box .foot{display:flex;flex-wrap:wrap;align-items:center;gap:.25rem;margin:.4rem 0 0 -.4rem}
+.btn.send{background:var(--petal);color:var(--bg);font-weight:650;padding:.3rem 1rem}
+.btn.send:hover{background:color-mix(in srgb,var(--petal) 88%,var(--fg))}
+.first{margin-top:var(--inset)}
+.first li button{width:100%;padding:.5rem .3rem;border-radius:var(--row-radius);color:var(--fg)}
+.first li button:hover{background:var(--hover)}
+.first .quiet{padding:0 .3rem .35rem}
+
+.side{padding:var(--inset) var(--gap);overflow:auto}
+.row{display:flex;align-items:center;gap:.5rem;width:100%;min-height:2rem;padding:.35rem .5rem;border-radius:var(--row-radius);font-size:var(--tab-size)}
+.row:hover{background:var(--hover)}.row[aria-current]{background:var(--raised);font-weight:600}
+.row span:first-child{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.side h2{font-size:var(--tab-size);font-weight:400;color:var(--muted);margin:1rem .5rem .25rem}
+.st{font-size:var(--tab-size);white-space:nowrap;color:var(--muted)}.st.busy{color:var(--petal)}.st.you{color:var(--warning)}.st.done{color:var(--success)}
+
+.now{width:min(42rem,100%);margin:1.75rem auto 0}
+.card{display:flex;flex-direction:column;justify-content:flex-start;width:100%;background:var(--surface);border:1px solid var(--edge);border-radius:var(--panel-radius);padding:var(--inset) var(--section)}
+button.card:hover{background:var(--hover)}
+.card .head{display:flex;width:100%;gap:var(--gap);align-items:baseline}.card .head b{flex:1;min-width:0;font-weight:650;overflow-wrap:anywhere}
+.steps{display:flex;width:100%;gap:.25rem;margin:.7rem 0 .35rem}.steps i{height:.2rem;flex:1;border-radius:1rem;background:var(--edge)}.steps i.on{background:var(--fg)}.steps i.at{background:var(--muted)}
+.card p{font-size:var(--tab-size)}
+.card.you{border-color:var(--warning)}
+.new{margin-top:1.25rem;display:grid;gap:.25rem;font-size:var(--tab-size)}
+.new p{color:var(--muted)}.new button{color:var(--fg);text-decoration:underline;text-underline-offset:.2em;padding:.25rem 0;font-size:var(--tab-size)}
+
+.many{grid-template-columns:minmax(0,1fr) 17rem;gap:2rem;margin-top:1.5rem;align-items:start}
+.many h2{margin-bottom:.6rem}.many h2 span{font-weight:400;color:var(--muted);font-size:var(--tab-size);margin-left:.4rem}
+.many section+section{margin-top:1.5rem}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(15rem,1fr));gap:var(--inset)}
+.need li{padding:0 0 1rem}.need li button{font-weight:600;padding:0}.need li button:hover{text-decoration:underline}.need li p{color:var(--muted);font-size:var(--tab-size)}
+.rail{flex-direction:column;align-items:center;gap:.25rem;padding:.5rem 0}.rail button{display:grid;place-items:center;width:2.25rem;height:2.25rem;border-radius:var(--row-radius);color:var(--muted)}.rail button:hover{background:var(--hover);color:var(--fg)}
+
+.tools{position:absolute;right:.3rem;top:2.4rem;width:21rem;max-width:calc(100vw - 1.5rem);padding:var(--gap);background:var(--surface)}
+.tools .row{min-height:2.25rem}.tools .row small{font-size:var(--tab-size);color:var(--muted);flex:none}
+
+/* Not part of the app */
+.preview{position:fixed;left:50%;bottom:1rem;translate:-50%;display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:.25rem;background:var(--fg);color:var(--bg);border-radius:var(--panel-radius);padding:.3rem;font-size:var(--tab-size);z-index:5;width:max-content;max-width:calc(100vw - 1rem)}
+.preview span{padding:0 .6rem}.preview button{padding:.35rem .7rem;border-radius:var(--row-radius);min-height:2rem}.preview button[aria-pressed=true]{background:var(--bg);color:var(--fg)}.preview :focus-visible{outline-color:var(--raised)}
+
+@media(max-width:1100px){.many{grid-template-columns:minmax(0,1fr)}.many .need{order:-1}}
+@media(max-width:820px){
+.has-side .work{grid-template-columns:minmax(0,1fr)}[data-step="3"].has-side .work{grid-template-columns:minmax(0,1fr) 3rem}
+.has-side .side{position:fixed;left:var(--gutter);top:2.9rem;bottom:var(--gutter);width:16rem;z-index:4;background:var(--surface)}
+main{padding-inline:.75rem}[data-step] textarea{min-height:3.8rem}.preview span{display:none}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style></head>
+<body data-step="1">
+<canvas id="rose" aria-hidden="true"></canvas>
+<header class="top">
+  <button class="btn" id="fold" aria-controls="side" aria-expanded="false" aria-label="Show the sidebar" title="Show the sidebar"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="12" rx="2"/><path d="M8 4v12"/></svg></button>
+  <strong style="font-weight:650;padding-left:.4rem">Gentle Shell</strong>
+  <span class="grow"></span>
+  <button class="btn" id="all" aria-expanded="false" aria-controls="tools">All tools <span class="quiet">⌘K</span></button>
+  <div class="panel tools" id="tools" hidden>
+    <button class="row"><span>Files</span><small>browse this folder</small></button>
+    <button class="row"><span>Git</span><small>changes and history</small></button>
+    <button class="row"><span>Terminal</span><small>a shell in this folder</small></button>
+    <button class="row"><span>Memory</span><small>what your agents remember</small></button>
+    <button class="row"><span>Profiles</span><small>a model for each role</small></button>
+    <button class="row"><span>Usage</span><small>what is left of your plans</small></button>
+    <button class="row"><span>Phone</span><small>answer from anywhere</small></button>
+    <button class="row"><span>Settings</span><small>theme, providers, keys</small></button>
+  </div>
+</header>
+<div class="work">
+  <nav class="panel side" id="side" aria-label="Sessions">
+    <button class="row" aria-current="page"><span>Command center</span></button>
+    <p class="quiet none" style="padding:.75rem .5rem">What you send shows here, by folder.</p>
+    <div class="started"><h2>storefront</h2>
+    <button class="row"><span data-title>Fix the login test</span><span class="st busy">working</span></button>
+    <div data-many hidden>
+      <button class="row"><span>Checkout copy</span><span class="st you">needs you</span></button>
+      <button class="row"><span>Release notes</span><span class="st">idle</span></button>
+      <h2>payments-api</h2>
+      <button class="row"><span>Retry failed refunds</span><span class="st busy">working</span></button>
+      <h2>studio, another machine</h2>
+      <button class="row"><span>Nightly tests</span><span class="st you">needs you</span></button>
+      <button class="row"><span>Installer check</span><span class="st done">finished</span></button>
+    </div></div>
+  </nav>
+  <main class="panel">
+    <form class="talk">
+      <h1><label for="say">What do you want to get done?</label></h1>
+      <div class="box">
+        <textarea id="say" rows="1" placeholder="Fix the login test that fails since yesterday"></textarea>
+        <div class="foot">
+          <button type="button" class="btn">in <b>storefront</b><svg class="chev" viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg></button>
+          <button type="button" class="btn">with <b>Opus 5.6</b><svg class="chev" viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg></button>
+          <span class="grow"></span>
+          <button class="btn send">Send</button>
+        </div>
+      </div>
+      <div class="first">
+        <p class="quiet">Or start with one of these</p>
+        <ul>
+          <li><button type="button">Explain how this project works</button></li>
+          <li><button type="button">Review what I changed today</button></li>
+          <li><button type="button">Run the tests and fix what fails</button></li>
+        </ul>
+      </div>
+    </form>
+    <section class="now" aria-label="Your session">
+      <button class="card"><span class="head"><b data-title>Fix the login test</b><span class="st busy">working</span></span>
+        <span class="steps" aria-hidden="true"><i class="on"></i><i class="at"></i><i></i></span>
+        <span class="quiet">Reading the test that fails, 1 of 3</span></button>
+      <div class="new"><p>You can send another task while this one goes on. When it needs you, it says so here.</p>
+        <button data-tools>See the files it changes</button></div>
+    </section>
+    <div class="many">
+      <div>
+        <section><h2>This computer <span>4 sessions</span></h2><div class="cards">
+          <button class="card you"><span class="head"><b>Checkout copy</b><span class="st you">needs you</span></span><span class="steps" aria-hidden="true"><i class="on"></i><i class="at"></i></span><span class="quiet">Choose the button text, 1 of 2</span></button>
+          <button class="card"><span class="head"><b data-title>Fix the login test</b><span class="st busy">working</span></span><span class="steps" aria-hidden="true"><i class="on"></i><i class="on"></i><i class="at"></i></span><span class="quiet">Running the whole suite, 2 of 3</span></button>
+          <button class="card"><span class="head"><b>Retry failed refunds</b><span class="st busy">working</span></span><span class="steps" aria-hidden="true"><i class="on"></i><i class="at"></i><i></i><i></i></span><span class="quiet">2 agents, 1 of 4</span></button>
+          <button class="card"><span class="head"><b>Release notes</b><span class="st">idle</span></span><span class="quiet">Finished an hour ago</span></button>
+        </div></section>
+        <section><h2>studio <span>2 sessions</span></h2><div class="cards">
+          <button class="card you"><span class="head"><b>Nightly tests</b><span class="st you">needs you</span></span><span class="quiet">Wants to delete the old snapshots</span></button>
+          <button class="card"><span class="head"><b>Installer check</b><span class="st done">finished</span></span><span class="quiet">No problems found</span></button>
+        </div></section>
+      </div>
+      <section class="need"><h2>2 sessions need you</h2><ul>
+        <li><button>Which text do we keep on the button?</button><p>Checkout copy, storefront</p></li>
+        <li><button>Delete the 40 old snapshots?</button><p>Nightly tests, studio</p></li></ul></section>
+    </div>
+  </main>
+  <nav class="panel rail" aria-label="Tools">
+    <button aria-label="Files" title="Files"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5.5h5l1.5 2H17v8H3z"/></svg></button>
+    <button aria-label="Git" title="Git"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="6" cy="5" r="1.8"/><circle cx="6" cy="15" r="1.8"/><circle cx="14" cy="7" r="1.8"/><path d="M6 6.8v6.4M14 8.8c0 3-4 2.4-7.4 4.6"/></svg></button>
+    <button aria-label="Usage" title="Usage"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 14.5a7 7 0 1 1 13 0M10 12l3-4"/></svg></button>
+  </nav>
+</div>
+<div class="preview" role="group" aria-label="Preview, not part of the app"><span>Preview</span>
+  <button aria-pressed="true" data-go="1">First time</button><button aria-pressed="false" data-go="2">First session</button><button aria-pressed="false" data-go="3">Many sessions</button><button id="again">Bloom again</button></div>
+<script>
+const $=(q)=>document.querySelector(q),all=(q)=>[...document.querySelectorAll(q)],say=$('#say'),tools=$('#tools'),opener=$('#all');
+function go(step){const was=document.body.dataset.step;document.body.dataset.step=step;document.body.classList.remove('greets');
+  if(step!==was){side(step!=='1'&&innerWidth>820);step==='1'?bloom():was==='1'&&close()}$('[data-many]').hidden=step!=='3';all('[data-go]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.go===step));
+  say.placeholder=step==='1'?'Fix the login test that fails since yesterday':'Give it another goal, or ask what is going on'}
+function show(open){tools.hidden=!open;opener.setAttribute('aria-expanded',open)}
+all('[data-go]').forEach(b=>b.onclick=()=>go(b.dataset.go));
+opener.onclick=()=>show(tools.hidden);$('[data-tools]').onclick=()=>{show(true);tools.querySelector('button').focus()};
+addEventListener('keydown',e=>{if(e.key==='Escape'&&!tools.hidden){show(false);opener.focus()}if((e.metaKey||e.ctrlKey)&&e.key==='k'){e.preventDefault();show(true)}});
+addEventListener('click',e=>{if(!e.target.closest('#tools,#all,[data-tools]'))show(false)});
+all('.first button').forEach(b=>b.onclick=()=>{say.value=b.textContent;say.focus()});
+function side(open){const how=open?'Hide the sidebar':'Show the sidebar',fold=$('#fold');document.body.classList.toggle('has-side',open);
+  fold.setAttribute('aria-expanded',open);fold.setAttribute('aria-label',how);fold.title=how}
+$('#fold').onclick=()=>side(!document.body.classList.contains('has-side'));
+$('.talk').onsubmit=e=>{e.preventDefault();if(document.body.dataset.step!=='1'){say.value='';return}
+  const text=say.value.trim()||say.placeholder;all('[data-title]').forEach(t=>t.textContent=text);say.value='';go('2')};
+say.onkeydown=e=>{document.body.classList.remove('greets');if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('.talk').requestSubmit()}};
+
+// ── The rose, seen from above ─────────────────────────────────────────────
+// Petals in the order they grow, each turned by the golden angle: the inner
+// ones lie over the outer ones. It is painted in dots, as the app's own rose.
+const canvas=$('#rose'),pen=canvas.getContext('2d'),still=matchMedia('(prefers-reduced-motion:reduce)'),CELL=7,COUNT=64;
+const PETALS=Array.from({length:COUNT},(_,i)=>{const at=i/(COUNT-1),turn=i*2.39996;
+  return{at,x:Math.cos(turn),y:Math.sin(turn),far:.01+.84*at**.95,wide:.035+.235*at**.8,light:.1*Math.cos(turn+2.2)}});
+let open=0,glow=0,frame=0;
+const clamp=x=>Math.min(1,Math.max(0,x)),ease=x=>1-(1-x)**3;
+function paint(){
+  const w=innerWidth,h=innerHeight,scale=Math.min(devicePixelRatio||1,2);
+  if(canvas.width!==Math.round(w*scale)||canvas.height!==Math.round(h*scale)){canvas.width=Math.round(w*scale);canvas.height=Math.round(h*scale)}
+  pen.setTransform(scale,0,0,scale,0,0);pen.clearRect(0,0,w,h);
+  if(!glow)return;
+  pen.fillStyle=getComputedStyle(document.documentElement).getPropertyValue('--petal');
+  const cx=w/2,cy=h*.47,reach=Math.hypot(w,h)*.56;
+  // The outer petals open first, and each unfolds from the bud.
+  const petals=PETALS.map(p=>{const o=ease(clamp(open*1.55-(1-p.at)*.55)),size=.13+.87*o,wide=p.wide*reach*size,far=p.far*reach*size;
+    return{x:cx+p.x*far,y:cy+p.y*far,dx:p.x,dy:p.y,wide,near:(wide*1.12)**2,light:p.light}});
+  const far=Math.max(...petals.map(p=>Math.hypot(p.x-cx,p.y-cy)+p.wide*1.12))**2,tones=Array.from({length:12},()=>[]);
+  for(let y=CELL/2;y<h;y+=CELL)for(let x=CELL/2;x<w;x+=CELL){
+    if((x-cx)**2+(y-cy)**2>far)continue;
+    for(const p of petals){
+      const ax=x-p.x,ay=y-p.y;if(ax*ax+ay*ay>p.near)continue;
+      const out=(ax*p.dx+ay*p.dy)/(p.wide*.92),across=(ay*p.dx-ax*p.dy)/(p.wide*1.1),q=out*out+across*across;
+      if(q>1)continue;
+      // Dark where it goes under the next one, light at its rim.
+      const shade=clamp(.02+.62*((out+1)/2)**1.6+(q>.88&&out>-.2?.3:0)+p.light);
+      tones[Math.round(shade*11)].push(x,y);break}
+  }
+  // Tone by tone, which is much faster than dot by dot.
+  tones.forEach((dots,tone)=>{const shade=tone/11,dot=CELL*(.16+.6*shade);pen.globalAlpha=glow*(.1+.9*shade);pen.beginPath();
+    for(let i=0;i<dots.length;i+=2)pen.rect(dots[i]-dot/2,dots[i+1]-dot/2,dot,dot);pen.fill()});
+  pen.globalAlpha=1}
+const GREET=.8,REST=.36;
+function play(ms,step,then){cancelAnimationFrame(frame);const from=performance.now();
+  const tick=now=>{const t=clamp((now-from)/ms);step(t);paint();if(t<1)frame=requestAnimationFrame(tick);else then?.()};frame=requestAnimationFrame(tick)}
+function bloom(){if(still.matches){cancelAnimationFrame(frame);open=1;glow=REST;paint();return}
+  document.body.classList.remove('greets');void document.body.offsetWidth;document.body.classList.add('greets');
+  play(3200,t=>{open=t<.5?2*t*t:1-(2-2*t)**2/2;glow=t<.7?GREET*clamp(t*5):GREET-(GREET-REST)*(t-.7)/.3})}
+function close(){if(still.matches){glow=0;paint();return}const [o,g]=[open,glow];play(650,t=>{open=o*(1-t*t);glow=g*(1-t**3)},()=>{glow=0;paint()})}
+$('#again').onclick=()=>document.body.dataset.step==='1'?bloom():go('1');
+addEventListener('resize',paint);bloom();say.focus({preventScroll:true});
+</script></body></html>

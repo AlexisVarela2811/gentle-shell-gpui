@@ -20,6 +20,7 @@ pub mod overlay;
 pub mod pane;
 pub mod panel_borders;
 pub mod qr;
+pub mod rose;
 pub mod surge;
 pub mod themes;
 pub mod ui;

@@ -611,10 +611,10 @@ struct Theirs {
 
 impl Theirs {
     fn start(machine: &Machine) -> Self {
-        // Any free one: a number of ours could be somebody else's by now.
+        machine.put("theirs", "");
+        // Any free port: a fixed one may be some other connection's.
         let listener = std::net::TcpListener::bind((machine.address, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        machine.put("theirs", "");
         std::fs::create_dir_all(machine.dir.join("state")).unwrap();
         let saved = json!({"port": port, "machines": []}).to_string();
         std::fs::write(machine.dir.join("state/intercom.json"), saved).unwrap();

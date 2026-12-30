@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "chosen": "01-grows-with-you.html",
+  "handoffs": {
+    "01-grows-with-you.html": {
+      "status": "sent",
+      "queued": false,
+      "sentAt": "2026-12-30T12:49:41.061Z",
+      "startedAt": null,
+      "implementedAt": null
+    }
+  }
+}

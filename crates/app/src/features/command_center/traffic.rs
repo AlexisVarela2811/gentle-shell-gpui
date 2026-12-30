@@ -1020,7 +1020,9 @@ impl CommandCenter {
         }
         body.cursor_pointer()
             // What is under it, the screen too, doesn't get the press.
-            .capture_any_mouse_down(cx.listener(|this, event, _, _| this.on_mouse_press(event)))
+            .capture_any_mouse_down(
+                cx.listener(|this, event, _, cx| this.on_mouse_press(event, cx)),
+            )
             .on_click(self.choose_told(note, cx))
             .into_any_element()
     }

@@ -855,14 +855,33 @@ pub fn install(
 
 /// Onboarding was never completed on this machine.
 pub fn first_run() -> bool {
-    let Some(path) = crate::shared::themes::store_path() else {
-        return true;
-    };
-    let done = std::fs::read_to_string(&path)
+    crate::shared::themes::store_path().is_none_or(|path| first_run_at(&path))
+}
+
+fn first_run_at(path: &Path) -> bool {
+    let done = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .is_some_and(|settings| settings["onboarding"]["done"] == true);
     !done
+}
+
+/// Who opens the app for the first time starts with its first theme
+/// (`themes::write_first`), not who left workspaces here without finishing
+/// the setup screen. Before `themes::init`, which reads it.
+pub fn choose_first_theme() {
+    if let Some(path) = crate::shared::themes::store_path() {
+        choose_first_theme_at(&path);
+    }
+}
+
+fn choose_first_theme_at(path: &Path) {
+    if first_run_at(path)
+        && !path.with_file_name("workspaces.json").exists()
+        && let Err(err) = crate::shared::themes::write_first(path)
+    {
+        eprintln!("gentle-shell-gpui: could not save the first theme: {err}");
+    }
 }
 
 /// Persist completion in the app's `settings.json` (`onboarding` key).
@@ -904,6 +923,63 @@ mod tests {
         let prefix = Path::new("/data/toolchain/npm-global");
         assert_eq!(prefix_bin(prefix, false), prefix.join("bin"));
         assert_eq!(prefix_bin(prefix, true), prefix.to_path_buf());
+    }
+
+    /// The settings file at the start with `before` in it (`None`: no file),
+    /// and after the first theme had its chance.
+    fn started_with(before: Option<&[u8]>) -> Option<Vec<u8>> {
+        let dir = crate::TestDir::new();
+        let path = dir.0.join("settings.json");
+        if let Some(before) = before {
+            std::fs::write(&path, before).unwrap();
+        }
+        choose_first_theme_at(&path);
+        std::fs::read(&path).ok()
+    }
+
+    #[test]
+    fn who_opens_the_app_for_the_first_time_gets_the_first_theme() {
+        let json = |text: Vec<u8>| serde_json::from_slice::<serde_json::Value>(&text).unwrap();
+        // Only the theme: the sliders keep their defaults.
+        let kept = json(started_with(None).expect("saved at the start"));
+        assert_eq!(kept, json!({ "theme": "Rosefall Pink" }));
+        // Started before and never finished the onboarding: what is kept stays.
+        let kept = json(started_with(Some(br#"{"interfaceScale": 1.25}"#)).unwrap());
+        assert_eq!(
+            kept,
+            json!({ "interfaceScale": 1.25, "theme": "Rosefall Pink" })
+        );
+    }
+
+    #[test]
+    fn who_already_uses_the_app_keeps_what_they_see() {
+        for before in [
+            r#"{"onboarding": {"done": true}}"#,
+            r#"{"onboarding": {"done": true}, "theme": "Nord"}"#,
+            // Chose one without finishing the onboarding.
+            r#"{"theme": "Nord"}"#,
+        ] {
+            let after = started_with(Some(before.as_bytes()));
+            assert_eq!(after.as_deref(), Some(before.as_bytes()), "{before}");
+        }
+    }
+
+    /// S10: the setup screen can be closed without finishing it. Who left
+    /// workspaces from another day keeps the theme they saw.
+    #[test]
+    fn who_has_workspaces_never_gets_the_first_theme() {
+        let dir = crate::TestDir::new();
+        let path = dir.0.join("settings.json");
+        std::fs::write(dir.0.join("workspaces.json"), "{}").unwrap();
+        choose_first_theme_at(&path);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_first_theme_leaves_a_settings_file_it_cannot_read() {
+        for before in [&b"{\"interfaceScale\": 1.25,}"[..], b"[]", b"", b"\xff\xfe"] {
+            assert_eq!(started_with(Some(before)).as_deref(), Some(before));
+        }
     }
 
     /// A Windows machine with only gentle-ai's managed install: no Node or

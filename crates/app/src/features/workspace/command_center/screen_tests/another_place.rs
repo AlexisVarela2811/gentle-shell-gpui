@@ -72,10 +72,12 @@ fn the_keyboard_opens_the_panel(cx: &mut TestAppContext) {
     assert_eq!(home.message(), "fix");
 }
 
-/// With no workspace the menu opens too, with its one new session.
+/// With no workspace the menu opens too, with its one new session, before the
+/// welcome is known.
 #[gpui::test]
 fn it_is_there_with_no_workspace(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
+    home.says_nothing_yet();
     home.leaves_spaces(0);
     home.new_session();
     assert!(home.shows(HERE) && !home.shows(IN_B));

@@ -462,6 +462,10 @@ impl GenUi {
                 self.pins.push(id.to_string());
             }
             self.pinned_shown = Some(id.to_string());
+            // Drawn in one place at a time: it leaves the conversation's.
+            if self.expanded.as_deref() == Some(id) {
+                self.set_expanded(None, cx);
+            }
         } else {
             self.pins.retain(|p| p != id);
             if self.pinned_shown.as_deref() == Some(id) {

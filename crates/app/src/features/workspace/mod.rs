@@ -75,6 +75,7 @@ mod render;
 mod responsive;
 mod right_sidebar;
 mod shell_watch;
+mod side_panels;
 mod sidebar_motion;
 pub mod sidebars;
 mod spaces;
@@ -83,6 +84,7 @@ pub(crate) mod tab_order;
 mod tab_panel;
 mod tabs;
 mod view;
+mod welcomes;
 mod which_key;
 
 pub(crate) use all_sessions::SessionKey;
@@ -648,6 +650,15 @@ pub struct Workspace {
     /// When the Command center went on screen, while it is there
     /// ([`Self::show_command_center`]). Never saved: every launch shows it.
     home: Option<std::time::Instant>,
+    /// Whether the Command center welcomed when the window was last drawn.
+    welcomed: welcomes::Welcomes,
+    /// The last read of the default model it says: a new one drops it.
+    default_model_read: Option<(PathBuf, Task<()>)>,
+    /// The look at the machine that begins with the app hasn't ended: the
+    /// setup screen may open.
+    checking_setup: bool,
+    /// The tool rails go and come with that.
+    rails_motion: sidebar_motion::SidebarMotion,
     /// Its screen, made the first time it shows and kept: what is chosen and
     /// written there outlives leaving it.
     command_center: Option<(
@@ -964,6 +975,10 @@ impl Workspace {
             tab_stamps: HashMap::new(),
             last_stamp: 0,
             home: None,
+            welcomed: Default::default(),
+            default_model_read: None,
+            checking_setup: !crate::features::setup::first_run(),
+            rails_motion: Default::default(),
             command_center: None,
             overlay: None,
             floating_terminal: None,
@@ -1078,7 +1093,7 @@ impl Workspace {
         // at the machine itself while its banner writes in), so the chat
         // never flashes underneath. Later, something required missing: the
         // onboarding screen, once the checks (blocking; PATH probes) return.
-        if crate::features::setup::first_run() {
+        if !this.checking_setup {
             this.open_welcome(None, window, cx);
         } else {
             let words = crate::features::setup::Words::read(cx);
@@ -1115,15 +1130,10 @@ impl Workspace {
                     .background_executor()
                     .spawn(async move { Probe::run(&words) })
                     .await;
-                if !probe.needs_onboarding() {
-                    return;
-                }
                 let _ = this.update_in(cx, |this, window, cx| {
-                    // The explorer a launch without workspaces opened gives
-                    // way: its empty state reopens it.
-                    let asking = this.spaces.is_empty()
-                        && matches!(this.overlay, Some((Overlay::Explorer(_), _)));
-                    if this.overlay.is_none() || asking {
+                    this.checking_setup = false;
+                    cx.notify();
+                    if probe.needs_onboarding() && this.overlay.is_none() {
                         this.open_onboarding(Some(probe), window, cx);
                     }
                 });
