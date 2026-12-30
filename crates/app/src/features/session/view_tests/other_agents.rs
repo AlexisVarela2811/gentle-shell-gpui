@@ -108,6 +108,25 @@ fn gentle_shells_commands_never_reach_another_agent(cx: &mut TestAppContext) {
     assert!(!kinds.contains(&&json!("prompt")), "{kinds:?}");
 }
 
+/// S26: the tools of Claude and Antigravity have Gentle Design's command. The
+/// tab may not list it yet.
+#[gpui::test]
+fn gentle_design_reaches_another_agent(cx: &mut TestAppContext) {
+    for agent in [Agent::Claude, Agent::Antigravity] {
+        let (view, mut played, cx) = remote_tab(vec![listed_by(Some(agent))], cx);
+        played.sent.clear();
+        let said = says(&view, cx, "/gentle:design A login");
+        assert!(!said.contains("doesn't work with"), "{said}");
+        played.settle(&view, cx);
+        let asked = played.sent_of("request");
+        let prompts = asked
+            .iter()
+            .filter(|sent| sent["command"]["type"] == "prompt");
+        let prompts: Vec<_> = prompts.map(|sent| &sent["command"]["message"]).collect();
+        assert_eq!(prompts, [&json!("/gentle:design A login")], "{asked:?}");
+    }
+}
+
 /// S13: a `!command` runs and stops the same in every tab.
 #[gpui::test]
 fn a_shell_command_runs_with_any_agent(cx: &mut TestAppContext) {

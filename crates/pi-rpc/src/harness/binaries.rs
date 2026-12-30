@@ -28,14 +28,15 @@ pub struct Binaries {
     /// `ready.rs` has it installed.
     pub engram: Option<PathBuf>,
     /// `None` when Gentle Shell's gentle-pi has none: the harness goes without.
-    pub design: Option<DesignSkill>,
+    pub design: Option<DesignSkills>,
 }
 
-/// Gentle Design's skill. It comes with gentle-pi: gentle-ai doesn't generate
-/// it.
+/// Gentle Design's skill and the one it reads. They come with gentle-pi:
+/// gentle-ai doesn't generate them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DesignSkill {
-    pub folder: PathBuf,
+pub struct DesignSkills {
+    /// The name of each and its folder.
+    pub folders: Vec<(&'static str, PathBuf)>,
     /// Of its files and their names, in hexadecimal.
     pub sha256: String,
 }
@@ -217,21 +218,27 @@ pub fn gentle_ai(package: &Path, windows: bool) -> Result<GentleAi> {
     })
 }
 
-/// The skill of Gentle Design in `package`, when it is there and can be read.
-pub(super) fn design(package: &Path) -> Option<DesignSkill> {
-    let folder = package.join("skills").join("design");
-    if !folder.join("SKILL.md").is_file() {
-        return None;
-    }
-    let mut files = super::build::files(&folder).ok()?;
-    files.sort();
+/// The skills of Gentle Design in `package`, when its own is there and they can
+/// be read. Older ones don't have the other.
+pub(super) fn design(package: &Path) -> Option<DesignSkills> {
+    let skill = |folder: &str| {
+        let folder = package.join("skills").join(folder);
+        folder.join("SKILL.md").is_file().then_some(folder)
+    };
+    let mut folders = vec![("gentle-design", skill("design")?)];
+    folders.extend(skill("gentle-ui-design").map(|folder| ("gentle-ui-design", folder)));
     let mut all = String::new();
-    for file in files {
-        let name = file.strip_prefix(&folder).ok()?.to_string_lossy();
-        all += &format!("{} {name}\n", sha256(&std::fs::read(&file).ok()?));
+    for (skill, folder) in &folders {
+        let mut files = super::build::files(folder).ok()?;
+        files.sort();
+        for file in files {
+            let name = file.strip_prefix(folder).ok()?.to_string_lossy();
+            let hash = sha256(&std::fs::read(&file).ok()?);
+            all += &format!("{hash} {skill} {name}\n");
+        }
     }
-    Some(DesignSkill {
-        folder,
+    Some(DesignSkills {
+        folders,
         sha256: sha256(all.as_bytes()),
     })
 }
@@ -443,7 +450,8 @@ mod tests {
         assert_eq!(design(&package), None);
         let skill = dir.write("gentle-pi/skills/design/SKILL.md", "Design.");
         let found = design(&package).unwrap();
-        assert_eq!(found.folder, skill.parent().unwrap());
+        let folder = skill.parent().unwrap().to_owned();
+        assert_eq!(found.folders, [("gentle-design", folder)]);
         assert_eq!(design(&package), Some(found.clone()));
         dir.write("gentle-pi/skills/design/more.md", "Changed.");
         assert_ne!(design(&package).unwrap().sha256, found.sha256);

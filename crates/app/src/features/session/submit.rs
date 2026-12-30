@@ -490,12 +490,16 @@ impl SessionView {
 
     /// `/name` in another agent's tab, which the app doesn't run there: false
     /// sends it to the agent, for its own commands and those nobody knows. One
-    /// of Gentle Shell's never goes as a prompt: the tab says it isn't here.
+    /// of Gentle Shell's never goes as a prompt: the tab says it isn't here. But
+    /// Gentle Design runs beside the agent too, and answers its own command.
     fn refuse_command(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
         // Any agent starts another conversation, by its own RPC.
         if name == "new" {
             self.replace_session(json!({"type": "new_session"}), cx);
             return true;
+        }
+        if name == "gentle:design" {
+            return false;
         }
         let gentle = name.starts_with("gentle:");
         let own = self.commands.iter().any(|(command, _)| command == name);

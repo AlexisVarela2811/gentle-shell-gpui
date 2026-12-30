@@ -194,9 +194,9 @@ mod tests {
         }
     }
 
-    /// Both clients list it by its name, and find its files.
+    /// Both clients list them by their names, and find their files.
     #[test]
-    fn gentle_pis_design_skill_is_in_the_harness_while_it_has_one() {
+    fn gentle_pis_design_skills_are_in_the_harness_while_it_has_them() {
         let stand_in = StandIn::new();
         let package = stand_in.dir.0.join("gentle-pi");
         let made = || {
@@ -212,18 +212,37 @@ mod tests {
             ];
             skills.map(|skills| skills.join("gentle-design"))
         };
+        // Only what Gentle Design reads, and nothing without it.
+        let guide = "skills/gentle-ui-design/SKILL.md";
+        write(&package, guide, "Guide.");
         for folder in made() {
             assert!(!folder.exists());
+            assert!(!folder.with_file_name("gentle-ui-design").exists());
         }
+        write(&package, "skills/comment-writer/SKILL.md", "Comments.");
         for (n, text) in ["Design.", "Design more."].into_iter().enumerate() {
             write(&package, "skills/design/SKILL.md", text);
             write(&package, "skills/design/references/one.md", "One.");
             for folder in made() {
                 assert_eq!(read(&folder, "SKILL.md"), text);
                 assert_eq!(read(&folder, "references/one.md"), "One.");
+                let guide = folder.with_file_name("gentle-ui-design");
+                assert_eq!(read(&guide, "SKILL.md"), "Guide.");
+                assert!(!folder.with_file_name("comment-writer").exists());
             }
             made();
             assert_eq!(stand_in.runs(), n + 2);
+        }
+        write(&package, guide, "Another guide.");
+        for folder in made() {
+            let guide = folder.with_file_name("gentle-ui-design");
+            assert_eq!(read(&guide, "SKILL.md"), "Another guide.");
+        }
+        // An older gentle-pi has no guide.
+        std::fs::remove_dir_all(package.join("skills").join("gentle-ui-design")).unwrap();
+        for folder in made() {
+            assert!(folder.exists());
+            assert!(!folder.with_file_name("gentle-ui-design").exists());
         }
         std::fs::remove_dir_all(&package).unwrap();
         for folder in made() {

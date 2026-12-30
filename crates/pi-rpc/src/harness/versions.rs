@@ -57,7 +57,7 @@ pub fn update(
         generate::base(&binaries.gentle_ai, binaries.engram.as_deref(), &base)?;
         build::build(&base, &out, hooks, &binaries.gentle_ai.path, overlay)?;
         if let Some(design) = &binaries.design {
-            build::add_design(&design.folder, &out)?;
+            build::add_skills(&design.folders, &out)?;
         }
         build::validate(&base, &out)?;
         let record = made_with(binaries, user, overlay);
@@ -87,7 +87,7 @@ fn made_with(binaries: &Binaries, user: Option<&Path>, overlay: &[(&str, &str)])
         "gentleAiSha256": binaries.gentle_ai.sha256,
         "gentleAiPath": text(&binaries.gentle_ai.path),
         "engram": binaries.engram.as_deref().map(text),
-        "designSkillSha256": binaries.design.as_ref().map(|skill| &skill.sha256),
+        "designSkillsSha256": binaries.design.as_ref().map(|skills| &skills.sha256),
         "hooksGentleAi": text(hooks(binaries, user)),
         "overlay": overlay,
     });

@@ -41,6 +41,8 @@ const FILES: [(&str, &str); 3] = [
 const UI: &str = "gentle-ui.ts";
 /// The command by which the app tells what the user did in a surface.
 pub(super) const EVENT: &str = "gentle-ui:event";
+/// Gentle Design's command, known before its extension says it.
+const DESIGN: &str = "gentle:design";
 /// The ones that come with Gentle Shell.
 const EXTENSIONS: [&str; 3] = [
     "gentle-design.ts",
@@ -773,7 +775,8 @@ impl ToolsHost {
 
     /// Whether `/name` is one of its commands.
     pub fn has(&self, name: &str) -> bool {
-        name == EVENT || self.commands.iter().any(|command| command["name"] == name)
+        [EVENT, DESIGN].contains(&name)
+            || self.commands.iter().any(|command| command["name"] == name)
     }
 
     /// Gives it the answer `response` to `dialog`, when it is one of its own.

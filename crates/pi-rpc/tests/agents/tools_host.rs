@@ -1194,6 +1194,34 @@ fn what_the_user_does_reaches_the_agent() {
     assert_eq!(pi.messages("custom").len(), 2);
 }
 
+/// The user can write it before the agent asked which tools there are.
+#[test]
+fn gentle_design_can_be_the_first_message() {
+    for kind in ["claude", "agy"] {
+        let shell = Shell::new();
+        let mut folder = session(kind, &[]);
+        let steps = [
+            json!({"want": {"op": "command", "name": "gentle:design", "args": "A login"},
+                "as": "a"}),
+            json!({"say": {"op": "prompt", "text": "Follow the skill"}}),
+            ran("a"),
+        ];
+        shell.plays(&mut folder, &steps);
+        let answers = match kind {
+            "claude" => claude::answers("Done"),
+            _ => agy::answers("Done"),
+        };
+        folder.script(1, &answers);
+        let mut pi = folder.start();
+        let taken = pi.prompt("/gentle:design A login");
+        assert_eq!(taken, json!({"disposition": "handled"}), "{kind}");
+        pi.settled();
+        let said = pi.messages("user");
+        let said: Vec<_> = said.iter().map(|message| &message["content"]).collect();
+        assert_eq!(said, ["Follow the skill"], "{kind}");
+    }
+}
+
 /// Another conversation has surfaces of its own.
 #[test]
 fn it_starts_again_with_the_session() {
