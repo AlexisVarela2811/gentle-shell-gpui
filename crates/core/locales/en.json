@@ -4050,7 +4050,7 @@
   "providers.flow.device_note": "Enter this code on the verification page (copied to the clipboard):",
   "providers.flow.open_again": "Open the sign-in page again",
   "providers.flow.open_verification": "Open verification page",
-  "providers.flow.opened_note": "Your browser opened the sign-in page. Finish there; if it does not return here, paste the code or redirect URL below.",
+  "providers.flow.opened_note": "Finish on the sign-in page in your browser. If it did not open, copy its address and open it yourself. If it does not return here, paste the code or redirect URL below.",
   "providers.flow.signed_in": "Signed in. Tabs without a conversation reload their models now; open a new tab for the others.",
   "providers.flow.waiting": "Waiting for the provider…",
   "providers.group.api_keys": "API keys",

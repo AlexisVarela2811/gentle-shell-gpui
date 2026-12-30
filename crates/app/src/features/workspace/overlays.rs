@@ -2579,6 +2579,18 @@ mod tests {
                         std::thread::sleep(Duration::from_millis(10));
                         cx.run_until_parked();
                     }
+                    // No browser may have opened: its address can be copied.
+                    let copy = loop {
+                        if let Some(copy) = cx.debug_bounds("copy-url") {
+                            break copy;
+                        }
+                        assert!(Instant::now() < deadline, "its address isn't shown");
+                        std::thread::sleep(Duration::from_millis(10));
+                        cx.run_until_parked();
+                    };
+                    cx.simulate_click(copy.center(), Default::default());
+                    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+                    assert_eq!(copied.as_deref(), Some(page));
                     // Done, one click goes back to the conversation.
                     says(json!({"type": "done", "provider": "claude-code"}));
                     assert_eq!(next_record(&mut cx, &relay), asked(&LoginRequest::List));

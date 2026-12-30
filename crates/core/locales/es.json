@@ -4050,7 +4050,7 @@
   "providers.flow.device_note": "Ingresa este código en la página de verificación (copiado al portapapeles):",
   "providers.flow.open_again": "Abrir la página de inicio de sesión de nuevo",
   "providers.flow.open_verification": "Abrir la página de verificación",
-  "providers.flow.opened_note": "Tu navegador abrió la página de inicio de sesión. Termina ahí; si no vuelve a esta ventana, pega abajo el código o la URL de redirección.",
+  "providers.flow.opened_note": "Termina en la página de inicio de sesión de tu navegador. Si no se abrió, copia su dirección y ábrela tú. Si no vuelve a esta ventana, pega abajo el código o la URL de redirección.",
   "providers.flow.signed_in": "Sesión iniciada. Las pestañas sin conversación recargan sus modelos ahora; para las demás, abre una pestaña nueva.",
   "providers.flow.waiting": "Esperando al proveedor…",
   "providers.group.api_keys": "Claves de API",

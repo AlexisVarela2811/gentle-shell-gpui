@@ -42,7 +42,7 @@ impl ProvidersView {
                     ),
             );
         if let Some((url, instructions)) = &flow.auth_url {
-            let url = url.clone();
+            let (url, address) = (url.clone(), url.clone());
             column = column.child(
                 ui::card()
                     .gap_3()
@@ -69,13 +69,29 @@ impl ProvidersView {
                             ),
                     )
                     .child(
-                        h_flex().child(
-                            ActionButton::new("open-url")
-                                .small()
-                                .icon(Icon::new(IconName::ExternalLink))
-                                .label(language::text(cx, "providers.flow.open_again"))
-                                .on_click(move |_, _, cx| cx.open_url(&url)),
-                        ),
+                        h_flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                ActionButton::new("open-url")
+                                    .small()
+                                    .icon(Icon::new(IconName::ExternalLink))
+                                    .label(language::text(cx, "providers.flow.open_again"))
+                                    .on_click(move |_, _, cx| cx.open_url(&url)),
+                            )
+                            // Nothing tells whether a browser opened.
+                            .child(
+                                ActionButton::new("copy-url")
+                                    .debug_selector(|| "copy-url".into())
+                                    .small()
+                                    .icon(Icon::new(IconName::Copy))
+                                    .label(language::text(cx, "browser.copy_url"))
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            address.clone(),
+                                        ))
+                                    }),
+                            ),
                     ),
             );
         }
