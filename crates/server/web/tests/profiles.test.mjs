@@ -250,4 +250,7 @@ test('the models of Claude go to every agent, and those of Antigravity to all bu
     assert.equal(rules.canTake(keys, mine), runs, keys.join());
     for (const other of [claude, ASTRA]) assert.equal(rules.canTake(keys, other), true, `${other} ${keys.join()}`);
   }
+  const saved = { [ORCHESTRATOR]: route(mine), a: route(mine), 'review-risk': route(mine), 'review-refuter': route(claude) };
+  assert.deepEqual([all, ['a'], ['review-risk'], ['review-refuter']].map((keys) => rules.hasBrokenReview(saved, keys)), [true, false, true, false]);
+  assert.deepEqual([saved, before, {}].map(rules.skipsRdd), [true, false, false]);
 });

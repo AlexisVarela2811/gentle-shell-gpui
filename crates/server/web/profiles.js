@@ -169,12 +169,17 @@ const known = (models, route) => models.find((model) => routeOf(model) === route
 // The providers of a subscription, each run by the user's own program: Claude
 // and Antigravity.
 export const SUBSCRIPTIONS = ['claude-code', 'antigravity'];
-// A review has no tools, and Antigravity can't start without its own.
-const NO_REVIEWS = 'antigravity';
+const onAntigravity = (route) => route.split('/')[0] === 'antigravity';
 export const isReview = (key) => JOBS.find(([job]) => job === 'review')[1].includes(key);
-export const canReview = (route) => route.split('/')[0] !== NO_REVIEWS;
+// A review has no tools, and Antigravity can't start without its own.
+export const canReview = (route) => !onAntigravity(route);
 // Whether any of `keys` can have the model `route`.
 export const canTake = (keys, route) => canReview(route) || !keys.every(isReview);
+// Whether a review among `keys` has a model that can't do it.
+export const hasBrokenReview = (config, keys) => keys.some((key) => isReview(key) && !canReview(text(entryOf(config, key).model) ?? ''));
+// Whether the native reviews (RDD) don't run in a session with `config`: none
+// starts from an orchestrator on Antigravity.
+export const skipsRdd = (config) => onAntigravity(text(entryOf(config, ORCHESTRATOR).model) ?? '');
 // Whether Gentle Shell takes `route` as a model.
 export const isRoute = (route) => /^[A-Za-z0-9._~:@/+%-]+$/.test(route);
 

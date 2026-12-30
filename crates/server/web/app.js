@@ -518,7 +518,7 @@ function searchable({ search, noun, headline, every, groups, kept = { text: '' }
     h('button', { class: 'btn', type: 'button', onclick: reset }, every));
   const blocks = groups.map((group) => {
     const list = h('ul', { class: 'opts' }, group.rows.map((row) => row.node));
-    return { rows: group.rows, block: group.label ? h('div', { class: 'grp' }, h('h3', { class: 'eyebrow' }, group.label), list) : list };
+    return { rows: group.rows, block: group.label ? h('div', { class: 'grp' }, h('h3', { class: 'eyebrow' }, group.label), group.note ? h('p', { class: 'hint' }, group.note) : null, list) : list };
   });
   const total = groups.reduce((sum, group) => sum + group.rows.length, 0);
 
@@ -951,8 +951,14 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
         rules.fastState(config, everyone, offers) ? ui('profiles_fast') : '',
       ].filter(Boolean).join(' · ');
     };
-    const routeRow = ({ id, name: label, many, value, note, go }) => h('li', {}, h(editable ? 'button' : 'div', { class: 'opt compact', type: editable ? 'button' : null, 'data-key': id, onclick: editable ? go : null },
-      h('span', { class: 'ol' }, h('b', {}, label, many ? h('span', { class: 'count' }, many) : null), h('span', { class: 'd mono' }, value), note ? h('span', { class: 'd' }, note) : null),
+    // Why something of the agents `keys` won't work as they are, or null.
+    const troubleOf = (keys) => {
+      const { config } = edit.draft;
+      if (keys.includes(rules.ORCHESTRATOR) && rules.skipsRdd(config)) return ui('profiles_no_rdd');
+      return rules.hasBrokenReview(config, keys) ? ui('profiles_reviews_own') : null;
+    };
+    const routeRow = ({ id, name: label, many, value, note, trouble, go }) => h('li', {}, h(editable ? 'button' : 'div', { class: 'opt compact', type: editable ? 'button' : null, 'data-key': id, onclick: editable ? go : null },
+      h('span', { class: 'ol' }, h('b', {}, label, many ? h('span', { class: 'count' }, many) : null), h('span', { class: 'd mono' }, value), note ? h('span', { class: 'd' }, note) : null, trouble ? h('span', { class: 'd warn' }, trouble) : null),
       editable ? icon('chev', 'go') : null));
     const switchRow = (symbol, label, note, on, flip) => h('div', { class: 'sgroup' }, h('button', { class: 'srow', type: 'button', role: 'switch', 'aria-checked': String(on), 'data-key': label, onclick: flip },
       h('span', { class: 'ci' }, icon(symbol)), h('b', {}, label), h('span', { class: 'd' }, note), h('span', { class: `toggle${on ? ' on' : ''}`, 'aria-hidden': 'true' })));
@@ -988,6 +994,7 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
         const { config } = edit.draft;
         const { model, thinking } = now();
         const drawn = [];
+        if (keys.includes(rules.ORCHESTRATOR) && rules.skipsRdd(config)) drawn.push(h('p', { class: 'line warn' }, ui('profiles_no_rdd')));
         if (keys.some((name) => rules.takesEffort(config, name))) {
           const some = keys.map((name) => levels(rules.jobRoute(config, [name]).entry.model));
           const offered = rules.THINKING_LEVELS.filter((level) => some.some((takes) => !takes || takes.includes(level)));
@@ -1007,7 +1014,7 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
         }
         if (!all && !inside && (keys.length > 1 || id === 'other')) {
           drawn.push(h('h3', { class: 'eyebrow' }, ui('profiles_one_agent')), h('ul', { class: 'opts' }, keys.map((name) => routeRow({
-            id: name, name, value: routeText(rules.jobRoute(config, [name]).entry, name),
+            id: name, name, value: routeText(rules.jobRoute(config, [name]).entry, name), trouble: troubleOf([name]),
             go: () => openRoute({ id: name, name, hint: ui('profiles_agent_hint', { job: label }), keys: [name], inside: true, back: { label: ui('profiles_back_to', { name: label }), go: () => {
               openRoute(page);
               focusOn(name);
@@ -1017,9 +1024,9 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
         refill(choices, drawn);
       }
 
-      const modelRow = (route, text, detail) => {
+      const modelRow = (route, text, detail, disabled = false) => {
         const check = h('span', { class: 'go' }, icon('check'));
-        const button = h('button', { type: 'button', onclick: () => set(rules.setModel(edit.draft.config, keys, route, levels)) },
+        const button = h('button', { type: 'button', disabled, onclick: () => set(rules.setModel(edit.draft.config, keys, route, levels)) },
           h('span', { class: 'ol' }, h('b', {}, text), detail ? h('span', { class: 'd mono' }, detail) : null), check);
         const mark = () => {
           const on = (now().model ?? null) === route;
@@ -1033,8 +1040,11 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
       };
       const catalog = (models || []).map((model) => ({ ...model, route: `${model.provider}/${model.id}` })).filter((model) => rules.isRoute(model.route));
       const offered = catalog.filter(({ route }) => rules.canTake(keys, route));
-      const here = [...new Set(Object.values(edit.draft.config).map((entry) => entry?.model).filter(Boolean))].filter((route) => rules.canTake(keys, route));
-      const left = keys.some(rules.isReview) && [...catalog.map(({ route }) => route), ...here].find((route) => !rules.canReview(route));
+      const used = [...new Set(Object.values(edit.draft.config).map((entry) => entry?.model).filter(Boolean))];
+      const here = used.filter((route) => rules.canTake(keys, route));
+      // Those that none of these agents can have: shown, but not to be chosen.
+      const barred = [...new Set([...catalog.map(({ route }) => route), ...used])].filter((route) => !rules.canTake(keys, route));
+      const reviewsKeep = keys.some(rules.isReview) && [...offered.map(({ route }) => route), ...here].some((route) => !rules.canReview(route));
       const nameOf = (route) => catalog.find((model) => model.route === route)?.name || rules.shortModel(route);
       const groups = [
         { rows: [modelRow(null, all ? ui('profiles_inherit') : inheritedModel(agent))] },
@@ -1043,6 +1053,7 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
           label: providerName(provider),
           rows: offered.filter((model) => model.provider === provider && !here.includes(model.route)).map((model) => modelRow(model.route, model.name || model.id, withNames(model.route))),
         })),
+        { label: barred[0] && providerName(barred[0].split('/')[0]), note: ui('profiles_reviews_own'), rows: barred.map((route) => modelRow(route, nameOf(route), withNames(route), true)) },
       ].filter((group) => group.rows.length);
       drawChoices();
       redraw = drawRoute;
@@ -1051,7 +1062,7 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
         choices,
         h('h3', { class: 'eyebrow' }, ui('profiles_model')),
         models ? null : h('p', { class: 'line warn' }, ui('profiles_models_failed', place)),
-        left ? h('p', { class: 'hint' }, ui('profiles_reviews_own', { names: providerName(left.split('/')[0]) })) : null,
+        reviewsKeep ? h('p', { class: 'hint' }, ui('profiles_reviews_own')) : null,
         searchable({
           search: ui('profiles_search_models'), headline: ui('profiles_no_model'), every: ui('profiles_every_model'), groups, kept,
           say: {
@@ -1105,7 +1116,7 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
           const { entry, differ } = rules.jobRoute(config, keys);
           const label = ui(`profiles_job_${job}`);
           return routeRow({ id: job, name: label, many: keys.length > 1 ? ui('profiles_agents', { n: keys.length }) : null, value: routeText(entry, keys.length > 1 ? null : keys[0]),
-            note: differ ? ui(differ === 1 ? 'profiles_differ_one' : 'profiles_differ', { n: differ }) : null,
+            note: differ ? ui(differ === 1 ? 'profiles_differ_one' : 'profiles_differ', { n: differ }) : null, trouble: troubleOf(keys),
             go: () => openJob({ id: job, name: label, hint: ui(`profiles_job_${job}_hint`), keys }) });
         })),
         h('h3', { class: 'eyebrow' }, ui('profiles_mode')),

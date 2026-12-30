@@ -6561,30 +6561,35 @@ test('a job sets all its agents, and one of them on its own; effort and inherit 
   assert.deepEqual([draft.config['gentle-ai-worker'].thinking, draft.config['jd-fix-agent']], ['medium', { model: SOL }]);
 });
 
+const subscribed = [...profileModels, { provider: 'claude-code', id: 'opus', name: 'Opus of mine', reasoning: true }, { provider: 'antigravity', id: 'gemini', name: 'Gemini of mine' }];
+const withSubscriptions = { models: () => answer({ success: true, data: { models: subscribed } }) };
+const NO_REVIEWS = 'Antigravity can’t do reviews: it needs its tools to start, and a review has none.';
+const NO_RDD = 'With Antigravity as the orchestrator, RDD (Gentle AI’s code reviews) doesn’t run.';
+const isOff = (button) => button.getAttribute('disabled') === '';
+const timesSaid = (el, text) => textOf(el).split(text).length - 1;
+
 test('a profile offers Anthropic and Gemini by subscription to the orchestrator, to all and to each role, and only Anthropic to the reviews', async (t) => {
-  const mine = { provider: 'claude-code', id: 'opus', name: 'Opus of mine', reasoning: true };
-  const phone = await profilesPage(t, { models: () => answer({ success: true, data: { models: [...profileModels, mine, { provider: 'antigravity', id: 'gemini', name: 'Gemini of mine' }] } }) });
-  const reason = /The reviews can’t run on Gemini · subscription: it needs its tools to start, and a review has none\./;
+  const phone = await profilesPage(t, withSubscriptions);
   await phone.open('work', 'Orchestrator');
   assert.deepEqual(shownHeads(phone.body()).slice(-2), ['Anthropic · subscription', 'Gemini · subscription']);
-  assert.doesNotMatch(textOf(phone.body()), reason);
+  assert.equal(timesSaid(phone.body(), NO_REVIEWS), 0);
   assert.equal(byTag(phone.body(), 'FORM').length, 0, 'no id is written by hand');
   await phone.tap('Opus of mine');
   assert.doesNotMatch(textOf(phone.body()), /claude-code/);
   await phone.tap('Back to work');
   await phone.tap('Explore');
+  assert.equal(isOff(phone.button('Gemini of mine')), false);
   await phone.tap('Gemini of mine');
   await phone.tap('Back to work');
   await phone.tap('Review2 agents');
-  assert.match(textOf(phone.body()), /Opus of mine/);
-  assert.doesNotMatch(textOf(phone.body()), /Gemini of mine/);
-  assert.match(textOf(phone.body()), reason);
+  assert.equal(isOff(phone.button('Opus of mine')), false);
   await phone.tap('Back to work');
   await phone.tap('Save 2 changes');
   const { config } = saves(phone.asked)[0].draft;
   assert.deepEqual([config.orchestrator.model, config['gentle-ai-explore'].model], ['claude-code/opus', 'antigravity/gemini']);
   await phone.tap('All agents');
-  assert.match(textOf(phone.body()), reason);
+  assert.equal(timesSaid(phone.body(), NO_REVIEWS), 1);
+  assert.equal(isOff(phone.button('Gemini of mine')), false);
   await phone.tap('Opus of mine');
   assert.equal(phone.button('Opus of mine').getAttribute('aria-pressed'), 'true');
   await phone.tap('Back to work');
@@ -6592,10 +6597,63 @@ test('a profile offers Anthropic and Gemini by subscription to the orchestrator,
   assert.match(phone.says('Review2 agents'), /^opus/);
 });
 
+test('the reviews show Antigravity’s models off, with why once over them, whatever is searched', async (t) => {
+  const phone = await profilesPage(t, { ...withSubscriptions, profiles: { work: { 'gentle-ai-explore': { model: 'antigravity/gemini' } } } });
+  await phone.open('work', 'Review2 agents');
+  for (const search of ['', 'gemini']) {
+    await typed(phone.body, search);
+    const group = ofClass(phone.body(), 'grp').filter((grp) => !grp.hidden).at(-1);
+    assert.equal(textOf(ofClass(group, 'eyebrow')[0]), 'Gemini · subscription');
+    assert.equal(timesSaid(group, NO_REVIEWS), 1);
+    assert.equal(timesSaid(phone.body(), NO_REVIEWS), 1);
+    assert.equal(shownRows(phone.body()).filter((name) => name === 'Gemini of mine').length, 1);
+    assert.equal(isOff(phone.button('Gemini of mine')), true);
+  }
+  assert.deepEqual(shownRows(phone.body()), ['review-refuter', 'review-validator', 'Gemini of mine'], 'under the agents, only them');
+  assert.equal(phone.button('Gemini of mine').getAttribute('aria-pressed'), 'false');
+});
+
+test('a review saved on Antigravity says on its row that it doesn’t work and why', async (t) => {
+  const phone = await profilesPage(t, { ...withSubscriptions, profiles: { work: { 'review-validator': { model: 'antigravity/gemini' } } } });
+  await phone.open('work');
+  assert.match(phone.says('Review2 agents'), new RegExp(NO_REVIEWS));
+  assert.equal(timesSaid(phone.body(), NO_REVIEWS), 1);
+  await phone.tap('Review2 agents');
+  assert.match(phone.says('review-validator'), new RegExp(NO_REVIEWS));
+  assert.doesNotMatch(phone.says('review-refuter'), new RegExp(NO_REVIEWS));
+  await phone.tap('review-validator');
+  const chosen = phone.button('Gemini of mine');
+  assert.deepEqual([isOff(chosen), chosen.getAttribute('aria-pressed')], [true, 'true']);
+  await phone.tap('Opus of mine');
+  await phone.tap('Back to Review');
+  await phone.tap('Back to work');
+  assert.equal(timesSaid(phone.body(), NO_REVIEWS), 0);
+});
+
+test('while the orchestrator is on Antigravity its row says that RDD doesn’t run, and nothing is blocked', async (t) => {
+  const phone = await profilesPage(t, { ...withSubscriptions, profiles: { work: { orchestrator: { model: 'antigravity/gemini' } } } });
+  await phone.open('work');
+  assert.ok(phone.says('Orchestrator').endsWith(NO_RDD), 'a saved one');
+  assert.ok(phone.button('Use in this session'));
+  await phone.tap('Orchestrator');
+  await phone.tap('Opus of mine');
+  await phone.tap('Back to work');
+  assert.equal(timesSaid(phone.body(), NO_RDD), 0);
+  await phone.tap('All agents');
+  await phone.tap('Gemini of mine');
+  assert.equal(timesSaid(phone.body(), NO_RDD), 1, 'as it is chosen');
+  await phone.tap('Back to work');
+  assert.ok(phone.says('Orchestrator').endsWith(NO_RDD));
+  await phone.tap('Full delegation');
+  assert.ok(phone.says('Orchestrator').endsWith(NO_RDD), 'it stays');
+  await phone.tap(textOf(ofClass(phone.back(), 'acts')[0].childNodes[1]));
+  assert.equal(saves(phone.asked)[0].draft.config.orchestrator.model, 'antigravity/gemini');
+});
+
 test('a machine without those models offers the ones it always did', async (t) => {
   const phone = await profilesPage(t);
   await phone.open('work', 'All agents');
-  assert.doesNotMatch(textOf(phone.body()), /· subscription|The reviews/);
+  assert.doesNotMatch(textOf(phone.body()), /· subscription|Antigravity/);
 });
 
 test('models that arrive while a profile is edited are offered there', async (t) => {

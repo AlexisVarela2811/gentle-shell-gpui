@@ -7,10 +7,14 @@ use gpui_kit::*;
 use super::{ProfilesView, Tone, supported_levels};
 use crate::shared::language;
 
+fn on_antigravity(model: &str) -> bool {
+    model.starts_with("antigravity/")
+}
+
 /// Whether `model` can do a review, which has no tools: Antigravity can't start
 /// without its own.
 pub(super) fn can_review(model: &str) -> bool {
-    !model.starts_with("antigravity/")
+    !on_antigravity(model)
 }
 
 impl ProfilesView {
@@ -24,6 +28,22 @@ impl ProfilesView {
     /// Whether row `key` is only of reviews.
     pub(super) fn only_reviews(&self, key: &str) -> bool {
         self.target_keys(key).iter().all(|key| self.is_review(key))
+    }
+
+    /// Whether a review among `agents` has a model that can't do it.
+    pub(super) fn has_broken_review(&self, agents: &[String]) -> bool {
+        agents.iter().any(|agent| {
+            let model = self.draft.get(agent).and_then(|e| e.model.as_deref());
+            self.is_review(agent) && model.is_some_and(|model| !can_review(model))
+        })
+    }
+
+    /// Whether the native reviews (RDD) don't run in a session with this
+    /// profile: none starts from an orchestrator on Antigravity.
+    pub(super) fn skips_rdd(&self) -> bool {
+        let orchestrator = self.draft.orchestrator();
+        let model = orchestrator.and_then(|e| e.model.as_deref());
+        model.is_some_and(on_antigravity)
     }
 
     /// Whether the tab's session, which says its models, has none of
