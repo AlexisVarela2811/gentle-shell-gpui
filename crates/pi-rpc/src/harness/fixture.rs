@@ -135,8 +135,9 @@ pub fn base_5_4_0(base: &Path) {
     write(base, ".claude/CLAUDE.md", &prompt);
 }
 
-/// Adds the hooks of Gentle Momentum to `base`, as gentle-ai writes them.
-pub fn add_momentum(base: &Path) {
+/// Adds the hooks of Gentle Momentum to `base`, as gentle-ai writes them, with
+/// its program `named` so.
+pub fn add_momentum(base: &Path, named: &str) {
     let path = ".claude/settings.json";
     let mut settings: serde_json::Value = serde_json::from_str(&read(base, path)).unwrap();
     for event in [
@@ -149,7 +150,7 @@ pub fn add_momentum(base: &Path) {
         "PermissionDenied",
         "StopFailure",
     ] {
-        let command = "gentle-ai momentum hook --agent claude-code";
+        let command = format!("{named} momentum hook --agent claude-code");
         let mut group = serde_json::json!({"hooks": [{"command": command, "type": "command"}]});
         if event == "PostToolUse" {
             group["matcher"] = "^(TaskUpdate|TodoWrite)$".into();

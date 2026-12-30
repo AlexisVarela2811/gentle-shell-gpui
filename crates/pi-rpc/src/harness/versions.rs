@@ -245,41 +245,49 @@ mod tests {
     /// The user's own can be too old to know them.
     #[test]
     fn momentums_hooks_run_the_bundled_gentle_ai_and_a_role_has_none() {
-        let stand_in = StandIn::new();
         let user = Path::new("/my/gentle-ai");
-        let make = || update(&stand_in.root, &stand_in.binaries, Some(user), &[]).unwrap();
-        let settings = |out: &Path, name: &str| -> serde_json::Value {
-            serde_json::from_str(&read(out, &format!("claude/{name}.json"))).unwrap()
-        };
-        let without = settings(&make(), "settings");
-        add_momentum(&stand_in.dir.0.join("fixture"));
-        let out = make();
-
-        let bundled = stand_in.binaries.gentle_ai.path.display().to_string();
-        let hook = if cfg!(windows) {
-            json!({"command": bundled, "args": ["momentum", "hook", "--agent", "claude-code"], "type": "command"})
-        } else {
-            let command = format!("'{bundled}' momentum hook --agent claude-code");
-            json!({"command": command, "type": "command"})
-        };
-        let mut expected = without.clone();
-        let hooks = &mut expected["hooks"];
-        for event in ["Stop", "UserPromptSubmit"] {
-            let groups = hooks[event].as_array_mut().unwrap();
-            groups.push(json!({"hooks": [hook]}));
-        }
-        for event in [
-            "PreToolUse",
-            "Interrupt",
-            "PostToolUseFailure",
-            "PermissionDenied",
-            "StopFailure",
+        // Named alone, or by the path of whoever installed them.
+        for named in [
+            "gentle-ai",
+            "'/their own/gentle-ai'",
+            r#""C:\x\gentle-ai.exe""#,
         ] {
-            hooks[event] = json!([{"hooks": [hook]}]);
+            let stand_in = StandIn::new();
+            let make = || update(&stand_in.root, &stand_in.binaries, Some(user), &[]).unwrap();
+            let settings = |out: &Path, name: &str| -> serde_json::Value {
+                serde_json::from_str(&read(out, &format!("claude/{name}.json"))).unwrap()
+            };
+            let without = settings(&make(), "settings");
+            add_momentum(&stand_in.dir.0.join("fixture"), named);
+            let out = make();
+
+            let bundled = stand_in.binaries.gentle_ai.path.display().to_string();
+            let hook = if cfg!(windows) {
+                json!({"command": bundled, "args": ["momentum", "hook", "--agent", "claude-code"], "type": "command"})
+            } else {
+                let command = format!("'{bundled}' momentum hook --agent claude-code");
+                json!({"command": command, "type": "command"})
+            };
+            let mut expected = without.clone();
+            let hooks = &mut expected["hooks"];
+            for event in ["Stop", "UserPromptSubmit"] {
+                let groups = hooks[event].as_array_mut().unwrap();
+                groups.push(json!({"hooks": [hook]}));
+            }
+            for event in [
+                "PreToolUse",
+                "Interrupt",
+                "PostToolUseFailure",
+                "PermissionDenied",
+                "StopFailure",
+            ] {
+                hooks[event] = json!([{"hooks": [hook]}]);
+            }
+            hooks["PostToolUse"] =
+                json!([{"hooks": [hook], "matcher": "^(TaskUpdate|TodoWrite)$"}]);
+            assert_eq!(settings(&out, "settings"), expected);
+            assert_eq!(settings(&out, "role-settings"), without);
         }
-        hooks["PostToolUse"] = json!([{"hooks": [hook], "matcher": "^(TaskUpdate|TodoWrite)$"}]);
-        assert_eq!(settings(&out, "settings"), expected);
-        assert_eq!(settings(&out, "role-settings"), without);
     }
 
     #[test]

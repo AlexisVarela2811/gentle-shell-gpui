@@ -18,8 +18,9 @@ const BLOCKS: [&str; 4] = [
 /// gentle-ai's own limit for one Antigravity rule file.
 const RULE_BYTES: usize = 24_000;
 
-/// How the commands of Gentle Momentum's hooks begin.
-const MOMENTUM: &str = "gentle-ai momentum ";
+/// How the commands of Gentle Momentum's hooks end. Before it goes gentle-ai,
+/// by its name or by its path.
+const MOMENTUM: &str = " momentum hook --agent claude-code";
 
 /// The settings of a role, beside `settings.json`; only when they differ.
 pub const ROLE_SETTINGS: &str = "role-settings.json";
@@ -147,13 +148,12 @@ fn run_hooks_with(hooks: &mut Value, gentle_ai: &Path, generator: &Path, windows
     drop_hooks(hooks, "gentle-ai skill-registry ");
     for hook in hook_lists(hooks).flatten() {
         let command = hook["command"].as_str().unwrap_or_default();
-        let Some(args) = command.strip_prefix("gentle-ai ") else {
-            continue;
-        };
-        let program = if command.starts_with(MOMENTUM) {
-            generator
+        let (program, args) = if command.ends_with(MOMENTUM) {
+            (generator, MOMENTUM.trim_start())
+        } else if let Some(args) = command.strip_prefix("gentle-ai ") {
+            (gentle_ai, args)
         } else {
-            gentle_ai
+            continue;
         };
         let path = program.to_string_lossy();
         if windows {
