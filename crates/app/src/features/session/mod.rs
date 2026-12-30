@@ -624,6 +624,8 @@ impl SessionView {
                     cx.stop_propagation();
                 }
             }),
+            // An action isn't told which key ran it; this comes right after.
+            cx.observe_keystrokes(|this, event, _, _| this.voice_key_pressed(event)),
             // Configuration › Agent UI changed: tell this tab's extension.
             crate::features::genui::mode::follow(cx, |this, _, cx| this.sync_genui_mode(cx)),
             // The diagram renderer was installed (or failed), or the theme
@@ -1696,7 +1698,7 @@ impl SessionView {
     fn on_key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.live.interrupt_held = false;
         self.live.escape_down = false;
-        if self.is_voice_key(&event.keystroke.key, cx) {
+        if self.is_voice_key(&event.keystroke.key) {
             self.release_voice_keys(cx);
         }
     }
