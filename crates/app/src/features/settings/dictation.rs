@@ -359,8 +359,9 @@ impl SettingsView {
             cx.notify();
             match outcome {
                 ReadOutcome::VoiceSettings(saved) => {
-                    // An older answer must not undo a change still on its way.
-                    if !self.saving_dictation() {
+                    // An older answer must not undo a change still on its way,
+                    // nor one from before a restart pass for the new settings.
+                    if support != ReadSupport::NotReady && !self.saving_dictation() {
                         self.dictation.state.adopt(saved);
                     }
                 }
@@ -377,7 +378,7 @@ impl SettingsView {
                 _ => {}
             }
         }
-        if reread {
+        if reread && !self.dictation.awaiting {
             // The page showed the change already: go back to what is saved.
             self.send_dictation(ReadRequest::VoiceSettings, Asked::Read, cx);
         }
