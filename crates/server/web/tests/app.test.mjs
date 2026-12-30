@@ -10442,7 +10442,7 @@ test('Command center: a session’s card says what it was asked, did and said, i
   for (const id of ['w', 'i', 'z']) {
     await c.tap(c.row(id));
     assert.deepEqual(parts(c.panel()), ['What it was last asked', 'What it did lately', 'What it last said', 'Its to-do', 'Its subagents'], id);
-    for (const text of ['Fix the build', 'Read src/a.rs', 'Bash make', 'One line is missing.', 'Worker 1', 'big-1 · high', '4,150 / 200,000 · 2%']) {
+    for (const text of ['Fix the build', 'Read src/a.rs', 'Bash make', 'One line is missing.', 'Worker 1', 'big-1 · high', `${(4150).toLocaleString()} / ${(200000).toLocaleString()} · 2%`]) {
       assert.ok(textOf(c.panel()).includes(text), `${id}: ${text}`);
     }
   }
@@ -10516,7 +10516,7 @@ test('Command center: a subagent’s card says what it runs on, spent and took, 
   await c.tap(c.row('z'));
   await c.tap(classed(c.panel(), 'subagent')[0]);
   const rows = () => classed(c.panel(), 'kv').map((row) => row.childNodes.map(textOf).join(': '));
-  assert.deepEqual(rows(), ['Model: lab/big-1 · high', 'Tokens: 34,210', 'Cost: $0.270', 'Time: 1m 5s', 'Turns: 3', 'Tools used: 7']);
+  assert.deepEqual(rows(), ['Model: lab/big-1 · high', `Tokens: ${(34210).toLocaleString()}`, 'Cost: $0.270', 'Time: 1m 5s', 'Turns: 3', 'Tools used: 7']);
   assert.match(textOf(c.panel()), /What it did isn’t known here/);
   c.details['z/w1'] = { subagent: { ...one, needs: 'nothing', cost: null } };
   await c.tap(buttonNamed(c.panel(), 'Back to “Talk z”') || 'See “Talk z”');
