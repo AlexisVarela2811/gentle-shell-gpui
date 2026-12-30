@@ -192,12 +192,23 @@ impl NewBotSheet {
         cx.notify();
     }
 
-    fn close(&mut self, cx: &mut Context<Self>) {
+    /// Whether the last frame drew it: its place in the navigator can be
+    /// folded, filtered out or covered while it stays open.
+    pub(crate) fn is_drawn(&self, window: &Window) -> bool {
+        self.folder_focus.is_rendered(window)
+    }
+
+    /// What closing it leaves to do, whoever closes it.
+    pub(crate) fn closing(&self, cx: &mut App) {
         // Whether it was created isn't known: read the list again before
         // another try.
         if self.unconfirmed() {
             remote::refresh_bots(&self.target, cx);
         }
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.closing(cx);
         cx.emit(NewBotEvent::Close);
     }
 

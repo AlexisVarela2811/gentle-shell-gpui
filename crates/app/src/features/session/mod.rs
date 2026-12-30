@@ -1473,6 +1473,21 @@ impl SessionView {
         self.live.escape_down = true;
     }
 
+    /// An Esc typed here is about to close something open over this tab,
+    /// which keeps the keyboard: it settles as [`Self::escape_closed_over`]
+    /// says, and a first press armed before goes with it. False for a key
+    /// repeat, which closes nothing.
+    pub(crate) fn escape_closes_over(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.live.escape_down {
+            return false;
+        }
+        self.escape_closed_over();
+        if self.live.escape_stop.reset() {
+            cx.notify();
+        }
+        true
+    }
+
     /// Whether an Esc counts as held here, and whether one closed something
     /// over this tab ([`Self::escape_closed_over`]).
     #[cfg(test)]
@@ -1572,9 +1587,18 @@ impl SessionView {
     }
 
     /// Any key but Esc, ahead of the key bindings: a pending first Esc
-    /// starts over (its hint goes) and the next Esc is a new press.
+    /// starts over (its hint goes) and the next Esc is a new press. An Esc
+    /// that closes a menu or picker here never reaches [`Self::abort`]: once
+    /// it has run, it counts as held too, until it comes up.
     fn escape_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
         if keystroke.key == "escape" && !keystroke.modifiers.modified() {
+            let closed = self.live.escape_closed;
+            let this = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = this.update(cx, |this, _| {
+                    this.live.escape_down |= this.live.escape_closed != closed;
+                });
+            });
             return;
         }
         self.live.escape_down = false;

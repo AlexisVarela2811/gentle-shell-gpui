@@ -288,6 +288,11 @@ fn escape_closes_it_and_gives_the_keyboard_back(cx: &mut TestAppContext) {
     assert!(!typing(&view, cx));
     cx.simulate_keystrokes("escape");
     assert!(!is_open(&view, cx));
+    assert_eq!(
+        view.read_with(cx, |view, _| view.escape_marks()),
+        (true, true),
+        "held until it comes up"
+    );
     assert!(typing(&view, cx));
     assert!(!drawn(cx, "profile-switch"));
     assert!(applies(&played).is_empty());

@@ -1921,8 +1921,9 @@ struct BasePath {
     on_fallback: bool,
 }
 
-/// How long after a failed login shell read a miss reads it again.
-const FAILED_READ_RETRY: Duration = Duration::from_secs(30);
+/// How long after a failed login shell read a miss, or an agent about to
+/// start ([`retry_failed_login_path`]), reads it again.
+pub const FAILED_READ_RETRY: Duration = Duration::from_secs(30);
 
 impl BasePath {
     const fn new() -> Self {
@@ -2030,7 +2031,7 @@ fn unaided_base(state: &Mutex<BasePath>) -> OsString {
 
 /// The run started on the saved login PATH and the fresh read hasn't
 /// answered, or the login shell read failed (again only
-/// [`FAILED_READ_RETRY`] after a failure): read the login shell now (a
+/// `retry_after` a failure): read the login shell now (a
 /// program wasn't found, and an install since the last launch may have
 /// added its folder) and keep what it found. Whether the PATH may have
 /// changed; `false` once it is a fresh read.
@@ -2039,12 +2040,13 @@ fn confirm_base(
     file: Option<PathBuf>,
     source: String,
     login: fn(&str) -> Option<OsString>,
+    retry_after: Duration,
 ) -> bool {
     let mut base = state.lock().unwrap_or_else(|e| e.into_inner());
     if !base.provisional
         || base
             .failed_at
-            .is_some_and(|failed| failed.elapsed() < FAILED_READ_RETRY)
+            .is_some_and(|failed| failed.elapsed() < retry_after)
     {
         return false;
     }
@@ -2076,14 +2078,33 @@ fn find_on_path_in<T>(
     path: impl Fn() -> OsString,
     find: impl Fn(&OsString) -> Option<T>,
 ) -> Option<T> {
-    let confirm = || {
-        let file = LOGIN_PATH_FILE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        confirm_base(&BASE_PATH, file, login_source(), login_path);
-    };
-    retry_when_changed(path, confirm, find)
+    retry_when_changed(path, || confirm_login_path(FAILED_READ_RETRY), find)
+}
+
+/// [`confirm_base`] for this process's PATH.
+fn confirm_login_path(retry_after: Duration) {
+    let file = LOGIN_PATH_FILE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    confirm_base(&BASE_PATH, file, login_source(), login_path, retry_after);
+}
+
+/// Read the login PATH again if its last read failed at least `retry_after`
+/// ([`FAILED_READ_RETRY`]) ago, waiting for it (up to [`LOGIN_PATH_TIMEOUT`]).
+/// For a host about to start an agent, which keeps the PATH it starts with:
+/// a self-contained `gentle-shell` is found without the PATH, so no lookup
+/// would miss and read it again (#1424).
+pub fn retry_failed_login_path(retry_after: Duration) {
+    let failed = BASE_PATH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .failed_at
+        .is_some();
+    // A saved PATH whose first background read still runs is no failure.
+    if failed {
+        confirm_login_path(retry_after);
+    }
 }
 
 /// `find` on `path()`; after a miss, `confirm` (which may read the login
@@ -2735,7 +2756,15 @@ mod tests {
         let file = dir.join("login-path.json");
         save_login_path(&file, &shell, OsStr::new("/saved/bin"));
         let base = || resolve_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
-        let confirm = || confirm_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
+        let confirm = || {
+            confirm_base(
+                &STATE,
+                Some(file.clone()),
+                shell.clone(),
+                login_shell_path,
+                FAILED_READ_RETRY,
+            )
+        };
 
         assert_eq!(first_dir(&base()), Path::new("/saved/bin"));
         assert!(confirm(), "the saved PATH was read again");
@@ -2856,7 +2885,15 @@ mod tests {
         let file = dir.join("login-path.json");
         save_login_path(&file, &shell, OsStr::new("/saved/bin"));
         let base = || resolve_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
-        let confirm = || confirm_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
+        let confirm = || {
+            confirm_base(
+                &STATE,
+                Some(file.clone()),
+                shell.clone(),
+                login_shell_path,
+                FAILED_READ_RETRY,
+            )
+        };
 
         assert_eq!(first_dir(&base()), Path::new("/saved/bin"));
         wait_until("the background read", || runs(&shell) == 1);
@@ -2893,7 +2930,15 @@ mod tests {
         );
         let file = dir.join("login-path.json");
         let base = || resolve_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
-        let confirm = || confirm_base(&STATE, Some(file.clone()), shell.clone(), login_shell_path);
+        let confirm = || {
+            confirm_base(
+                &STATE,
+                Some(file.clone()),
+                shell.clone(),
+                login_shell_path,
+                FAILED_READ_RETRY,
+            )
+        };
 
         // Past the retry delay, without waiting for it.
         let age = |state: &Mutex<BasePath>| {
@@ -2922,7 +2967,15 @@ mod tests {
         let broken_dir = login_dir("retry-broken");
         let broken = fake_shell(&broken_dir, "exit 1");
         let base = || resolve_base(&FAILING, None, broken.clone(), login_shell_path);
-        let confirm = || confirm_base(&FAILING, None, broken.clone(), login_shell_path);
+        let confirm = || {
+            confirm_base(
+                &FAILING,
+                None,
+                broken.clone(),
+                login_shell_path,
+                FAILED_READ_RETRY,
+            )
+        };
         assert_eq!(base(), merge_login(None));
         assert_eq!(base(), merge_login(None));
         assert_eq!(runs(&broken), 1, "a hit doesn't read the shell");
@@ -2996,7 +3049,13 @@ mod tests {
                 .failed_at
                 .and_then(|at| at.checked_sub(FAILED_READ_RETRY));
         }
-        assert!(confirm_base(&STATE, None, shell.clone(), login_shell_path));
+        assert!(confirm_base(
+            &STATE,
+            None,
+            shell.clone(),
+            login_shell_path,
+            FAILED_READ_RETRY
+        ));
         assert_eq!(base(), merge_login(Some(OsString::from("/fresh/bin"))));
         assert_eq!(find(&base()), None, "withdrawn once the shell answers");
         assert_eq!(unaided_base(&STATE), base());
