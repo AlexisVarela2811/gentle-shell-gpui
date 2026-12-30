@@ -254,6 +254,18 @@ fn it_says_the_model_of_where_the_session_goes(cx: &mut TestAppContext) {
         });
         home.redraw();
         assert_eq!(home.heard_of(WITH), [(says.into(), false)]);
+        // Profiles is about that folder too: its default can be a repository's.
+        home.click(WITH);
+        home.redraw();
+        let folder = home
+            .workspace
+            .read_with(&home.cx, |ws, cx| match &ws.overlay {
+                Some((Overlay::Profiles(view), _)) => view.read(cx).folder(),
+                _ => panic!("Profiles isn't open"),
+            });
+        assert_eq!(format!("with {}", folder.display()), says);
+        home.uncovers();
+        home.redraw();
     }
 }
 

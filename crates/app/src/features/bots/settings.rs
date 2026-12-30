@@ -74,6 +74,31 @@ impl BotSheet {
         self.close_focus.clone()
     }
 
+    /// Whether the last frame drew it: its bot's row can be folded, filtered
+    /// out or covered while it stays open.
+    pub(crate) fn is_drawn(&self, window: &Window) -> bool {
+        self.close_focus.is_rendered(window)
+    }
+
+    /// Whether closing it has to hand the keyboard over: it is in the sheet,
+    /// drawn or not, or nowhere. Counts the controls that went with the bot,
+    /// which [`Self::stops`] doesn't.
+    pub(crate) fn holds_keyboard(&self, window: &Window, cx: &App) -> bool {
+        let Some(focused) = window.focused(cx) else {
+            return true;
+        };
+        let editor = (self.editor.iter()).map(|(_, editor)| editor.read(cx).focus_handle(cx));
+        let time = (self.schedule.iter()).map(|s| s.time.read(cx).focus_handle(cx));
+        let own = [
+            &self.save_focus,
+            &self.off_focus,
+            &self.delete_focus,
+            &self.close_focus,
+        ];
+        (editor.chain(time)).any(|stop| stop.contains(&focused, window))
+            || (own.into_iter().chain(&self.day_focus)).any(|stop| stop.contains(&focused, window))
+    }
+
     /// Whether the bot can be deleted here: its server says so, and it is listed.
     fn can_delete(&self, cx: &App) -> bool {
         super::machine(&self.target, cx).is_some_and(|m| {

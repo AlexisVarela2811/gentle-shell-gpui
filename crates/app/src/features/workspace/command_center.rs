@@ -272,7 +272,7 @@ impl Workspace {
                 self.wait_for_pick(cx);
             }
             CommandCenterEvent::Folder => self.choose_first_folder(window, cx),
-            CommandCenterEvent::Profiles => self.open_profiles(window, cx),
+            CommandCenterEvent::Profiles => self.open_profiles_of_new(window, cx),
             CommandCenterEvent::NewSession(message, space) => {
                 let sites = self.spaces.iter().map(all_sessions::space_site);
                 let place = |id: &String| sites.clone().position(|site| site.id == *id);
