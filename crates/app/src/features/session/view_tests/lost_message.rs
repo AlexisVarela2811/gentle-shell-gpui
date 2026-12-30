@@ -743,6 +743,37 @@ fn a_state_not_known_does_not_end_a_turn_not_seen_yet(cx: &mut TestAppContext) {
     }
 }
 
+/// The session may be on another conversation when the connection is back: an
+/// equal message there is another one, and its queue is not the one it was in.
+#[gpui_kit::test]
+fn a_message_left_in_another_conversation_returns(cx: &mut TestAppContext) {
+    for (now, streaming, left) in [("a", false, ""), ("b", false, "go"), ("b", true, "go")] {
+        let (view, mut played, cx) = tab(vec![listed(false)], cx);
+        let shows = |id: &str, streaming: bool, messages: Value| {
+            let state = json!({"isStreaming": streaming, "sessionId": id});
+            wire::snapshot(SESSION, messages, state, vec![])
+        };
+        reattach(&mut played);
+        let first = shows("a", false, json!([user("hello")]));
+        played.session.deliver(&first);
+        played.settle(&view, cx);
+        send_text(&view, &mut played, cx, "go");
+        answer_in_a_turn(&view, &mut played, cx);
+        played.session.lost();
+        played.settle(&view, cx);
+        reattach(&mut played);
+        let then = shows(now, streaming, json!([user("hello"), user("go")]));
+        played.session.deliver(&then);
+        played.settle(&view, cx);
+        assert_eq!(composer_text(&view, cx), left, "{now} {streaming}");
+        assert_eq!(warnings(cx), usize::from(!left.is_empty()));
+        assert_eq!(rows(&view, cx), 0);
+        assert_eq!(busy(&view, cx), streaming);
+        assert!(commands(&played, "clear_queue").is_empty(), "not its queue");
+        assert_eq!(commands(&played, "prompt").len(), 1, "never sent again");
+    }
+}
+
 /// A message that waited for the connection goes after the queue is taken out:
 /// before, its turn would deliver what comes back too.
 #[gpui_kit::test]
