@@ -278,7 +278,7 @@ fn a_pipe_that_was_quiet_still_gets_its_answers() {
     let mut mcp = Mcp::of(&folder, &mut pi);
     let id = mcp.ask("ping", json!({}));
     mcp.answer(id);
-    std::thread::sleep(std::time::Duration::from_millis(5500));
+    std::thread::sleep(std::time::Duration::from_secs(7));
     let id = mcp.ask("ping", json!({}));
     assert_eq!(mcp.answer(id)["result"], json!({}));
 }
