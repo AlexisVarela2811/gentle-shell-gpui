@@ -220,6 +220,8 @@ mod tests {
             assert!(!folder.with_file_name("gentle-ui-design").exists());
         }
         write(&package, "skills/comment-writer/SKILL.md", "Comments.");
+        // Naming a client's own folder is only a mistake in what gentle-ai writes.
+        write(&package, "skills/design/references/two.md", "~/.claude");
         for (n, text) in ["Design.", "Design more."].into_iter().enumerate() {
             write(&package, "skills/design/SKILL.md", text);
             write(&package, "skills/design/references/one.md", "One.");

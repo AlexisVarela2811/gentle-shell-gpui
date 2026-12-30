@@ -56,10 +56,10 @@ pub fn update(
             .with_context(|| format!("Couldn't create {}", base.display()))?;
         generate::base(&binaries.gentle_ai, binaries.engram.as_deref(), &base)?;
         build::build(&base, &out, hooks, &binaries.gentle_ai.path, overlay)?;
+        build::validate(&base, &out)?;
         if let Some(design) = &binaries.design {
             build::add_skills(&design.folders, &out)?;
         }
-        build::validate(&base, &out)?;
         let record = made_with(binaries, user, overlay);
         save(&folder, MADE_WITH, record.as_bytes())?;
         activate(root, &id)
