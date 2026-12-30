@@ -5,14 +5,20 @@ use super::engines::{ENGINE, set_model};
 use super::*;
 
 /// The program that runs the others, which answers `--models` with the file
-/// `models-NAME`, once there is no `slow`, and fails without it.
+/// `models-NAME`, once there is no `slow`, and fails without it. One that is
+/// why not waits for `slow-refusal` too, with what it was when it was asked.
 const TRANSLATOR: &str = r#"#!/bin/sh
 top=$GENTLE_SHELL_SERVER_DIR/..
 case " $* " in
   *" --models "*)
     printf '%s\n' "$*" >> "$top/asked"
     while [ -f "$top/slow" ]; do sleep 0.05; done
-    cat "$top/models-$2"
+    [ -f "$top/models-$2" ] || exit
+    said=$(cat "$top/models-$2")
+    case $said in
+      *'"error"'*) while [ -f "$top/slow-refusal" ]; do sleep 0.05; done ;;
+    esac
+    printf '%s\n' "$said"
     exit ;;
   *" --login "* | *" --install "*)
     exec "$GS_SERVER" "$@" ;;
@@ -26,6 +32,7 @@ top=${0%/*}/..
 [ "$*" = 'auth login' ] || { echo 1.0; exit; }
 printf 'visit: https://claude.ai/oauth?x=1\nPaste code here > '
 read -r code
+[ "$code" = nobody ] && exit 0
 [ "$code" = good ] || { echo "No such code: $code" >&2; exit 1; }
 cp "$top/signed-in" "$top/models-claude"
 "#;
@@ -343,7 +350,17 @@ fn signing_in_from_the_app_brings_the_models() {
         provider: "claude-code".into(),
         oauth: true,
     };
-    for (code, ended) in [("s3cretc0de", "error"), ("good", "done")] {
+    // Ending well isn't being signed in.
+    let nobody = "Claude's sign-in ended, but nobody is signed in yet. Try again.";
+    for (code, ended, why) in [
+        (
+            "s3cretc0de",
+            "error",
+            "Claude couldn't sign in with that code",
+        ),
+        ("nobody", "error", nobody),
+        ("good", "done", ""),
+    ] {
         offers.input(&login);
         let page = helper_wrote(&offers.client, "s");
         let url = "https://claude.ai/oauth?x=1";
@@ -355,7 +372,7 @@ fn signing_in_from_the_app_brings_the_models() {
         });
         let end = helper_wrote(&offers.client, "s");
         assert_eq!(end["type"], ended, "{end}");
-        assert!(!end.to_string().contains(code), "{end}");
+        assert_eq!(end["message"].as_str().unwrap_or_default(), why);
     }
     // Nobody asked again.
     Offers::changed(&offers.client, &session);
@@ -429,4 +446,71 @@ printf '#!/bin/sh\necho 1.0\n' > claude && chmod +x claude && echo Done
     offers.client.send(&ask).unwrap();
     let there = next(&offers.client, "agents")["agents"].clone();
     assert_eq!(there, json!(["claude"]));
+}
+
+/// One that ends while the models are being asked for, with what was so before
+/// it, isn't lost: they are asked again.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_sign_in_that_ends_while_the_models_are_asked_for_counts() {
+    let offers = Offers::new("mod-meanwhile", &[("claude", None)]);
+    let refused = json!({"error": "Claude isn't signed in.", "signIn": true});
+    Offers::refuse(&offers.scratch, "claude", &refused);
+    let claude = offers.scratch.0.join("agents-bin/claude");
+    std::fs::write(claude, SIGNS_IN).unwrap();
+    let signed_in = json!({"models": model("claude-code", "opus")}).to_string();
+    std::fs::write(offers.scratch.0.join("signed-in"), signed_in).unwrap();
+    offers.sign_in();
+    let slow = offers.scratch.0.join("slow-refusal");
+    std::fs::write(&slow, "").unwrap();
+    let before = offers.asked().len();
+    let (session, _) = open_attached(&offers.scratch, &offers.client);
+    offers.of(&session);
+    while offers.asked().len() == before {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    offers.input(&pi_rpc::LoginRequest::Login {
+        provider: "claude-code".into(),
+        oauth: true,
+    });
+    helper_wrote(&offers.client, "s");
+    let id = helper_wrote(&offers.client, "s")["id"].as_u64().unwrap();
+    offers.input(&pi_rpc::LoginRequest::Answer {
+        id,
+        value: "good".into(),
+    });
+    assert_eq!(helper_wrote(&offers.client, "s")["type"], "done");
+    std::fs::remove_file(&slow).unwrap();
+    Offers::changed(&offers.client, &session);
+    let all = ["openai/own", "claude-code/opus"].map(String::from);
+    assert_eq!(offers.with_missing(&session), (all.to_vec(), Value::Null));
+}
+
+/// What can't be done says why, in the words of who knows.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_refused_sign_in_says_the_real_reason() {
+    let offers = Offers::new("mod-refused", &[("claude", None)]);
+    std::fs::write(offers.scratch.0.join("agents-bin/claude"), SIGNS_IN).unwrap();
+    offers.sign_in();
+    let provider = "claude-code".to_string();
+    let login = pi_rpc::LoginRequest::Login {
+        provider: provider.clone(),
+        oauth: true,
+    };
+    offers.input(&login);
+    helper_wrote(&offers.client, "s");
+    helper_wrote(&offers.client, "s");
+    for (request, why) in [
+        (login, "Finish or cancel the sign-in that is open first."),
+        (
+            pi_rpc::LoginRequest::Logout { provider },
+            "Sign out of it in its own program.",
+        ),
+    ] {
+        offers.input(&request);
+        let refused = login_reply(&offers.client, "s");
+        assert_eq!(refused["type"], "error", "{refused}");
+        assert_eq!(refused["message"], why);
+    }
 }

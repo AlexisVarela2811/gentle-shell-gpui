@@ -136,7 +136,7 @@ impl Official {
             },
             LoginRequest::Logout { provider } => {
                 if Agent::of_provider(provider).is_some() {
-                    bail!("signing out of it is done in its own program");
+                    bail!("Sign out of it in its own program.");
                 }
                 return Ok(false);
             }
@@ -156,7 +156,7 @@ impl Official {
     fn start(self: &Arc<Self>, agent: Agent, what: &str) -> Result<()> {
         let known = &mut self.known.lock().unwrap();
         if known.running.is_some() {
-            bail!("finish or cancel the sign-in that is open first");
+            bail!("Finish or cancel the sign-in that is open first.");
         }
         let mut command = crate::command(agents::translator()?);
         command
@@ -190,7 +190,7 @@ impl Official {
                 }
                 if parse_message(&message).is_some() {
                     ended = message["type"] == "done" || message["type"] == "error";
-                    this.say(agent, install, message);
+                    this.say(agent, install, &stopped, message);
                 }
                 !ended
             });
@@ -200,31 +200,73 @@ impl Official {
             }
             if !ended {
                 let why = json!({"type": "error", "message": "the sign-in stopped"});
-                this.say(agent, install, why);
+                this.say(agent, install, &stopped, why);
             }
             let _ = child.lock().unwrap().wait();
         });
         Ok(())
     }
 
-    /// Passes on what the one running says, with what its end changes.
-    fn say(self: &Arc<Self>, agent: Agent, install: bool, mut message: Value) {
+    /// Passes on what the one running says, with what its end changes, unless
+    /// it was `stopped`.
+    fn say(
+        self: &Arc<Self>,
+        agent: Agent,
+        install: bool,
+        stopped: &AtomicBool,
+        mut message: Value,
+    ) {
         let is_done = message["type"] == "done";
-        if is_done || message["type"] == "error" {
-            self.known.lock().unwrap().running = None;
-        }
+        let mut why = None;
         if is_done && install {
             // The installer may have added a folder to the PATH.
             crate::forget_cached();
             if !self.look(agent) {
                 let program = agent.program();
-                let why = format!("{program} was installed, but it isn't on your PATH.");
-                message = json!({"type": "error", "message": why});
+                why = Some(format!(
+                    "{program} was installed, but it isn't on your PATH."
+                ));
             }
         } else if is_done {
-            self.known.lock().unwrap().states[agent as usize] = State::SignedIn;
+            // A program can end well with nobody signed in.
+            why = self.not_signed_in(agent);
+        }
+        let known = &mut self.known.lock().unwrap();
+        if stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        if is_done && !install {
+            known.states[agent as usize] = match why {
+                Some(_) => State::SignedOut,
+                None => State::SignedIn,
+            };
+        }
+        if is_done || message["type"] == "error" {
+            known.running = None;
+        }
+        if let Some(why) = why {
+            message = json!({"type": "error", "message": why});
         }
         let _ = self.tx.try_send(message);
+    }
+
+    /// Why a sign-in to `agent` that ended well didn't sign in, when it didn't.
+    fn not_signed_in(&self, agent: Agent) -> Option<String> {
+        let name = match agent {
+            Agent::Claude => "Claude",
+            Agent::Antigravity => "Antigravity",
+        };
+        let program = crate::find_program(agent.program())?;
+        let refused = agents::offered(agent, &program, &self.harness).err()?;
+        Some(match refused.sign_in {
+            true => {
+                format!("{name}'s sign-in ended, but nobody is signed in yet. Try again.")
+            }
+            false => format!(
+                "{name}'s sign-in ended, but it couldn't be checked: {}",
+                refused.why
+            ),
+        })
     }
 
     /// Ends the one running, with all it started; whether there was one.

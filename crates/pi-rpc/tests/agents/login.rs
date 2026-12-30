@@ -19,8 +19,9 @@ const CODE: &str = "s3cretc0de#st4te-of-it";
 
 /// Plays `login.json`: `{"print": text}` and `{"complain": text}` as they are,
 /// with no newline; `{"read": file}` keeps the line it is given in `file`;
-/// `"leave a helper"`; `{"file": name}` waits for it; `{"exit": code}`. Then it
-/// waits to be ended, whatever happens to its input.
+/// `"leave a helper"`; `{"file": name}` waits for it; `{"pause": ms}`;
+/// `"flood"` writes and never stops; `{"exit": code}`. Then it waits to be
+/// ended, whatever happens to its input.
 pub fn play(dir: &Path) -> ! {
     let steps = std::fs::read(dir.join("login.json")).unwrap();
     let steps: Vec<Value> = serde_json::from_slice(&steps).unwrap();
@@ -44,6 +45,12 @@ pub fn play(dir: &Path) -> ! {
             helper.arg("held").stdin(Stdio::null()).spawn().unwrap();
             while !dir.join("held").exists() {
                 wait(dir);
+            }
+        } else if let Some(ms) = step["pause"].as_u64() {
+            std::thread::sleep(Duration::from_millis(ms));
+        } else if step == "flood" {
+            while dir.exists() {
+                let _ = std::io::stdout().write_all(&[b'x'; 8192]);
             }
         } else if let Some(code) = step["exit"].as_i64() {
             std::process::exit(code as i32);
@@ -223,7 +230,7 @@ fn a_bad_code_says_why_without_the_code() {
     assert_ne!(again, id);
     login.send(json!({"type": "response", "id": again, "value": CODE}));
     let (rest, code, stderr) = login.end();
-    let why = "Claude couldn't sign in: Login failed: … (…) at";
+    let why = "Claude couldn't sign in with that code";
     assert_eq!(rest, [json!({"type": "error", "message": why})]);
     assert_eq!((code, &*stderr), (Some(1), &*format!("agent-rpc: {why}\n")));
 }
@@ -257,6 +264,8 @@ fn a_page_of_anybody_else_is_never_given() {
     for page in [
         "https://claude.ai.evil.test/oauth",
         "http://claude.ai/oauth",
+        // Who opens it may read another site in it than who checks it.
+        "https://claude.ai\\@example.com/x",
     ] {
         let folder = Folder::of("claude");
         folder.signs_in(&[
@@ -286,6 +295,123 @@ fn cancelling_ends_everything_it_started() {
         }
         assert_eq!(login.end().1, Some(1));
         folder.nothing_runs();
+    }
+}
+
+/// Killed itself, with no time to say goodbye, it leaves nothing either.
+#[test]
+fn killing_it_ends_everything_it_started() {
+    let folder = Folder::of("claude");
+    folder.signs_in(&[
+        json!("leave a helper"),
+        json!({"print": format!("visit: {PAGE}\n")}),
+    ]);
+    let mut login = SignIn::start(&folder, "claude", "--login");
+    login.asked(PAGE);
+    login.child.kill().unwrap();
+    login.child.wait().unwrap();
+    folder.nothing_runs();
+}
+
+/// Neither codes nobody reads nor a program that never stops writing keep a
+/// cancel from being heard; and what is too long is no code.
+#[test]
+fn it_can_always_be_cancelled() {
+    let cancel = json!({"type": "cancel"});
+    let folder = Folder::of("claude");
+    let mut steps = vec![json!({"print": format!("visit: {PAGE}\n")})];
+    for n in 0..20 {
+        steps.push(json!({"file": format!("ask-{n}")}));
+        steps.push(json!({"print": "\nPaste code here > "}));
+    }
+    folder.signs_in(&steps);
+    let mut login = SignIn::start(&folder, "claude", "--login");
+    let mut id = login.asked(PAGE);
+    let answer = |id: &Value, length: usize| {
+        let code = "c".repeat(length);
+        json!({"type": "response", "id": id, "value": code})
+    };
+    login.send(answer(&id, 8 * 1024 + 1));
+    id = login.asked_code();
+    for n in 0..20 {
+        login.send(answer(&id, 8 * 1024));
+        std::fs::write(folder.dir.join(format!("ask-{n}")), "").unwrap();
+        id = login.asked_code();
+    }
+    login.send(cancel.clone());
+    let (rest, code, _) = login.end();
+    let cancelled = json!({"type": "error", "message": "It was cancelled"});
+    assert_eq!((rest, code), (vec![cancelled.clone()], Some(1)));
+    folder.nothing_runs();
+
+    let folder = Folder::of("claude");
+    folder.signs_in(&[json!({"print": format!("visit: {PAGE}\n")}), json!("flood")]);
+    let mut login = SignIn::start(&folder, "claude", "--login");
+    login.asked(PAGE);
+    std::thread::sleep(Duration::from_secs(1));
+    login.send(cancel);
+    let (rest, code, _) = login.end();
+    assert_eq!((rest, code), (vec![cancelled], Some(1)));
+    folder.nothing_runs();
+}
+
+/// The page can come in two pieces, and after more than is kept.
+#[test]
+fn a_page_that_comes_slowly_is_given_whole() {
+    let folder = Folder::of("claude");
+    let (start, rest) = PAGE.split_at(30);
+    folder.signs_in(&[
+        json!({"print": "é".repeat(70 * 1024)}),
+        json!({"print": format!("visit: {start}")}),
+        json!({"pause": 500}),
+        json!({"print": format!("{rest}\n")}),
+        json!({"exit": 0}),
+    ]);
+    SignIn::start(&folder, "claude", "--login").asked(PAGE);
+}
+
+/// Words it leaves open while it works ask for nothing.
+#[test]
+fn only_a_question_asks_for_the_code_again() {
+    let folder = Folder::of("claude");
+    folder.signs_in(&[
+        json!({"print": format!("visit: {PAGE}\nPaste code here if prompted > ")}),
+        json!({"read": "code"}),
+        json!({"print": "Verifying..."}),
+        json!({"pause": 600}),
+        json!({"print": "\nChecking the code…"}),
+        json!({"pause": 600}),
+        json!({"exit": 0}),
+    ]);
+    let mut login = SignIn::start(&folder, "claude", "--login");
+    let id = login.asked(PAGE);
+    login.send(json!({"type": "response", "id": id, "value": CODE}));
+    assert_eq!(login.end().0, [done("claude-code")]);
+}
+
+/// No part of a code is told, however the program says it; what has none is.
+#[test]
+fn an_error_has_no_part_of_the_code() {
+    let hidden = "Claude couldn't sign in with that code";
+    for (said, why) in [
+        ("Bad code s3cret…", hidden),
+        ("Bad code S3CRETC0DE", hidden),
+        ("Bad code: 'c0de#st4te-'", hidden),
+        ("No network", "Claude couldn't sign in: No network"),
+    ] {
+        let folder = Folder::of("claude");
+        folder.signs_in(&[
+            json!({"print": format!("visit: {PAGE}\n")}),
+            json!({"read": "code"}),
+            json!({"complain": format!("{said}\n")}),
+            json!({"exit": 1}),
+        ]);
+        let mut login = SignIn::start(&folder, "claude", "--login");
+        let id = login.asked(PAGE);
+        login.send(json!({"type": "response", "id": id, "value": CODE}));
+        let (rest, _, stderr) = login.end();
+        assert_eq!(rest, [json!({"type": "error", "message": why})], "{said}");
+        assert_eq!(stderr, format!("agent-rpc: {why}\n"));
     }
 }
 

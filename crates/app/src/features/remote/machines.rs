@@ -1833,10 +1833,12 @@ pub(crate) fn terminal_target(fingerprint: &str, cx: &App) -> Option<(Saved, Opt
 /// `fingerprint` signs in: that machine, and this computer's key for a
 /// paired one, when its server signs in there; else why not, by its name
 /// (`name` once it isn't listed): it isn't connected, or its server is
-/// from before signing in there.
+/// from before signing in there. In words for `agent`, when it is only to
+/// sign in to that one.
 pub(crate) fn login_target(
     fingerprint: &str,
     name: &str,
+    agent: Option<Agent>,
     cx: &App,
 ) -> Result<(Saved, Option<Identity>), String> {
     let remote = cx.try_global::<Remote>();
@@ -1852,7 +1854,11 @@ pub(crate) fn login_target(
             let identity = remote.and_then(|remote| remote.machines.identity.clone());
             return Ok((machine.saved.clone(), identity));
         }
-        Some(machine) if machine.state == State::Connected => "providers.machine.unoffered",
+        Some(machine) if machine.state == State::Connected => match agent {
+            Some(_) => "providers.agent.older",
+            None => "providers.machine.unoffered",
+        },
+        _ if agent.is_some() => "providers.agent.offline",
         _ => "providers.machine.offline",
     };
     let name = machine.map_or(name, |machine| machine.saved.name.as_str());

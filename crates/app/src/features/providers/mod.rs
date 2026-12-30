@@ -73,6 +73,9 @@ pub struct ProvidersView {
     notice: Option<String>,
     /// What to sign in to, or install, as soon as the list is there.
     start: Option<Agent>,
+    /// It was opened for that, from a conversation, which is where the person
+    /// goes back to.
+    straight: bool,
     providers: Vec<ProviderInfo>,
     filter: Entity<InputState>,
     answer: Entity<InputState>,
@@ -129,10 +132,12 @@ impl ProvidersView {
 
     /// For a tab following a session of `machine`: its providers, signed
     /// in and out there (`logout`: `Some(true)` for `/logout`, `Some(false)`
-    /// for `/login`, `None` for the screen itself).
+    /// for `/login`, `None` for the screen itself); `start` as for
+    /// [`Self::starting`].
     pub(crate) fn for_machine(
         machine: OnMachine,
         logout: Option<bool>,
+        start: Option<Agent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -141,7 +146,7 @@ impl ProvidersView {
             Some(false) => Mode::Login,
             Some(true) => Mode::Logout,
         };
-        let mut this = Self::blank(mode, window, cx);
+        let mut this = Self::blank(mode, window, cx).starting(start);
         this.start_on_machine(machine, window, cx);
         this
     }
@@ -149,6 +154,7 @@ impl ProvidersView {
     /// It goes straight to sign in to `agent`, or to install it.
     pub(crate) fn starting(mut self, agent: Option<Agent>) -> Self {
         self.start = agent;
+        self.straight = agent.is_some();
         self
     }
 
@@ -217,6 +223,7 @@ impl ProvidersView {
             error: None,
             notice: None,
             start: None,
+            straight: false,
             providers: Vec::new(),
             filter,
             answer,

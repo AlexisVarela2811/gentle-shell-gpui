@@ -162,9 +162,7 @@ impl Logins {
             let _ = found.touch.send(());
             found.helper.clone()
         };
-        helper
-            .request(request)
-            .map_err(|_| "the sign-in helper stopped".to_string())
+        helper.request(request).map_err(|error| error.to_string())
     }
 
     /// Stop client `client`'s helper `id` (`login_closed` follows); why

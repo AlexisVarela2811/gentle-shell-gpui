@@ -13,7 +13,9 @@ use std::fs::{File, TryLockError};
 use std::io::{BufRead as _, Read, Write as _};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -24,8 +26,15 @@ use super::pi::write as say;
 use super::{Options, Spec, agy, claude};
 use crate::harness;
 
-/// Quiet for this long, what it wrote is whole.
+/// Quiet for this long, it waits for something.
 const QUIET: Duration = Duration::from_millis(200);
+
+/// Quiet for this long, an address nothing follows is whole.
+const WHOLE: Duration = Duration::from_secs(1);
+
+/// The longest code it is given, and how much of what it said is kept.
+const LONGEST_CODE: usize = 8 * 1024;
+const KEPT: usize = 64 * 1024;
 
 /// How long one that was just cancelled can take to let go.
 const LETS_GO: Duration = Duration::from_secs(2);
@@ -34,7 +43,7 @@ enum Heard {
     /// Of its stdout or its stderr, by its place in `said`.
     Program(usize, Vec<u8>),
     Asked(Value),
-    /// Whoever started us left.
+    /// To look at `Running::left`.
     Left,
 }
 
@@ -129,7 +138,17 @@ fn installer(spec: &Spec) -> Result<Command> {
 
 struct Running {
     child: Child,
+    /// Ends it if we are killed: on Windows its job does.
+    #[cfg(unix)]
+    guard: Child,
+    /// To its stdin, which it may not be reading.
+    codes_in: Sender<String>,
     heard: Receiver<Heard>,
+    /// It was cancelled, or whoever started us left: known at once, whatever
+    /// there is to hear before.
+    left: Arc<AtomicBool>,
+    /// When it last wrote.
+    wrote_at: Instant,
     spec: &'static Spec,
     install: bool,
     /// What it wrote to its stdout and to its stderr. An installer's only
@@ -163,23 +182,52 @@ impl Running {
             .spawn()
             .with_context(|| format!("Couldn't start {}", command.get_program().display()))?;
         crate::contain(&child);
-        let (tell, heard) = channel();
+        #[cfg(unix)]
+        let guard = match guard(&child) {
+            Ok(guard) => guard,
+            Err(error) => {
+                crate::kill_tree(&mut child);
+                return Err(error).context("Couldn't start sh");
+            }
+        };
+        let (codes_in, codes) = channel::<String>();
+        if let Some(mut stdin) = child.stdin.take() {
+            std::thread::spawn(move || {
+                for code in codes {
+                    // One that ended meanwhile says why itself.
+                    let _ = writeln!(stdin, "{code}");
+                }
+            });
+        }
+        // Few wait: one that writes faster than it is read has to wait too.
+        let (tell, heard) = sync_channel(16);
         if let Some(stdout) = child.stdout.take() {
             read(0, stdout, tell.clone());
         }
         if let Some(stderr) = child.stderr.take() {
             read(1, stderr, tell.clone());
         }
+        let left = Arc::new(AtomicBool::new(false));
+        let leaves = left.clone();
         std::thread::spawn(move || {
             for line in std::io::stdin().lock().split(b'\n').map_while(Result::ok) {
-                let asked = serde_json::from_slice(&line).unwrap_or_default();
+                let asked: Value = serde_json::from_slice(&line).unwrap_or_default();
+                if matches!(asked["type"].as_str(), Some("cancel" | "cancel_prompt")) {
+                    break;
+                }
                 let _ = tell.send(Heard::Asked(asked));
             }
+            leaves.store(true, Ordering::SeqCst);
             let _ = tell.send(Heard::Left);
         });
         Ok(Self {
             child,
+            #[cfg(unix)]
+            guard,
+            codes_in,
             heard,
+            left,
+            wrote_at: Instant::now(),
             spec,
             install,
             said: Default::default(),
@@ -197,27 +245,37 @@ impl Running {
         if followed.is_err() {
             crate::kill_tree(&mut self.child);
         }
+        #[cfg(unix)]
+        crate::kill_tree(&mut self.guard);
         followed
     }
 
     fn listen(&mut self) -> Result<()> {
         loop {
-            match self.heard.recv_timeout(QUIET) {
+            let heard = self.heard.recv_timeout(QUIET);
+            if self.left.load(Ordering::SeqCst) {
+                bail!("It was cancelled");
+            }
+            match heard {
                 Ok(Heard::Program(at, bytes)) => {
+                    self.wrote_at = Instant::now();
                     self.said[at] += &String::from_utf8_lossy(&bytes);
-                    self.wrote(false)?;
+                    self.wrote(false, false)?;
+                    let said = &mut self.said[at];
+                    let old = said.ceil_char_boundary(said.len().saturating_sub(KEPT));
+                    said.drain(..old);
                 }
-                Ok(Heard::Asked(message)) => match message["type"].as_str() {
-                    Some("response") if message["id"].as_u64() == self.prompt => {
-                        self.answer(message["value"].as_str().unwrap_or_default());
+                Ok(Heard::Asked(message)) => {
+                    if message["type"] == "response" && message["id"].as_u64() == self.prompt {
+                        self.answer(message["value"].as_str().unwrap_or_default())?;
                     }
-                    Some("cancel" | "cancel_prompt") => bail!("It was cancelled"),
-                    _ => {}
-                },
-                Ok(Heard::Left) => bail!("It was cancelled"),
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
-                    self.wrote(true)?;
-                    if let Some(status) = self.child.try_wait()? {
+                }
+                Ok(Heard::Left) => {}
+                Err(_) => {
+                    let ended = self.child.try_wait()?;
+                    let whole = ended.is_some() || self.wrote_at.elapsed() >= WHOLE;
+                    self.wrote(true, whole)?;
+                    if let Some(status) = ended {
                         if let Some(id) = self.prompt.take() {
                             say(&json!({"type": "prompt_dismissed", "id": id}))?;
                         }
@@ -231,15 +289,16 @@ impl Running {
         }
     }
 
-    /// It wrote something, and is `quiet` since.
-    fn wrote(&mut self, quiet: bool) -> Result<()> {
+    /// It wrote something, and is `quiet` since, or long enough for that to be
+    /// `whole`.
+    fn wrote(&mut self, quiet: bool, whole: bool) -> Result<()> {
         if self.install {
             return self.progress(quiet);
         }
         if !self.has_page {
             let pages = self.said.iter();
             let mut pages =
-                pages.filter_map(|said| agent_help::sign_in_page(self.spec.program, said, quiet));
+                pages.filter_map(|said| agent_help::sign_in_page(self.spec.program, said, whole));
             let Some(page) = pages.next() else {
                 return Ok(());
             };
@@ -248,10 +307,9 @@ impl Running {
             // Not each says when it reads one.
             return self.ask();
         }
-        // It took no code yet when it asks again, on a line it leaves open.
-        let asks = |said: &String| !agent_help::plain(said).ends_with(['\n', '\r']);
-        let is_open = |said: &String| !said.trim().is_empty() && asks(said);
-        if quiet && self.prompt.is_none() && self.said.iter().any(is_open) {
+        // It took no code yet when it asks again.
+        let mut said = self.said.iter();
+        if quiet && self.prompt.is_none() && said.any(|said| agent_help::asks_for_code(said)) {
             return self.ask();
         }
         Ok(())
@@ -266,16 +324,17 @@ impl Running {
         Ok(())
     }
 
-    fn answer(&mut self, code: &str) {
+    fn answer(&mut self, code: &str) -> Result<()> {
         self.prompt = None;
+        let code: String = code.trim().chars().filter(|c| !c.is_control()).collect();
+        if code.len() > LONGEST_CODE {
+            return self.ask();
+        }
         // From here on only what it says to this.
         self.said = Default::default();
-        let code: String = code.trim().chars().filter(|c| !c.is_control()).collect();
-        if let Some(stdin) = &mut self.child.stdin {
-            // One that ended meanwhile says why itself.
-            let _ = writeln!(stdin, "{code}");
-        }
+        let _ = self.codes_in.send(code.clone());
         self.codes.push(code);
+        Ok(())
     }
 
     /// Tells the lines an installer finished; the last one too when it is
@@ -290,7 +349,7 @@ impl Running {
             let whole: String = said.drain(..end).collect();
             for line in whole.lines() {
                 // A line drawn again and again shows as it ended.
-                if let Some(line) = agent_help::last_line(line, &[]) {
+                if let Some(line) = agent_help::last_line(line) {
                     say(&json!({"type": "event", "event": {"type": "progress", "message": line}}))?;
                     self.last = Some(line);
                 }
@@ -302,9 +361,14 @@ impl Running {
     /// Why it failed, in its own last words.
     fn failure(&self, code: Option<i32>) -> anyhow::Error {
         let [stdout, stderr] = &self.said;
-        let last = |said| agent_help::last_line(said, &self.codes);
-        let why = self.last.clone().or_else(|| last(stderr));
-        let why = why.or_else(|| last(stdout)).unwrap_or_else(|| match code {
+        let why = self.last.clone();
+        let why = why.or_else(|| agent_help::last_line(stderr));
+        let why = why.or_else(|| agent_help::last_line(stdout));
+        let mut codes = self.codes.iter();
+        if codes.any(|code| (why.iter()).any(|why| agent_help::has_code(why, code))) {
+            return anyhow!("{} couldn't sign in with that code", self.spec.name);
+        }
+        let why = why.unwrap_or_else(|| match code {
             Some(code) => format!("it ended with code {code}"),
             None => "it was stopped".into(),
         });
@@ -317,7 +381,22 @@ impl Running {
     }
 }
 
-fn read(at: usize, mut pipe: impl Read + Send + 'static, tell: Sender<Heard>) {
+/// Ends the group of `child` when we do, however that is: its input ends then.
+/// Out of our group and of that one, to be there for it.
+#[cfg(unix)]
+fn guard(child: &Child) -> std::io::Result<Child> {
+    let mut guard = crate::command("sh");
+    guard
+        .args(["-c", r#"read -r _; kill -KILL "-$0""#])
+        .arg(child.id().to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    std::os::unix::process::CommandExt::process_group(&mut guard, 0);
+    guard.spawn()
+}
+
+fn read(at: usize, mut pipe: impl Read + Send + 'static, tell: SyncSender<Heard>) {
     std::thread::spawn(move || {
         let mut bytes = [0; 8192];
         while let Ok(n @ 1..) = pipe.read(&mut bytes) {

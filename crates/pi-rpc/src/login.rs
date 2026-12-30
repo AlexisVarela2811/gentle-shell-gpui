@@ -309,12 +309,12 @@ impl LoginHelper {
             return Ok(());
         }
         match &self.helper {
-            Some(helper) => helper.send(request.to_json()),
+            Some(helper) => (helper.send(request.to_json())).context("the sign-in helper stopped"),
             None if *request == LoginRequest::List => {
                 self.official.list(Vec::new());
                 Ok(())
             }
-            None => Err(anyhow!("sign-in helper closed")),
+            None => Err(anyhow!("the sign-in helper stopped")),
         }
     }
 }
