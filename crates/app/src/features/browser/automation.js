@@ -474,7 +474,9 @@
 		act,
 		wait,
 		pick,
-		state: () => ({ url: location.href, title: document.title, loading: document.readyState !== "complete" }),
+		// Ready to drive once the document is parsed: waiting for "complete"
+		// hangs on a picture, frame or request that never finishes.
+		state: () => ({ url: location.href, title: document.title, loading: document.readyState === "loading" }),
 		history: (step) => {
 			history.go(step);
 			return { done: true };

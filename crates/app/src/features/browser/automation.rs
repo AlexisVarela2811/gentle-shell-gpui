@@ -19,6 +19,9 @@ const SCRIPT: &str = include_str!("automation.js");
 const POLL: Duration = Duration::from_millis(100);
 /// How long one script may take to answer at all.
 const EVAL: Duration = Duration::from_secs(5);
+/// How long one question to a page that may not be answering yet gets: short,
+/// since a page that says nothing is asked again.
+const PROBE: Duration = Duration::from_millis(500);
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
@@ -33,7 +36,7 @@ pub async fn run(op: Op, surface: Entity<WebSurface>, cx: &mut AsyncWindowContex
         Op::Goto { url, .. } => goto(&surface, url, deadline, cx).await,
         Op::Back { .. } => history(&surface, -1, deadline, cx).await,
         Op::Forward { .. } => history(&surface, 1, deadline, cx).await,
-        Op::Reload { .. } => match mark(&surface, cx).await {
+        Op::Reload { .. } => match mark(&surface, deadline, cx).await {
             Ok(mark) => {
                 surface.update(cx, |s, cx| s.reload(cx));
                 left(&surface, &mark, cx).await;
@@ -128,10 +131,11 @@ async fn running(surface: &Entity<WebSurface>, cx: &mut AsyncWindowContext) -> R
     }
 }
 
-/// Run `script` in the page; its value, as JSON text.
-async fn evaluate(
+/// Run `script` in the page; its value, as JSON text, within `wait`.
+async fn evaluate_within(
     surface: &Entity<WebSurface>,
     script: &str,
+    wait: Duration,
     cx: &mut AsyncWindowContext,
 ) -> Result<String, Value> {
     let (tx, rx) = async_channel::bounded(1);
@@ -143,13 +147,49 @@ async fn evaluate(
     if !started {
         return Err(error("closed", "the page isn't running"));
     }
-    let timer = cx.background_executor().timer(EVAL);
+    let timer = cx.background_executor().timer(wait);
     smol::future::or(async { rx.recv().await.ok() }, async {
         timer.await;
         None
     })
     .await
     .ok_or_else(|| error("timeout", "the page didn't answer (still loading?)"))
+}
+
+/// Run `script` in the page; its value, as JSON text.
+async fn evaluate(
+    surface: &Entity<WebSurface>,
+    script: &str,
+    cx: &mut AsyncWindowContext,
+) -> Result<String, Value> {
+    evaluate_within(surface, script, EVAL, cx).await
+}
+
+/// Whether the page answered nothing at all, as opposed to not running.
+fn unanswered(answer: &Value) -> bool {
+    answer["error"]["kind"] == "timeout"
+}
+
+/// Wait until the page answers a question of its own (`"ok"`), asking again
+/// until `deadline`. A page whose first document hasn't committed answers
+/// nothing: WebKitGTK queues the scripts it is handed before that load and
+/// drops their callback, so a script run then is never heard from. The
+/// question changes nothing, so asking it again costs nothing.
+async fn answering(
+    surface: &Entity<WebSurface>,
+    deadline: Instant,
+    cx: &mut AsyncWindowContext,
+) -> Result<(), Value> {
+    loop {
+        match evaluate_within(surface, "\"ok\"", PROBE, cx).await {
+            Ok(_) => return Ok(()),
+            Err(answer) if !unanswered(&answer) => return Err(answer),
+            Err(_) if Instant::now() > deadline => {
+                return Err(error("timeout", "the page didn't answer (still loading?)"));
+            }
+            Err(_) => cx.background_executor().timer(POLL).await,
+        }
+    }
 }
 
 /// The page script's string answer: the JSON value is a string.
@@ -164,8 +204,10 @@ fn as_text(raw: &str) -> String {
 async fn start(
     surface: &Entity<WebSurface>,
     script: &str,
+    deadline: Instant,
     cx: &mut AsyncWindowContext,
 ) -> Result<(), Value> {
+    answering(surface, deadline, cx).await?;
     let raw = evaluate(surface, &format!("{SCRIPT};\n{script}"), cx).await?;
     if as_text(&raw) == "started" {
         Ok(())
@@ -213,7 +255,7 @@ async fn started(
     deadline: Instant,
     cx: &mut AsyncWindowContext,
 ) -> Result<Value, Value> {
-    start(surface, script, cx).await?;
+    start(surface, script, deadline, cx).await?;
     answer(surface, id, deadline, cx)
         .await?
         .ok_or_else(|| error("navigated", "the page navigated away before answering"))
@@ -238,7 +280,7 @@ async fn act(
     cx: &mut AsyncWindowContext,
 ) -> Result<Value, Value> {
     let id = next_id();
-    start(surface, &run_script(&id, "act", &args), cx).await?;
+    start(surface, &run_script(&id, "act", &args), deadline, cx).await?;
     match answer(surface, &id, deadline, cx).await? {
         Some(done) => Ok(done),
         None => settle(surface, deadline, cx).await.map(|state| {
@@ -248,7 +290,7 @@ async fn act(
 }
 
 /// Wait until the page has loaded: the page script answers and the
-/// document is complete. Its state.
+/// document is parsed. Its state.
 async fn settle(
     surface: &Entity<WebSurface>,
     deadline: Instant,
@@ -271,7 +313,12 @@ async fn settle(
 
 /// Mark the current document, so [`left`] can tell when a navigation
 /// replaced it.
-async fn mark(surface: &Entity<WebSurface>, cx: &mut AsyncWindowContext) -> Result<String, Value> {
+async fn mark(
+    surface: &Entity<WebSurface>,
+    deadline: Instant,
+    cx: &mut AsyncWindowContext,
+) -> Result<String, Value> {
+    answering(surface, deadline, cx).await?;
     let id = next_id();
     let script = format!(
         "window.__gentleMark = {}; \"marked\"",
@@ -308,7 +355,7 @@ async fn goto(
     cx: &mut AsyncWindowContext,
 ) -> Result<Value, Value> {
     // The window already refused a URL the page can't load.
-    let mark = mark(surface, cx).await?;
+    let mark = mark(surface, deadline, cx).await?;
     surface.update(cx, |s, cx| s.load(url, cx));
     left(surface, &mark, cx).await;
     settle(surface, deadline, cx).await.map(ok)
@@ -320,9 +367,15 @@ async fn history(
     deadline: Instant,
     cx: &mut AsyncWindowContext,
 ) -> Result<Value, Value> {
-    let mark = mark(surface, cx).await?;
+    let mark = mark(surface, deadline, cx).await?;
     let id = next_id();
-    start(surface, &run_script(&id, "history", &json!([step])), cx).await?;
+    start(
+        surface,
+        &run_script(&id, "history", &json!([step])),
+        deadline,
+        cx,
+    )
+    .await?;
     left(surface, &mark, cx).await;
     settle(surface, deadline, cx).await.map(ok)
 }
