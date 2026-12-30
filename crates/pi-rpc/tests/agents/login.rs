@@ -189,7 +189,7 @@ fn claude_signs_in_with_the_code_of_its_page() {
     assert_eq!(folder.read("code").trim_end(), CODE);
     assert_eq!(folder.read("args"), "auth\nlogin\n");
     // Only the app opens the page.
-    let opens_nothing = folder.read("env").contains("\nBROWSER=true\n");
+    let opens_nothing = folder.read("env").lines().any(|it| it == "BROWSER=true");
     assert_eq!(opens_nothing, cfg!(unix));
 }
 
