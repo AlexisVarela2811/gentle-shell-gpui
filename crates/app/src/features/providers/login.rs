@@ -434,8 +434,65 @@ impl ProvidersView {
 #[cfg(test)]
 mod tests {
     use super::super::{Flow, Mode, ProvidersView};
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
     use pi_rpc::remote::relay::Agent;
     use pi_rpc::{AuthEvent, LoginMessage};
+
+    fn drawn(cx: &mut TestAppContext) -> (Entity<ProvidersView>, &mut VisualTestContext) {
+        cx.update(gpui_kit::init);
+        cx.add_window_view(|window, cx| ProvidersView::blank(Mode::Manage, window, cx))
+    }
+
+    /// The label of the button `id`, as a screen reader gets it.
+    fn label(cx: &mut VisualTestContext, id: &str) -> Option<String> {
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json());
+        let tree: serde_json::Value = serde_json::from_str(&tree.unwrap()).unwrap();
+        let mut nodes = tree["nodes"].as_object().unwrap().values();
+        let named = |id: &str, node: &serde_json::Value| {
+            let name = node["element_id"].as_str().unwrap_or_default();
+            name.contains(id) && node["aria"]["role"] == "Button"
+        };
+        let node = nodes.find(|node| named(id, node))?;
+        node["aria"]["label"].as_str().map(Into::into)
+    }
+
+    /// Once it ended, well or not, nothing says to finish in the browser.
+    #[gpui_kit::test]
+    fn an_ended_sign_in_shows_no_page_to_finish_on(cx: &mut TestAppContext) {
+        let (view, cx) = drawn(cx);
+        let auth_url = || AuthEvent::AuthUrl {
+            url: "https://claude.ai/oauth/authorize".into(),
+            instructions: Some("Finish there".into()),
+            opened: true,
+        };
+        let device = || AuthEvent::DeviceCode {
+            user_code: "AB".into(),
+            verification_uri: "https://github.com/login/device".into(),
+        };
+        for (event, button) in [(auth_url(), "open-url"), (device(), "open-device")] {
+            for ends in [LoginMessage::Done, LoginMessage::Error("No".into())] {
+                view.update_in(cx, |this, window, cx| {
+                    this.flow = Some(Flow {
+                        provider: "One".into(),
+                        agent: None,
+                        install: false,
+                        answered: false,
+                        log: Vec::new(),
+                        auth_url: None,
+                        device: None,
+                        prompt: None,
+                        finished: None,
+                    });
+                    this.handle(LoginMessage::Event(event.clone()), window, cx);
+                });
+                assert!(label(cx, button).is_some(), "{button}");
+                view.update_in(cx, |this, window, cx| this.handle(ends, window, cx));
+                assert_eq!(label(cx, button), None);
+            }
+        }
+    }
 
     /// The page the program opened on this computer isn't opened again.
     #[gpui_kit::test]

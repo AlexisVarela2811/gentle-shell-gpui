@@ -41,7 +41,9 @@ impl ProvidersView {
                             ),
                     ),
             );
-        if let Some((url, instructions)) = &flow.auth_url {
+        // Once it ended there is nothing to finish on a page.
+        let goes_on = flow.finished.is_none();
+        if let Some((url, instructions)) = flow.auth_url.as_ref().filter(|_| goes_on) {
             let (url, address) = (url.clone(), url.clone());
             column = column.child(
                 ui::card()
@@ -95,7 +97,7 @@ impl ProvidersView {
                     ),
             );
         }
-        if let Some((code, uri)) = &flow.device {
+        if let Some((code, uri)) = flow.device.as_ref().filter(|_| goes_on) {
             let uri = uri.clone();
             column = column.child(
                 ui::card()
