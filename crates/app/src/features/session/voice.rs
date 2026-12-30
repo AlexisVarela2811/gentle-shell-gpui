@@ -332,6 +332,7 @@ pub(super) fn error_key(code: VoiceError) -> &'static str {
         VoiceError::AlreadyRecording => "session.voice.error.already_recording",
         VoiceError::NotRecording => "session.voice.error.not_recording",
         VoiceError::CaptureFailed => "session.voice.error.capture_failed",
+        VoiceError::MicrophoneMissing => "session.voice.error.microphone_missing",
         VoiceError::NoSpeech => "session.voice.error.no_speech",
         VoiceError::DecodeFailed => "session.voice.error.decode_failed",
         VoiceError::InstallFailed => "session.voice.error.install_failed",

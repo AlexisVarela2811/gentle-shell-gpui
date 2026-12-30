@@ -87,7 +87,9 @@ pub(crate) use tab_panel::keyed_menu_item;
 #[cfg(test)]
 pub(crate) use view::tests::isolated as isolate_test_homes;
 #[cfg(all(test, unix))]
-pub(crate) use view::tests::{isolated_with_shell, settings_capture_window};
+pub(crate) use view::tests::isolated_with_shell;
+#[cfg(test)]
+pub(crate) use view::tests::settings_capture_window;
 
 use menu::{AddMenu, AddMenuAction, OpenMenu, SpaceMenuItem, WorkspaceRename, deferred_item};
 

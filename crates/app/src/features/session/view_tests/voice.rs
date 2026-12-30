@@ -33,7 +33,6 @@ pub(crate) fn answered(id: &str, data: Value) -> pi_rpc::UiRequest {
 }
 
 /// Gentle Shell refuses the request `id`.
-#[cfg(unix)]
 pub(crate) fn refused(id: &str, code: &str) -> pi_rpc::UiRequest {
     widget(json!({
         "schema": SCHEMA, "kind": "response", "requestId": id, "ok": false,
@@ -81,6 +80,95 @@ impl SessionView {
             seed.request.request_id(),
             status(installed, false, false),
         ));
+    }
+
+    /// A tab without a backend whose channel offers the dictation settings.
+    pub(crate) fn offering_dictation(
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> Self {
+        let mut view = Self::new(std::env::temp_dir(), None, window, cx, false);
+        view.backend.started = true;
+        view.offer_dictation_settings();
+        view
+    }
+
+    /// Its channel answers the probe, and its shared slot is taken: what is
+    /// asked waits for [`Self::answer_dictation_settings`].
+    pub(crate) fn offer_dictation_settings(&mut self) {
+        let probe = self.desktop.ready(true).sends.remove(0);
+        let snapshot = self
+            .desktop
+            .ui(&response(
+                probe.request.request_id(),
+                json!({
+                    "schema": SCHEMA, "command": PROMPT_COMMAND, "widget": WIDGET_KEY,
+                    "methods": ["capabilities", "get_snapshot", "voice_settings",
+                                "voice_set_settings", "voice_test_start", "voice_test_stop"],
+                    "events": [],
+                }),
+            ))
+            .sends
+            .remove(0);
+        self.desktop.ui(&response(
+            snapshot.request.request_id(),
+            json!({"schema": SCHEMA, "sequence": 1, "state": {}}),
+        ));
+        self.take_slot();
+    }
+
+    /// Gentle Shell answers the oldest dictation request: `words` are saved.
+    pub(crate) fn answer_dictation_settings(&mut self, words: &[&str]) {
+        self.desktop.session().abandon();
+        let send = self.desktop.reads_pump().sends.remove(0);
+        let _ = self.desktop.reads_apply(&response(
+            send.request.request_id(),
+            json!({
+                "installed": true, "microphone": null, "microphones": null,
+                "vocabulary": words, "vocabulary_limit": 100,
+            }),
+        ));
+        self.take_slot();
+    }
+
+    /// Gentle Shell takes the oldest dictation request.
+    pub(crate) fn accept_dictation_request(&mut self) {
+        self.desktop.session().abandon();
+        let send = self.desktop.reads_pump().sends.remove(0);
+        let _ = self
+            .desktop
+            .reads_apply(&response(send.request.request_id(), json!({"ok": true})));
+        self.take_slot();
+    }
+
+    /// Gentle Shell tells of its microphone test.
+    pub(crate) fn hear_microphone(&mut self, seq: u64, testing: bool, level: u8) {
+        self.desktop.ui(&widget(json!({
+            "schema": SCHEMA, "kind": "event", "seq": seq, "event": "voice_microphone",
+            "data": {"microphones": null, "testing": testing, "level": level, "error": null},
+        })));
+    }
+
+    /// Gentle Shell refuses the oldest dictation request.
+    pub(crate) fn refuse_dictation_request(&mut self) {
+        self.desktop.session().abandon();
+        let send = self.desktop.reads_pump().sends.remove(0);
+        let _ = self
+            .desktop
+            .reads_apply(&refused(send.request.request_id(), "voice_failed"));
+        self.take_slot();
+    }
+
+    /// The backend was replaced: the channel is to be probed again.
+    pub(crate) fn restart_desktop(&mut self) {
+        self.desktop.reset();
+    }
+
+    fn take_slot(&mut self) {
+        self.desktop
+            .session()
+            .issue(DesktopMethod::GetSnapshot)
+            .unwrap();
     }
 
     /// The request of its channel that waits for an answer: id and method.
