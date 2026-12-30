@@ -22,17 +22,24 @@ use serde_json::{Map, Value, json};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Alert {
     TurnEnded,
+    TurnFailed,
     NeedsYou,
     ContextHigh,
 }
 
 impl Alert {
-    pub const ALL: [Alert; 3] = [Alert::TurnEnded, Alert::NeedsYou, Alert::ContextHigh];
+    pub const ALL: [Alert; 4] = [
+        Alert::TurnEnded,
+        Alert::TurnFailed,
+        Alert::NeedsYou,
+        Alert::ContextHigh,
+    ];
 
     /// Gentle Shell's event name for this moment.
     pub fn event(self) -> &'static str {
         match self {
             Alert::TurnEnded => "agent.completed",
+            Alert::TurnFailed => "agent.failed",
             Alert::NeedsYou => "agent.attention",
             Alert::ContextHigh => "context.high",
         }
@@ -43,6 +50,7 @@ impl Alert {
     pub fn label_key(self) -> &'static str {
         match self {
             Alert::TurnEnded => "settings.notifications.alert_turn_finished",
+            Alert::TurnFailed => "settings.notifications.alert_turn_failed",
             Alert::NeedsYou => "settings.notifications.alert_needs_you",
             Alert::ContextHigh => "settings.notifications.alert_context_high",
         }

@@ -26,6 +26,18 @@ const GIT_REFRESH_INTERVAL: Duration = Duration::from_millis(1500);
 /// Stderr lines kept for an exited backend.
 const STDERR_LINES: usize = 40;
 
+#[cfg(test)]
+thread_local! {
+    static FIRED_ALERTS: std::cell::RefCell<Vec<gentle_core::notifications::Alert>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The alerts this tab asked to fire on this thread, clearing them.
+#[cfg(test)]
+pub(super) fn take_fired_alerts() -> Vec<gentle_core::notifications::Alert> {
+    FIRED_ALERTS.with(|fired| std::mem::take(&mut *fired.borrow_mut()))
+}
+
 impl SessionView {
     /// Apply a batch of backend messages in order, then sync the view and
     /// repaint at once (tests feed batches this way).
@@ -292,11 +304,14 @@ impl SessionView {
                 self.identity.finished();
                 cx.emit(SessionEvent::Activity);
                 let active = window.is_window_active();
-                crate::features::alerts::fire(
-                    gentle_core::notifications::Alert::TurnEnded,
-                    active,
-                    cx,
-                );
+                let alert = if self.turn_error().is_some() {
+                    gentle_core::notifications::Alert::TurnFailed
+                } else {
+                    gentle_core::notifications::Alert::TurnEnded
+                };
+                #[cfg(test)]
+                FIRED_ALERTS.with(|fired| fired.borrow_mut().push(alert));
+                crate::features::alerts::fire(alert, active, cx);
             }
         }
         if effects.settled {

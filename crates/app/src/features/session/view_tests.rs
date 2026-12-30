@@ -9940,3 +9940,101 @@ fn a_turn_at_work_is_one_line_whose_title_moves_on(cx: &mut TestAppContext) {
     assert!(drawn(cx, "step-row:Read:src/list.rs"));
     assert!(!drawn(cx, "working-indicator"));
 }
+
+/// Feed `events` to the tab and return the event name of each alert it fired.
+fn turn_alert_events(
+    view: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+    events: Vec<Value>,
+) -> Vec<&'static str> {
+    let _ = super::events::take_fired_alerts();
+    view.update_in(cx, |view, window, cx| {
+        let events = events.into_iter().map(pi_rpc::Incoming::Event);
+        view.handle_batch(events, window, cx);
+    });
+    cx.run_until_parked();
+    super::events::take_fired_alerts()
+        .into_iter()
+        .map(|alert| alert.event())
+        .collect()
+}
+
+/// Issue #1960: a settled turn that ended in a provider error plays
+/// `agent.failed`, not `agent.completed`.
+#[gpui::test]
+fn a_failed_turn_plays_the_failed_alert(cx: &mut TestAppContext) {
+    let (view, cx) = pane_tab(cx);
+    let events = turn_alert_events(
+        &view,
+        cx,
+        vec![
+            json!({"type": "agent_start"}),
+            json!({"type": "message_start", "message": {"role": "assistant", "content": []}}),
+            json!({"type": "message_end", "message": {
+                "role": "assistant", "stopReason": "error",
+                "errorMessage": "Provider overloaded", "content": []
+            }}),
+            json!({"type": "agent_settled"}),
+        ],
+    );
+    assert_eq!(events, ["agent.failed"]);
+}
+
+/// A turn that ended normally still plays `agent.completed`.
+#[gpui::test]
+fn a_good_turn_plays_the_finished_alert(cx: &mut TestAppContext) {
+    let (view, cx) = pane_tab(cx);
+    let events = turn_alert_events(
+        &view,
+        cx,
+        vec![
+            json!({"type": "agent_start"}),
+            json!({"type": "message_start", "message": {"role": "assistant", "content": []}}),
+            json!({"type": "message_end", "message": {
+                "role": "assistant", "stopReason": "stop",
+                "content": [{"type": "text", "text": "Fixed."}]
+            }}),
+            json!({"type": "agent_settled"}),
+        ],
+    );
+    assert_eq!(events, ["agent.completed"]);
+}
+
+/// A turn the user stopped plays nothing.
+#[gpui::test]
+fn an_aborted_turn_plays_no_alert(cx: &mut TestAppContext) {
+    let (view, cx) = pane_tab(cx);
+    let events = turn_alert_events(
+        &view,
+        cx,
+        vec![
+            json!({"type": "agent_start"}),
+            json!({"type": "message_start", "message": {"role": "assistant", "content": []}}),
+            json!({"type": "message_end", "message": {
+                "role": "assistant", "stopReason": "aborted", "content": []
+            }}),
+            json!({"type": "agent_settled", "aborted": true}),
+        ],
+    );
+    assert!(events.is_empty(), "stopped turn fired {events:?}");
+}
+
+/// An agent that dies mid-turn plays no turn alert either.
+#[gpui::test]
+fn an_agent_that_dies_mid_turn_plays_no_alert(cx: &mut TestAppContext) {
+    let (view, cx) = pane_tab(cx);
+    let _ = super::events::take_fired_alerts();
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch(
+            [
+                pi_rpc::Incoming::Event(json!({"type": "agent_start"})),
+                pi_rpc::Incoming::Exited(Some(1)),
+            ],
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let fired = super::events::take_fired_alerts();
+    assert!(fired.is_empty(), "exited agent fired {fired:?}");
+}

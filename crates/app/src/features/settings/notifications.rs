@@ -28,6 +28,7 @@ const JOINED_CONTROL_REMS: f32 = TONE_ZONE_REMS + TEST_ZONE_REMS + 6. / 16.;
 fn alert_hint_key(alert: notifications::Alert) -> &'static str {
     match alert {
         notifications::Alert::TurnEnded => "settings.notifications.hint_turn_ended",
+        notifications::Alert::TurnFailed => "settings.notifications.hint_turn_failed",
         notifications::Alert::NeedsYou => "settings.notifications.hint_needs_you",
         notifications::Alert::ContextHigh => "settings.notifications.hint_context_high",
     }
@@ -295,6 +296,7 @@ impl SettingsView {
         for alert in notifications::Alert::ALL {
             let id = match alert {
                 notifications::Alert::TurnEnded => "alert-turn-ended",
+                notifications::Alert::TurnFailed => "alert-turn-failed",
                 notifications::Alert::NeedsYou => "alert-needs-you",
                 notifications::Alert::ContextHigh => "alert-context-high",
             };
