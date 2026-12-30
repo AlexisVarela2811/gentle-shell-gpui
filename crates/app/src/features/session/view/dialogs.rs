@@ -110,8 +110,7 @@ impl SessionView {
         // Only the visible text changes. Mouse, keyboard and hint actions all
         // answer with the original RPC option, even after a language switch.
         let known = match &dialog.method {
-            UiMethod::Select { options, .. } => review_labels(raw_title, options, cx)
-                .or_else(|| trust_labels(raw_title, options, cx)),
+            UiMethod::Select { options, .. } => select_labels(raw_title, options, cx),
             _ => None,
         };
         let (title, current) = split_current(
@@ -575,6 +574,53 @@ fn option_matches(option: &str, current: &str) -> bool {
             && option[current.len()..].starts_with([' ', '—', '-', '('])
 }
 
+fn select_labels(
+    title: &str,
+    options: &[String],
+    cx: &App,
+) -> Option<(String, Vec<String>, Option<usize>)> {
+    review_labels(title, options, cx)
+        .or_else(|| trust_labels(title, options, cx))
+        .or_else(|| permission_labels(title, options, cx))
+}
+
+/// The subscription agents send plain English choices. Antigravity keeps
+/// the provider's order; Claude's all-edits grant has a distinct scope.
+fn permission_labels(
+    title: &str,
+    options: &[String],
+    cx: &App,
+) -> Option<(String, Vec<String>, Option<usize>)> {
+    let wire = |key| language::catalog().text("en", key);
+    let (before, after) = wire("session.permission.ask").split_once("{tool}")?;
+    let (role, rest) = title.split_once(before)?;
+    if !role.is_empty() && !role.ends_with(": ") {
+        return None;
+    }
+    let (tool, subject) = rest.split_once(after)?;
+    if tool.is_empty() || tool.contains('\n') || !(subject.is_empty() || subject.starts_with(' ')) {
+        return None;
+    }
+
+    let once = "session.permission.once";
+    let session = "session.permission.session";
+    let edits = "session.permission.edits";
+    let deny = "session.permission.deny";
+    let mut keys = match options.len() {
+        2 => vec![once, deny],
+        3 if options[1] == wire(edits) => vec![once, edits, deny],
+        3 => vec![once, session, deny],
+        _ => return None,
+    };
+    let mut labels = Vec::new();
+    for option in options {
+        let index = keys.iter().position(|key| option == wire(key))?;
+        labels.push(language::text(cx, keys.swap_remove(index)));
+    }
+    let question = language::text(cx, "session.permission.ask").replace("{tool}", tool);
+    Some((format!("{role}{question}{subject}"), labels, None))
+}
+
 /// Pi selects carry plain strings, not action IDs. Recognize only the known
 /// host copy, never a position alone. Unknown versions display verbatim.
 /// Gives the heading, the options' labels and, for the permission, which
@@ -738,6 +784,56 @@ mod tests {
             }
             assert_eq!(trust_labels("Trust?\n/repo", &leaves, cx), None);
             assert_eq!(trust_labels(asks, &["Yes".into(), "No".into()], cx), None);
+        });
+    }
+
+    #[gpui::test]
+    fn subscription_permission_labels_follow_the_language_not_the_subject(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            for (title, heading, options, labels) in [
+                (
+                    "explorer: Allow Bash? echo 'Allow once?'",
+                    "explorer: ¿Permitir Bash? echo 'Allow once?'",
+                    vec!["Allow once", "Deny"],
+                    vec!["Permitir una vez", "Denegar"],
+                ),
+                (
+                    "Allow Bash?",
+                    "¿Permitir Bash?",
+                    vec!["Allow once", "Allow for this session", "Deny"],
+                    vec![
+                        "Permitir una vez",
+                        "Permitir durante esta sesión",
+                        "Denegar",
+                    ],
+                ),
+                (
+                    "Allow Edit? /w/a.txt",
+                    "¿Permitir Edit? /w/a.txt",
+                    vec!["Allow once", "Allow all edits for this session", "Deny"],
+                    vec![
+                        "Permitir una vez",
+                        "Permitir todas las ediciones durante esta sesión",
+                        "Denegar",
+                    ],
+                ),
+            ] {
+                let options = options.into_iter().map(String::from).collect::<Vec<_>>();
+                language::use_for_test("es", cx);
+                let (shown, choices, current) = super::select_labels(title, &options, cx).unwrap();
+                assert_eq!(shown, heading);
+                assert_eq!(choices, labels);
+                assert_eq!(current, None);
+                assert!(super::select_labels("Pick one", &options, cx).is_none());
+                let other = ["Allow once", "Remember", "Deny"].map(String::from);
+                assert!(super::select_labels(title, &other, cx).is_none());
+                language::use_for_test("en", cx);
+                assert_eq!(
+                    super::select_labels(title, &options, cx),
+                    Some((title.into(), options, None))
+                );
+            }
         });
     }
 

@@ -7195,6 +7195,31 @@ fn show_select(
     cx.run_until_parked();
 }
 
+#[cfg(unix)]
+#[gpui::test]
+fn subscription_permission_click_sends_the_original_grant(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| crate::shared::language::use_for_test("es", cx));
+    let options = ["Allow once", "Allow all edits for this session", "Deny"];
+    show_select(&view, cx, "Allow Edit? /w/a.txt".into(), &options);
+    let backend = Backend::start(&view, cx);
+    click(cx, "dialog-option-1");
+    backend.settle(&view, cx, |read| {
+        read.iter().any(|kind| kind == "extension_ui_response")
+    });
+    let log = std::fs::read_to_string(&backend.log).unwrap();
+    backend.stop(&view, cx);
+    let replies: Vec<_> = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|record| record["type"] == "extension_ui_response")
+        .collect();
+    assert_eq!(
+        replies,
+        [json!({"type":"extension_ui_response", "id":"review", "value":options[1]})]
+    );
+}
+
 #[gpui::test]
 fn extension_select_short_fits_without_scrolling(cx: &mut TestAppContext) {
     let (view, cx) = tab(cx);
