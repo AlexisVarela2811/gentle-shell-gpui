@@ -410,6 +410,10 @@ pub(super) fn pipe() -> Result<()> {
     std::thread::spawn(move || {
         let _ = pass(&mut std::io::stdin().lock(), &mut up);
         let _ = up.shutdown(Shutdown::Both);
+        // On Windows that doesn't wake who reads it below, until the session
+        // closes its end: and the session may be waiting for the agent, which
+        // waits for us.
+        std::process::exit(0);
     });
     // However it ends, there is nothing left to pass.
     let _ = pass(&mut stream, &mut std::io::stdout().lock());
