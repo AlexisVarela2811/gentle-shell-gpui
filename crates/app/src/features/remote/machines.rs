@@ -3451,7 +3451,7 @@ pub fn this_machine(cx: &App) -> Option<State> {
 
 /// Put this machine first in the list as `state`, never reached: what local
 /// tabs do with its server in that state, without starting one.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) fn set_this_machine(state: State, cx: &mut App) {
     let list = &mut cx.global_mut::<Remote>().machines.list;
     list.retain(|machine| !machine.saved.is_this_machine());

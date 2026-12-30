@@ -13,7 +13,7 @@ use super::layout::{control, section_described, setting, stacked, switch};
 use super::previews::{Choice, Group, widen_note};
 use super::{SettingsEvent, SettingsView};
 use crate::features::workspaces::{
-    LayoutPreset, LayoutProfile, LayoutProfiles, LayoutTool, TabLayout, ToolPlacement,
+    LayoutPreset, LayoutProfile, LayoutProfiles, LayoutTool, TabLayout, TabsSidebar, ToolPlacement,
 };
 use crate::shared::{language, ui};
 
@@ -522,6 +522,7 @@ fn choose_tabs(p: &mut LayoutProfile, layout: TabLayout) {
     }
     p.tabs_visible = true;
     p.tabs_sidebar_hidden = false;
+    p.tabs_sidebar = TabsSidebar::Automatic;
 }
 
 /// The tabs choices, in the order of their labels.

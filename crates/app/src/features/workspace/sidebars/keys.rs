@@ -1157,7 +1157,7 @@ mod tests {
             let (ws, mut cx) = fixture(cx);
             let cx = &mut cx;
             cx.simulate_resize(size(px(width), px(800.)));
-            ws.update(cx, |ws, cx| ws.toggle_tabs_sidebar(cx));
+            cx.update(|window, cx| ws.update(cx, |ws, cx| ws.toggle_tabs_sidebar(window, cx)));
             draw(cx);
             assert!(cx.debug_bounds("tabs-slide-row").is_none());
             press(cx, "ctrl-alt-w");

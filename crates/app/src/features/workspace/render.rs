@@ -894,7 +894,7 @@ impl Render for Workspace {
                                                 )
                                             })),
                                     )
-                                    .child(self.palette_button(cx))
+                                    .child(self.palette_button(window, cx))
                                     // The screens behind one menu; it's lit while
                                     // one of them is open.
                                     .when(original_controls, |d| {

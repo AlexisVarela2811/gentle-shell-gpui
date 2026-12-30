@@ -1,11 +1,11 @@
 //! The welcome: with nothing open anywhere, a question, the box and three
 //! ideas over the rose that greets. S1-S3, S5-S9 of the first use.
 
-use gpui_kit::{AppContext as _, Bounds, Hsla, Pixels, Quad, WindowOptions};
+use gpui_kit::{AppContext as _, Bounds, Context, Hsla, Pixels, Quad, Window, WindowOptions};
 
 use super::super::super::view::tests::isolated;
 use super::super::super::welcomes::TestSettings;
-use super::super::super::{PaletteAction, ToolPlacement};
+use super::super::super::{PaletteAction, ToolPlacement, last_tab};
 use super::new_session::IN_B;
 use super::*;
 use crate::features::explorer::ExplorerEvent;
@@ -459,6 +459,140 @@ fn it_greets_after_closing_the_last_one_from_its_panel(cx: &mut TestAppContext) 
     assert!(home.rose());
     home.whole_box();
     assert!(!home.shows("command-center-panel"));
+}
+
+/// D8: closing the last thing open brings the Command center, which greets,
+/// however it is closed: its tab, several at once, or its workspace.
+#[gpui::test]
+fn closing_the_last_one_from_its_workspace_brings_the_rose(cx: &mut TestAppContext) {
+    type Close = fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
+    let ways: [(&str, usize, Close); 3] = [
+        ("its tab", 1, |ws, window, cx| ws.close_tab(0, window, cx)),
+        ("several", 2, |ws, window, cx| {
+            let ids: Vec<_> = ws.spaces[0].tabs.iter().map(|tab| tab.id).collect();
+            ws.close_tab_ids_now(0, &ids, window, cx);
+        }),
+        ("its workspace", 1, |ws, window, cx| {
+            ws.delete_workspace(0, window, cx)
+        }),
+    ];
+    for (what, tabs, close) in ways {
+        let mut home = Home::new(cx);
+        home.moving();
+        act(&home.workspace, &mut home.cx, |ws, window, cx| {
+            cx.set_global(last_tab::Choice(
+                gentle_core::workspaces::LastTabClose::KeepOpen,
+            ));
+            ws.spaces[1].tabs.clear();
+            ws.spaces[0].tabs.truncate(tabs);
+            ws.leave_command_center(window, cx);
+        });
+        home.redraw();
+        assert!(!home.rose(), "{what}");
+        act(&home.workspace, &mut home.cx, close);
+        home.redraw();
+        assert_eq!(home.tabs(), 0, "{what}: and no new one opens");
+        assert_eq!(home.opened(), Some(Duration::ZERO), "{what}: from its bud");
+    }
+}
+
+/// D8: asked whether the workspace closes too, the rose waits for the answer.
+#[gpui::test]
+fn the_rose_waits_for_the_last_tabs_question(cx: &mut TestAppContext) {
+    for answer in ["escape", "enter"] {
+        let mut home = Home::new(cx);
+        home.moving();
+        act(&home.workspace, &mut home.cx, |ws, window, cx| {
+            cx.set_global(last_tab::Choice(gentle_core::workspaces::LastTabClose::Ask));
+            ws.spaces[1].tabs.clear();
+            ws.spaces[0].tabs.truncate(1);
+            ws.leave_command_center(window, cx);
+            ws.close_tab(0, window, cx);
+        });
+        home.redraw();
+        assert!(!home.rose(), "asked");
+        home.keys(answer);
+        home.redraw();
+        assert!(home.rose(), "{answer}");
+        let left = home.workspace.read_with(&home.cx, |ws, _| ws.spaces.len());
+        assert_eq!(left, if answer == "enter" { 1 } else { 2 });
+        home.types("fix");
+        assert_eq!(home.message(), "fix", "the box has the keyboard");
+    }
+}
+
+/// D8: with something left in another workspace, closing the last tab of one
+/// goes nowhere.
+#[gpui::test]
+fn closing_the_last_of_one_workspace_stays_there(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    act(&home.workspace, &mut home.cx, |ws, window, cx| {
+        cx.set_global(last_tab::Choice(
+            gentle_core::workspaces::LastTabClose::KeepOpen,
+        ));
+        ws.spaces[0].tabs.truncate(1);
+        ws.leave_command_center(window, cx);
+        ws.close_tab(0, window, cx);
+    });
+    home.redraw();
+    home.workspace.read_with(&home.cx, |ws, _| {
+        assert!(ws.home.is_none());
+        assert!(!ws.spaces[1].tabs.is_empty());
+    });
+}
+
+/// S9: at the smallest window nothing in the title bar covers the rest.
+#[gpui::test]
+fn the_title_bar_fits_in_every_language(cx: &mut TestAppContext) {
+    for lang in ["en", "es"] {
+        for minimal in [false, true] {
+            let mut home = Home::new(cx);
+            home.cx
+                .update(|_, cx| crate::shared::language::set_language(lang, cx));
+            if minimal {
+                act(&home.workspace, &mut home.cx, |ws, window, cx| {
+                    let mut profiles = ws.presentation_snapshot(cx);
+                    profiles.active = crate::features::workspaces::LayoutPreset::Minimal;
+                    ws.apply_presentation(profiles, window, cx);
+                });
+            }
+            home.resized(720., 600., 1.5);
+            home.closes_all();
+            // The last thing on the left: Minimal has its tabs across.
+            let last = home.bounds(if minimal {
+                "workspace-chip"
+            } else {
+                "title-new-workspace"
+            });
+            let actions = home.bounds("title-bar-actions");
+            assert!(
+                last.right() <= actions.left(),
+                "{lang}, minimal {minimal}: {last:?} {actions:?}"
+            );
+        }
+    }
+}
+
+/// S4: hidden with the keyboard in it, the sidebar gives it back.
+#[gpui::test]
+fn hiding_the_sidebar_gives_the_keyboard_back(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable as _;
+    let mut home = Home::new(cx);
+    act(&home.workspace, &mut home.cx, |ws, window, cx| {
+        ws.go_to_tab(11, window, cx)
+    });
+    act(&home.workspace, &mut home.cx, |ws, window, cx| {
+        ws.tab_search.read(cx).focus_handle(cx).focus(window, cx)
+    });
+    home.click("title-toggle-tabs-sidebar");
+    home.redraw();
+    home.keys(if cfg!(target_os = "macos") {
+        "cmd-k"
+    } else {
+        "ctrl-k"
+    });
+    home.redraw();
+    assert!(home.overlay(|it| matches!(it, Overlay::Palette(_))));
 }
 
 /// S3: a line in the heart of the rose that widens, then opens into the box;

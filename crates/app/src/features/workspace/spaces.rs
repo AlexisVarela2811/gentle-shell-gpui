@@ -553,6 +553,11 @@ impl Workspace {
         }
         self.close_popups(window, cx);
         self.finish_workspace_rename(false, window, cx);
+        let mut others = self.spaces.iter().enumerate();
+        if others.all(|(i, space)| i == index || space.tabs.is_empty()) && self.home.is_none() {
+            // Nothing is left to switch to.
+            self.show_command_center(window, cx);
+        }
         if index == self.current {
             let next = self.previous_workspace(index).unwrap_or(0);
             if self.home.is_some() {

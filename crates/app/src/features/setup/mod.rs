@@ -867,7 +867,8 @@ fn first_run_at(path: &Path) -> bool {
 }
 
 /// Who opens the app for the first time starts with its first theme
-/// (`themes::write_first`). Before `themes::init`, which reads it.
+/// (`themes::write_first`), not who left workspaces here without finishing
+/// the setup screen. Before `themes::init`, which reads it.
 pub fn choose_first_theme() {
     if let Some(path) = crate::shared::themes::store_path() {
         choose_first_theme_at(&path);
@@ -876,6 +877,7 @@ pub fn choose_first_theme() {
 
 fn choose_first_theme_at(path: &Path) {
     if first_run_at(path)
+        && !path.with_file_name("workspaces.json").exists()
         && let Err(err) = crate::shared::themes::write_first(path)
     {
         eprintln!("gentle-shell-gpui: could not save the first theme: {err}");
@@ -960,6 +962,17 @@ mod tests {
             let after = started_with(Some(before.as_bytes()));
             assert_eq!(after.as_deref(), Some(before.as_bytes()), "{before}");
         }
+    }
+
+    /// S10: the setup screen can be closed without finishing it. Who left
+    /// workspaces from another day keeps the theme they saw.
+    #[test]
+    fn who_has_workspaces_never_gets_the_first_theme() {
+        let dir = crate::TestDir::new();
+        let path = dir.0.join("settings.json");
+        std::fs::write(dir.0.join("workspaces.json"), "{}").unwrap();
+        choose_first_theme_at(&path);
+        assert!(!path.exists());
     }
 
     #[test]

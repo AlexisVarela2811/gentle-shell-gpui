@@ -79,6 +79,7 @@ impl Workspace {
         let profile = self.layout_profiles.current_mut();
         profile.tabs_visible = true;
         profile.tabs_sidebar_hidden = false;
+        profile.tabs_sidebar = workspaces::TabsSidebar::Automatic;
         profile.tab_layout = layout;
         profile.workspace_visible = layout == TabLayout::Vertical && !self.sidebar_compact;
         self.sidebar_compact = profile.navigation_compact();
@@ -556,7 +557,7 @@ impl Workspace {
     }
 
     /// Close a set of tabs by id, built or unbuilt, in one batch.
-    fn close_tab_ids_now(
+    pub(super) fn close_tab_ids_now(
         &mut self,
         space: usize,
         ids: &[usize],

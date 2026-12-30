@@ -256,6 +256,7 @@ mod tests {
         cx: &'a mut VisualTestContext,
         shell: Entity<Shell>,
         content: Entity<Content>,
+        #[cfg(not(windows))]
         rendered: Rc<Cell<usize>>,
     }
 
@@ -274,6 +275,7 @@ mod tests {
                 cx,
                 shell,
                 content,
+                #[cfg(not(windows))]
                 rendered,
             }
         }

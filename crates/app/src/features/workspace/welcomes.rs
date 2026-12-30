@@ -37,8 +37,8 @@ impl Global for TestSettings {}
 
 impl Workspace {
     /// Whether the Command center shows with nothing open: no tab of any
-    /// kind, and no session on any machine, also as last seen on one out of
-    /// reach. Once it welcomes, a machine that comes later is no reason to
+    /// kind, no session on any machine, also as last seen on one out of
+    /// reach, and no terminal on another one. Once it welcomes, a machine that comes later is no reason to
     /// stop until it lists a session. Nor does it welcome before the setup
     /// screen would open over it.
     pub(super) fn welcomes(&self, cx: &App) -> Welcomes {
@@ -57,7 +57,11 @@ impl Workspace {
     fn nothing_open(&self, cx: &App) -> bool {
         let machines = remote::get(cx).map_or(&[][..], |state| state.machines());
         self.spaces.iter().all(|space| space.tabs.is_empty())
-            && machines.iter().all(|machine| machine.sessions.is_empty())
+            && machines.iter().all(|machine| {
+                let terminals = machine.terminals.as_ref();
+                machine.sessions.is_empty()
+                    && (machine.saved.is_this_machine() || terminals.is_none_or(Vec::is_empty))
+            })
     }
 
     /// Keep what it says now, before the window is drawn by it. The sidebar
@@ -116,7 +120,7 @@ mod tests {
     use super::super::command_center::tests::{act, change_saved, launched, restored};
     use super::super::{PaneKind, Workspace};
     use super::Welcomes;
-    use crate::features::remote::{self, MachineState};
+    use crate::features::remote::{self, MachineState, TerminalInfo};
 
     /// The Command center with no tab, and the machines not read yet.
     fn nothing_open(cx: &mut TestAppContext) -> (Entity<Workspace>, VisualTestContext) {
@@ -195,6 +199,24 @@ mod tests {
                 }
             });
             assert_eq!(says(&workspace, &mut cx), Welcomes::No);
+        }
+    }
+
+    /// S7: a terminal left on another machine is listed in the sidebar, so
+    /// it stays.
+    #[gpui_kit::test]
+    fn a_terminal_on_another_machine_is_no_welcome(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = nothing_open(cx);
+        let served = serve(Vec::new(), Vec::new(), &mut cx);
+        assert_eq!(says(&workspace, &mut cx), Welcomes::Yes);
+        for (terminals, expected) in [(vec!["shell"], Welcomes::No), (Vec::new(), Welcomes::Yes)] {
+            let left = terminals.into_iter().map(|terminal| TerminalInfo {
+                terminal: terminal.into(),
+                cwd: "/srv/box".into(),
+            });
+            let left = left.collect();
+            cx.update(|_, cx| remote::set_terminal_list(&served.1.fingerprint, left, cx));
+            assert_eq!(says(&workspace, &mut cx), expected);
         }
     }
 

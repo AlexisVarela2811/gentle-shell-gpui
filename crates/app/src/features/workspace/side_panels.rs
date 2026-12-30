@@ -10,6 +10,11 @@ use super::*;
 use crate::features::workspaces::TabsSidebar;
 use crate::shared::button::ActionButton;
 
+/// The narrowest window, in rems, where the title bar has room for the name
+/// of the palette and its keys in every language, with the window controls
+/// Windows and Linux draw in it.
+const NAMED_PALETTE: f32 = 44.;
+
 impl Workspace {
     /// Whether the sidebar of vertical tabs shows.
     pub(super) fn navigation_visible(&self) -> bool {
@@ -72,7 +77,7 @@ impl Workspace {
 
     /// The user shows or hides the sidebar, and it stays so. Horizontal tabs
     /// have none.
-    pub(super) fn toggle_tabs_sidebar(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_tabs_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab_layout != TabLayout::Vertical {
             return;
         }
@@ -82,6 +87,11 @@ impl Workspace {
             TabsSidebar::Shown
         };
         self.set_tabs_sidebar(choice, cx.reduce_motion(), cx);
+        // It takes its search away, which may have had the keyboard.
+        let search = self.tab_search.read(cx).focus_handle(cx);
+        if choice == TabsSidebar::Hidden && search.contains_focused(window, cx) {
+            self.focus_active(window, cx);
+        }
     }
 
     /// Something in the sidebar is asked for: it shows, whole from the next
@@ -117,7 +127,7 @@ impl Workspace {
         };
         title_button("title-toggle-tabs-sidebar", IconName::PanelLeft)
             .tooltip(language::text(cx, name))
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_tabs_sidebar(cx)))
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_tabs_sidebar(window, cx)))
             // Clicks here are not title-bar drags (see the workspace chip).
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -125,9 +135,15 @@ impl Workspace {
     }
 
     /// The title bar's way to the commands: by name and with its keys in the
-    /// welcome, which shows no other tool, and an icon with the rest of them.
-    pub(super) fn palette_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let button = if self.welcomed == Welcomes::Yes {
+    /// welcome, which shows no other tool, and an icon with the rest of them
+    /// or in a window with no room for its name.
+    pub(super) fn palette_button(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let has_room = window.viewport_size().width >= window.rem_size() * NAMED_PALETTE;
+        let button = if self.welcomed == Welcomes::Yes && has_room {
             let name = language::text(cx, "workspace.palette.all_tools");
             let label = match ui::action_keys(&OpenPalette, None, cx) {
                 Some(keys) => format!("{name} {keys}"),
@@ -314,9 +330,9 @@ mod tests {
     fn horizontal_tabs_have_no_button(cx: &mut TestAppContext) {
         let (workspace, mut cx) = home(cx, false);
         assert!(cx.debug_bounds(TOGGLE).is_some());
-        act(&workspace, &mut cx, |ws, _, cx| {
+        act(&workspace, &mut cx, |ws, window, cx| {
             ws.set_tab_layout(TabLayout::Horizontal, cx);
-            ws.toggle_tabs_sidebar(cx);
+            ws.toggle_tabs_sidebar(window, cx);
         });
         assert!(cx.debug_bounds(TOGGLE).is_none());
         assert!(!nodes("tab", &mut cx).is_empty(), "the strip stays");
@@ -343,14 +359,14 @@ mod tests {
         for reduced in [false, true] {
             for by_itself in [false, true] {
                 let (workspace, mut cx) = home(cx, false);
-                let (now, later) = cx.update(|_, cx| {
+                let (now, later) = cx.update(|window, cx| {
                     cx.set_reduce_motion(reduced);
                     workspace.update(cx, |ws, cx| {
                         if by_itself {
                             ws.spaces.iter_mut().for_each(|space| space.tabs.clear());
                             ws.sync_welcomes(cx);
                         } else {
-                            ws.toggle_tabs_sidebar(cx);
+                            ws.toggle_tabs_sidebar(window, cx);
                         }
                         let now = Instant::now();
                         let shown = |at| ws.sidebar_geometry(Side::Tabs, 1280., at).1;
@@ -361,6 +377,19 @@ mod tests {
                 assert_eq!(later, 0., "by itself {by_itself}");
             }
         }
+    }
+
+    /// Choosing vertical tabs shows them, also when they were hidden before.
+    #[gpui_kit::test]
+    fn choosing_vertical_tabs_shows_them(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = home(cx, false);
+        resize(&workspace, &mut cx, 1280., 1.);
+        act(&workspace, &mut cx, |ws, window, cx| {
+            ws.toggle_tabs_sidebar(window, cx);
+            ws.set_tab_layout(TabLayout::Horizontal, cx);
+            ws.set_tab_layout(TabLayout::Vertical, cx);
+        });
+        assert!(sides(&mut cx).0);
     }
 
     /// D2: what needs the sidebar shows it, wide open and at once.
@@ -376,7 +405,9 @@ mod tests {
         for (what, need) in needs {
             let (workspace, mut cx) = home(cx, false);
             resize(&workspace, &mut cx, 1280., 1.);
-            act(&workspace, &mut cx, |ws, _, cx| ws.toggle_tabs_sidebar(cx));
+            act(&workspace, &mut cx, |ws, window, cx| {
+                ws.toggle_tabs_sidebar(window, cx)
+            });
             assert!(!sides(&mut cx).0, "{what}");
             act(&workspace, &mut cx, need);
             assert!(sides(&mut cx).0, "{what}");
@@ -395,6 +426,12 @@ mod tests {
                 assert_eq!(nodes("open-palette", &mut cx).len(), 1, "{what}");
 
                 close_all(&workspace, &mut cx);
+                if width / scale < 16. * super::NAMED_PALETTE {
+                    // No room for the name: the icon stays.
+                    assert_eq!(nodes("open-palette", &mut cx).len(), 1, "{what}");
+                    assert!(nodes(ALL_TOOLS, &mut cx).is_empty(), "{what}");
+                    continue;
+                }
                 assert!(nodes("open-palette", &mut cx).is_empty(), "{what}");
                 let keys = cx.update(|_, cx| ui::action_keys(&OpenPalette, None, cx).unwrap());
                 let name = nodes(ALL_TOOLS, &mut cx)[0]["aria"]["label"].clone();
