@@ -665,3 +665,33 @@ fn the_picker_says_why_a_providers_models_are_missing(cx: &mut TestAppContext) {
         });
     }
 }
+
+/// S13: while the server still asks the other agents for their models, the
+/// picker says that more are coming; and no longer once it says so.
+#[gpui::test]
+fn the_picker_says_that_more_models_are_on_their_way(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = remote_tab(vec![listed_by(None)], cx);
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.set_model_picker(true, window, cx));
+    });
+    let gpt = json!([{"provider": "openai", "id": "gpt", "name": "GPT"}]);
+    let failed = json!([{"provider": "claude-code", "why": "too old a system"}]);
+    for (data, is_said) in [
+        (json!({"models": gpt, "loading": true}), true),
+        (json!({"models": gpt, "unavailable": failed}), false),
+        (json!({"models": gpt, "loading": true}), true),
+        // An older server says nothing of it.
+        (json!({"models": gpt}), false),
+        // With no other model, the list itself says that it is loading.
+        (json!({"models": [], "loading": true}), false),
+    ] {
+        let changed = json!({"type": "available_models_changed"});
+        played.session.deliver(&relay::event(SESSION, changed));
+        played.settle(&view, cx);
+        let answered = json!({"success": true, "data": data});
+        answer(&played, "get_available_models", answered);
+        played.settle(&view, cx);
+        played.sent.clear();
+        assert_eq!(drawn(cx, "models-loading-more"), is_said, "{data}");
+    }
+}

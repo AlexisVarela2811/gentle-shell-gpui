@@ -282,6 +282,8 @@ Choosing a model of another of them goes on in the same tab and conversation. If
 
 It uses your own program and your own sign-in. When either is missing, the tab says so, shows the command for the system that session runs on (macOS, Linux or Windows) and **Open a terminal** types it there for you to run.
 
+Right after the server starts, these models can take a few seconds to come. Meanwhile the tab's model picker says **Loading more models…** under the list, and the phone says it beside the count, in a profile's list too (**8 models · loading more…**). It goes by itself when they come or can't be listed.
+
 If the program is there but its models can't be listed, the tab's model picker says why under the provider's name, after the other models. When you aren't signed in, it says so with a **Sign in** button, which opens [Providers](#providers---sign-in-once-from-the-app) and starts that sign-in on the computer the session runs on. The models come in a few seconds, with nothing to restart. A tab that stopped because its program isn't there or isn't signed in has the same button, **Install** or **Sign in**: when it's done, send your message again.
 
 A project can bring its own Claude or Antigravity settings, which can run commands on your computer. In a folder that Gentle Shell doesn't have as trusted, the tab asks before using them: **Trust** or **Don't trust** in Claude, **Trust and open** or **Don't open** in Antigravity.

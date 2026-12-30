@@ -505,8 +505,9 @@ function magnifier() {
 // one of its rows is shown, and a query that matches nothing is its own state.
 // One with `about` ({text, node}) has that instead of rows: it is searched too,
 // and isn't counted.
+// `more` says beside the count that others are on their way.
 // `kept` holds what is typed ({text}), for a list drawn again.
-function searchable({ search, noun, headline, every, groups, kept = { text: '' }, say = {
+function searchable({ search, noun, headline, every, groups, more = false, kept = { text: '' }, say = {
   clear: 'Clear the search',
   asked: (text) => `Nothing here is called “${text}”.`,
   count: (shown, total, text) => (text ? `${shown} of ${total} ${noun} · matching “${text}”` : `${total} ${noun}`),
@@ -545,7 +546,7 @@ function searchable({ search, noun, headline, every, groups, kept = { text: '' }
     empty.hidden = !(needle && !shown && !told);
     clear.hidden = !text;
     asked.textContent = say.asked(text);
-    count.textContent = say.count(shown, total, text);
+    count.textContent = [say.count(shown, total, text), more && ui('models_loading')].filter(Boolean).join(' · ');
   }
 
   function reset() {
@@ -705,7 +706,7 @@ async function latest(read) {
   }
 }
 
-function profilesSheet({ machine, session, ask, readModels, readProfile, applied, edited, closed }) {
+function profilesSheet({ machine, session, ask, readModels, loadingMore, readProfile, applied, edited, closed }) {
   const place = { machine: machine.name || ui('its_machine') };
   const title = ui('profiles_on', place);
   const loading = () => h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('profiles_loading', place));
@@ -1069,7 +1070,7 @@ function profilesSheet({ machine, session, ask, readModels, readProfile, applied
         models ? null : h('p', { class: 'line warn' }, ui('profiles_models_failed', place)),
         reviewsKeep ? h('p', { class: 'hint' }, ui('profiles_reviews_own')) : null,
         searchable({
-          search: ui('profiles_search_models'), headline: ui('profiles_no_model'), every: ui('profiles_every_model'), groups, kept,
+          search: ui('profiles_search_models'), headline: ui('profiles_no_model'), every: ui('profiles_every_model'), groups, more: loadingMore(), kept,
           say: {
             clear: ui('profiles_search_clear'),
             asked: (text) => ui('profiles_no_model_asked', { text }),
@@ -5763,10 +5764,12 @@ export function conversation(machineId, sessionId) {
 
   let models = []; // as last read
   let missing = []; // the providers it has none of, {provider, why, command}; none from an older server
+  let loadingMore = false; // its server still asks other agents for theirs; an older one doesn't say it
   let naming = null; // the read for the name of one that waits, only once
   const readModels = async () => {
     const data = (await command({ type: 'get_available_models' }))?.data;
     missing = data?.unavailable || [];
+    loadingMore = data?.loading === true;
     return (models = data?.models || []);
   };
   const listedName = (route) => models.find((m) => `${m.provider}/${m.id}` === route)?.name;
@@ -5825,8 +5828,8 @@ export function conversation(machineId, sessionId) {
       const why = (gone) => h('p', { class: 'hint' }, gone.signIn || gone.command
         ? ui('model_sign_in', { machine: meta().machine?.name || '' })
         : ui('model_not_listed', { why: gone.why }));
-      refill(sheet.body, models.length || missing.length ? searchable({
-        search: 'Search models', noun: 'models', headline: 'No model matches', every: 'Show every model', kept,
+      refill(sheet.body, models.length || missing.length || loadingMore ? searchable({
+        search: 'Search models', noun: 'models', headline: 'No model matches', every: 'Show every model', more: loadingMore, kept,
         groups: [...providers.map((provider) => ({
           label: PROVIDER_NAMES[provider] ? providerName(provider) : models.find((m) => m.provider === provider)?.providerName || provider,
           rows: models.filter((m) => m.provider === provider).map(row),
@@ -5914,6 +5917,7 @@ export function conversation(machineId, sessionId) {
       session: sessionId,
       ask,
       readModels,
+      loadingMore: () => loadingMore,
       readProfile: () => again().readProfile(),
       applied: (name) => again().usesProfile(name),
       edited: () => onScreen(view?.machine === machineId).drawBar(),

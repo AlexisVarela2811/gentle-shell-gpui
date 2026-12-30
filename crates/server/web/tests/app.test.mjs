@@ -6250,6 +6250,28 @@ test('a provider whose models are missing says why in the list, and where to sig
   assert.deepEqual(byTag(env.body(), 'CODE'), []);
 });
 
+test('the list says that more models are on their way, until they come or can’t be listed', async (t) => {
+  const own = nativeModels.slice(0, 2);
+  let data = { models: own, loading: true };
+  const env = await modelPage(t, { on: { get_available_models: () => answer({ success: true, data }) } });
+  await env.chip('Model').click();
+  await settled();
+  assert.equal(countLine(env.body()), '2 models · loading more…');
+  await typed(env.body, 'gpt');
+  assert.equal(countLine(env.body()), '1 of 2 models · matching “gpt” · loading more…');
+  await clearField(env.body()).click();
+  data = { models: own, unavailable: [{ provider: 'claude-code', why: 'x' }] };
+  await env.hears({ type: 'available_models_changed' });
+  assert.equal(countLine(env.body()), '2 models');
+  // With none yet, it isn't an empty sheet.
+  data = { models: [], loading: true };
+  await env.hears({ type: 'available_models_changed' });
+  assert.equal(countLine(env.body()), '0 models · loading more…');
+  data = { models: nativeModels };
+  await env.hears({ type: 'available_models_changed' });
+  assert.equal(countLine(env.body()), '6 models');
+});
+
 test('an empty chat says so until there is a message', async (t) => {
   const env = await modelPage(t);
   const first = () => ofClass(env.root, 'first').length;
@@ -6706,6 +6728,19 @@ test('models that arrive while a profile is edited are offered there', async (t)
   assert.equal(phone.title(), 'Explore');
   assert.equal(searchField(phone.body()).value, 'opus');
   assert.ok(shownRows(phone.body()).includes('Opus of mine'));
+});
+
+test('a profile’s list of models says that more are on their way, until they come', async (t) => {
+  let data = { models: profileModels, loading: true };
+  const phone = await profilesPage(t, { models: () => answer({ success: true, data }) });
+  await phone.open('work', 'Explore');
+  const before = countLine(phone.body());
+  assert.match(before, /^\d+ models · loading more…$/);
+  data = { models: profileModels };
+  phone.sources.at(-1).fire('record', { type: 'available_models_changed' });
+  await settled();
+  assert.equal(phone.title(), 'Explore');
+  assert.equal(countLine(phone.body()), before.replace(' · loading more…', ''));
 });
 
 test('models that arrive while a profile is being read are offered once it is', async (t) => {

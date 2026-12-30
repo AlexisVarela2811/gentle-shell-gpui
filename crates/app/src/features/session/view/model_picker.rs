@@ -300,7 +300,8 @@ impl SessionView {
         let current = self.models.current.clone();
         let search = self.model_search.clone();
         let has_any = !self.models.available.is_empty();
-        let loading = models_loading(self.models.loaded, &self.backend.status);
+        let more = self.models.loading_more;
+        let loading = models_loading(self.models.loaded && !more, &self.backend.status);
         let (empty_key, show_sign_in) = model_picker_empty_state(loading, has_any);
         // A tab in a backend signs in there: say where.
         let empty_message = match &self.runs_on {
@@ -447,6 +448,18 @@ impl SessionView {
                     );
                 }
                 list = list.children(missing);
+                // With no model at all, the empty list says it.
+                if loading && more && has_any {
+                    list = list.child(
+                        div()
+                            .debug_selector(|| "models-loading-more".into())
+                            .px_3()
+                            .py_2()
+                            .text_size(rems(12. / 16.))
+                            .text_color(ui::muted())
+                            .child(language::text(cx, "session.picker.loading_more")),
+                    );
+                }
                 let sign_in = weak.clone();
                 let content = v_flex()
                     .w_full()

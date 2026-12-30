@@ -1164,6 +1164,7 @@ impl SessionView {
                         .flatten()
                         .filter_map(MissingModels::parse)
                         .collect();
+                    this.models.loading_more = data["loading"] == true;
                 }
                 // Another agent says its models only once it has started, and
                 // which one is in use, its window and its levels with them.

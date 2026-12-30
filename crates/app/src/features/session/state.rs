@@ -306,6 +306,9 @@ pub(super) struct Models {
     pub(super) available: Vec<ModelInfo>,
     /// As read with `available`; none from an older server.
     pub(super) missing: Vec<MissingModels>,
+    /// As read with `available`: its server still asks other agents for
+    /// theirs. An older one doesn't say it.
+    pub(super) loading_more: bool,
     /// `get_available_models` answered since the backend started.
     pub(super) loaded: bool,
     /// Bumped whenever `available` is replaced or the default changes.
@@ -324,6 +327,7 @@ impl Default for Models {
             default: None,
             available: Vec::new(),
             missing: Vec::new(),
+            loading_more: false,
             loaded: false,
             rev: 0,
             thinking: "off".into(),

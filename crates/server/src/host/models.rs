@@ -2,8 +2,8 @@
 //! and those of each other agent this machine has. What runs the session says
 //! its own; the rest is what this server last heard, and no answer waits for
 //! it: a thread looks whether it is still so, and tells the clients when it
-//! isn't. Of an agent this machine has whose models it couldn't hear, the
-//! answer says why.
+//! isn't. While it still asks, the answer says so. Of an agent this machine has
+//! whose models it couldn't hear, the answer says why.
 
 use std::process::Stdio;
 
@@ -65,6 +65,11 @@ pub(super) struct Models {
     failed: Option<Instant>,
     /// A thread is looking.
     looking: bool,
+    /// Whoever had to be asked was: `false` before the first look, and while
+    /// one asks somebody, not while it only checks that all is still so.
+    heard: bool,
+    /// A client was told that more can come, and has to hear when it ends.
+    told_loading: bool,
 }
 
 impl Server {
@@ -105,6 +110,10 @@ impl Server {
         if !missing.is_empty() {
             answer["data"]["unavailable"] = missing.into();
         }
+        if !models.heard {
+            answer["data"]["loading"] = true.into();
+            models.told_loading = true;
+        }
         drop(models);
         self.look_again(launch);
     }
@@ -123,6 +132,7 @@ impl Server {
                 while server.has_to_look_again() {
                     changed |= server.look_for_models(launch.as_ref());
                 }
+                changed |= std::mem::take(&mut server.models.lock().unwrap().told_loading);
                 if changed {
                     server.tell_models_changed();
                 }
@@ -142,6 +152,7 @@ impl Server {
         let again = known
             .any(|(agent, offer)| offer.signed_in != sign_in_changed(&harness, agent.program()));
         models.looking = again;
+        models.heard |= !again;
         again
     }
 
@@ -164,8 +175,12 @@ impl Server {
                 (program, version)
             });
             let now = Instant::now();
-            if !self.models.lock().unwrap().agents[at].is_due(&program, signed_in, now) {
-                continue;
+            {
+                let mut models = self.models.lock().unwrap();
+                if !models.agents[at].is_due(&program, signed_in, now) {
+                    continue;
+                }
+                models.heard = false;
             }
             let said = program
                 .as_ref()
@@ -186,10 +201,12 @@ impl Server {
             *known = offer;
         }
         let ask = {
-            let models = self.models.lock().unwrap();
+            let mut models = self.models.lock().unwrap();
             let failed = models.failed.as_ref();
             let may = failed.is_none() || may_ask(failed, Instant::now());
-            models.gentle_shell.is_none() && may
+            let ask = models.gentle_shell.is_none() && may;
+            models.heard &= !ask;
+            ask
         };
         if ask {
             let said = self.ask_gentle_shell(launch);

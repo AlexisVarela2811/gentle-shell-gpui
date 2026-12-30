@@ -131,6 +131,18 @@ impl Offers {
 
     /// The same, and what it says of the providers whose models it lacks.
     fn with_missing(&self, session: &str) -> (Vec<String>, Value) {
+        let data = self.answer(session);
+        let models = data["models"].as_array().unwrap();
+        let named = models.iter().map(|model| {
+            assert!(model["name"].is_string(), "{model}");
+            let text = |key: &str| model[key].as_str().unwrap();
+            format!("{}/{}", text("provider"), text("id"))
+        });
+        (named.collect(), data["unavailable"].clone())
+    }
+
+    /// The whole answer to `session`, which wants the list.
+    fn answer(&self, session: &str) -> Value {
         let ask = json!({"type": "get_available_models"});
         self.client
             .send(&relay::request(session, "models", ask))
@@ -142,14 +154,7 @@ impl Offers {
             }
         };
         assert_eq!(answer["record"]["success"], true, "{answer}");
-        let models = answer["record"]["data"]["models"].as_array().unwrap();
-        let named = models.iter().map(|model| {
-            assert!(model["name"].is_string(), "{model}");
-            let text = |key: &str| model[key].as_str().unwrap();
-            format!("{}/{}", text("provider"), text("id"))
-        });
-        let missing = answer["record"]["data"]["unavailable"].clone();
-        (named.collect(), missing)
+        answer["record"]["data"].clone()
     }
 
     /// Waits until `client` hears that the models of `session` changed.
@@ -222,6 +227,52 @@ fn every_session_offers_the_models_of_all() {
     let asked = [offers.question("claude"), offers.question("agy")];
     assert_eq!(offers.asked(), asked);
     assert_eq!(agents_started(&offers.scratch), started);
+}
+
+/// S13: a list without the models of who is still asked says so, and the
+/// clients hear when it is no longer so, though nothing else changed.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_list_says_that_more_are_on_their_way_until_they_come_or_fail() {
+    let gemini = model("antigravity", "gemini");
+    let offers = Offers::new("mod-loading", &[("claude", None), ("agy", Some(gemini))]);
+    let slow = offers.scratch.0.join("slow");
+    std::fs::write(&slow, "").unwrap();
+    let (session, _) = open_attached(&offers.scratch, &offers.client);
+    for _ in 0..2 {
+        assert_eq!(offers.answer(&session)["loading"], true);
+    }
+    std::fs::remove_file(&slow).unwrap();
+    Offers::changed(&offers.client, &session);
+    // One came and the other failed.
+    let known = offers.answer(&session);
+    assert_eq!(known.get("loading"), None, "{known}");
+    assert_eq!(known["models"].as_array().unwrap().len(), 2);
+    assert_eq!(known["unavailable"][0]["provider"], "claude-code");
+
+    // Asked again, as another version, it fails as before.
+    std::thread::sleep(Duration::from_millis(500));
+    std::fs::write(&slow, "").unwrap();
+    Offers::version(&offers.scratch, "claude", "2.0");
+    offers.of(&session);
+    while offers.asked().len() < 3 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(offers.answer(&session)["loading"], true);
+    std::fs::remove_file(&slow).unwrap();
+    Offers::changed(&offers.client, &session);
+    assert_eq!(offers.answer(&session), known);
+}
+
+/// With no other agent there is nothing to wait for, once that is known.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_machine_with_no_other_agent_stops_saying_that_more_are_coming() {
+    let offers = Offers::new("mod-alone", &[]);
+    let (session, _) = open_attached(&offers.scratch, &offers.client);
+    assert_eq!(offers.answer(&session)["loading"], true);
+    Offers::changed(&offers.client, &session);
+    assert_eq!(offers.answer(&session).get("loading"), None);
 }
 
 /// A plugin of Gentle Shell can have a provider named as ours, whose models we
