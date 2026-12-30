@@ -122,9 +122,9 @@ struct Agy {
     /// It has the command that tells the plan's limits, and it is time to ask.
     tells_limits: bool,
     limits_due: bool,
-    /// An answer to `/usage` that came while they were asked: it is of the one
-    /// that ends next, ours or the user's.
-    unclaimed: String,
+    /// The answers to `/usage` that came while they were asked: the last is of
+    /// the one that ends next, ours or the user's.
+    unclaimed: Vec<String>,
     /// The requests of the turn: its prompt and the messages sent since.
     turn: Vec<u64>,
     /// Those messages, once agy took them, until the model reads them.
@@ -165,7 +165,7 @@ impl Agy {
             compacts: false,
             tells_limits: false,
             limits_due: true,
-            unclaimed: String::new(),
+            unclaimed: Vec::new(),
             turn: Vec::new(),
             taken: Vec::new(),
             writing: false,
@@ -205,7 +205,8 @@ impl Agy {
         let text = json!({"type": "text", "text": text});
         let prompt: Vec<_> = [text].into_iter().chain(images).collect();
         let params = json!({"sessionId": self.session, "prompt": prompt});
-        let asked = Asked::Prompt(message.id.clone(), message.text.trim() == "/usage");
+        let is_usage = message.text.split_whitespace().next() == Some("/usage");
+        let asked = Asked::Prompt(message.id.clone(), is_usage);
         let id = self.ask(link, "session/prompt", params, asked);
         self.turn.push(id);
     }
@@ -307,8 +308,7 @@ impl Agy {
             }
             Asked::Prompt(message, is_usage) => {
                 let result = result.cloned();
-                if is_usage && !self.unclaimed.is_empty() {
-                    let said = std::mem::take(&mut self.unclaimed);
+                if is_usage && let Some(said) = self.unclaimed.pop() {
                     self.says(&json!({"content": {"text": said}}), pi);
                 }
                 return Ok(self.answered_prompt(id, message, result, pi));
@@ -333,7 +333,9 @@ impl Agy {
                 return Ok(pi.idle());
             }
             Asked::Limits => {
-                let limits = limits::read(&std::mem::take(&mut self.unclaimed));
+                let answers = std::mem::take(&mut self.unclaimed);
+                let limits = answers.last().map(|answer| limits::read(answer));
+                let limits = limits.unwrap_or_default();
                 if !limits.is_empty() {
                     pi.plan_limits(json!(limits));
                 }
@@ -716,7 +718,8 @@ impl Agy {
                 }
             }
             Some("agent_message_chunk") if self.asks_limits() && limits::is_answer(update) => {
-                self.unclaimed += update["content"]["text"].as_str().unwrap_or_default();
+                let text = update["content"]["text"].as_str().unwrap_or_default();
+                self.unclaimed.push(text.into());
             }
             // The rest is a turn's. After it ends, which a stop does at once,
             // nothing would end what these start.

@@ -1257,7 +1257,7 @@ fn the_plan_limits_show_at_the_start_and_after_a_turn() {
         &tells("u", &quota(QUOTA)),
         &answers("Hi"),
         &[want_prompt("v")],
-        &tells("v", &quota(later)),
+        &tells("v", &quota(later).replace('\n', "\r\n")),
     ];
     folder.script(1, &steps.concat());
     let mut pi = folder.start();
@@ -1350,6 +1350,8 @@ fn a_prompt_sent_while_the_limits_are_asked_goes_at_once() {
         )
     };
     let folder = with_limits();
+    let [ours, end_ours] = tells("w", &quota(QUOTA));
+    let [theirs, end_theirs] = tells("r", &quota("all of theirs"));
     let steps = [
         &[want_prompt("u"), want_prompt("p"), model("One ")][..],
         &tells("u", &quota(QUOTA)),
@@ -1358,7 +1360,10 @@ fn a_prompt_sent_while_the_limits_are_asked_goes_at_once() {
         &[want_prompt("v"), want_prompt("q")],
         &tells("q", &quota("theirs")),
         &tells("v", &quota(QUOTA)),
-        &[want_prompt("w")],
+        // Both texts come before either ends.
+        &[want_prompt("w"), want_prompt("r")],
+        &[ours, theirs, end_theirs, end_ours],
+        &[want_prompt("x")],
     ];
     folder.script(1, &steps.concat());
     let mut pi = folder.start();
@@ -1368,7 +1373,10 @@ fn a_prompt_sent_while_the_limits_are_asked_goes_at_once() {
     pi.prompt("/usage");
     pi.settled();
     assert_eq!(limits(&mut pi)[0]["limits"][1]["limitReached"], true);
-    let theirs = quota("theirs");
+    pi.prompt("/usage all");
+    pi.settled();
+    assert_eq!(limits(&mut pi)[0]["limits"][1]["limitReached"], true);
+    let (theirs, all) = (quota("theirs"), quota("all of theirs"));
     assert_eq!(
         talk(&pi),
         [
@@ -1376,6 +1384,8 @@ fn a_prompt_sent_while_the_limits_are_asked_goes_at_once() {
             ("assistant", "One two"),
             ("user", "/usage"),
             ("assistant", &*theirs),
+            ("user", "/usage all"),
+            ("assistant", &*all),
         ]
     );
 }
@@ -1416,6 +1426,7 @@ fn an_answer_about_the_limits_in_another_shape_is_left_out() {
   - Monthly Limit Remaining: 50%
   - Weekly Limit Remaining: 120%
   - Weekly Limit Remaining: 92% used
+  - Weekly Limit Remaining: 92% (resets 2027-01-04 6:36 pm)
   - Five Hour Limit Remaining: 40% (resets 2027-01-04 6:36 PM CET)
 - A group with no name we know
   - Weekly Limit Remaining: 1%
@@ -1440,7 +1451,7 @@ fn an_answer_about_the_limits_in_another_shape_is_left_out() {
         pi.settled();
     }
     let told = snapshots(json!([{"name": "Gemini Models", "limitReached": false,
-        "windows": [five(60.0, Value::Null)]}]));
+        "windows": [five(60.0, Value::Null), week(8.0, Value::Null)]}]));
     // The first there is: the two before told nothing.
     assert_eq!(limits(&mut pi), told);
     assert_eq!(pi.messages("assistant").len(), 2);

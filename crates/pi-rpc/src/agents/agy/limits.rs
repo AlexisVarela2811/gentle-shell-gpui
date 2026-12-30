@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 /// Whether this text is that answer, which comes whole and in no message.
 pub(super) fn is_answer(update: &Value) -> bool {
     let text = update["content"]["text"].as_str().unwrap_or_default();
-    update["messageId"].is_null() && text.starts_with("### Session\n")
+    update["messageId"].is_null() && text.lines().next() == Some("### Session")
 }
 
 /// The limits as Gentle Shell tells them: one for each group of models, with
@@ -68,8 +68,9 @@ fn window(text: &str) -> Option<Value> {
 fn local_ms(text: &str) -> Option<i64> {
     let (date, time) = text.split_once(' ')?;
     let (time, zone) = time.split_once(' ')?;
-    // Such as `6:36 PM CET`.
-    if zone.contains(' ') || matches!(zone, "AM" | "PM") {
+    // `CET` or `-03`, and not `PM CET`.
+    let is_zone = |it: char| it.is_ascii_uppercase() || it.is_ascii_digit() || "+-".contains(it);
+    if !zone.chars().all(is_zone) || matches!(zone, "AM" | "PM") {
         return None;
     }
     let numbers = |text: &str, by| -> Option<Vec<u16>> {
