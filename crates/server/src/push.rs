@@ -364,12 +364,13 @@ impl Store {
 pub enum Change {
     NeedsYou,
     Failed,
+    TurnFailed,
     Finished,
 }
 
 /// The sessions' states in a `machines` list: (machine, session) → (state,
-/// title, machine name).
-pub type States = std::collections::HashMap<(String, String), (String, String, String)>;
+/// title, machine name, whether its last turn failed).
+pub type States = std::collections::HashMap<(String, String), (String, String, String, bool)>;
 
 pub fn states(machines: &Value) -> States {
     let mut out = States::new();
@@ -384,6 +385,7 @@ pub fn states(machines: &Value) -> States {
         }
         for session in machine["sessions"].as_array().into_iter().flatten() {
             let state = session["state"].as_str().unwrap_or_default();
+            let failed = session["failed"].is_string();
             let title = session["title"]
                 .as_str()
                 .filter(|t| !t.trim().is_empty())
@@ -400,7 +402,7 @@ pub fn states(machines: &Value) -> States {
                     id.to_string(),
                     session["id"].as_str().unwrap_or_default().to_string(),
                 ),
-                (state.to_string(), title, name.to_string()),
+                (state.to_string(), title, name.to_string(), failed),
             );
         }
     }
@@ -408,17 +410,18 @@ pub fn states(machines: &Value) -> States {
 }
 
 /// What changed between `before` and `after` that is worth a notification:
-/// a session now waiting for its owner, stopped with an error, or done
-/// working. A session first seen says nothing.
+/// a session now waiting for its owner, stopped with an error, failed its
+/// turn, or done working. A session first seen says nothing.
 pub fn changes(before: &States, after: &States) -> Vec<((String, String), Change)> {
     let mut out = Vec::new();
-    for (key, (state, ..)) in after {
+    for (key, (state, _, _, failed)) in after {
         let Some((was, ..)) = before.get(key) else {
             continue;
         };
         let change = match (was.as_str(), state.as_str()) {
             (was, "waiting") if was != "waiting" => Change::NeedsYou,
             (was, "error") if was != "error" => Change::Failed,
+            ("working", "idle") if *failed => Change::TurnFailed,
             ("working", "idle") => Change::Finished,
             _ => continue,
         };
@@ -438,12 +441,13 @@ pub fn message(
     let state = match change {
         Change::NeedsYou => "Needs you",
         Change::Failed => "Stopped with an error",
+        Change::TurnFailed => "Failed",
         Change::Finished => "Finished",
     };
     json!({
         "title": title,
         "body": format!("{state} · {machine_name}"),
-        "state": match change { Change::NeedsYou => "waiting", Change::Failed => "error", Change::Finished => "idle" },
+        "state": match change { Change::NeedsYou => "waiting", Change::Failed | Change::TurnFailed => "error", Change::Finished => "idle" },
         "machine": machine,
         "session": session,
         // The yes/no question Approve and Deny answer, that one alone.
@@ -576,7 +580,7 @@ pub fn notify(hub: Arc<Hub>, sender: Arc<Sender>, state: PathBuf) {
                 .as_ref()
                 .and_then(|_| crate::notify::tailnet_name());
             for (key, change) in found {
-                let (_, title, machine_name) = &after[&key];
+                let (_, title, machine_name, _) = &after[&key];
                 // Approve and Deny on the notification for a yes/no question.
                 let question = (change == Change::NeedsYou)
                     .then(|| hub.confirm_question(&key.0, &key.1))
@@ -624,6 +628,12 @@ mod tests {
         ]}])
     }
 
+    fn failed_machines(state: &str, why: &str) -> Value {
+        let mut value = machines(state);
+        value[0]["sessions"][0]["failed"] = json!(why);
+        value
+    }
+
     #[test]
     fn a_session_that_needs_you_fails_or_finishes_is_worth_a_notification() {
         let key = ("mac".to_string(), "s1".to_string());
@@ -649,7 +659,7 @@ mod tests {
         );
         // Its title is its folder's name when it has none; title and state only.
         let after = at("waiting");
-        let (_, title, name) = &after[&key];
+        let (_, title, name, _) = &after[&key];
         let message = message(&key, (title, name), &Change::NeedsYou, Some("q1"));
         assert_eq!(message["title"], "gentle-pi");
         assert_eq!(message["body"], "Needs you · mac");
@@ -661,6 +671,42 @@ mod tests {
         let mut gone = machines("waiting");
         gone[0]["status"] = json!("unreachable");
         assert_eq!(changes(&at("working"), &states(&gone)), vec![]);
+    }
+
+    #[test]
+    fn a_turn_that_failed_says_so_and_a_good_turn_still_finishes() {
+        let body = |from: &Value, to: &Value| {
+            let (before, after) = (states(from), states(to));
+            let found = changes(&before, &after);
+            assert_eq!(found.len(), 1);
+            let (key, change) = &found[0];
+            let (_, title, name, _) = &after[key];
+            message(key, (title, name), change, None)["body"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        // An idle session that carries a failure reason failed its turn.
+        assert_eq!(
+            body(
+                &machines("working"),
+                &failed_machines("idle", "The provider returned an error")
+            ),
+            "Failed · mac"
+        );
+        // A good turn still finishes, and what needs you or died is unchanged.
+        assert_eq!(
+            body(&machines("working"), &machines("idle")),
+            "Finished · mac"
+        );
+        assert_eq!(
+            body(&machines("waiting"), &machines("error")),
+            "Stopped with an error · mac"
+        );
+        assert_eq!(
+            body(&machines("working"), &machines("waiting")),
+            "Needs you · mac"
+        );
     }
 
     #[test]
