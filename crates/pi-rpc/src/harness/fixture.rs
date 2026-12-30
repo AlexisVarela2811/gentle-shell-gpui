@@ -300,6 +300,7 @@ impl StandIn {
                     sha256: "a1".into(),
                 },
                 engram: Some("/opt/engram".into()),
+                design: None,
             },
             dir,
         }

@@ -27,6 +27,17 @@ pub struct Binaries {
     /// `None` when the user has no Engram and Gentle Shell bundles none:
     /// `ready.rs` has it installed.
     pub engram: Option<PathBuf>,
+    /// `None` when Gentle Shell's gentle-pi has none: the harness goes without.
+    pub design: Option<DesignSkill>,
+}
+
+/// Gentle Design's skill. It comes with gentle-pi: gentle-ai doesn't generate
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesignSkill {
+    pub folder: PathBuf,
+    /// Of its files and their names, in hexadecimal.
+    pub sha256: String,
 }
 
 /// The variable that names an override of gentle-ai for one run.
@@ -46,6 +57,7 @@ pub fn find(cwd: &Path) -> Result<Binaries> {
             let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
             installed_engram(&home, local)
         }),
+        design: crate::gentle_pi_root(&spec).and_then(|package| design(&package)),
     })
 }
 
@@ -202,6 +214,25 @@ pub fn gentle_ai(package: &Path, windows: bool) -> Result<GentleAi> {
         path,
         version,
         sha256: actual,
+    })
+}
+
+/// The skill of Gentle Design in `package`, when it is there and can be read.
+pub(super) fn design(package: &Path) -> Option<DesignSkill> {
+    let folder = package.join("skills").join("design");
+    if !folder.join("SKILL.md").is_file() {
+        return None;
+    }
+    let mut files = super::build::files(&folder).ok()?;
+    files.sort();
+    let mut all = String::new();
+    for file in files {
+        let name = file.strip_prefix(&folder).ok()?.to_string_lossy();
+        all += &format!("{} {name}\n", sha256(&std::fs::read(&file).ok()?));
+    }
+    Some(DesignSkill {
+        folder,
+        sha256: sha256(all.as_bytes()),
     })
 }
 
@@ -400,6 +431,22 @@ mod tests {
                 path.display()
             )
         );
+    }
+
+    #[test]
+    fn the_design_skill_is_the_one_of_the_package() {
+        let dir = TempDir::new();
+        let package = dir.pins("gentle-pi");
+        assert_eq!(design(&package), None);
+        // A folder without its SKILL.md isn't a skill.
+        dir.write("gentle-pi/skills/design/more.md", "More.");
+        assert_eq!(design(&package), None);
+        let skill = dir.write("gentle-pi/skills/design/SKILL.md", "Design.");
+        let found = design(&package).unwrap();
+        assert_eq!(found.folder, skill.parent().unwrap());
+        assert_eq!(design(&package), Some(found.clone()));
+        dir.write("gentle-pi/skills/design/more.md", "Changed.");
+        assert_ne!(design(&package).unwrap().sha256, found.sha256);
     }
 
     #[test]

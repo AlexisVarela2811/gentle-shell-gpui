@@ -41,6 +41,18 @@ pub fn build(
     antigravity(base, &out.join("gemini"), overlay)
 }
 
+/// Adds Gentle Design's skill, in `folder`, to both clients. Its folder there
+/// has the skill's own name, by which they and the user know it.
+pub fn add_design(folder: &Path, out: &Path) -> Result<()> {
+    for home in [
+        out.join("claude").join("plugin"),
+        out.join("gemini").join("config"),
+    ] {
+        copy_tree(folder, &home.join("skills").join("gentle-design"), &[])?;
+    }
+    Ok(())
+}
+
 fn claude(
     base: &Path,
     out: &Path,

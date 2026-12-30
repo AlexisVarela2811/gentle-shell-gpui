@@ -194,6 +194,43 @@ mod tests {
         }
     }
 
+    /// Both clients list it by its name, and find its files.
+    #[test]
+    fn gentle_pis_design_skill_is_in_the_harness_while_it_has_one() {
+        let stand_in = StandIn::new();
+        let package = stand_in.dir.0.join("gentle-pi");
+        let made = || {
+            let mut binaries = stand_in.binaries.clone();
+            binaries.design = binaries::design(&package);
+            let find = || Ok(binaries.clone());
+            let made = ready_with(&stand_in.root, &stand_in.home, find, None, &[]);
+            let (harness, _) = made.unwrap();
+            assert_eq!(harness.update_error, None);
+            let skills = [
+                harness.claude_plugin.join("skills"),
+                harness.gemini.join("config").join("skills"),
+            ];
+            skills.map(|skills| skills.join("gentle-design"))
+        };
+        for folder in made() {
+            assert!(!folder.exists());
+        }
+        for (n, text) in ["Design.", "Design more."].into_iter().enumerate() {
+            write(&package, "skills/design/SKILL.md", text);
+            write(&package, "skills/design/references/one.md", "One.");
+            for folder in made() {
+                assert_eq!(read(&folder, "SKILL.md"), text);
+                assert_eq!(read(&folder, "references/one.md"), "One.");
+            }
+            made();
+            assert_eq!(stand_in.runs(), n + 2);
+        }
+        std::fs::remove_dir_all(&package).unwrap();
+        for folder in made() {
+            assert!(!folder.exists());
+        }
+    }
+
     /// The program is built again in the same place, and an older one can write
     /// what we can't use.
     #[test]
