@@ -1700,7 +1700,9 @@ impl SessionView {
                             // now is a new prompt, never a steer.
                             this.live_transcript().running = false;
                             this.transcript.running = false;
-                            this.live.unseen = None;
+                            if this.live.unseen.is_some() {
+                                this.unseen_turn_over(cx);
+                            }
                             this.live.reply_failed();
                             this.sync_view(cx);
                         }
@@ -2203,7 +2205,13 @@ impl SessionView {
                 return;
             }
             if !result.is_ok_and(|state| state["isStreaming"] == true) {
-                this.live.unseen = None;
+                if this.backend.restart_pending {
+                    // What it left in the queue would go with the agent: the
+                    // restart gives back what is held.
+                    let left = std::mem::take(&mut this.activity.queue);
+                    this.hold_queue(&left);
+                }
+                this.unseen_turn_over(cx);
                 return;
             }
             cx.spawn(async move |this, cx| {

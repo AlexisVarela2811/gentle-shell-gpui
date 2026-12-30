@@ -229,7 +229,7 @@ impl SessionView {
     }
 
     /// Pi is in a turn, seen or not told of yet.
-    pub(super) fn in_turn(&self) -> bool {
+    pub(crate) fn in_turn(&self) -> bool {
         self.transcript.running || self.live.unseen.is_some()
     }
 

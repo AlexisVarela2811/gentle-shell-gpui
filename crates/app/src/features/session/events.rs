@@ -60,12 +60,8 @@ impl SessionView {
     ) {
         for incoming in batch {
             self.handle(incoming, window, cx);
-            if self.backend.restart_pending
-                && !self.transcript.running
-                && self.extension.dialogs.is_empty()
-            {
+            if self.restart_if_due(window, cx) {
                 // The rest of the batch belongs to the backend being replaced.
-                self.restart_backend(window, cx);
                 break;
             }
         }
@@ -95,6 +91,7 @@ impl SessionView {
                 self.activity.launches.clear();
                 self.usage.compacting = false;
                 self.transcript.interrupt();
+                self.live.unseen = None;
                 self.extension.dialogs.clear();
                 self.extension.asked_before.clear();
                 // Nothing the dead backend said or numbered applies any more.

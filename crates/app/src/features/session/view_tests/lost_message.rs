@@ -10,12 +10,12 @@ use pi_rpc::Incoming;
 use pi_rpc::remote::relay as wire;
 use serde_json::{Value, json};
 
-use super::super::SessionView;
 use super::super::attach::Tile;
 use super::super::attachments::{AttachedFile, Attachment, Loaded, PastedText};
 use super::super::command_center::Refused;
 use super::super::message::{Attached, Message};
 use super::super::rpc::UNSEEN_TURN_CHECK;
+use super::super::{InertTestBackend, SessionView};
 use super::sleep::{Played, SESSION, attachment, listed, pair, tab};
 use super::{JPEG, PNG, composer_text, composer_tokens, type_text, warnings};
 
@@ -552,6 +552,105 @@ fn an_edit_in_a_turn_not_seen_yet_keeps_the_others_queued(cx: &mut TestAppContex
         let again = commands(&played, "steer");
         assert_eq!(again.len(), 1);
         assert_eq!(again[0].1["message"], "B");
+    }
+}
+
+/// The backends started since [`InertTestBackend`] was set: each one ends the
+/// one before, and what it had queued.
+fn restarts(cx: &mut VisualTestContext) -> usize {
+    cx.update(|_, cx| cx.global::<InertTestBackend>().0.get())
+}
+
+/// A restart asked for in a turn not seen yet waits for its end as in one
+/// seen: the message queued for it is nowhere else. However it ends, the agent
+/// restarts, once.
+#[gpui_kit::test]
+fn a_restart_waits_for_a_turn_not_seen_yet(cx: &mut TestAppContext) {
+    for end in [
+        "settled",
+        "seen",
+        "not streaming",
+        "stopped",
+        "exited",
+        "switched",
+    ] {
+        let (view, mut played, cx) = tab(vec![listed(false)], cx);
+        cx.update(|_, cx| cx.set_global(InertTestBackend(Default::default())));
+        let settled = json!({"type": "agent_settled"});
+        send_text(&view, &mut played, cx, "go");
+        answer_in_a_turn(&view, &mut played, cx);
+        view.update(cx, |view, cx| view.reload(cx));
+        played.settle(&view, cx);
+        assert_eq!(restarts(cx), 0, "{end}: it would lose the message");
+        // Whatever else the agent says meanwhile.
+        event(&view, &mut played, cx, json!({"type": "notice"}));
+        assert_eq!(restarts(cx), 0, "{end}");
+        match end {
+            "settled" => event(&view, &mut played, cx, settled),
+            "seen" => {
+                event(&view, &mut played, cx, json!({"type": "agent_start"}));
+                assert_eq!(restarts(cx), 0);
+                event(&view, &mut played, cx, settled);
+            }
+            "not streaming" => {
+                let idle = json!({"success": true, "data": {"isStreaming": false}});
+                answer(&view, &mut played, cx, "get_state", idle);
+                // It never began: the message is still in the queue that the
+                // restart ends, and comes back as one in flight does.
+                view.read_with(cx, |view, _| assert_eq!(view.held.len(), 1));
+            }
+            "stopped" => {
+                view.update(cx, |view, cx| view.stop(cx));
+                played.settle(&view, cx);
+                let out = json!({"success": true, "data": {"steering": ["go"], "followUp": []}});
+                answer(&view, &mut played, cx, "clear_queue", out);
+                assert_eq!(restarts(cx), 0);
+                answer(&view, &mut played, cx, "abort", json!({"success": true}));
+                assert_eq!(composer_text(&view, cx), "go");
+            }
+            "exited" => view.update_in(cx, |view, window, cx| {
+                view.handle_batch([Incoming::Exited(None)], window, cx);
+            }),
+            _ => {
+                view.update(cx, |view, cx| {
+                    view.reset_conversation();
+                    view.sync_view(cx);
+                });
+                event(&view, &mut played, cx, json!({"type": "notice"}));
+            }
+        }
+        cx.run_until_parked();
+        assert_eq!(restarts(cx), 1, "{end}");
+        cx.executor().advance_clock(UNSEEN_TURN_CHECK * 2);
+        cx.run_until_parked();
+        assert_eq!(restarts(cx), 1, "{end}: once");
+        assert!(!busy(&view, cx), "{end}");
+        cx.update(|_, cx| cx.remove_global::<InertTestBackend>());
+    }
+}
+
+/// The restarts for an update and for new models wait too, also in a
+/// conversation with nothing said yet.
+#[gpui_kit::test]
+fn every_restart_waits_for_a_turn_not_seen_yet(cx: &mut TestAppContext) {
+    for (update, empty) in [(true, false), (false, false), (false, true)] {
+        let (view, mut played, cx) = tab(vec![listed(false)], cx);
+        cx.update(|_, cx| cx.set_global(InertTestBackend(Default::default())));
+        if empty {
+            view.update(cx, |view, _| view.transcript = Default::default());
+        }
+        send_text(&view, &mut played, cx, "go");
+        answer_in_a_turn(&view, &mut played, cx);
+        assert!(view.read_with(cx, |view, _| view.has_conversation()));
+        view.update_in(cx, |view, window, cx| match update {
+            true => view.restart_for_update(window, cx),
+            false => view.reload_models(window, cx),
+        });
+        cx.run_until_parked();
+        assert_eq!(restarts(cx), 0, "update: {update}, empty: {empty}");
+        event(&view, &mut played, cx, json!({"type": "agent_settled"}));
+        assert_eq!(restarts(cx), 1, "update: {update}, empty: {empty}");
+        cx.update(|_, cx| cx.remove_global::<InertTestBackend>());
     }
 }
 
