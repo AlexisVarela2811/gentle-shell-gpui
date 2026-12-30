@@ -62,8 +62,10 @@ test('in yolo, and only there, a change in the folder goes on', async (t) => {
         assert.equal(await call(mode, work, tool, { path }), does, `${path} in ${mode}`);
     for (const path of ['../a.txt', 'new/../../a.txt', join(dir, 'a.txt'), `${work}-2/a.txt`, '~/a.txt', 'file:///a.txt', 'link/a.txt', 'link/new/a.txt', '.', '.git/hooks/pre-commit', 'sub/.GIT/config', '.pi/extensions/a.ts', '.claude/settings.json', 'sub/.agents/hooks.json', '_agent/plugins.json', '@/etc/a.txt', '.pi./extensions/a.ts', '.git /config', ' ~/a.txt', undefined, 7,
       // Other names of the same folders, for some systems.
-      '.agentſ/hooks.json', 'sub/.agentſ/a', '_agentſ/a', '.pi::$INDEX_ALLOCATION/a', 'a.txt:other', 'a.txt::$DATA'])
+      '.agentſ/hooks.json', 'sub/.agentſ/a', '_agentſ/a', '.pi::$INDEX_ALLOCATION/a', '.git::$INDEX_ALLOCATION/config', '.git./config', 'a.txt:other'])
       assert.equal(await call('yolo', work, tool, { path }), 'asked', `${path}`);
+    // On Windows that is a.txt itself.
+    assert.equal(await call('yolo', work, tool, { path: 'a.txt::$DATA' }), process.platform === 'win32' ? 'goes on' : 'asked');
   }
   assert.equal(await call('yolo', work, 'write', undefined), 'asked');
   // Pi would look for another spelling of it.
