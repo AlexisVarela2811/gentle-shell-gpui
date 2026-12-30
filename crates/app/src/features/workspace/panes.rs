@@ -1811,7 +1811,10 @@ impl Workspace {
         panes
             .into_iter()
             .filter_map(|id| self.panes.get(&id))
-            .filter(|p| p.running || p.needs_you)
+            .filter(|p| {
+                let session = p.session.as_ref();
+                p.running || p.needs_you || session.is_some_and(|s| s.read(cx).in_turn())
+            })
             .filter(|p| {
                 p.session
                     .as_ref()

@@ -10,7 +10,7 @@
 
 use anyhow::Result;
 use gentle_core::attachments::is_sent;
-use gentle_core::message_queue::QueuedMessage;
+use gentle_core::message_queue::{QueuedMessage, parse};
 use gentle_core::transcript::Item;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
@@ -201,6 +201,103 @@ impl SessionView {
         self.give_back(held, MAYBE_DELIVERED, cx);
     }
 
+    /// The turn not seen yet is over and its agent goes on, but nothing it
+    /// sent says so: every such end comes here. What is `left` in its queue
+    /// would go behind the next message, so it is taken out and comes back;
+    /// then a restart that waited for the turn goes. What the agent no longer
+    /// has either went with a turn since or, `after_a_gap` in what the tab
+    /// heard, may be nowhere: then it comes back too.
+    pub(super) fn unseen_turn_over(
+        &mut self,
+        left: Vec<QueuedMessage>,
+        after_a_gap: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.live.unseen = None;
+        if !left.is_empty() {
+            let rows = self.hold_queue(&left);
+            self.request(
+                json!({"type": "clear_queue"}),
+                cx,
+                move |this, result, cx| this.left_taken_out(&rows, left, after_a_gap, result, cx),
+            );
+        }
+        // It does not wait for that answer: what is held comes back with it.
+        if self.backend.restart_pending {
+            self.in_window(cx, |this, window, cx| {
+                this.restart_if_due(window, cx);
+            });
+        }
+    }
+
+    /// The answer to [`Self::unseen_turn_over`]'s `clear_queue`, for the
+    /// messages `left`, held as `rows`.
+    fn left_taken_out(
+        &mut self,
+        rows: &[u64],
+        left: Vec<QueuedMessage>,
+        after_a_gap: bool,
+        result: Result<Value>,
+        cx: &mut Context<Self>,
+    ) {
+        if result.as_ref().is_err_and(unanswered) {
+            return self.lose(rows, cx);
+        }
+        let ours = |held: &mut HeldDraft| rows.contains(&held.id);
+        let held: Vec<HeldDraft> = self.held.extract_if(.., ours).collect();
+        let Some(data) = self.report(result) else {
+            // They are still in the agent's queue.
+            if self.activity.queue.is_empty() {
+                self.activity.queue = left;
+            }
+            return;
+        };
+        let mut returned = parse(&data);
+        let (mut taken, gone): (Vec<_>, Vec<_>) = held.into_iter().partition(|held| {
+            let at = returned
+                .iter()
+                .position(|it| it.text.trim() == held.message);
+            at.map(|at| returned.remove(at)).is_some()
+        });
+        // Queued meanwhile, from another client or this one: out of the queue
+        // too, they are nowhere else.
+        for other in returned {
+            let id = self.hold(&other.text, Message::only_words(&other.text));
+            taken.extend(self.held.extract_if(.., |held| held.id == id));
+        }
+        if after_a_gap {
+            self.give_back(gone, MAYBE_DELIVERED, cx);
+        }
+        self.give_back(taken, NOT_DELIVERED, cx);
+    }
+
+    /// The agent goes, or its conversation does, in a turn not seen yet: what
+    /// it had queued goes along, so it is held to come back.
+    pub(super) fn hold_unseen_queue(&mut self) -> Vec<u64> {
+        if self.live.unseen.take().is_none() {
+            return Vec::new();
+        }
+        let left = std::mem::take(&mut self.activity.queue);
+        self.hold_queue(&left)
+    }
+
+    /// Held messages `ids` come back: nobody knows whether they arrived.
+    pub(super) fn give_back_ids(&mut self, ids: &[u64], cx: &mut Context<Self>) {
+        let ours = |held: &mut HeldDraft| ids.contains(&held.id);
+        let held = self.held.extract_if(.., ours).collect();
+        self.give_back(held, MAYBE_DELIVERED, cx);
+    }
+
+    /// How many user messages shown say `text`, whatever their images: a
+    /// queued one is known by its text only.
+    pub(super) fn times_shown(&self, text: &str) -> usize {
+        let equal = |item: &&Item| {
+            matches!(item, Item::User { text: shown, images }
+                if is_sent(shown, images.len(), text, images.len()))
+        };
+        self.transcript.items.iter().filter(equal).count()
+    }
+
     /// Put `held`, in the order sent, back in the composer, and say why.
     fn give_back(&mut self, held: Vec<HeldDraft>, notice: &'static str, cx: &mut Context<Self>) {
         if held.is_empty() {
@@ -219,9 +316,9 @@ impl SessionView {
     }
 
     /// Stop showing `message` as pending.
-    fn drop_pending(&mut self, message: &str) {
+    pub(super) fn drop_pending(&mut self, message: &str) {
         let shown = self.live.pending.as_ref();
-        if shown.is_some_and(|pending| pending.text == message) {
+        if shown.is_some_and(|pending| pending.text == message.trim()) {
             self.live.reply_failed();
         }
     }

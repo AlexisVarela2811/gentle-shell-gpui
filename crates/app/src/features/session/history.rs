@@ -428,6 +428,12 @@ impl History {
         self.marks.splice(..0, marks);
     }
 
+    /// Leave the live end for older pages, none of them read.
+    #[cfg(test)]
+    pub(super) fn detach(&mut self, transcript: &mut Transcript) {
+        self.detached = Some(std::mem::take(transcript));
+    }
+
     /// Whether the rows on screen are older pages, not the live end.
     pub(super) fn is_detached(&self) -> bool {
         self.detached.is_some()

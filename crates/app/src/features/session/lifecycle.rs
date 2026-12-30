@@ -97,7 +97,7 @@ impl SessionView {
         if !self.backend.started || self.asleep {
             return;
         }
-        if self.transcript.items.is_empty() {
+        if self.transcript.items.is_empty() && !self.in_turn() {
             self.start(window, cx);
         } else {
             let waiting = language::text(cx, "session.lifecycle.reload_models");
@@ -320,7 +320,7 @@ impl SessionView {
     /// `/reload`: a fresh backend on the same conversation (picks up new
     /// extensions and settings); mid-turn it waits for the turn to end.
     pub(super) fn reload(&mut self, cx: &mut Context<Self>) {
-        if self.transcript.running || !self.extension.dialogs.is_empty() {
+        if self.in_turn() || !self.extension.dialogs.is_empty() {
             self.backend.restart_pending = true;
             let note = language::text(cx, "session.lifecycle.reload");
             self.note(note, cx);
@@ -376,7 +376,7 @@ impl SessionView {
         }
         if !self.backend.started {
             // A tab not started yet starts in the saved mode anyway.
-        } else if self.transcript.items.is_empty() {
+        } else if self.transcript.items.is_empty() && !self.in_turn() {
             self.start(window, cx);
         } else {
             let waiting = mode_switch(cx, mode);
@@ -419,13 +419,27 @@ impl SessionView {
     /// Restart the backend on the same conversation now, or, mid-turn or with
     /// a dialog open, once that settles (`waiting` tells the user).
     fn restart_when_idle(&mut self, waiting: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.transcript.running || !self.extension.dialogs.is_empty() {
+        if self.in_turn() || !self.extension.dialogs.is_empty() {
             self.backend.restart_pending = true;
             self.transcript.notice(NoticeLevel::Info, waiting.into());
             cx.notify();
         } else {
             self.restart_backend(window, cx);
         }
+    }
+
+    /// Restart the backend if it waits for a turn or a dialog that is over;
+    /// whether it did.
+    pub(super) fn restart_if_due(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let due = self.restart_due();
+        if due {
+            self.restart_backend(window, cx);
+        }
+        due
+    }
+
+    pub(super) fn restart_due(&self) -> bool {
+        self.backend.restart_pending && !self.in_turn() && self.extension.dialogs.is_empty()
     }
 
     pub(super) fn restart_backend(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -319,7 +319,8 @@ pub fn attachment_tip(file: &AttachedFile, cx: &App) -> String {
     }
 }
 
-/// RPC `prompt`, steering the running agent when `steer`.
+/// RPC `prompt`. With `steer` it steers the turn the agent is in, if any: Pi
+/// ignores it in none, and without it refuses a prompt in the middle of one.
 pub fn prompt_command(text: &str, images: &[Attachment], steer: bool) -> Value {
     let mut command = json!({"type": "prompt", "message": text});
     if !images.is_empty() {

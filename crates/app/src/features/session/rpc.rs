@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use gentle_core::message_queue::QueuedMessage;
 use gentle_core::skill_source::SkillSource;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
@@ -108,6 +109,21 @@ fn queued_text(data: &Value) -> String {
         .map(|message| message.text)
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+/// How often Pi is asked whether it is still in a turn the tab has not seen.
+pub(super) const UNSEEN_TURN_CHECK: Duration = Duration::from_secs(2);
+
+/// What a prompt does about the turn the agent may be in.
+#[derive(Clone, Copy, PartialEq)]
+enum Turn {
+    /// One runs: it steers it.
+    Running,
+    /// None seems to run. Pi may be in one it has not told of yet (it
+    /// compacts first, or an extension prepares it): then it steers that one.
+    NoneSeen,
+    /// It starts one, or Pi refuses it.
+    New,
 }
 
 impl SessionView {
@@ -1278,20 +1294,40 @@ impl SessionView {
         let preloaded = !starting
             && matches!(&self.backend.preload,
                 Preload::Shown(file) if all.is_some_and(|messages| same_conversation(&file.messages, messages)));
-        let continues = preloaded
-            || !self.transcript.items.is_empty()
-                && all
-                    .zip(self.remote_shown)
-                    .is_some_and(|(messages, (count, key))| {
-                        messages.len() >= count
-                            && conversation_key(session, omitted, &messages[..count]) == key
-                    });
+        // It starts where the previous snapshot did, with its messages.
+        let same_start = all
+            .zip(self.remote_shown)
+            .is_some_and(|(messages, (count, key))| {
+                messages.len() >= count
+                    && conversation_key(session, omitted, &messages[..count]) == key
+            });
+        let continues = preloaded || !self.transcript.items.is_empty() && same_start;
         self.remote_shown = all.map(|messages| {
             let count = settled(messages);
             (
                 count,
                 conversation_key(session, omitted, &messages[..count]),
             )
+        });
+        // Another session than the one shown tells nothing of what waited there
+        // for a turn not seen yet, and has a queue of its own.
+        let was = self.identity.session_id();
+        if was
+            .zip(session.as_str())
+            .is_some_and(|(was, now)| was != now)
+        {
+            let left = self.hold_unseen_queue();
+            self.give_back_ids(&left, cx);
+        }
+        // What waited for a turn not seen yet, and how many times the
+        // conversation said each: the snapshot may have it. Not known unless
+        // the tab showed its live end, read, from where the snapshot starts:
+        // an equal message from before would pass for it.
+        let known = same_start && self.conversation_read && !self.history.is_detached();
+        let unseen = self.live.unseen.is_some().then(|| {
+            let queue = std::mem::take(&mut self.activity.queue);
+            let count = |row: QueuedMessage| (known.then(|| self.times_shown(&row.text)), row);
+            queue.into_iter().map(count).collect::<Vec<_>>()
         });
         // A prompt still in flight, and how many times in a row the user had
         // said it already: the snapshot may have it, and its reply.
@@ -1381,6 +1417,10 @@ impl SessionView {
         self.refresh_commands(cx);
         self.refresh_stats(cx);
         self.conversation_read = true;
+        // Before a message that waits goes, or its turn would take them.
+        if let Some(waited) = unseen {
+            self.unseen_after_snapshot(waited, cx);
+        }
         if starting {
             self.refresh_model_default(cx);
             self.run_pending_actions(cx);
@@ -1388,6 +1428,31 @@ impl SessionView {
             self.run_pending_prompt(cx);
         }
         self.settle_held(cx);
+    }
+
+    /// A snapshot came in a turn not seen yet. The messages that `waited` for
+    /// it, each with the times the conversation said it before if known, are
+    /// those it does not surely show now.
+    fn unseen_after_snapshot(
+        &mut self,
+        waited: Vec<(Option<usize>, QueuedMessage)>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut left: Vec<QueuedMessage> = Vec::new();
+        let mut arrived: Vec<String> = Vec::new();
+        for (before, row) in waited {
+            let counted = arrived.iter().filter(|text| **text == row.text).count();
+            if before.is_some_and(|before| self.times_shown(&row.text) > before + counted) {
+                arrived.push(row.text);
+            } else {
+                left.push(row);
+            }
+        }
+        if self.transcript.running {
+            self.activity.queue = left;
+        } else {
+            self.unseen_turn_over(left, true, cx);
+        }
     }
 
     fn note_incomplete_history(&mut self, empty: bool, warning: String) {
@@ -1684,15 +1749,23 @@ impl SessionView {
                             // now is a new prompt, never a steer.
                             this.live_transcript().running = false;
                             this.transcript.running = false;
+                            if this.live.unseen.is_some() {
+                                // The stop took the queue out already.
+                                this.unseen_turn_over(Vec::new(), false, cx);
+                            }
                             this.live.reply_failed();
                             this.sync_view(cx);
                         }
                         if let Some(held) = held {
                             this.release(&[held]);
                         }
-                        if stopped && send_queued && !queued.is_empty() {
+                        // A restart that waited for the turn would end the
+                        // one these start: they wait in the composer, and one
+                        // from outside for the new agent.
+                        let restarts = this.restart_due();
+                        if stopped && send_queued && !restarts && !queued.is_empty() {
                             let draft = Message::only_words(&queued);
-                            this.send_prompt_as(queued, draft, false, cx);
+                            this.send_prompt_as(queued, draft, Turn::New, cx);
                         } else if !queued.is_empty() {
                             // Not asked to send them, or the turn may still run
                             // and a send could steer it: the messages wait in
@@ -1701,7 +1774,11 @@ impl SessionView {
                                 this.put_ahead_of_draft(&queued, window, cx);
                             });
                         }
-                        if up && !this.awaiting_workspace_snapshot && !this.reconnecting {
+                        if up
+                            && !restarts
+                            && !this.awaiting_workspace_snapshot
+                            && !this.reconnecting
+                        {
                             this.run_pending_prompt(cx);
                         }
                     });
@@ -1777,7 +1854,7 @@ impl SessionView {
         use gentle_core::message_queue::{parse, split_for_edit};
         let Some(data) = self.report(result) else {
             // Not after the turn ended: those rows would be stale.
-            if self.activity.queue.is_empty() && self.transcript.running {
+            if self.activity.queue.is_empty() && self.in_turn() {
                 self.activity.queue = shown;
                 cx.notify();
             }
@@ -1785,7 +1862,7 @@ impl SessionView {
         };
         // A stop on its way ends the turn: re-sent messages would
         // outlive it, so they wait in the composer like a stop's.
-        let running = self.transcript.running && self.live.stopping.is_none();
+        let running = self.in_turn() && self.live.stopping.is_none();
         let edit = split_for_edit(&parse(&data), &target, running);
         for message in edit.requeue {
             self.requeue(message, cx);
@@ -1896,6 +1973,8 @@ impl SessionView {
             this.identity.answered(asked, switched);
             then(this, switched, cx);
             if switched {
+                let left = this.hold_unseen_queue();
+                this.give_back_ids(&left, cx);
                 this.reset_conversation();
                 this.reset_desktop_channel();
                 this.refresh_state(cx);
@@ -2086,7 +2165,7 @@ impl SessionView {
         self.send_prompt_with(text, draft, cx);
     }
 
-    /// RPC `prompt`, or `steer` mid-turn, with the images of `draft`, which
+    /// RPC `prompt`, which steers mid-turn, with the images of `draft`, which
     /// `text` was written from: it comes back if the agent does not take it.
     pub(super) fn send_prompt_with(
         &mut self,
@@ -2096,21 +2175,20 @@ impl SessionView {
     ) {
         // Pi refuses a second prompt while it takes one: a message from outside
         // that comes right behind another steers its turn.
-        let steer = self.transcript.running || (self.from_outside.is_some() && self.busy());
-        self.send_prompt_as(text, draft, steer, cx);
+        let running = self.transcript.running || (self.from_outside.is_some() && self.busy());
+        let turn = if running {
+            Turn::Running
+        } else {
+            Turn::NoneSeen
+        };
+        self.send_prompt_as(text, draft, turn, cx);
     }
 
-    /// [`Self::send_prompt_with`], steering the running turn when `steer`.
-    fn send_prompt_as(
-        &mut self,
-        text: String,
-        draft: Message,
-        steer: bool,
-        cx: &mut Context<Self>,
-    ) {
+    /// [`Self::send_prompt_with`], by the `turn` the agent is in.
+    fn send_prompt_as(&mut self, text: String, draft: Message, turn: Turn, cx: &mut Context<Self>) {
         let images = draft.attached.images.clone();
         let held = self.hold(&text, draft);
-        let command = attachments::prompt_command(&text, &images, steer);
+        let command = attachments::prompt_command(&text, &images, turn != Turn::New);
         for image in &images {
             self.image_cache.insert(image);
         }
@@ -2118,7 +2196,7 @@ impl SessionView {
         // in flight (`busy`) only decides if its echo may be confirmed as a
         // skill invocation: with another prompt pending, its position is not
         // known.
-        if !steer {
+        if turn != Turn::Running {
             self.ask_title(&text, cx);
             let shown = images.iter().map(|a| a.image.clone()).collect();
             let idle = !self.busy();
@@ -2154,7 +2232,19 @@ impl SessionView {
             {
                 cx.emit(SessionEvent::Activity);
             }
-            if reply.is_some() {
+            if reply
+                .as_ref()
+                .is_some_and(|data| data["disposition"] == "queued")
+            {
+                // Its row in the queue shows it.
+                let sent = this.live.pending.as_ref().map(|pending| pending.since);
+                this.drop_pending(&text);
+                if !this.in_turn() {
+                    let since = sent.unwrap_or_else(Instant::now);
+                    this.live.unseen = Some(since);
+                    this.check_unseen_turn(since, cx);
+                }
+            } else if reply.is_some() {
                 this.live.reply_acknowledged();
             } else if !lost {
                 this.live.reply_failed();
@@ -2163,6 +2253,33 @@ impl SessionView {
                 let handled = reply.is_some_and(|data| data["disposition"] == "handled");
                 this.command_replied(id, handled, cx);
             }
+        });
+    }
+
+    /// Ask Pi whether it is still in the turn not seen `since` then, until the
+    /// tab sees it or it is over: one that fails before it begins says
+    /// nothing, and the end of one can come before the answer that told of it.
+    /// A failed answer tells neither: it asks again. Without a connection the
+    /// next snapshot tells; without an agent, its exit.
+    fn check_unseen_turn(&mut self, since: Instant, cx: &mut Context<Self>) {
+        self.request(json!({"type": "get_state"}), cx, move |this, result, cx| {
+            if this.live.unseen != Some(since) {
+                return;
+            }
+            if result.is_ok_and(|state| state["isStreaming"] != true) {
+                let left = std::mem::take(&mut this.activity.queue);
+                this.unseen_turn_over(left, false, cx);
+                return;
+            }
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(UNSEEN_TURN_CHECK).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.live.unseen == Some(since) {
+                        this.check_unseen_turn(since, cx);
+                    }
+                });
+            })
+            .detach();
         });
     }
 

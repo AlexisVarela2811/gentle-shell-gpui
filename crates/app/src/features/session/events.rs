@@ -60,12 +60,8 @@ impl SessionView {
     ) {
         for incoming in batch {
             self.handle(incoming, window, cx);
-            if self.backend.restart_pending
-                && !self.transcript.running
-                && self.extension.dialogs.is_empty()
-            {
+            if self.restart_if_due(window, cx) {
                 // The rest of the batch belongs to the backend being replaced.
-                self.restart_backend(window, cx);
                 break;
             }
         }
@@ -90,6 +86,7 @@ impl SessionView {
                 self.backend.stderr.push_back(line);
             }
             Incoming::Exited(code) => {
+                self.hold_unseen_queue();
                 self.backend.status = BackendStatus::Exited(code);
                 self.identity.backend_gone();
                 self.activity.launches.clear();
@@ -286,6 +283,7 @@ impl SessionView {
             self.bound_live_history(cx);
             self.activity.phase = None;
             self.activity.queue.clear();
+            self.live.unseen = None;
             self.refresh_stats(cx);
             // A stopped turn needs no alert: the user just stopped it.
             if event["aborted"] != true {
