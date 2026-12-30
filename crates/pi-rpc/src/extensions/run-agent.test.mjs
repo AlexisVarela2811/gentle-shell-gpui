@@ -531,7 +531,9 @@ async function reviewer() {
   const hooks = registerHooks({ load: (url, context, next) => (url.endsWith('.ts')
     ? { format: 'module', shortCircuit: true, source: stripTypeScriptTypes(readFileSync(new URL(url), 'utf8')) } : next(url, context)) });
   const file = (...path) => import(pathToFileURL(join(root, ...path)));
-  const core = (name) => file('node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'core', name);
+  // npm puts Pi inside gentle-pi, or beside it.
+  const pi = ['node_modules', '..'].find((folder) => existsSync(join(root, folder, '@earendil-works', 'pi-coding-agent')));
+  const core = (name) => file(pi, '@earendil-works', 'pi-coding-agent', 'dist', 'core', name);
   try {
     const { runInProcessReviewer } = await file('lib', 'inprocess-reviewer.ts');
     const [{ ModelRuntime }, { ModelRegistry }, { AuthStorage }] = await Promise.all(['model-runtime.js', 'model-registry.js', 'auth-storage.js'].map(core));
