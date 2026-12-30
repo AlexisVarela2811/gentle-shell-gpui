@@ -282,7 +282,7 @@ Choosing a model of another of them goes on in the same tab and conversation. If
 
 It uses your own program and your own sign-in. When either is missing, the tab says so, shows the command for the system that session runs on (macOS, Linux or Windows) and **Open a terminal** types it there for you to run.
 
-If the program is there but its models can't be listed, the tab's model picker says why under the provider's name, after the other models. When you aren't signed in, it gives the command to copy and the machine to run it on. Run it there and open the picker again: the models come in a few seconds, with nothing to restart.
+If the program is there but its models can't be listed, the tab's model picker says why under the provider's name, after the other models. When you aren't signed in, it says so with a **Sign in** button, which opens [Providers](#providers---sign-in-once-from-the-app) and starts that sign-in on the computer the session runs on. The models come in a few seconds, with nothing to restart. A tab that stopped because its program isn't there or isn't signed in has the same button, **Install** or **Sign in**: when it's done, send your message again.
 
 A project can bring its own Claude or Antigravity settings, which can run commands on your computer. In a folder that Gentle Shell doesn't have as trusted, the tab asks before using them: **Trust** or **Don't trust** in Claude, **Trust and open** or **Don't open** in Antigravity.
 
@@ -678,6 +678,13 @@ Configuration → General → **Where agents run** keeps the app as the native f
 Sign in with a subscription (Claude Pro/Max, ChatGPT, Copilot, …) or an API key (DeepSeek, OpenAI, Gemini, …), or sign out. It runs Pi's own `ModelRuntime.login` through a small Node helper, and Pi writes `auth.json` as `/login` does.
 
 Under its name, each row also says where the provider's requests go: the host they are sent to, and its region where one family serves from more than one (Z.AI's China and international endpoints), so a key is stored under the right one.
+
+Your own Claude Code and Antigravity are two more rows, **Anthropic · subscription** and **Gemini · subscription**, on this computer or on the machine the tab's session runs on:
+
+- **Sign in** opens the maker's own page in your browser. If the page gives you a code, paste it in the app. If it doesn't, the app goes on by itself when you finish there.
+- **Install** shows when the program isn't there. It runs the maker's own install command, shows how it goes, and then offers **Sign in**.
+- Neither needs Node.js or Gentle Shell. Signing out is done in the program itself.
+- They aren't offered when your agents run in WSL, a container or through a command of yours.
 
 <details>
 <summary><kbd>More</kbd> <strong>How sign-in works</strong></summary>

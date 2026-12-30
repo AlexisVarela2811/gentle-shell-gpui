@@ -304,19 +304,14 @@ fn takes_new() -> [Value; 3] {
 }
 
 #[test]
-fn not_being_signed_in_ends_with_what_to_run() {
+fn not_being_signed_in_ends_with_it_said() {
     let folder = with_agy();
     let steps = refuses_to_open("session/new", -32000, "Authentication required");
     folder.script(1, &steps);
     let (code, stderr) = folder.start().exit();
     assert_eq!(code, Some(1));
-    let gemini = folder.dir.join("gemini");
-    let reason = format!(
-        "agent-rpc: Antigravity isn't signed in. Run this in a terminal and try again: \
-         agy acp --login --gemini-dir \"{}\" --app-data-dir \"../data\"",
-        gemini.display()
-    );
-    assert_eq!(stderr.trim(), reason);
+    let reason = "Antigravity isn't signed in. Sign in, then send your message again.";
+    assert_eq!(stderr.trim(), format!("agent-rpc: {reason}"));
 }
 
 // ── What the app asks ─────────────────────────────────────────────────────

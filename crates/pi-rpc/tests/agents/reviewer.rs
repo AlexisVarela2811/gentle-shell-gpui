@@ -120,7 +120,7 @@ fn a_review_that_fails_says_why() {
     let cases = [
         (
             failed("authentication_failed", "Not logged in · Please run /login"),
-            "Not logged in · Please run /login\nRun `claude auth login` in a terminal.",
+            "Claude isn't signed in. The user has to sign in to it in the app.",
             json!("authentication_failed"),
         ),
         (failed("rate_limit", limit), limit, json!("rate_limit")),

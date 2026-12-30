@@ -32,7 +32,7 @@ impl ProvidersView {
         for provider in matching {
             let group = if provider.configured {
                 0
-            } else if provider.oauth.is_some() {
+            } else if provider.oauth.is_some() || provider.install || provider.checking {
                 1
             } else {
                 2
@@ -41,7 +41,7 @@ impl ProvidersView {
         }
         groups[1]
             .1
-            .sort_by_key(|p| !p.oauth.as_ref().is_some_and(|o| o.subscription));
+            .sort_by_key(|p| p.oauth.as_ref().is_some_and(|o| !o.subscription));
         if groups.iter().all(|(_, list)| list.is_empty()) {
             return v_flex()
                 .py_8()
@@ -103,12 +103,15 @@ impl ProvidersView {
         let p = provider.clone();
         let p2 = provider.clone();
         let p3 = provider.clone();
-        let status = provider
-            .configured
-            .then(|| match provider.source.as_deref() {
-                Some("environment") => (language::text(cx, "providers.row.env"), ui::info()),
-                _ => (language::text(cx, "providers.row.signed_in"), ui::success()),
-            });
+        let p4 = provider.clone();
+        let status = match provider.source.as_deref() {
+            _ if provider.install => Some(("providers.row.not_installed", ui::muted())),
+            _ if provider.checking => Some(("providers.row.checking", ui::muted())),
+            _ if !provider.configured => None,
+            Some("environment") => Some(("providers.row.env", ui::info())),
+            _ => Some(("providers.row.signed_in", ui::success())),
+        };
+        let status = status.map(|(key, color)| (language::text(cx, key), color));
         // What a row says under its name: how it is signed in, then where its
         // requests go — the region when the host places it in one, and the
         // host itself. Both stay on the line when both are known.
@@ -174,6 +177,20 @@ impl ProvidersView {
                 h_flex()
                     .flex_shrink_0()
                     .gap_1()
+                    .when(provider.install, |d| {
+                        let id = SharedString::from(format!("install-{}", provider.id));
+                        let selector = id.to_string();
+                        d.child(
+                            ActionButton::new(id)
+                                .debug_selector(move || selector.clone())
+                                .small()
+                                .icon(Icon::new(IconName::Download))
+                                .label(language::text(cx, "providers.install"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.begin(&p4, true, window, cx)
+                                })),
+                        )
+                    })
                     .when(self.mode != Mode::Logout && provider.oauth.is_some(), |d| {
                         d.child(
                             ActionButton::new(SharedString::from(format!("oauth-{}", provider.id)))

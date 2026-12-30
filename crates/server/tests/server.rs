@@ -3858,9 +3858,16 @@ fn sign_in_client(scratch: &Scratch) -> (Connection, PathBuf) {
     .unwrap();
     std::fs::write(pi.join("dist/index.js"), FAKE_PI).unwrap();
 
+    // Without the Claude and Antigravity of who runs the tests.
+    let path = std::env::var_os("PATH").unwrap();
+    let others = std::env::split_paths(&path)
+        .filter(|dir| !dir.join("claude").exists() && !dir.join("agy").exists());
+    let path = std::env::join_paths(others).unwrap();
     let mut stdio = scratch.command("stdio");
     stdio
         .env("HOME", &home)
+        .env("PATH", path)
+        .env("SHELL", "/bin/sh")
         .env("GENTLE_SHELL_BIN", gentle_pi.join("bin/gentle-shell.mjs"));
     // Where this test runs (an agent's tab) names its own homes.
     for key in [
@@ -4033,7 +4040,7 @@ fn a_servers_sign_in_refuses_without_repeating_and_closes_once() {
     let why = refused("s1");
     assert_eq!(
         why,
-        "request must be list, login, logout, response, cancel_prompt or cancel"
+        "request must be list, login, logout, install, response, cancel_prompt or cancel"
     );
     assert!(!why.contains(unknown), "{why}");
 
@@ -5741,6 +5748,42 @@ fn phone_host(
 fn listed_idle(port: (u16, &str), index: usize) {
     let mut events = Events::open(port, "/api/events");
     while events.next_of("machines")[index]["sessions"][0]["state"] != "idle" {}
+}
+
+/// Phone access signs in to nothing and installs nothing: that is asked of the
+/// server, and a phone's commands only reach the agent of a session.
+#[test]
+fn phone_access_has_no_way_to_sign_in_or_install() {
+    let scratch = Scratch::new("webnologin");
+    let (client, port, prefix) = phone_host(&scratch, &[], |_| ());
+    let port = (port, prefix.as_str());
+    let (session, _) = open_attached(&scratch, &client);
+    listed_idle(port, 0);
+    let install = pi_rpc::LoginRequest::Install {
+        provider: "claude-code".into(),
+    };
+    let login = pi_rpc::LoginRequest::Login {
+        provider: "claude-code".into(),
+        oauth: true,
+    };
+    for message in [
+        relay::login_open("s"),
+        relay::login_input("s", &login),
+        relay::login_input("s", &install),
+        install.to_json(),
+    ] {
+        let kind = message["type"].as_str().unwrap();
+        let asked = http(port, "POST", &format!("/api/{kind}"), None, Some(&message));
+        assert_eq!(asked.0, 404, "{asked:?}");
+        let body = json!({"machine": "this", "session": session, "command": message});
+        let said = http(port, "POST", "/api/command", None, Some(&body)).1;
+        for word in ["login_opened", "login_message", "sign-in helper"] {
+            assert!(!said.to_string().contains(word), "{said}");
+        }
+    }
+    let started = agents_started(&scratch);
+    let signs_in = started.iter().any(|args| args.contains("agent-rpc"));
+    assert!(!signs_in, "{started:?}");
 }
 
 /// Another client's prompt the list doesn't show as work yet: the phone's
@@ -16913,6 +16956,8 @@ fn the_server_says_which_agents_its_machine_has_now() {
     let scratch = Scratch::new("agent-has");
     let (path, shell) = agent_programs(&scratch, &["agy"]);
     let mut command = scratch.command("stdio");
+    // Not the programs of who runs the tests.
+    command.env("HOME", scratch.0.join("home"));
     command.env("PATH", &path).env("SHELL", &shell);
     let (client, _) = Scratch::greet(command);
     let asked = json!({"type": "agents", "id": "a1"});
@@ -16937,6 +16982,8 @@ fn the_phone_opens_a_session_on_an_agent_its_machine_has() {
     let (path, shell) = agent_programs(&scratch, &["claude"]);
     let (_client, port, prefix) = phone_host(&scratch, &[], |start| {
         start.env("PATH", &path).env("SHELL", &shell);
+        // Not the programs of who runs the tests.
+        start.env("HOME", scratch.0.join("home"));
     });
     let port = (port, prefix.as_str());
     let mut events = Events::open(port, "/api/events");

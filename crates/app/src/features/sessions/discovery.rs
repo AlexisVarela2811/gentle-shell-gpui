@@ -74,10 +74,14 @@ fn project_files(root: &Path, project: &ProjectCwds, scope: Scope) -> Vec<PathBu
     }
 }
 
-/// The folder with the conversations of the agents that aren't Gentle Shell:
-/// in the state folder of the server this app runs.
+/// The folder with the conversations of the agents that aren't Gentle Shell.
 pub(super) fn others_dir() -> Option<PathBuf> {
-    use gentle_core::server_state::{AGENT_SESSIONS, Platform, state_dir};
+    Some(server_dir()?.join(gentle_core::server_state::AGENT_SESSIONS))
+}
+
+/// The state folder of the server this app runs.
+pub(crate) fn server_dir() -> Option<PathBuf> {
+    use gentle_core::server_state::{Platform, state_dir};
     let var = |name: &str| {
         let value = std::env::var_os(name)?;
         (!value.is_empty()).then(|| PathBuf::from(value))
@@ -91,7 +95,7 @@ pub(super) fn others_dir() -> Option<PathBuf> {
     } else {
         Platform::Unix(var("XDG_STATE_HOME"))
     };
-    Some(state_dir(explicit, platform, dirs::home_dir())?.join(AGENT_SESSIONS))
+    state_dir(explicit, platform, dirs::home_dir())
 }
 
 /// The conversations under `dir` ([`others_dir`]) of agents this app can go

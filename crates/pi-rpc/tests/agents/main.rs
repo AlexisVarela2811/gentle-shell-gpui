@@ -9,6 +9,7 @@ mod children;
 mod claude;
 mod engine;
 mod harness;
+mod login;
 mod mcp;
 mod models;
 mod one_conversation;

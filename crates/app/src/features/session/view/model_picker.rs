@@ -14,6 +14,7 @@ use crate::features::session::state::{BackendStatus, MissingModels, ModelInfo};
 use crate::shared::language;
 use crate::shared::ui;
 use gentle_core::transcript::format_tokens;
+use pi_rpc::remote::relay::Agent;
 
 impl SessionView {
     fn filtered_models(&self, cx: &App) -> Vec<ModelInfo> {
@@ -39,7 +40,7 @@ impl SessionView {
         missing: &MissingModels,
         cx: &App,
     ) -> String {
-        if missing.command.is_none() {
+        if !missing.sign_in {
             return language::text(cx, "session.picker.not_listed").replace("{why}", &missing.why);
         }
         let here = gentle_core::remote_machines::THIS_MACHINE;
@@ -64,35 +65,21 @@ impl SessionView {
     /// A provider under the models, with why it has none.
     fn render_missing(&self, missing: &MissingModels, cx: &mut Context<Self>) -> Div {
         let provider = missing.provider.clone();
-        let copy = missing.command.clone().map(|command| {
-            let selector = format!("model-missing-copy-{provider}");
-            let copied = command.clone();
-            h_flex()
-                .items_start()
-                .gap_1p5()
-                .child(
-                    ui::well_box()
-                        .flex_1()
-                        .min_w_0()
-                        .p_2()
-                        .whitespace_normal()
-                        .child(command),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .debug_selector(move || selector.clone())
-                        .child(
-                            Button::new(SharedString::from(format!("copy-login-{provider}")))
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(IconName::Copy))
-                                .tooltip(language::text(cx, "session.view.copy"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.copy_text(copied.clone(), cx)
-                                })),
-                        ),
-                )
+        let agent = Agent::of_provider(&provider).filter(|_| missing.sign_in);
+        let sign_in = agent.map(|agent| {
+            let selector = format!("model-sign-in-{provider}");
+            h_flex().child(
+                div().debug_selector(move || selector.clone()).child(
+                    Button::new(SharedString::from(format!("sign-in-{provider}")))
+                        .small()
+                        .icon(Icon::new(IconName::LogIn))
+                        .label(language::text(cx, "providers.sign_in"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_model_picker(false, window, cx);
+                            cx.emit(crate::features::session::SessionEvent::SignIn(agent));
+                        })),
+                ),
+            )
         });
         let selector = format!("model-missing-{provider}");
         v_flex()
@@ -111,7 +98,7 @@ impl SessionView {
                             .whitespace_normal()
                             .child(self.missing_says(missing, cx)),
                     )
-                    .children(copy),
+                    .children(sign_in),
             )
     }
 

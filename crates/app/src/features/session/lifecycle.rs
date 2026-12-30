@@ -93,9 +93,13 @@ impl SessionView {
     /// always need this restart.
     pub fn reload_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A session asleep has no agent to reload: the one its next wake
-        // starts reads the settings as they are then. Another agent reads none
-        // of Gentle Shell's.
-        if !self.backend.started || self.asleep || self.agent.is_some() {
+        // starts reads the settings as they are then.
+        if !self.backend.started || self.asleep {
+            return;
+        }
+        // Another agent reads none of Gentle Shell's, but lists its models.
+        if self.agent.is_some() {
+            self.refresh_models(cx);
             return;
         }
         if self.transcript.items.is_empty() {

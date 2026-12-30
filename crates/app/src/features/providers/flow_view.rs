@@ -17,29 +17,30 @@ use crate::shared::ui;
 
 impl ProvidersView {
     pub(super) fn render_flow(&self, flow: &Flow, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut column = v_flex().gap_3().child(
-            h_flex()
-                .gap_3()
-                .child(badge(&flow.provider, flow.finished == Some(Ok(()))))
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(ui::muted())
-                                .child(language::text(cx, "providers.header.sign_in_to")),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ui::fg())
-                                .child(flow.provider.clone()),
-                        ),
-                ),
-        );
+        let mut column =
+            v_flex().gap_3().child(
+                h_flex()
+                    .gap_3()
+                    .child(badge(&flow.provider, flow.finished == Some(Ok(()))))
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .child(div().text_xs().text_color(ui::muted()).child(
+                                match flow.install {
+                                    true => language::text(cx, "providers.install"),
+                                    false => language::text(cx, "providers.header.sign_in_to"),
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ui::fg())
+                                    .child(flow.provider.clone()),
+                            ),
+                    ),
+            );
         if let Some((url, instructions)) = &flow.auth_url {
             let url = url.clone();
             column = column.child(
@@ -178,7 +179,18 @@ impl ProvidersView {
                     placeholder,
                 } => v_flex()
                     .gap_2()
-                    .child(div().text_sm().text_color(ui::fg()).child(message.clone()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(ui::fg())
+                            .child(match flow.agent {
+                                Some(_) if flow.answered => {
+                                    language::text(cx, "providers.agent.code_again")
+                                }
+                                Some(_) => language::text(cx, "providers.agent.code"),
+                                None => message.clone(),
+                            }),
+                    )
                     .when_some(placeholder.clone(), |d, p| {
                         d.child(div().text_xs().text_color(ui::faint()).child(p))
                     })
@@ -221,15 +233,39 @@ impl ProvidersView {
                         .text_sm()
                         .text_color(ui::muted())
                         .child(Spinner::new().small().color(ui::accent_icon()))
-                        .child(language::text(cx, "providers.flow.waiting")),
+                        .child(match flow.install {
+                            true => language::text(cx, "providers.agent.installing"),
+                            false => language::text(cx, "providers.flow.waiting"),
+                        }),
                 )
             }
             Some(Ok(())) => {
-                column = column.child(notice(
-                    IconName::CircleCheck,
-                    ui::success(),
-                    language::text(cx, "providers.flow.signed_in"),
-                ))
+                let says = match (flow.agent, flow.install) {
+                    (_, true) => "providers.agent.installed",
+                    (Some(_), false) => "providers.agent.signed_in",
+                    (None, false) => "providers.flow.signed_in",
+                };
+                column = column
+                    .child(notice(
+                        IconName::CircleCheck,
+                        ui::success(),
+                        language::text(cx, says),
+                    ))
+                    .when(flow.install, |column| {
+                        column.child(
+                            h_flex().child(
+                                ActionButton::new("sign-in-installed")
+                                    .debug_selector(|| "sign-in-installed".into())
+                                    .primary()
+                                    .small()
+                                    .icon(Icon::new(IconName::LogIn))
+                                    .label(language::text(cx, "providers.sign_in"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.sign_in_to_installed(window, cx)
+                                    })),
+                            ),
+                        )
+                    })
             }
             Some(Err(error)) => {
                 column = column.child(notice(IconName::CircleAlert, ui::danger(), error.clone()))

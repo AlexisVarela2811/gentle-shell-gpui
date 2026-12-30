@@ -2172,7 +2172,7 @@ fn save_login_path(file: &Path, source: &str, login: &OsStr) {
 }
 
 /// `login` (the login PATH, if read), then the inherited PATH, then the
-/// `go install` folder, each directory once.
+/// `go install` folder and `~/.local/bin`, each directory once.
 fn merge_login(login: Option<OsString>) -> OsString {
     let current = std::env::var_os("PATH").unwrap_or_default();
     // Last, filling a gap only: where `go install` puts programs (gentle-ai,
@@ -2186,7 +2186,10 @@ fn merge_login(login: Option<OsString>) -> OsString {
         .iter()
         .flat_map(std::env::split_paths)
         .chain(std::env::split_paths(&current))
-        .chain(go.is_dir().then_some(go));
+        .chain(go.is_dir().then_some(go))
+        // Where the installers of Claude and Antigravity put them, also when
+        // no shell has it on its PATH. The folder can come later.
+        .chain([crate::home::home_dir().join(".local").join("bin")]);
     merge_dirs(dirs).unwrap_or(current)
 }
 

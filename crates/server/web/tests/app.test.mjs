@@ -6211,11 +6211,12 @@ test('the profiles’ list of models names them too', async (t) => {
   assert.equal(textOf(env.chip('Model')), 'Opus of mine');
 });
 
-test('a provider whose models are missing says why in the list, and what to run on the machine of the session', async (t) => {
+test('a provider whose models are missing says why in the list, and where to sign in', async (t) => {
   const command = 'agy acp --login --gemini-dir "/my state/gemini" --app-data-dir "../a"';
+  const signIn = 'Not signed in on studio. Sign in from the desktop app, then open this list again.';
   let data = { models: nativeModels.slice(0, 2), unavailable: [
     { provider: 'claude-code', why: 'Claude ended: too old a system' },
-    { provider: 'antigravity', why: 'Antigravity isn’t signed in.', command },
+    { provider: 'antigravity', why: 'Antigravity isn’t signed in.', signIn: true, command },
   ] };
   const env = await modelPage(t, { on: { get_available_models: () => answer({ success: true, data }) } });
   await env.chip('Model').click();
@@ -6224,9 +6225,11 @@ test('a provider whose models are missing says why in the list, and what to run 
   const hints = () => ofClass(env.body(), 'grp').filter((grp) => !grp.hidden).flatMap((grp) => ofClass(grp, 'hint')).map(textOf);
   assert.deepEqual(hints(), [
     'Its models couldn’t be listed: Claude ended: too old a system',
-    'Not signed in. Run this in a terminal on studio, then open this list again:',
+    signIn,
   ]);
-  assert.deepEqual(byTag(env.body(), 'CODE').map(textOf), [command]);
+  // Nothing to run, nor to sign in with: phone access does neither.
+  assert.deepEqual(byTag(env.body(), 'CODE'), []);
+  assert.doesNotMatch(textOf(env.body()), /acp --login/);
   assert.equal(countLine(env.body()), '2 models', 'they are no models');
   await typed(env.body, 'gemini');
   assert.deepEqual(shownHeads(env.body()), ['Gemini · subscription']);
@@ -6239,10 +6242,12 @@ test('a provider whose models are missing says why in the list, and what to run 
   await clearField(env.body()).click();
   assert.deepEqual(hints(), []);
   assert.equal(countLine(env.body()), '6 models');
-  // With no other model it is all there is to read.
+  // With no other model it is all there is to read. An older server says it
+  // with the command alone.
   data = { models: [], unavailable: [{ provider: 'claude-code', why: 'x', command: 'claude auth login' }] };
   await env.hears({ type: 'available_models_changed' });
-  assert.deepEqual(byTag(env.body(), 'CODE').map(textOf), ['claude auth login']);
+  assert.deepEqual(hints(), [signIn]);
+  assert.deepEqual(byTag(env.body(), 'CODE'), []);
 });
 
 test('an empty chat says so until there is a message', async (t) => {

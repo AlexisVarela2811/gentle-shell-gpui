@@ -55,6 +55,9 @@ extern "C" fn before_main() {
         }
         std::process::exit(0);
     }
+    if args == ["held"] {
+        crate::login::held(program.parent().unwrap());
+    }
     if args == ["--version"] {
         println!("9.9.9");
         std::process::exit(0);
@@ -76,6 +79,7 @@ extern "C" fn before_main() {
         .unwrap();
     running.lock().unwrap();
     START.store(start, std::sync::atomic::Ordering::Relaxed);
+    let signs_in = args == ["auth", "login"] || args.iter().any(|arg| arg == "--login");
     let args: String = args.iter().map(|arg| format!("{arg}\n")).collect();
     save(&format!("args-{start}"), args.clone());
     save("args", args);
@@ -88,6 +92,9 @@ extern "C" fn before_main() {
             .collect(),
     );
     append(&dir.join("starts"), "start");
+    if signs_in {
+        crate::login::play(dir);
+    }
     play(dir);
     std::process::exit(0);
 }
@@ -379,7 +386,7 @@ impl Drop for Folder {
 }
 
 /// Whether `it` is so, now or in a moment.
-pub fn soon(it: impl Fn() -> bool) -> bool {
+pub fn soon(mut it: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !it() {
         if Instant::now() > deadline {

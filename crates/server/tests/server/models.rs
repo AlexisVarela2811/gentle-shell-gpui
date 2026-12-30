@@ -14,8 +14,20 @@ case " $* " in
     while [ -f "$top/slow" ]; do sleep 0.05; done
     cat "$top/models-$2"
     exit ;;
+  *" --login "* | *" --install "*)
+    exec "$GS_SERVER" "$@" ;;
 esac
 exec "$top/gentle-shell" "$@"
+"#;
+
+/// A `claude` whose sign-in takes `good`, and has models from then on.
+const SIGNS_IN: &str = r#"#!/bin/sh
+top=${0%/*}/..
+[ "$*" = 'auth login' ] || { echo 1.0; exit; }
+printf 'visit: https://claude.ai/oauth?x=1\nPaste code here > '
+read -r code
+[ "$code" = good ] || { echo "No such code: $code" >&2; exit 1; }
+cp "$top/signed-in" "$top/models-claude"
 "#;
 
 struct Offers {
@@ -40,7 +52,12 @@ impl Offers {
         }
         let mut command = scratch.command("stdio");
         // As the system starts it: only the login shell knows their folder.
-        command.env("PATH", "/usr/bin:/bin").env("SHELL", &shell);
+        // Its home isn't the one of who runs the tests, with their programs.
+        let home = scratch.0.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        command
+            .envs([("PATH", "/usr/bin:/bin"), ("GS_SERVER", SERVER)])
+            .envs([("SHELL", &shell), ("HOME", &home)]);
         let (client, _) = Scratch::greet(command);
         let project = std::fs::canonicalize(scratch.0.join("project")).unwrap();
         Self {
@@ -67,9 +84,37 @@ impl Offers {
     }
 
     /// What `program` says instead: why it can't.
-    fn refuse(scratch: &Scratch, program: &str, why: &str) {
+    fn refuse(scratch: &Scratch, program: &str, why: &Value) {
         let file = scratch.0.join(format!("models-{program}"));
-        std::fs::write(file, json!({"error": why}).to_string()).unwrap();
+        std::fs::write(file, why.to_string()).unwrap();
+    }
+
+    /// The machine's sign-in screen, open as `s`: Claude in its first list.
+    fn sign_in(&self) -> Value {
+        self.client.send(&relay::login_open("s")).unwrap();
+        assert_eq!(login_reply(&self.client, "s"), relay::login_opened("s"));
+        assert_eq!(helper_wrote(&self.client, "s"), json!({"type": "ready"}));
+        // There is no Gentle Shell to sign in with here.
+        assert_eq!(helper_wrote(&self.client, "s")["type"], "notice");
+        self.input(&pi_rpc::LoginRequest::List);
+        self.row("claude-code", |row| row["checking"] == false)
+    }
+
+    fn input(&self, request: &pi_rpc::LoginRequest) {
+        self.client.send(&relay::login_input("s", request)).unwrap();
+    }
+
+    /// The row of `provider` in the first list where it `is` so.
+    fn row(&self, provider: &str, is: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let list = helper_wrote(&self.client, "s");
+            assert_eq!(list["type"], "providers", "{list}");
+            let rows = list["providers"].as_array().unwrap();
+            let row = rows.iter().find(|row| row["id"] == provider);
+            if let Some(row) = row.filter(|row| is(row)) {
+                return row.clone();
+            }
+        }
     }
 
     /// The provider and id of each model that `session` offers now.
@@ -238,10 +283,11 @@ fn one_that_cannot_say_adds_nothing_until_it_is_another_version() {
 fn one_whose_models_are_missing_says_why_until_they_come() {
     let offers = Offers::new("mod-why", &[("claude", None), ("agy", None)]);
     let command = r#"agy acp --login --gemini-dir "/my state/gemini" --app-data-dir "../a""#;
-    let login =
-        format!("Antigravity isn't signed in. Run this in a terminal and try again: {command}");
-    Offers::refuse(&offers.scratch, "agy", &login);
-    Offers::refuse(&offers.scratch, "claude", "Claude ended: too old a system");
+    let login = "Antigravity isn't signed in. Sign in, then send your message again.";
+    let refused = json!({"error": login, "signIn": true, "command": command});
+    Offers::refuse(&offers.scratch, "agy", &refused);
+    let old = json!({"error": "Claude ended: too old a system"});
+    Offers::refuse(&offers.scratch, "claude", &old);
     let (session, _) = open_attached(&offers.scratch, &offers.client);
     // Nobody knows yet: nothing is said.
     let own = vec!["openai/own".to_string()];
@@ -249,7 +295,8 @@ fn one_whose_models_are_missing_says_why_until_they_come() {
     assert_eq!(offers.with_missing(&session), nothing);
     Offers::changed(&offers.client, &session);
     let claude = json!({"provider": "claude-code", "why": "Claude ended: too old a system"});
-    let agy = json!({"provider": "antigravity", "why": login, "command": command});
+    let agy = json!({"provider": "antigravity", "why": login, "signIn": true,
+        "command": command});
     let both = (own.clone(), json!([claude, agy]));
     assert_eq!(offers.with_missing(&session), both);
 
@@ -271,4 +318,115 @@ fn one_whose_models_are_missing_says_why_until_they_come() {
         );
         std::thread::sleep(Duration::from_millis(500));
     }
+}
+
+/// S21: somebody signs in to Claude on the server's machine from the app: its
+/// models come by themselves to who has a list, and the code is nowhere.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn signing_in_from_the_app_brings_the_models() {
+    let offers = Offers::new("mod-sign-in", &[("claude", None)]);
+    let refused = json!({"error": "Claude isn't signed in.", "signIn": true, "command": "c"});
+    Offers::refuse(&offers.scratch, "claude", &refused);
+    let claude = offers.scratch.0.join("agents-bin/claude");
+    std::fs::write(claude, SIGNS_IN).unwrap();
+    let signed_in = json!({"models": model("claude-code", "opus")}).to_string();
+    std::fs::write(offers.scratch.0.join("signed-in"), signed_in).unwrap();
+    let (session, _) = open_attached(&offers.scratch, &offers.client);
+    offers.of(&session);
+    Offers::changed(&offers.client, &session);
+
+    let row = offers.sign_in();
+    let states = (&row["configured"], &row["install"]);
+    assert_eq!(states, (&json!(false), &json!(false)));
+    let login = pi_rpc::LoginRequest::Login {
+        provider: "claude-code".into(),
+        oauth: true,
+    };
+    for (code, ended) in [("s3cretc0de", "error"), ("good", "done")] {
+        offers.input(&login);
+        let page = helper_wrote(&offers.client, "s");
+        let url = "https://claude.ai/oauth?x=1";
+        assert_eq!(page["event"]["url"], url, "{page}");
+        let id = helper_wrote(&offers.client, "s")["id"].as_u64().unwrap();
+        offers.input(&pi_rpc::LoginRequest::Answer {
+            id,
+            value: code.into(),
+        });
+        let end = helper_wrote(&offers.client, "s");
+        assert_eq!(end["type"], ended, "{end}");
+        assert!(!end.to_string().contains(code), "{end}");
+    }
+    // Nobody asked again.
+    Offers::changed(&offers.client, &session);
+    let all = ["openai/own", "claude-code/opus"].map(String::from);
+    assert_eq!(offers.with_missing(&session), (all.to_vec(), Value::Null));
+    offers.input(&pi_rpc::LoginRequest::List);
+    offers.row("claude-code", |row| row["configured"] == true);
+    let log = state_dir(&offers.scratch).join("server.log");
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(!log.contains("s3cretc0de") && !log.contains("claude.ai"));
+}
+
+/// The app of the same computer signs in by itself, beside its server: the
+/// next list anybody asks for has the models, however soon.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn a_sign_in_beside_the_server_is_noticed_by_the_next_list() {
+    let offers = Offers::new("mod-beside", &[("agy", None)]);
+    let refused = json!({"error": "Antigravity isn't signed in.", "signIn": true});
+    Offers::refuse(&offers.scratch, "agy", &refused);
+    let (session, _) = open_attached(&offers.scratch, &offers.client);
+    offers.of(&session);
+    Offers::changed(&offers.client, &session);
+    std::thread::sleep(Duration::from_millis(500));
+    Offers::offer(&offers.scratch, "agy", &model("antigravity", "gemini"));
+    let harness = state_dir(&offers.scratch).join("harness");
+    std::fs::create_dir_all(&harness).unwrap();
+    std::fs::write(harness.join("login-agy"), "").unwrap();
+    offers.of(&session);
+    Offers::changed(&offers.client, &session);
+    assert_eq!(offers.of(&session), ["openai/own", "antigravity/gemini"]);
+    assert_eq!(offers.asked().len(), 2);
+}
+
+/// S21: what isn't there comes with its maker's own command, and is found with
+/// no restart, though no shell has its folder on the PATH.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn what_is_missing_is_installed_and_found() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let offers = Offers::new("mod-install", &[]);
+    let bin = offers.scratch.0.join("agents-bin");
+    let curl = r#"#!/bin/sh
+[ "$2" = https://claude.ai/install.sh ] || exit 6
+cat "${0%/*}/installer"
+"#;
+    std::fs::write(bin.join("curl"), curl).unwrap();
+    std::fs::set_permissions(bin.join("curl"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let installer = r#"mkdir -p ~/.local/bin && cd ~/.local/bin || exit 1
+printf '#!/bin/sh\necho 1.0\n' > claude && chmod +x claude && echo Done
+"#;
+    std::fs::write(bin.join("installer"), installer).unwrap();
+    let row = offers.sign_in();
+    let states = (&row["install"], &row["oauth"]);
+    assert_eq!(states, (&json!(true), &Value::Null));
+    for (provider, ended) in [("antigravity", "error"), ("claude-code", "done")] {
+        offers.input(&pi_rpc::LoginRequest::Install {
+            provider: provider.into(),
+        });
+        let end = loop {
+            let said = helper_wrote(&offers.client, "s");
+            if said["type"] != "event" && said["type"] != "providers" {
+                break said;
+            }
+        };
+        assert_eq!(end["type"], ended, "{end}");
+    }
+    offers.input(&pi_rpc::LoginRequest::List);
+    offers.row("claude-code", |row| row["install"] == false);
+    let ask = json!({"type": "agents", "id": "a"});
+    offers.client.send(&ask).unwrap();
+    let there = next(&offers.client, "agents")["agents"].clone();
+    assert_eq!(there, json!(["claude"]));
 }

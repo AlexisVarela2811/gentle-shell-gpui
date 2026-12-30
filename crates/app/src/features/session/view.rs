@@ -22,6 +22,7 @@ use super::{CONTEXT, SessionView};
 use crate::shared::language;
 use crate::shared::overlay::LiveSlots;
 use crate::shared::ui;
+use gentle_core::agent_help::Need;
 use gentle_core::input_style::InputStyle;
 use gentle_core::todo_view::{RAIL_GUTTER, TodoStyle};
 use gentle_core::tools;
@@ -1340,7 +1341,7 @@ impl SessionView {
                         .whitespace_normal()
                         .child(body),
                 )
-                .children(help.map(|(says, command)| self.render_agent_help(0, says, command, cx)))
+                .children(help.map(|help| self.render_agent_help(0, help, cx)))
                 .child(
                     h_flex().child(folder_missing_action("backend-restart", |button| {
                         button
@@ -1552,8 +1553,8 @@ impl SessionView {
                         self.expired_login_card(ix, error, cx)
                             .unwrap_or_else(|| notice_card(NoticeLevel::Error, error)),
                     );
-                    if let Some((says, command)) = self.agent_help(error, cx) {
-                        column = column.child(self.render_agent_help(ix + 1, says, command, cx));
+                    if let Some(help) = self.agent_help(error, cx) {
+                        column = column.child(self.render_agent_help(ix + 1, help, cx));
                     }
                 }
                 if let Some(hint) = self.balance_hint(ix, cx) {
@@ -1627,53 +1628,40 @@ impl SessionView {
         }
     }
 
-    /// What the tab's agent needs: in words, the command, and a terminal of
-    /// the machine it runs on with it typed.
+    /// What the tab's agent needs, in words, and the button that does it.
     fn render_agent_help(
         &self,
         ix: usize,
-        says: String,
-        command: Option<String>,
+        (need, says): (Need, String),
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut card = v_flex()
+        let (icon, label) = match need {
+            Need::SignIn => (IconName::LogIn, "providers.sign_in"),
+            Need::Install => (IconName::Download, "providers.install"),
+        };
+        v_flex()
             .debug_selector(|| "agent-help".into())
             .w_full()
             .gap_2()
             .text_size(rems(13. / 16.))
             .text_color(ui::fg())
-            .child(says);
-        if let Some(command) = command {
-            card = card
-                .child(
-                    div()
-                        .text_color(ui::muted())
-                        .child(language::text(cx, "session.agent.run_this")),
-                )
-                .child(
-                    ui::well_box()
-                        .p_3()
-                        .font_family(ui::mono())
-                        .text_size(ui::code_rems(12.))
-                        .whitespace_normal()
-                        .child(command.clone()),
-                )
-                .child(
-                    h_flex().child(
-                        div().debug_selector(|| "agent-help-terminal".into()).child(
-                            ActionButton::new(("agent-help-terminal", ix))
-                                .primary()
-                                .small()
-                                .icon(Icon::new(IconName::SquareTerminal))
-                                .label(language::text(cx, "session.agent.open_terminal"))
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.emit(super::SessionEvent::TypeInTerminal(command.clone()))
-                                })),
-                        ),
+            .child(says)
+            .child(
+                h_flex().child(
+                    div().debug_selector(|| "agent-help-do".into()).child(
+                        ActionButton::new(("agent-help-do", ix))
+                            .primary()
+                            .small()
+                            .icon(Icon::new(icon))
+                            .label(language::text(cx, label))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(agent) = this.agent {
+                                    cx.emit(super::SessionEvent::SignIn(agent))
+                                }
+                            })),
                     ),
-                );
-        }
-        card
+                ),
+            )
     }
 
     /// In place of the raw refresh error (a stack trace) when a provider's

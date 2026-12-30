@@ -67,6 +67,9 @@ pub(super) fn notice(icon: IconName, color: Hsla, text: String) -> Div {
 impl ProvidersView {
     /// The header's line: whose credentials these are.
     pub(crate) fn hint(&self, cx: &App) -> String {
+        if self.flow.as_ref().is_some_and(|flow| flow.agent.is_some()) {
+            return language::text(cx, "providers.agent.hint");
+        }
         match (self.mode, &self.machine) {
             (Mode::Logout, None) => language::text(cx, "providers.header.logout_hint"),
             (_, None) => language::text(cx, "providers.header.hint"),
@@ -231,7 +234,15 @@ impl Render for ProvidersView {
                 .child(language::text(cx, "providers.loading"))
                 .into_any_element()
         } else {
-            self.render_list(cx).into_any_element()
+            v_flex()
+                .gap_4()
+                .children(
+                    self.notice
+                        .as_ref()
+                        .map(|why| notice(IconName::CircleAlert, ui::danger(), why.clone())),
+                )
+                .child(self.render_list(cx))
+                .into_any_element()
         };
         let flow_finished = self.flow.as_ref().map(|f| f.finished.is_some());
         let (backdrop, panel) = ui::workspace_screen(Some(640.));

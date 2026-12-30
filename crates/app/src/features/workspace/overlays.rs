@@ -577,37 +577,6 @@ impl Workspace {
         }
     }
 
-    /// A new terminal tab where agent pane `id` runs, on this computer or on
-    /// its machine, with `command` typed for the user to run it. Where none
-    /// can open, the clipboard holds it.
-    pub(super) fn type_in_agent_terminal(
-        &mut self,
-        id: PaneId,
-        command: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        use crate::features::remote::StartTerminal;
-        match self.pane_terminal_start(id, cx).flatten() {
-            None => {
-                let session = self.panes.get(&id).and_then(|pane| pane.session.as_ref());
-                let cwd = session.map(|session| session.read(cx).cwd().clone());
-                let cwd = cwd.unwrap_or_else(|| self.active_cwd(cx));
-                self.open_typed_terminal(cwd, command, "session.agent.typed", window, cx);
-            }
-            Some((machine, Ok(cwd))) => {
-                let (rows, cols) = crate::features::terminal::INITIAL_GRID;
-                let start = StartTerminal::Open { cwd, rows, cols };
-                self.open_relay_terminal_typing(&machine, start, Some(command), None, window, cx);
-            }
-            Some((_, Err(why))) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(command));
-                let copied = language::text(cx, "workspace.setup.clipboard_run");
-                window.push_notification(Notification::info(format!("{why}\n{copied}")), cx);
-            }
-        }
-    }
-
     /// Open or attach a terminal of the machine whose key is `fingerprint`:
     /// a tab of its own, or `beside` that pane (as a new pane tiles) when it
     /// is still in the shown tab once the machine answers.
@@ -615,19 +584,6 @@ impl Workspace {
         &mut self,
         fingerprint: &str,
         start: crate::features::remote::StartTerminal,
-        beside: Option<PaneId>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_relay_terminal_typing(fingerprint, start, None, beside, window, cx);
-    }
-
-    /// The same, with `command` typed in it for the user to run.
-    fn open_relay_terminal_typing(
-        &mut self,
-        fingerprint: &str,
-        start: crate::features::remote::StartTerminal,
-        command: Option<String>,
         beside: Option<PaneId>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -693,17 +649,7 @@ impl Workspace {
                         );
                         remote::refresh_terminals(&machine, cx);
                     }
-                    let id = connection.id().to_owned();
-                    let on = machine.clone();
                     this.show_relay_terminal(machine, title, connection, beside, window, cx);
-                    if let Some(command) = command
-                        && let Some((pane, _)) = this.relay_terminal_pane(&on, &id, cx)
-                        && let Some(terminal) = this.panes[&pane].terminal_view()
-                    {
-                        terminal.update(cx, |terminal, cx| terminal.type_when_ready(command, cx));
-                        let typed = language::text(cx, "session.agent.typed");
-                        window.push_notification(Notification::info(typed), cx);
-                    }
                 }
                 Err(why) => window.push_notification(Notification::warning(format!("{why:#}")), cx),
             });
@@ -1608,25 +1554,29 @@ impl Workspace {
     /// The Sign in screen for the active agent, else this computer's.
     pub(super) fn open_providers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.active_session() {
-            Some(session) => self.open_providers_for(&session, window, cx),
+            Some(session) => self.open_providers_for(&session, None, window, cx),
             None => self.open_providers_here(window, cx),
         }
     }
 
     /// The Sign in screen where `session`'s agent runs: another machine,
-    /// when it follows one of its sessions, else its own backend.
+    /// when it follows one of its sessions, else its own backend. With
+    /// `start`, it goes straight to sign in to that agent, or to install it.
     pub(super) fn open_providers_for(
         &mut self,
         session: &Entity<SessionView>,
+        start: Option<Agent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let view = match Self::machine_of(session, cx) {
-            Some(machine) => cx.new(|cx| ProvidersView::for_machine(machine, None, window, cx)),
+            Some(machine) => {
+                cx.new(|cx| ProvidersView::for_machine(machine, None, window, cx).starting(start))
+            }
             None => {
                 let agent = session.read(cx);
                 let (cwd, backend) = (agent.cwd().clone(), agent.credential_backend());
-                cx.new(|cx| ProvidersView::for_agent(cwd, backend, window, cx))
+                cx.new(|cx| ProvidersView::for_agent(cwd, backend, window, cx).starting(start))
             }
         };
         self.attach_providers(view, window, cx);
@@ -1691,6 +1641,21 @@ impl Workspace {
                         let on = tab.read(cx).remote_session().map(|at| at.machine.clone());
                         if machine.is_none() || on == *machine {
                             tab.update(cx, |session, cx| session.reload_credentials(window, cx));
+                        }
+                    }
+                }
+                ProvidersEvent::AgentChanged(machine) => {
+                    let here = gentle_core::remote_machines::THIS_MACHINE;
+                    let changed = machine.as_deref().unwrap_or(here);
+                    let agents: Vec<_> = this
+                        .panes
+                        .keys()
+                        .filter_map(|id| this.pane_agent(*id, cx))
+                        .collect();
+                    for tab in agents {
+                        let on = tab.read(cx).remote_session().map(|at| at.machine.clone());
+                        if on.as_deref().unwrap_or(here) == changed {
+                            tab.update(cx, |session, cx| session.agent_changed(window, cx));
                         }
                     }
                 }
@@ -1806,18 +1771,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_typed_terminal(cwd, command, "workspace.setup.typed", window, cx);
-    }
-
-    /// The same, saying the text `typed` once the command is there.
-    fn open_typed_terminal(
-        &mut self,
-        cwd: PathBuf,
-        command: String,
-        typed: &'static str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
         let Some(pane) = self.new_pane(PaneKind::Terminal, cwd, None, None, window, cx) else {
             cx.write_to_clipboard(ClipboardItem::new_string(command));
             window.push_notification(
@@ -1837,7 +1790,7 @@ impl Workspace {
         let note = match terminal {
             Some(terminal) => {
                 terminal.update(cx, |terminal, cx| terminal.type_when_ready(command, cx));
-                language::text(cx, typed)
+                language::text(cx, "workspace.setup.typed")
             }
             None => {
                 cx.write_to_clipboard(ClipboardItem::new_string(command));
@@ -2512,6 +2465,80 @@ mod tests {
                 // Closing the screen stops the helper there.
                 cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
                 assert_eq!(next_record(&mut cx, &relay), wire::login_close("login"));
+            }
+        }
+
+        /// S21: a tab's Sign in goes straight to the page of its agent, on
+        /// its machine, once it is known to be there; a page that isn't its
+        /// maker's is never opened, whatever that machine says, and what
+        /// isn't there is installed first.
+        #[gpui_kit::test]
+        fn a_tabs_sign_in_goes_straight_to_its_agent(cx: &mut TestAppContext) {
+            use crate::features::session::SessionEvent;
+            use pi_rpc::LoginRequest;
+            use pi_rpc::remote::relay::Agent;
+            let hello = json!({"type":"hello", "version":1, "login":true});
+            let (workspace, mut cx, _dir, _) = studio(cx, "straight", hello.clone());
+            let tab = workspace.read_with(&cx, |ws, _| ws.active_session().unwrap());
+            let page = "https://claude.ai/oauth?x=1";
+            for (install, url) in [
+                (false, "http://claude.ai/oauth"),
+                (false, "https://claude.ai.elsewhere.test/"),
+                (false, page),
+                (true, page),
+            ] {
+                let (desktop, relay) = relay_pair();
+                cx.update(|_, cx| {
+                    let queue = &mut cx.global_mut::<TestLoginConnections>().0;
+                    queue.push_back((desktop, hello.clone()));
+                });
+                tab.update(&mut cx, |_, cx| {
+                    cx.emit(SessionEvent::SignIn(Agent::Claude))
+                });
+                assert_eq!(next_record(&mut cx, &relay), wire::login_open("login"));
+                relay.send(&wire::login_opened("login")).unwrap();
+                let asked = |request: &LoginRequest| wire::login_input("login", request);
+                assert_eq!(next_record(&mut cx, &relay), asked(&LoginRequest::List));
+                let says = |message: Value| {
+                    relay.send(&wire::login_message("login", &message)).unwrap();
+                };
+                let row = |checking: bool| {
+                    let oauth = json!({"label": "Claude", "subscription": true});
+                    json!({"type": "providers", "providers": [{"id": "claude-code",
+                        "name": "Claude", "configured": false, "checking": checking,
+                        "install": install && !checking,
+                        "oauth": if install { Value::Null } else { oauth }}]})
+                };
+                says(row(true));
+                says(row(false));
+                let provider = "claude-code".to_string();
+                let login = LoginRequest::Login {
+                    provider: provider.clone(),
+                    oauth: true,
+                };
+                if install {
+                    let installs = LoginRequest::Install { provider };
+                    assert_eq!(next_record(&mut cx, &relay), asked(&installs));
+                    says(json!({"type": "done", "provider": "claude-code"}));
+                    assert_eq!(next_record(&mut cx, &relay), asked(&LoginRequest::List));
+                    cx.run_until_parked();
+                    let next = cx.debug_bounds("sign-in-installed").expect("its Sign in");
+                    cx.simulate_click(next.center(), Default::default());
+                }
+                assert_eq!(next_record(&mut cx, &relay), asked(&login));
+                says(json!({"type": "event", "event": {"type": "auth_url", "url": url}}));
+                if url == page {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while cx.opened_url().as_deref() != Some(page) {
+                        assert!(Instant::now() < deadline, "the page wasn't opened");
+                        std::thread::sleep(Duration::from_millis(10));
+                        cx.run_until_parked();
+                    }
+                } else {
+                    assert_eq!(next_record(&mut cx, &relay), asked(&LoginRequest::Cancel));
+                    assert_eq!(cx.opened_url(), None, "{url}");
+                }
+                cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
             }
         }
 

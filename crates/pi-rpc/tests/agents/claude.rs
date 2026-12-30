@@ -663,8 +663,8 @@ fn not_being_logged_in_says_what_to_run() {
         let said = pi.messages("assistant");
         assert_eq!(said.len(), 1);
         assert_eq!(said[0]["stopReason"], "error");
-        let run = "Run `claude auth login` in a terminal, then send your message again.";
-        assert_eq!(said[0]["errorMessage"], format!("{error}\n{run}"));
+        let why = "Claude isn't signed in. Sign in, then send your message again.";
+        assert_eq!(said[0]["errorMessage"], why);
     }
 }
 

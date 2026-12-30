@@ -381,9 +381,9 @@ impl Workspace {
             SessionEvent::OpenAgentActivity(helper) => {
                 self.open_agent_activity(id, session, helper.clone(), window, cx);
             }
-            SessionEvent::OpenProviders => self.open_providers_for(session, window, cx),
-            SessionEvent::TypeInTerminal(command) => {
-                self.type_in_agent_terminal(id, command.clone(), window, cx)
+            SessionEvent::OpenProviders => self.open_providers_for(session, None, window, cx),
+            SessionEvent::SignIn(agent) => {
+                self.open_providers_for(session, Some(*agent), window, cx)
             }
             SessionEvent::ShowProfiles(view) => {
                 // The screen's events go to the active agent.

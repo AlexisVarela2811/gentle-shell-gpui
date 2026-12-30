@@ -42,6 +42,7 @@ use pi_rpc::remote::relay::Agent;
 use crate::features::session::{ReadTicket, SessionView};
 
 mod discovery;
+pub(crate) use discovery::server_dir;
 mod manage;
 mod render;
 mod summary;

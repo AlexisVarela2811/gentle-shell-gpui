@@ -1,6 +1,6 @@
 //! The user's own `agy` (Google Antigravity), driven over ACP (`agy acp`,
 //! JSON-RPC in lines). Its login is its own: it is never read here, and when
-//! there is none we say what to run.
+//! there is none we say so (`login` signs in).
 
 mod limits;
 mod project;
@@ -20,8 +20,8 @@ use super::questions::{Given, Next, Questions};
 use super::subagents::Task;
 use super::tools::{ENGRAM, RUN, text};
 use super::{
-    ALLOW, ALLOW_SESSION, Agent, Answer, DENY, Dialog, Link, Message, Model, Options, Reply, Spec,
-    mcp, permission_title, roles, uuid,
+    ALLOW, ALLOW_SESSION, Agent, Answer, DENY, Dialog, Link, Message, Model, NotSignedIn, Options,
+    Reply, Spec, mcp, permission_title, roles, uuid,
 };
 
 pub(super) const SPEC: Spec = Spec {
@@ -146,6 +146,15 @@ struct Agy {
     role: Option<String>,
 }
 
+/// Where its sessions keep what is theirs, its login too where there is no
+/// keychain.
+pub(super) fn folders(options: &Options) -> impl Iterator<Item = (&'static str, &PathBuf)> {
+    let gemini = options.gemini_dir.iter();
+    let data = options.app_data_dir.iter();
+    let gemini = gemini.map(|dir| ("--gemini-dir", dir));
+    gemini.chain(data.map(|dir| ("--app-data-dir", dir)))
+}
+
 impl Agy {
     fn new(options: Options) -> Self {
         // A trusted project can have a server with any name, and we don't know
@@ -216,21 +225,15 @@ impl Agy {
         self.turn.push(id);
     }
 
-    /// How to sign in, with the same folders so that nothing is written in
-    /// the user's own.
-    fn sign_in(&self) -> String {
+    /// The command has the same folders, so that nothing is written in the
+    /// user's own.
+    fn not_signed_in(&self) -> NotSignedIn {
         let mut command = "agy acp --login".to_string();
-        for (name, value) in self.folders() {
+        for (name, value) in folders(&self.options) {
             command += &format!(" {name} \"{}\"", value.display());
         }
-        format!("Antigravity isn't signed in. Run this in a terminal and try again: {command}")
-    }
-
-    fn folders(&self) -> impl Iterator<Item = (&'static str, &PathBuf)> {
-        let gemini = self.options.gemini_dir.iter();
-        let data = self.options.app_data_dir.iter();
-        let gemini = gemini.map(|dir| ("--gemini-dir", dir));
-        gemini.chain(data.map(|dir| ("--app-data-dir", dir)))
+        let name = SPEC.name;
+        NotSignedIn { name, command }
     }
 
     /// The MCP servers of the harness's plugins, as ACP names them. agy finds
@@ -282,7 +285,7 @@ impl Agy {
         let result = if error.is_null() {
             Ok(&record["result"])
         } else if error["code"] == NOT_SIGNED_IN {
-            Err(self.sign_in())
+            Err(self.not_signed_in().to_string())
         } else {
             let why = error["message"].as_str();
             Err(why.unwrap_or("Antigravity refused it").to_string())
@@ -298,7 +301,7 @@ impl Agy {
             }
             Asked::Open => {
                 let opened = result.map_err(|why| match error["code"] == NOT_SIGNED_IN {
-                    true => anyhow!(why),
+                    true => self.not_signed_in().into(),
                     false => anyhow!("Antigravity couldn't open the conversation: {why}"),
                 })?;
                 self.opened(opened, pi)?;
@@ -889,7 +892,7 @@ impl Agent for Agy {
         let mut command = crate::command(self.options.program()?);
         command.current_dir(cwd);
         command.arg("acp");
-        for (name, value) in self.folders() {
+        for (name, value) in folders(&self.options) {
             command.arg(name).arg(value);
         }
         Ok(command)

@@ -5821,9 +5821,10 @@ export function conversation(machineId, sessionId) {
         };
       };
       const { scrollTop } = sheet.body;
-      const why = (gone) => (gone.command
-        ? h('div', { class: 'md' }, h('p', { class: 'hint' }, ui('model_sign_in', { machine: meta().machine?.name || '' })), codeBlock(gone.command))
-        : h('p', { class: 'hint' }, ui('model_not_listed', { why: gone.why })));
+      // An older server only gives the command that signs in.
+      const why = (gone) => h('p', { class: 'hint' }, gone.signIn || gone.command
+        ? ui('model_sign_in', { machine: meta().machine?.name || '' })
+        : ui('model_not_listed', { why: gone.why }));
       refill(sheet.body, models.length || missing.length ? searchable({
         search: 'Search models', noun: 'models', headline: 'No model matches', every: 'Show every model', kept,
         groups: [...providers.map((provider) => ({

@@ -266,25 +266,6 @@ fn idle_sweep_floor() -> u64 {
     IDLE_SWEEP_FLOOR
 }
 
-/// The program whose `agent-rpc` runs the other agents: this one.
-fn translator() -> Result<PathBuf> {
-    #[cfg(debug_assertions)]
-    if let Some(program) = std::env::var_os("GENTLE_SHELL_SERVER_TEST_TRANSLATOR") {
-        return Ok(program.into());
-    }
-    let program = std::env::current_exe().context("could not find this server's own program")?;
-    // Once an update replaced it, Linux says `<path> (deleted)`: the new one
-    // is in that path.
-    #[cfg(target_os = "linux")]
-    if !program.exists() {
-        use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-        if let Some(path) = program.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
-            return Ok(std::ffi::OsString::from_vec(path.to_vec()).into());
-        }
-    }
-    Ok(program)
-}
-
 /// The seconds saved in `file` of the state folder, or `default`.
 fn load_seconds(dir: &Path, file: &str, default: u64) -> u64 {
     let path = dir.join(file);
@@ -3811,8 +3792,15 @@ impl Server {
                     .client(number)
                     .map(|client| client.connection.clone())
                     .ok_or("the client's connection is closed")?;
+                let harness = self.paths.dir.join("harness");
+                let server = Arc::downgrade(self);
+                let changed = move || {
+                    if let Some(server) = server.upgrade() {
+                        server.look_again(None);
+                    }
+                };
                 self.logins
-                    .open(number, &id, connection)
+                    .open(number, &id, connection, harness, changed)
                     .map(|()| None)
                     .map_err(Refusal::from)
             }
@@ -5084,7 +5072,7 @@ impl Server {
         agent: Option<Agent>,
     ) -> Result<LaunchSpec, String> {
         let mut spec = match (agent, launch) {
-            (Some(agent), launch) => translator().map(|translator| {
+            (Some(agent), launch) => pi_rpc::agents::translator().map(|translator| {
                 let options = launch.map_or_else(pi_rpc::LaunchOptions::current, Launch::options);
                 pi_rpc::LaunchSpec::of_agent(
                     translator,
@@ -5115,7 +5103,7 @@ impl Server {
         pi_rpc::extensions::give_run_agent(
             spec,
             state,
-            &translator()?,
+            &pi_rpc::agents::translator()?,
             &state.join("agent-sessions"),
             &state.join("harness"),
         )?;
@@ -8231,6 +8219,12 @@ mod tests {
         let requests = [
             wire::login_open("s1"),
             wire::login_input("s1", &pi_rpc::LoginRequest::List),
+            wire::login_input(
+                "s1",
+                &pi_rpc::LoginRequest::Install {
+                    provider: "claude-code".into(),
+                },
+            ),
             wire::login_close("s1"),
         ];
         let (client, hello, task) = join(&server, Via::Tailnet { owner: false });

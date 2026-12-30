@@ -153,8 +153,10 @@ fn one_that_is_not_signed_in_says_so_and_lists_nothing() {
     let folder = Folder::of("claude");
     std::fs::write(folder.dir.join("signed-out"), "").unwrap();
     let (code, stdout, stderr) = list(&folder, "claude");
-    let reason = "Claude isn't signed in: run `claude auth login` in a terminal";
-    assert_eq!((code, said(&stdout)), (Some(1), json!({"error": reason})));
+    let reason = "Claude isn't signed in. Sign in, then send your message again.";
+    // The command is for the apps from before S21, which show it.
+    let refused = json!({"error": reason, "signIn": true, "command": "claude auth login"});
+    assert_eq!((code, said(&stdout)), (Some(1), refused));
     assert_eq!(stderr, format!("agent-rpc: {reason}\n"));
     assert_eq!(tree(&folder.dir.join("models")), Vec::<String>::new());
 
@@ -176,12 +178,13 @@ fn one_that_is_not_signed_in_says_so_and_lists_nothing() {
     assert_eq!(code, Some(1));
     // In its sessions' folders, not the ones that go, and from any folder: agy
     // takes the second one from the first.
-    let reason = format!(
-        "Antigravity isn't signed in. Run this in a terminal and try again: agy acp --login \
-         --gemini-dir \"{}\" --app-data-dir \"../../../../antigravity\"",
+    let command = format!(
+        "agy acp --login --gemini-dir \"{}\" --app-data-dir \"../../../../antigravity\"",
         out.join("gemini").display()
     );
-    assert_eq!(said(&stdout), json!({"error": reason}));
+    let reason = "Antigravity isn't signed in. Sign in, then send your message again.";
+    let refused = json!({"error": reason, "signIn": true, "command": command});
+    assert_eq!(said(&stdout), refused);
     assert_eq!(stderr, format!("agent-rpc: {reason}\n"));
     assert_eq!(tree(&folder.dir.join("models")), Vec::<String>::new());
 }

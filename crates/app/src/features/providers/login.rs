@@ -5,10 +5,12 @@
 
 use std::path::PathBuf;
 
+use gentle_core::agent_help::is_sign_in_page;
 use gentle_core::list_nav;
 use gentle_core::login_options::default_option;
 use gpui_kit::component::input::InputState;
 use gpui_kit::*;
+use pi_rpc::remote::relay::Agent;
 use pi_rpc::{
     AuthEvent, AuthPrompt, LoginHelper, LoginMessage, LoginRequest, PromptOption, ProviderInfo,
 };
@@ -42,15 +44,17 @@ impl ProvidersView {
     /// spawning starts Node: both run on the background executor.
     pub(super) fn start(&mut self, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self._io = cx.spawn_in(window, async move |this, cx| {
-            let started = cx
+            let (helper, rx) = cx
                 .background_executor()
                 .spawn(async move {
-                    pi_rpc::resolve_backend(&cwd)
-                        .and_then(|spec| LoginHelper::spawn(&spec, &pi_rpc::this_computer_homes()))
+                    // With the folders of the server that runs their sessions.
+                    let server = crate::features::sessions::server_dir();
+                    let harness = server.unwrap_or_else(std::env::temp_dir).join("harness");
+                    let homes = pi_rpc::this_computer_homes();
+                    LoginHelper::spawn(pi_rpc::resolve_backend(&cwd), &homes, harness)
                 })
-                .await
-                .map(|(helper, rx)| (Helper::Here(helper), rx));
-            Self::listen(started, this, cx).await;
+                .await;
+            Self::listen(Ok((Helper::Here(helper), rx)), this, cx).await;
         });
     }
 
@@ -121,9 +125,32 @@ impl ProvidersView {
     fn handle(&mut self, message: LoginMessage, window: &mut Window, cx: &mut Context<Self>) {
         match message {
             LoginMessage::Ready => {}
-            LoginMessage::Providers(list) => self.providers = list,
+            LoginMessage::Notice(why) => self.notice = Some(why),
+            LoginMessage::Providers(mut list) => {
+                for row in &mut list {
+                    if Agent::of_provider(&row.id).is_some() {
+                        row.name = language::provider_name(cx, &row.id);
+                    }
+                }
+                self.providers = list;
+                if let Some(agent) = self.start.take() {
+                    let mut rows = self.providers.iter();
+                    match rows.find(|row| row.id == agent.provider()).cloned() {
+                        // Whether it is there isn't known yet.
+                        Some(row) if row.checking => self.start = Some(agent),
+                        Some(row) => self.begin(&row, true, window, cx),
+                        None => {
+                            let name = self.machine.as_ref().map(|(machine, _)| &machine.name);
+                            let why = language::text(cx, "providers.agent.older");
+                            self.notice = name.map(|name| why.replace("{machine}", name));
+                        }
+                    }
+                }
+            }
             LoginMessage::Prompt { id, prompt } => {
-                if let Some(flow) = &mut self.flow {
+                if let Some(flow) = &mut self.flow
+                    && flow.finished.is_none()
+                {
                     if let AuthPrompt::Select { options, .. } = &prompt {
                         self.option_cursor =
                             default_option(options.iter().map(|o| o.label.as_str())).unwrap_or(0);
@@ -142,6 +169,18 @@ impl ProvidersView {
             LoginMessage::Event(event) => {
                 if let Some(flow) = &mut self.flow {
                     match event {
+                        AuthEvent::AuthUrl { url, .. }
+                            if flow
+                                .agent
+                                .is_some_and(|agent| !is_sign_in_page(agent.program(), &url)) =>
+                        {
+                            let why = language::text(cx, "providers.agent.other_page");
+                            flow.finished = Some(Err(why));
+                            flow.prompt = None;
+                            if let Some(helper) = &self.helper {
+                                let _ = helper.request(&LoginRequest::Cancel);
+                            }
+                        }
                         AuthEvent::AuthUrl { url, instructions } => {
                             cx.open_url(&url);
                             flow.auth_url = Some((url, instructions));
@@ -173,11 +212,16 @@ impl ProvidersView {
                 if self.machine.is_none() {
                     crate::features::settings::forget_claude_auth();
                 }
-                cx.emit(ProvidersEvent::Changed(self.machine_key()));
+                let machine = self.machine_key();
+                cx.emit(match self.flow.as_ref().and_then(|flow| flow.agent) {
+                    Some(_) => ProvidersEvent::AgentChanged(machine),
+                    None => ProvidersEvent::Changed(machine),
+                });
             }
             LoginMessage::Error(message) => match &mut self.flow {
                 Some(flow) => {
-                    flow.finished = Some(Err(message));
+                    // Why it was stopped, over that it stopped.
+                    flow.finished.get_or_insert(Err(message));
                     flow.prompt = None;
                 }
                 None => self.error = Some(message),
@@ -200,9 +244,13 @@ impl ProvidersView {
         cx: &mut Context<Self>,
     ) {
         let Some(helper) = &self.helper else { return };
-        let login = LoginRequest::Login {
-            provider: provider.id.clone(),
-            oauth,
+        let id = provider.id.clone();
+        let login = match provider.install {
+            true => LoginRequest::Install { provider: id },
+            false => LoginRequest::Login {
+                provider: id,
+                oauth,
+            },
         };
         if let Err(error) = helper.request(&login) {
             self.error = Some(format!("{error:#}"));
@@ -210,6 +258,9 @@ impl ProvidersView {
         }
         self.flow = Some(Flow {
             provider: provider.name.clone(),
+            agent: Agent::of_provider(&provider.id),
+            install: provider.install,
+            answered: false,
             log: Vec::new(),
             auth_url: None,
             device: None,
@@ -218,6 +269,17 @@ impl ProvidersView {
         });
         self.clear_inputs(window, cx);
         cx.notify();
+    }
+
+    /// What was just installed is signed in to next.
+    pub(super) fn sign_in_to_installed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let agent = self.flow.as_ref().and_then(|flow| flow.agent);
+        let mut rows = self.providers.iter();
+        let row = agent.and_then(|agent| rows.find(|row| row.id == agent.provider()));
+        if let Some(mut row) = row.cloned() {
+            row.install = false;
+            self.begin(&row, true, window, cx);
+        }
     }
 
     fn clear_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -266,6 +328,7 @@ impl ProvidersView {
         let Some((id, _)) = flow.prompt.take() else {
             return;
         };
+        flow.answered = true;
         let _ = helper.request(&LoginRequest::Answer { id, value });
         self.clear_inputs(window, cx);
         cx.notify();

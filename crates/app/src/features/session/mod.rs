@@ -13,6 +13,7 @@ use pi_rpc::remote::relay::Agent;
 use pi_rpc::{UiAnswer, UiMethod};
 
 use crate::shared::{language, ui};
+use gentle_core::agent_help::{Need, need};
 use gentle_core::double_interrupt::{self, Outcome};
 use gentle_core::notices::Mark;
 use gentle_core::resources::Resource;
@@ -99,6 +100,8 @@ const TITLE_CHARS: usize = 48;
 /// Requests a tab makes of its window.
 pub enum SessionEvent {
     OpenProviders,
+    /// Sign in to this agent where the session runs, or install it there.
+    SignIn(Agent),
     /// The composer's profile switch goes on in the Profiles screen, with
     /// what it already read and asked.
     ShowProfiles(Entity<crate::features::profiles::ProfilesView>),
@@ -182,9 +185,6 @@ pub enum SessionEvent {
     /// A tool printed a local web app's URL: the window keeps it in its
     /// instance tray until the user looks.
     AgentWeb(String),
-    /// Type this command in a terminal of the machine the session runs on,
-    /// for the user to run it.
-    TypeInTerminal(String),
     /// Show this file in the file viewer, at this line (a code reference
     /// in a generative UI surface).
     OpenFile {
@@ -853,30 +853,29 @@ impl SessionView {
         }
     }
 
-    /// What the tab's agent needs to work, when `why` it failed says so: in
-    /// words, and the command for the machine the session runs on.
-    fn agent_help(&self, why: &str, cx: &App) -> Option<(String, Option<String>)> {
-        use gentle_core::agent_help::{Need, install_command, need};
+    /// What the tab's agent needs to work, when `why` it failed says so, and in
+    /// words.
+    fn agent_help(&self, why: &str, cx: &App) -> Option<(Need, String)> {
         let agent = self.agent?;
-        let (key, command) = match need(agent.program(), why)? {
-            Need::SignIn(command) => ("session.agent.not_signed_in", Some(command)),
-            Need::Install => {
-                let os = match &self.remote {
-                    None => Some(std::env::consts::OS),
-                    Some(at) => {
-                        let mut machines = crate::features::remote::get(cx)?.machines().iter();
-                        machines
-                            .find(|machine| machine.saved.fingerprint == at.machine)
-                            .and_then(|machine| machine.os())
-                    }
-                };
-                let install = os.and_then(|os| install_command(agent.program(), os));
-                ("session.agent.not_installed", install.map(str::to_string))
-            }
+        let need = need(agent.program(), why)?;
+        let key = match need {
+            Need::SignIn => "session.agent.not_signed_in",
+            Need::Install => "session.agent.not_installed",
         };
         let name = language::provider_name(cx, agent.provider());
-        let says = language::text(cx, key).replace("{agent}", &name);
-        Some((says, command))
+        Some((need, language::text(cx, key).replace("{agent}", &name)))
+    }
+
+    /// Somebody signed in to Claude or Antigravity where the session runs, or
+    /// installed it: one that stopped for want of that starts again, and the
+    /// others read the models there are now.
+    pub(crate) fn agent_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let why = self.failure(cx).filter(|_| self.agent_failed());
+        if why.is_some_and(|why| self.agent_help(&why, cx).is_some()) {
+            self.restart_stopped(window, cx);
+        } else if self.backend.started && !self.asleep {
+            self.refresh_models(cx);
+        }
     }
 
     /// Take the agent the session's server lists it with: it may have been

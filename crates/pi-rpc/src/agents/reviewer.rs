@@ -247,7 +247,7 @@ fn outcome(result: &Value, reason: Option<String>) -> Result<Value, Failure> {
         why = "Claude failed".into();
     }
     if claude::needs_login(&why) {
-        why.push_str("\nRun `claude auth login` in a terminal.");
+        why = "Claude isn't signed in. The user has to sign in to it in the app.".into();
     }
     Err(Failure { why, reason })
 }

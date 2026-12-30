@@ -7,6 +7,8 @@
 
 use std::process::Stdio;
 
+use pi_rpc::agents::{Refused, offered, sign_in_changed};
+
 use super::*;
 
 /// How long one may take to say what it offers.
@@ -24,6 +26,9 @@ type Program = (PathBuf, String);
 struct Offer {
     /// The one that was asked; `None` when the machine had none.
     program: Option<Program>,
+    /// When somebody had last signed in to it, or installed it, from here or
+    /// from the app of this computer.
+    signed_in: Option<SystemTime>,
     models: Vec<Value>,
     failed: Option<Instant>,
     /// Why there are none, as the clients get it.
@@ -31,9 +36,17 @@ struct Offer {
 }
 
 impl Offer {
-    /// Whether `program`, there is now, has to be asked.
-    fn is_due(&self, program: &Option<Program>, now: Instant) -> bool {
-        self.program != *program || may_ask(self.failed.as_ref(), now)
+    /// Whether `program`, there is now, has to be asked; somebody last signed
+    /// in to it at `signed_in`.
+    fn is_due(
+        &self,
+        program: &Option<Program>,
+        signed_in: Option<SystemTime>,
+        now: Instant,
+    ) -> bool {
+        self.program != *program
+            || self.signed_in != signed_in
+            || may_ask(self.failed.as_ref(), now)
     }
 }
 
@@ -92,10 +105,16 @@ impl Server {
         if !missing.is_empty() {
             answer["data"]["unavailable"] = missing.into();
         }
-        if std::mem::replace(&mut models.looking, true) {
+        drop(models);
+        self.look_again(launch);
+    }
+
+    /// Asks, on a thread, who has to be asked, and tells the clients when
+    /// anything changed. `launch` as for [`Self::look_for_models`].
+    pub(super) fn look_again(self: &Arc<Self>, launch: Option<Launch>) {
+        if std::mem::replace(&mut self.models.lock().unwrap().looking, true) {
             return;
         }
-        drop(models);
         let server = self.clone();
         let started = std::thread::Builder::new()
             .name("models".into())
@@ -117,23 +136,33 @@ impl Server {
     fn look_for_models(&self, launch: Option<&Launch>) -> bool {
         let mut changed = false;
         for (at, agent) in Agent::ALL.into_iter().enumerate() {
+            let harness = self.paths.dir.join("harness");
+            let signed_in = sign_in_changed(&harness, agent.program());
+            let had = self.models.lock().unwrap().agents[at].signed_in;
             let program = pi_rpc::find_program(agent.program());
+            let program = program.or_else(|| {
+                // Installed since, its folder may be new on the PATH.
+                (had != signed_in).then(pi_rpc::forget_cached)?;
+                pi_rpc::find_program(agent.program())
+            });
             let program = program.map(|program| {
                 let version = version(&program);
                 (program, version)
             });
-            if !self.models.lock().unwrap().agents[at].is_due(&program, Instant::now()) {
+            let now = Instant::now();
+            if !self.models.lock().unwrap().agents[at].is_due(&program, signed_in, now) {
                 continue;
             }
             let said = program
                 .as_ref()
-                .map(|(file, _)| self.ask_agent(agent, file));
+                .map(|(file, _)| offered(agent, file, &harness));
             let said = said.unwrap_or_else(|| Ok(Vec::new()));
-            if let Err(why) = &said {
-                eprintln!("no models of {}: {why}", agent.as_str());
+            if let Err(refused) = &said {
+                eprintln!("no models of {}: {}", agent.as_str(), refused.why);
             }
             let offer = Offer {
                 program,
+                signed_in,
                 failed: said.is_err().then(Instant::now),
                 missing: said.as_ref().err().map(|why| missing(agent, why)),
                 models: said.unwrap_or_default(),
@@ -166,28 +195,6 @@ impl Server {
         changed
     }
 
-    /// The models `agent`, which is `program`, offers.
-    fn ask_agent(&self, agent: Agent, program: &Path) -> Result<Vec<Value>, String> {
-        let translator = translator().map_err(|error| format!("{error:#}"))?;
-        let mut command = pi_rpc::command(translator);
-        command
-            .args(["agent-rpc", agent.program(), "--models", "--harness"])
-            .arg(self.paths.dir.join("harness"))
-            .arg("--program")
-            .arg(program)
-            .current_dir(&self.paths.dir)
-            .envs([("PATH", pi_rpc::child_path())])
-            .stdin(Stdio::null());
-        let said = pi_rpc::output_within(&mut command, WAIT);
-        let (_, said) = said.ok_or("it took too long")?;
-        let said: Value = serde_json::from_str(&said).map_err(|_| "it did not say them")?;
-        if let Some(why) = said["error"].as_str() {
-            return Err(why.into());
-        }
-        let models = said["models"].as_array().cloned();
-        models.ok_or_else(|| "it said something else".into())
-    }
-
     /// The models of a Gentle Shell started only to say them, in no project.
     fn ask_gentle_shell(&self, launch: Option<&Launch>) -> Result<Vec<Value>, String> {
         let (process, _incoming) = self.spawn_to_ask(&self.paths.dir, launch)?;
@@ -213,13 +220,14 @@ impl Server {
     }
 }
 
-/// What the clients get of `agent`, whose models couldn't be heard: `why`, and
-/// the command that signs in when that is it.
-fn missing(agent: Agent, why: &str) -> Value {
-    use gentle_core::agent_help::{Need, need};
-    let mut missing = json!({"provider": agent.provider(), "why": why});
-    if let Some(Need::SignIn(command)) = need(agent.program(), why) {
-        missing["command"] = command.into();
+/// What the clients get of `agent`, whose models couldn't be heard: why, and
+/// whether signing in is what it lacks. Those from before know that by the
+/// `command`, which they show.
+fn missing(agent: Agent, refused: &Refused) -> Value {
+    let mut missing = json!({"provider": agent.provider(), "why": refused.why});
+    if refused.sign_in {
+        missing["signIn"] = true.into();
+        missing["command"] = json!(refused.command);
     }
     missing
 }
@@ -248,15 +256,16 @@ mod tests {
             failed: Some(now),
             ..Offer::default()
         };
-        assert!(!failed.is_due(&program("1"), now + AGAIN / 2));
-        assert!(failed.is_due(&program("1"), now + AGAIN));
-        assert!(failed.is_due(&program("2"), now));
+        assert!(!failed.is_due(&program("1"), None, now + AGAIN / 2));
+        assert!(failed.is_due(&program("1"), None, now + AGAIN));
+        assert!(failed.is_due(&program("2"), None, now));
+        assert!(failed.is_due(&program("1"), Some(SystemTime::now()), now));
         let said = Offer {
             failed: None,
             ..failed
         };
-        assert!(!said.is_due(&program("1"), now + AGAIN * 1000));
-        assert!(said.is_due(&None, now));
-        assert!(!Offer::default().is_due(&None, now));
+        assert!(!said.is_due(&program("1"), None, now + AGAIN * 1000));
+        assert!(said.is_due(&None, None, now));
+        assert!(!Offer::default().is_due(&None, None, now));
     }
 }

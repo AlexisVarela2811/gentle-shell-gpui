@@ -248,8 +248,8 @@ impl ModelInfo {
 pub(super) struct MissingModels {
     pub(super) provider: String,
     pub(super) why: String,
-    /// What signs in, when that is what it lacks.
-    pub(super) command: Option<String>,
+    /// Signing in is what it lacks.
+    pub(super) sign_in: bool,
 }
 
 impl MissingModels {
@@ -257,7 +257,8 @@ impl MissingModels {
         Some(Self {
             provider: value["provider"].as_str()?.to_string(),
             why: value["why"].as_str()?.to_string(),
-            command: value["command"].as_str().map(str::to_string),
+            // An older server only gives the command that does it.
+            sign_in: value["signIn"] == true || value["command"].is_string(),
         })
     }
 }

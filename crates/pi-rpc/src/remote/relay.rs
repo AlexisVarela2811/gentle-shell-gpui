@@ -177,8 +177,8 @@
 //!   helper (`login-helper.mjs`, [`crate::LoginHelper`]), answered
 //!   `login_opened`; `{"type":"login_input","id":"…","request":{"type":"list"}}`
 //!   gives it one request ([`crate::LoginRequest`]: `list`, `login` with
-//!   `provider` and `authType`, `logout` with `provider`, `response` with
-//!   the prompt's `id` and `value`, `cancel_prompt` with `id`, `cancel`);
+//!   `provider` and `authType`, `logout` with `provider`, `install` with
+//!   `provider`, `response` with the prompt's `id` and `value`, `cancel_prompt` with `id`, `cancel`);
 //!   `{"type":"login_close","id":"…"}` stops it. At most
 //!   [`LOGIN_HELPERS_LIMIT`] per client, one per `id`; one that hears
 //!   nothing from its client for [`LOGIN_IDLE_MS`] is stopped, and so is
@@ -337,7 +337,8 @@
 //! - `{"type":"login_opened","id":"…"}`: the sign-in helper `id` runs;
 //!   `{"type":"login_message","id":"…","message":{…}}` is one of its
 //!   messages as it wrote it ([`crate::LoginMessage`]: `ready`,
-//!   `providers`, `prompt`, `prompt_dismissed`, `event`, `done`, `error`;
+//!   `providers`, `prompt`, `prompt_dismissed`, `event`, `notice`, `done`,
+//!   `error`;
 //!   a line longer than [`LOGIN_LINE_LIMIT`] isn't relayed);
 //!   `{"type":"login_closed","id":"…"}` once it ended (closed, idle, or
 //!   it exited). Read with [`parse_login_reply`].
@@ -1352,7 +1353,7 @@ pub fn parse_login_reply(message: &Value, id: &str) -> Option<LoginReply> {
 }
 
 /// `request`, a request to a sign-in helper ([`crate::LoginRequest`]),
-/// checked: one of its six types with the fields it needs, a `provider` of
+/// checked: one of its seven types with the fields it needs, a `provider` of
 /// 1 to [`ID_LIMIT`] bytes without NUL, an answer of at most
 /// [`LOGIN_VALUE_LIMIT`] bytes. Why not, never repeating what it carries.
 fn login_request(request: &Value) -> Result<crate::LoginRequest, String> {
@@ -1385,6 +1386,13 @@ fn login_request(request: &Value) -> Result<crate::LoginRequest, String> {
         Some("logout") => LoginRequest::Logout {
             provider: provider()?,
         },
+        // Which program, never a command: ours are the only ones there are.
+        Some("install") => LoginRequest::Install {
+            provider: match provider()? {
+                known if Agent::of_provider(&known).is_some() => known,
+                _ => return Err("only Claude and Antigravity can be installed".into()),
+            },
+        },
         Some("response") => LoginRequest::Answer {
             id: prompt()?,
             value: match request["value"].as_str() {
@@ -1400,7 +1408,8 @@ fn login_request(request: &Value) -> Result<crate::LoginRequest, String> {
         Some("cancel") => LoginRequest::Cancel,
         _ => {
             return Err(
-                "request must be list, login, logout, response, cancel_prompt or cancel".into(),
+                "request must be list, login, logout, install, response, cancel_prompt or cancel"
+                    .into(),
             );
         }
     })
@@ -4311,6 +4320,9 @@ mod tests {
             LoginRequest::Logout {
                 provider: "openai".into(),
             },
+            LoginRequest::Install {
+                provider: "claude-code".into(),
+            },
             LoginRequest::Answer {
                 id: 3,
                 value: "x".repeat(LOGIN_VALUE_LIMIT),
@@ -4374,12 +4386,16 @@ mod tests {
                 "a sign-in's provider must be text of 1 to 256 bytes without NUL characters",
             ),
             (
+                json!({"type": "install", "provider": "curl x | sh"}),
+                "only Claude and Antigravity can be installed",
+            ),
+            (
                 json!({"type": "eval", "code": "x"}),
-                "request must be list, login, logout, response, cancel_prompt or cancel",
+                "request must be list, login, logout, install, response, cancel_prompt or cancel",
             ),
             (
                 json!("list"),
-                "request must be list, login, logout, response, cancel_prompt or cancel",
+                "request must be list, login, logout, install, response, cancel_prompt or cancel",
             ),
         ] {
             assert_eq!(refused(request), why);

@@ -19,8 +19,8 @@ use super::questions::{Next, Questions};
 use super::subagents::Task;
 use super::tools::{ENGRAM, STOPPED, is_memory};
 use super::{
-    ALLOW, ALLOW_SESSION, Agent, Answer, DENY, Dialog, Link, Message, Model, Options, Reply, Spec,
-    permission_title, roles, uuid,
+    ALLOW, ALLOW_SESSION, Agent, Answer, DENY, Dialog, Link, Message, Model, NotSignedIn, Options,
+    Reply, Spec, permission_title, roles, uuid,
 };
 
 pub(super) const SPEC: Spec = Spec {
@@ -463,8 +463,7 @@ impl Claude {
             return;
         }
         if needs_login(&error) {
-            error
-                .push_str("\nRun `claude auth login` in a terminal, then send your message again.");
+            error = not_signed_in().to_string();
         }
         pi.fail(error);
     }
@@ -931,6 +930,15 @@ pub(super) fn effort(level: &str) -> Option<&str> {
 /// screen, or don't say what to do.
 pub(super) fn needs_login(error: &str) -> bool {
     error.contains("/login") || error.contains("OAuth session expired")
+}
+
+/// Its arguments to sign in.
+pub(super) const LOGIN: [&str; 2] = ["auth", "login"];
+
+pub(super) fn not_signed_in() -> NotSignedIn {
+    let command = format!("claude {}", LOGIN.join(" "));
+    let name = SPEC.name;
+    NotSignedIn { name, command }
 }
 
 /// Whether somebody is, as `program` says it. It lists models either way.

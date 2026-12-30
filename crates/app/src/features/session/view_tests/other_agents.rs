@@ -4,16 +4,14 @@
 
 use std::time::Duration;
 
-use gentle_core::agent_help::install_command;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext, px};
 use pi_rpc::desktop_rpc::{ConfigStore, SCHEMA, WIDGET_KEY};
-use pi_rpc::remote::plain;
 use pi_rpc::remote::relay::{self, Agent, SessionInfo};
 use serde_json::json;
 
 use super::super::state::BackendStatus;
 use super::super::{SessionEvent, SessionView};
-use super::sleep::{KEY, Played, SESSION, listed, pair, tab as remote_tab};
+use super::sleep::{KEY, Played, SESSION, listed, tab as remote_tab};
 use super::{click, composer_text, drawn, press_enter, tab, type_text};
 use crate::features::remote;
 
@@ -260,17 +258,17 @@ fn another_agent_has_no_auto_compaction_switch(cx: &mut TestAppContext) {
     assert!(!switch(Some(Agent::Antigravity), cx));
 }
 
-/// S7, S12: not installed or not signed in, the tab says so, with the command
-/// for the system it runs on, which a terminal there gets typed.
+/// S21: not installed or not signed in, the tab says so with a button for it,
+/// and nothing to run.
 #[gpui::test]
-fn a_missing_agent_says_what_to_run(cx: &mut TestAppContext) {
+fn a_missing_agent_has_a_button_for_it(cx: &mut TestAppContext) {
     let (view, cx) = run_by(Some(Agent::Claude), cx);
-    let typed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    let heard = typed.clone();
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let heard = asked.clone();
     let _listening = cx.update(|_, cx| {
         cx.subscribe(&view, move |_, event: &SessionEvent, _| {
-            if let SessionEvent::TypeInTerminal(command) = event {
-                heard.borrow_mut().push(command.clone());
+            if let SessionEvent::SignIn(agent) = event {
+                heard.borrow_mut().push(*agent);
             }
         })
     });
@@ -282,32 +280,69 @@ fn a_missing_agent_says_what_to_run(cx: &mut TestAppContext) {
         drawn(cx, "agent-help")
     };
     assert!(!fails("no space left on the disk", cx));
-    assert!(fails("claude was not found on your PATH: install it", cx));
-    super::click(cx, "agent-help-terminal");
-    let install = install_command("claude", std::env::consts::OS);
-    assert_eq!(*typed.borrow(), [install.unwrap()]);
+    let missing = "claude was not found on your PATH: install it";
+    // What a server from before says too.
+    let old = "Claude isn't signed in. Run this in a terminal and try again: claude auth login";
+    let signed_out = "Claude isn't signed in. Sign in, then send your message again.";
+    for (why, does) in [
+        (
+            missing,
+            "Install it, sign in, then send your message again.",
+        ),
+        (old, "Sign in, then send your message again."),
+        (signed_out, "Sign in, then send your message again."),
+    ] {
+        assert!(fails(why, cx), "{why}");
+        let says = view.read_with(cx, |view, cx| view.agent_help(why, cx).unwrap().1);
+        assert!(says.ends_with(does) && !says.contains("terminal"), "{says}");
+        super::click(cx, "agent-help-do");
+        assert_eq!(asked.borrow_mut().pop(), Some(Agent::Claude), "{why}");
+    }
     // The same words in a Gentle Shell tab are only an error.
     view.update(cx, |view, _| view.run_by(None));
-    assert!(!fails("claude was not found on your PATH: install it", cx));
+    assert!(!fails(missing, cx));
 }
 
-/// S12: on another machine the command is that machine's, whatever system
-/// this computer has.
+/// S21: signed in, a tab that stopped for want of it starts again by itself,
+/// one that failed for another reason doesn't, and one that runs reads the
+/// models there are now, though none of Gentle Shell's files changed.
 #[gpui::test]
-fn the_command_is_for_the_machine_the_session_runs_on(cx: &mut TestAppContext) {
-    let (view, _played, cx) = remote_tab(vec![listed_by(Some(Agent::Claude))], cx);
-    // Each connection reads on its own thread.
-    cx.executor().allow_parking();
-    let machine = view.read_with(cx, |view, _| view.remote_session().unwrap().machine.clone());
-    for os in ["windows", "linux", "macos"] {
-        let (ours, _theirs) = pair();
-        let mut hello = plain::hello();
-        hello["os"] = os.into();
-        cx.update(|_, cx| remote::reconnect(&machine, Some(ours), &hello, cx));
-        let missing = "claude was not found on your PATH: install it";
-        let command = view.read_with(cx, |view, cx| view.agent_help(missing, cx).unwrap().1);
-        let expected = install_command("claude", os);
-        assert_eq!(command.as_deref(), expected, "{os}");
+fn a_sign_in_reaches_the_tabs_of_its_machine(cx: &mut TestAppContext) {
+    let starts = std::rc::Rc::new(std::cell::Cell::new(0));
+    let (view, cx) = run_by(Some(Agent::Claude), cx);
+    cx.update(|_, cx| cx.set_global(crate::features::session::InertTestBackend(starts.clone())));
+    let signed_out = "Claude isn't signed in. Sign in, then send your message again.";
+    for (why, again) in [("no space left on the disk", 0), (signed_out, 1)] {
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.backend.status = BackendStatus::Failed(why.into());
+                view.agent_changed(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(starts.get(), again, "{why}");
+    }
+}
+
+/// S21: the running tab of another agent asks for its models again.
+#[gpui::test]
+fn a_running_tab_reads_its_models_after_a_sign_in(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = remote_tab(vec![listed_by(Some(Agent::Claude))], cx);
+    for credentials in [false, true] {
+        played.settle(&view, cx);
+        played.sent.clear();
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| match credentials {
+                true => view.reload_models(window, cx),
+                false => view.agent_changed(window, cx),
+            });
+        });
+        played.settle(&view, cx);
+        let asked = played.sent_of("request");
+        let models = asked
+            .iter()
+            .filter(|sent| sent["command"]["type"] == "get_available_models");
+        assert_eq!(models.count(), 1, "{asked:?}");
     }
 }
 
@@ -548,14 +583,23 @@ fn the_question_of_trust_is_answered_in_its_own_words(cx: &mut TestAppContext) {
 }
 
 /// S20: a provider whose program is there and whose models aren't says why in
-/// the picker, with the command to copy; and opening it asks again, only then.
+/// the picker, with a button that signs in; and opening it asks again, only
+/// then.
 #[gpui::test]
 fn the_picker_says_why_a_providers_models_are_missing(cx: &mut TestAppContext) {
     let (view, mut played, cx) = remote_tab(vec![listed_by(None)], cx);
-    let folder = "/home/somebody/.local/share/gentle-shell-server/harness/versions".repeat(3);
-    let command = format!(r#"agy acp --login --gemini-dir "{folder}" --app-data-dir "../a""#);
+    // One from before S21 gives only the command.
     let agy = json!({"provider": "antigravity", "why": "Antigravity isn't signed in.",
-        "command": command});
+        "command": "agy acp --login"});
+    let signed_in = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let heard = signed_in.clone();
+    let _listening = cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, event: &SessionEvent, _| {
+            if let SessionEvent::SignIn(agent) = event {
+                heard.borrow_mut().push(*agent);
+            }
+        })
+    });
     let claude = json!({"provider": "claude-code", "why": "Claude ended: too old a system"});
     // An older server says nothing of it.
     for missing in [json!(null), json!([claude, agy])] {
@@ -575,8 +619,8 @@ fn the_picker_says_why_a_providers_models_are_missing(cx: &mut TestAppContext) {
         assert_eq!(drawn(cx, "model-missing-antigravity"), is_said);
         assert_eq!(drawn(cx, "model-missing-claude-code"), is_said);
         assert!(
-            !drawn(cx, "model-missing-copy-claude-code"),
-            "nothing to run"
+            !drawn(cx, "model-sign-in-claude-code"),
+            "nothing to sign in to"
         );
         let asked = played.sent_of("request");
         let again = asked
@@ -584,16 +628,13 @@ fn the_picker_says_why_a_providers_models_are_missing(cx: &mut TestAppContext) {
             .filter(|sent| sent["command"]["type"] == "get_available_models");
         assert_eq!(again.count(), usize::from(is_said), "{asked:?}");
         if is_said {
-            click(cx, "model-missing-copy-antigravity");
-            let copied = cx.update(|_, cx| cx.read_from_clipboard()?.text());
-            assert_eq!(copied.as_ref(), Some(&command));
             // At any size, in a narrow window too, the button is in its place.
             for (rem, width) in [(12.8, 900.), (16., 480.), (24., 700.)] {
                 cx.simulate_resize(gpui_kit::size(px(width), px(800.)));
                 cx.update(|window, _| window.set_rem_size(px(rem)));
                 cx.run_until_parked();
                 let whole = cx.debug_bounds("model-missing-antigravity").unwrap();
-                let copy = cx.debug_bounds("model-missing-copy-antigravity").unwrap();
+                let copy = cx.debug_bounds("model-sign-in-antigravity").unwrap();
                 assert!(copy.left() > whole.left() && copy.right() <= whole.right());
                 assert!(copy.right() <= px(width), "{rem}: {copy:?}");
             }
@@ -605,7 +646,7 @@ fn the_picker_says_why_a_providers_models_are_missing(cx: &mut TestAppContext) {
                     .map(|it| view.missing_says(it, cx));
                 let expected = [
                     "Its models couldn't be listed: Claude ended: too old a system",
-                    "Not signed in. Run this in a terminal on studio, then open this list again:",
+                    "Not signed in on studio.",
                 ];
                 assert_eq!(says.collect::<Vec<_>>(), expected);
             });
