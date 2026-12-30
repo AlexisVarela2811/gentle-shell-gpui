@@ -28,6 +28,12 @@ fn of_gentle<'a>(call: &'a Value, server: Option<&str>) -> Option<&'a str> {
     of_server(call, server?).filter(|tool| gentle(tool).is_some())
 }
 
+/// Whether `call` is of a tool of some MCP server.
+pub(super) fn is_of_a_server(call: &Value) -> bool {
+    let tool = call["name"].as_str().unwrap_or_default();
+    tool == "call_mcp_tool" || tool.starts_with("mcp_")
+}
+
 /// Whether it is a tool of the user's memory that needs no permission. Only
 /// by the whole name of its server: one like it is someone else's.
 pub(super) fn is_memory(call: &Value) -> bool {

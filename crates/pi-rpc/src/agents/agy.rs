@@ -717,16 +717,18 @@ impl Agy {
                 {
                     return respond(link, &id, choose(yes));
                 }
-                // Elsewhere the same command is another one.
+                // Elsewhere the same command is another one, and a server's tool
+                // can have the name of one of agy's.
                 let cwd = &call["rawInput"]["Cwd"];
-                let is_here = cwd.is_null() || *cwd == json!(self.cwd);
-                if is_here
+                let is_ours =
+                    (cwd.is_null() || *cwd == json!(self.cwd)) && !tools::is_of_a_server(call);
+                if is_ours
                     && pi.grants.cover(name, &args, None)
                     && let Some(yes) = of_kind("allow_once")
                 {
                     return respond(link, &id, choose(yes));
                 }
-                let grant = grants::of_call(name, &args, None).filter(|_| is_here);
+                let grant = grants::of_call(name, &args, None).filter(|_| is_ours);
                 let title = permission_title(name, &args, call["rawInput"]["toolSummary"].as_str());
                 let offered = params["options"].as_array().into_iter().flatten();
                 let options: Vec<_> = offered

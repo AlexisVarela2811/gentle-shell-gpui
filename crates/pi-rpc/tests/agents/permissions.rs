@@ -375,3 +375,19 @@ fn a_mode_asked_right_before_another_conversation_is_answered() {
     });
     assert_eq!(answers, [1, 1], "Claude's and Antigravity's");
 }
+
+/// What was allowed is a command, not a tool that some server calls `bash`.
+#[test]
+fn a_servers_tool_takes_no_grant_of_ours() {
+    let grants = json!([{"command": "ls"}]);
+    let input = json!({"command": "ls"});
+    let by_name = json!({"ServerName": "other", "ToolName": "bash", "Arguments": input});
+    for (tool, input) in [
+        ("mcp_other_bash", &input),
+        ("mcp_gentle-ai-engram_engram_bash", &input),
+        ("call_mcp_tool", &by_name),
+    ] {
+        let asked = turn(&agy_wants(tool, input.clone()), &grants, None);
+        assert!(asked.is_some(), "{tool}");
+    }
+}
