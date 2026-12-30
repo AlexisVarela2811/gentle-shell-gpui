@@ -84,6 +84,10 @@ wgpu = { version = "31.0.1", default-features = false, features = ["vulkan", "gl
 wry = { version = "0.57", default-features = false, features = ["os-webview", "x11"] }
 gtk = "0.18"
 raw-window-handle = "0.6"
+# Types in GPUI's `Platform`, which `platform/page_clipboard.rs` implements.
+# The versions GPUI already locks.
+futures-channel = "0.3"
+smallvec = "1"
 # Pictures of a page an agent drives (`gentle-browser screenshot`): WebKitGTK's
 # snapshot. The version wry already locks.
 webkit2gtk = "2.0"
