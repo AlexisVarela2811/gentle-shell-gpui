@@ -96,6 +96,8 @@ fn claude_reviews_locked_down_and_says_what_it_does_meanwhile() {
     };
     assert_eq!(var("CLAUDE_CODE_ENTRYPOINT"), Some("gentle-shell"));
     assert_eq!(var("CLAUDE_AGENT_SDK_VERSION"), None);
+    // A change that names a file with `@` does not get it read.
+    assert_eq!(var("CLAUDE_CODE_DISABLE_ATTACHMENTS"), Some("1"));
     assert_eq!(claude.received(), [json!({"review": "this"})]);
     nothing_is_left(&folder);
 

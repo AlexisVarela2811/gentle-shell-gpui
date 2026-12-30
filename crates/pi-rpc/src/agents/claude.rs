@@ -914,6 +914,8 @@ pub(super) fn reviewer(
         command.args(["--effort", level]);
     }
     started_by_us(&mut command);
+    // `@path` in the change under review stays text: no file is read.
+    command.env("CLAUDE_CODE_DISABLE_ATTACHMENTS", "1");
     command
 }
 
