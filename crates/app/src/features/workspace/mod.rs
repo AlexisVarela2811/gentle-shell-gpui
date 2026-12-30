@@ -649,6 +649,8 @@ pub struct Workspace {
     home: Option<std::time::Instant>,
     /// Whether the Command center welcomed when the window was last drawn.
     welcomed: welcomes::Welcomes,
+    /// The last read of the default model it says: a new one drops it.
+    default_model_read: Option<Task<()>>,
     /// The look at the machine that begins with the app hasn't ended: the
     /// setup screen may open.
     checking_setup: bool,
@@ -971,6 +973,7 @@ impl Workspace {
             last_stamp: 0,
             home: None,
             welcomed: Default::default(),
+            default_model_read: None,
             checking_setup: !crate::features::setup::first_run(),
             rails_motion: Default::default(),
             command_center: None,

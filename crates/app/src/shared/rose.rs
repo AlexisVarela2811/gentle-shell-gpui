@@ -172,7 +172,9 @@ impl Rose {
 impl Render for Rose {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::shared::diagnostics::render("Rose");
-        let Some(bloom) = bloom(cx) else {
+        // One that closes when motion is turned off goes at once.
+        let bloom = bloom(cx).filter(|bloom| bloom.closing.is_none() || !still(cx));
+        let Some(bloom) = bloom else {
             *self = Self {
                 dots: Rc::new([]),
                 of: Default::default(),
@@ -385,6 +387,33 @@ mod tests {
         assert_eq!(home.cx.update(|_, cx| opened_for(cx)), None);
         home.later(100);
         assert_eq!(home.later(100), 0);
+    }
+
+    #[gpui_kit::test]
+    fn one_that_closes_goes_at_once_when_motion_is_turned_off(cx: &mut TestAppContext) {
+        let calm: [fn(&mut App); 2] = [
+            |cx| cx.set_reduce_motion(true),
+            |cx| {
+                cx.set_reduce_motion(false);
+                backdrop::set_motion(Motion::Still, cx);
+            },
+        ];
+        let mut home = Home::new(cx);
+        for calm in calm {
+            home.cx.update(|_, cx| {
+                cx.set_reduce_motion(false);
+                greet(cx);
+            });
+            home.later(3200);
+            home.cx.update(|_, cx| close(cx));
+            home.later(100);
+            assert!(!home.quads().is_empty(), "closing");
+            home.cx.update(|_, cx| calm(cx));
+            home.later(100);
+            assert_eq!(home.quads().len(), 0);
+            assert_eq!(home.later(100), 0, "no frames");
+            home.later(1000);
+        }
     }
 
     /// One that greeted before comes back open and at rest, also while it

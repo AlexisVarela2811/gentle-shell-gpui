@@ -93,7 +93,7 @@ impl Workspace {
 
     /// Tell the welcome the default model of a new session, read off the UI
     /// thread from where its agent will run.
-    pub(super) fn read_default_model(&self, cx: &mut Context<Self>) {
+    pub(super) fn read_default_model(&mut self, cx: &mut Context<Self>) {
         let Some((view, _)) = self.command_center.as_ref() else {
             return;
         };
@@ -103,24 +103,25 @@ impl Workspace {
             let settings = serde_json::from_str(&settings()?).ok()?;
             gentle_core::agent_settings::default_model(&settings)
         });
-        cx.spawn(async move |_, cx| {
+        self.default_model_read = Some(cx.spawn(async move |_, cx| {
             let model = read.await.map(|found| found.model);
             let _ = view.update(cx, |view, cx| view.set_model(model, cx));
-        })
-        .detach();
+        }));
     }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
+    use gentle_core::remote_machines::SshAddress;
     use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+    use pi_rpc::remote::plain;
     use pi_rpc::remote::relay::Activity;
 
-    use super::super::all_sessions::tests::{listed, serve};
+    use super::super::all_sessions::tests::{listed, pair, serve};
     use super::super::command_center::tests::{act, change_saved, launched, restored};
     use super::super::{PaneKind, Workspace};
     use super::Welcomes;
-    use crate::features::remote::{self, MachineState, TerminalInfo};
+    use crate::features::remote::{self, MachineState, SavedMachine, TerminalInfo};
 
     /// The Command center with no tab, and the machines not read yet.
     fn nothing_open(cx: &mut TestAppContext) -> (Entity<Workspace>, VisualTestContext) {
@@ -218,6 +219,30 @@ mod tests {
             cx.update(|_, cx| remote::set_terminal_list(&served.1.fingerprint, left, cx));
             assert_eq!(says(&workspace, &mut cx), expected);
         }
+    }
+
+    /// The shells of a machine that offers terminals are listed apart from its
+    /// sessions: until then none listed doesn't mean none. A listing that
+    /// fails has nothing more to wait for.
+    #[gpui_kit::test]
+    fn it_waits_for_the_terminals_of_every_machine(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _) = launched(cx);
+        // The connections read on their own threads.
+        cx.executor().allow_parking();
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("ssh://me@box").unwrap());
+        let there = saved.fingerprint.clone();
+        let (ours, _theirs) = pair();
+        act(&workspace, &mut cx, |ws, _, cx| {
+            remote::load(None, None, false, cx);
+            remote::set_this_machine(MachineState::Unreachable("no server".into()), cx);
+            let mut hello = plain::hello();
+            hello["terminalSessions"] = true.into();
+            remote::serve_machine(saved, ours, &hello, Vec::new(), cx);
+            ws.spaces.iter_mut().for_each(|space| space.tabs.clear());
+        });
+        assert_eq!(says(&workspace, &mut cx), Welcomes::Unknown);
+        cx.update(|_, cx| remote::fail_terminal_list(&there, cx));
+        assert_eq!(says(&workspace, &mut cx), Welcomes::Yes);
     }
 
     /// D1: once it welcomes, a machine that connects doesn't make it blink;

@@ -235,6 +235,22 @@ fn it_says_with_what_model_and_opens_profiles(cx: &mut TestAppContext) {
     assert_eq!(home.heard_of(WITH), [("with claude-two".into(), false)]);
 }
 
+/// Two reads can end in any order: what it says is what the last one read.
+#[gpui::test(iterations = 20)]
+fn the_last_read_of_the_model_is_the_one_it_says(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.closes_all();
+    act(&home.workspace, &mut home.cx, |ws, _, cx| {
+        for model in ["claude-one", "claude-two"] {
+            let settings = json!({"defaultProvider": "anthropic", "defaultModel": model});
+            cx.set_global(TestSettings(settings.to_string()));
+            ws.read_default_model(cx);
+        }
+    });
+    home.redraw();
+    assert_eq!(home.heard_of(WITH), [("with claude-two".into(), false)]);
+}
+
 /// D3: with no folder, "in…" asks for one. It is where the session will go,
 /// and nothing starts there.
 #[gpui::test]
