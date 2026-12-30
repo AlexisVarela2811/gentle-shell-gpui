@@ -7116,6 +7116,12 @@ mod tests {
         work_fixture(&server);
         let (client, _, task) = join(&server, Via::Local);
         let (now, before) = (Gate::default(), Gate::default());
+        // The hello goes out just before its client is listed.
+        let deadline = Instant::now() + HELLO_DEADLINE;
+        while server.state.lock().unwrap().clients.is_empty() {
+            assert!(Instant::now() < deadline, "the client was never listed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let number = {
             let mut state = server.state.lock().unwrap();
             let client = &mut state.clients[0];
