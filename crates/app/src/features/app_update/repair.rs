@@ -19,7 +19,7 @@ use super::cache::{
     conpty_downloaded, ensure_store_writable, remember_conpty_download, store_path,
 };
 use super::install::{
-    CONPTY, archive_and_sums, ensure_writable, install_target, replace_conpty, replace_server,
+    add_conpty, archive_and_sums, ensure_writable, has_conpty, install_target, replace_server,
     server_beside,
 };
 use super::network::{download, fetch_tagged_release, fetch_text};
@@ -96,8 +96,7 @@ fn bring_conpty(
     words: &Words,
     fetch: impl FnOnce(&str, &Path) -> Result<(String, String), Problem>,
 ) -> Result<(), Problem> {
-    let there = CONPTY.iter().all(|name| exe.with_file_name(name).is_file());
-    if os != "windows" || there || !attempts(exe, version, os, words) {
+    if os != "windows" || has_conpty(exe) || !attempts(exe, version, os, words) {
         return Ok(());
     }
     let store = store.ok_or_else(|| Problem::new(words.no_data_dir.clone()))?;
@@ -113,7 +112,7 @@ fn bring_conpty(
         Ok(downloaded)
     };
     from_own_release(exe, version, os, arch, work, words, fetch, |payload| {
-        replace_conpty(exe, payload).map_err(fail(words.replace_failed.clone()))
+        add_conpty(exe, payload).map_err(fail(words.replace_failed.clone()))
     })
 }
 
@@ -224,7 +223,7 @@ mod tests {
     use gentle_core::remote_machines::server_missing;
 
     use super::super::BINARY;
-    use super::super::install::server_beside;
+    use super::super::install::{CONPTY, server_beside};
     use super::super::release::hex;
     use super::super::test_support::temp_dir;
     use super::*;

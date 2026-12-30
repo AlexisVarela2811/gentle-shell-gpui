@@ -6,6 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Mutex, PoisonError};
 
 use super::archive::{extract, find_payload};
 use super::network::{download, fetch_text};
@@ -216,12 +217,41 @@ pub(super) const CONPTY: [&str; 3] = ["OpenConsole.exe", "conpty.dll", "ConPTY-L
 /// file moves to `*.old`); one the update doesn't change is left alone. An
 /// archive without it leaves it as it is.
 pub(super) fn replace_conpty(exe: &Path, payload: &Path) -> io::Result<()> {
+    let _placing = CONPTY_PLACING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    place_conpty(exe, payload)
+}
+
+/// [`replace_conpty`] for an app that lacks it: one an update brought
+/// meanwhile stays.
+pub(super) fn add_conpty(exe: &Path, payload: &Path) -> io::Result<()> {
+    let _placing = CONPTY_PLACING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if has_conpty(exe) {
+        return Ok(());
+    }
+    place_conpty(exe, payload)
+}
+
+pub(super) fn has_conpty(exe: &Path) -> bool {
+    CONPTY.iter().all(|name| exe.with_file_name(name).is_file())
+}
+
+/// An update and the startup repair may place it at the same time, through
+/// the same staged names.
+static CONPTY_PLACING: Mutex<()> = Mutex::new(());
+
+fn place_conpty(exe: &Path, payload: &Path) -> io::Result<()> {
     let files = CONPTY.map(|name| (payload.with_file_name(name), exe.with_file_name(name)));
     if !files.iter().all(|(new, _)| new.is_file()) {
         return Ok(());
     }
     let mut placed = Vec::new();
     for (new, installed) in &files {
+        // Not from the read: one that can't be read still moves to `*.old`.
+        let was_there = installed.exists();
         let before = fs::read(installed).ok();
         if before.is_some() && before == fs::read(new).ok() {
             continue;
@@ -235,7 +265,7 @@ pub(super) fn replace_conpty(exe: &Path, payload: &Path) -> io::Result<()> {
             }
             return Err(error);
         }
-        placed.push((installed, before.is_some()));
+        placed.push((installed, was_there));
     }
     Ok(())
 }
@@ -524,6 +554,48 @@ mod tests {
             read_conpty(&exe),
             CONPTY.map(|name| Some(format!("old {name}")))
         );
+        fs::remove_dir_all(&installed).unwrap();
+        fs::remove_dir_all(&payload).unwrap();
+    }
+
+    #[test]
+    fn a_repair_keeps_the_pseudoconsole_an_update_brought_meanwhile() {
+        let installed = temp_dir("conpty-meanwhile");
+        let payload = temp_dir("conpty-meanwhile-payload");
+        let (exe, new) = (installed.join(BINARY), payload.join(BINARY));
+        write_conpty(&new, "repair's");
+        write_conpty(&exe, "update's");
+        add_conpty(&exe, &new).unwrap();
+        assert_eq!(
+            read_conpty(&exe),
+            CONPTY.map(|name| Some(format!("update's {name}")))
+        );
+        // One of them missing: the repair brings the set.
+        fs::remove_file(installed.join("OpenConsole.exe")).unwrap();
+        add_conpty(&exe, &new).unwrap();
+        assert_eq!(
+            read_conpty(&exe),
+            CONPTY.map(|name| Some(format!("repair's {name}")))
+        );
+        fs::remove_dir_all(&installed).unwrap();
+        fs::remove_dir_all(&payload).unwrap();
+    }
+
+    /// As below, with a host that can't be read (here a folder has its name).
+    #[cfg(windows)]
+    #[test]
+    fn a_host_that_cannot_be_read_is_put_back_too() {
+        let installed = temp_dir("conpty-unread");
+        let payload = temp_dir("conpty-unread-payload");
+        let (exe, new) = (installed.join(BINARY), payload.join(BINARY));
+        write_conpty(&exe, "old");
+        write_conpty(&new, "new");
+        let host = installed.join("OpenConsole.exe");
+        fs::remove_file(&host).unwrap();
+        fs::create_dir(&host).unwrap();
+        fs::create_dir_all(installed.join("conpty.dll.old").join("busy")).unwrap();
+        assert!(replace_conpty(&exe, &new).is_err());
+        assert!(host.is_dir(), "the one that was there is back");
         fs::remove_dir_all(&installed).unwrap();
         fs::remove_dir_all(&payload).unwrap();
     }
