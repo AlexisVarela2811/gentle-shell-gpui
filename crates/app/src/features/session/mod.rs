@@ -1587,9 +1587,18 @@ impl SessionView {
     }
 
     /// Any key but Esc, ahead of the key bindings: a pending first Esc
-    /// starts over (its hint goes) and the next Esc is a new press.
+    /// starts over (its hint goes) and the next Esc is a new press. An Esc
+    /// that closes a menu or picker here never reaches [`Self::abort`]: once
+    /// it has run, it counts as held too, until it comes up.
     fn escape_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
         if keystroke.key == "escape" && !keystroke.modifiers.modified() {
+            let closed = self.live.escape_closed;
+            let this = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = this.update(cx, |this, _| {
+                    this.live.escape_down |= this.live.escape_closed != closed;
+                });
+            });
             return;
         }
         self.live.escape_down = false;

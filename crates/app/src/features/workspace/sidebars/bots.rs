@@ -2536,6 +2536,33 @@ mod tests {
         assert!(at_work(&workspace, &mut cx));
     }
 
+    /// The Esc that closes a menu of the composer (`@`'s), held down, leaves
+    /// the sheet and its draft open; a press of its own closes it.
+    #[gpui_kit::test]
+    fn a_held_esc_from_a_composer_menu_keeps_the_bot_sheet(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _relay) = bot_and_running_agent(cx);
+        open_then_compose(&mut cx, "new-bot-sheet");
+        // Its folder is gone, so the composer takes no typing: a draft does.
+        cx.update(|window, cx| {
+            let session = workspace.read(cx).active_session().unwrap();
+            let composer = session.read(cx).composer();
+            composer.update(cx, |state, cx| {
+                state.set_value("@a", window, cx);
+                let end = gpui_kit::component::input::Position::new(0, 2);
+                state.set_cursor_position(end, window, cx);
+            });
+        });
+        for press in ["the menu's Esc", "its repeat", "another repeat"] {
+            cx.simulate_keystrokes("escape");
+            redraw_until(&mut cx, |_| true);
+            assert!(drawn(&mut cx, "new-bot-sheet"), "{press}");
+        }
+        release_escape(&mut cx);
+        cx.simulate_keystrokes("escape");
+        redraw_until(&mut cx, |cx| !drawn(cx, "new-bot-sheet"));
+        assert!(at_work(&workspace, &mut cx));
+    }
+
     /// A sheet nobody sees (the tabs went horizontal) doesn't take the
     /// agent's Esc.
     #[gpui_kit::test]
