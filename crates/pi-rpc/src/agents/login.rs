@@ -78,13 +78,33 @@ fn sign_in_or_install(mut options: Options) -> Result<()> {
         // The app opens the page, on the person's computer. Windows' programs
         // don't look at this.
         #[cfg(unix)]
-        command.env("BROWSER", "true");
+        command
+            .env("BROWSER", "true")
+            .env("PATH", opens_nothing(&root)?);
         command
     };
     Running::start(command, &root, spec, options.install)?.follow()?;
     // For a server that asked before: see `changed`.
     let _ = turn.set_modified(SystemTime::now());
     Ok(())
+}
+
+/// The PATH with an `xdg-open` that does nothing ahead of the desktop's, which
+/// may not look at BROWSER (Omarchy's opened the page a second time).
+#[cfg(unix)]
+fn opens_nothing(root: &Path) -> Result<std::ffi::OsString> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = root.join("opens-nothing");
+    let opener = dir.join("xdg-open");
+    let wrote = std::fs::create_dir_all(&dir).and_then(|()| {
+        let mut file = File::options();
+        let file = file.create(true).truncate(true).write(true).mode(0o755);
+        file.open(&opener)?.write_all(b"#!/bin/sh\n")
+    });
+    wrote.with_context(|| format!("Couldn't write {}", opener.display()))?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let folders = std::iter::once(dir).chain(std::env::split_paths(&path));
+    Ok(std::env::join_paths(folders)?)
 }
 
 /// When somebody last signed in to `program`, or installed it, from here:

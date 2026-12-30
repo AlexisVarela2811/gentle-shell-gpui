@@ -193,6 +193,26 @@ fn claude_signs_in_with_the_code_of_its_page() {
     assert_eq!(opens_nothing, cfg!(unix));
 }
 
+/// A desktop's `xdg-open` that doesn't look at BROWSER opened the page again.
+#[cfg(unix)]
+#[test]
+fn the_program_finds_an_xdg_open_that_opens_nothing() {
+    let folder = Folder::of("claude");
+    folder.signs_in(&[json!({"exit": 0})]);
+    let login = SignIn::start(&folder, "claude", "--login");
+    assert_eq!(login.end(), (vec![done("claude-code")], Some(0), "".into()));
+    let env = folder.read("env");
+    let path = env.lines().find_map(|it| it.strip_prefix("PATH=")).unwrap();
+    let (first, rest) = path.split_once(':').unwrap();
+    assert!(std::env::var("PATH").unwrap().ends_with(rest));
+    let opener = std::path::Path::new(first).join("xdg-open");
+    let ran = std::process::Command::new(opener)
+        .arg(PAGE)
+        .output()
+        .unwrap();
+    assert!(ran.status.success() && ran.stdout.is_empty() && ran.stderr.is_empty());
+}
+
 /// Its own answer from the browser is enough, and a page it didn't end the
 /// line of is one.
 #[test]
