@@ -190,11 +190,11 @@ Otherwise, `agent` (the Pi directory: `auth.json`, `models.json`, `settings.json
 `config` (Gentle AI config: `profiles.json`, `permission-mode.json`, …), in `config_home`:
 
 1. `GENTLE_PI_CONFIG_HOME`, if not empty.
-2. If there is no `GENTLE_SHELL_BIN` and the self-contained install exists: `<prefix>/config/gentle-ai`.
+2. If there is no `GENTLE_SHELL_BIN` and the self-contained install exists: `<prefix>/config/gentle-ai`. But when the `packages` of `<agent>/settings.json` name `npm:gentle-pi` (with or without a version) before any folder that holds gentle-pi, its launcher loads that copy, in every home mode: `~/.pi/gentle-ai`.
 3. If the home is isolated and is exactly `~/.gentle-shell/agent`: `~/.gentle-shell/gentle-ai`.
 4. Otherwise: `~/.pi/gentle-ai`.
 
-`adopt_standalone_config()` is called once in `main.rs` before the window opens. The 4.7 install no longer reads `~/.gentle-shell/gentle-ai`; this function copies the missing files into the new folder (recursively, skipping `.lock` and `.tmp`, never overwriting) and leaves the `.adopted-standalone-config` marker so it does not run again. The old folder is left untouched.
+`adopt_standalone_config()` is called once in `main.rs` before the window opens. The 4.7 install no longer reads `~/.gentle-shell/gentle-ai`; this function copies the missing files into the new folder (recursively, skipping `.lock` and `.tmp`, never overwriting) and leaves the `.adopted-standalone-config` marker so it does not run again. It copies nothing into `~/.pi/gentle-ai`. The old folder is left untouched.
 
 Any feature that reads Gentle Shell configuration starts from `pi_rpc::resolve_homes()`; paths are never rebuilt by hand.
 
