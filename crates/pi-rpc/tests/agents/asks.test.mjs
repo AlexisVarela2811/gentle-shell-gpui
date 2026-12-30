@@ -4,7 +4,7 @@
 // The second part needs an installed gentle-pi: GENTLE_PI_DIR, else npm's.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
@@ -17,9 +17,25 @@ const { default: asks } = await import(SOURCE);
 const SHELL = [process.env.GENTLE_PI_DIR, join(homedir(), '.npm-global/lib/node_modules/gentle-pi'), join(homedir(), '.local/lib/node_modules/gentle-pi')]
   .filter(Boolean).map((dir) => join(dir, 'bin', 'gentle-shell.mjs')).find(existsSync);
 
+const endings = new WeakMap();
+/** Does `end` once the test is over, whatever failed before: of hooks of its
+ * own Node skips the rest after one that fails, and what they'd close keeps
+ * this process open. */
+function atEnd(t, end) {
+  if (!endings.has(t)) {
+    endings.set(t, []);
+    t.after(async () => {
+      const failed = [];
+      for (const each of endings.get(t)) try { await each(); } catch (error) { failed.push(error.stack); }
+      if (failed.length) throw new Error(failed.join('\n'));
+    });
+  }
+  endings.get(t).push(end);
+}
+
 function folder(t) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'asks-')));
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10 }));
+  atEnd(t, () => rmSync(dir, { recursive: true, force: true, maxRetries: 10 }));
   mkdirSync(join(dir, 'work', '.git'), { recursive: true });
   return dir;
 }
@@ -123,16 +139,30 @@ async function model(t) {
     response.end('data: [DONE]\n\n');
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => server.closeAllConnections() ?? server.close());
+  atEnd(t, () => server.closeAllConnections() ?? server.close());
   return `http://127.0.0.1:${server.address().port}/v1`;
+}
+
+/** Ends a Gentle Shell by its input: on Windows a kill leaves the Pi that it
+ * started. One that goes on is ended with all it started, and fails its test. */
+async function over(child, exited, said) {
+  child.stdin.end();
+  let late;
+  const ended = await Promise.race([exited.then(() => true), new Promise((resolve) => { late = setTimeout(resolve, 30_000); })]);
+  clearTimeout(late);
+  if (ended) return;
+  if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F']);
+  else process.kill(-child.pid, 'SIGKILL');
+  await exited;
+  assert.fail(`Gentle Shell went on 30 s after its input ended\n${said()}`);
 }
 
 /** A Gentle Shell started as `run_agent` does, with nothing of the user's. */
 async function shell(t, mode, { extension = ASKS, tools = 'read,grep,edit,write,bash,codemode', without = ['--exclude-tools', 'mcp__*'], before = () => {} } = {}) {
   let child, exited;
-  // Before the folder goes, and by its input: on Windows a kill leaves the Pi
-  // that it started.
-  t.after(async () => { child?.stdin.end(); await exited; }, { timeout: 30_000 });
+  // Before the folder goes.
+  atEnd(t, () => child && over(child, exited, () => `${last}\n${stderr}`));
+  let [rest, stderr, last] = ['', '', ''];
   const dir = folder(t);
   const [work, home] = [join(dir, 'work'), join(dir, 'home')];
   mkdirSync(join(home, 'agent'), { recursive: true });
@@ -150,13 +180,13 @@ async function shell(t, mode, { extension = ASKS, tools = 'read,grep,edit,write,
   };
   const args = [SHELL, '--mode', 'rpc', '--session-dir', join(dir, 'sessions'), '--model', 'fake/m',
     ...without, '--tools', tools, ...(extension ? ['--extension', extension] : [])];
-  child = spawn(process.execPath, args, { cwd: work, env });
+  child = spawn(process.execPath, args, { cwd: work, detached: process.platform !== 'win32', env });
   exited = new Promise((resolve) => child.on('exit', resolve));
-  let [rest, stderr] = ['', ''];
   const seen = [];
   let look = () => {};
   child.stderr.setEncoding('utf8').on('data', (text) => { stderr += text; });
   child.stdout.setEncoding('utf8').on('data', (text) => {
+    last = (last + text).slice(-3000);
     const lines = (rest + text).split('\n');
     rest = lines.pop();
     seen.push(...lines.filter((line) => line.startsWith('{')).map((line) => JSON.parse(line)));

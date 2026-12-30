@@ -6,7 +6,7 @@
 // GENTLE_SHELL_TEST_ENGINE.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
@@ -70,9 +70,25 @@ process.stdin.on('data', (data) => {
 process.stdin.on('end', () => { note('ended'); process.exit(0); });
 `;
 
+const endings = new WeakMap();
+/** Does `end` once the test is over, whatever failed before: of hooks of its
+ * own Node skips the rest after one that fails, and what they'd close keeps
+ * this process open. */
+function atEnd(t, end) {
+  if (!endings.has(t)) {
+    endings.set(t, []);
+    t.after(async () => {
+      const failed = [];
+      for (const each of endings.get(t)) try { await each(); } catch (error) { failed.push(error.stack); }
+      if (failed.length) throw new Error(failed.join('\n'));
+    });
+  }
+  endings.get(t).push(end);
+}
+
 function folder(t) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'run-agent-')));
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10 }));
+  atEnd(t, () => rmSync(dir, { recursive: true, force: true, maxRetries: 10 }));
   mkdirSync(join(dir, 'work', '.git'), { recursive: true });
   writeFileSync(join(dir, 'work', 'agent-rpc'), STAND_IN);
   return dir;
@@ -99,7 +115,7 @@ async function session(t, { env = {}, ui = {}, mode, cwd, branch = [] } = {}) {
   const open = setInterval(() => {}, 1000);
   let tell;
   // Before the folder goes, where its engine works: Windows removes none in use.
-  t.after(async () => {
+  atEnd(t, async () => {
     await tell?.('session_shutdown', { reason: 'quit' });
     clearInterval(open);
   });
@@ -476,16 +492,31 @@ async function model(t) {
     response.end('data: [DONE]\n\n');
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => server.closeAllConnections() ?? server.close());
+  atEnd(t, () => server.closeAllConnections() ?? server.close());
   return { url: `http://127.0.0.1:${server.address().port}/v1`, requests, talks };
+}
+
+/** Ends a Gentle Shell by its input: on Windows a kill leaves the Pi that it
+ * started. One that goes on is ended with all it started, and fails its test. */
+async function over(child, exited, said) {
+  child.stdin.end();
+  let late;
+  const ended = await Promise.race([exited.then(() => true), new Promise((resolve) => { late = setTimeout(resolve, 30_000); })]);
+  clearTimeout(late);
+  if (ended) return;
+  if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F']);
+  else process.kill(-child.pid, 'SIGKILL');
+  await exited;
+  assert.fail(`Gentle Shell went on 30 s after its input ended\n${said()}`);
 }
 
 /** A tab's Gentle Shell, with nothing of the user's. */
 async function shell(t, { program = process.execPath, env = {}, before = () => {}, extension = true, saved } = {}) {
   let child, exited;
-  // Before the folder goes, and by its input: on Windows a kill leaves the Pi
-  // that it started.
-  t.after(async () => { child?.stdin.end(); await exited; }, { timeout: 30_000 });
+  // Before the folder goes.
+  atEnd(t, () => child && over(child, exited, () => `${JSON.stringify(seen).slice(-3000)}\n${stderr}`));
+  let [rest, stderr] = ['', ''];
+  const seen = [];
   const dir = folder(t);
   const [work, home] = [join(dir, 'work'), join(dir, 'home')];
   mkdirSync(join(home, 'agent', 'agents'), { recursive: true });
@@ -499,15 +530,13 @@ async function shell(t, { program = process.execPath, env = {}, before = () => {
   const found = before({ dir, work, home });
   const args = [SHELL, '--mode', 'rpc', '--session-dir', join(dir, 'sessions'), '--model', 'fake/m',
     ...(saved ? ['--session', join(dir, saved)] : []), ...(extension ? ['--extension', fileURLToPath(EXTENSION)] : [])];
-  child = spawn(process.execPath, args, { cwd: work, env: {
+  child = spawn(process.execPath, args, { cwd: work, detached: process.platform !== 'win32', env: {
     PATH: [dirname(process.execPath), '/usr/bin', '/bin'].join(delimiter), HOME: home, TMPDIR: dir,
     USERPROFILE: home, TEMP: dir, TMP: dir, // Windows' own
     GENTLE_SHELL_HOME: join(home, 'agent'), GENTLE_PI_CONFIG_HOME: join(home, 'config'), PI_OFFLINE: '1',
     GENTLE_SHELL_INTERACTIVE_HOST: '1', GENTLE_SHELL_NO_AUTO_SETUP: '1',
     GENTLE_SHELL_AGENTS_PROGRAM: program, GENTLE_SHELL_AGENTS_SESSIONS: join(dir, 'agent-sessions'), GENTLE_SHELL_AGENTS_HARNESS: join(dir, 'harness'), ...env, ...found } });
   exited = new Promise((resolve) => child.on('exit', resolve));
-  let [rest, stderr] = ['', ''];
-  const seen = [];
   child.stderr.setEncoding('utf8').on('data', (text) => { stderr += text; });
   child.stdout.setEncoding('utf8').on('data', (text) => {
     const lines = (rest + text).split('\n');
