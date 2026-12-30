@@ -135,6 +135,34 @@ pub fn base_5_4_0(base: &Path) {
     write(base, ".claude/CLAUDE.md", &prompt);
 }
 
+/// Adds the hooks of Gentle Momentum to `base`, as gentle-ai writes them.
+pub fn add_momentum(base: &Path) {
+    let path = ".claude/settings.json";
+    let mut settings: serde_json::Value = serde_json::from_str(&read(base, path)).unwrap();
+    for event in [
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+        "Stop",
+        "Interrupt",
+        "PostToolUseFailure",
+        "PermissionDenied",
+        "StopFailure",
+    ] {
+        let command = "gentle-ai momentum hook --agent claude-code";
+        let mut group = serde_json::json!({"hooks": [{"command": command, "type": "command"}]});
+        if event == "PostToolUse" {
+            group["matcher"] = "^(TaskUpdate|TodoWrite)$".into();
+        }
+        let groups = &mut settings["hooks"][event];
+        if groups.is_null() {
+            *groups = serde_json::json!([]);
+        }
+        groups.as_array_mut().unwrap().push(group);
+    }
+    write(base, path, &settings.to_string());
+}
+
 /// Every file below `dir` with its bytes and whether it can be written or run.
 pub fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>, std::fs::Permissions)> {
     let mut files: Vec<_> = super::build::files(dir)

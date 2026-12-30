@@ -26,6 +26,7 @@ const MADE_WITH: &str = "made-with.json";
 ///
 /// The hooks run `user`, the user's own gentle-ai, when there is one: a
 /// review is refused when another version than the terminal's runs it.
+/// Momentum's always run the one of `binaries`.
 pub fn update(
     root: &Path,
     binaries: &Binaries,
@@ -51,7 +52,7 @@ pub fn update(
         std::fs::create_dir(&base)
             .with_context(|| format!("Couldn't create {}", base.display()))?;
         generate::base(&binaries.gentle_ai, binaries.engram.as_deref(), &base)?;
-        build::build(&base, &out, hooks, overlay)?;
+        build::build(&base, &out, hooks, &binaries.gentle_ai.path, overlay)?;
         build::validate(&base, &out)?;
         let record = made_with(binaries, user, overlay);
         save(&folder, MADE_WITH, record.as_bytes())?;
@@ -65,7 +66,7 @@ pub fn update(
     Ok(out)
 }
 
-/// The gentle-ai the hooks run.
+/// The gentle-ai the hooks run, but Momentum's.
 fn hooks<'a>(binaries: &'a Binaries, user: Option<&'a Path>) -> &'a Path {
     user.unwrap_or(&binaries.gentle_ai.path)
 }
@@ -78,6 +79,7 @@ fn made_with(binaries: &Binaries, user: Option<&Path>, overlay: &[(&str, &str)])
         "app": env!("CARGO_PKG_VERSION"),
         "gentleAi": binaries.gentle_ai.version,
         "gentleAiSha256": binaries.gentle_ai.sha256,
+        "gentleAiPath": text(&binaries.gentle_ai.path),
         "engram": binaries.engram.as_deref().map(text),
         "hooksGentleAi": text(hooks(binaries, user)),
         "overlay": overlay,
@@ -193,7 +195,7 @@ fn remove_old(root: &Path, versions: &Path, active: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::fixture::{StandIn, TempDir, at, read, write};
+    use super::super::fixture::{StandIn, TempDir, add_momentum, at, read, write};
     use super::*;
 
     #[test]
@@ -238,6 +240,46 @@ mod tests {
             };
             assert_eq!(*command, expected);
         }
+    }
+
+    /// The user's own can be too old to know them.
+    #[test]
+    fn momentums_hooks_run_the_bundled_gentle_ai_and_a_role_has_none() {
+        let stand_in = StandIn::new();
+        let user = Path::new("/my/gentle-ai");
+        let make = || update(&stand_in.root, &stand_in.binaries, Some(user), &[]).unwrap();
+        let settings = |out: &Path, name: &str| -> serde_json::Value {
+            serde_json::from_str(&read(out, &format!("claude/{name}.json"))).unwrap()
+        };
+        let without = settings(&make(), "settings");
+        add_momentum(&stand_in.dir.0.join("fixture"));
+        let out = make();
+
+        let bundled = stand_in.binaries.gentle_ai.path.display().to_string();
+        let hook = if cfg!(windows) {
+            json!({"command": bundled, "args": ["momentum", "hook", "--agent", "claude-code"], "type": "command"})
+        } else {
+            let command = format!("'{bundled}' momentum hook --agent claude-code");
+            json!({"command": command, "type": "command"})
+        };
+        let mut expected = without.clone();
+        let hooks = &mut expected["hooks"];
+        for event in ["Stop", "UserPromptSubmit"] {
+            let groups = hooks[event].as_array_mut().unwrap();
+            groups.push(json!({"hooks": [hook]}));
+        }
+        for event in [
+            "PreToolUse",
+            "Interrupt",
+            "PostToolUseFailure",
+            "PermissionDenied",
+            "StopFailure",
+        ] {
+            hooks[event] = json!([{"hooks": [hook]}]);
+        }
+        hooks["PostToolUse"] = json!([{"hooks": [hook], "matcher": "^(TaskUpdate|TodoWrite)$"}]);
+        assert_eq!(settings(&out, "settings"), expected);
+        assert_eq!(settings(&out, "role-settings"), without);
     }
 
     #[test]

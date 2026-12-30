@@ -57,6 +57,7 @@ fn claude_says_its_models_and_leaves_no_conversation() {
     let folder = Folder::of("claude");
     let (code, stdout, stderr) = list(&folder, "claude");
     assert_eq!((code, &*stderr), (Some(0), ""));
+    assert!(!folder.read("env").contains("CLAUDE_CODE_ENABLE_TODO_TOOLS"));
     let said: Value = serde_json::from_str(&stdout).unwrap();
     // As its session gives them.
     let mut pi = folder.start();

@@ -4,6 +4,9 @@ use std::path::PathBuf;
 
 use serde_json::json;
 
+use crate::children::{LONG, after, session, task};
+use crate::claude::answers;
+use crate::mcp::Mcp;
 use crate::stand_in::*;
 
 /// A harness folder with a version already made. The tests have no Gentle
@@ -58,6 +61,43 @@ fn both_agents_start_with_its_paths() {
     let mut pi = folder.start_with(&["--harness", &root, "--gemini-dir", "/mine"]);
     pi.get(json!({"type": "get_available_models"}));
     assert_eq!(args(&folder), ["acp", "--gemini-dir", "/mine"]);
+}
+
+/// Without the hooks of Momentum, which are for who has the whole request.
+#[test]
+fn a_role_starts_with_its_own_settings() {
+    for (agent, given, expected) in [
+        ("claude", None, "role-settings.json"),
+        ("agy", None, "role-settings.json"),
+        ("claude", Some("/mine.json"), "/mine.json"),
+    ] {
+        let child = Folder::of("claude");
+        child.script(0, &answers("Hi"));
+        let folder = session(agent, &[&child]);
+        let (root, out) = harness(&folder);
+        let claude = out.join("claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        let mut options = vec!["--wait-ms", LONG, "--harness", &root];
+        options.extend(given.iter().flat_map(|file| ["--settings", file]));
+        let mut pi = folder.start_with(&options);
+        let mut mcp = Mcp::of(&folder, &mut pi);
+        let mut run = || {
+            let (said, failed) = mcp.run("run_agent", task("explorer", "x"));
+            assert!(!failed, "{said}");
+            args(&child)
+        };
+        // `join` leaves an absolute path as it is.
+        let at = |name: &str| claude.join(name).display().to_string();
+        let one_for_all = at(given.unwrap_or("settings.json"));
+        // A harness without Momentum has one file for all.
+        assert_eq!(after(&run(), "--settings"), Some(&*one_for_all), "{agent}");
+        std::fs::write(claude.join("role-settings.json"), "{}").unwrap();
+        assert_eq!(after(&run(), "--settings"), Some(&*at(expected)), "{agent}");
+        if agent == "claude" {
+            assert!(has_pair(&args(&folder), "--settings", &one_for_all));
+        }
+        assert!(!child.read("env").contains("CLAUDE_CODE_ENABLE_TODO_TOOLS"));
+    }
 }
 
 #[test]

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 
 use super::binaries::{self, Binaries};
-use super::versions;
+use super::{build, versions};
 
 /// The blocks we replace in gentle-ai's instructions, each with our body.
 const OVERLAY: &[(&str, &str)] = &[];
@@ -20,6 +20,8 @@ pub struct Harness {
     pub claude_prompt: PathBuf,
     /// For `--settings`.
     pub claude_settings: PathBuf,
+    /// The same, for an agent that `run_agent` starts.
+    pub claude_role_settings: PathBuf,
     /// For `--mcp-config`.
     pub claude_mcp: PathBuf,
     /// For `--plugin-dir`.
@@ -38,9 +40,16 @@ pub struct Harness {
 impl Harness {
     fn new(out: &Path, update_error: Option<String>) -> Self {
         let claude = out.join("claude");
+        let settings = claude.join("settings.json");
+        let role = claude.join(build::ROLE_SETTINGS);
         Self {
             claude_prompt: claude.join("prompt.md"),
-            claude_settings: claude.join("settings.json"),
+            claude_role_settings: if role.is_file() {
+                role
+            } else {
+                settings.clone()
+            },
+            claude_settings: settings,
             claude_mcp: claude.join("mcp.json"),
             claude_plugin: claude.join("plugin"),
             gemini: out.join("gemini"),
@@ -121,7 +130,7 @@ mod tests {
         let mut user = None;
         let mut overlay: &[(&str, &str)] = &[];
         type Change = fn(&mut StandIn, &mut Option<&Path>, &mut &[(&str, &str)]);
-        let changes: [(&str, Change); 10] = [
+        let changes: [(&str, Change); 11] = [
             ("nothing generated yet", |_, _, _| {}),
             ("gentle-ai's version", |s, _, _| {
                 s.binaries.gentle_ai.version = "5.4.0".into();
@@ -134,6 +143,11 @@ mod tests {
             }),
             ("the hooks' gentle-ai", |_, user, _| {
                 *user = Some(Path::new("/my/gentle-ai"));
+            }),
+            // Momentum's hooks run it, also when the others run the user's.
+            ("where the bundled gentle-ai is", |s, _, _| {
+                let name = s.binaries.gentle_ai.path.file_name().unwrap().to_owned();
+                s.binaries.gentle_ai.path = s.dir.0.join(".").join(name);
             }),
             ("the overlay", |_, _, o| *o = &[("persona", "Ours.")]),
             ("the overlay's body", |_, _, o| *o = &[("persona", "New.")]),

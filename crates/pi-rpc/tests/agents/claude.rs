@@ -220,6 +220,9 @@ fn claude_starts_as_the_users_own_with_the_harness_it_is_given() {
     assert!(!args.contains(&"--resume"));
     let env = folder.read("env");
     assert!(env.contains("CLAUDE_CODE_ENTRYPOINT=gentle-shell\n"));
+    // Many models have no task list without it, and the app shows this kind.
+    assert!(env.contains("CLAUDE_CODE_ENABLE_TODO_TOOLS=1\n"));
+    assert!(env.contains("CLAUDE_CODE_ENABLE_TASKS=0\n"));
     assert!(!env.contains("CLAUDE_AGENT_SDK_VERSION"));
 }
 

@@ -206,7 +206,10 @@ impl Options {
     /// Takes the paths that weren't given from `harness`.
     fn fill(&mut self, harness: Harness) {
         self.mcp_config.get_or_insert(harness.claude_mcp);
-        self.settings.get_or_insert(harness.claude_settings);
+        self.settings.get_or_insert(match self.role_prompt {
+            Some(_) => harness.claude_role_settings,
+            None => harness.claude_settings,
+        });
         self.plugin_dir.get_or_insert(harness.claude_plugin);
         self.system_prompt.get_or_insert(harness.claude_prompt);
         // Its data folder is relative to its own `gemini`, no other.

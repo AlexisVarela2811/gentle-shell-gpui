@@ -728,6 +728,13 @@ impl Agent for Claude {
         }
         if options.models {
             command.arg("--no-session-persistence");
+        } else if options.role_prompt.is_none() {
+            // Many models have no task list without it, and Momentum starts
+            // from one.
+            command.env("CLAUDE_CODE_ENABLE_TODO_TOOLS", "1");
+            // `TodoWrite`, which the app shows as the session's list, and not
+            // the `Task*` tools.
+            command.env("CLAUDE_CODE_ENABLE_TASKS", "0");
         }
         started_by_us(&mut command);
         Ok(command)

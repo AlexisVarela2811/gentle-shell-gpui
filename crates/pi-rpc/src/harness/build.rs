@@ -18,15 +18,35 @@ const BLOCKS: [&str; 4] = [
 /// gentle-ai's own limit for one Antigravity rule file.
 const RULE_BYTES: usize = 24_000;
 
+/// How the commands of Gentle Momentum's hooks begin.
+const MOMENTUM: &str = "gentle-ai momentum ";
+
+/// The settings of a role, beside `settings.json`; only when they differ.
+pub const ROLE_SETTINGS: &str = "role-settings.json";
+
 /// Builds `out` from `base`. Both are absolute, real paths, and `out` is where
 /// the clients will read it: its files name that path. The hooks run
-/// `gentle_ai`. `overlay` holds block names and the bodies that replace them.
-pub fn build(base: &Path, out: &Path, gentle_ai: &Path, overlay: &[(&str, &str)]) -> Result<()> {
-    claude(base, &out.join("claude"), gentle_ai, overlay)?;
+/// `gentle_ai`, but Momentum's run `generator`, the one that wrote `base`:
+/// another may not know them. `overlay` holds block names and the bodies that
+/// replace them.
+pub fn build(
+    base: &Path,
+    out: &Path,
+    gentle_ai: &Path,
+    generator: &Path,
+    overlay: &[(&str, &str)],
+) -> Result<()> {
+    claude(base, &out.join("claude"), gentle_ai, generator, overlay)?;
     antigravity(base, &out.join("gemini"), overlay)
 }
 
-fn claude(base: &Path, out: &Path, gentle_ai: &Path, overlay: &[(&str, &str)]) -> Result<()> {
+fn claude(
+    base: &Path,
+    out: &Path,
+    gentle_ai: &Path,
+    generator: &Path,
+    overlay: &[(&str, &str)],
+) -> Result<()> {
     let home = base.join(".claude");
     let plugin = out.join("plugin");
     let mut moves = moved(base, &[".claude", "skills"], &plugin.join("skills"));
@@ -74,8 +94,47 @@ fn claude(base: &Path, out: &Path, gentle_ai: &Path, overlay: &[(&str, &str)]) -
         .get("hooks")
         .cloned()
         .with_context(|| format!("{} has no hooks.", path.display()))?;
-    run_hooks_with(&mut hooks, gentle_ai, cfg!(windows));
+    // For the agents that `run_agent` starts: Momentum is for who has the
+    // whole request.
+    let mut role = hooks.clone();
+    drop_hooks(&mut role, MOMENTUM);
+    if role != hooks {
+        run_hooks_with(&mut role, gentle_ai, generator, cfg!(windows));
+        drop_empty(&mut role);
+        write_json(&out.join(ROLE_SETTINGS), &json!({ "hooks": role }))?;
+    }
+    run_hooks_with(&mut hooks, gentle_ai, generator, cfg!(windows));
     write_json(&out.join("settings.json"), &json!({ "hooks": hooks }))
+}
+
+/// The lists of hooks of every event.
+fn hook_lists(hooks: &mut Value) -> impl Iterator<Item = &mut Vec<Value>> {
+    let events = hooks.as_object_mut().into_iter().flatten();
+    let groups = events.filter_map(|(_, groups)| groups.as_array_mut());
+    groups
+        .flatten()
+        .filter_map(|group| group.get_mut("hooks")?.as_array_mut())
+}
+
+/// Removes the hooks whose command has `part`.
+fn drop_hooks(hooks: &mut Value, part: &str) {
+    for list in hook_lists(hooks) {
+        list.retain(|hook| !hook["command"].as_str().is_some_and(|c| c.contains(part)));
+    }
+}
+
+/// Removes the groups without hooks, and the events without groups.
+fn drop_empty(hooks: &mut Value) {
+    let Some(events) = hooks.as_object_mut() else {
+        return;
+    };
+    events.retain(|_, groups| {
+        let Some(groups) = groups.as_array_mut() else {
+            return true;
+        };
+        groups.retain(|group| group["hooks"] != json!([]));
+        !groups.is_empty()
+    });
 }
 
 /// Gives the hooks the path of gentle-ai, which may not be on the PATH.
@@ -84,33 +143,26 @@ fn claude(base: &Path, out: &Path, gentle_ai: &Path, overlay: &[(&str, &str)]) -
 /// works in both: with `args`, Claude starts the program without a shell. The
 /// skill registry goes: it lists the user's own skills, and the clients load
 /// ours without it. Windows' hook names it inside a PowerShell command.
-fn run_hooks_with(hooks: &mut Value, gentle_ai: &Path, windows: bool) {
-    let path = gentle_ai.to_string_lossy();
-    let quoted = format!("'{}'", path.replace('\'', r"'\''"));
-    let groups = hooks.as_object_mut().into_iter().flat_map(|events| {
-        events
-            .values_mut()
-            .filter_map(Value::as_array_mut)
-            .flatten()
-    });
-    for group in groups.filter_map(|group| group.get_mut("hooks")?.as_array_mut()) {
-        group.retain(|hook| {
-            !hook["command"]
-                .as_str()
-                .is_some_and(|command| command.contains("gentle-ai skill-registry "))
-        });
-        for hook in group {
-            let command = hook["command"].as_str();
-            let Some(args) = command.and_then(|command| command.strip_prefix("gentle-ai ")) else {
-                continue;
-            };
-            if windows {
-                let args: Value = args.split_whitespace().collect();
-                hook["command"] = json!(path);
-                hook["args"] = args;
-            } else {
-                hook["command"] = json!(format!("{quoted} {args}"));
-            }
+fn run_hooks_with(hooks: &mut Value, gentle_ai: &Path, generator: &Path, windows: bool) {
+    drop_hooks(hooks, "gentle-ai skill-registry ");
+    for hook in hook_lists(hooks).flatten() {
+        let command = hook["command"].as_str().unwrap_or_default();
+        let Some(args) = command.strip_prefix("gentle-ai ") else {
+            continue;
+        };
+        let program = if command.starts_with(MOMENTUM) {
+            generator
+        } else {
+            gentle_ai
+        };
+        let path = program.to_string_lossy();
+        if windows {
+            let args: Value = args.split_whitespace().collect();
+            hook["command"] = json!(path);
+            hook["args"] = args;
+        } else {
+            let quoted = path.replace('\'', r"'\''");
+            hook["command"] = json!(format!("'{quoted}' {args}"));
         }
     }
 }
@@ -351,7 +403,7 @@ mod tests {
         ] {
             let (_dir, base, out) = generated(fixture);
             let before = snapshot(&base);
-            build(&base, &out, Path::new(GENTLE_AI), &[]).unwrap();
+            build(&base, &out, Path::new(GENTLE_AI), Path::new(GENTLE_AI), &[]).unwrap();
             validate(&base, &out).unwrap();
             assert!(snapshot(&base) == before, "the base changed");
 
@@ -426,7 +478,7 @@ mod tests {
     fn hooks_run_the_given_gentle_ai_and_nothing_else_of_the_settings_stays() {
         let (_dir, base, out) = generated(base_5_1_0);
         let gentle_ai = r"C:\Program Files\it's\gentle-ai.exe";
-        build(&base, &out, Path::new(gentle_ai), &[]).unwrap();
+        build(&base, &out, Path::new(gentle_ai), Path::new(GENTLE_AI), &[]).unwrap();
         let (stop, telemetry) = if cfg!(windows) {
             (
                 json!({"command": gentle_ai, "args": ["review", "stop-hook", "--agent", "claude-code"], "timeout": 60, "type": "command"}),
@@ -460,14 +512,17 @@ mod tests {
         // As gentle-ai 5.1.0 and 5.4.0 write it there.
         let registry = r#"powershell -NoProfile -Command 'if (Test-Path env:CLAUDE_PROJECT_DIR) { $dir = $env:CLAUDE_PROJECT_DIR } else { $dir = $PWD }; gentle-ai skill-registry refresh --quiet --no-gitignore --cwd "$dir"; exit 0'"#;
         let mut hooks = json!({
+            "Interrupt": [{"hooks": [{"command": "gentle-ai momentum hook --agent claude-code", "type": "command"}]}],
             "Stop": [{"hooks": [{"command": "gentle-ai review stop-hook --agent claude-code", "timeout": 60, "type": "command"}], "matcher": ""}],
             "UserPromptSubmit": [{"hooks": [{"command": registry, "type": "command"}, {"command": "echo hi", "type": "command"}], "matcher": ""}],
         });
         let gentle_ai = r"C:\Program Files\it's\gentle-ai.exe";
-        run_hooks_with(&mut hooks, Path::new(gentle_ai), true);
+        let generator = r"C:\ours\gentle-ai.exe";
+        run_hooks_with(&mut hooks, Path::new(gentle_ai), Path::new(generator), true);
         assert_eq!(
             hooks,
             json!({
+                "Interrupt": [{"hooks": [{"command": generator, "args": ["momentum", "hook", "--agent", "claude-code"], "type": "command"}]}],
                 "Stop": [{"hooks": [{"command": gentle_ai, "args": ["review", "stop-hook", "--agent", "claude-code"], "timeout": 60, "type": "command"}], "matcher": ""}],
                 "UserPromptSubmit": [{"hooks": [{"command": "echo hi", "type": "command"}], "matcher": ""}],
             })
@@ -480,6 +535,7 @@ mod tests {
         build(
             &base,
             &out,
+            Path::new(GENTLE_AI),
             Path::new(GENTLE_AI),
             &[("orchestrator", "Ours, in `~/.claude/skills`.\n")],
         )
@@ -515,6 +571,7 @@ mod tests {
             build(
                 &base,
                 &out,
+                Path::new(GENTLE_AI),
                 Path::new(GENTLE_AI),
                 &[("persona", "x"), ("engram-protocol", "x")],
             )
@@ -558,7 +615,7 @@ mod tests {
             let script = at(&at(&base, tree), script);
             std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        build(&base, &out, Path::new(GENTLE_AI), &[]).unwrap();
+        build(&base, &out, Path::new(GENTLE_AI), Path::new(GENTLE_AI), &[]).unwrap();
         for tree in ["claude/plugin", "gemini/config"] {
             let mode = std::fs::metadata(at(&at(&out, tree), script))
                 .unwrap()
@@ -611,7 +668,7 @@ mod tests {
         ];
         for (path, damage, expected) in cases {
             let (_dir, base, out) = generated(base_5_1_0);
-            build(&base, &out, Path::new(GENTLE_AI), &[]).unwrap();
+            build(&base, &out, Path::new(GENTLE_AI), Path::new(GENTLE_AI), &[]).unwrap();
             damage(&base, &at(&out, path));
             let error = validate(&base, &out).unwrap_err().to_string();
             assert!(error.contains(expected), "{path}: {error}");
