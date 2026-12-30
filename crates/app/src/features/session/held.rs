@@ -219,9 +219,9 @@ impl SessionView {
     }
 
     /// Stop showing `message` as pending.
-    fn drop_pending(&mut self, message: &str) {
+    pub(super) fn drop_pending(&mut self, message: &str) {
         let shown = self.live.pending.as_ref();
-        if shown.is_some_and(|pending| pending.text == message) {
+        if shown.is_some_and(|pending| pending.text == message.trim()) {
             self.live.reply_failed();
         }
     }

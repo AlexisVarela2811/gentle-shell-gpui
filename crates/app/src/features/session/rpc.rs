@@ -110,6 +110,18 @@ fn queued_text(data: &Value) -> String {
         .join("\n\n")
 }
 
+/// What a prompt does about the turn the agent may be in.
+#[derive(Clone, Copy, PartialEq)]
+enum Turn {
+    /// One runs: it steers it.
+    Running,
+    /// None seems to run. Pi may be in one it has not told of yet (it
+    /// compacts first, or an extension prepares it): then it steers that one.
+    NoneSeen,
+    /// It starts one, or Pi refuses it.
+    New,
+}
+
 impl SessionView {
     /// The backend's process, when the tab's backend is up on this computer.
     pub(crate) fn process(&self) -> Option<Arc<PiProcess>> {
@@ -1692,7 +1704,7 @@ impl SessionView {
                         }
                         if stopped && send_queued && !queued.is_empty() {
                             let draft = Message::only_words(&queued);
-                            this.send_prompt_as(queued, draft, false, cx);
+                            this.send_prompt_as(queued, draft, Turn::New, cx);
                         } else if !queued.is_empty() {
                             // Not asked to send them, or the turn may still run
                             // and a send could steer it: the messages wait in
@@ -2086,7 +2098,7 @@ impl SessionView {
         self.send_prompt_with(text, draft, cx);
     }
 
-    /// RPC `prompt`, or `steer` mid-turn, with the images of `draft`, which
+    /// RPC `prompt`, which steers mid-turn, with the images of `draft`, which
     /// `text` was written from: it comes back if the agent does not take it.
     pub(super) fn send_prompt_with(
         &mut self,
@@ -2096,21 +2108,20 @@ impl SessionView {
     ) {
         // Pi refuses a second prompt while it takes one: a message from outside
         // that comes right behind another steers its turn.
-        let steer = self.transcript.running || (self.from_outside.is_some() && self.busy());
-        self.send_prompt_as(text, draft, steer, cx);
+        let running = self.transcript.running || (self.from_outside.is_some() && self.busy());
+        let turn = if running {
+            Turn::Running
+        } else {
+            Turn::NoneSeen
+        };
+        self.send_prompt_as(text, draft, turn, cx);
     }
 
-    /// [`Self::send_prompt_with`], steering the running turn when `steer`.
-    fn send_prompt_as(
-        &mut self,
-        text: String,
-        draft: Message,
-        steer: bool,
-        cx: &mut Context<Self>,
-    ) {
+    /// [`Self::send_prompt_with`], by the `turn` the agent is in.
+    fn send_prompt_as(&mut self, text: String, draft: Message, turn: Turn, cx: &mut Context<Self>) {
         let images = draft.attached.images.clone();
         let held = self.hold(&text, draft);
-        let command = attachments::prompt_command(&text, &images, steer);
+        let command = attachments::prompt_command(&text, &images, turn != Turn::New);
         for image in &images {
             self.image_cache.insert(image);
         }
@@ -2118,7 +2129,7 @@ impl SessionView {
         // in flight (`busy`) only decides if its echo may be confirmed as a
         // skill invocation: with another prompt pending, its position is not
         // known.
-        if !steer {
+        if turn != Turn::Running {
             self.ask_title(&text, cx);
             let shown = images.iter().map(|a| a.image.clone()).collect();
             let idle = !self.busy();
@@ -2154,7 +2165,13 @@ impl SessionView {
             {
                 cx.emit(SessionEvent::Activity);
             }
-            if reply.is_some() {
+            if reply
+                .as_ref()
+                .is_some_and(|data| data["disposition"] == "queued")
+            {
+                // It steers a turn not seen yet: its row in the queue shows it.
+                this.drop_pending(&text);
+            } else if reply.is_some() {
                 this.live.reply_acknowledged();
             } else if !lost {
                 this.live.reply_failed();

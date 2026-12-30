@@ -762,7 +762,7 @@ fn a_message_goes_as_the_composer_sends_it(cx: &mut TestAppContext) {
     assert_eq!(sent.len(), 3, "{sent:?}");
     assert_eq!(sent[0]["type"], "prompt");
     assert_eq!(sent[0]["message"], "go on");
-    assert_eq!(sent[0]["streamingBehavior"], Value::Null);
+    assert_eq!(sent[0]["streamingBehavior"], "steer", "if Pi is in a turn");
     assert_eq!(sent[1]["streamingBehavior"], "steer");
     assert_eq!(sent[1]["message"], "faster");
     assert_eq!(sent[2]["command"], "ls");
@@ -1133,9 +1133,20 @@ fn a_message_waits_for_the_stop_of_the_turn(cx: &mut TestAppContext) {
         match stop {
             "failed" => assert_eq!(sent, ["prompt as steer: read"]),
             "sends the queued" => assert_eq!(sent, ["prompt: A", "prompt as steer: read"]),
-            "not begun" => assert_eq!(sent, ["prompt: first", "prompt: read"]),
-            _ => assert_eq!(sent, ["prompt: read"], "{stop}"),
+            "not begun" => {
+                assert_eq!(sent, ["prompt as steer: first", "prompt as steer: read"])
+            }
+            _ => assert_eq!(sent, ["prompt as steer: read"], "{stop}"),
         }
+        let starts = view.read_with(cx, |view, _| {
+            view.live.pending.as_ref().map(|it| it.text.clone())
+        });
+        let new_turn = match stop {
+            "failed" => None,
+            "sends the queued" => Some("A"),
+            _ => Some("read"),
+        };
+        assert_eq!(starts.as_deref(), new_turn, "{stop}");
         assert!(waits, "{stop}");
         assert_eq!(*told.borrow(), [(id, None)], "{stop}");
         assert!(!view.read_with(cx, |view, _| view.holds_message()));
@@ -1206,7 +1217,6 @@ fn a_message_waits_for_the_edit_of_a_queued_one(cx: &mut TestAppContext) {
         let sent = said_to(&backend);
         match end {
             "answered" => assert_eq!(sent, ["steer: B", "prompt as steer: read"]),
-            "stopped" => assert_eq!(sent, ["prompt: read"]),
             _ => assert_eq!(sent, ["prompt as steer: read"], "{end}"),
         }
         assert_eq!(*told.borrow(), [(id, None)], "{end}");

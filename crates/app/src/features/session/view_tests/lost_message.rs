@@ -402,6 +402,106 @@ fn a_steer_lost_in_flight_returns(cx: &mut TestAppContext) {
     assert_eq!(warnings(cx), 1);
 }
 
+/// The last prompt gets the answer Pi gives in a turn it has begun and not
+/// told of yet: it queues one that may steer, and refuses any other.
+fn answer_in_a_turn(view: &Entity<SessionView>, played: &mut Played, cx: &mut VisualTestContext) {
+    let sent = commands(played, "prompt").pop().unwrap().1;
+    if sent["streamingBehavior"] != "steer" {
+        let why = "Agent is already processing. Specify streamingBehavior \
+            ('steer' or 'followUp') to queue the message.";
+        let refused = json!({"success": false, "error": why});
+        return answer(view, played, cx, "prompt", refused);
+    }
+    let mut queue: Vec<String> = view.read_with(cx, |view, _| {
+        let rows = view.activity.queue.iter();
+        rows.map(|row| row.text.clone()).collect()
+    });
+    queue.push(sent["message"].as_str().unwrap().into());
+    event(view, played, cx, queue_of(&queue));
+    let queued = json!({"success": true, "data": {"disposition": "queued"}});
+    answer(view, played, cx, "prompt", queued);
+}
+
+fn queue_of(steering: &[String]) -> Value {
+    json!({"type": "queue_update", "steering": steering, "followUp": []})
+}
+
+fn event(
+    view: &Entity<SessionView>,
+    played: &mut Played,
+    cx: &mut VisualTestContext,
+    event: Value,
+) {
+    played.session.deliver(&wire::event(SESSION, event));
+    played.settle(view, cx);
+}
+
+/// Pi is in a turn from before it tells (it compacts first, an extension
+/// prepares it): what is sent meanwhile steers that turn, once and in order.
+#[gpui_kit::test]
+fn messages_sent_in_a_turn_not_seen_yet_steer_it(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = tab(vec![listed(false)], cx);
+    type_text(&view, cx, "look ");
+    attach(&view, cx, Loaded::Image(image(PNG)));
+    send(&view, &mut played, cx);
+    answer_in_a_turn(&view, &mut played, cx);
+    assert_eq!(composer_text(&view, cx), "", "it does not come back");
+    assert!(!pending(&view, cx), "its row in the queue shows it");
+    send_text(&view, &mut played, cx, "and then");
+    answer_in_a_turn(&view, &mut played, cx);
+    let sent: Vec<Value> = commands(&played, "prompt")
+        .into_iter()
+        .map(|(_, command)| command)
+        .collect();
+    assert_eq!(sent.len(), 2, "each goes once");
+    let texts: Vec<String> = sent
+        .iter()
+        .map(|it| it["message"].as_str().unwrap().into())
+        .collect();
+    assert_eq!(texts, ["[Image #1] look", "and then"]);
+    assert_eq!(sent[0]["images"].as_array().unwrap().len(), 1);
+    view.read_with(cx, |view, _| {
+        let rows: Vec<_> = view.activity.queue.iter().map(|it| &it.text).collect();
+        assert_eq!(rows, texts.iter().collect::<Vec<_>>());
+    });
+
+    event(&view, &mut played, cx, json!({"type": "agent_start"}));
+    event(&view, &mut played, cx, queue_of(&[]));
+    for text in &texts {
+        let start = json!({"type": "message_start", "message": user(text)});
+        event(&view, &mut played, cx, start);
+    }
+    event(&view, &mut played, cx, json!({"type": "agent_settled"}));
+    assert_eq!(
+        users(&view, cx),
+        3,
+        "the first of the conversation, and these"
+    );
+    assert_eq!(commands(&played, "prompt").len(), 2);
+    assert_eq!(composer_text(&view, cx), "");
+    assert_eq!((images(&view, cx), warnings(cx)), (0, 0));
+    assert!(errors(&view, cx).is_empty());
+}
+
+/// Stopped before its answer, a message queued in a turn not seen yet comes
+/// out of the queue with the rest and waits in the composer.
+#[gpui_kit::test]
+fn a_stop_takes_back_a_message_sent_in_a_turn_not_seen_yet(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = tab(vec![listed(false)], cx);
+    send_text(&view, &mut played, cx, "go");
+    view.update(cx, |view, cx| view.stop(cx));
+    played.settle(&view, cx);
+    answer_in_a_turn(&view, &mut played, cx);
+    event(&view, &mut played, cx, queue_of(&[]));
+    let out = json!({"success": true, "data": {"steering": ["go"], "followUp": []}});
+    answer(&view, &mut played, cx, "clear_queue", out);
+    answer(&view, &mut played, cx, "abort", json!({"success": true}));
+    assert_eq!(composer_text(&view, cx), "go", "once");
+    assert!(!pending(&view, cx));
+    assert_eq!(commands(&played, "prompt").len(), 1, "never sent again");
+    assert_eq!(warnings(cx), 0);
+}
+
 /// An equal message from before is not the one sent.
 #[gpui_kit::test]
 fn a_repeated_message_is_told_from_the_earlier_one(cx: &mut TestAppContext) {
