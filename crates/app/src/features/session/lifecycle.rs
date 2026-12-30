@@ -188,6 +188,7 @@ impl SessionView {
         self.backend.pending_session = None;
         self.backend.launching_session = None;
         self.restored_title = None;
+        self.title_generation += 1;
         if self.backend.started {
             self.start(window, cx);
         } else {
@@ -1049,6 +1050,7 @@ impl SessionView {
         self.activity.phase = None;
         self.session_name = None;
         self.restored_title = None;
+        self.title_generation += 1;
         self.activity.agents = None;
         self.live = view::Live::default();
         self.capture = None;

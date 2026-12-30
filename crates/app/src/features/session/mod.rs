@@ -425,6 +425,9 @@ pub struct SessionView {
     /// first frame of a restored tab, so it doesn't step through the folder
     /// and the first prompt while the conversation loads.
     restored_title: Option<String>,
+    /// Counts the conversations this tab forgot: a title read started for one
+    /// that is gone writes nothing (see [`Self::apply_restored_title`]).
+    title_generation: u64,
     /// The conversation a model was asked to title ([`Self::conversation`]),
     /// so each one is asked once.
     title_asked: Option<u64>,
@@ -750,6 +753,7 @@ impl SessionView {
             identity: Default::default(),
             title: None,
             restored_title: None,
+            title_generation: 0,
             title_asked: None,
             _title_task: Task::ready(()),
             active_shell: None,
@@ -985,19 +989,35 @@ impl SessionView {
         let (None, Some(file)) = (&self.restored_title, self.session_file()) else {
             return;
         };
+        // A WSL agent reports its session file as a distro Linux path, which
+        // Windows cannot open: read it through the distro share instead. The
+        // stored file keeps the agent's spelling.
+        let file = PathBuf::from(self.credential_backend().host_path(&file.to_string_lossy()));
+        let generation = self.title_generation;
         cx.spawn(async move |this, cx| {
             let title = cx
                 .background_executor()
                 .spawn(async move { crate::features::sessions::file_title(&file) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.restored_title.is_none() {
-                    this.restored_title = title;
-                    this.sync_chrome(cx);
-                }
+                this.apply_restored_title(generation, title, cx);
             });
         })
         .detach();
+    }
+
+    /// A background title read landed: it names the tab only while the
+    /// conversation it was started for is the one still shown.
+    fn apply_restored_title(
+        &mut self,
+        generation: u64,
+        title: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.title_generation == generation && self.restored_title.is_none() {
+            self.restored_title = title;
+            self.sync_chrome(cx);
+        }
     }
 
     /// Its conversation was named in the file while no backend of this tab

@@ -7622,17 +7622,53 @@ fn a_new_conversation_keeps_no_title_of_the_one_it_replaced(cx: &mut TestAppCont
     // /new: the backend switched to a blank session of its own.
     *state.borrow_mut() = json!({"sessionFile": blank.to_string_lossy()});
     *messages.borrow_mut() = json!({"messages": []});
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let answer_after = |message: &Value| {
+        if message["type"] == "request"
+            && let Some(command) = message["command"]["type"].as_str()
+        {
+            asked.borrow_mut().push(command.to_string());
+        }
+        reply(message, &state.borrow(), &messages.borrow())
+    };
     view.update(cx, |view, cx| {
         view.replace_session(json!({"type": "new_session"}), cx)
     });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
-    while std::time::Instant::now() < deadline {
-        played.step(&view, cx, &answer);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        while played.step(&view, cx, &answer_after) {}
+        let seen = asked.borrow();
+        let answered =
+            seen.iter().any(|c| c == "get_state") && seen.iter().any(|c| c == "get_messages");
+        let swapped = view.read_with(cx, |view, _| view.session_file()) == Some(blank.clone());
+        if (answered && swapped) || std::time::Instant::now() > deadline {
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let folder = crate::shared::ui::split_path(&std::env::temp_dir()).1;
     assert_eq!(view.read_with(cx, |view, _| view.named_title()), None);
     assert_eq!(view.read_with(cx, |view, _| view.title()), folder);
+}
+
+/// A title read started for a conversation that was replaced can't name the
+/// next one, and a read of the conversation shown still does.
+#[gpui::test]
+fn a_title_read_of_a_replaced_conversation_does_not_name_the_next_one(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let dir = crate::TestDir::new();
+    let old = session_with(&dir.0, "old.jsonl", &["the old prompt"]);
+    view.update(cx, |view, cx| {
+        view.session_file = Some(old);
+        let generation = view.title_generation;
+        view.set_restored_title(None, cx);
+        view.reset_conversation();
+        view.apply_restored_title(generation, Some("the old prompt".into()), cx);
+        assert_eq!(view.restored_title, None);
+        let generation = view.title_generation;
+        view.apply_restored_title(generation, Some("the first prompt".into()), cx);
+        assert_eq!(view.restored_title.as_deref(), Some("the first prompt"));
+    });
 }
 
 /// The window's startup checks wait for a tab's backend to settle: not
