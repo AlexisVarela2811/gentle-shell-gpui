@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use gentle_core::transcript::{Item, NoticeLevel};
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use pi_rpc::Incoming;
 use pi_rpc::remote::relay as wire;
 use serde_json::{Value, json};
 
@@ -14,6 +15,7 @@ use super::super::attach::Tile;
 use super::super::attachments::{AttachedFile, Attachment, Loaded, PastedText};
 use super::super::command_center::Refused;
 use super::super::message::{Attached, Message};
+use super::super::rpc::UNSEEN_TURN_CHECK;
 use super::sleep::{Played, SESSION, attachment, listed, pair, tab};
 use super::{JPEG, PNG, composer_text, composer_tokens, type_text, warnings};
 
@@ -500,6 +502,91 @@ fn a_stop_takes_back_a_message_sent_in_a_turn_not_seen_yet(cx: &mut TestAppConte
     assert!(!pending(&view, cx));
     assert_eq!(commands(&played, "prompt").len(), 1, "never sent again");
     assert_eq!(warnings(cx), 0);
+}
+
+/// The turn the queued message waits for can be stopped before Pi tells of
+/// it, from the button too, and the message comes back once.
+#[gpui_kit::test]
+fn a_turn_not_seen_yet_is_stopped_once_it_has_a_message(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = tab(vec![listed(false)], cx);
+    send_text(&view, &mut played, cx, "go");
+    answer_in_a_turn(&view, &mut played, cx);
+    assert!(!pending(&view, cx));
+    assert!(busy(&view, cx));
+    view.update(cx, |view, cx| view.stop(cx));
+    played.settle(&view, cx);
+    assert_eq!(commands(&played, "clear_queue").len(), 1);
+    event(&view, &mut played, cx, queue_of(&[]));
+    let out = json!({"success": true, "data": {"steering": ["go"], "followUp": []}});
+    answer(&view, &mut played, cx, "clear_queue", out);
+    assert!(busy(&view, cx), "until the stop is answered");
+    answer(&view, &mut played, cx, "abort", json!({"success": true}));
+    assert!(!busy(&view, cx));
+    assert_eq!(composer_text(&view, cx), "go");
+    assert_eq!(commands(&played, "prompt").len(), 1, "never sent again");
+}
+
+/// However a turn not seen yet goes on, the tab is not left working.
+#[gpui_kit::test]
+fn a_turn_not_seen_yet_never_leaves_the_tab_busy(cx: &mut TestAppContext) {
+    for end in [
+        "seen",
+        "settled unseen",
+        "never began",
+        "ended before the answer",
+        "exited",
+        "switched",
+        "reattached",
+    ] {
+        let (view, mut played, cx) = tab(vec![listed(false)], cx);
+        let settled = json!({"type": "agent_settled"});
+        let state = |streams: bool| json!({"success": true, "data": {"isStreaming": streams}});
+        send_text(&view, &mut played, cx, "go");
+        if end == "ended before the answer" {
+            event(&view, &mut played, cx, json!({"type": "agent_start"}));
+            event(&view, &mut played, cx, settled.clone());
+        }
+        answer_in_a_turn(&view, &mut played, cx);
+        assert!(busy(&view, cx), "{end}");
+        match end {
+            "seen" => {
+                event(&view, &mut played, cx, json!({"type": "agent_start"}));
+                assert!(busy(&view, cx));
+                event(&view, &mut played, cx, settled);
+            }
+            "settled unseen" => event(&view, &mut played, cx, settled),
+            "never began" => {
+                // Pi prepares it for a while, and gives up without a word.
+                answer(&view, &mut played, cx, "get_state", state(true));
+                assert!(busy(&view, cx), "Pi is still in it");
+                let asked = commands(&played, "get_state").len();
+                cx.executor().advance_clock(UNSEEN_TURN_CHECK);
+                played.settle(&view, cx);
+                assert_eq!(commands(&played, "get_state").len(), asked + 1);
+                answer(&view, &mut played, cx, "get_state", state(false));
+            }
+            "ended before the answer" => {
+                answer(&view, &mut played, cx, "get_state", state(false));
+            }
+            "exited" => view.update_in(cx, |view, window, cx| {
+                view.handle_batch([Incoming::Exited(None)], window, cx);
+            }),
+            "switched" => view.update(cx, |view, cx| {
+                view.reset_conversation();
+                view.sync_view(cx);
+            }),
+            _ => lose_and_return(&view, &mut played, cx, json!([user("hello"), user("go")])),
+        }
+        assert!(!busy(&view, cx), "{end}");
+        let asked = commands(&played, "get_state").len();
+        cx.executor().advance_clock(UNSEEN_TURN_CHECK * 2);
+        played.settle(&view, cx);
+        assert_eq!(commands(&played, "get_state").len(), asked, "{end}");
+    }
+}
+
+fn busy(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> bool {
+    view.read_with(cx, |view, _| view.busy() && view.stoppable())
 }
 
 /// An equal message from before is not the one sent.

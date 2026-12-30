@@ -110,6 +110,9 @@ fn queued_text(data: &Value) -> String {
         .join("\n\n")
 }
 
+/// How often Pi is asked whether it is still in a turn the tab has not seen.
+pub(super) const UNSEEN_TURN_CHECK: Duration = Duration::from_secs(2);
+
 /// What a prompt does about the turn the agent may be in.
 #[derive(Clone, Copy, PartialEq)]
 enum Turn {
@@ -1369,6 +1372,7 @@ impl SessionView {
             self.transcript.resume(all.map_or(&[], Vec::as_slice));
         } else {
             self.transcript.running = false;
+            self.live.unseen = None;
         }
         if let Some((prompt, said)) = in_flight {
             let items = &self.transcript.items;
@@ -1696,6 +1700,7 @@ impl SessionView {
                             // now is a new prompt, never a steer.
                             this.live_transcript().running = false;
                             this.transcript.running = false;
+                            this.live.unseen = None;
                             this.live.reply_failed();
                             this.sync_view(cx);
                         }
@@ -2169,8 +2174,14 @@ impl SessionView {
                 .as_ref()
                 .is_some_and(|data| data["disposition"] == "queued")
             {
-                // It steers a turn not seen yet: its row in the queue shows it.
+                // Its row in the queue shows it.
+                let sent = this.live.pending.as_ref().map(|pending| pending.since);
                 this.drop_pending(&text);
+                if !this.transcript.running && this.live.unseen.is_none() {
+                    let since = sent.unwrap_or_else(Instant::now);
+                    this.live.unseen = Some(since);
+                    this.check_unseen_turn(since, cx);
+                }
             } else if reply.is_some() {
                 this.live.reply_acknowledged();
             } else if !lost {
@@ -2180,6 +2191,30 @@ impl SessionView {
                 let handled = reply.is_some_and(|data| data["disposition"] == "handled");
                 this.command_replied(id, handled, cx);
             }
+        });
+    }
+
+    /// Ask Pi whether it is still in the turn not seen `since` then, until the
+    /// tab sees it or it is over: one that fails before it begins says
+    /// nothing, and the end of one can come before the answer that told of it.
+    fn check_unseen_turn(&mut self, since: Instant, cx: &mut Context<Self>) {
+        self.request(json!({"type": "get_state"}), cx, move |this, result, cx| {
+            if this.live.unseen != Some(since) {
+                return;
+            }
+            if !result.is_ok_and(|state| state["isStreaming"] == true) {
+                this.live.unseen = None;
+                return;
+            }
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(UNSEEN_TURN_CHECK).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.live.unseen == Some(since) {
+                        this.check_unseen_turn(since, cx);
+                    }
+                });
+            })
+            .detach();
         });
     }
 
