@@ -3317,9 +3317,10 @@ exec /bin/cat >/dev/null
                 ..Default::default()
             });
         });
+        // Opened with its folder: a plain launch shows the Command center.
         let opening = cx.update(|cx| {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| Workspace::new(None, None, None, window, cx))
+                cx.new(|cx| Workspace::new(Some(root), None, None, window, cx))
             })
         });
         let (handle, workspace) = cx.foreground_executor().block_test(opening).unwrap();
