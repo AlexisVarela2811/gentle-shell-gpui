@@ -225,8 +225,13 @@ impl ProvidersView {
                     .into_any_element(),
             });
         }
+        let installed = self.installed_signed_in(flow);
         match &flow.finished {
-            None if flow.prompt.is_none() => {
+            // Installed, there is still to know whether to sign in.
+            finished
+                if (finished.is_none() && flow.prompt.is_none())
+                    || (*finished == Some(Ok(())) && flow.install && installed.is_none()) =>
+            {
                 column = column.child(
                     h_flex()
                         .gap_2()
@@ -240,18 +245,23 @@ impl ProvidersView {
                 )
             }
             Some(Ok(())) => {
+                let already = installed == Some(true);
                 let says = match (flow.agent, flow.install) {
+                    (_, true) if already => "providers.agent.installed_signed_in",
                     (_, true) => "providers.agent.installed",
                     (Some(_), false) => "providers.agent.signed_in",
                     (None, false) => "providers.flow.signed_in",
                 };
+                let says = notice(
+                    IconName::CircleCheck,
+                    ui::success(),
+                    language::text(cx, says),
+                );
                 column = column
-                    .child(notice(
-                        IconName::CircleCheck,
-                        ui::success(),
-                        language::text(cx, says),
-                    ))
-                    .when(flow.install, |column| {
+                    .child(says.when(flow.install && already, |says| {
+                        says.debug_selector(|| "installed-signed-in".into())
+                    }))
+                    .when(flow.install && !already, |column| {
                         column.child(
                             h_flex().child(
                                 ActionButton::new("sign-in-installed")

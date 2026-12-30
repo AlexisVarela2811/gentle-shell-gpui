@@ -320,11 +320,12 @@ Gentle Shell, Claude and Antigravity can go on in turn with the same session fil
 
 `agent-rpc claude|agy --login --harness ROOT` runs the program's own sign-in (`claude auth login`, or the `agy acp --login` above, in the folders of its sessions) with pipes, no terminal, and says it in the sign-in helper's protocol. `--install` runs the maker's own command (`gentle_core::agent_help::install_command`), its output as `progress`. The app and the server start it from `login/official.rs`.
 
-- **The page:** the first `https` address of the maker (`claude.ai`, `claude.com` or `anthropic.com`; `google.com` for `agy`) becomes `auth_url`, and a `manual_code` prompt comes with it, as the program may end by itself or wait for a code. Any other address is left out, and the app checks it again before it opens it (`agent_help::is_sign_in_page`). When the program ends by itself the prompt is dismissed.
+- **The page:** the first `https` address of the maker (`claude.ai`, `claude.com` or `anthropic.com`; `google.com` for `agy`) becomes `auth_url`, and a `manual_code` prompt comes with it, as the program may end by itself or wait for a code. Any other address is left out, and so is one with a backslash, a space or a control character. What is given and opened is the address as it was checked, not as it was written; the app checks it again before it opens it (`agent_help::page_to_open`), and ignores a `device_code` for these two. An address nothing follows counts as whole after 1 s of quiet. When the program ends by itself the prompt is dismissed.
+- **Done** is said only when the program ended well and `--models` then says that somebody is signed in (`login/official.rs`).
 - **The browser:** `BROWSER=true` on Linux and macOS, so only the app opens the page. On Windows the program may open it too.
-- **The code** goes to the program's input and nowhere else: what the program says last, which is the reason of a failure, is given without it and without addresses.
+- **The code** (at most 8 KiB) goes to the program's input and nowhere else. The reason of a failure is what the program said last, without addresses; when it has 6 characters in a row of the code, in any case, only that it couldn't sign in with that code is said. It is asked again only when the program writes what looks like a question for it.
 - **One at a time** for each program and computer: a lock on `ROOT/login-claude` or `ROOT/login-agy`. Its time changes when one ends well, which is how a server learns of a sign-in done beside it.
-- **Stopping:** `cancel`, or the end of its input, ends the program and all it started.
+- **Stopping:** `cancel`, or the end of its input, ends the program and all it started. So does killing `agent-rpc`: on Linux and macOS a small `sh` waits for that, on Windows its job does it.
 
 ### The tools host of Claude and Antigravity (`agents/tools_host.rs`, `crates/pi-rpc/tools-host/`)
 

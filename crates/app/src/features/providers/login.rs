@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use gentle_core::agent_help::is_sign_in_page;
+use gentle_core::agent_help::page_to_open;
 use gentle_core::list_nav;
 use gentle_core::login_options::default_option;
 use gpui_kit::component::input::InputState;
@@ -66,7 +66,7 @@ impl ProvidersView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = remote::login_target(&machine.fingerprint, &machine.name, cx);
+        let target = remote::login_target(&machine.fingerprint, &machine.name, self.start, cx);
         let name = machine.name.clone();
         let target = match target {
             Ok(target) => {
@@ -78,7 +78,11 @@ impl ProvidersView {
                 return;
             }
         };
-        let unoffered = language::text(cx, "providers.machine.unoffered").replace("{}", &name);
+        let unoffered = match self.start {
+            Some(_) => "providers.agent.older",
+            None => "providers.machine.unoffered",
+        };
+        let unoffered = language::text(cx, unoffered).replace("{}", &name);
         let silent = language::text(cx, "providers.machine.silent").replace("{}", &name);
         self._io = cx.spawn_in(window, async move |this, cx| {
             let started = remote::open_login(target, unoffered, silent, cx)
@@ -142,7 +146,7 @@ impl ProvidersView {
                         None => {
                             let name = self.machine.as_ref().map(|(machine, _)| &machine.name);
                             let why = language::text(cx, "providers.agent.older");
-                            self.notice = name.map(|name| why.replace("{machine}", name));
+                            self.notice = name.map(|name| why.replace("{}", name));
                         }
                     }
                 }
@@ -150,6 +154,7 @@ impl ProvidersView {
             LoginMessage::Prompt { id, prompt } => {
                 if let Some(flow) = &mut self.flow
                     && flow.finished.is_none()
+                    && (flow.agent.is_none() || matches!(prompt, AuthPrompt::ManualCode { .. }))
                 {
                     if let AuthPrompt::Select { options, .. } = &prompt {
                         self.option_cursor =
@@ -169,22 +174,26 @@ impl ProvidersView {
             LoginMessage::Event(event) => {
                 if let Some(flow) = &mut self.flow {
                     match event {
-                        AuthEvent::AuthUrl { url, .. }
-                            if flow
-                                .agent
-                                .is_some_and(|agent| !is_sign_in_page(agent.program(), &url)) =>
-                        {
-                            let why = language::text(cx, "providers.agent.other_page");
-                            flow.finished = Some(Err(why));
-                            flow.prompt = None;
-                            if let Some(helper) = &self.helper {
-                                let _ = helper.request(&LoginRequest::Cancel);
+                        AuthEvent::AuthUrl { url, instructions } => {
+                            // An agent's is checked here too, whoever says it.
+                            let page = match flow.agent {
+                                Some(agent) => page_to_open(agent.program(), &url),
+                                None => Some(url),
+                            };
+                            if let Some(url) = page {
+                                cx.open_url(&url);
+                                flow.auth_url = Some((url, instructions));
+                            } else {
+                                let why = language::text(cx, "providers.agent.other_page");
+                                flow.finished = Some(Err(why));
+                                flow.prompt = None;
+                                if let Some(helper) = &self.helper {
+                                    let _ = helper.request(&LoginRequest::Cancel);
+                                }
                             }
                         }
-                        AuthEvent::AuthUrl { url, instructions } => {
-                            cx.open_url(&url);
-                            flow.auth_url = Some((url, instructions));
-                        }
+                        // No agent signs in with one.
+                        AuthEvent::DeviceCode { .. } if flow.agent.is_some() => {}
                         AuthEvent::DeviceCode {
                             user_code,
                             verification_uri,
@@ -271,13 +280,20 @@ impl ProvidersView {
         cx.notify();
     }
 
+    /// Whether somebody was already signed in to what `flow` installed; `None`
+    /// until that is known.
+    pub(super) fn installed_signed_in(&self, flow: &Flow) -> Option<bool> {
+        let provider = flow.agent?.provider();
+        let row = self.providers.iter().find(|row| row.id == provider)?;
+        (!row.install && !row.checking).then_some(row.configured)
+    }
+
     /// What was just installed is signed in to next.
     pub(super) fn sign_in_to_installed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let agent = self.flow.as_ref().and_then(|flow| flow.agent);
         let mut rows = self.providers.iter();
         let row = agent.and_then(|agent| rows.find(|row| row.id == agent.provider()));
-        if let Some(mut row) = row.cloned() {
-            row.install = false;
+        if let Some(row) = row.cloned() {
             self.begin(&row, true, window, cx);
         }
     }

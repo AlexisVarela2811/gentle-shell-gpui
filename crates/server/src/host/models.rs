@@ -119,8 +119,10 @@ impl Server {
         let started = std::thread::Builder::new()
             .name("models".into())
             .spawn(move || {
-                let changed = server.look_for_models(launch.as_ref());
-                server.models.lock().unwrap().looking = false;
+                let mut changed = server.look_for_models(launch.as_ref());
+                while server.has_to_look_again() {
+                    changed |= server.look_for_models(launch.as_ref());
+                }
                 if changed {
                     server.tell_models_changed();
                 }
@@ -129,6 +131,18 @@ impl Server {
             eprintln!("could not look for models: {error}");
             self.models.lock().unwrap().looking = false;
         }
+    }
+
+    /// Stops looking, unless somebody signed in meanwhile, which what was heard
+    /// can be from before of; whether to look again.
+    fn has_to_look_again(&self) -> bool {
+        let harness = self.paths.dir.join("harness");
+        let models = &mut self.models.lock().unwrap();
+        let mut known = Agent::ALL.into_iter().zip(&models.agents);
+        let again = known
+            .any(|(agent, offer)| offer.signed_in != sign_in_changed(&harness, agent.program()));
+        models.looking = again;
+        again
     }
 
     /// Ask who has to be asked; whether anything changed. `launch` is how the

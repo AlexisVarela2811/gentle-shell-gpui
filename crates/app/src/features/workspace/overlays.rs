@@ -866,8 +866,9 @@ impl Workspace {
                         // in there, on that machine's credentials.
                         if let Some(machine) = self.active_machine(cx) {
                             let logout = Some(screen == Screen::Logout);
-                            let view = cx
-                                .new(|cx| ProvidersView::for_machine(machine, logout, window, cx));
+                            let view = cx.new(|cx| {
+                                ProvidersView::for_machine(machine, logout, None, window, cx)
+                            });
                             self.attach_providers(view, window, cx);
                         } else if let Some(session) = self.active_session() {
                             let agent = session.read(cx);
@@ -1587,7 +1588,7 @@ impl Workspace {
     ) {
         let view = match Self::machine_of(session, cx) {
             Some(machine) => {
-                cx.new(|cx| ProvidersView::for_machine(machine, None, window, cx).starting(start))
+                cx.new(|cx| ProvidersView::for_machine(machine, None, start, window, cx))
             }
             None => {
                 let agent = session.read(cx);
@@ -2497,11 +2498,12 @@ mod tests {
             let (workspace, mut cx, _dir, _) = studio(cx, "straight", hello.clone());
             let tab = workspace.read_with(&cx, |ws, _| ws.active_session().unwrap());
             let page = "https://claude.ai/oauth?x=1";
-            for (install, url) in [
-                (false, "http://claude.ai/oauth"),
-                (false, "https://claude.ai.elsewhere.test/"),
-                (false, page),
-                (true, page),
+            for (install, already, url) in [
+                (false, false, "http://claude.ai/oauth"),
+                (false, false, "https://claude.ai.elsewhere.test/"),
+                (false, false, page),
+                (true, false, page),
+                (true, true, page),
             ] {
                 let (desktop, relay) = relay_pair();
                 cx.update(|_, cx| {
@@ -2538,7 +2540,34 @@ mod tests {
                     says(json!({"type": "done", "provider": "claude-code"}));
                     assert_eq!(next_record(&mut cx, &relay), asked(&LoginRequest::List));
                     cx.run_until_parked();
-                    let next = cx.debug_bounds("sign-in-installed").expect("its Sign in");
+                    // Whether somebody is signed in from before isn't known.
+                    assert!(cx.debug_bounds("sign-in-installed").is_none());
+                    says(row(true));
+                    let oauth = json!({"label": "Claude", "subscription": true});
+                    says(
+                        json!({"type": "providers", "providers": [{"id": "claude-code",
+                        "name": "Claude", "configured": already, "oauth": oauth}]}),
+                    );
+                    let next = if already {
+                        "installed-signed-in"
+                    } else {
+                        "sign-in-installed"
+                    };
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while cx.debug_bounds(next).is_none() {
+                        assert!(Instant::now() < deadline, "{next} isn't shown");
+                        std::thread::sleep(Duration::from_millis(10));
+                        cx.run_until_parked();
+                    }
+                    if already {
+                        assert!(cx.debug_bounds("sign-in-installed").is_none());
+                        let ends = cx.debug_bounds("flow-back").expect("its Done");
+                        cx.simulate_click(ends.center(), Default::default());
+                        cx.run_until_parked();
+                        workspace.read_with(&cx, |ws, _| assert!(ws.overlay.is_none()));
+                        continue;
+                    }
+                    let next = cx.debug_bounds(next).unwrap();
                     cx.simulate_click(next.center(), Default::default());
                 }
                 assert_eq!(next_record(&mut cx, &relay), asked(&login));
@@ -2550,11 +2579,133 @@ mod tests {
                         std::thread::sleep(Duration::from_millis(10));
                         cx.run_until_parked();
                     }
+                    // Done, one click goes back to the conversation.
+                    says(json!({"type": "done", "provider": "claude-code"}));
+                    assert_eq!(next_record(&mut cx, &relay), asked(&LoginRequest::List));
+                    cx.run_until_parked();
+                    let ends = cx.debug_bounds("flow-back").expect("its Done");
+                    cx.simulate_click(ends.center(), Default::default());
+                    cx.run_until_parked();
+                    workspace.read_with(&cx, |ws, _| assert!(ws.overlay.is_none()));
                 } else {
                     assert_eq!(next_record(&mut cx, &relay), asked(&LoginRequest::Cancel));
                     assert_eq!(cx.opened_url(), None, "{url}");
                 }
                 cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
+            }
+        }
+
+        /// A machine that lies opens nothing here and copies nothing: an
+        /// agent's sign-in has only the page of its maker.
+        #[gpui_kit::test]
+        fn a_lying_machine_opens_nothing(cx: &mut TestAppContext) {
+            use crate::features::session::SessionEvent;
+            use pi_rpc::LoginRequest;
+            use pi_rpc::remote::relay::Agent;
+            let hello = json!({"type":"hello", "version":1, "login":true});
+            let (workspace, mut cx, _dir, _) = studio(cx, "lying", hello.clone());
+            let tab = workspace.read_with(&cx, |ws, _| ws.active_session().unwrap());
+            for event in [
+                json!({"type": "device_code", "userCode": "AB",
+                    "verificationUri": "http://evil.test/x"}),
+                json!({"type": "auth_url", "url": "https://claude.ai\\@evil.test/x"}),
+            ] {
+                let (desktop, relay) = relay_pair();
+                cx.update(|_, cx| {
+                    let queue = &mut cx.global_mut::<TestLoginConnections>().0;
+                    queue.push_back((desktop, hello.clone()));
+                });
+                tab.update(&mut cx, |_, cx| {
+                    cx.emit(SessionEvent::SignIn(Agent::Claude))
+                });
+                assert_eq!(next_record(&mut cx, &relay), wire::login_open("login"));
+                relay.send(&wire::login_opened("login")).unwrap();
+                let list = wire::login_input("login", &LoginRequest::List);
+                assert_eq!(next_record(&mut cx, &relay), list);
+                let says =
+                    |message: Value| relay.send(&wire::login_message("login", &message)).unwrap();
+                says(
+                    json!({"type": "providers", "providers": [{"id": "claude-code",
+                    "name": "Claude", "configured": false,
+                    "oauth": {"label": "Claude", "subscription": true}}]}),
+                );
+                next_record(&mut cx, &relay);
+                says(json!({"type": "event", "event": event}));
+                // It asks for the list again once this is read.
+                says(json!({"type": "done", "provider": "claude-code"}));
+                while next_record(&mut cx, &relay) != list {}
+                assert_eq!(cx.opened_url(), None, "{event}");
+                let copied = cx.update(|_, cx| cx.read_from_clipboard());
+                assert!(copied.is_none(), "{event}");
+                cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.close_overlay(window, cx)));
+            }
+        }
+
+        /// From the list of providers, one that ended goes back to it.
+        #[gpui_kit::test]
+        fn a_sign_in_from_the_list_goes_back_to_it(cx: &mut TestAppContext) {
+            use pi_rpc::LoginRequest;
+            let hello = json!({"type":"hello", "version":1, "login":true});
+            let (workspace, mut cx, _dir, _) = studio(cx, "from-list", hello.clone());
+            let (desktop, relay) = relay_pair();
+            cx.update(|window, cx| {
+                let queue = &mut cx.global_mut::<TestLoginConnections>().0;
+                queue.push_back((desktop, hello));
+                workspace.update(cx, |ws, cx| ws.open_providers(window, cx));
+            });
+            next_record(&mut cx, &relay);
+            relay.send(&wire::login_opened("login")).unwrap();
+            next_record(&mut cx, &relay);
+            let row = json!({"type": "providers", "providers": [{"id": "claude-code",
+                "name": "Claude", "configured": false, "install": true}]});
+            relay.send(&wire::login_message("login", &row)).unwrap();
+            let view = sign_in(&workspace, &mut cx);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while cx.debug_bounds("install-claude-code").is_none() {
+                assert!(Instant::now() < deadline, "its row isn't shown");
+                std::thread::sleep(Duration::from_millis(10));
+                cx.run_until_parked();
+            }
+            let row = cx.debug_bounds("install-claude-code").unwrap();
+            cx.simulate_click(row.center(), Default::default());
+            next_record(&mut cx, &relay);
+            let done = json!({"type": "done", "provider": "claude-code"});
+            relay.send(&wire::login_message("login", &done)).unwrap();
+            let list = wire::login_input("login", &LoginRequest::List);
+            assert_eq!(next_record(&mut cx, &relay), list);
+            cx.run_until_parked();
+            let back = cx.debug_bounds("flow-back").expect("its Back");
+            cx.simulate_click(back.center(), Default::default());
+            cx.run_until_parked();
+            assert_eq!(sign_in(&workspace, &mut cx), view);
+            assert!(cx.debug_bounds("install-claude-code").is_some());
+        }
+
+        /// Where it can't sign in to an agent it says so, and nothing of Gentle
+        /// Shell's sign-in, which is no use to it.
+        #[gpui_kit::test]
+        fn an_agent_that_cant_be_signed_in_to_there_says_so(cx: &mut TestAppContext) {
+            use crate::features::session::SessionEvent;
+            use pi_rpc::remote::relay::Agent;
+            let hello = json!({"type":"hello", "version":1, "exec":true});
+            let (workspace, mut cx, _dir, fingerprint) = studio(cx, "no-agent", hello);
+            let tab = workspace.read_with(&cx, |ws, _| ws.active_session().unwrap());
+            for expected in [
+                "The server on studio is too old to sign in from here. Update it and try again.",
+                "studio isn't connected. Connect to it and try again.",
+            ] {
+                tab.update(&mut cx, |_, cx| {
+                    cx.emit(SessionEvent::SignIn(Agent::Claude))
+                });
+                cx.run_until_parked();
+                sign_in(&workspace, &mut cx).read_with(&cx, |view, _| {
+                    assert_eq!(view.machine_refusal(), Some(expected));
+                });
+                assert!(cx.debug_bounds("providers-machine-terminal").is_none());
+                cx.update(|window, cx| {
+                    workspace.update(cx, |ws, cx| ws.close_overlay(window, cx));
+                    remote::remove_machine(&fingerprint, cx);
+                });
             }
         }
 

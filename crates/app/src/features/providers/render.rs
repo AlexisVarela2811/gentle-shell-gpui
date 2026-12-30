@@ -108,7 +108,8 @@ impl Render for ProvidersView {
             v_flex()
                 .gap_3()
                 .child(notice(IconName::SquareTerminal, ui::accent(), why.clone()))
-                .child(
+                // Nothing to do in one for an agent.
+                .children(self.start.is_none().then(|| {
                     h_flex().child(
                         ActionButton::new("providers-machine-terminal")
                             .debug_selector(|| "providers-machine-terminal".into())
@@ -123,8 +124,8 @@ impl Render for ProvidersView {
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.emit(ProvidersEvent::MachineTerminal(open.clone()))
                             })),
-                    ),
-                )
+                    )
+                }))
                 .into_any_element()
         } else if let Some((cwd, backend)) = &self.remote {
             let (cwd, label) = (cwd.clone(), backend.label());
@@ -245,6 +246,11 @@ impl Render for ProvidersView {
                 .into_any_element()
         };
         let flow_finished = self.flow.as_ref().map(|f| f.finished.is_some());
+        let leaves = self.straight
+            && self.flow.as_ref().is_some_and(|flow| {
+                flow.finished == Some(Ok(()))
+                    && (!flow.install || self.installed_signed_in(flow) == Some(true))
+            });
         let (backdrop, panel) = ui::workspace_screen(Some(640.));
         backdrop
             .occlude()
@@ -326,20 +332,28 @@ impl Render for ProvidersView {
                                 .child(div().flex_1())
                                 .child(
                                     ActionButton::new("flow-back")
+                                        .debug_selector(|| "flow-back".into())
                                         .small()
-                                        .icon(Icon::new(if finished {
+                                        .icon(Icon::new(if leaves {
+                                            IconName::Check
+                                        } else if finished {
                                             IconName::ArrowLeft
                                         } else {
                                             IconName::X
                                         }))
-                                        .label(if finished {
+                                        .label(if leaves {
+                                            language::text(cx, "providers.done")
+                                        } else if finished {
                                             language::text(cx, "providers.back")
                                         } else {
                                             language::text(cx, "providers.cancel")
                                         })
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.cancel_flow(cx)),
-                                        ),
+                                        .on_click(cx.listener(
+                                            move |this, _, _, cx| match leaves {
+                                                true => cx.emit(ProvidersEvent::Close),
+                                                false => this.cancel_flow(cx),
+                                            },
+                                        )),
                                 ),
                         )
                     }),

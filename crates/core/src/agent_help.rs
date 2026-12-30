@@ -47,24 +47,27 @@ pub fn install_command(program: &str, os: &str) -> Option<&'static str> {
     })
 }
 
-/// Whether `url` can be the page where the user of `program` signs in: https,
-/// on a site of its maker.
-pub fn is_sign_in_page(program: &str, url: &str) -> bool {
+/// The page to open when `url` can be the one where the user of `program` signs
+/// in: https, on a site of its maker. As it was read here, and only when there
+/// is one way to read it: who opens it could take another site from it.
+pub fn page_to_open(program: &str, url: &str) -> Option<String> {
     let sites: &[&str] = match program {
         "claude" => &["claude.ai", "claude.com", "anthropic.com"],
         "agy" => &["google.com"],
         _ => &[],
     };
-    let Ok(url) = url::Url::parse(url) else {
-        return false;
-    };
+    if url.contains(|c: char| c == '\\' || c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let url = url::Url::parse(url).ok()?;
     let plain = url.username().is_empty() && url.password().is_none() && url.port().is_none();
     let host = url.host_str().unwrap_or_default();
     let is_theirs = |site: &&str| {
         let under = host.strip_suffix(site);
         under.is_some_and(|under| under.is_empty() || under.ends_with('.'))
     };
-    url.scheme() == "https" && plain && sites.iter().any(is_theirs)
+    let is_page = url.scheme() == "https" && plain && sites.iter().any(is_theirs);
+    is_page.then(|| url.into())
 }
 
 /// The page to sign in to `program`: the first of its maker's in what it has
@@ -76,7 +79,7 @@ pub fn sign_in_page(program: &str, said: &str, whole: bool) -> Option<String> {
         let ends = |c: char| c.is_whitespace() || c.is_control() || "\"'<>`".contains(c);
         let end = rest.find(ends).or(whole.then_some(rest.len()))?;
         let url = rest[..end].trim_end_matches(['.', ',', ';', ')', ']']);
-        is_sign_in_page(program, url).then(|| url.to_string())
+        page_to_open(program, url)
     })
 }
 
@@ -89,35 +92,37 @@ pub fn plain(said: &str) -> String {
 }
 
 /// The last line of `said` with something in it, to say why a program failed:
-/// without addresses, nor any part of the `codes` it was given.
-pub fn last_line(said: &str, codes: &[String]) -> Option<String> {
+/// without addresses.
+pub fn last_line(said: &str) -> Option<String> {
     static ADDRESS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)https?://\S*").unwrap());
     const LONGEST: usize = 300;
     let said = plain(said);
     let lines = said.split(['\n', '\r']).rev();
     lines
         .map(|line| {
-            let mut line = ADDRESS.replace_all(line, "").into_owned();
-            for code in codes {
-                // An address holds it escaped, and the program may say it both
-                // ways or only a part.
-                let unescaped = code.replace("%2F", "/").replace("%2f", "/");
-                let mut parts: Vec<&str> = [code.as_str(), &unescaped]
-                    .into_iter()
-                    .flat_map(|code| {
-                        code.split(|c: char| !c.is_alphanumeric() && !"-_".contains(c))
-                    })
-                    .filter(|part| part.len() > 5)
-                    .collect();
-                parts.extend([code.as_str()].iter().filter(|code| !code.is_empty()));
-                parts.sort_by_key(|part| std::cmp::Reverse(part.len()));
-                for part in parts {
-                    line = line.replace(part, "…");
-                }
-            }
+            let line = ADDRESS.replace_all(line, "");
             line.trim().chars().take(LONGEST).collect::<String>()
         })
         .find(|line| !line.is_empty())
+}
+
+/// Whether `line` has a part of `code` that tells of it: 6 characters in a row,
+/// in any case, or all of a shorter one.
+pub fn has_code(line: &str, code: &str) -> bool {
+    let letters = |text: &str| text.to_lowercase().chars().collect::<Vec<_>>();
+    let (line, code) = (letters(line), letters(code));
+    let run = code.len().min(6);
+    run > 0 && (code.windows(run)).any(|part| line.windows(run).any(|it| it == part))
+}
+
+/// Whether `said` ends with a question for the code, on a line left open. More
+/// is left open than questions: "Verifying the code...".
+pub fn asks_for_code(said: &str) -> bool {
+    let said = plain(said).to_lowercase();
+    let line = said.rsplit(['\n', '\r']).next().unwrap_or_default().trim();
+    line.contains("paste")
+        || line.ends_with(['>', ':', '?'])
+        || line.contains("code") && !line.ends_with(['.', '…'])
 }
 
 #[cfg(test)]
@@ -159,11 +164,12 @@ mod tests {
         for (program, url) in [
             ("claude", "https://claude.ai/oauth/authorize?code=true"),
             ("claude", "https://platform.claude.com/x"),
-            ("claude", "https://CONSOLE.anthropic.com/"),
             ("agy", "https://accounts.google.com/o/oauth2/auth?a=b"),
         ] {
-            assert!(is_sign_in_page(program, url), "{url}");
+            assert_eq!(page_to_open(program, url).as_deref(), Some(url));
         }
+        let read = page_to_open("claude", "https:CONSOLE.anthropic.com");
+        assert_eq!(read.as_deref(), Some("https://console.anthropic.com/"));
         for (program, url) in [
             ("claude", "http://claude.ai/oauth"),
             ("claude", "https://accounts.google.com/"),
@@ -174,10 +180,15 @@ mod tests {
             ("claude", "https://user:x@claude.ai/"),
             ("claude", "https://claude.ai:8443/"),
             ("claude", "https://example.com\\@claude.ai/"),
+            ("claude", "https://claude.ai\\@example.com/x"),
+            ("claude", "https://claude.ai/a\\b"),
+            ("claude", " https://claude.ai/"),
+            ("claude", "https://claude.ai/a\tb"),
+            ("claude", "https://claude.ai/\u{a0}"),
             ("claude", "file:///claude.ai"),
             ("other", "https://claude.ai/"),
         ] {
-            assert!(!is_sign_in_page(program, url), "{url}");
+            assert_eq!(page_to_open(program, url), None, "{url}");
         }
     }
 
@@ -208,26 +219,52 @@ mod tests {
     }
 
     #[test]
-    fn the_last_line_has_neither_the_code_nor_an_address() {
-        let codes = ["abcdef123#state-456".to_string()];
+    fn the_last_line_has_no_address() {
         for (said, line) in [
-            ("one\n\x1b[31mtwo\x1b[0m\n\n", "two"),
+            ("one\n\x1b[31mtwo\x1b[0m\n\n", Some("two")),
+            ("Loading\rNot now", Some("Not now")),
             (
-                "Loading\rBad code abcdef123#state-456 (state-456)",
-                "Bad code … (…)",
+                "See https://claude.ai/x?code=abc for more",
+                Some("See  for more"),
             ),
-            ("Bad code: abcdef123", "Bad code: …"),
-            (
-                "See https://claude.ai/x?code=abcdef123 for more",
-                "See  for more",
-            ),
+            (" \n\x1b[0m\n", None),
         ] {
-            assert_eq!(last_line(said, &codes).as_deref(), Some(line), "{said:?}");
+            assert_eq!(last_line(said).as_deref(), line, "{said:?}");
         }
-        assert_eq!(last_line(" \n\x1b[0m\n", &codes), None);
-        let address = ["http://localhost:1/?code=4%2F0AbCdEfGh&scope=x".to_string()];
-        let said = last_line("no such grant 4/0AbCdEfGh", &address).unwrap();
-        assert!(!said.contains("0AbCdEfGh"), "{said}");
+    }
+
+    #[test]
+    fn a_part_of_the_code_is_found_in_any_case() {
+        let code = "abcDEF123#state-456";
+        for line in ["Bad ABCdef", "(state-4)", "x3#stat"] {
+            assert!(has_code(line, code), "{line}");
+        }
+        assert!(!has_code("abcde stat- No network", code));
+        assert!(has_code("no such 123", "123") && !has_code("anything", ""));
+        // An address holds it escaped, and the program may say it so or not.
+        let address = "http://localhost:1/?code=4%2F0AbCdEfGh&scope=x";
+        assert!(has_code("no such grant 4/0AbCdEfGh", address));
+    }
+
+    #[test]
+    fn only_a_question_asks_for_the_code() {
+        for said in [
+            "Not good.\nPaste it here",
+            "Enter the code",
+            "\x1b[1mTry again:\x1b[0m ",
+            "> ",
+        ] {
+            assert!(asks_for_code(said), "{said:?}");
+        }
+        for said in [
+            "Verifying...",
+            "Checking the code…",
+            "Paste:\nOne moment",
+            "Paste:\n",
+            "",
+        ] {
+            assert!(!asks_for_code(said), "{said:?}");
+        }
     }
 
     #[test]
