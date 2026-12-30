@@ -40,8 +40,14 @@ switch ($env:PROCESSOR_ARCHITECTURE) {
 }
 
 if (-not $Version) {
-    $latest = Invoke-RestMethod -UseBasicParsing "https://api.github.com/repos/$repo/releases/latest"
-    $Version = $latest.tag_name -replace '^v', ''
+    # The page's redirect, not the API: the API's anonymous quota is shared by
+    # everyone on the same network and answers 403 once it is spent.
+    $request = [Net.WebRequest]::Create("https://github.com/$repo/releases/latest")
+    $request.AllowAutoRedirect = $false
+    $response = $request.GetResponse()
+    $Version = ([string]$response.Headers['Location'] -split '/releases/tag/')[-1]
+    $response.Close()
+    if ($Version -notmatch '^v\d') { throw "Could not read the latest release of $repo; pass -Version" }
 }
 $Version = $Version -replace '^v', ''
 $base = if ($env:GENTLE_SHELL_SERVER_BASE_URL) { $env:GENTLE_SHELL_SERVER_BASE_URL } else { "https://github.com/$repo/releases/download/v$Version" }
