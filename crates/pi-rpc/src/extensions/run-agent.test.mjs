@@ -547,21 +547,7 @@ async function reviewer() {
 /** What a session shows of its models and providers. */
 const shows = (registry) => [registry.getAvailable(), registry.getAll()].map((models) => models.map(({ provider, id }) => `${provider}/${id}`));
 
-/** Why the tests of a review by Claude wait. */
-const LATER = "Claude's reviews are off in this version";
-
-test('a review with Claude or Antigravity is refused with the reason', real, async (t) => {
-  const { registry, review } = await reviewer();
-  const pi = await session(t, { registry });
-  await pi.tell('tool_call', { toolName: 'gentle_review_run', input: {} });
-  const claude = await review('x');
-  assert.deepEqual([claude.kind, claude.message], ['refused', "Reviewer completion failed for review-risk: Claude can't do reviews in this version yet. Choose another model for this role."]);
-  const agy = await review('x', { selection: 'antigravity/gemini' });
-  assert.match(agy.message, /Antigravity can't do reviews/);
-  assert.ok(!pi.seen().some(({ method }) => method === 'review/run'));
-});
-
-test('Claude does a review of Gentle Shell, and only there is it a provider', { ...real, skip: LATER }, async (t) => {
+test('Claude does a review of Gentle Shell, and only there is it a provider', real, async (t) => {
   const { registry, review } = await reviewer();
   const pi = await session(t, { registry });
   const before = shows(registry);
@@ -586,7 +572,7 @@ test('Claude does a review of Gentle Shell, and only there is it a provider', { 
   }
 });
 
-test('a review Claude cannot do says why, and one that is stopped ends', { ...real, skip: LATER }, async (t) => {
+test('a review Claude cannot do says why, and one that is stopped ends', real, async (t) => {
   const { registry, review } = await reviewer();
   const pi = await session(t, { registry });
   await pi.tell('tool_call', { toolName: 'gentle_review_run', input: {} });
@@ -636,7 +622,7 @@ process.stdin.on('data', (data) => { prompt += data; }).on('end', () => {
 });
 `;
 
-test('with the real engine Claude does a review of Gentle Shell', { ...real, skip: LATER }, async (t) => {
+test('with the real engine Claude does a review of Gentle Shell', { ...real, skip: real.skip || (ENGINE ? process.platform === 'win32' : 'no engine given') }, async (t) => {
   const { registry, review } = await reviewer();
   const dir = folder(t);
   mkdirSync(join(dir, 'config'));

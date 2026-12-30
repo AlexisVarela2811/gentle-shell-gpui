@@ -27,8 +27,6 @@ const STOP_COMMAND = 'gentle-run-agents:stop';
 const QUESTION_MARK = 'gentle-run-agents:question:';
 /** Who Gentle Shell can't run: only the engine knows these. */
 const OTHERS = ['claude-code', 'antigravity'];
-/** Whether the user's Claude does reviews. Off until they are ready. */
-const CLAUDE_REVIEWS = false;
 /** The tools of Gentle Shell that run its reviewers. */
 const REVIEWS = ['gentle_review_run', 'gentle_review_capture', 'gentle_review_capture_group'];
 const ACTIVE = ['running', 'queued', 'waiting'];
@@ -77,7 +75,6 @@ function reviewer(provider, ids, engine) {
     const message = { role: 'assistant', api: model.api, provider, model: model.id, timestamp: Date.now(), content: [], usage: {} };
     try {
       if (provider !== 'claude-code') throw new Error("Antigravity can't do reviews: it can't run without its tools. Choose another model for this role.");
-      if (!CLAUDE_REVIEWS) throw new Error("Claude can't do reviews in this version yet. Choose another model for this role.");
       const prompt = messages.flatMap(({ content }) => content).map(({ text }) => text).join('');
       const { text, usage, cost } = await engine.request('review/run', { model: model.id, effort: reasoning, system: systemPrompt, prompt }, {
         signal,
