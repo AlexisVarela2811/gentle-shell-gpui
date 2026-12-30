@@ -7,6 +7,10 @@ use crate::agents::tools::{self, ENGRAM, Hunk, diff, gentle, gentle_args, text};
 /// The lines around a change that a diff shows, as Pi's does.
 const AROUND: usize = 4;
 
+/// What agy can call [`ENGRAM`], seen in 1.6.5: the harness's plugin that has
+/// it, and its name there.
+pub(super) const PLUGINS_ENGRAM: &str = "gentle-ai-engram_engram";
+
 /// The tool of the MCP server `server` that `call` calls, if it does.
 fn of_server<'a>(call: &'a Value, server: &str) -> Option<&'a str> {
     let (tool, input) = (call["name"].as_str()?, &call["rawInput"]);
@@ -24,14 +28,17 @@ fn of_gentle<'a>(call: &'a Value, server: Option<&str>) -> Option<&'a str> {
     of_server(call, server?).filter(|tool| gentle(tool).is_some())
 }
 
-/// Whether it is a tool of the user's memory that needs no permission.
+/// Whether it is a tool of the user's memory that needs no permission. Only
+/// by the whole name of its server: one like it is someone else's.
 pub(super) fn is_memory(call: &Value) -> bool {
     let input = &call["rawInput"];
     let args = match call["name"].as_str() {
         Some("call_mcp_tool") => &input["Arguments"],
         _ => input,
     };
-    of_server(call, ENGRAM).is_some_and(|tool| tools::is_memory(tool, args))
+    [ENGRAM, PLUGINS_ENGRAM]
+        .into_iter()
+        .any(|server| of_server(call, server).is_some_and(|tool| tools::is_memory(tool, args)))
 }
 
 pub(super) fn is_gentles(call: &Value, server: Option<&str>) -> bool {

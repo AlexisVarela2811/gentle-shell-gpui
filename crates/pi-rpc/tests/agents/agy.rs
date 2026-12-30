@@ -594,6 +594,13 @@ fn tools_show_as_pis_cards() {
             none.clone(),
             none.clone(),
         ),
+        // The harness's Engram, as 1.6.5 can call it.
+        (
+            "mcp_gentle-ai-engram_engram_mem_context",
+            none.clone(),
+            none.clone(),
+            none.clone(),
+        ),
     ];
     let mut steps = vec![want_prompt("p"), thought("Reading."), used(100)];
     for (n, (name, input, start, end)) in calls.iter().enumerate() {
@@ -623,6 +630,7 @@ fn tools_show_as_pis_cards() {
             ("web_search", json!({"query": "q"})),
             ("read", json!({"path": path})),
             ("manage_task", json!({"Action": "list"})),
+            ("mem_context", json!({})),
         ]
     );
     let ends = pi.all("tool_execution_end");
@@ -639,7 +647,8 @@ fn tools_show_as_pis_cards() {
     let failed = ends.iter().map(|end| end["isError"] == true);
     let failed: Vec<_> = failed.collect();
     // The command exited with 3.
-    let expected = [false, false, false, true, true, false, false, false, false];
+    let mut expected = [false; 10];
+    (expected[3], expected[4]) = (true, true);
     assert_eq!(failed, expected);
     let first = pi.messages("assistant")[0];
     assert_eq!(first["content"][0]["type"], "thinking");

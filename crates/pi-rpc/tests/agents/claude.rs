@@ -637,29 +637,31 @@ fn a_turn_claude_starts_by_itself_shows() {
 
 #[test]
 fn not_being_logged_in_says_what_to_run() {
-    let folder = with_claude();
-    let error = "Not logged in · Please run /login";
-    folder.script(
-        1,
-        &[
-            want_user("p"),
-            json!({"say": {"type": "assistant", "parent_tool_use_id": null,
-                "error": "authentication_failed", "is_api_error_message": true,
-                "message": {"id": "e", "model": "<synthetic>", "content": [text(error)]}}}),
-            json!({"say": {"type": "result", "subtype": "success", "is_error": true,
-                "terminal_reason": "api_error", "result": error, "total_cost_usd": 0}}),
-        ],
-    );
-    let mut pi = folder.start();
-    pi.prompt("hi");
-    assert_eq!(pi.settled()["aborted"], false);
-    let said = pi.messages("assistant");
-    assert_eq!(said.len(), 1);
-    assert_eq!(said[0]["stopReason"], "error");
-    assert_eq!(
-        said[0]["errorMessage"],
-        format!("{error}\nRun `claude auth login` in a terminal, then send your message again.")
-    );
+    for error in [
+        "Not logged in · Please run /login",
+        "Failed to authenticate: OAuth session expired and could not be refreshed",
+    ] {
+        let folder = with_claude();
+        folder.script(
+            1,
+            &[
+                want_user("p"),
+                json!({"say": {"type": "assistant", "parent_tool_use_id": null,
+                    "error": "authentication_failed", "is_api_error_message": true,
+                    "message": {"id": "e", "model": "<synthetic>", "content": [text(error)]}}}),
+                json!({"say": {"type": "result", "subtype": "success", "is_error": true,
+                    "terminal_reason": "api_error", "result": error, "total_cost_usd": 0}}),
+            ],
+        );
+        let mut pi = folder.start();
+        pi.prompt("hi");
+        assert_eq!(pi.settled()["aborted"], false);
+        let said = pi.messages("assistant");
+        assert_eq!(said.len(), 1);
+        assert_eq!(said[0]["stopReason"], "error");
+        let run = "Run `claude auth login` in a terminal, then send your message again.";
+        assert_eq!(said[0]["errorMessage"], format!("{error}\n{run}"));
+    }
 }
 
 #[test]
@@ -1230,6 +1232,37 @@ fn stopping_settles_before_it_answers() {
     // Nothing to stop: answered, and nothing settles.
     pi.get(json!({"type": "abort"}));
     assert_eq!(pi.all("agent_settled").len(), 2);
+}
+
+/// Claude ends a call that never reached us with words for the model. Those of
+/// its own tools stay.
+#[test]
+fn a_stopped_card_of_ours_says_who_stopped_it() {
+    let theirs = "The user doesn't want to proceed with this tool use.";
+    for (name, shown) in [
+        ("mcp__gentle__gentle_ui", "The user stopped the turn."),
+        ("Bash", theirs),
+    ] {
+        let folder = with_claude();
+        let mut steps = vec![want_user("p")];
+        steps.extend(message("m", &[tool("t1", name, json!({}))]));
+        steps.push(want_control("interrupt", "x"));
+        steps.push(
+            json!({"say": {"type": "user", "parent_tool_use_id": null, "message": {
+            "role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+                "content": theirs, "is_error": true}]}}}),
+        );
+        steps.push(say_ok("x", json!({"still_queued": []})));
+        steps.push(stopped());
+        folder.script(1, &steps);
+        let mut pi = folder.start();
+        pi.prompt("draw");
+        pi.until(json!({"type": "tool_execution_start"}));
+        pi.get(json!({"type": "abort"}));
+        let end = pi.all("tool_execution_end")[0];
+        assert_eq!(end["result"]["content"], json!([text(shown)]), "{name}");
+        assert_eq!(end["isError"], true);
+    }
 }
 
 /// Claude answers an interrupt that comes before the prompt started with the

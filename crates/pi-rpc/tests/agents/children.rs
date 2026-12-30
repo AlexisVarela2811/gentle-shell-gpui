@@ -962,7 +962,12 @@ fn antigravity_is_refused_what_the_role_does_not_have() {
     }
     assert_eq!(
         child.prompts(),
-        ["You are the reviewer.\n\n# Your task\n\nYour task:\n\nReview"]
+        [
+            "You are the reviewer.\n\nYou can't run commands here: asking for one ends your \
+            work without an answer. If you have no other tool to list a folder or to search, \
+            read the files you know of, and say in your answer what you couldn't see.\n\n\
+            # Your task\n\nYour task:\n\nReview"
+        ]
     );
     assert_eq!(child.sent("session/new")[0]["mcpServers"], json!([]));
     let set = child.sent("session/set_config_option");
@@ -1078,6 +1083,11 @@ fn one_that_is_silent_after_a_tool_failed_says_which_no_it_was() {
     let why =
         "it ended without an answer after its tool write_to_file failed: user denied write_file";
     assert!(said.ends_with(why), "{said}");
+    // It has commands: nothing to tell it about them.
+    assert_eq!(
+        child.prompts(),
+        ["You are the explorer.\n\n# Your task\n\nYour task:\n\nx"]
+    );
 }
 
 // ── The definitions ───────────────────────────────────────────────────────

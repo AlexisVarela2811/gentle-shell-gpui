@@ -17,7 +17,7 @@ use super::grants::{self, Guard};
 use super::pi::{End, Pi, Usage};
 use super::questions::{Next, Questions};
 use super::subagents::Task;
-use super::tools::{ENGRAM, is_memory};
+use super::tools::{ENGRAM, STOPPED, is_memory};
 use super::{
     ALLOW, ALLOW_SESSION, Agent, Answer, DENY, Dialog, Link, Message, Model, Options, Reply, Spec,
     now_ms, permission_title, roles, uuid,
@@ -462,8 +462,8 @@ impl Claude {
         if std::mem::replace(&mut self.failed, true) {
             return;
         }
-        if error.contains("/login") {
-            // Its own words are for its own screen.
+        if error.contains("/login") || error.contains("OAuth session expired") {
+            // Its own words are for its own screen, or don't say what to do.
             error
                 .push_str("\nRun `claude auth login` in a terminal, then send your message again.");
         }
@@ -490,8 +490,15 @@ impl Claude {
             };
             self.close_unstreamed(pi);
             let result = &record["tool_use_result"];
-            let content = tools::content(&call.tool, &block["content"], result);
-            let details = if self.options.gentle.is_some() && tools::is_gentles(&call.tool) {
+            let gentle = self.options.gentle.is_some() && tools::is_gentles(&call.tool);
+            let is_error = block["is_error"] == true;
+            let content = if gentle && is_error && pi.stopping() {
+                // Claude's words then are for the model.
+                crate::agents::tools::text(STOPPED)
+            } else {
+                tools::content(&call.tool, &block["content"], result)
+            };
+            let details = if gentle {
                 let args = tools::args(&call.tool, &call.input);
                 let task = pi.subagents.of_call(tools::name(&call.tool), &args);
                 task.map_or(json!({}), |task| task.details())
@@ -502,7 +509,7 @@ impl Claude {
                     None => tools::details(&call.tool, &call.input, result),
                 }
             };
-            pi.tool_end(id, content, details, block["is_error"] == true);
+            pi.tool_end(id, content, details, is_error);
         }
     }
 

@@ -27,6 +27,9 @@ const GENTLE: [(&str, &str); 8] = [
     ("ask_user_question", "ask_user_question"),
 ];
 
+/// What the card of a call says when the user stopped the turn.
+pub(super) const STOPPED: &str = "The user stopped the turn.";
+
 /// The server of the user's memory that the harness gives both agents.
 pub(super) const ENGRAM: &str = "engram";
 /// Its tools that need no permission: the ones that read, and those that keep

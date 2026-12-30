@@ -17,7 +17,7 @@ use super::grants;
 use super::pi::{End, Pi, Usage};
 use super::questions::{Given, Next, Questions};
 use super::subagents::Task;
-use super::tools::RUN;
+use super::tools::{ENGRAM, RUN};
 use super::{
     ALLOW, ALLOW_SESSION, Agent, Answer, DENY, Dialog, Link, Message, Model, Options, Reply, Spec,
     mcp, permission_title, roles, uuid,
@@ -38,6 +38,12 @@ pub(super) const SPEC: Spec = Spec {
 const NO_SUCH_METHOD: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 const NOT_SIGNED_IN: i64 = -32000;
+
+/// What a role without commands is told. agy 1.6.5 lists folders and searches
+/// with commands, and a refused one ends its turn without a word.
+const NO_COMMANDS: &str = "You can't run commands here: asking for one ends your work without an \
+    answer. If you have no other tool to list a folder or to search, read the files you know of, \
+    and say in your answer what you couldn't see.";
 
 /// What we asked agy and it hasn't answered.
 enum Asked {
@@ -335,6 +341,9 @@ impl Agy {
         let servers = self.mcp_servers();
         let names = servers.iter().filter_map(|server| server["name"].as_str());
         self.servers = names.map(String::from).collect();
+        if self.servers.iter().any(|name| name == ENGRAM) {
+            self.servers.push(tools::PLUGINS_ENGRAM.into());
+        }
         let mut params = json!({"cwd": self.cwd, "mcpServers": servers});
         let method = match &pi.log.native {
             Some(native) => {
@@ -787,7 +796,10 @@ impl Agent for Agy {
         self.cwd = cwd.into();
         if let Some(file) = &self.options.role_prompt {
             let role = std::fs::read_to_string(file);
-            let role = role.with_context(|| format!("Couldn't read {}", file.display()))?;
+            let mut role = role.with_context(|| format!("Couldn't read {}", file.display()))?;
+            if !self.options.allows("bash", "run_command") {
+                role += &format!("\n\n{NO_COMMANDS}");
+            }
             self.role = Some(role);
         }
         let mut command = crate::command(self.options.program()?);

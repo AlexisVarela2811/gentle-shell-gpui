@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -51,7 +52,7 @@ impl Launch {
 
 /// What comes from the pipes.
 pub(super) enum Event {
-    Open { conn: u64, stream: TcpStream },
+    Open { conn: u64, stream: Arc<TcpStream> },
     Line { conn: u64, record: Value },
     Closed { conn: u64 },
 }
@@ -119,7 +120,7 @@ pub(super) struct Server {
 }
 
 enum Client {
-    Pipe(TcpStream),
+    Pipe(Arc<TcpStream>),
     Stdout,
 }
 
@@ -127,7 +128,7 @@ impl Client {
     /// Writes `line` in one piece: that is what the other side reads.
     fn write(&mut self, line: &str) -> std::io::Result<()> {
         match self {
-            Self::Pipe(stream) => stream.write_all(line.as_bytes()),
+            Self::Pipe(stream) => (&**stream).write_all(line.as_bytes()),
             Self::Stdout => {
                 let mut out = std::io::stdout().lock();
                 out.write_all(line.as_bytes())?;
@@ -352,8 +353,10 @@ impl Server {
     }
 }
 
-/// Windows gives an accepted socket to every process we start from then on,
-/// and the pipe doesn't hear that we closed it until the last of them ends.
+/// On Windows a process we start can get our sockets, and the pipe doesn't hear
+/// that we closed one until the last process that has it ends. Rust promises
+/// nothing of the sockets it accepts. This is the only handle of each: that of
+/// a clone was seen to be given too, though Rust asks for the opposite.
 #[cfg(windows)]
 fn keep(stream: &TcpStream) {
     use std::os::windows::io::AsRawSocket as _;
@@ -367,23 +370,33 @@ fn keep(stream: &TcpStream) {
 
 /// Reads one pipe, once it has shown the token.
 fn read(conn: u64, stream: TcpStream, token: &str, input: &impl Fn(Event) -> bool) {
-    let open = || -> std::io::Result<_> {
+    // Both ways through the same handle: on Windows a clone has timeouts of its
+    // own.
+    let stream = Arc::new(stream);
+    let mut lines = BufReader::new(&*stream);
+    let mut open = || -> std::io::Result<_> {
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         // The translator does nothing else while it writes.
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-        let mut lines = BufReader::new(stream.try_clone()?);
         let mut shown = Vec::new();
         let most = token.len() as u64 + 1;
         lines.by_ref().take(most).read_until(b'\n', &mut shown)?;
         stream.set_read_timeout(None)?;
-        Ok((lines, shown))
+        Ok(shown)
     };
-    let Ok((lines, shown)) = open() else {
+    let Ok(shown) = open() else {
         return;
     };
     let shown = shown.strip_suffix(b"\n").unwrap_or_default();
-    if !bool::from(shown.ct_eq(token.as_bytes())) || !input(Event::Open { conn, stream }) {
+    if !bool::from(shown.ct_eq(token.as_bytes())) {
+        return;
+    }
+    let opened = Event::Open {
+        conn,
+        stream: stream.clone(),
+    };
+    if !input(opened) {
         return;
     }
     for line in lines.split(b'\n').map_while(Result::ok) {

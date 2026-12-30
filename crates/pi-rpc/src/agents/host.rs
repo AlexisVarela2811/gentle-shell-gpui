@@ -20,6 +20,7 @@ use super::pi::Pi;
 use super::profile::{self, Profile};
 use super::sessions::{self, Place, Query};
 use super::shell::Shell;
+use super::tools::STOPPED;
 use super::tools_host::{self, EVENT, Prompt, ToolsHost, Untold, When};
 use super::trust::{self, Trust};
 use super::{Agent, Answer, Image, Link, Message, Options, Reply, now_ms, uuid};
@@ -866,7 +867,7 @@ impl Host {
                     if let Some(gentle) = &mut self.gentle {
                         let (pi, server) = (&mut self.pi, &mut gentle.server);
                         gentle.children.stop_turn(pi, server);
-                        gentle.tools.stop("The user stopped the turn.", pi, server);
+                        gentle.tools.stop(STOPPED, pi, server);
                         // The user wants quiet: it hears the rest next time.
                         let Gentle {
                             children, tools, ..

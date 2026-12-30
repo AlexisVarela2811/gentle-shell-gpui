@@ -269,6 +269,20 @@ fn the_pipe_ends_with_the_session_and_with_the_agent() {
     assert!(other.ends());
 }
 
+/// The model can think, or the user be away, for longer than the token may take
+/// to come. Only Windows can fail here: its sockets' clones kept that limit.
+#[test]
+fn a_pipe_that_was_quiet_still_gets_its_answers() {
+    let folder = Folder::of("claude");
+    let mut pi = folder.start();
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    let id = mcp.ask("ping", json!({}));
+    mcp.answer(id);
+    std::thread::sleep(std::time::Duration::from_millis(5500));
+    let id = mcp.ask("ping", json!({}));
+    assert_eq!(mcp.answer(id)["result"], json!({}));
+}
+
 /// Whatever they do that needs one asks by itself.
 #[test]
 fn gentles_tools_need_no_permission() {
@@ -463,6 +477,35 @@ fn the_memory_of_the_harness_asks_only_for_what_changes_it() {
     assert!(!asked(save.clone(), "nobody"));
     assert!(asked(save.clone(), "project"));
     assert!(asked(save, "home"));
+    // agy 1.6.5 can put the name of the harness's plugin before the server's.
+    let named = |server: &str, tool: &str| {
+        [
+            json!({"name": format!("mcp_{server}_{tool}"), "rawInput": {}}),
+            json!({"name": "call_mcp_tool",
+                "rawInput": {"ServerName": server, "ToolName": tool, "Arguments": {}}}),
+        ]
+    };
+    let whole = "gentle-ai-engram_engram";
+    for call in named(whole, "mem_save") {
+        assert!(!asked(call.clone(), "nobody"), "{call}");
+        assert!(asked(call.clone(), "project"), "{call}");
+        assert!(asked(call.clone(), "home"), "{call}");
+    }
+    let others = [
+        "gentle-ai-engram",
+        "gentle-ai-engram_engram2",
+        "gentle-ai-engram_engram_engram",
+        "gentle-ai-engram-2_engram",
+        "my_gentle-ai-engram_engram",
+        "other_engram",
+        "engram_engram",
+        "gentle_ai_engram_engram",
+        "Gentle-ai-engram_engram",
+    ];
+    let imitations = others.iter().flat_map(|server| named(server, "mem_save"));
+    for call in imitations.chain(named(whole, "mem_judge")) {
+        assert!(asked(call.clone(), "nobody"), "{call}");
+    }
     let by_name = |tool: &str| {
         json!({"name": "call_mcp_tool",
         "rawInput": {"ServerName": "engram", "ToolName": tool, "Arguments": {}}})
