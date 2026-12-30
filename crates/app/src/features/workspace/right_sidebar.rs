@@ -448,7 +448,7 @@ impl Workspace {
 
     /// The shown tab's agent that `keep` accepts: the focused pane's, else
     /// the first pane's (a canvas pane's is the agent floating over it).
-    fn tab_session(
+    pub(super) fn tab_session(
         &self,
         cx: &App,
         keep: impl Fn(&Entity<SessionView>) -> bool,
