@@ -112,3 +112,18 @@ test("cancelling during translation stops browser launch", async () => {
   await assert.rejects(host.run("tabs", controller.signal), { name: "AbortError" });
   assert.deepEqual(host.calls, []);
 });
+
+test("a launch answers its window's elements as plain lines", async () => {
+  const elements = '1 button "Seven"\n2 text "0"';
+  const host = load("screen", "darwin", "/opt/app", { pid: 7, window: { window: 42 }, elements });
+  const [{ text }] = (await host.run("launch")).content;
+  const [answer, list] = text.split("\nElements of window 42:\n");
+  assert.deepEqual(JSON.parse(answer), { pid: 7, window: { window: 42 } });
+  assert.equal(list, elements);
+});
+
+test("a launch without elements answers as before", async () => {
+  const ok = { pid: 7, window: { window: 42 } };
+  const host = load("screen", "linux", "/opt/app", ok);
+  assert.deepEqual(JSON.parse((await host.run("launch")).content[0].text), ok);
+});

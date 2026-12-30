@@ -13,6 +13,7 @@ use pi_rpc::{UiAnswer, UiMethod};
 
 use crate::shared::{language, ui};
 use gentle_core::double_interrupt::{self, Outcome};
+use gentle_core::notices::Mark;
 use gentle_core::resources::Resource;
 use gentle_core::skill_source::{SkillScope, SkillSource};
 use gentle_core::transcript::{NoticeLevel, Transcript};
@@ -110,8 +111,15 @@ pub enum SessionEvent {
     /// It wrote to one of its helpers or to another session, or got something
     /// from them, now: nothing its history has says it.
     Wrote(gentle_core::command_center::Letter),
-    /// Its agent runs an `ssh` now, to this destination as written there.
-    RanSsh(String),
+    /// Its conversation has a new message of the user now, wherever it was
+    /// written: nothing its history has says it.
+    UserWrote,
+    /// Its agent runs an `ssh` now: `to` this destination as written there, in a
+    /// command that names these `sessions` of a server, by their ids.
+    RanSsh {
+        to: String,
+        sessions: Vec<String>,
+    },
     /// It is done with the `message` that the Command center gave it
     /// ([`SessionView::send_message`]), or that it started with. `refused` is
     /// why it didn't go, and then it goes back to where it was written;
@@ -226,6 +234,8 @@ pub struct SessionView {
     said_at: Option<usize>,
     /// What its live conversation points to, by the item that does.
     points: Vec<(usize, Resource)>,
+    /// What it tells of the messages between sessions, by the item that does.
+    marks: Vec<(usize, Mark)>,
     /// Rendered Markdown per (item, block): the state, the byte length of
     /// the shown text already pushed and how many Mermaid diagrams it showed
     /// drawn (a new drawing replaces source, so the text is set again).
@@ -614,6 +624,8 @@ impl SessionView {
                     cx.stop_propagation();
                 }
             }),
+            // An action isn't told which key ran it; this comes right after.
+            cx.observe_keystrokes(|this, event, _, _| this.voice_key_pressed(event)),
             // Configuration › Agent UI changed: tell this tab's extension.
             crate::features::genui::mode::follow(cx, |this, _, cx| this.sync_genui_mode(cx)),
             // The diagram renderer was installed (or failed), or the theme
@@ -651,6 +663,7 @@ impl SessionView {
             history: Default::default(),
             said_at: None,
             points: Vec::new(),
+            marks: Vec::new(),
             markdown: HashMap::new(),
             segment_plans: Default::default(),
             paths,
@@ -1685,7 +1698,7 @@ impl SessionView {
     fn on_key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.live.interrupt_held = false;
         self.live.escape_down = false;
-        if self.is_voice_key(&event.keystroke.key, cx) {
+        if self.is_voice_key(&event.keystroke.key) {
             self.release_voice_keys(cx);
         }
     }
