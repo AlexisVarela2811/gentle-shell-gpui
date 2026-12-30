@@ -3,6 +3,7 @@
 ; replace the exe there. Built by the Release workflow:
 ;   ISCC /DAppVersion=<version> /DSourceExe=<path to gentle-shell-gpui.exe>
 ;        /DServerExe=<path to gentle-shell-server.exe>
+;        /DConptyDir=<folder conpty.ps1 filled>
 ;        /DOutputDir=<dir> /DIconFile=<path to icon.ico> installer.iss
 ; Output: gentle-shell-gpui-<version>-windows-x86_64-setup.exe
 
@@ -46,6 +47,9 @@ Compression=lzma2/max
 SolidCompression=yes
 ; Close a running Gentle Shell before replacing it, and start it again after.
 CloseApplications=yes
+; Only the app and its server are asked to: the terminals' OpenConsole.exe goes
+; with the app, but Windows closes nothing when it is on the list.
+CloseApplicationsFilter=gentle-shell-*.exe
 RestartApplications=yes
 ; `gsd` goes on the user PATH: tell running programs the environment changed.
 ChangesEnvironment=yes
@@ -71,6 +75,11 @@ Source: "{#SourceExe}"; DestDir: "{app}"; Flags: ignoreversion
 ; still running is stopped first (a running exe can't be overwritten); its
 ; sessions come back when the app starts it again.
 Source: "{#ServerExe}"; DestDir: "{app}"; Flags: ignoreversion; BeforeInstall: StopServer
+; Microsoft's pseudoconsole for the terminals (conpty.ps1). The library is
+; loaded from beside the app, and starts the host beside it.
+Source: "{#ConptyDir}\OpenConsole.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#ConptyDir}\conpty.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#ConptyDir}\ConPTY-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 ; `gsd`: open Gentle Shell from any terminal folder (see crates/app/src/platform/gsd.rs).
 Source: "gsd.cmd"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
@@ -83,9 +92,17 @@ Name: "{autodesktop}\Gentle Shell"; Filename: "{app}\gentle-shell-gpui.exe"; Tas
 Filename: "{app}\gentle-shell-gpui.exe"; Description: "{cm:LaunchProgram,Gentle Shell}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
-; The previous exe an in-app update leaves until the next start.
+; The previous files an in-app update leaves until the next start.
 Type: files; Name: "{app}\gentle-shell-gpui.exe.old"
 Type: files; Name: "{app}\gentle-shell-server.exe.old"
+Type: files; Name: "{app}\OpenConsole.exe.old"
+Type: files; Name: "{app}\conpty.dll.old"
+Type: files; Name: "{app}\ConPTY-LICENSE.txt.old"
+; The pseudoconsole itself, when the app brought it (its updates and repair
+; write files this installer didn't).
+Type: files; Name: "{app}\OpenConsole.exe"
+Type: files; Name: "{app}\conpty.dll"
+Type: files; Name: "{app}\ConPTY-LICENSE.txt"
 
 [UninstallRun]
 Filename: "{app}\gentle-shell-server.exe"; Parameters: "stop"; Flags: runhidden; RunOnceId: "StopServer"
