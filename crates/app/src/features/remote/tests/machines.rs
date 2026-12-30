@@ -685,6 +685,89 @@ mod host_role {
         cx.update(|cx| super::super::super::machines::route(&saved.fingerprint, &answer, cx));
     }
 
+    /// The host's shared list names this computer by the address the others
+    /// reach it at: here it is this computer again, not another machine
+    /// (#1503), once both connected, whichever does first. The list stays
+    /// as the host keeps it.
+    #[gpui_kit::test]
+    fn this_computer_in_the_shared_list_is_not_another_machine(cx: &mut TestAppContext) {
+        use super::super::super::machines::{reconnect, set_this_machine};
+
+        // The connections read on their own threads.
+        cx.executor().allow_parking();
+        for here_first in [true, false] {
+            let scratch = Scratch::new("machines-itself");
+            start(&scratch, cx);
+            let hello = |instance: Option<&str>| {
+                let mut hello = json!({"type": "hello", "version": 1, "os": "linux"});
+                if let Some(instance) = instance {
+                    hello["instance"] = json!(instance);
+                }
+                hello
+            };
+            let names = ["home", "itself", "studio", "old"];
+            let [home, itself, studio, old] = names.map(|name| server(name, "linux", cx).0);
+            let list = [&home, &itself, &studio, &old].map(Saved::clone);
+            save_machines(&scratch, &list);
+            let mut links = Vec::new();
+            let mut connect = |machine: &str, hello: serde_json::Value, cx: &mut TestAppContext| {
+                let (connection, received) = recorded();
+                cx.update(|cx| reconnect(machine, Some(connection), &hello, cx));
+                links.push(received);
+            };
+            let others = |cx: &mut TestAppContext| {
+                cx.update(|cx| {
+                    let remote = get(cx).unwrap();
+                    let names = remote.other_machines().map(|m| m.saved.name.clone());
+                    names.collect::<Vec<_>>()
+                })
+            };
+            let mut of_host = hello(Some("run-home"));
+            of_host["host"] = json!(true);
+            connect(&home.fingerprint, of_host, cx);
+            assert_eq!(host(cx), Some(home.fingerprint.clone()));
+            let kept = serde_json::to_value(&list).unwrap();
+            answer(
+                &home,
+                json!({"type": "machines", "host": true, "machines": kept}),
+                cx,
+            );
+            connect(&studio.fingerprint, hello(Some("run-studio")), cx);
+            // One too old to say which run it is.
+            connect(&old.fingerprint, hello(None), cx);
+
+            cx.update(|cx| set_this_machine(MachineState::Connecting, cx));
+            let mut both = [remote_machines::THIS_MACHINE, itself.fingerprint.as_str()];
+            if !here_first {
+                both.reverse();
+            }
+            connect(both[0], hello(Some("run-here")), cx);
+            assert_eq!(others(cx), names, "not known yet");
+            connect(both[1], hello(Some("run-here")), cx);
+            assert_eq!(others(cx), ["home", "studio", "old"]);
+
+            // It is still in the list, here and in what the host is sent:
+            // the first thing it gets is the rename.
+            assert_eq!(saved(&scratch), list);
+            cx.update(|cx| rename_machine(&studio.fingerprint, "Studio", cx))
+                .unwrap();
+            let put = sent(&links[0], "put_machines").expect("the rename to the host");
+            let mut renamed = list.clone();
+            renamed[2].name = "Studio".into();
+            assert_eq!(put["machines"], serde_json::to_value(&renamed).unwrap());
+
+            // Two servers that don't say aren't the same one.
+            let mut connect = |machine: &str, cx: &mut TestAppContext| {
+                let (connection, received) = recorded();
+                cx.update(|cx| reconnect(machine, Some(connection), &hello(None), cx));
+                links.push(received);
+            };
+            connect(&itself.fingerprint, cx);
+            connect(remote_machines::THIS_MACHINE, cx);
+            assert_eq!(others(cx), ["home", "itself", "Studio", "old"]);
+        }
+    }
+
     #[gpui_kit::test]
     fn windows_first_host_preserves_legacy_promotion_and_transfer(cx: &mut TestAppContext) {
         let scratch = Scratch::new("machines-make-host");

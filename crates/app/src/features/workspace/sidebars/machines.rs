@@ -85,9 +85,9 @@ impl Workspace {
             return false;
         };
         remote::get(cx).is_some_and(|state| {
-            state.machines().iter().any(|machine| {
-                machine.saved.fingerprint == owner && machines::in_machines(&machine.saved)
-            })
+            state
+                .other_machines()
+                .any(|machine| machine.saved.fingerprint == owner)
         })
     }
 
@@ -112,9 +112,7 @@ impl Workspace {
             }
         }
         let machines: Vec<Listed> = state
-            .machines()
-            .iter()
-            .filter(|machine| machines::in_machines(&machine.saved))
+            .other_machines()
             .filter_map(|machine| {
                 let named = found(&machine.saved.name);
                 let ignore_case = machine.ignore_case();
@@ -454,15 +452,20 @@ impl Workspace {
     }
 
     /// The ids of this machine's sessions a tab holds: the agents of built
-    /// tabs (a canvas's floating one too), and the sessions tabs not built
-    /// yet follow once shown.
+    /// tabs (a canvas's floating one too), also one following it by another
+    /// of this computer's addresses, and the sessions tabs not built yet
+    /// follow once shown.
     fn served_here(&self, cx: &App) -> Vec<String> {
         let built = self.panes.iter().filter_map(|(id, pane)| {
             let agent = pane
                 .session
                 .clone()
                 .or_else(|| self.canvas_view(*id)?.read(cx).agent_session())?;
-            agent.read(cx).served().map(str::to_string)
+            let agent = agent.read(cx);
+            let at = agent.remote_session();
+            let at = at.filter(|at| remote::is_this_computer(&at.machine, cx));
+            let session = agent.served().or(at.map(|at| at.session.as_str()));
+            session.map(str::to_string)
         });
         let unbuilt = self
             .spaces
@@ -5592,6 +5595,8 @@ mod tests {
             std::process::id(),
             std::thread::current().id()
         )));
+        // The connections read on their own threads.
+        cx.executor().allow_parking();
         let (workspace, mut cx, _) = picker_workspace(cx, &scratch);
         let shown =
             |cx: &mut gpui_kit::VisualTestContext| cx.debug_bounds("memory-machines").is_some();
@@ -5622,6 +5627,38 @@ mod tests {
         let (_, _, choices) = docked_memory(&workspace, &mut cx);
         let current: Vec<_> = choices.iter().map(|(_, _, current)| *current).collect();
         assert_eq!(current, [false, true, false]);
+
+        // It is this computer under another address: offered once, and
+        // marked also while a tab reads it by that one.
+        let mut hello = serde_json::json!({"type": "hello", "version": 1, "engram": true});
+        hello["instance"] = "run".into();
+        cx.update(|_, cx| {
+            remote::set_this_machine(remote::MachineState::Connecting, cx);
+            for machine in [gentle_core::remote_machines::THIS_MACHINE, &far.fingerprint] {
+                remote::reconnect(machine, Some(recorded().0), &hello, cx);
+            }
+            // Nothing answers there what Memory would ask.
+            remote::reconnect(&far.fingerprint, None, &hello, cx);
+        });
+        let once = [
+            (None, "This computer".to_string(), true),
+            (Some(near.fingerprint.clone()), near.name.clone(), false),
+        ];
+        assert_eq!(docked_memory(&workspace, &mut cx).2, once);
+        let at = SessionRef {
+            machine: far.fingerprint.clone(),
+            machine_name: far.name.clone(),
+            session: "s".into(),
+            title: "s".into(),
+        };
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx)
+            })
+        });
+        let ((machine, _), _, choices) = docked_memory(&workspace, &mut cx);
+        assert_eq!(machine, Some(far.fingerprint));
+        assert_eq!(choices, once);
     }
 
     /// A machine picked in the docked Memory holds while the focus moves

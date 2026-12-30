@@ -103,13 +103,6 @@ impl Machine {
 /// This machine's key in the machine list ([`Machine::this_machine`]).
 pub const THIS_MACHINE: &str = "local://this-machine";
 
-/// Whether `machine` lists under the sidebar's Machines: every machine but
-/// this one, whose sessions list under Workspaces ([`place_sessions`]).
-/// With no other machine, Machines isn't shown.
-pub fn in_machines(machine: &Machine) -> bool {
-    !machine.is_this_machine()
-}
-
 /// Where one of this machine's sessions lists in the sidebar: under
 /// Workspaces, exactly once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -831,8 +824,6 @@ mod tests {
         let placed = place_sessions(&sessions, &["a"], &["/code/app"], false);
         // Each session once: the open one as its tab, the other detached.
         assert_eq!(placed, [Placement::Tab, Placement::Workspace(0)]);
-        // And never again under Machines: this machine isn't listed there.
-        assert!(!in_machines(&Machine::this_machine()));
     }
 
     #[test]
@@ -957,18 +948,6 @@ mod tests {
         );
         // Fewer pins than rows: the rest by folder.
         assert_eq!(pin_placements(placed.clone(), &[]), placed);
-    }
-
-    #[test]
-    fn machines_lists_only_the_other_machines() {
-        let alone = [Machine::this_machine()];
-        assert_eq!(alone.iter().filter(|m| in_machines(m)).count(), 0);
-        let paired = [
-            Machine::this_machine(),
-            machine("studio", "studio.local", "SHA256:a"),
-        ];
-        let listed: Vec<_> = paired.iter().filter(|m| in_machines(m)).collect();
-        assert_eq!(listed, [&paired[1]]);
     }
 
     #[test]

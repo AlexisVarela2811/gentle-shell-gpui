@@ -237,11 +237,7 @@ impl PaletteView {
         };
         let found = |text: &str| fuzzy_score(&self.needle.lower, text).is_some();
         let mut rows = Vec::new();
-        for machine in state
-            .machines()
-            .iter()
-            .filter(|machine| gentle_core::remote_machines::in_machines(&machine.saved))
-        {
+        for machine in state.other_machines() {
             let name = &machine.saved.name;
             let named = found(name);
             let sessions: Vec<_> = machine

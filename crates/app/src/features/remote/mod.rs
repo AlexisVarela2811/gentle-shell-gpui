@@ -373,6 +373,15 @@ pub fn get(cx: &App) -> Option<&Remote> {
     cx.try_global::<Remote>()
 }
 
+/// Whether the machine whose key is `fingerprint` is this computer, by any
+/// of its addresses.
+pub(crate) fn is_this_computer(fingerprint: &str, cx: &App) -> bool {
+    get(cx).is_some_and(|remote| {
+        let mut machines = remote.machines().iter();
+        machines.any(|m| m.saved.fingerprint == fingerprint && m.is_this_computer())
+    })
+}
+
 /// Whether the machine whose key is `fingerprint` last listed session
 /// `session` as stopped, failing; like [`asleep`], also while it is out of
 /// reach.
@@ -514,6 +523,16 @@ impl Remote {
                 .list
                 .iter()
                 .any(|machine| machine.saved.fingerprint == fingerprint)
+    }
+
+    /// The machines that list under Machines: every one but this computer,
+    /// whose sessions list under Workspaces. The host's shared list names
+    /// this computer too, by the address the others reach it at, so they and
+    /// the phone find it; here that entry is this computer again.
+    pub fn other_machines(&self) -> impl Iterator<Item = &Machine> {
+        self.machines()
+            .iter()
+            .filter(|machine| !machine.is_this_computer())
     }
 
     /// Why the machine list could not be read or saved.
