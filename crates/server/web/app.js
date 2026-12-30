@@ -3114,12 +3114,12 @@ export function center(was) {
     more > 0 && h('li', {}, h('button', { class: 'ghost', type: 'button', 'data-key': `agents-${key(x.machine.id, x.session.id)}`,
       onclick: () => choose({ machine: x.machine.id, session: x.session.id }) }, crewMore(more))));
 
-  // `total` of them in the panel, `all` that were read: a few of a long list,
-  // the ones at work and then the last launched, and the rest when asked.
+  // `total` of them in the panel, `all` that were read, the last launched first:
+  // a few of a long list, the ones at work before, and the rest when asked.
   function crewPanel(x, all, total) {
     if (all.length <= CREW_MOST) return crewList(x, all, total - all.length);
     const active = ({ state }) => ['running', 'waiting'].includes(state);
-    const listed = [...all].reverse().sort((a, b) => active(b) - active(a)).map((one) => crewRow(x, one));
+    const listed = [...all].sort((a, b) => active(b) - active(a)).map((one) => crewRow(x, one));
     return h('ul', { class: 'subagents', 'aria-label': ui('center_subagents') }, listed.slice(0, CREW_MOST),
       h('li', {}, h('button', { class: 'ghost center-fold', type: 'button', 'aria-expanded': String(wholeCrew), 'data-key': 'agents-more', onclick: () => {
         wholeCrew = !wholeCrew;
@@ -3246,10 +3246,12 @@ export function center(was) {
     // What was read of them holds under the list it was read with: another one
     // says that they changed, or that their session rests or works again.
     const same = crew && details?.of?.crew === JSON.stringify(crew);
-    const all = (same && details.data?.subagents?.length && details.data.subagents) || crew?.shown;
+    // They are read as launched, and the list says the last ones first.
+    const crewRead = details?.data?.subagents && [...details.data.subagents].reverse();
+    const all = (same && crewRead?.length && crewRead) || crew?.shown;
     // The list says its state; of one it only counts, what was read does.
     const rests = session && !crew && details?.of?.crew === 'null' && ['idle', 'asleep', 'failed'].includes(said);
-    const ended = rests && details.data?.subagents;
+    const ended = rests && crewRead;
     const told = (crew || rests) && chosen.agent ? details?.data?.subagent : null;
     const entry = crew?.shown.find(({ id }) => id === chosen.agent);
     // One it only counts keeps what was read until it is read again, unless it

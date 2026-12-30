@@ -13,6 +13,7 @@ use pi_rpc::{UiAnswer, UiMethod};
 
 use crate::shared::{language, ui};
 use gentle_core::double_interrupt::{self, Outcome};
+use gentle_core::notices::Mark;
 use gentle_core::resources::Resource;
 use gentle_core::skill_source::{SkillScope, SkillSource};
 use gentle_core::transcript::{NoticeLevel, Transcript};
@@ -31,6 +32,15 @@ mod history;
 mod identity;
 pub mod input_style;
 mod lifecycle;
+
+/// A conversation a tab's running backend had open at some moment: that
+/// backend, not kept alive, and the conversation and file it showed.
+pub(crate) struct RunningConversation {
+    pub(crate) file: PathBuf,
+    backend: state::WeakLink,
+    /// [`identity::Identity::shown`] then.
+    conversation: u64,
+}
 
 // A UI test can keep a real session view without launching an RPC process.
 #[cfg(test)]
@@ -110,8 +120,15 @@ pub enum SessionEvent {
     /// It wrote to one of its helpers or to another session, or got something
     /// from them, now: nothing its history has says it.
     Wrote(gentle_core::command_center::Letter),
-    /// Its agent runs an `ssh` now, to this destination as written there.
-    RanSsh(String),
+    /// Its conversation has a new message of the user now, wherever it was
+    /// written: nothing its history has says it.
+    UserWrote,
+    /// Its agent runs an `ssh` now: `to` this destination as written there, in a
+    /// command that names these `sessions` of a server, by their ids.
+    RanSsh {
+        to: String,
+        sessions: Vec<String>,
+    },
     /// It is done with the `message` that the Command center gave it
     /// ([`SessionView::send_message`]), or that it started with. `refused` is
     /// why it didn't go, and then it goes back to where it was written;
@@ -226,6 +243,8 @@ pub struct SessionView {
     said_at: Option<usize>,
     /// What its live conversation points to, by the item that does.
     points: Vec<(usize, Resource)>,
+    /// What it tells of the messages between sessions, by the item that does.
+    marks: Vec<(usize, Mark)>,
     /// Rendered Markdown per (item, block): the state, the byte length of
     /// the shown text already pushed and how many Mermaid diagrams it showed
     /// drawn (a new drawing replaces source, so the text is set again).
@@ -329,6 +348,9 @@ pub struct SessionView {
     /// Voice was last asked for by the Command center, for its own input
     /// ([`Self::lend_voice`]): nothing it hears is for this composer.
     voice_lent: bool,
+    /// The dictation keys went down and haven't come up (see
+    /// [`voice::VoiceKeys`]).
+    voice_keys: Option<voice::VoiceKeys>,
     /// When the composer last took the keyboard: its pulse plays for
     /// `PULSE` from then (see `composer_shell`), a frame at a time.
     composer_pulse: Option<std::time::Instant>,
@@ -542,6 +564,9 @@ impl SessionView {
                         this.composer_focused = matches!(event, InputEvent::Focus);
                         if this.composer_focused {
                             this.start_composer_pulse(cx);
+                        } else {
+                            // Their release may never arrive here.
+                            this.release_voice_keys(cx);
                         }
                         cx.notify();
                     }
@@ -608,6 +633,8 @@ impl SessionView {
                     cx.stop_propagation();
                 }
             }),
+            // An action isn't told which key ran it; this comes right after.
+            cx.observe_keystrokes(|this, event, _, _| this.voice_key_pressed(event)),
             // Configuration › Agent UI changed: tell this tab's extension.
             crate::features::genui::mode::follow(cx, |this, _, cx| this.sync_genui_mode(cx)),
             // The diagram renderer was installed (or failed), or the theme
@@ -645,6 +672,7 @@ impl SessionView {
             history: Default::default(),
             said_at: None,
             points: Vec::new(),
+            marks: Vec::new(),
             markdown: HashMap::new(),
             segment_plans: Default::default(),
             paths,
@@ -683,6 +711,7 @@ impl SessionView {
             voice_send_pending: false,
             voice_writing: false,
             voice_lent: false,
+            voice_keys: None,
             composer_pulse: None,
             kisses: Vec::new(),
             kisses_blown: 0,
@@ -1217,6 +1246,33 @@ impl SessionView {
         self.session_file.as_ref()
     }
 
+    /// The conversation its running backend has open now, to ask later
+    /// whether it still does ([`Self::still_runs`]). `None` as in
+    /// [`Self::live_session_file`].
+    pub(crate) fn running_conversation(&self) -> Option<RunningConversation> {
+        Some(RunningConversation {
+            file: self.live_session_file()?.clone(),
+            backend: self.link()?.downgrade(),
+            conversation: self.identity.shown(),
+        })
+    }
+
+    /// Whether the same backend still has `running` open, with no switch to
+    /// another conversation asked of it since.
+    pub(crate) fn still_runs(&self, running: &RunningConversation) -> bool {
+        self.live_session_file() == Some(&running.file)
+            && self.link().is_some_and(|link| running.backend.is(&link))
+            && self.conversation() == running.conversation
+    }
+
+    /// The backend says it shows session `id`, kept in `file`, as its
+    /// `get_state` answer does: for tests of what a window does meanwhile.
+    #[cfg(all(test, unix))]
+    pub(crate) fn shows_for_test(&mut self, id: &str, file: PathBuf) {
+        self.identity.identified(id);
+        self.session_file = Some(file);
+    }
+
     /// See the field: which conversation the tab shows, so the window can
     /// tell a notice from an earlier one in the same pane.
     pub fn conversation(&self) -> u64 {
@@ -1675,9 +1731,12 @@ impl SessionView {
 
     /// A key came up: a Ctrl+C or Esc after it is a new press, not a key
     /// repeat.
-    fn on_key_up(&mut self, _: &KeyUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    fn on_key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.live.interrupt_held = false;
         self.live.escape_down = false;
+        if self.is_voice_key(&event.keystroke.key) {
+            self.release_voice_keys(cx);
+        }
     }
 }
 

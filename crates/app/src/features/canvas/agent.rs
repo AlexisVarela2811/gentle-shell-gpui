@@ -287,7 +287,11 @@ impl CanvasView {
                         .gap_2()
                         .px_3()
                         .py_2()
-                        .child(Icon::new(IconName::Bot).small().text_color(ui::petal()))
+                        .child(
+                            Icon::new(IconName::Bot)
+                                .small()
+                                .text_color(ui::accent_icon()),
+                        )
                         .child(
                             div()
                                 .text_sm()

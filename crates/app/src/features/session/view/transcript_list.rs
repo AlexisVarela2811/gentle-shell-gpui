@@ -115,7 +115,7 @@ pub(super) enum Prepared {
 }
 
 /// How long after it first shows a row still fades in.
-const APPEAR_WINDOW: Duration = Duration::from_millis(300);
+pub(in crate::features::session) const APPEAR_WINDOW: Duration = Duration::from_millis(300);
 
 /// The conversation as a virtualized list: only rows on screen render, and
 /// rows are re-measured only from the first changed item on.
@@ -560,7 +560,10 @@ impl TranscriptList {
         offset >= max - px(48.)
     }
 
-    /// `element`, fading in if the row first showed just now.
+    /// `element`, fading in if the row first showed just now. It keeps the
+    /// animation's id afterwards: GPUI keys what it remembers of the elements
+    /// inside (a press, focus, hover, an open menu) by the ids above them, so
+    /// without it they would all start over when the fade ends.
     pub(super) fn appear(
         &mut self,
         id: (&'static str, usize),
@@ -571,7 +574,7 @@ impl TranscriptList {
         if now.duration_since(born) < APPEAR_WINDOW {
             ui::appear(id, element).into_any_element()
         } else {
-            element.into_any_element()
+            element.id(id).into_any_element()
         }
     }
 }

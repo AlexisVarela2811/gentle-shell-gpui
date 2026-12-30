@@ -650,6 +650,8 @@ fn the_resources_follow_the_conversation(cx: &mut TestAppContext) {
         cx,
         &[
             end("w", "write", false),
+            start("s", "edit", json!({"path": "./src/a.rs"})),
+            end("s", "edit", false),
             start("e", "edit", json!({"path": "src/b.rs"})),
             end("e", "edit", true),
             message("message_start", json!([])),
@@ -659,12 +661,52 @@ fn the_resources_follow_the_conversation(cx: &mut TestAppContext) {
             ),
         ],
     );
-    assert_eq!(at(cx), ["https://two.dev", "https://one.dev", "src/a.rs"]);
+    assert_eq!(at(cx), ["https://two.dev", "https://one.dev", "./src/a.rs"]);
     view.update(cx, |view, cx| {
         view.reset_conversation();
         view.sync_view(cx);
     });
     assert!(at(cx).is_empty());
+}
+
+/// Its last notice follows the conversation: a message once it went or failed,
+/// what was answered since, and the user's next message, which begins another.
+#[gpui::test]
+fn the_notice_follows_the_conversation(cx: &mut TestAppContext) {
+    use gentle_core::notices::State::{Answered, Failed, Sent};
+    let (view, cx) = tab(cx);
+    let told = |cx: &mut VisualTestContext| {
+        let notice = view.read_with(cx, |view, _| view.notice());
+        let recipients = notice.into_iter().flat_map(|notice| notice.recipients);
+        let told = recipients.map(|one| (one.address.clone(), one.state()));
+        told.collect::<Vec<_>>()
+    };
+    let tool = "orchestrator_send_message";
+    let start = |to: &str| json!({"type": "tool_execution_start", "toolCallId": to, "toolName": tool, "args": {"recipient_session_id": to, "message": "Hi"}});
+    let end = |to: &str, details: Value| {
+        json!({"type": "tool_execution_end", "toolCallId": to, "toolName": tool, "isError": false,
+        "result": {"content": [{"type": "text", "text": "ok"}], "details": details}})
+    };
+    events(&view, cx, &[start("a"), start("b")]);
+    assert!(told(cx).is_empty(), "they are on their way");
+    let about = json!({"gentleAgents": {"recipientSessionId": "a", "message": "Hi"}});
+    let refused = json!({"error": "not accepted"});
+    events(&view, cx, &[end("b", refused), end("a", about.clone())]);
+    let went = [("a".to_owned(), Sent), ("b".to_owned(), Failed)];
+    assert_eq!(told(cx), went);
+    let answer = json!({"type": "message_end", "message": {"role": "custom",
+        "customType": "gentle-agents.orchestrator-message", "content": "Session message",
+        "details": {"gentleAgents": {"senderSessionId": "a", "message": "Yes"}}}});
+    let user = json!({"type": "message_start", "message": {"role": "user", "content": "Go on"}});
+    events(&view, cx, &[user, answer]);
+    assert_eq!(told(cx)[0], ("a".to_owned(), Answered));
+    events(&view, cx, &[start("c"), end("c", about)]);
+    assert_eq!(told(cx), [("a".to_owned(), Sent)]);
+    view.update(cx, |view, cx| {
+        view.reset_conversation();
+        view.sync_view(cx);
+    });
+    assert!(told(cx).is_empty());
 }
 
 /// Reading it looks at one message, however long the conversation: a change

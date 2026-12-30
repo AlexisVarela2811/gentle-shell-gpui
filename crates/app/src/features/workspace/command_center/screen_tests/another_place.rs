@@ -102,8 +102,8 @@ fn esc_goes_back_to_everything_as_it_was(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
     home.target("command-center-target-0");
     home.types("fix");
-    // From the message, and then past Send, New session and the search.
-    for from in ["", "tab tab tab tab tab tab"] {
+    // From the message, and then past Send, New session, the search and the view.
+    for from in ["", "tab tab tab tab tab tab tab"] {
         if !from.is_empty() {
             home.keys(from);
         }

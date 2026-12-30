@@ -7,10 +7,27 @@
 //! asked for while recording auto-submits, and only the recognized text they
 //! saw.
 
+use std::time::{Duration, Instant};
+
 use gentle_core::voice::{VoiceError, VoicePhase, VoiceTranscript};
 use gpui_kit::*;
 
 use super::{SessionView, ToggleVoice};
+
+/// Keys down this long are held to talk: letting go ends the dictation. Less
+/// is a tap, which leaves it listening.
+const HOLD: Duration = Duration::from_millis(500);
+
+/// The dictation keys, from going down until they come up.
+#[derive(Debug)]
+pub(super) struct VoiceKeys {
+    /// The key that started the press, known right after it (see
+    /// [`SessionView::voice_key_pressed`]): other shortcuts may be bound too.
+    key: Option<String>,
+    down: Instant,
+    /// This press started a dictation, so letting go of it may end it.
+    started: bool,
+}
 
 /// What came of the voice a session lends, in the order it is to be taken.
 pub(crate) struct Dictated {
@@ -18,6 +35,8 @@ pub(crate) struct Dictated {
     pub(crate) report: Option<String>,
     /// Why it failed.
     pub(crate) error: Option<String>,
+    /// It failed after hearing something: what was recognized stays.
+    pub(crate) keeps: bool,
     /// What was recognized so far, instead of what was before.
     pub(crate) partial: Option<String>,
     /// The final text, once.
@@ -135,7 +154,68 @@ impl SessionView {
             cx.propagate();
             return;
         }
+        // Held keys repeat the action: it is still the same press.
+        if self
+            .voice_keys
+            .as_ref()
+            .is_some_and(|keys| keys.key.is_some())
+        {
+            return;
+        }
+        let was_idle = self.desktop.voice().machine().phase() == VoicePhase::Idle;
         self.toggle_voice(cx);
+        self.voice_keys = Some(VoiceKeys {
+            key: None,
+            down: cx.background_executor().now(),
+            started: was_idle && self.dictating(),
+        });
+    }
+
+    /// A key ran an action: the one that toggled dictation is what holds it.
+    pub(super) fn voice_key_pressed(&mut self, event: &KeystrokeEvent) {
+        if let Some(keys) = self.voice_keys.as_mut().filter(|keys| keys.key.is_none())
+            && event
+                .action
+                .as_ref()
+                .is_some_and(|action| action.partial_eq(&ToggleVoice))
+        {
+            keys.key = Some(event.keystroke.key.clone());
+        }
+    }
+
+    /// Whether `key` is the one holding the dictation keys down.
+    pub(super) fn is_voice_key(&self, key: &str) -> bool {
+        self.voice_keys
+            .as_ref()
+            .is_some_and(|keys| keys.key.as_deref() == Some(key))
+    }
+
+    /// With the modifiers released first, the key still down would type.
+    pub(super) fn on_voice_key_repeat(
+        &mut self,
+        event: &KeyDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.is_held && self.is_voice_key(&event.keystroke.key) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// The dictation keys came up: held to talk, the dictation ends there and
+    /// is transcribed, or is dropped if the mic had not opened yet.
+    pub(super) fn release_voice_keys(&mut self, cx: &mut Context<Self>) {
+        let Some(keys) = self.voice_keys.take() else {
+            return;
+        };
+        if !keys.started || cx.background_executor().now().duration_since(keys.down) < HOLD {
+            return;
+        }
+        match self.desktop.voice().machine().phase() {
+            VoicePhase::Recording => self.toggle_voice(cx),
+            VoicePhase::Starting => self.cancel_voice(cx),
+            VoicePhase::Idle | VoicePhase::Transcribing => {}
+        }
     }
 
     /// The mic toggle: start when idle, stop and transcribe when the mic is
@@ -230,10 +310,8 @@ impl SessionView {
         self.composer_len = self.composer.read(cx).value().len();
     }
 
-    /// A composer change: if the provisional region no longer holds exactly
-    /// the text voice wrote (a user edit inside it, or before it shifting
-    /// the offsets), detach the tracking and leave the text as-is. Voice's
-    /// own writes are guarded by `voice_writing`.
+    /// A composer change: keep the provisional region where the user's edit
+    /// left it. Voice's own writes are guarded by `voice_writing`.
     pub(super) fn voice_provisional_check(&mut self, cx: &App) {
         if self.voice_writing {
             return;
@@ -254,6 +332,7 @@ pub(super) fn error_key(code: VoiceError) -> &'static str {
         VoiceError::AlreadyRecording => "session.voice.error.already_recording",
         VoiceError::NotRecording => "session.voice.error.not_recording",
         VoiceError::CaptureFailed => "session.voice.error.capture_failed",
+        VoiceError::MicrophoneMissing => "session.voice.error.microphone_missing",
         VoiceError::NoSpeech => "session.voice.error.no_speech",
         VoiceError::DecodeFailed => "session.voice.error.decode_failed",
         VoiceError::InstallFailed => "session.voice.error.install_failed",

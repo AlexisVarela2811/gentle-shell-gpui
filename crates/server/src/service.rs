@@ -21,6 +21,7 @@ use crate::bridge;
 use crate::host::Options;
 use crate::local;
 use crate::paths::{self, Paths};
+use crate::web;
 
 /// The systemd user unit (Linux).
 const UNIT: &str = "gentle-shell-server.service";
@@ -89,11 +90,20 @@ fn inside_ssh(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
 }
 
 /// Start a server with `options` in the background unless one answers at
-/// the endpoint (whatever its options). `true` when this started one; it
-/// listens once this returns.
+/// the endpoint (whatever its options; phone access options given are then
+/// not applied, and it says so). `true` when this started one; it listens
+/// once this returns. The server keeps the phone access options in
+/// `web.json` itself, once it owns the state: of two started at once, only
+/// the one that serves keeps its own.
 pub fn start(paths: &Paths, options: &Options) -> Result<bool> {
     paths.create()?;
     if local::lock_held(paths) || local::answers(paths) {
+        if options.web.is_some() || options.proxy.is_some() {
+            eprintln!(
+                "a server is already running here; its phone access settings were not \
+                 changed: change them in Desktop, or stop it and start again"
+            );
+        }
         return Ok(false);
     }
     let log = std::fs::OpenOptions::new()
@@ -158,6 +168,110 @@ fn wait_for_started(
             None => Err(error),
         },
     }
+}
+
+/// Keep the phone access switch (`--web`, switched on at its port) and the
+/// proxy settings `options` give (checked when they were parsed) in
+/// `web.json`, either kept as saved when not given; the options for the
+/// service `install` sets up, without them. The server reads `web.json` at
+/// every start, so a service restarted later keeps a change made since from
+/// Gentle Shell Desktop instead of going back to the options it was
+/// installed with. Saved proxy settings that can't be used are not replaced
+/// by the default ones: that fails, saying why, before `stop` runs. Once
+/// `stop` returns, what `options` give is saved again over what `web.json`
+/// says then: the switch only with `--web`, the proxy settings only when
+/// given; what they leave out stays as the stopped server last saved it.
+/// When it needs something from `web.json` then and can't read it, it is
+/// gone, or its proxy settings can't be used, it fails saying the server was
+/// stopped, and leaves the file as it is.
+fn save_web_options(
+    paths: &Paths,
+    options: &Options,
+    stop: impl FnOnce() -> Result<()>,
+) -> Result<Options> {
+    let mut service = options.clone();
+    let (port, given) = (service.web.take(), service.proxy.take());
+    if port.is_none() && given.is_none() {
+        stop()?;
+        return Ok(service);
+    }
+    let file = paths.dir.join("web.json");
+    let on = port.map(|port| crate::tailnet::Switch {
+        enabled: true,
+        port,
+    });
+    let (switch, saved) = web::read_settings(&file, web::DEFAULT_PORT);
+    let switch = on.unwrap_or(switch);
+    // The saved owner changed with the settings given: the phones enrolled
+    // for the old one are not the new owner's, and hear no more of its
+    // sessions.
+    let owner_changed = match (&given, &saved) {
+        (Some(proxy), Ok(saved)) => saved.identity() != proxy.identity(),
+        // Settings that can't be used are replaced by the ones given.
+        (Some(_), Err(_)) => true,
+        (None, _) => false,
+    };
+    let proxy = match &given {
+        Some(proxy) => proxy.clone(),
+        None => saved.map_err(|why| anyhow!(why))?,
+    };
+    // The saved owner changed with the settings given: the phones enrolled
+    // for the old one are not the new owner's. Their subscriptions are
+    // cleared for good before anything is accepted — before the server is
+    // stopped and before `web.json` is touched — so a restart can never
+    // load them again; a clearing that can't be persisted refuses the
+    // change.
+    if owner_changed {
+        web::clear_subscriptions(&paths.dir)
+            .with_context(|| "could not clear the push subscriptions of the previous owner")?;
+    }
+    web::write_settings(&file, switch, &proxy).with_context(|| {
+        format!(
+            "could not save the phone access settings in {}",
+            file.display()
+        )
+    })?;
+    stop()?;
+    // The stopped server kept the old owner's subscriptions in memory and
+    // could write them back until it was gone.
+    if owner_changed {
+        web::clear_subscriptions(&paths.dir).with_context(|| {
+            format!(
+                "stopped any server running here, but could not clear the push \
+                 subscriptions of the previous owner in {}",
+                paths.dir.join("web-push.json").display()
+            )
+        })?;
+    }
+    // The stopped server could write `web.json` until it was gone (a change
+    // from Desktop): what was given wins over it, the rest stays. What it
+    // leaves out is not made up when `web.json` can't be read then, nor when
+    // it is gone: the save above wrote it, so something removed it.
+    let (switch, proxy) = match (on, given) {
+        (Some(switch), Some(proxy)) => (switch, proxy),
+        (on, given) => {
+            let (switch, mut saved) = web::read_settings(&file, web::DEFAULT_PORT);
+            if matches!(file.try_exists(), Ok(false)) {
+                saved = Err("it is gone".into());
+            }
+            let proxy = saved.map_err(|why| {
+                anyhow!(
+                    "stopped any server running here, but could not read the phone access \
+                     settings saved in {}: {why}",
+                    file.display()
+                )
+            })?;
+            (on.unwrap_or(switch), given.unwrap_or(proxy))
+        }
+    };
+    web::write_settings(&file, switch, &proxy).with_context(|| {
+        format!(
+            "stopped any server running here, but could not save the phone access \
+             settings in {}",
+            file.display()
+        )
+    })?;
+    Ok(service)
 }
 
 /// Start `command` so that it outlives what started it: an SSH session or a
@@ -264,19 +378,28 @@ pub fn status(paths: &Paths) -> Result<()> {
     // Whether it serves the phone, never where: the prefix is secret, and
     // this output ends up pasted in bug reports. `phone-url` says where.
     if let Ok(web) = web_status(&connection) {
-        match (web.on, web.error) {
-            (false, _) => {}
-            (true, Some(error)) => println!("phone access: not serving ({error})"),
-            (true, None) => println!(
-                "phone access: serving; `gentle-shell-server phone-url` says how to reach it"
-            ),
+        if !web.on {
+            // A save the server couldn't write is told even while phone
+            // access is off, as the page does.
+            if let Some(line) = off_error_text(&web) {
+                println!("{line}");
+            }
+        } else {
+            match status_error_text(&web) {
+                Some(line) => println!("{line}"),
+                None => println!(
+                    "phone access: serving; `gentle-shell-server phone-url` says how to reach it"
+                ),
+            }
         }
     }
     Ok(())
 }
 
 /// `phone-url`: how the phone reaches this machine (the `tailscale serve`
-/// command with the secret prefix, then the address to open on it), or why
+/// command with the secret prefix, then the address to open on it; with a
+/// public host set, where the proxy forwards to and `https://<host>/<prefix>/`),
+/// or why
 /// it can't. It fails when no server answers, and never starts one.
 pub fn phone_url(paths: &Paths) -> Result<()> {
     let connection = connect(paths).map_err(|error| {
@@ -287,32 +410,137 @@ pub fn phone_url(paths: &Paths) -> Result<()> {
     })?;
     let web = web_status(&connection)?;
     if !web.on {
+        if let Some(why) = off_error_text(&web) {
+            bail!("{why}");
+        }
         bail!(
             "phone access is off; start the server with --web, or switch it on in Gentle Shell \
              Desktop under Configuration > Remote access > Tailnet > Phone access"
         );
     }
-    if let Some(error) = web.error {
-        bail!("phone access is not serving: {error}");
+    if let Some(error) = phone_url_error_text(&web) {
+        bail!("{error}");
     }
-    // `tailscale serve --bg` serves HTTPS on this machine's MagicDNS name.
-    let open = crate::tailnet::Tailscale::find()
-        .and_then(|tailscale| tailscale.status())
-        .ok()
-        .and_then(|status| status.name)
-        .map_or_else(
-            || "this machine's tailnet address (https://<machine>.<tailnet>.ts.net/)".to_string(),
-            |name| format!("https://{name}/"),
-        );
-    println!(
-        "Run this once on this machine:\n  tailscale serve --bg http://127.0.0.1:{}/{}",
-        web.port, web.prefix
-    );
-    println!(
-        "Then open {open} on your phone, on the same tailnet, signed in to Tailscale as this \
-         machine's owner."
+    print!(
+        "{}",
+        phone_text(&web, || {
+            crate::tailnet::Tailscale::find()
+                .and_then(|tailscale| tailscale.status())
+                .ok()
+                .and_then(|status| status.name)
+        })
     );
     Ok(())
+}
+
+/// What `phone-url` prints for phone access serving as `web` says; `name`
+/// is this machine's MagicDNS name, asked only for `tailscale serve`.
+fn phone_text(web: &relay::WebStatus, name: impl FnOnce() -> Option<String>) -> String {
+    let mut text = String::new();
+    // Where it listens: the bind address, else loopback (`127.0.0.1`); an
+    // IPv6 address in brackets.
+    let behind = std::net::SocketAddr::from((
+        web.proxy
+            .bind
+            .unwrap_or(std::net::Ipv4Addr::LOCALHOST.into()),
+        web.port,
+    ));
+    // Behind the owner's own proxy, which serves it under its public host.
+    if let Some(host) = &web.proxy.host {
+        text.push_str(&format!(
+            "Forward https://{host}/{prefix}/ on your reverse proxy to \
+             http://{behind}/{prefix}/\n",
+            prefix = web.prefix
+        ));
+        if web.proxy.identity_header.is_some() {
+            text.push_str(&format!(
+                "Then open https://{host}/{prefix}/ on your phone, signed in through your proxy \
+                 as the owner.\n",
+                prefix = web.prefix
+            ));
+        } else {
+            text.push_str(&format!(
+                "Then open https://{host}/{prefix}/ on your phone. With no identity header it \
+                 answers to this machine's owner in Tailscale, or, with --web-local, to anyone \
+                 your proxy forwards from this machine: then only the secret prefix and your \
+                 network protect it.\n",
+                prefix = web.prefix
+            ));
+        }
+        return text;
+    }
+    // `tailscale serve` sends `Tailscale-User-Login` and no other identity
+    // header: through it, another one would leave every request refused.
+    if let Some(header) = web.proxy.identity_header.as_deref()
+        && !header.eq_ignore_ascii_case("Tailscale-User-Login")
+    {
+        text.push_str(&format!(
+            "Tailscale Serve doesn't send the {header} header, so every request through it \
+             would get 403.\nSet --web-host and forward through your reverse proxy to \
+             http://{behind}/{prefix}/.\nTo use Tailscale instead, clear the proxy settings in \
+             Desktop, or replace them, for example: gentle-shell-server install --web \
+             --web-bind=127.0.0.1 (proxy options given replace the saved ones; leaving them out \
+             of a later command doesn't clear them).\n",
+            prefix = web.prefix
+        ));
+        return text;
+    }
+    // `tailscale serve --bg` serves HTTPS on this machine's MagicDNS name.
+    let open = name().map_or_else(
+        || "this machine's tailnet address (https://<machine>.<tailnet>.ts.net/)".to_string(),
+        |name| format!("https://{name}/"),
+    );
+    text.push_str(&format!(
+        "Run this once on this machine:\n  tailscale serve --bg http://{behind}/{}\n",
+        web.prefix
+    ));
+    text.push_str(&format!(
+        "Then open {open} on your phone, on the same tailnet, signed in to Tailscale as this \
+         machine's owner.\n"
+    ));
+    text
+}
+
+/// How `status` and `phone-url` word phone access that is off while `web`
+/// carries an error: a save the server couldn't write — an enable or a
+/// change tried from the page — or saved proxy settings that can't be
+/// used. `None` without an error.
+fn off_error_text(web: &relay::WebStatus) -> Option<String> {
+    Some(format!("phone access is off: {}", web.error.as_deref()?))
+}
+
+/// How `status` words phone access's error, as `web` says it: a save that
+/// failed while the previous listener still runs — the prefix is set only
+/// while one runs — could not save the new settings, and phone access is
+/// still running with the previous configuration; with no listener, phone
+/// access is not serving. `None` without an error.
+fn status_error_text(web: &relay::WebStatus) -> Option<String> {
+    let error = web.error.as_deref()?;
+    Some(if web.prefix.is_empty() {
+        format!("phone access: not serving ({error})")
+    } else {
+        format!(
+            "phone access: the new settings could not be saved; it is still running with \
+             the previous configuration ({error})"
+        )
+    })
+}
+
+/// How `phone-url` fails for phone access that is on but `web` says carries
+/// an error: a save that failed while the previous listener still runs — the
+/// prefix is set only while one runs — leaves phone access running with the
+/// previous configuration; with no listener, it is not serving. `None`
+/// without an error.
+fn phone_url_error_text(web: &relay::WebStatus) -> Option<String> {
+    let error = web.error.as_deref()?;
+    Some(if web.prefix.is_empty() {
+        format!("phone access is not serving: {error}")
+    } else {
+        format!(
+            "the new settings could not be saved; phone access is still running with the \
+             previous configuration: {error}"
+        )
+    })
 }
 
 /// How the server says phone access stands.
@@ -403,13 +631,18 @@ pub fn join(socket: local::LocalStream) -> Result<Connection> {
 
 /// Start the server with `options` with the machine or the session, and
 /// now; return once it listens. One started by hand is stopped first: it
-/// would keep the endpoint.
+/// would keep the endpoint. Phone access settings that can't be saved fail
+/// before that, stopping and setting up nothing; once it stopped, they are
+/// saved again over anything it wrote meanwhile.
 pub fn install(paths: &Paths, options: &Options) -> Result<()> {
     let exe = dunce_exe()?;
-    if local::connect(paths).is_ok() {
-        stop(paths)?;
-    }
     paths.create()?;
+    let options = &save_web_options(paths, options, || {
+        if local::connect(paths).is_ok() {
+            stop(paths)?;
+        }
+        Ok(())
+    })?;
     if cfg!(target_os = "linux") {
         install_systemd(paths, &exe, options)?;
     } else if cfg!(target_os = "macos") {
@@ -871,6 +1104,623 @@ mod tests {
         assert!(text.contains("<string>--tailnet=47471</string>"));
         assert!(text.contains("<string>/Users/me/Library/A &amp; B/server.log</string>"));
         assert!(text.contains("<key>SuccessfulExit</key>"));
+    }
+
+    /// `install` keeps the phone access switch and proxy options in
+    /// `web.json`, which the server reads at every start, and leaves them off
+    /// the service's command line: a restart keeps a change made since from
+    /// Gentle Shell Desktop.
+    #[test]
+    fn install_keeps_the_proxy_options_in_web_json_and_off_the_service_command() {
+        let dir = std::env::temp_dir().join(format!("gss-svc-web-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::in_dir(&dir);
+        paths.create().unwrap();
+        let given = Options::parse(
+            &[
+                "--web=8080",
+                "--web-local",
+                "--web-bind=192.168.1.10",
+                "--web-trusted-proxy=192.168.1.0/24",
+                "--web-identity-header=X-Auth-Email",
+                "--web-owner=me@example.com",
+                "--web-host=phone.example.com",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        let service = save_web_options(&paths, &given, || Ok(())).unwrap();
+        assert_eq!(
+            crate::web::read_settings(&dir.join("web.json"), crate::web::DEFAULT_PORT),
+            (
+                crate::tailnet::Switch {
+                    enabled: true,
+                    port: 8080
+                },
+                Ok(given.proxy.clone().unwrap())
+            )
+        );
+        assert_eq!(service.args(), ["--web-local"]);
+        let exe = Path::new("/home/me/.local/bin/gentle-shell-server");
+        let unit = unit_text(exe, &service.args(), &paths.log, None);
+        assert!(unit.contains("\" run --web-local\n"), "{unit}");
+        let plist = plist_text(
+            &[exe.display().to_string(), "run".into()]
+                .into_iter()
+                .chain(service.args())
+                .collect::<Vec<_>>(),
+            &paths.log,
+            None,
+        );
+        assert!(plist.contains("<string>--web-local</string>\n"), "{plist}");
+        let line = run_line(exe, &service.args());
+        assert!(line.ends_with("\" start --web-local"), "{line}");
+        for text in [&unit, &plist, &line] {
+            assert!(!text.contains("--web="), "{text}");
+            assert!(!text.contains("--web-bind"), "{text}");
+            assert!(!text.contains("--web-owner"), "{text}");
+        }
+        // Without phone access options the saved settings stay.
+        let plain = save_web_options(
+            &paths,
+            &Options::parse(&["--web-local".into()]).unwrap(),
+            || Ok(()),
+        );
+        assert_eq!(plain.unwrap().args(), ["--web-local"]);
+        let read = || crate::web::read_settings(&dir.join("web.json"), crate::web::DEFAULT_PORT);
+        assert_eq!(read().1, Ok(given.proxy.clone().unwrap()));
+        // `--web` alone: the switch is saved with the proxy settings kept.
+        let web = save_web_options(
+            &paths,
+            &Options::parse(&["--web=9090".into()]).unwrap(),
+            || Ok(()),
+        );
+        assert_eq!(web.unwrap().args(), Vec::<String>::new());
+        let on = crate::tailnet::Switch {
+            enabled: true,
+            port: 9090,
+        };
+        assert_eq!(read(), (on, Ok(given.proxy.unwrap())));
+        // Saved proxy settings that can't be used are not replaced by the
+        // default ones: it says why, and leaves them.
+        let invalid = r#"{"enabled":false,"port":8080,"owner":"me@example.com"}"#;
+        std::fs::write(dir.join("web.json"), invalid).unwrap();
+        let refused = save_web_options(&paths, &Options::parse(&["--web".into()]).unwrap(), || {
+            Ok(())
+        });
+        let why = refused.unwrap_err().to_string();
+        assert!(
+            why.starts_with("the saved proxy settings are invalid: "),
+            "{why}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("web.json")).unwrap(),
+            invalid
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `install` saving proxy settings with another owner drops the push
+    /// subscriptions enrolled for the old one: the phones that hear of the
+    /// new owner's sessions are the new owner's. The same owner keeps them.
+    #[test]
+    fn install_with_another_owner_drops_the_push_subscriptions_of_the_old_one() {
+        use pi_rpc::remote::proxy::WebProxy;
+        let dir = std::env::temp_dir().join(format!("gss-svc-owner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::in_dir(&dir);
+        paths.create().unwrap();
+        let old = WebProxy {
+            identity_header: Some("X-Auth-Email".into()),
+            owner: Some("old@example.com".into()),
+            ..WebProxy::default()
+        };
+        let new = WebProxy {
+            identity_header: Some("X-Auth-Email".into()),
+            owner: Some("new@example.com".into()),
+            ..WebProxy::default()
+        };
+        let file = dir.join("web.json");
+        let switch = crate::tailnet::Switch {
+            enabled: true,
+            port: 8080,
+        };
+        web::write_settings(&file, switch, &old).unwrap();
+        let enroll = || {
+            crate::push::Store::load(&dir)
+                .add(crate::push::Subscription {
+                    endpoint: "https://push.invalid/send/1".into(),
+                    p256dh: vec![4u8; 65],
+                    auth: vec![7u8; 16],
+                })
+                .unwrap();
+        };
+        enroll();
+        assert_eq!(crate::push::Store::load(&dir).list().len(), 1);
+        // The saved owner changes with the settings install saves.
+        let given = Options::parse(
+            &[
+                "--web=8080",
+                "--web-identity-header=X-Auth-Email",
+                "--web-owner=new@example.com",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        save_web_options(&paths, &given, || Ok(())).unwrap();
+        assert_eq!(crate::push::Store::load(&dir).list().len(), 0);
+        assert_eq!(
+            web::read_settings(&file, web::DEFAULT_PORT),
+            (switch, Ok(new))
+        );
+        // The same owner again keeps the phones enrolled.
+        enroll();
+        save_web_options(&paths, &given, || Ok(())).unwrap();
+        assert_eq!(crate::push::Store::load(&dir).list().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `install` refuses an owner change whose clearing of the old
+    /// subscriptions can't be persisted: the server is not stopped and no
+    /// setting is saved; once the clearing can be persisted, the retry
+    /// lands and a store loaded from the folder afterwards — a restart —
+    /// has none of the old owner's.
+    #[test]
+    fn install_refuses_an_owner_change_whose_clearing_cannot_be_persisted() {
+        use pi_rpc::remote::proxy::WebProxy;
+        let dir = std::env::temp_dir().join(format!("gss-svc-refuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::in_dir(&dir);
+        paths.create().unwrap();
+        let old = WebProxy {
+            identity_header: Some("X-Auth-Email".into()),
+            owner: Some("old@example.com".into()),
+            ..WebProxy::default()
+        };
+        let new = WebProxy {
+            identity_header: Some("X-Auth-Email".into()),
+            owner: Some("new@example.com".into()),
+            ..WebProxy::default()
+        };
+        let file = dir.join("web.json");
+        let switch = crate::tailnet::Switch {
+            enabled: true,
+            port: 8080,
+        };
+        web::write_settings(&file, switch, &old).unwrap();
+        let push = dir.join("web-push.json");
+        crate::push::Store::load(&dir)
+            .add(crate::push::Subscription {
+                endpoint: "https://push.invalid/send/1".into(),
+                p256dh: vec![4u8; 65],
+                auth: vec![7u8; 16],
+            })
+            .unwrap();
+        let kept = std::fs::read_to_string(&push).unwrap();
+        // A directory stands where the subscriptions are saved: the
+        // clearing cannot be persisted.
+        std::fs::remove_file(&push).unwrap();
+        std::fs::create_dir(&push).unwrap();
+        let given = Options::parse(
+            &[
+                "--web=8080",
+                "--web-identity-header=X-Auth-Email",
+                "--web-owner=new@example.com",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        let mut stopped = false;
+        let refused = save_web_options(&paths, &given, || {
+            stopped = true;
+            Ok(())
+        });
+        let why = refused.unwrap_err().to_string();
+        assert!(
+            why.contains("could not clear the push subscriptions"),
+            "the refused change says why: {why}"
+        );
+        assert!(
+            !stopped,
+            "the refused change stops no server and saves no settings"
+        );
+        assert_eq!(web::read_settings(&file, web::DEFAULT_PORT).1, Ok(old));
+        // Once the file can be written again, the retry clears the old
+        // subscriptions and lands.
+        std::fs::remove_dir(&push).unwrap();
+        std::fs::write(&push, &kept).unwrap();
+        let mut stopped = false;
+        save_web_options(&paths, &given, || {
+            stopped = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(stopped);
+        assert_eq!(
+            crate::push::Store::load(&dir).list().len(),
+            0,
+            "a store loaded after the retry — a restart — has none of the old owner's"
+        );
+        assert_eq!(web::read_settings(&file, web::DEFAULT_PORT).1, Ok(new));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The server `install` stops keeps the old owner's subscriptions in
+    /// memory and can write them back until it is gone: they are cleared
+    /// again once it stopped, and `install` says so when that fails.
+    #[test]
+    fn install_clears_the_old_owners_subscriptions_the_stopping_server_wrote_back() {
+        let dir = std::env::temp_dir().join(format!("gss-svc-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::in_dir(&dir);
+        paths.create().unwrap();
+        let push = dir.join("web-push.json");
+        let old_server_writes = || {
+            crate::push::Store::load(&dir).add(crate::push::Subscription {
+                endpoint: "https://push.invalid/send/1".into(),
+                p256dh: vec![4u8; 65],
+                auth: vec![7u8; 16],
+            })
+        };
+        let given = |owner: &str| {
+            Options::parse(&[
+                "--web=8080".into(),
+                "--web-identity-header=X-Auth-Email".into(),
+                format!("--web-owner={owner}"),
+            ])
+            .unwrap()
+        };
+        save_web_options(&paths, &given("new@example.com"), old_server_writes).unwrap();
+        assert_eq!(crate::push::Store::load(&dir).list(), []);
+        // A folder where the subscriptions go: clearing them again fails.
+        let failed = save_web_options(&paths, &given("other@example.com"), || {
+            std::fs::remove_file(&push)?;
+            Ok(std::fs::create_dir(&push)?)
+        })
+        .unwrap_err();
+        let why = format!("{failed:#}");
+        assert!(
+            why.starts_with(
+                "stopped any server running here, but could not clear the push \
+                 subscriptions of the previous owner in "
+            ),
+            "{why}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `install` run again after its second clearing failed finds the owner
+    /// already saved, so it clears nothing: what the stopped server wrote
+    /// back for the old owner still isn't the new one's.
+    #[test]
+    fn install_run_again_never_gives_the_new_owner_the_old_ones_subscriptions() {
+        let dir = std::env::temp_dir().join(format!("gss-svc-rerun-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::in_dir(&dir);
+        paths.create().unwrap();
+        let given = Options::parse(
+            &[
+                "--web=8080",
+                "--web-identity-header=X-Auth-Email",
+                "--web-owner=new@example.com",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        // The old owner's server, running since before.
+        let old_server = crate::push::Store::load(&dir);
+        save_web_options(&paths, &given, || Ok(())).unwrap();
+        old_server
+            .add(crate::push::Subscription {
+                endpoint: "https://push.invalid/send/1".into(),
+                p256dh: vec![4u8; 65],
+                auth: vec![7u8; 16],
+            })
+            .unwrap();
+        save_web_options(&paths, &given, || Ok(())).unwrap();
+        assert_eq!(crate::push::Store::load(&dir).list(), []);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The server `install` stops can write `web.json` until it is gone (a
+    /// switch-only change from Gentle Shell Desktop writes its own proxy
+    /// settings back): `install` saves its settings again once it stopped,
+    /// and says so when that fails.
+    #[test]
+    fn install_saves_its_phone_access_settings_again_after_stopping_the_server() {
+        let dir = std::env::temp_dir().join(format!("gss-svc-restop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::in_dir(&dir);
+        paths.create().unwrap();
+        let file = dir.join("web.json");
+        let given = Options::parse(
+            &[
+                "--web=8080",
+                "--web-identity-header=X-Auth-Email",
+                "--web-owner=me@example.com",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        let old_server_writes = || {
+            let off = crate::tailnet::Switch {
+                enabled: false,
+                port: 9090,
+            };
+            crate::web::write_settings(&file, off, &Default::default())
+        };
+        save_web_options(&paths, &given, old_server_writes).unwrap();
+        let on = crate::tailnet::Switch {
+            enabled: true,
+            port: 8080,
+        };
+        assert_eq!(
+            crate::web::read_settings(&file, crate::web::DEFAULT_PORT),
+            (on, Ok(given.proxy.clone().unwrap()))
+        );
+        // Only proxy options given: the switch the old server wrote while it
+        // stopped (Phone access switched off from Desktop) stays.
+        let proxy_only = Options::parse(
+            &[
+                "--web-identity-header=X-Auth-Email",
+                "--web-owner=me@example.com",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        save_web_options(&paths, &proxy_only, old_server_writes).unwrap();
+        let off = crate::tailnet::Switch {
+            enabled: false,
+            port: 9090,
+        };
+        assert_eq!(
+            crate::web::read_settings(&file, crate::web::DEFAULT_PORT),
+            (off, Ok(given.proxy.clone().unwrap()))
+        );
+        // `web.json` can't be read once the server stopped: what install
+        // wasn't given isn't made up, it says so and leaves the file.
+        let corrupt = r#"{"enabled":true,"port":9090,"owner":"me@example.com"}"#;
+        for (written, options) in [("{not json", &proxy_only), (corrupt, &proxy_only)]
+            .into_iter()
+            .chain([("{not json", &Options::parse(&["--web".into()]).unwrap())])
+        {
+            crate::web::write_settings(&file, off, &Default::default()).unwrap();
+            let failed = save_web_options(&paths, options, || Ok(std::fs::write(&file, written)?))
+                .unwrap_err();
+            let why = format!("{failed:#}");
+            assert!(
+                why.starts_with(
+                    "stopped any server running here, but could not read the phone access \
+                     settings saved in "
+                ),
+                "{why}"
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
+        }
+        // `web.json` removed while the server stopped (install's first save
+        // wrote it): what install wasn't given isn't made up from defaults.
+        for options in [&proxy_only, &Options::parse(&["--web".into()]).unwrap()] {
+            crate::web::write_settings(&file, off, &Default::default()).unwrap();
+            let failed =
+                save_web_options(&paths, options, || Ok(std::fs::remove_file(&file)?)).unwrap_err();
+            let why = format!("{failed:#}");
+            assert!(
+                why.starts_with(
+                    "stopped any server running here, but could not read the phone access \
+                     settings saved in "
+                ) && why.ends_with(": it is gone"),
+                "{why}"
+            );
+            assert!(!file.exists());
+        }
+        // Given both the switch and the proxy settings, nothing is read.
+        for stop in [
+            &(|| Ok(std::fs::write(&file, "{not json")?)) as &dyn Fn() -> Result<()>,
+            &|| Ok(std::fs::remove_file(&file)?),
+        ] {
+            save_web_options(&paths, &given, stop).unwrap();
+            assert_eq!(
+                crate::web::read_settings(&file, crate::web::DEFAULT_PORT),
+                (on, Ok(given.proxy.clone().unwrap()))
+            );
+        }
+        // `web.json` can't be written once the server stopped.
+        let unwritable = || {
+            std::fs::remove_file(&file)?;
+            std::fs::create_dir_all(file.join("taken"))?;
+            Ok(())
+        };
+        let failed = save_web_options(&paths, &given, unwritable).unwrap_err();
+        let why = format!("{failed:#}");
+        assert!(
+            why.starts_with("stopped any server running here, but could not save"),
+            "{why}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn serving(port: u16, bind: Option<&str>, host: Option<&str>) -> relay::WebStatus {
+        relay::WebStatus {
+            on: true,
+            port,
+            error: None,
+            prefix: "abc".into(),
+            proxy: pi_rpc::remote::proxy::WebProxy {
+                bind: bind.map(|bind| bind.parse().unwrap()),
+                host: host.map(String::from),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Every address `phone-url` forwards to is the one phone access
+    /// listens on: loopback without a bind, the bind otherwise, an IPv6 one
+    /// in brackets.
+    #[test]
+    fn phone_url_forwards_to_the_address_phone_access_listens_on() {
+        let name = || Some("box.tail1.ts.net".to_string());
+        let serve = |target: &str| {
+            format!(
+                "Run this once on this machine:\n  tailscale serve --bg {target}\n\
+                 Then open https://box.tail1.ts.net/ on your phone, on the same tailnet, \
+                 signed in to Tailscale as this machine's owner.\n"
+            )
+        };
+        assert_eq!(
+            phone_text(&serving(47472, None, None), name),
+            serve("http://127.0.0.1:47472/abc")
+        );
+        assert_eq!(
+            phone_text(&serving(8080, Some("192.168.1.10"), None), name),
+            serve("http://192.168.1.10:8080/abc")
+        );
+        assert_eq!(
+            phone_text(&serving(47472, Some("::1"), None), name),
+            serve("http://[::1]:47472/abc")
+        );
+        // Behind a proxy with a public host; Tailscale is not asked.
+        let unasked = || -> Option<String> { panic!("Tailscale was asked") };
+        assert_eq!(
+            phone_text(
+                &serving(47472, Some("::1"), Some("phone.example.com")),
+                unasked
+            )
+            .lines()
+            .next(),
+            Some(
+                "Forward https://phone.example.com/abc/ on your reverse proxy to \
+                 http://[::1]:47472/abc/"
+            )
+        );
+        assert_eq!(
+            phone_text(&serving(47472, None, Some("phone.example.com")), unasked)
+                .lines()
+                .next(),
+            Some(
+                "Forward https://phone.example.com/abc/ on your reverse proxy to \
+                 http://127.0.0.1:47472/abc/"
+            )
+        );
+    }
+
+    /// `tailscale serve` sends only `Tailscale-User-Login`: with another
+    /// identity header and no public host, `phone-url` doesn't give its
+    /// command, which would only lead to 403s, but says what to do instead.
+    #[test]
+    fn phone_url_gives_the_serve_command_only_when_serve_sends_the_identity_header() {
+        let with_header = |header: Option<&str>| relay::WebStatus {
+            proxy: pi_rpc::remote::proxy::WebProxy {
+                identity_header: header.map(String::from),
+                owner: header.map(|_| "me@example.com".to_string()),
+                ..Default::default()
+            },
+            ..serving(47472, None, None)
+        };
+        let unasked = || -> Option<String> { panic!("Tailscale was asked") };
+        assert_eq!(
+            phone_text(
+                &with_header(Some("Cf-Access-Authenticated-User-Email")),
+                unasked
+            ),
+            "Tailscale Serve doesn't send the Cf-Access-Authenticated-User-Email header, so \
+             every request through it would get 403.\n\
+             Set --web-host and forward through your reverse proxy to \
+             http://127.0.0.1:47472/abc/.\n\
+             To use Tailscale instead, clear the proxy settings in Desktop, or replace them, \
+             for example: gentle-shell-server install --web --web-bind=127.0.0.1 (proxy options \
+             given replace the saved ones; leaving them out of a later command doesn't clear \
+             them).\n"
+        );
+        let name = || Some("box.tail1.ts.net".to_string());
+        let serve = "Run this once on this machine:\n  \
+             tailscale serve --bg http://127.0.0.1:47472/abc\n\
+             Then open https://box.tail1.ts.net/ on your phone, on the same tailnet, \
+             signed in to Tailscale as this machine's owner.\n";
+        // The tagged-host recipe: Serve sends that header.
+        assert_eq!(
+            phone_text(&with_header(Some("tailscale-user-login")), name),
+            serve
+        );
+        assert_eq!(phone_text(&with_header(None), name), serve);
+    }
+
+    /// A save that failed while the previous listener still serves (its
+    /// prefix is set only while one runs) leaves phone access running with
+    /// the previous configuration: `status` and `phone-url` say what remains
+    /// accessible and keep the reason; with no listener, both say phone
+    /// access is not serving.
+    #[test]
+    fn a_failed_save_words_what_still_serves_or_that_nothing_serves() {
+        let error = "could not save the phone access settings: the folder is read-only";
+        let live = relay::WebStatus {
+            error: Some(error.to_string()),
+            ..serving(47472, None, None)
+        };
+        let stopped = relay::WebStatus {
+            error: Some(error.to_string()),
+            prefix: String::new(),
+            ..serving(47472, None, None)
+        };
+        assert_eq!(
+            status_error_text(&live).as_deref(),
+            Some(
+                "phone access: the new settings could not be saved; it is still running \
+                  with the previous configuration (could not save the phone access \
+                  settings: the folder is read-only)"
+            )
+        );
+        assert_eq!(
+            status_error_text(&stopped).as_deref(),
+            Some(
+                "phone access: not serving (could not save the phone access settings: \
+                  the folder is read-only)"
+            )
+        );
+        assert_eq!(
+            phone_url_error_text(&live).as_deref(),
+            Some(
+                "the new settings could not be saved; phone access is still running with \
+                  the previous configuration: could not save the phone access settings: \
+                  the folder is read-only"
+            )
+        );
+        assert_eq!(
+            phone_url_error_text(&stopped).as_deref(),
+            Some(
+                "phone access is not serving: could not save the phone access settings: \
+                  the folder is read-only"
+            )
+        );
+        // Without an error the helpers say nothing: `status` keeps its
+        // serving line and `phone-url` prints the address.
+        assert_eq!(status_error_text(&serving(47472, None, None)), None);
+        assert_eq!(phone_url_error_text(&serving(47472, None, None)), None);
+    }
+
+    /// A save the server couldn't write is told while phone access is off,
+    /// in `status` and `phone-url` alike: the switch's state and the
+    /// reason, not silence. Without an error there is nothing to tell.
+    #[test]
+    fn a_failed_save_is_told_while_phone_access_is_off() {
+        let error = "could not save the phone access settings: the folder is read-only";
+        let off = relay::WebStatus {
+            on: false,
+            error: Some(error.to_string()),
+            ..serving(47472, None, None)
+        };
+        assert_eq!(
+            off_error_text(&off).as_deref(),
+            Some(
+                "phone access is off: could not save the phone access settings: the folder is \
+                 read-only"
+            )
+        );
+        let quiet = relay::WebStatus {
+            on: false,
+            error: None,
+            ..serving(47472, None, None)
+        };
+        assert_eq!(off_error_text(&quiet), None);
     }
 
     #[test]

@@ -71,13 +71,17 @@ What you write in the Command center and don't send is still there after closing
 
 The question shows what the agent said about it: what is happening, what was done, what can go wrong, what it recommends and what it does if you don't answer. Choose an option, or answer in your own words in the box when the question takes them. **Later** leaves it at the end of the list. A few questions can only be answered in their own tab; the panel says so, and **Open session** takes you there.
 
-**The map.** A box for each machine, and in it a card for each session: its project, its state, how far its to-do is and up to three of its subagents, with a count of the rest. Sessions that are asleep, and the quiet ones past a machine's twelve cards, fold into one line. **Find a session** searches by name, project, question or subagent. A session that isn't open in the app yet, here or on another machine, doesn't show its to-do or its subagents until you load or open it.
+**The map.** A box for each machine, and in it a card for each session: its project, its state, how far its to-do is and up to three of its subagents, the latest first, with a count of the rest; the ones at work or waiting get those three places before the others. The arrow on the card folds them into one line that counts them, there and in the panel of the session, and shows them again (`-` does it from the keyboard). Sessions that are asleep, and the quiet ones past a machine's twelve cards, fold into one line. **Find a session** searches by name, project, question or subagent. A session that isn't open in the app yet, here or on another machine, doesn't show its to-do or its subagents until you load or open it.
 
 <img width="100%" src="images/command-center-session.jpg" alt="A session chosen in the map: at the side what it last said, its to-do with two of five tasks done and one blocked, and its three subagents with their state">
 
 Choose a session to read what it last said, its whole to-do and its subagents. Choose a subagent to read what it needs, what it was asked and what it did.
 
+The last button over the map, **Minimal view**, leaves each card with only its name, project and state, without subagents, tasks or notices, so more sessions fit. Press it again to go back, with what you had folded as it was. The app remembers it.
+
 Choosing a session in the Command center starts nothing. When it isn't open yet, or sleeps, its context offers **Load session**: it opens that session's tab in the background, and you stay in the Command center with what you were writing. Its agent starts, or wakes, as when you open the tab; one that its server already runs is only followed. If it can't load, the context says why and lets you try again; for a session that slept when its machine came back, it offers **Load session** again after 30 seconds with no answer. A session on a machine out of reach doesn't offer it.
+
+**Load all**, over the map, does the same at once for every session that isn't loaded, on every machine: the folded and the sleeping ones too, whatever the search finds, but not the ones out of reach. It says how many they are, and goes when none is left. Each one that can't load says why in its own context, and the others go on. All their agents start or wake at the same time, which takes memory and processor when they are many. The history isn't touched.
 
 Next to **Open session**, a button says the [profile](#profiles--model-and-effort-per-agent) the chosen session uses. It opens the same list as the button of the session's composer, with the profiles of the machine where it runs, and uses the one you choose in that session only. You stay in the Command center with what you were writing, unless you open the library of profiles. It shows once the session is loaded, when its composer has that button too.
 
@@ -354,6 +358,12 @@ Click the context percentage to compact now or turn auto-compaction on or off. F
 Under the slider, **Thinking in the chat** shows or hides the model's thinking in every tab, live and finished (what it thought between steps is inside their line, a click away); it only changes what you see, never the effort the model gets. Saved in the app's `settings.json` (`hideThinking`).
 
 </details>
+
+---
+
+### Dictation — Talk instead of typing
+
+The composer's microphone button, or Ctrl+Shift+Space, writes what you say in your draft; nothing is sent on its own, and the speech is recognized on your computer. **Configuration → Devices → Dictation** chooses the microphone (the system's default otherwise), tests it with a live level that saves nothing, and keeps up to 100 names and terms to write exactly as you list them. If the microphone you chose is not connected, dictation says so instead of recording from another one. The page needs a Gentle Shell that offers these settings.
 
 ---
 
@@ -684,7 +694,7 @@ To reorder pages in the browser dock, drag the grip at the left of a card’s he
 
 **Agents drive pages too**, like Tern's browser: `gentle-browser` (and the `browser` tool every agent gets) opens a named page in a card, reads it as an outline with refs, clicks, fills, types, presses keys, waits for text, runs JavaScript and takes screenshots that show in the conversation. The card says when an agent is driving it; **Take over** hands it back. Its profile button picks where the page keeps cookies and sign-ins: Shared (yours), the repository, Agent (the default for pages agents open), Private, or a profile you name; **Clear website data…** signs a profile out.
 
-**And desktop apps**: `gentle-screen` (and the `screen` tool) launches an app an agent built, lists its windows, takes screenshots that show in the conversation, and clicks, types, presses keys and scrolls in it, so the agent checks its own work. A click, typing, a key or a scroll can bring back the window's screenshot in the same step, so the agent sees the result without a second call. Input only reaches apps `gentle-screen launch` started (and their child processes), never one you're using. On macOS it works with the app in the background whenever it can, so your pointer stays where you left it and the app you're using stays in front: it presses buttons and focuses text fields through Accessibility, types and sends keys straight to the app, and moves scroll bars. What can't be done that way (⌘ shortcuts, right or double clicks, clicks on a canvas or code editor, views without a scroll bar) brings the app to the front and moves the pointer, as on Windows and Linux; every answer says which (`"mode": "background"` or `"foreground"`), and `--foreground` (the tool's `foreground` option) always takes the front path. macOS asks once to let Gentle Shell record the screen and control the computer (Accessibility); Linux needs X11 (or XWayland).
+**And desktop apps**: `gentle-screen` (and the `screen` tool) launches an app an agent built, lists its windows, takes screenshots that show in the conversation, and clicks, types, presses keys and scrolls in it, so the agent checks its own work. A click, typing, a key or a scroll can bring back the window's screenshot in the same step, so the agent sees the result without a second call. It can also send several steps at once, with waits between them, that stop at the first one that fails. On macOS it can read a window as a numbered list of its buttons, fields and texts (launching an app already answers its window's) and use them by number, so a model that can't see pictures can drive an app too; what's in a password field is never read. Input only reaches apps `gentle-screen launch` started (and their child processes), never one you're using. On macOS it works with the app in the background whenever it can, so your pointer stays where you left it and the app you're using stays in front: it presses buttons and focuses text fields through Accessibility, types and sends keys straight to the app, and moves scroll bars. What can't be done that way (⌘ shortcuts, right or double clicks, clicks on a canvas or code editor, views without a scroll bar) brings the app to the front and moves the pointer, as on Windows and Linux; every answer says which (`"mode": "background"` or `"foreground"`), and `--foreground` (the tool's `foreground` option) always takes the front path. macOS asks once to let Gentle Shell record the screen and control the computer (Accessibility); Linux needs X11 (or XWayland).
 
 ---
 
@@ -789,7 +799,7 @@ Four themes are made of GPU layers: Boreal (northern lights over a lake), Deep F
 
 ### Music (♪) — Endless music, composed live
 
-Gentle Shell's `/gentle:music` player, gentle-stream, in the title bar: endless music composed live (lo-fi by default, plus ambient, jazz, synthwave, chiptune, rock and more). The app drives it through `gentle-stream ctl … --json` (gentle-stream#29); a player installed before that (Gentle Shell's own `/gentle:music` pin, as of 4.8.0) is shown in Configuration → Music as too old, and Install puts the current one in the app's own folder (uv, Python 3.13 and the player, about 150 MB; sampled instruments are an optional 120 MB).
+Gentle Shell's `/gentle:music` player, gentle-stream, in the title bar: endless music composed live (lo-fi by default, plus ambient, jazz, synthwave, chiptune, rock and more). The app follows and controls it over its own socket, and starts it and sends moods through `gentle-stream ctl … --json` (gentle-stream#29); a player installed before that (Gentle Shell's own `/gentle:music` pin, as of 4.8.0) is shown in Configuration → Music as too old, and Install puts the current one in the app's own folder (uv, Python 3.13 and the player, about 150 MB; sampled instruments are an optional 120 MB). When the app brings a newer gentle-stream than the one it installed, Update there replaces it and stops the music.
 
 <details>
 <summary><kbd>More</kbd> <strong>The player and its install</strong></summary>
@@ -797,6 +807,14 @@ Gentle Shell's `/gentle:music` player, gentle-stream, in the title bar: endless 
 <br>
 
 The ♪ button opens a small player: the piece and its key and tempo, a live rose spectrum, play/pause, next piece, volume, and a mood field ("rainy night in a small café", any language) that recomposes the music at the next bar. A mood is one call to Gentle Shell's default model (its tokens and cost show after). The music keeps playing with the player closed; quitting the app stops music the app started. macOS and Linux.
+
+With a gentle-stream that keeps pieces, the player also has:
+
+- **Save** (beside the controls) keeps the piece you hear; a check shows once it is kept. **Export…** asks where and writes it as a WAV file.
+- **Groove** changes the rhythm and keeps the rest, for the genres that have some. The one you chose reads "next bar" until the player gets to it.
+- **Library** lists your playlists and saved pieces. Play one from its row (this starts the player when none runs); its ⋯ menu renames it, adds it to a playlist or a new one, exports it or deletes it. Unfold a playlist to take pieces out of it. Deleting asks first.
+
+An older gentle-stream shows none of this. When agents run in a backend such as WSL, the app can't tell which piece plays, so there you export from the library and Save doesn't show whether the piece is already kept.
 
 </details>
 

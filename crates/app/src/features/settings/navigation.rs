@@ -138,6 +138,7 @@ pub(super) enum SettingsPage {
     ModelsProviders,
     DevicesDevices,
     DevicesBrowser,
+    DevicesDictation,
     IntegrationsMcp,
     IntegrationsMaestro,
     IntegrationsMusic,
@@ -166,7 +167,7 @@ struct PageInfo {
 
 impl SettingsPage {
     /// Every page, in the rail's order.
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::GeneralShell,
         Self::GeneralBackend,
         Self::GeneralWorkspaces,
@@ -186,6 +187,7 @@ impl SettingsPage {
         Self::ModelsProviders,
         Self::DevicesDevices,
         Self::DevicesBrowser,
+        Self::DevicesDictation,
         Self::IntegrationsMcp,
         Self::IntegrationsMaestro,
         Self::IntegrationsMusic,
@@ -337,6 +339,13 @@ impl SettingsPage {
                 "settings.nav.devices.browser",
                 "settings.nav.devices.browser.description",
                 "browser browsers web page pages link links url open external default system safari chrome chromium canary arc dia firefox zen librewolf brave edge opera vivaldi orion inside app",
+            ),
+            Self::DevicesDictation => (
+                C::Devices,
+                "settings-nav-devices-dictation",
+                "settings.nav.devices.dictation",
+                "settings.nav.devices.dictation.description",
+                "dictation dictate voice speech microphone mic input test level vocabulary words names dictado voz micrófono palabras",
             ),
             Self::IntegrationsMcp => (
                 C::Integrations,
@@ -569,7 +578,7 @@ fn nav_row(
                 })
                 .children(icon.map(|icon| {
                     Icon::new(icon).small().text_color(if active {
-                        ui::accent()
+                        ui::accent_icon_tinted()
                     } else {
                         ui::muted()
                     })
@@ -884,6 +893,8 @@ mod tests {
             ("composer", SettingsPage::AppearanceWorkspace),
             ("ffmpeg", SettingsPage::DevicesDevices),
             ("firefox", SettingsPage::DevicesBrowser),
+            ("microphone", SettingsPage::DevicesDictation),
+            ("vocabulary", SettingsPage::DevicesDictation),
             ("persona", SettingsPage::AgentsGentleAi),
             ("agent ui", SettingsPage::AgentsAgentUi),
             ("packages npm", SettingsPage::Extensions),
@@ -909,6 +920,7 @@ mod tests {
             ("blur", SettingsPage::AppearanceEffects),
             ("font", SettingsPage::AppearanceTypography),
             ("hydration", SettingsPage::NotificationsWater),
+            ("dictation", SettingsPage::DevicesDictation),
             ("vim keys", SettingsPage::KeyboardKeymap),
             ("wsl", SettingsPage::GeneralBackend),
             ("engram version", SettingsPage::UpdatesTools),

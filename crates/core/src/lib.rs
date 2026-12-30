@@ -53,6 +53,7 @@ pub mod login_options;
 pub mod markdown;
 pub mod message_queue;
 pub mod music;
+pub mod notices;
 pub mod notifications;
 pub mod panel_borders;
 pub mod paths;
@@ -93,6 +94,9 @@ pub mod usage;
 pub mod version;
 pub mod vim_keys;
 pub mod voice;
+// The Linux Vulkan loader's paths and lists (`:`-separated).
+#[cfg(target_os = "linux")]
+pub mod vulkan_drivers;
 pub mod web;
 pub mod web_browsers;
 pub mod workspace_commands;

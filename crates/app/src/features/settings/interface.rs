@@ -496,7 +496,11 @@ fn preset_card(
                     d.child(ui::chip(default_chip, ui::muted()))
                 })
                 .when(selected, |d| {
-                    d.child(Icon::new(IconName::Check).xsmall().text_color(ui::accent()))
+                    d.child(
+                        Icon::new(IconName::Check)
+                            .xsmall()
+                            .text_color(ui::accent_icon_tinted()),
+                    )
                 }),
         )
         .child(
@@ -811,7 +815,7 @@ impl SettingsView {
                         Some(_) => placement_preview(placement, &tools).into_any_element(),
                         None => Icon::new(placement_icon(placement))
                             .small()
-                            .text_color(ui::accent())
+                            .text_color(ui::accent_icon_tinted())
                             .into_any_element(),
                     })
                     .child(

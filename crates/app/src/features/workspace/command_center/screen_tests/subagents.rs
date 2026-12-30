@@ -62,7 +62,7 @@ fn a_subagent_tells_what_it_is_about(cx: &mut TestAppContext) {
     home.works(THREE);
     home.agents_say(THREE, three());
     home.types("half a thought");
-    home.click("command-center-agent-2-0");
+    home.click("command-center-agent-2-2");
     home.redraw();
     assert_eq!(home.message(), "half a thought");
     assert_eq!(home.talks_to(), "Three ↳ Worker 1");
@@ -85,7 +85,7 @@ fn a_subagent_tells_what_it_is_about(cx: &mut TestAppContext) {
     home.says("Its result");
     home.says("All 12 pass.");
 
-    home.click("command-center-agent-2-2");
+    home.click("command-center-agent-2-0");
     home.redraw();
     assert_eq!(home.talks_to(), "Three ↳ Verify");
     home.says("Why it failed");
@@ -109,20 +109,20 @@ fn the_menu_and_the_map_choose_the_same_subagent(cx: &mut TestAppContext) {
         .map(|id| (id.as_str(), id.as_str(), "running"))
         .collect();
     home.subagents(THREE, &agents);
-    home.target("command-center-target-2-7");
+    home.target("command-center-target-2-1");
     home.redraw();
-    assert_eq!(home.talks_to(), "Three ↳ Explore 8");
-    assert!(home.chosen_agent()[0].starts_with("Explore 8, s7"));
+    assert_eq!(home.talks_to(), "Three ↳ Explore 2");
+    assert!(home.chosen_agent()[0].starts_with("Explore 2, s1"));
     home.click("command-center-agent-2-7");
     home.redraw();
     assert_eq!(home.talks_to(), "New session in A");
     // By the keys, which stay on it.
     home.click("command-center-message");
-    home.keys("tab tab tab tab tab tab home right right down down enter");
+    home.keys("tab tab tab tab tab tab tab home right right down down enter");
     home.redraw();
-    assert_eq!(home.talks_to(), "Three ↳ Explore 2");
+    assert_eq!(home.talks_to(), "Three ↳ Explore 8");
     assert!(
-        home.active().starts_with("Explore 2, s1"),
+        home.active().starts_with("Explore 8, s7"),
         "{}",
         home.active()
     );
@@ -137,7 +137,7 @@ fn writing_about_a_subagent_goes_to_its_session(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
     home.works(THREE);
     home.agents_say(THREE, three());
-    home.click("command-center-agent-2-0");
+    home.click("command-center-agent-2-2");
     home.redraw();
     home.says("It only listens to “Three”");
     home.types("keep the new one");
@@ -181,9 +181,9 @@ fn a_subagent_that_goes_is_still_read(cx: &mut TestAppContext) {
     assert_eq!(home.talks_to(), "Three ↳ Worker 2");
 }
 
-/// S23: each one is a card of its own under its session's, joined to it: what
-/// it does, asks or failed first, and the finished ones a count that opens.
-/// They keep the order they were launched in, whatever they do.
+/// S23: each one is a card of its own under its session's, joined to it: the
+/// last launched first, whatever they do. The ones at work or asking always
+/// show, and the others are a count that opens.
 #[gpui::test]
 fn subagents_hang_from_their_session(cx: &mut TestAppContext) {
     let mut home = Home::new(cx);
@@ -247,7 +247,7 @@ fn subagents_hang_from_their_session(cx: &mut TestAppContext) {
     assert_eq!(home.talks_to(), "New session in A");
     // Assistive technology presses the middle of what it names.
     home.activate("command-center-agent-2-3");
-    assert_eq!(home.talks_to(), "Three ↳ Explore 4");
+    assert_eq!(home.talks_to(), "Three ↳ Explore 2");
     home.activate("command-center-card-2");
     assert_eq!(home.talks_to(), "Three");
 }
@@ -312,7 +312,7 @@ fn a_long_list_of_subagents_shows_five(cx: &mut TestAppContext) {
     assert_eq!(home.listed_agents(), few);
     // By the keys, which stay on the button.
     home.click("command-center-message");
-    home.keys("tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab enter");
+    home.keys("tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab enter");
     home.redraw();
     assert_eq!(home.listed_agents().len(), 12);
     home.keys("space");
@@ -360,8 +360,9 @@ fn a_row_of_the_list_shows_its_subagent(cx: &mut TestAppContext) {
             }
             Some(press) => {
                 // From the field: its menu, Attach, Send, a new session, the search, the
-                // map, then the panel's way back, Open session and Close session.
-                home.keys("tab tab tab tab tab tab tab tab tab tab");
+                // minimal view, the map, then the panel's way back, Open session, Close session and
+                // what folds the list.
+                home.keys("tab tab tab tab tab tab tab tab tab tab tab tab");
                 home.redraw();
                 let screen = home.bounds("command-center");
                 let row = home.bounds("command-center-subagent-0");
@@ -417,4 +418,112 @@ fn the_agents_window_opens_on_the_subagent(cx: &mut TestAppContext) {
     home.subagents(THREE, &agents.collect::<Vec<_>>());
     home.says("“Three” no longer lists this subagent");
     assert!(!home.shows("command-center-open-agents"));
+}
+
+/// A session's subagents fold away, in the map and in its panel at once, and
+/// come back as they were. Folded, one line counts them, however few.
+#[gpui::test]
+fn the_subagents_of_a_session_fold_away(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.cx.simulate_resize(size(px(1500.), px(2000.)));
+    home.works(THREE);
+    home.agents_say(THREE, three());
+    let map = "command-center-map-agent";
+    let fold = "command-center-agents-fold-2";
+    assert_eq!(home.labels(map).len(), 3);
+    assert!(!home.shows("command-center-agents-fold-0"), "it has none");
+    let open = home.bounds("command-center-box-0").size.height;
+
+    home.click(fold);
+    home.redraw();
+    assert_eq!(home.talks_to(), "New session in A", "its card isn't chosen");
+    assert!(home.labels(map).is_empty());
+    home.says("3 subagents");
+    assert!(home.bounds("command-center-box-0").size.height < open);
+    // Of that session alone, and what they do next doesn't open them.
+    home.subagents(ONE, &[("z", "Look", "running")]);
+    home.agents_say(THREE, three());
+    assert_eq!(home.labels(map).len(), 1);
+
+    // Its panel too, which opens them again in both.
+    home.click("command-center-card-2");
+    home.redraw();
+    assert!(!home.shows("command-center-subagent-0"));
+    home.click("command-center-subagents-fold");
+    home.redraw();
+    assert!(home.shows("command-center-subagent-0"));
+    assert_eq!(home.labels(map).len(), 4);
+    home.click("command-center-subagents-fold");
+    home.redraw();
+    assert!(!home.shows("command-center-subagent-0"));
+    // So does the line that counts them, and choosing one of them.
+    home.click("command-center-agents-more-2");
+    home.redraw();
+    assert_eq!(home.labels(map).len(), 4);
+    home.click(fold);
+    home.target("command-center-target-2-0");
+    home.redraw();
+    assert_eq!(home.chosen_agent().len(), 1);
+}
+
+/// By the keys, minus folds them, and a search finds one that is folded.
+#[gpui::test]
+fn the_keys_fold_the_subagents_and_a_search_finds_them(cx: &mut TestAppContext) {
+    let mut home = Home::new(cx);
+    home.cx.simulate_resize(size(px(1500.), px(2000.)));
+    home.agents_say(THREE, three());
+    home.keys("tab tab tab tab tab tab tab home right right down -");
+    home.redraw();
+    let map = "command-center-map-agent";
+    assert!(home.labels(map).is_empty());
+    assert!(home.active().starts_with("Three"), "{}", home.active());
+    home.keys("down");
+    assert_eq!(home.active(), "3 subagents");
+    home.redraw();
+    home.keys("enter");
+    home.redraw();
+    assert_eq!(home.labels(map).len(), 3);
+    home.keys("- -");
+    home.redraw();
+    assert_eq!(home.labels(map).len(), 3);
+    home.keys("-");
+    assert_eq!(home.finds("Compare the parsers").len(), 1);
+    assert_eq!(home.labels(map).len(), 3);
+}
+
+/// In a short panel, Tab brings in sight the button that shows the rest of
+/// the subagents, not the one over them, and so with the resources.
+#[gpui::test]
+fn the_button_of_the_rest_comes_in_sight(cx: &mut TestAppContext) {
+    for (list, sixth) in [
+        ("subagents", "command-center-subagent-5"),
+        ("resources", "command-center-resource-5"),
+    ] {
+        let mut home = Home::new(cx);
+        home.cx.simulate_resize(size(px(1500.), px(420.)));
+        match list {
+            "subagents" => twelve(&mut home),
+            _ => {
+                let pages = (1..=9).map(|n| format!("https://github.com/a/b/pull/{n}"));
+                home.said(THREE, &pages.collect::<Vec<_>>().join(" "));
+            }
+        }
+        home.target("command-center-target-2");
+        home.redraw();
+        let more = format!("command-center-{list}-more").leak();
+        let screen = home.bounds("command-center");
+        let tabs = 9 + 2 + 5 + usize::from(list == "subagents");
+        for _ in 0..tabs {
+            home.keys("tab");
+            home.redraw();
+        }
+        let at = home.bounds(more);
+        assert!(
+            at.top() >= screen.top() && at.bottom() <= screen.bottom(),
+            "{list}: {at:?} in {screen:?}"
+        );
+        home.keys("enter");
+        home.redraw();
+        assert!(home.shows(sixth), "{list}");
+    }
 }

@@ -464,7 +464,7 @@ impl Voice {
                 if checking {
                     self.start_check = None;
                 }
-                let applied = self.apply_snapshot(status, None, None);
+                let applied = self.apply_snapshot(status, None, None, None);
                 // Even a fresh idle answer can mean the mic is still opening.
                 // Keep Esc and block duplicate starts until we have confirmation.
                 if checking && self.machine.phase() == VoicePhase::Starting {
@@ -530,6 +530,7 @@ impl Voice {
         status: VoiceStatus,
         transcript: Option<pi_rpc::desktop_rpc::VoiceTranscript>,
         partial: Option<String>,
+        level: Option<u8>,
     ) -> Applied {
         let error = match status.error {
             None => None,
@@ -581,6 +582,9 @@ impl Voice {
         if let Some(text) = partial.clone() {
             self.machine.apply_partial(text);
         }
+        if let Some(level) = level {
+            self.machine.apply_level(level);
+        }
         Applied {
             transcript: self.machine.take_transcript(),
             partial: partial.filter(|_| self.machine.phase() == VoicePhase::Recording),
@@ -599,7 +603,12 @@ impl Voice {
             Ok(update) => {
                 self.seeded = true;
                 self.unavailable = false;
-                self.apply_snapshot(update.status, update.transcript, update.partial)
+                self.apply_snapshot(
+                    update.status,
+                    update.transcript,
+                    update.partial,
+                    update.level,
+                )
             }
             Err(error) => report(Report::Failure(error)),
         }

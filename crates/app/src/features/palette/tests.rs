@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 // Not a glob: GPUI exports a `test` attribute that would shadow `#[test]`.
-use gpui_kit::{Bounds, Entity, Pixels, TestAppContext, VisualTestContext, px, size};
+use gpui_kit::{Bounds, Entity, Pixels, Task, TestAppContext, VisualTestContext, px, size};
 
 use super::{Category, PaletteAction, PaletteInput, PaletteView, TabRow};
 use crate::features::workspaces::TabLayout;
@@ -38,7 +38,7 @@ fn open(cx: &mut TestAppContext, root: PathBuf) -> (Entity<PaletteView>, &mut Vi
             .collect(),
         commands: Vec::new(),
         workspaces: Vec::new(),
-        recent: Vec::new(),
+        recent: Task::ready(Vec::new()),
         root,
         category: Category::Commands,
         tab_layout: TabLayout::Horizontal,

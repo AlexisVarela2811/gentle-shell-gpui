@@ -971,14 +971,18 @@ pub(in crate::features::session) mod desktop {
                     | Some(DesktopMethod::VoiceInstall)
                     | Some(DesktopMethod::VoiceStart)
                     | Some(DesktopMethod::VoiceStop)
-                    | Some(DesktopMethod::VoiceCancel) => Applied::default(),
+                    | Some(DesktopMethod::VoiceCancel)
+                    | Some(DesktopMethod::VoiceSettings)
+                    | Some(DesktopMethod::VoiceSetSettings)
+                    | Some(DesktopMethod::VoiceTestStart)
+                    | Some(DesktopMethod::VoiceTestStop) => Applied::default(),
                     None => Applied::default(),
                 },
                 Ok(Some(DesktopRecord::Event(event))) => {
                     self.covered = Some(event.seq);
                     self.sections.apply_event(&event);
-                    // `telemetry_changed` belongs to the reads slice, which
-                    // stores the policy its screen re-renders from.
+                    // `telemetry_changed` and `voice_microphone` belong to the
+                    // reads slice, which keeps what their screens re-render from.
                     self.reads.apply_event(&event);
                     Applied::default()
                 }
@@ -1554,6 +1558,13 @@ pub(in crate::features::session) mod desktop {
             &mut self,
         ) -> Option<pi_rpc::desktop_rpc::Telemetry> {
             self.reads.take_telemetry_event()
+        }
+
+        /// The last pushed `voice_microphone` state, once, if one arrived.
+        pub(in crate::features::session) fn take_voice_microphone_event(
+            &mut self,
+        ) -> Option<pi_rpc::desktop_rpc::VoiceMicrophoneUpdate> {
+            self.reads.take_voice_microphone_event()
         }
 
         /// Gentle Shell's session sections, as the last reads and events left

@@ -6,6 +6,7 @@ use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::popover::Popover;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
@@ -13,6 +14,7 @@ use gpui_kit::component::{Icon, Selectable, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::library::Tab;
 use super::{Job, Music};
 use crate::shared::language;
 use crate::shared::ui;
@@ -71,7 +73,7 @@ impl Music {
                     .justify_center()
                     .rounded(rems(ui::ISLAND_ROW / 16.))
                     .bg(ui::petal().opacity(0.14))
-                    .text_color(ui::petal())
+                    .text_color(ui::accent_icon_tinted())
                     .child(Icon::new(IconName::Music).small()),
             )
             .child(
@@ -170,6 +172,7 @@ impl Music {
                         .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
                 );
         };
+        let keeps = self.keeps_pieces();
         let playing = state.playing;
         let volume = self.volume.read(cx).value().start();
         v_flex()
@@ -225,6 +228,7 @@ impl Music {
                             .tooltip(language::text(cx, "music.next_tip"))
                             .on_click(cx.listener(|this, _, _, cx| this.next(cx))),
                     )
+                    .when(keeps, |row| row.child(self.render_save(cx)))
                     .child(div().w(px(1.)).h(rems(1.)).mx_1().bg(ui::border()))
                     .child(Icon::new(IconName::Volume2).small().text_color(ui::faint()))
                     .child(
@@ -244,6 +248,7 @@ impl Music {
                             .child(format!("{volume:.0}%")),
                     ),
             )
+            .when(keeps, |now| now.children(self.render_extras(cx)))
     }
 
     fn render_mood(&self, cx: &mut Context<Self>) -> Div {
@@ -271,40 +276,87 @@ impl Music {
                             .test_support(),
                     ),
             )
-            .child(match (&self.job, &self.note) {
-                (Some(job), _) => h_flex()
+            .children(self.render_status(Some("music.mood.hint"), cx))
+    }
+
+    /// What it is busy with, how the last thing went, or `hint`.
+    fn render_status(&self, hint: Option<&'static str>, cx: &App) -> Option<Div> {
+        let busy = match (&self.job, &self.shelf.exporting) {
+            (Some(Job::Starting), _) => Some(language::text(cx, "music.job.starting")),
+            (Some(Job::Composing(mood)), _) => Some(format!(
+                "{} “{mood}”…",
+                language::text(cx, "music.job.composing.prefix")
+            )),
+            (Some(Job::Playing(name)), _) => {
+                Some(language::text(cx, "music.job.playing").replace("{name}", name))
+            }
+            (None, Some(name)) => {
+                Some(language::text(cx, "music.export.running").replace("{name}", name))
+            }
+            (None, None) => None,
+        };
+        let line = div().text_xs();
+        match (busy, &self.note) {
+            (Some(busy), _) => Some(
+                h_flex()
                     .gap_2()
                     .text_xs()
                     .text_color(ui::muted())
-                    .child(Spinner::new().xsmall().color(ui::accent()))
-                    .child(match job {
-                        Job::Starting => language::text(cx, "music.job.starting"),
-                        Job::Composing(mood) => format!(
-                            "{} “{mood}”…",
-                            language::text(cx, "music.job.composing.prefix")
-                        ),
-                    }),
-                (None, Some((text, ok))) => div()
-                    .text_xs()
-                    .text_color(if *ok { ui::success() } else { ui::danger() })
+                    .child(Spinner::new().xsmall().color(ui::accent_icon()))
+                    .child(div().flex_1().min_w_0().child(busy)),
+            ),
+            (None, Some((text, ok))) => Some(
+                line.text_color(if *ok { ui::success() } else { ui::danger() })
                     .child(text.clone()),
-                (None, None) => div()
-                    .text_xs()
-                    .text_color(ui::faint())
-                    .child(language::text(cx, "music.mood.hint")),
-            })
+            ),
+            (None, None) => {
+                hint.map(|hint| line.text_color(ui::faint()).child(language::text(cx, hint)))
+            }
+        }
     }
 }
 
 impl Render for Music {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let keeps = self.keeps_pieces();
+        let library = keeps && self.shelf.tab == Tab::Library;
+        let body = if library {
+            self.render_library(cx)
+        } else {
+            v_flex()
+                .gap_3()
+                .child(self.render_now(cx))
+                .child(self.render_mood(cx))
+        };
+        // Under the title bar, never past the window: the body scrolls.
+        let room = window.viewport_size().height - rems(56. / 16.).to_pixels(window.rem_size());
         v_flex()
+            .debug_selector(|| "music-player".into())
             .w_full()
+            .max_h(room)
             .p_3()
             .gap_3()
-            .child(self.render_header(cx))
-            .child(self.render_now(cx))
-            .child(self.render_mood(cx))
+            .child(self.render_header(cx).flex_none())
+            .when(keeps, |player| player.child(self.render_tabs(cx)))
+            .child(
+                v_flex()
+                    .relative()
+                    .min_h_0()
+                    .flex_shrink(1.)
+                    .child(
+                        div()
+                            .id("music-body")
+                            .min_h_0()
+                            .flex_shrink(1.)
+                            .overflow_y_scroll()
+                            .track_scroll(&self.shelf.scroll)
+                            .child(body.debug_selector(|| "music-body-content".into())),
+                    )
+                    .vertical_scrollbar(&self.shelf.scroll),
+            )
+            .when(library, |player| {
+                player.children(self.render_status(None, cx))
+            })
     }
 }
 
@@ -329,7 +381,8 @@ pub fn title_button(music: &Entity<Music>, cx: &App) -> Option<AnyElement> {
                 Popover::new("music")
                     .anchor(Anchor::TopRight)
                     .trigger(trigger)
-                    .open(model.is_open())
+                    // It would cover a confirmation: it comes back after it.
+                    .open(model.is_open() && !model.shelf.confirming)
                     .on_open_change(move |open, window, cx| {
                         watch.update(cx, |music, cx| music.set_open(*open, window, cx));
                     })

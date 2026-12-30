@@ -1028,7 +1028,11 @@ impl RefsView {
             .hover(|s| s.bg(ui::surface_hover()))
             .text_size(rems(13. / 16.))
             .text_color(ui::fg())
-            .child(Icon::new(IconName::Plus).xsmall().text_color(ui::accent()))
+            .child(
+                Icon::new(IconName::Plus)
+                    .xsmall()
+                    .text_color(ui::accent_icon()),
+            )
             .child(div().flex_none().child(new_worktree))
             .child(
                 div()
@@ -1108,7 +1112,7 @@ impl RefsView {
             Some(
                 Icon::new(IconName::Check)
                     .xsmall()
-                    .text_color(ui::accent())
+                    .text_color(ui::accent_icon())
                     .into_any_element(),
             )
         } else {
@@ -1130,7 +1134,11 @@ impl RefsView {
         row(
             SharedString::from(format!("refs-branch-{}", branch.name)),
             IconName::GitBranch,
-            if current { ui::accent() } else { ui::muted() },
+            if current {
+                ui::accent_icon()
+            } else {
+                ui::muted()
+            },
             branch.name.clone(),
             if current {
                 ui::fg()
@@ -1328,7 +1336,7 @@ impl Render for RefsView {
                         .child(Icon::new(IconName::Funnel).small().text_color(ui::faint()))
                         .child(Input::new(&self.filter).appearance(false).small())
                         .when(self.busy, |d| {
-                            d.child(Spinner::new().xsmall().color(ui::accent()))
+                            d.child(Spinner::new().xsmall().color(ui::accent_icon()))
                         }),
                 ),
             )

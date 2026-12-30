@@ -49,7 +49,13 @@ pub struct Palette {
     pub fg: Hsla,
     pub muted: Hsla,
     pub faint: Hsla,
+    /// Links and accent text: meets 4.5:1.
     pub accent: Hsla,
+    /// The accent on an icon: 3:1 is enough (WCAG 1.4.11), so it stays
+    /// closer to the theme's own color.
+    pub accent_icon: Hsla,
+    pub accent_icon_tinted: Hsla,
+    pub accent_icon_card: Hsla,
     pub accent_active: Hsla,
     pub accent_deep: Hsla,
     pub on_accent: Hsla,
@@ -150,12 +156,46 @@ impl Palette {
         let fg = ink(t.fg, AA_TEXT);
         let muted = ink(t.muted, AA_TEXT);
         let accent = ink(t.accent, AA_TEXT);
+        let accent_icon = ink(t.accent, AA_UI);
         let faint = ink(t.faint, AA_UI);
         let info = ink(t.info, AA_UI);
         let success = ink(t.success, AA_UI);
         let danger = ink(t.danger, AA_UI);
         let warning = ink(t.warning, AA_UI);
         let input = ink(t.border, AA_UI);
+        let (purple, teal) = (with_hue(info, 275.), with_hue(info, 172.));
+
+        // An accent icon also sits on washes that bring its backing closer
+        // to it. Each is its own color, so a deep accent is only lifted
+        // where the wash asks for it. The plain backings stay in: the hover
+        // of a washed control takes the wash away.
+        let wash = |tone: Rgb, amount: f32, below: Rgb| tone.over(f64::from(amount), below);
+        let mut tinted_backings = backings.clone();
+        tinted_backings.extend(
+            backings
+                .iter()
+                .map(|&b| wash(Rgb::hex(accent), ACCENT_WASH, b)),
+        );
+        let accent_icon_tinted = readable(Rgb::hex(t.accent), &tinted_backings, AA_UI).to_hex();
+        let mut card_backings = backings.clone();
+        let tones = [
+            info, success, warning, danger, accent, t.heading, muted, faint,
+        ]
+        .map(Rgb::hex)
+        .into_iter()
+        .chain([purple, teal].map(|c| {
+            let c = gpui_kit::Rgba::from(c);
+            Rgb([c.r, c.g, c.b].map(f64::from))
+        }));
+        for tone in tones {
+            for base in [surface_c, hover_c] {
+                for under in worst {
+                    let card = wash(tone, CARD_WASH, Rgb::hex(base).over(coverage, under));
+                    card_backings.extend([card, wash(tone, CARD_WASH, card)]);
+                }
+            }
+        }
+        let accent_icon_card = readable(Rgb::hex(t.accent), &card_backings, AA_UI).to_hex();
         let on_accent = readable(
             Rgb::hex(if t.light {
                 0xffffff
@@ -215,6 +255,9 @@ impl Palette {
             muted: solid(muted),
             faint: solid(faint),
             accent: solid(accent),
+            accent_icon: solid(accent_icon),
+            accent_icon_tinted: solid(accent_icon_tinted),
+            accent_icon_card: solid(accent_icon_card),
             accent_active: solid(t.accent_active),
             accent_deep: solid(accent_deep),
             on_accent: solid(on_accent),
@@ -225,8 +268,8 @@ impl Palette {
             danger_hover: solid(mix(danger, 0xffffff, 0.2)),
             danger_active: solid(mix(danger, 0x000000, 0.1)),
             warning: solid(warning),
-            purple: with_hue(info, 275.),
-            teal: with_hue(info, 172.),
+            purple,
+            teal,
             selection: color(mix(t.selection, accent_deep, 0.5), 0.6),
             // Menus, the palette and screens float over content: solid, whatever
             // the transparency, so the conversation behind never bleeds through.
@@ -252,6 +295,12 @@ impl Palette {
 /// of a theme (0.85 turned Solarized's blue and Gruvbox's orange pale); 1
 /// only fixes colors that fail on the theme's own background.
 pub const INK_COVERAGE: f64 = 0.92;
+
+/// The strongest wash of the accent an accent icon sits on.
+pub const ACCENT_WASH: f32 = 0.16;
+/// How much of its tone a diagram card's fill takes; a data model's header
+/// takes it twice, over the card.
+pub const CARD_WASH: f32 = 0.14;
 
 /// Panes, sidebars and screens.
 pub fn panel() -> Hsla {
@@ -294,6 +343,20 @@ pub fn faint() -> Hsla {
 /// Interactive accent: links, focus, selected state.
 pub fn accent() -> Hsla {
     themes::palette(|p| p.accent)
+}
+/// The accent on an icon or a spinner, never on text: held to 3:1 instead of
+/// 4.5:1, so a deep accent keeps its own color.
+pub fn accent_icon() -> Hsla {
+    themes::palette(|p| p.accent_icon)
+}
+/// [`accent_icon`] over a wash of the accent (a selected button or row, an
+/// icon's tile), up to [`ACCENT_WASH`].
+pub fn accent_icon_tinted() -> Hsla {
+    themes::palette(|p| p.accent_icon_tinted)
+}
+/// [`accent_icon`] on a diagram card, over [`CARD_WASH`] of any [`tint`].
+pub fn accent_icon_card() -> Hsla {
+    themes::palette(|p| p.accent_icon_card)
 }
 /// The brand color (the theme's accent; Gentle Shell's pink by default).
 pub fn petal() -> Hsla {
@@ -1156,7 +1219,11 @@ pub fn picker_row(
         .children(icon.map(|icon| Icon::new(icon).xsmall().text_color(muted())))
         .child(content)
         .when(chosen, |d| {
-            d.child(Icon::new(IconName::Check).xsmall().text_color(accent()))
+            d.child(
+                Icon::new(IconName::Check)
+                    .xsmall()
+                    .text_color(accent_icon()),
+            )
         })
 }
 
@@ -1462,7 +1529,7 @@ fn segmented_options(
                 .on_click(move |_, window, cx| on_select(&i, window, cx))
                 .when_some(icon, |d, icon| {
                     d.child(Icon::new(icon).xsmall().text_color(if active {
-                        accent()
+                        accent_icon()
                     } else {
                         faint()
                     }))
@@ -2778,6 +2845,7 @@ mod tests {
             ("fg", p.fg, AA_TEXT),
             ("muted", p.muted, AA_TEXT),
             ("accent", p.accent, AA_TEXT),
+            ("accent_icon", p.accent_icon, AA_UI),
             ("faint", p.faint, AA_UI),
             ("info", p.info, AA_UI),
             ("success", p.success, AA_UI),
@@ -2795,6 +2863,49 @@ mod tests {
                 (name, worst, target)
             })
             .collect();
+        // Accent icons over a wash of the accent, on any backing.
+        let icon_on = |icon: Hsla, washed: &[Rgb]| {
+            washed
+                .iter()
+                .map(|&b| ratio(split(icon).0, b))
+                .fold(f64::INFINITY, f64::min)
+        };
+        let washed: Vec<_> = [0., 0.08, 0.12, 0.14, ACCENT_WASH]
+            .iter()
+            .flat_map(|&wash| backings.iter().map(move |&b| (wash, b)))
+            .map(|(wash, b)| over(p.accent.opacity(wash), b))
+            .collect();
+        out.push((
+            "accent_icon_tinted",
+            icon_on(p.accent_icon_tinted, &washed),
+            AA_UI,
+        ));
+        // And on diagram cards: any tone over the surface or its hover, and
+        // once more in a data model's header.
+        let tones = [
+            p.info,
+            p.success,
+            p.warning,
+            p.danger,
+            p.purple,
+            p.teal,
+            p.accent,
+            p.champagne,
+            p.muted,
+            p.faint,
+        ];
+        let mut cards = Vec::new();
+        for tone in tones.map(|tone| tone.opacity(CARD_WASH)) {
+            for base in [p.surface, p.surface_hover] {
+                let card = over(tone, over(base, pane));
+                cards.extend([card, over(tone, card)]);
+            }
+        }
+        out.push((
+            "accent_icon_card",
+            icon_on(p.accent_icon_card, &cards),
+            AA_UI,
+        ));
         // Labels on accent buttons.
         out.push((
             "on_accent",
@@ -2842,6 +2953,44 @@ mod tests {
         let cute = catalog.iter().find(|t| t.name == "Gentleman-Cute").unwrap();
         let p = Palette::new(cute, Glass::DEFAULT);
         assert_eq!(p.fg, Hsla::from(rgb(cute.fg)));
+    }
+
+    #[test]
+    fn a_deep_accent_keeps_its_color_on_icons_but_not_on_text() {
+        // #ff0036 reads at 3:1 on dark glass but not at 4.5:1: icons take
+        // it as it is, links are lightened.
+        use gentle_core::contrast::{AA_UI, WORST_BACKDROPS};
+        let catalog = crate::shared::themes::load_catalog(Vec::new(), Vec::new());
+        let mut theme = catalog
+            .iter()
+            .find(|t| t.name == "Gentleman-Cute")
+            .unwrap()
+            .clone();
+        (theme.bg, theme.accent) = (0x0a0a0a, 0xff0036);
+        theme.raised = 0x1a1a1a;
+        let p = Palette::new(&theme, Glass::DEFAULT);
+        assert_eq!(p.accent_icon, Hsla::from(rgb(0xff0036)));
+        assert_ne!(p.accent, p.accent_icon);
+
+        // An accent too dark for an icon is still lifted to 3:1.
+        theme.accent = 0x400010;
+        let p = Palette::new(
+            &theme,
+            Glass {
+                opacity: 1.,
+                ..clear_at(0.6)
+            },
+        );
+        assert_ne!(p.accent_icon, Hsla::from(rgb(0x400010)));
+        for backdrop in WORST_BACKDROPS {
+            // On plain backings, accent washes and diagram cards alike.
+            for icon in contrasts(&p, backdrop, false)
+                .into_iter()
+                .filter(|(role, ..)| role.starts_with("accent_icon"))
+            {
+                assert!(icon.1 >= AA_UI, "{icon:?} over #{backdrop:06x}");
+            }
+        }
     }
 
     #[test]

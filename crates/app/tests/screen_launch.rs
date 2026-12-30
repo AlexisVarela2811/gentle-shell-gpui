@@ -18,7 +18,7 @@ fn long_lived() -> Vec<&'static str> {
     }
 }
 
-/// The pid in "<program> started (pid N) but showed no window …".
+/// The pid in "<program> started (pid N) but showed no window of its own …".
 fn started_pid(answer: &str) -> Option<u32> {
     let rest = &answer[answer.find("(pid ")? + 5..];
     rest[..rest.find(')')?].parse().ok()

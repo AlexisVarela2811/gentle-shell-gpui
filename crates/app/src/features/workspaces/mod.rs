@@ -621,6 +621,24 @@ pub fn find_root<'a>(
         .position(|root| root == folder)
 }
 
+/// The `remembered` folders that still exist, in order. Blocking: a sleeping
+/// disk, a stopped WSL distro or a network share takes seconds to answer.
+pub fn existing_folders(mut remembered: Vec<PathBuf>) -> Vec<PathBuf> {
+    remembered.retain(|folder| folder.is_dir());
+    remembered
+}
+
+/// `folders` (each a [`root_key`]) without those a workspace is open at,
+/// `roots` compared as [`find_root`] does. Blocking, like
+/// [`existing_folders`].
+pub fn without_workspace(mut folders: Vec<PathBuf>, roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    if !folders.is_empty() {
+        let open: Vec<PathBuf> = roots.into_iter().map(root_key).collect();
+        folders.retain(|folder| !open.contains(folder));
+    }
+    folders
+}
+
 /// `state` without the folders older builds saved inside gentle-ai's managed
 /// install (`install`): before #199 the first tab opened where the Windows
 /// shortcut started the app, inside the install, whose `home` stands in for

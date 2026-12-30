@@ -1332,7 +1332,7 @@ impl BrowserPanel {
                             .child(
                                 Icon::new(IconName::GripVertical)
                                     .small()
-                                    .text_color(ui::petal()),
+                                    .text_color(ui::accent_icon()),
                             )
                             .map(|grip| {
                                 self.tipped(grip, language::text(cx, "browser.dock_grip_tip"))
@@ -1340,7 +1340,7 @@ impl BrowserPanel {
                     )
             })
             .when(!docked || zoomed, |header| {
-                header.child(Icon::new(icon).small().text_color(ui::petal()))
+                header.child(Icon::new(icon).small().text_color(ui::accent_icon()))
             })
             .child(
                 // In a narrow card the title gives way before the buttons.
@@ -1420,7 +1420,7 @@ impl BrowserPanel {
                             ActionButton::new("browser-take-over")
                                 .secondary()
                                 .xsmall()
-                                .icon(Icon::new(IconName::Bot).text_color(ui::accent()))
+                                .icon(Icon::new(IconName::Bot).text_color(ui::accent_icon()))
                                 .label(language::text(cx, "browser.take_over"))
                                 .on_click(cx.listener(|this, _, _, cx| this.set_driven(false, cx)))
                                 .map(|button| {
