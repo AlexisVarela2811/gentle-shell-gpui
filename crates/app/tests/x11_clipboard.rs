@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 
 // By name: the Kit's own `test` would shadow Rust's.
-use gpui_kit::ClipboardItem;
+use gpui_kit::{ClipboardItem, GraphicalEnvironment, WindowingRequest};
 use x11rb::COPY_DEPTH_FROM_PARENT;
 use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
@@ -72,7 +72,11 @@ impl Paster {
 
     /// The clipboard as `target`; `None` when the app refuses.
     fn ask(&self, target: &str) -> Option<GetPropertyReply> {
-        let property = self.atom("PASTED");
+        self.ask_into("PASTED", target)
+    }
+
+    fn ask_into(&self, property: &str, target: &str) -> Option<GetPropertyReply> {
+        let property = self.atom(property);
         self.conn
             .convert_selection(
                 self.window,
@@ -120,7 +124,12 @@ impl Paster {
 #[test]
 #[ignore = "replaces the X clipboard: run it on a display of its own, `xvfb-run cargo test -p gentle-shell-gpui --test x11_clipboard -- --ignored`"]
 fn other_programs_paste_every_text_type_the_app_offers() {
-    gpui_kit::application().run(|cx| {
+    // Under a Wayland session `xvfb-run` leaves `WAYLAND_DISPLAY` set.
+    let x11 = WindowingRequest::Windowed(GraphicalEnvironment {
+        wayland_display: None,
+        ..GraphicalEnvironment::detect()
+    });
+    gpui_kit::application().with_windowing(x11).run(|cx| {
         let paster = Paster::new();
         let pastes = |text: &str| {
             let offered: Vec<Atom> = paster.ask("TARGETS").unwrap().value32().unwrap().collect();
@@ -147,6 +156,18 @@ fn other_programs_paste_every_text_type_the_app_offers() {
         let long = "línea ✓\n".repeat(2_000_000);
         cx.write_to_clipboard(ClipboardItem::new_string(long.clone()));
         pastes(&long);
+
+        // A program that drops a long paste and asks for something else in the
+        // same place gets only that. The app has seen it taken by the time it
+        // answers the next request.
+        assert_eq!(
+            paster.ask("UTF8_STRING").unwrap().type_,
+            paster.atom("INCR")
+        );
+        paster.ask("TARGETS").unwrap();
+        paster.ask_into("NEXT", "TARGETS").unwrap();
+        let rest = paster.take(paster.atom("PASTED")).value.len();
+        assert_eq!(rest, 0, "bytes of the dropped paste");
 
         // A program that goes away halfway leaves the next one its paste.
         let gone = Paster::new();

@@ -764,6 +764,9 @@ impl Inner {
             }
         };
 
+        // Whatever the answer, it takes the place of an unfinished one.
+        transfers.retain(|t| t.requestor != event.requestor || t.property != event.property);
+
         let success;
         // we are asked for a list of supported conversion targets
         if event.target == self.atoms.TARGETS {
@@ -821,9 +824,6 @@ impl Inner {
                             sent: 0,
                         };
                         self.start_incr(&transfer)?;
-                        transfers.retain(|t| {
-                            t.requestor != transfer.requestor || t.property != transfer.property
-                        });
                         transfers.push(transfer);
                         true
                     }
