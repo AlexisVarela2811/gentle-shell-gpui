@@ -38,6 +38,12 @@ xim-ctext = { path = "vendor/xim-ctext" }
 # gpui_platform_macos 0.3.0 (`^0.26`) can't use; no 0.26.x fix is published.
 # `src/subclass.rs` is 0.27.2's file, unchanged.
 accesskit_macos = { path = "vendor/accesskit_macos" }
+# On X11, 0.3.0 offers copied text as `text/plain;charset=utf-8` and refuses
+# to hand it over so: under XWayland nothing copied in the app pasted into
+# Wayland programs (#1950). Text over 16 MB also ended its clipboard thread;
+# it is now sent in pieces (INCR). Only `src/linux/x11/clipboard.rs` differs:
+# https://github.com/zed-industries/gpui/issues/1061
+gpui_platform_linux = { path = "vendor/gpui_platform_linux" }
 
 [profile.dev]
 debug = "line-tables-only"
