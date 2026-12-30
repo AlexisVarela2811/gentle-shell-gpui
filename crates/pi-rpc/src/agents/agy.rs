@@ -2,6 +2,7 @@
 //! JSON-RPC in lines). Its login is its own: it is never read here, and when
 //! there is none we say what to run.
 
+mod limits;
 mod project;
 mod tools;
 
@@ -52,9 +53,11 @@ enum Asked {
     Open,
     /// One of `Agy::setup`.
     Setup,
-    /// A turn, for the message with this id.
-    Prompt(String),
+    /// A turn, for the message with this id, and whether it is `/usage`.
+    Prompt(String, bool),
     Compact(Reply),
+    /// The plan's limits, which nobody sees asked.
+    Limits,
     Model(Reply),
     Effort {
         level: String,
@@ -116,6 +119,12 @@ struct Agy {
     /// It told its commands, the last thing it does to open a conversation.
     has_commands: bool,
     compacts: bool,
+    /// It has the command that tells the plan's limits, and it is time to ask.
+    tells_limits: bool,
+    limits_due: bool,
+    /// An answer to `/usage` that came while they were asked: it is of the one
+    /// that ends next, ours or the user's.
+    unclaimed: String,
     /// The requests of the turn: its prompt and the messages sent since.
     turn: Vec<u64>,
     /// Those messages, once agy took them, until the model reads them.
@@ -154,6 +163,9 @@ impl Agy {
             is_set_up: false,
             has_commands: false,
             compacts: false,
+            tells_limits: false,
+            limits_due: true,
+            unclaimed: String::new(),
             turn: Vec::new(),
             taken: Vec::new(),
             writing: false,
@@ -193,7 +205,7 @@ impl Agy {
         let text = json!({"type": "text", "text": text});
         let prompt: Vec<_> = [text].into_iter().chain(images).collect();
         let params = json!({"sessionId": self.session, "prompt": prompt});
-        let asked = Asked::Prompt(message.id.clone());
+        let asked = Asked::Prompt(message.id.clone(), message.text.trim() == "/usage");
         let id = self.ask(link, "session/prompt", params, asked);
         self.turn.push(id);
     }
@@ -293,8 +305,12 @@ impl Agy {
                 }
                 self.set_up(pi, link);
             }
-            Asked::Prompt(message) => {
+            Asked::Prompt(message, is_usage) => {
                 let result = result.cloned();
+                if is_usage && !self.unclaimed.is_empty() {
+                    let said = std::mem::take(&mut self.unclaimed);
+                    self.says(&json!({"content": {"text": said}}), pi);
+                }
                 return Ok(self.answered_prompt(id, message, result, pi));
             }
             Asked::Compact(reply) => {
@@ -316,6 +332,12 @@ impl Agy {
                 }
                 return Ok(pi.idle());
             }
+            Asked::Limits => {
+                let limits = limits::read(&std::mem::take(&mut self.unclaimed));
+                if !limits.is_empty() {
+                    pi.plan_limits(json!(limits));
+                }
+            }
             Asked::Model(reply) => match result {
                 Ok(result) => {
                     self.configured(&result["configOptions"], pi);
@@ -333,6 +355,24 @@ impl Agy {
             },
         }
         Ok(None)
+    }
+
+    /// Asks for the plan's limits when it is time and nothing goes on. agy
+    /// answers beside what it does, without the model, and keeps neither the
+    /// question nor the answer in the conversation.
+    fn ask_limits(&mut self, pi: &Pi, link: &mut Link) {
+        let is_time = self.limits_due && self.tells_limits && pi.ready && !pi.busy();
+        if is_time && !self.asks_limits() {
+            self.limits_due = false;
+            let prompt = json!([{"type": "text", "text": "/usage"}]);
+            let params = json!({"sessionId": self.session, "prompt": prompt});
+            self.ask(link, "session/prompt", params, Asked::Limits);
+        }
+    }
+
+    fn asks_limits(&self) -> bool {
+        let mut asked = self.asked.values();
+        asked.any(|asked| matches!(asked, Asked::Limits))
     }
 
     // ── Opening the conversation ─────────────────────────────────────────
@@ -468,7 +508,7 @@ impl Agy {
             self.usage.cache_write += used("cachedWriteTokens");
         }
         if let Some(next) = self.turn.first() {
-            if let Some(Asked::Prompt(message)) = self.asked.get(next) {
+            if let Some(Asked::Prompt(message, _)) = self.asked.get(next) {
                 self.taken.push(message.clone());
             }
             return None;
@@ -505,6 +545,7 @@ impl Agy {
         }
         self.calls.clear();
         self.requests.clear();
+        self.limits_due = true;
         pi.turn_over(aborted)
     }
 
@@ -646,6 +687,9 @@ impl Agy {
             Some("available_commands_update") => {
                 let commands = update["availableCommands"].as_array();
                 let commands = commands.into_iter().flatten();
+                // A role has nobody to show them to.
+                self.tells_limits = self.options.role_prompt.is_none()
+                    && commands.clone().any(|command| command["name"] == "usage");
                 let (compact, commands): (Vec<_>, Vec<_>) =
                     commands.partition(|command| command["name"] == "compact");
                 self.compacts = !compact.is_empty();
@@ -670,6 +714,9 @@ impl Agy {
                 if !pi.compacting {
                     self.tell_context(pi);
                 }
+            }
+            Some("agent_message_chunk") if self.asks_limits() && limits::is_answer(update) => {
+                self.unclaimed += update["content"]["text"].as_str().unwrap_or_default();
             }
             // The rest is a turn's. After it ends, which a stop does at once,
             // nothing would end what these start.
@@ -833,9 +880,10 @@ impl Agent for Agy {
             if !record["id"].is_null() {
                 self.request(record, pi, link);
             }
-        } else {
-            return self.response(record, pi, link);
+        } else if let Some(next) = self.response(record, pi, link)? {
+            return Ok(Some(next));
         }
+        self.ask_limits(pi, link);
         Ok(None)
     }
 

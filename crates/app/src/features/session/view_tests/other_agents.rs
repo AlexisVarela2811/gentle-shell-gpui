@@ -140,25 +140,28 @@ fn a_shell_command_runs_with_any_agent(cx: &mut TestAppContext) {
 /// those: the app asks nobody.
 #[gpui::test]
 fn the_plan_limits_an_agent_tells_show(cx: &mut TestAppContext) {
-    let (view, mut played, cx) = remote_tab(vec![listed_by(Some(Agent::Claude))], cx);
-    view.update(cx, |view, cx| {
-        view.models.current = Some(model("claude-code", "fable", "Fable"));
-        cx.notify();
-    });
-    played.settle(&view, cx);
-    assert!(!drawn(cx, "plan-limits-chip"));
-    assert!(played.sent_of("desktop").is_empty());
-    let limits = json!([{"name": "claude", "limitReached": false, "windows": [{"label": "7d",
-        "usedPercent": 23, "windowSeconds": 604_800, "resetAt": null}]}]);
-    let snapshot = json!({"provider": "claude-code", "status": "ok", "fetchedAt": 1,
-        "limits": limits});
-    let said = json!({"schema": SCHEMA, "kind": "event", "seq": 2, "event": "rate_limit",
-        "data": {"source": "response", "snapshots": [snapshot]}});
-    let widget = json!({"type": "extension_ui_request", "id": "w", "method": "setWidget",
-        "widgetKey": WIDGET_KEY, "widgetLines": [said.to_string()]});
-    played.session.deliver(&relay::event(SESSION, widget));
-    played.settle(&view, cx);
-    assert!(drawn(cx, "plan-limits-chip"));
+    for agent in [Agent::Claude, Agent::Antigravity] {
+        let provider = agent.provider();
+        let (view, mut played, cx) = remote_tab(vec![listed_by(Some(agent))], cx);
+        view.update(cx, |view, cx| {
+            view.models.current = Some(model(provider, "fable", "Fable"));
+            cx.notify();
+        });
+        played.settle(&view, cx);
+        assert!(!drawn(cx, "plan-limits-chip"));
+        assert!(played.sent_of("desktop").is_empty());
+        let limits = json!([{"name": "claude", "limitReached": false, "windows": [{"label": "7d",
+            "usedPercent": 23, "windowSeconds": 604_800, "resetAt": null}]}]);
+        let snapshot = json!({"provider": provider, "status": "ok", "fetchedAt": 1,
+            "limits": limits});
+        let said = json!({"schema": SCHEMA, "kind": "event", "seq": 2, "event": "rate_limit",
+            "data": {"source": "response", "snapshots": [snapshot]}});
+        let widget = json!({"type": "extension_ui_request", "id": "w", "method": "setWidget",
+            "widgetKey": WIDGET_KEY, "widgetLines": [said.to_string()]});
+        played.session.deliver(&relay::event(SESSION, widget));
+        played.settle(&view, cx);
+        assert!(drawn(cx, "plan-limits-chip"), "{provider}");
+    }
 }
 
 /// While its server changes what runs it, a session answers nothing: a

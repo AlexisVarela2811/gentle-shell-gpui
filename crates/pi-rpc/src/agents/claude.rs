@@ -20,7 +20,7 @@ use super::subagents::Task;
 use super::tools::{ENGRAM, STOPPED, is_memory};
 use super::{
     ALLOW, ALLOW_SESSION, Agent, Answer, DENY, Dialog, Link, Message, Model, Options, Reply, Spec,
-    now_ms, permission_title, roles, uuid,
+    permission_title, roles, uuid,
 };
 
 pub(super) const SPEC: Spec = Spec {
@@ -942,12 +942,10 @@ fn plan_limits(told: &Value, pi: &mut Pi) {
     if windows.is_empty() {
         return;
     }
-    let limits = json!([{"name": "claude", "limitReached": told["status"] == "rejected",
-        "windows": windows}]);
-    let snapshot = json!({"provider": pi.provider, "status": "ok", "fetchedAt": now_ms(),
-        "limits": limits});
-    let data = json!({"source": "response", "snapshots": [snapshot]});
-    pi.desktop_event("rate_limit", data);
+    pi.plan_limits(
+        json!([{"name": "claude", "limitReached": told["status"] == "rejected",
+        "windows": windows}]),
+    );
 }
 
 /// Claude's permission mode for one of Gentle Shell's.

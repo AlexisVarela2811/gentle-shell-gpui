@@ -317,6 +317,14 @@ impl Pi {
         self.widget(desktop_rpc::WIDGET_KEY, &record);
     }
 
+    /// The limits of the user's plan are these now, as Gentle Shell tells them.
+    pub fn plan_limits(&mut self, limits: Value) {
+        let snapshot = json!({"provider": self.provider, "status": "ok", "fetchedAt": now_ms(),
+            "limits": limits});
+        let data = json!({"source": "response", "snapshots": [snapshot]});
+        self.desktop_event("rate_limit", data);
+    }
+
     /// Something the user should know that is no part of the talk.
     pub fn warn(&mut self, message: &str) {
         self.notify(message, "warning");

@@ -14,13 +14,20 @@ pub const SESSION: &str = "s-1";
 /// Plays agy, with the answers every start needs.
 pub fn play(dir: &Path) {
     let (mut model, mut level, mut mode) = (json!("gemini-big"), json!("high"), json!("default"));
+    let has_limits = dir.join("has-limits").exists();
     stand_in::play(dir, |line| {
         let params = &line["params"];
         let mut more = None;
         let result = match line["method"].as_str()? {
             "initialize" => json!({"protocolVersion": 1, "agentInfo": {"version": "1.5.17"}}),
             "session/new" | "session/resume" => {
-                more = Some(commands());
+                let mut told = commands();
+                if has_limits {
+                    let all = &mut told["params"]["update"]["availableCommands"];
+                    let usage = json!({"name": "usage", "description": "Show the quota"});
+                    all.as_array_mut().unwrap().push(usage);
+                }
+                more = Some(told);
                 let servers = params["mcpServers"].as_array();
                 if let Some(name) = servers.and_then(|all| all.last()?["name"].as_str()) {
                     let _ = stand_in::GENTLE.set(name.into());
@@ -823,8 +830,14 @@ fn a_request_it_does_not_know_is_refused_to_agy() {
 
 #[test]
 fn stopping_settles_before_it_answers() {
-    let folder = with_agy();
-    let mut steps = vec![
+    stops_at_once(with_agy(), &[]);
+    // Nor to the limits, still asked for.
+    stops_at_once(with_limits(), &[want_prompt("u")]);
+}
+
+fn stops_at_once(folder: Folder, before: &[Value]) {
+    let mut steps = before.to_vec();
+    steps.extend([
         want_prompt("p"),
         said("One,"),
         json!({"want": {"method": "session/cancel"}}),
@@ -834,7 +847,7 @@ fn stopping_settles_before_it_answers() {
         // Once this is answered, that has been read.
         json!({"say": {"jsonrpc": "2.0", "id": "late", "method": "fs/read_text_file", "params": {"path": "/x"}}}),
         json!({"want": {"id": "late"}}),
-    ];
+    ]);
     steps.extend(answers("Still here"));
     folder.script(1, &steps);
     let mut pi = folder.start();
@@ -1172,4 +1185,263 @@ fn subagents_show_apart() {
         answer["error"]["message"],
         "Antigravity can't stop one subagent: stop the whole turn"
     );
+}
+
+// ── The plan's limits ─────────────────────────────────────────────────────
+
+/// What 1.6.4 answers to `/usage`, with these lines under its quota.
+fn quota(lines: &str) -> String {
+    format!(
+        "### Session\n- Context: 0 / 1048576 tokens (0%)\n- Total tokens: 0\n\n### Quota\n{lines}"
+    )
+}
+
+const QUOTA: &str = "\
+- **Gemini Models**
+  - Weekly Limit Remaining: 92% (resets 2027-07-04 18:36 CET)
+  - Five Hour Limit Remaining: 100% (resets 2026-12-30 17:36 CET)
+- **Claude and GPT models**
+  - Weekly Limit Remaining: 0% (resets 2027-01-04 20:50 CET)
+  - Five Hour Limit Remaining: 99.5%";
+
+/// Answers the `/usage` wanted as `name`, as agy does: at once, in one piece
+/// and with no usage of its own.
+fn tells(name: &str, text: &str) -> [Value; 2] {
+    let end = json!({"say": {"jsonrpc": "2.0", "id": format!("${name}/id"),
+        "result": {"stopReason": "end_turn"}}});
+    [said(text), end]
+}
+
+/// agy 1.6.4, which lists `usage`.
+fn with_limits() -> Folder {
+    let mut folder = with_agy();
+    std::fs::write(folder.dir.join("has-limits"), "").unwrap();
+    // The zone the letters of [`QUOTA`] don't say.
+    folder.vars.push(("TZ", "EST5EDT,M3.2.0,M11.1.0".into()));
+    folder
+}
+
+/// The next limits told, without when.
+fn limits(pi: &mut Translator) -> Value {
+    loop {
+        let part = json!({"method": "setWidget", "widgetKey": "gentle-desktop-rpc"});
+        let mut told = desktop_payload(&pi.until(part));
+        if told["event"] == "rate_limit" {
+            assert_eq!(told["data"]["source"], "response");
+            let snapshot = &mut told["data"]["snapshots"][0];
+            let when = snapshot.as_object_mut().unwrap().remove("fetchedAt");
+            assert!(when.unwrap().is_u64());
+            return told["data"]["snapshots"].take();
+        }
+    }
+}
+
+fn five(used: f64, resets: Value) -> Value {
+    json!({"label": "5h", "usedPercent": used, "windowSeconds": 18_000, "resetAt": resets})
+}
+
+fn week(used: f64, resets: Value) -> Value {
+    json!({"label": "7d", "usedPercent": used, "windowSeconds": 604_800, "resetAt": resets})
+}
+
+fn snapshots(limits: Value) -> Value {
+    json!([{"provider": "antigravity", "status": "ok", "limits": limits}])
+}
+
+#[test]
+fn the_plan_limits_show_at_the_start_and_after_a_turn() {
+    let folder = with_limits();
+    let later = "- **Gemini Models**\n  - Weekly Limit Remaining: 90%";
+    let steps = [
+        &[want_prompt("u")][..],
+        &tells("u", &quota(QUOTA)),
+        &answers("Hi"),
+        &[want_prompt("v")],
+        &tells("v", &quota(later)),
+    ];
+    folder.script(1, &steps.concat());
+    let mut pi = folder.start();
+    let told = limits(&mut pi);
+    // This computer's own time, summer's or winter's. Windows takes its zone
+    // from the system, not from `TZ`: any there is will do.
+    let at = |iso: &str, limit: usize, window: usize| {
+        let ms = |iso: &str| gentle_core::usage::time::parse_iso_ms(iso).unwrap();
+        if cfg!(unix) {
+            return json!(ms(iso));
+        }
+        let told = &told[0]["limits"][limit]["windows"][window]["resetAt"];
+        let away = told.as_i64().unwrap() - ms(&format!("{}Z", &iso[..16]));
+        assert!(away.abs() <= 14 * 3_600_000, "{told} for {iso}");
+        assert_eq!(away % (15 * 60_000), 0, "{told} for {iso}");
+        told.clone()
+    };
+    let gemini = [
+        five(0.0, at("2026-12-30T17:36-05:00", 0, 0)),
+        week(8.0, at("2027-07-04T18:36-04:00", 0, 1)),
+    ];
+    let claude = [
+        five(0.5, Value::Null),
+        week(100.0, at("2027-01-04T20:50-05:00", 1, 1)),
+    ];
+    assert_eq!(
+        told,
+        snapshots(json!([
+            {"name": "Gemini Models", "limitReached": false, "windows": gemini},
+            {"name": "Claude and GPT models", "limitReached": true, "windows": claude},
+        ]))
+    );
+    // Nobody sees that it was asked.
+    assert_eq!(types(&pi.seen), ["thinking_level_changed"], "as any start");
+    let state = pi.get(json!({"type": "get_state"}));
+    assert_eq!(state["isStreaming"], false);
+    assert_eq!(state["messageCount"], 0);
+
+    pi.prompt("hi");
+    pi.settled();
+    let settled = pi.seen.len();
+    let file = pi.file();
+    let kept = folder.read(file.to_str().unwrap());
+    assert_eq!(
+        limits(&mut pi),
+        snapshots(json!([{"name": "Gemini Models", "limitReached": false,
+            "windows": [week(10.0, Value::Null)]}]))
+    );
+    assert_eq!(folder.prompts(), ["/usage", "hi", "/usage"]);
+    assert!(types(&pi.seen[settled..]).is_empty());
+    assert_eq!(talk(&pi), [("user", "hi"), ("assistant", "Hi")]);
+    assert_eq!(folder.read(file.to_str().unwrap()), kept);
+    assert!(
+        !kept.contains("Quota") && !kept.contains("/usage"),
+        "{kept}"
+    );
+}
+
+#[test]
+fn the_plan_limits_are_not_asked_of_an_agy_without_them_nor_for_a_role() {
+    let role = |folder: &Folder| {
+        let file = folder.dir.join("role.md");
+        std::fs::write(&file, "You read.").unwrap();
+        file.display().to_string()
+    };
+    for (folder, is_role) in [(with_agy(), false), (with_limits(), true)] {
+        folder.script(1, &[answers("Hi"), answers("Again")].concat());
+        let role = role(&folder);
+        let more = ["--role-prompt", &role];
+        let mut pi = folder.start_with(if is_role { &more } else { &[] });
+        for text in ["one", "two"] {
+            pi.prompt(text);
+            pi.settled();
+        }
+        pi.finish();
+        let sent = folder.prompts();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(!sent.contains(&"/usage".into()), "{sent:?}");
+    }
+}
+
+/// What the user sends doesn't wait for the limits, and each answer goes where
+/// it belongs, the one to a `/usage` of the user's too.
+#[test]
+fn a_prompt_sent_while_the_limits_are_asked_goes_at_once() {
+    let model = |text: &str| {
+        update(
+            json!({"sessionUpdate": "agent_message_chunk", "messageId": "step-2",
+            "content": {"type": "text", "text": text}}),
+        )
+    };
+    let folder = with_limits();
+    let steps = [
+        &[want_prompt("u"), want_prompt("p"), model("One ")][..],
+        &tells("u", &quota(QUOTA)),
+        &[model("two"), used(200), done("p", "end_turn")],
+        // The user's own overtakes ours.
+        &[want_prompt("v"), want_prompt("q")],
+        &tells("q", &quota("theirs")),
+        &tells("v", &quota(QUOTA)),
+        &[want_prompt("w")],
+    ];
+    folder.script(1, &steps.concat());
+    let mut pi = folder.start();
+    pi.prompt("count");
+    assert_eq!(limits(&mut pi)[0]["limits"][1]["limitReached"], true);
+    pi.settled();
+    pi.prompt("/usage");
+    pi.settled();
+    assert_eq!(limits(&mut pi)[0]["limits"][1]["limitReached"], true);
+    let theirs = quota("theirs");
+    assert_eq!(
+        talk(&pi),
+        [
+            ("user", "count"),
+            ("assistant", "One two"),
+            ("user", "/usage"),
+            ("assistant", &*theirs),
+        ]
+    );
+}
+
+/// Another version could leave out which message a text is of.
+#[test]
+fn what_the_model_says_without_an_id_is_not_taken_for_the_limits() {
+    let folder = with_limits();
+    let steps = [
+        &[want_prompt("u"), want_prompt("p"), said("One ")][..],
+        &tells("u", &quota(QUOTA)),
+        &[said("two"), used(200), done("p", "end_turn")],
+    ];
+    folder.script(1, &steps.concat());
+    let mut pi = folder.start();
+    pi.prompt("count");
+    pi.settled();
+    assert_eq!(talk(&pi), [("user", "count"), ("assistant", "One two")]);
+}
+
+#[test]
+fn a_turn_that_ends_first_does_not_show_the_limits() {
+    let folder = with_limits();
+    let [text, end] = tells("u", &quota(QUOTA));
+    let turn = [want_prompt("p"), said("Hi"), text, done("p", "end_turn")];
+    folder.script(1, &[&[want_prompt("u")][..], &turn, &[end]].concat());
+    let mut pi = folder.start();
+    pi.prompt("hi");
+    assert_eq!(limits(&mut pi)[0]["limits"][1]["limitReached"], true);
+    assert_eq!(talk(&pi), [("user", "hi"), ("assistant", "Hi")]);
+}
+
+/// Only what is understood is told, and nothing when that is nothing.
+#[test]
+fn an_answer_about_the_limits_in_another_shape_is_left_out() {
+    let odd = "\
+- **Gemini Models**
+  - Monthly Limit Remaining: 50%
+  - Weekly Limit Remaining: 120%
+  - Weekly Limit Remaining: 92% used
+  - Five Hour Limit Remaining: 40% (resets 2027-01-04 6:36 PM CET)
+- A group with no name we know
+  - Weekly Limit Remaining: 1%
+- **Claude and GPT models**
+  - Weekly Limit Used: 30%
+  - Five Hour Limit Remaining: about 30%";
+    let folder = with_limits();
+    let mut steps = Vec::new();
+    for text in [
+        "You have 92% left".to_string(),
+        "- **Gemini Models**\n  - Weekly Limit Remaining: 92%".into(),
+        quota(odd),
+    ] {
+        steps.push(want_prompt("u"));
+        steps.extend(tells("u", &text));
+        steps.extend(answers("Hi"));
+    }
+    folder.script(1, &steps);
+    let mut pi = folder.start();
+    for _ in 0..2 {
+        pi.prompt("hi");
+        pi.settled();
+    }
+    let told = snapshots(json!([{"name": "Gemini Models", "limitReached": false,
+        "windows": [five(60.0, Value::Null)]}]));
+    // The first there is: the two before told nothing.
+    assert_eq!(limits(&mut pi), told);
+    assert_eq!(pi.messages("assistant").len(), 2);
 }
