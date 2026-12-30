@@ -142,7 +142,7 @@ pub fn normalize_model_id(value: &str) -> Option<String> {
 }
 
 /// `isSafeAgentName`.
-fn is_safe_agent_name(name: &str) -> bool {
+pub(super) fn is_safe_agent_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .chars()
