@@ -497,17 +497,19 @@ async function model(t) {
 }
 
 /** Ends a Gentle Shell by its input: on Windows a kill leaves the Pi that it
- * started. One that goes on is ended with all it started, and fails its test. */
+ * started. There it first waits for the PowerShell it opened with, which gentle-pi
+ * gives 30 s to start (43 s seen in all). One that goes on is ended with all it
+ * started, and fails its test. */
 async function over(child, exited, said) {
   child.stdin.end();
   let late;
-  const ended = await Promise.race([exited.then(() => true), new Promise((resolve) => { late = setTimeout(resolve, 30_000); })]);
+  const ended = await Promise.race([exited.then(() => true), new Promise((resolve) => { late = setTimeout(resolve, 60_000); })]);
   clearTimeout(late);
   if (ended) return;
   if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F']);
   else process.kill(-child.pid, 'SIGKILL');
   await exited;
-  assert.fail(`Gentle Shell went on 30 s after its input ended\n${said()}`);
+  assert.fail(`Gentle Shell went on 60 s after its input ended\n${said()}`);
 }
 
 /** A tab's Gentle Shell, with nothing of the user's. */
