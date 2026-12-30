@@ -86,12 +86,12 @@ impl SessionView {
                 self.backend.stderr.push_back(line);
             }
             Incoming::Exited(code) => {
+                self.hold_unseen_queue();
                 self.backend.status = BackendStatus::Exited(code);
                 self.identity.backend_gone();
                 self.activity.launches.clear();
                 self.usage.compacting = false;
                 self.transcript.interrupt();
-                self.live.unseen = None;
                 self.extension.dialogs.clear();
                 self.extension.asked_before.clear();
                 // Nothing the dead backend said or numbered applies any more.

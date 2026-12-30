@@ -431,23 +431,15 @@ impl SessionView {
     /// Restart the backend if it waits for a turn or a dialog that is over;
     /// whether it did.
     pub(super) fn restart_if_due(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let due =
-            self.backend.restart_pending && !self.in_turn() && self.extension.dialogs.is_empty();
+        let due = self.restart_due();
         if due {
             self.restart_backend(window, cx);
         }
         due
     }
 
-    /// The turn not seen is over, and the agent sent nothing that says so: a
-    /// restart that waited for it goes now.
-    pub(super) fn unseen_turn_over(&mut self, cx: &mut Context<Self>) {
-        self.live.unseen = None;
-        if self.backend.restart_pending {
-            self.in_window(cx, |this, window, cx| {
-                this.restart_if_due(window, cx);
-            });
-        }
+    pub(super) fn restart_due(&self) -> bool {
+        self.backend.restart_pending && !self.in_turn() && self.extension.dialogs.is_empty()
     }
 
     pub(super) fn restart_backend(&mut self, window: &mut Window, cx: &mut Context<Self>) {

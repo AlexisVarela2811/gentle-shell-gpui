@@ -595,15 +595,15 @@ fn a_restart_waits_for_a_turn_not_seen_yet(cx: &mut TestAppContext) {
             "not streaming" => {
                 let idle = json!({"success": true, "data": {"isStreaming": false}});
                 answer(&view, &mut played, cx, "get_state", idle);
-                // It never began: the message is still in the queue that the
-                // restart ends, and comes back as one in flight does.
+                // Another machine's agent keeps its queue through this, so
+                // the message leaves it first; it is held to come back.
+                assert_eq!(commands(&played, "clear_queue").len(), 1);
                 view.read_with(cx, |view, _| assert_eq!(view.held.len(), 1));
             }
             "stopped" => {
                 view.update(cx, |view, cx| view.stop(cx));
                 played.settle(&view, cx);
-                let out = json!({"success": true, "data": {"steering": ["go"], "followUp": []}});
-                answer(&view, &mut played, cx, "clear_queue", out);
+                give_back(&view, &mut played, cx, &["go"]);
                 assert_eq!(restarts(cx), 0);
                 answer(&view, &mut played, cx, "abort", json!({"success": true}));
                 assert_eq!(composer_text(&view, cx), "go");
@@ -650,6 +650,176 @@ fn every_restart_waits_for_a_turn_not_seen_yet(cx: &mut TestAppContext) {
         assert_eq!(restarts(cx), 0, "update: {update}, empty: {empty}");
         event(&view, &mut played, cx, json!({"type": "agent_settled"}));
         assert_eq!(restarts(cx), 1, "update: {update}, empty: {empty}");
+        cx.update(|_, cx| cx.remove_global::<InertTestBackend>());
+    }
+}
+
+/// Pi answers `clear_queue` with `texts`, telling first that none is left.
+fn give_back(
+    view: &Entity<SessionView>,
+    played: &mut Played,
+    cx: &mut VisualTestContext,
+    texts: &[&str],
+) {
+    event(view, played, cx, queue_of(&[]));
+    let out = json!({"success": true, "data": {"steering": texts, "followUp": []}});
+    answer(view, played, cx, "clear_queue", out);
+}
+
+fn rows(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> usize {
+    view.read_with(cx, |view, _| view.activity.queue.len())
+}
+
+/// Pi keeps what was queued in a turn that never began, and would send it
+/// behind the next message: it comes back.
+#[gpui_kit::test]
+fn a_message_queued_in_a_turn_that_never_began_returns(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = tab(vec![listed(false)], cx);
+    send_text(&view, &mut played, cx, "go");
+    answer_in_a_turn(&view, &mut played, cx);
+    let idle = json!({"success": true, "data": {"isStreaming": false}});
+    answer(&view, &mut played, cx, "get_state", idle);
+    assert_eq!(commands(&played, "clear_queue").len(), 1);
+    // Another client queued one just before the queue was taken out.
+    give_back(&view, &mut played, cx, &["go", "theirs"]);
+    assert_eq!(composer_text(&view, cx), "go\n\ntheirs");
+    assert_eq!((rows(&view, cx), warnings(cx)), (0, 1));
+    assert!(!busy(&view, cx));
+    assert_eq!(commands(&played, "prompt").len(), 1, "never sent again");
+}
+
+/// A `get_state` that fails says nothing of the turn: it goes on, and so does
+/// the wait for its end.
+#[gpui_kit::test]
+fn a_state_not_known_does_not_end_a_turn_not_seen_yet(cx: &mut TestAppContext) {
+    // The snapshot after the connection comes back: still in the turn, over
+    // with the message left or delivered, or compacted meanwhile.
+    for (after, streaming, messages, left) in [
+        ("still in it", true, json!([user("hello")]), vec![]),
+        ("never began", false, json!([user("hello")]), vec!["go"]),
+        (
+            "delivered",
+            false,
+            json!([user("hello"), user("go")]),
+            vec![],
+        ),
+        ("compacted", false, json!([user("summary")]), vec!["go"]),
+    ] {
+        let (view, mut played, cx) = tab(vec![listed(false)], cx);
+        cx.update(|_, cx| cx.set_global(InertTestBackend(Default::default())));
+        send_text(&view, &mut played, cx, "go");
+        answer_in_a_turn(&view, &mut played, cx);
+        view.update(cx, |view, cx| view.reload(cx));
+        let no = json!({"success": false, "error": "no"});
+        answer(&view, &mut played, cx, "get_state", no);
+        assert!(busy(&view, cx), "{after}");
+        let asked = commands(&played, "get_state").len();
+        cx.executor().advance_clock(UNSEEN_TURN_CHECK);
+        played.settle(&view, cx);
+        assert_eq!(commands(&played, "get_state").len(), asked + 1, "{after}");
+        played.session.lost();
+        played.settle(&view, cx);
+        assert!(busy(&view, cx), "{after}");
+        assert_eq!(restarts(cx), 0, "{after}");
+
+        view.update(cx, |view, _| view.backend.restart_pending = false);
+        reattach(&mut played);
+        let state = json!({"isStreaming": streaming});
+        played
+            .session
+            .deliver(&wire::snapshot(SESSION, messages, state, vec![]));
+        played.settle(&view, cx);
+        assert_eq!(busy(&view, cx), streaming, "{after}");
+        // One the snapshot shows is not in the queue any more.
+        let cleared = commands(&played, "clear_queue").len();
+        assert_eq!(cleared, left.len(), "{after}");
+        if cleared == 1 {
+            give_back(&view, &mut played, cx, &left);
+        }
+        assert_eq!(rows(&view, cx), usize::from(streaming), "{after}");
+        assert_eq!(composer_text(&view, cx), left.concat(), "{after}");
+        assert_eq!(commands(&played, "prompt").len(), 1, "{after}");
+        cx.update(|_, cx| cx.remove_global::<InertTestBackend>());
+    }
+}
+
+/// A message that waited for the connection goes after the queue is taken out:
+/// before, its turn would deliver what comes back too.
+#[gpui_kit::test]
+fn what_was_left_is_taken_out_before_a_waiting_message_goes(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = tab(vec![listed(false)], cx);
+    send_text(&view, &mut played, cx, "go");
+    answer_in_a_turn(&view, &mut played, cx);
+    played.session.lost();
+    played.settle(&view, cx);
+    view.update(cx, |view, _| {
+        view.backend.pending_prompt = Some("next".into());
+        view.backend.prompt_for = view.conversation();
+    });
+    reattach(&mut played);
+    played.session.deliver(&snapshot(json!([user("hello")])));
+    played.settle(&view, cx);
+    let sent = played.sent_of("request").into_iter().filter_map(|request| {
+        let kind = request["command"]["type"].as_str()?.to_string();
+        matches!(kind.as_str(), "prompt" | "clear_queue").then_some(kind)
+    });
+    let sent: Vec<String> = sent.collect();
+    assert_eq!(sent, ["prompt", "clear_queue", "prompt"]);
+}
+
+/// An agent that goes takes its queue along, and so does its conversation:
+/// what it had in a turn not seen yet comes back.
+#[gpui_kit::test]
+fn a_message_in_a_turn_not_seen_yet_returns_when_its_queue_goes(cx: &mut TestAppContext) {
+    for switched in [false, true] {
+        let (view, mut played, cx) = tab(vec![listed(false)], cx);
+        send_text(&view, &mut played, cx, "go");
+        answer_in_a_turn(&view, &mut played, cx);
+        view.update_in(cx, |view, window, cx| match switched {
+            true => view.new_session(window, cx),
+            false => view.handle_batch([Incoming::Exited(None)], window, cx),
+        });
+        played.settle(&view, cx);
+        if switched {
+            let done = json!({"success": true, "data": {"cancelled": false}});
+            answer(&view, &mut played, cx, "new_session", done);
+        }
+        assert_eq!(composer_text(&view, cx), "go", "switched: {switched}");
+        assert_eq!((rows(&view, cx), warnings(cx)), (0, 1));
+        assert!(!busy(&view, cx));
+        assert!(commands(&played, "clear_queue").is_empty());
+    }
+}
+
+/// Send now with a restart waiting for the turn: the restart would end the
+/// new turn, so the text comes back instead of being sent and ended.
+#[gpui_kit::test]
+fn send_now_does_not_send_into_a_restart(cx: &mut TestAppContext) {
+    for seen in [true, false] {
+        let (view, mut played, cx) = tab(vec![listed(false)], cx);
+        cx.update(|_, cx| cx.set_global(InertTestBackend(Default::default())));
+        send_text(&view, &mut played, cx, "go");
+        answer_in_a_turn(&view, &mut played, cx);
+        if seen {
+            event(&view, &mut played, cx, json!({"type": "agent_start"}));
+        }
+        view.update(cx, |view, cx| {
+            view.reload(cx);
+            view.stop_and_send_queued(cx);
+        });
+        played.settle(&view, cx);
+        give_back(&view, &mut played, cx, &["go"]);
+        if seen {
+            // Pi tells the end of the turn before it answers.
+            let end = json!({"type": "agent_settled", "aborted": true});
+            event(&view, &mut played, cx, end);
+            view.read_with(cx, |view, _| assert_eq!(view.held.len(), 1));
+        } else {
+            answer(&view, &mut played, cx, "abort", json!({"success": true}));
+            assert_eq!(composer_text(&view, cx), "go");
+        }
+        assert_eq!(commands(&played, "prompt").len(), 1, "seen: {seen}");
+        assert_eq!(restarts(cx), 1, "seen: {seen}");
         cx.update(|_, cx| cx.remove_global::<InertTestBackend>());
     }
 }
