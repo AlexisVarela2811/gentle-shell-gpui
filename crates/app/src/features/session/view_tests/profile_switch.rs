@@ -523,6 +523,7 @@ fn the_chip_yields_first_as_the_pane_narrows(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_permissions_shown_are_the_sessions(cx: &mut TestAppContext) {
     use gentle_core::gentle_state::PermissionMode;
+    use pi_rpc::remote::relay;
     let shell = Shell::applying(applied);
     let (view, mut played, _, cx) = tab(&shell, cx);
     let answer = |message: &Value| shell.answer(message);
@@ -534,13 +535,19 @@ fn the_permissions_shown_are_the_sessions(cx: &mut TestAppContext) {
         view.read_with(cx, |view, _| view.mode_to_be()),
         Some(PermissionMode::Yolo)
     );
-    let before = asked(&played.sent, "get_permission_mode");
     let state = json!({"isStreaming": false});
-    let snapshot = pi_rpc::remote::relay::snapshot("7", json!([]), state, Vec::new());
-    played.session.deliver(&snapshot);
-    played.play(&view, cx, &answer, |played, _| {
-        asked(&played.sent, "get_permission_mode") > before
-    });
+    // One too slow for a snapshot comes without it.
+    for comes in [
+        relay::snapshot("7", json!([]), state, Vec::new()),
+        relay::agent_replaced("7"),
+    ] {
+        view.update(cx, |view, _| view.mode = Some(PermissionMode::Normal));
+        played.session.deliver(&comes);
+        let seen = view.clone();
+        played.play(&view, cx, &answer, move |_, cx| {
+            seen.read_with(cx, |view, _| view.mode == Some(PermissionMode::Yolo))
+        });
+    }
     // A Shell that doesn't say it restarts into its default.
     view.update(cx, |view, _| {
         view.permission = Default::default();

@@ -214,7 +214,41 @@ fn key(path: &str, windows: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::key;
+    use std::path::Path;
+
+    use gentle_core::locale::Catalog;
+
+    use super::super::{agy, claude};
+    use super::{Dialog, key, question};
+
+    /// The app knows the question by the English of its catalog, to show it in
+    /// the user's language (`session/view/dialogs.rs`).
+    #[test]
+    fn the_question_is_the_one_of_the_catalog() {
+        let catalog = Catalog::builtin();
+        for (spec, options) in [
+            (claude::SPEC, ["session.trust.yes", "session.trust.no"]),
+            (
+                agy::SPEC,
+                ["session.trust.open", "session.trust.do_not_open"],
+            ),
+        ] {
+            let text = |key| catalog.text("en", key).replace("{agent}", spec.name);
+            let mut title = text("session.trust.asks");
+            if !spec.leaves_settings_out {
+                title += &format!(" {}", text("session.trust.only"));
+            }
+            let Dialog::Select {
+                title: asked,
+                options: given,
+            } = question(&spec, Path::new("/repo"))
+            else {
+                panic!("it isn't a list");
+            };
+            assert_eq!(asked, format!("{title}\n/repo"));
+            assert_eq!(given, options.map(text));
+        }
+    }
 
     #[test]
     fn a_folder_has_one_key_however_it_is_written() {

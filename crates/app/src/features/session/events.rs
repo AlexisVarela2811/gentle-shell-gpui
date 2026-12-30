@@ -196,6 +196,8 @@ impl SessionView {
             // shows stays. It marks the tab `live`: a question that follows
             // is one this agent just asked.
             Some(pi_rpc::remote::AGENT_REPLACED) => {
+                // Its server lists the agent before it says this.
+                self.sync_agent(cx);
                 self.reset_desktop_channel();
                 self.permission.reset(self.desktop.session());
                 self.refresh_commands(cx);

@@ -14,7 +14,7 @@ use serde_json::json;
 use super::super::state::BackendStatus;
 use super::super::{SessionEvent, SessionView};
 use super::sleep::{KEY, Played, SESSION, listed, pair, tab as remote_tab};
-use super::{composer_text, drawn, press_enter, tab, type_text};
+use super::{click, composer_text, drawn, press_enter, tab, type_text};
 use crate::features::remote;
 
 /// A tab `agent` runs, none started.
@@ -505,4 +505,41 @@ fn the_models_are_asked_again_when_they_changed(cx: &mut TestAppContext) {
     let asked = played.sent_of("request");
     let kinds: Vec<_> = asked.iter().map(|sent| &sent["command"]["type"]).collect();
     assert_eq!(kinds, [&json!("get_available_models")]);
+}
+
+/// S14: an agent that takes too long to say its conversation comes without a
+/// snapshot, and the tab is that agent's all the same.
+#[gpui::test]
+fn a_slow_agent_is_the_tabs_agent_too(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = remote_tab(vec![listed_by(Some(Agent::Claude))], cx);
+    assert!(says(&view, cx, "/gentle:mode").contains("doesn't work with"));
+    list(None, None, cx);
+    played.session.deliver(&relay::agent_replaced(SESSION));
+    played.settle(&view, cx);
+    assert_eq!(view.read_with(cx, |view, _| view.agent()), None);
+    assert!(!says(&view, cx, "/gentle:mode").contains("doesn't work with"));
+    assert_eq!(composer_text(&view, cx), "");
+    list(Some(Agent::Claude), None, cx);
+    played.session.deliver(&relay::agent_replaced(SESSION));
+    played.settle(&view, cx);
+    let agent = view.read_with(cx, |view, _| view.agent());
+    assert_eq!(agent, Some(Agent::Claude));
+}
+
+/// What is answered is what the agent asked, whatever language it shows in.
+#[gpui::test]
+fn the_question_of_trust_is_answered_in_its_own_words(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = remote_tab(vec![listed_by(Some(Agent::Claude))], cx);
+    cx.update(|_, cx| crate::shared::language::use_for_test("es", cx));
+    let ask = json!({"type": "extension_ui_request", "id": "trust", "method": "select",
+        "title": "Trust this folder? It has its own Claude settings, which can run commands on \
+            this computer.\n/repo",
+        "options": ["Trust", "Don't trust"]});
+    played.session.deliver(&relay::event(SESSION, ask));
+    played.settle(&view, cx);
+    click(cx, "dialog-option-1");
+    played.settle(&view, cx);
+    let answers = played.sent_of("answer");
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert_eq!(answers[0]["value"], "Don't trust");
 }

@@ -12,6 +12,7 @@ use super::*;
 /// `unsaid`, nothing was said yet, so there is no conversation file;
 /// `mode-NAME`, the permission mode it starts in; `chosen-NAME` (JSON in a
 /// string), the one it says was chosen; `hides-NAME`, it doesn't tell;
+/// `mute-NAME`, it never answers a `get_messages`;
 /// `keeps-NAME`, it takes no other; `only`, the one it takes; `late`, it
 /// answers that in a second; `hangs-NAME`, it never answers a `set_model`;
 /// `slow-NAME`, it takes 3 s to stop, after a line in `stops`; `busy`, it
@@ -69,7 +70,7 @@ while IFS= read -r line; do
         *'"value":"Open"'*) answer "$held" set_model "{\"id\":\"$model\",\"provider\":\"$provider\"}" ;;
         *) printf 'agent-rpc: it was not opened\n' >&2; rm -f alive; exit 1 ;;
       esac ;;
-    *'"type":"get_messages"'*) answer "$id" get_messages '{"messages":[{"role":"user","content":"hello"}]}' ;;
+    *'"type":"get_messages"'*) [ -f "mute-$who" ] || answer "$id" get_messages '{"messages":[{"role":"user","content":"hello"}]}' ;;
     *'"type":"get_state"'*)
       [ -f moved ] && file=$PWD/$(cat moved)
       if [ -f taken ]; then model=$(cat taken); rm -f taken; fi
@@ -329,6 +330,35 @@ fn a_model_of_another_provider_changes_what_runs_the_session() {
     engines.choose("same", "openai/gpt-8");
     assert_eq!(engines.answer("same")["data"]["id"], "gpt-8");
     assert_eq!(engines.started(), starts);
+}
+
+/// One that takes too long to say its conversation takes the session without a
+/// snapshot: the list has it by then, and the mode is the session's.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test translator")]
+fn one_without_a_snapshot_is_listed_before_its_clients_are_told() {
+    let engines = Engines::new("eng-mute", &[("mode-gentle-shell", "yolo")]);
+    let [gentle, claude, _] = TO;
+    engines.desktop("set_permission_mode", json!({"mode": "auto"}));
+    assert_eq!(engines.change(claude.0, claude.1), "auto");
+    engines.file("mute-gentle-shell", "");
+    engines.choose("back", gentle.1);
+    let mut listed = json!("claude");
+    loop {
+        let message = plain::first_message(&engines.client, Duration::from_secs(20)).unwrap();
+        match message["type"].as_str() {
+            Some("sessions") => {
+                let mut sessions = message["sessions"].as_array().unwrap().iter();
+                let ours = sessions.find(|listed| listed["id"] == engines.session);
+                listed = ours.unwrap()["agent"].clone();
+            }
+            Some("agent_replaced") => break,
+            Some("snapshot" | "detached") => panic!("{message}"),
+            _ => {}
+        }
+    }
+    assert_eq!(listed, Value::Null);
+    assert_eq!(engines.told(gentle.0), "auto");
 }
 
 /// What the user sends right after choosing is for the new model.
