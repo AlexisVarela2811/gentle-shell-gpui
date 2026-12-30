@@ -24,10 +24,12 @@
 //!   Accessibility elements, for `gentle_core::screen::elements`, and
 //!   `owner(id)`, whose window it is even while it's off screen. `numbers`
 //!   keeps the elements' numbers between commands.
+//! - `waiting`: which launches still wait for their window.
 //! - Windows only: `close(pid)`, what `quit` does there (Unix signals it).
 
 pub mod cli;
 mod numbers;
+mod waiting;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const FOCUS_FAILED: &str = "couldn't bring the launched app to the front; no input was sent. Retry only when its window is in front";
