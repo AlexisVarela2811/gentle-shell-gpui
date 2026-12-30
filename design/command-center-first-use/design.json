@@ -1,0 +1,7 @@
+{
+  "title": "Command center · first use",
+  "brief": "The Command center for someone who opens the app for the first time: nothing is removed, each part shows when there is something to put in it. Try it: write something and send it, or use the three steps at the bottom.",
+  "artboards": [
+    { "file": "01-grows-with-you.html", "title": "It grows with you, with the rose", "tradeoff": "A rose seen from above opens as a greeting and stays as a quiet ground; the sidebar and the tools are one click further until they are of use", "width": 1440, "height": 900 }
+  ]
+}
