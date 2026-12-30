@@ -308,9 +308,16 @@ impl Agy {
             }
             Asked::Prompt(message, is_usage) => {
                 let result = result.cloned();
-                if is_usage && let Some(said) = self.unclaimed.pop() {
+                // Nobody waits for the answer of one that was stopped.
+                let is_stopped =
+                    matches!(&result, Ok(result) if result["stopReason"] == "cancelled");
+                if is_usage
+                    && !is_stopped
+                    && let Some(said) = self.unclaimed.pop()
+                {
                     self.says(&json!({"content": {"text": said}}), pi);
                 }
+                self.forget_unclaimed();
                 return Ok(self.answered_prompt(id, message, result, pi));
             }
             Asked::Compact(reply) => {
@@ -333,8 +340,11 @@ impl Agy {
                 return Ok(pi.idle());
             }
             Asked::Limits => {
-                let answers = std::mem::take(&mut self.unclaimed);
-                let limits = answers.last().map(|answer| limits::read(answer));
+                // Another one there is the user's, still to end. Which is whose
+                // isn't told, and both say the same.
+                let answer = result.ok().and_then(|_| self.unclaimed.pop());
+                self.forget_unclaimed();
+                let limits = answer.map(|answer| limits::read(&answer));
                 let limits = limits.unwrap_or_default();
                 if !limits.is_empty() {
                     pi.plan_limits(json!(limits));
@@ -369,6 +379,14 @@ impl Agy {
             let prompt = json!([{"type": "text", "text": "/usage"}]);
             let params = json!({"sessionId": self.session, "prompt": prompt});
             self.ask(link, "session/prompt", params, Asked::Limits);
+        }
+    }
+
+    /// Lets go of the answers nobody waits for any more.
+    fn forget_unclaimed(&mut self) {
+        let mut asked = self.asked.values();
+        if !asked.any(|asked| matches!(asked, Asked::Limits | Asked::Prompt(_, true))) {
+            self.unclaimed.clear();
         }
     }
 

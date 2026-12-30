@@ -1390,6 +1390,54 @@ fn a_prompt_sent_while_the_limits_are_asked_goes_at_once() {
     );
 }
 
+/// Both texts can come before ours ends, which then takes only one.
+#[test]
+fn a_usage_of_the_users_is_answered_when_the_limits_end_first() {
+    let folder = with_limits();
+    let [ours, end_ours] = tells("u", &quota(QUOTA));
+    let [theirs, end_theirs] = tells("p", &quota(QUOTA));
+    let steps = [
+        want_prompt("u"),
+        want_prompt("p"),
+        theirs,
+        ours,
+        end_ours,
+        end_theirs,
+    ];
+    folder.script(1, &steps);
+    let mut pi = folder.start();
+    pi.prompt("/usage");
+    pi.settled();
+    let answer = quota(QUOTA);
+    assert_eq!(talk(&pi), [("user", "/usage"), ("assistant", &*answer)]);
+}
+
+#[test]
+fn a_usage_of_the_users_that_was_stopped_shows_nothing_later() {
+    let folder = with_limits();
+    let [theirs, _] = tells("p", &quota(QUOTA));
+    let steps = [
+        &[want_prompt("u"), want_prompt("p")][..],
+        &[json!({"want": {"method": "session/cancel"}}), theirs],
+        &[done("p", "cancelled")],
+        &tells("u", &quota(QUOTA)),
+        // Asked again, as that turn ended.
+        &[want_prompt("v")],
+        &answers("Still here"),
+    ];
+    folder.script(1, &steps.concat());
+    let mut pi = folder.start();
+    pi.prompt("/usage");
+    pi.get(json!({"type": "abort"}));
+    assert_eq!(limits(&mut pi)[0]["limits"][1]["limitReached"], true);
+    pi.prompt("there?");
+    pi.settled();
+    let said = pi.messages("assistant");
+    let said: Vec<_> = said.iter().map(|one| one["content"].to_string()).collect();
+    assert!(!said.concat().contains("Quota"), "{said:?}");
+    assert!(said.last().unwrap().contains("Still here"), "{said:?}");
+}
+
 /// Another version could leave out which message a text is of.
 #[test]
 fn what_the_model_says_without_an_id_is_not_taken_for_the_limits() {
