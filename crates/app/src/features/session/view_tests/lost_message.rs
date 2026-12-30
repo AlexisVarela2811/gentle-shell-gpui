@@ -526,6 +526,35 @@ fn a_turn_not_seen_yet_is_stopped_once_it_has_a_message(cx: &mut TestAppContext)
     assert_eq!(commands(&played, "prompt").len(), 1, "never sent again");
 }
 
+/// A queued message is edited in a turn not seen yet as in any other: the
+/// others stay queued, and a refused edit leaves them all.
+#[gpui_kit::test]
+fn an_edit_in_a_turn_not_seen_yet_keeps_the_others_queued(cx: &mut TestAppContext) {
+    for refused in [false, true] {
+        let (view, mut played, cx) = tab(vec![listed(false)], cx);
+        for text in ["A", "B"] {
+            send_text(&view, &mut played, cx, text);
+            answer_in_a_turn(&view, &mut played, cx);
+        }
+        edit_first(&view, &mut played, cx);
+        if refused {
+            let no = json!({"success": false, "error": "no"});
+            answer(&view, &mut played, cx, "clear_queue", no);
+            assert_eq!(composer_text(&view, cx), "");
+            let rows = view.read_with(cx, |view, _| view.activity.queue.len());
+            assert_eq!(rows, 2, "still queued");
+            continue;
+        }
+        event(&view, &mut played, cx, queue_of(&[]));
+        let out = json!({"success": true, "data": {"steering": ["A", "B"], "followUp": []}});
+        answer(&view, &mut played, cx, "clear_queue", out);
+        assert_eq!(composer_text(&view, cx), "A");
+        let again = commands(&played, "steer");
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].1["message"], "B");
+    }
+}
+
 /// However a turn not seen yet goes on, the tab is not left working.
 #[gpui_kit::test]
 fn a_turn_not_seen_yet_never_leaves_the_tab_busy(cx: &mut TestAppContext) {

@@ -225,7 +225,12 @@ pub(super) fn shown_markdown<'a>(
 impl SessionView {
     /// A prompt is in flight: Pi is working or has not picked it up yet.
     pub(crate) fn busy(&self) -> bool {
-        self.transcript.running || self.live.unseen.is_some() || self.live.pending.is_some()
+        self.in_turn() || self.live.pending.is_some()
+    }
+
+    /// Pi is in a turn, seen or not told of yet.
+    pub(super) fn in_turn(&self) -> bool {
+        self.transcript.running || self.live.unseen.is_some()
     }
 
     /// Something the Stop button, ⌘. or Esc can stop: a turn or a `!command`.

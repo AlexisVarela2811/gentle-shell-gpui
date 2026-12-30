@@ -1794,7 +1794,7 @@ impl SessionView {
         use gentle_core::message_queue::{parse, split_for_edit};
         let Some(data) = self.report(result) else {
             // Not after the turn ended: those rows would be stale.
-            if self.activity.queue.is_empty() && self.transcript.running {
+            if self.activity.queue.is_empty() && self.in_turn() {
                 self.activity.queue = shown;
                 cx.notify();
             }
@@ -1802,7 +1802,7 @@ impl SessionView {
         };
         // A stop on its way ends the turn: re-sent messages would
         // outlive it, so they wait in the composer like a stop's.
-        let running = self.transcript.running && self.live.stopping.is_none();
+        let running = self.in_turn() && self.live.stopping.is_none();
         let edit = split_for_edit(&parse(&data), &target, running);
         for message in edit.requeue {
             self.requeue(message, cx);
@@ -2177,7 +2177,7 @@ impl SessionView {
                 // Its row in the queue shows it.
                 let sent = this.live.pending.as_ref().map(|pending| pending.since);
                 this.drop_pending(&text);
-                if !this.transcript.running && this.live.unseen.is_none() {
+                if !this.in_turn() {
                     let since = sent.unwrap_or_else(Instant::now);
                     this.live.unseen = Some(since);
                     this.check_unseen_turn(since, cx);
