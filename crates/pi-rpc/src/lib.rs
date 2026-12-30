@@ -100,6 +100,8 @@ struct Taps {
     /// Dialogs asked and not answered, as the backend wrote them, and when
     /// they expire (their `timeout`).
     open: Vec<(String, Option<Instant>, Value)>,
+    /// The [`extensions::QUESTION_MARK`] of those that have one, and its dialog.
+    marks: Vec<(String, String)>,
     /// The backend's stdout closed, or it is gone: nothing more comes.
     ended: bool,
 }
@@ -123,6 +125,7 @@ impl Taps {
     fn close(&mut self, id: &str) -> bool {
         let before = self.open.len();
         self.open.retain(|(open, _, _)| open != id);
+        self.marks.retain(|(_, open)| open != id);
         self.open.len() < before
     }
 
@@ -389,9 +392,10 @@ impl PiProcess {
     /// `extension_ui_response` [`Self::respond_ui`] writes. A dialog that
     /// ends unanswered comes as a cancel too, as Pi resolves it: when its
     /// `timeout` passes ([`Self::expire_ui`], or noticed here first), when
-    /// the backend writes that cancel itself (our agents do), and when a run
-    /// is aborted (an `agent_settled` with `aborted`: Pi writes
-    /// nothing for the dialog itself). That last is a deliberate
+    /// the backend writes that cancel itself (our agents do) or `run_agent`
+    /// clears its question's mark, and when a run is aborted (an
+    /// `agent_settled` with `aborted`: Pi writes nothing for the dialog
+    /// itself). That last is a deliberate
     /// approximation: the record does not tell whether a dialog was asked
     /// with the run's abort signal, so every dialog open then is taken as
     /// ended. One asked without it still waits in Pi: the tab keeps it and
@@ -566,6 +570,7 @@ fn read_records(
 ) {
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::with_capacity(4096);
+    let mut asked = None;
     loop {
         line.clear();
         match reader.read_until(b'\n', &mut line) {
@@ -582,7 +587,36 @@ fn read_records(
             // if nobody read it.
             continue;
         }
-        let incoming = match parse_record(&line) {
+        let mut record = parse_record(&line);
+        // The dialog written right before this record.
+        let before = asked.take();
+        if let Ok(Record::Ui(request)) = &record {
+            if request.method.is_dialog() {
+                asked = Some(request.id.clone());
+            }
+            if let UiMethod::SetWidget { key, lines, .. } = &request.method
+                && key.starts_with(extensions::QUESTION_MARK)
+            {
+                let mut taps = taps.lock().unwrap();
+                if lines.is_some() {
+                    // Not one answered already.
+                    if let Some(id) = before
+                        && taps.open.iter().any(|(open, _, _)| *open == id)
+                    {
+                        taps.marks.push((key.clone(), id));
+                    }
+                    continue;
+                }
+                let Some((_, id)) = taps.marks.iter().find(|(mark, _)| mark == key) else {
+                    continue;
+                };
+                // As a backend that closes its own dialog.
+                record = Ok(Record::Event(
+                    json!({"type": "extension_ui_response", "id": id, "cancelled": true}),
+                ));
+            }
+        }
+        let incoming = match record {
             Ok(Record::Response(response)) => {
                 let sender = response
                     .id
@@ -899,6 +933,89 @@ done"#;
             assert_eq!(tab.map(told).filter(|told| *told).count(), 1);
             process.shutdown(Duration::ZERO);
         }
+    }
+
+    /// What the tab and a tap hear of `records`.
+    fn hear(taps: &Mutex<Taps>, records: &[Value]) -> (Vec<Value>, Vec<Value>) {
+        let (sink, tapped) = async_channel::unbounded();
+        taps.lock().unwrap().sinks = vec![sink];
+        let (tx, rx) = async_channel::unbounded();
+        let lines: String = records.iter().map(|record| format!("{record}\n")).collect();
+        read_records(
+            lines.as_bytes(),
+            &Pending::default(),
+            &Traffic::default(),
+            taps,
+            &tx,
+        );
+        let tab = std::iter::from_fn(|| rx.try_recv().ok()).map(|item| match item {
+            Incoming::Ui(request) => json!(request.id),
+            Incoming::Event(event) => event,
+            other => panic!("{other:?}"),
+        });
+        let tap = std::iter::from_fn(|| tapped.try_recv().ok()).map(|record| {
+            match record["type"] == "extension_ui_request" {
+                true => record["id"].clone(),
+                false => record,
+            }
+        });
+        (tab.collect(), tap.collect())
+    }
+
+    fn question(id: &str) -> Value {
+        json!({"type": "extension_ui_request", "id": id, "method": "select",
+            "title": "reviewer: Go?", "options": ["Yes"]})
+    }
+
+    /// What `run-agent.mjs` writes after its question `of`, and once the
+    /// engine closes it.
+    fn mark(of: &str, open: bool) -> Value {
+        let mut mark = json!({"type": "extension_ui_request", "id": "w", "method": "setWidget",
+            "widgetKey": format!("{}{of}", extensions::QUESTION_MARK)});
+        if open {
+            mark["widgetLines"] = json!([]);
+        }
+        mark
+    }
+
+    /// Pi writes nothing for a question of a stopped role, so what marks it
+    /// ends it: once, that one and not another with the same text.
+    #[test]
+    fn a_question_its_role_no_longer_asks_ends_for_the_tab_and_the_taps() {
+        let taps = Mutex::default();
+        let closed = json!({"type": "extension_ui_response", "id": "q1", "cancelled": true});
+        let (tab, tap) = hear(
+            &taps,
+            &[
+                question("q1"),
+                mark("a", true),
+                question("q2"),
+                mark("b", true),
+                question("q3"),
+                mark("a", false),
+                mark("a", false),
+            ],
+        );
+        assert_eq!(tab, [json!("q1"), json!("q2"), json!("q3"), closed]);
+        assert_eq!(tap, tab);
+        let taps = taps.into_inner().unwrap();
+        let open: Vec<_> = taps.open.iter().map(|open| open.0.as_str()).collect();
+        assert_eq!(open, ["q2", "q3"], "what a later tap gets");
+    }
+
+    #[test]
+    fn a_question_that_ended_before_is_not_ended_again_nor_another_for_it() {
+        let taps = Mutex::default();
+        hear(&taps, &[question("q0"), question("q1"), mark("a", true)]);
+        assert!(taps.lock().unwrap().close("q1"), "answered");
+        let nothing = (vec![], vec![]);
+        assert_eq!(hear(&taps, &[mark("a", false)]), nothing);
+        // Its dialog was answered before the mark was read, or never written.
+        assert_eq!(hear(&taps, &[mark("b", true), mark("b", false)]), nothing);
+        // The aborted run ended it.
+        let settled = json!({"type": "agent_settled", "aborted": true});
+        hear(&taps, &[question("q2"), mark("c", true), settled]);
+        assert_eq!(hear(&taps, &[mark("c", false)]), nothing);
     }
 
     /// The next record a tap gets within 10 s, or `Null`.

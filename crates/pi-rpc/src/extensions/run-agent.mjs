@@ -20,6 +20,10 @@ const {
  * tells them. */
 const WIDGET = 'gentle-run-agents';
 const STOP_COMMAND = 'gentle-run-agents:stop';
+/** With the question's id after it, the widget that marks the dialog written
+ * right before. Clearing it is how the app learns that nobody waits for the
+ * answer any more: Pi writes nothing for a dialog that is aborted. */
+const QUESTION_MARK = 'gentle-run-agents:question:';
 /** Who Gentle Shell can't run: only the engine knows these. */
 const OTHERS = ['claude-code', 'antigravity'];
 const ACTIVE = ['running', 'queued', 'waiting'];
@@ -204,9 +208,14 @@ export default function runAgent(pi) {
       editor: () => ui.editor(title, prefill),
     };
     let answer;
-    try { answer = await Promise.race([shows[method]?.(), closed]); } catch { /* a no */ }
-    // Closed meanwhile: nobody waits for it.
-    if (!dialogs.delete(id)) return;
+    try {
+      const shown = shows[method]?.();
+      if (shown) ui.setWidget(QUESTION_MARK + id, []);
+      answer = await Promise.race([shown, closed]);
+    } catch { /* a no */ }
+    // Closed meanwhile: nobody waits for it. An answered one's mark stays: the
+    // app forgot it with its answer, and could read a clear before that.
+    if (!dialogs.delete(id)) return ui.setWidget(QUESTION_MARK + id, undefined);
     from.tell({ type: 'extension_ui_response', id,
       ...(typeof answer === 'string' ? { value: answer } : answer === true ? { confirmed: true } : { cancelled: true }) });
   }

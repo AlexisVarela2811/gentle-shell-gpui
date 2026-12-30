@@ -18,6 +18,10 @@ const RUN_AGENT: &str = include_str!("run-agent.mjs");
 pub const RUN_AGENTS_WIDGET: &str = "gentle-run-agents";
 /// The prompt that stops the one whose id follows it.
 pub const STOP_RUN_AGENT: &str = "/gentle-run-agents:stop";
+/// The widget, with its id after it, that marks the dialog written right before
+/// as a question of an agent. Cleared, nobody waits for its answer any more: Pi
+/// writes nothing for it, and only this side knows the dialog's id.
+pub(crate) const QUESTION_MARK: &str = "gentle-run-agents:question:";
 
 /// The agents `run_agent` started in a session, those that ended too.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -146,6 +150,7 @@ mod tests {
         for name in [
             RUN_AGENTS_WIDGET,
             STOP_RUN_AGENT.trim_start_matches('/'),
+            QUESTION_MARK,
             "GENTLE_SHELL_AGENTS_PROGRAM",
             "GENTLE_SHELL_AGENTS_SESSIONS",
             "GENTLE_SHELL_AGENTS_HARNESS",

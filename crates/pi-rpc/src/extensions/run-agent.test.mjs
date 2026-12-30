@@ -228,6 +228,31 @@ test('a dialog the engine closes ends here and is not answered', alone, async (t
   assert.equal(pi.seen().some(({ type }) => type === 'extension_ui_response'), false);
 });
 
+test('a question is marked right after it, and the mark cleared once the engine closes it', alone, async (t) => {
+  const did = [];
+  const asks = (_title, _options, { signal }) => { did.push('asked'); return new Promise((resolve) => signal.addEventListener('abort', () => resolve())); };
+  const setWidget = (key, lines) => { if (key.startsWith('gentle-run-agents:')) did.push([key, lines]); };
+  const pi = await session(t, { ui: { select: asks, setWidget } });
+  const mark = (id, lines) => [`gentle-run-agents:question:${id}`, lines];
+  await pi.tell('before_agent_start');
+  const other = assert.rejects(pi.call('run_agent', { role: 'reviewer', task: JSON.stringify({ id: 'd2', method: 'select', title: 'reviewer: Go?', options: ['Yes'] }) }));
+  await until(() => did.length === 2, 'the first question');
+  await pi.call('run_agent', { role: 'reviewer', task: 'close' });
+  assert.deepEqual(did, ['asked', mark('d2', []), 'asked', mark('d1', []), mark('d1', undefined)]);
+  // Its engine dies, with nobody left to close it.
+  await assert.rejects(pi.call('run_agent', { role: 'reviewer', task: 'die' }));
+  await other;
+  await until(() => did.length > 5, 'the end of the other');
+  assert.deepEqual(did.slice(5), [mark('d2', undefined)]);
+});
+
+test('an answered question keeps its mark, and one never shown has none', alone, async (t) => {
+  const pi = await session(t, { ui: { confirm: async () => true, editor: async () => 'text' } });
+  await pi.tell('before_agent_start');
+  for (const method of ['confirm', 'editor', 'unknown']) await pi.call('run_agent', { role: 'reviewer', task: JSON.stringify({ id: method, method, title: 'T' }) });
+  assert.deepEqual(pi.widgets, ['confirm', 'editor'].map((id) => ({ key: `gentle-run-agents:question:${id}`, lines: [] })));
+});
+
 test('a stop ends the agents a call waits for; a call nobody waits for is only left', alone, async (t) => {
   const pi = await session(t);
   await pi.tell('before_agent_start');
@@ -590,6 +615,19 @@ test('in Gentle Shell the engine follows the permission mode', real, async (t) =
   await until(() => modes().at(-1) === 'yolo', 'yolo');
   pi.send({ type: 'prompt', id: 'm', message: '/gentle:mode normal' });
   await until(() => modes().at(-1) === 'normal', 'normal again');
+});
+
+// The server pairs them by this order, and Pi says nothing else of the end.
+test('Gentle Shell writes the mark of a question right after it', real, async (t) => {
+  const pi = await shell(t);
+  await pi.run('run_agent', { role: 'reviewer', task: 'close' });
+  const at = pi.seen.findIndex(({ method, title }) => method === 'select' && title === 'reviewer: Go?');
+  const mark = { type: 'extension_ui_request', method: 'setWidget', widgetKey: 'gentle-run-agents:question:d1' };
+  const { id: _, ...next } = pi.seen[at + 1];
+  assert.deepEqual(next, { ...mark, widgetLines: [] });
+  const { id: __, ...cleared } = pi.seen.findLast(({ widgetKey }) => widgetKey === mark.widgetKey);
+  assert.deepEqual(cleared, mark);
+  assert.equal(pi.seen.some(({ type }) => type === 'extension_ui_response'), false);
 });
 
 test('in Gentle Shell a stop, a new session and the end reach the engine', real, async (t) => {
