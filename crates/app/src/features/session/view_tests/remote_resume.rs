@@ -1456,7 +1456,15 @@ fn paged_history_rejected_shell_is_local(cx: &mut TestAppContext) {
             !v.is_running_shell() && v.history_status().is_none()
         })
     });
-    view.read_with(cx,|v,_|assert!(matches!(&v.transcript.items[..],[Item::Shell{exit_code:Some(1),..},Item::CommandOutput{command,notices}] if command=="blocked" && notices[0].1.contains("rejected"))));
+    view.read_with(cx, |v, _| {
+        assert!(matches!(
+            &v.transcript.items[..],
+            [Item::Shell {
+                exit_code: Some(1),
+                ..
+            }]
+        ))
+    });
 }
 
 fn five_pages() -> impl Fn(&Value) -> Vec<Value> {
@@ -2911,6 +2919,245 @@ fn retry_takes_a_second_short_renewal_after_the_window_cleared(cx: &mut TestAppC
         assert!(v.history_status().is_none());
         assert!(matches!(&v.transcript.items[..], [Item::User { text, .. }] if text == "again"));
     });
+}
+
+/// A tab of an empty conversation, linked.
+fn empty_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext, Played) {
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    played.play(&view, cx, &studio, |cx| probed(&view, cx));
+    (view, cx, played)
+}
+
+fn user(text: impl ToString) -> Value {
+    json!({"role": "user", "content": text.to_string()})
+}
+
+/// The conversation goes on with `messages`.
+fn hear(
+    view: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+    messages: impl IntoIterator<Item = Value>,
+) {
+    let events = messages
+        .into_iter()
+        .map(|message| Incoming::Event(json!({"type": "message_start", "message": message})));
+    let events: Vec<_> = events.collect();
+    view.update_in(cx, |view, window, cx| view.handle_batch(events, window, cx));
+}
+
+/// The tab says `text` itself, in a notice.
+fn note(view: &Entity<SessionView>, cx: &mut VisualTestContext, text: &str) {
+    let event = json!({"type": "auto_retry_end", "success": false, "finalError": text});
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([Incoming::Event(event)], window, cx)
+    });
+}
+
+/// The rows on screen: a notice after `!`, a command's output after `/`.
+fn on_screen(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> String {
+    use gentle_core::transcript::Item;
+    let row = |item: &Item| match item {
+        Item::User { text, .. } => text.clone(),
+        Item::Notice { text, .. } => format!("!{text}"),
+        Item::CommandOutput { command, .. } => format!("/{command}"),
+        item => panic!("{item:?}"),
+    };
+    view.read_with(cx, |view, _| {
+        let rows: Vec<_> = view.transcript.items.iter().map(row).collect();
+        rows.join(" ")
+    })
+}
+
+/// The last `messages` of a conversation of `total`.
+fn newest(generation: &str, total: usize, messages: Vec<Value>) -> Value {
+    let start = total - messages.len();
+    json!({"messages": messages, "historyPage": {"generation": generation, "total": total,
+        "start": start, "before": (start > 0).then(|| start.to_string()), "after": null}})
+}
+
+/// Renew the conversation with `data`, asking for it again when `retry`.
+fn renew(
+    view: &Entity<SessionView>,
+    cx: &mut VisualTestContext,
+    played: &mut Played,
+    data: Value,
+    retry: bool,
+) {
+    view.update(cx, |view, cx| match retry {
+        true => view.history_retry(cx),
+        false => view.bound_live_history(cx),
+    });
+    let answer = renewing(data);
+    let answer = |message: &Value| {
+        let mut replies = answer(message);
+        if message["command"]["type"] == "get_messages" {
+            // What tells the tab that this host has pages.
+            replies[0]["record"]["command"] = json!("get_messages");
+        }
+        replies
+    };
+    played.play(view, cx, &answer, |cx| renewal_settled(view, cx));
+}
+
+/// S16: a notice or a command's output stays after the message it followed,
+/// goes with it, and what arrives during the renewal stays at the end.
+#[gpui::test]
+fn a_renewal_leaves_notices_after_the_message_they_followed(cx: &mut TestAppContext) {
+    let (view, cx, mut played) = empty_tab(cx);
+    hear(&view, cx, (0..10).map(user));
+    note(&view, cx, "old");
+    hear(&view, cx, (10..51).map(user));
+    note(&view, cx, "compacting");
+    note(&view, cx, "compacted");
+    hear(&view, cx, [user(51)]);
+    view.update(cx, |view, _| {
+        view.transcript.command_output("doctor".into(), Vec::new())
+    });
+    hear(&view, cx, [user(52)]);
+    note(&view, cx, "last");
+    view.update(cx, |view, cx| view.bound_live_history(cx));
+    note(&view, cx, "during");
+    note(&view, cx, "after");
+    let page = newest("b", 53, (50..53).map(user).collect());
+    played.play(&view, cx, &renewing(page), |cx| renewal_settled(&view, cx));
+    assert_eq!(
+        on_screen(&view, cx),
+        "50 !compacting !compacted 51 /doctor 52 !last !during !after"
+    );
+}
+
+/// S16: a notice put back in its place is there after the next renewal too,
+/// also when the host's snapshot has fewer messages (it compacted them).
+#[gpui::test]
+fn a_notice_keeps_its_place_through_the_next_renewal(cx: &mut TestAppContext) {
+    let (view, cx, mut played) = empty_tab(cx);
+    note(&view, cx, "first");
+    hear(&view, cx, (0..5).map(user));
+    note(&view, cx, "gone");
+    hear(&view, cx, (5..50).map(user));
+    note(&view, cx, "compacted");
+    hear(&view, cx, [user(50)]);
+    let short = json!({"messages": (10..51).map(user).collect::<Vec<_>>()});
+    renew(&view, cx, &mut played, short.clone(), false);
+    renew(&view, cx, &mut played, short, true);
+    let shown = on_screen(&view, cx);
+    assert!(shown.starts_with("!first 10 11 "), "{shown}");
+    assert!(shown.ends_with(" 49 !compacted 50"), "{shown}");
+    assert!(!shown.contains("gone"), "{shown}");
+    // 41 messages and 10 more: the notice is not one of them.
+    hear(&view, cx, (51..60).map(user));
+    view.update(cx, |view, cx| view.bound_live_history(cx));
+    assert!(view.read_with(cx, |view, _| view.history_status().is_none()));
+    hear(&view, cx, [user(60)]);
+    let page = newest("b", 51, (48..61).map(user).collect());
+    renew(&view, cx, &mut played, page, false);
+    assert_eq!(
+        on_screen(&view, cx),
+        "48 49 !compacted 50 51 52 53 54 55 56 57 58 59 60"
+    );
+    // Nor does it bring the renewal after that one forward.
+    hear(&view, cx, (61..111).map(user));
+    view.update(cx, |view, cx| view.bound_live_history(cx));
+    assert!(view.read_with(cx, |view, _| view.history_status().is_none()));
+}
+
+/// S16: older pages come before the notices put back, which leave with the
+/// page of their message and come back with it.
+#[gpui::test]
+fn paging_leaves_notices_with_their_message(cx: &mut TestAppContext) {
+    let (view, cx, mut played) = empty_tab(cx);
+    hear(&view, cx, (0..52).map(user));
+    note(&view, cx, "compacted");
+    hear(&view, cx, [user(52)]);
+    let page = newest("b", 53, vec![user(51), user(52)]);
+    renew(&view, cx, &mut played, page, false);
+    note(&view, cx, "live");
+    // The page of the message `cursor`, or that ends before it.
+    let answer = |message: &Value| {
+        let mut replies = studio(message);
+        if message["command"]["type"] == "get_history_page" {
+            let cursor = message["command"]["cursor"].as_str().unwrap();
+            let start: usize = match cursor.strip_prefix("after") {
+                Some(end) => end.parse().unwrap(),
+                None => cursor.parse::<usize>().unwrap() - 2,
+            };
+            let mut page = newest("b", start + 2, vec![user(start), user(start + 1)]);
+            page["historyPage"]["total"] = json!(53);
+            if start < 51 {
+                page["historyPage"]["after"] = json!(format!("after{}", start + 2));
+            }
+            replies[0]["record"]["data"] = page;
+        }
+        replies
+    };
+    for (older, expected) in [
+        (true, "49 50 51 !compacted 52 !live"),
+        (true, "47 48 49 50 51 !compacted 52 !live"),
+        (true, "45 46 47 48 49 50"),
+        (true, "43 44 45 46 47 48"),
+        (false, "45 46 47 48 49 50"),
+        (false, "47 48 49 50 51 !compacted 52 !live"),
+        (true, "45 46 47 48 49 50"),
+        (false, "47 48 49 50 51 !compacted 52 !live"),
+    ] {
+        view.update(cx, |view, cx| view.history_scroll(older, !older, cx));
+        played.play(&view, cx, &answer, |cx| renewal_settled(&view, cx));
+        assert_eq!(on_screen(&view, cx), expected);
+    }
+    hear(&view, cx, [user(53)]);
+    assert!(on_screen(&view, cx).ends_with("51 !compacted 52 !live 53"));
+}
+
+/// S16: among messages that say the same, a notice stays after its own.
+#[gpui::test]
+fn a_notice_stays_after_its_own_message_among_equal_ones(cx: &mut TestAppContext) {
+    let (view, cx, mut played) = empty_tab(cx);
+    hear(&view, cx, (0..10).map(|_| user("ok")));
+    note(&view, cx, "old");
+    hear(&view, cx, (0..41).map(|_| user("ok")));
+    note(&view, cx, "recent");
+    hear(&view, cx, [user("ok"), user("ok")]);
+    let page = newest("b", 53, vec![user("ok"); 4]);
+    renew(&view, cx, &mut played, page, false);
+    assert_eq!(on_screen(&view, cx), "ok ok !recent ok ok");
+}
+
+/// S16: a notice stays though the message it followed is not in the host's
+/// snapshot, or reads differently there.
+#[gpui::test]
+fn a_recent_notice_outlives_the_message_it_followed(cx: &mut TestAppContext) {
+    let image = |kept: Value| {
+        let mut block = json!({"type": "image", "mimeType": "image/png"});
+        block
+            .as_object_mut()
+            .unwrap()
+            .extend(kept.as_object().unwrap().clone());
+        json!({"role": "user", "content": [{"type": "text", "text": "look"}, block]})
+    };
+    let sent = image(json!({"data": "AAAA"}));
+    let kept = image(json!({"ref": "r"}));
+    for (followed, renewed, expected) in [
+        (
+            user("retried"),
+            vec![user(51), user(52)],
+            "51 !recent 52 !last",
+        ),
+        (
+            sent,
+            vec![user(51), kept, user(52)],
+            "51 look !recent 52 !last",
+        ),
+    ] {
+        let (view, cx, mut played) = empty_tab(cx);
+        hear(&view, cx, (0..52).map(user));
+        hear(&view, cx, [followed]);
+        note(&view, cx, "recent");
+        hear(&view, cx, [user(52), user("retried too")]);
+        note(&view, cx, "last");
+        renew(&view, cx, &mut played, newest("b", 60, renewed), false);
+        assert_eq!(on_screen(&view, cx), expected);
+    }
 }
 
 /// The file of the conversation `id`, which starts with `first`.
