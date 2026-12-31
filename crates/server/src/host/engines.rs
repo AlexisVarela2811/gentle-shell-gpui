@@ -601,6 +601,9 @@ impl Server {
                 let mut state = self.state.lock().unwrap();
                 let settled = state.settled(&launching, id);
                 drop(launching);
+                if state.ending {
+                    return Rest::Over;
+                }
                 let Some(session) = state.session(id) else {
                     return Rest::Over;
                 };
@@ -770,7 +773,8 @@ impl Server {
     ) -> Result<Trial, String> {
         let (cwd, launch, file, name, mut permissions, profile) = {
             let mut state = self.state.lock().unwrap();
-            let session = state.session(id).ok_or(NO_SESSION)?;
+            let ending = state.ending;
+            let session = state.session(id).filter(|_| !ending).ok_or(NO_SESSION)?;
             if let Some(change) = &mut session.change {
                 change.trying = trying.cloned();
                 change.died = false;

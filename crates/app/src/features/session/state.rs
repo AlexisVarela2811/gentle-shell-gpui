@@ -783,6 +783,8 @@ pub(in crate::features::session) mod desktop {
         /// rewritten from one.
         covered: Option<u64>,
         step: Step,
+        /// The last probe ended with no answer: nothing asks again by itself.
+        gave_up: bool,
         /// Bumped per request, so an old timer cannot abandon a newer one.
         generation: u64,
         /// A gap arrived while a permission request was in flight: one
@@ -830,6 +832,7 @@ pub(in crate::features::session) mod desktop {
                 snapshot: None,
                 covered: None,
                 step: Step::Idle,
+                gave_up: false,
                 generation: 0,
                 pending_resync: false,
                 supervision: supervision::Agents::default(),
@@ -858,6 +861,7 @@ pub(in crate::features::session) mod desktop {
             self.snapshot = None;
             self.covered = None;
             self.step = Step::Idle;
+            self.gave_up = false;
             self.generation += 1;
             self.pending_resync = false;
             self.supervision.reset();
@@ -894,6 +898,7 @@ pub(in crate::features::session) mod desktop {
                 // Already probing, ready, or known unusable on this backend.
                 return Applied::default();
             }
+            self.gave_up = false;
             if !registered {
                 self.step = Step::Unavailable;
                 self.missing_extension = true;
@@ -906,6 +911,17 @@ pub(in crate::features::session) mod desktop {
                 sends: self.issue(DesktopMethod::Capabilities, Step::Capabilities),
                 report: None,
             }
+        }
+
+        /// Pi refused to list its commands: whether the extension is there won't
+        /// be known, so it isn't asked.
+        pub(in crate::features::session) fn not_listed(&mut self) {
+            self.gave_up = self.step == Step::Idle;
+        }
+
+        /// Whether what this backend offers is unknown and stays so.
+        pub(in crate::features::session) fn gave_up(&self) -> bool {
+            self.gave_up && self.step == Step::Idle && self.capabilities.is_none()
         }
 
         /// Pi answered the outer `prompt`. Only `handled` means the request was
@@ -1528,6 +1544,16 @@ pub(in crate::features::session) mod desktop {
             self.reads.pump(&mut self.session)
         }
 
+        /// The session a switch asked for and not answered yet goes to.
+        pub(in crate::features::session) fn switching(&self) -> Option<&str> {
+            self.reads.switching()
+        }
+
+        /// Withdraw the switches not sent yet.
+        pub(in crate::features::session) fn drop_switches(&mut self) {
+            self.reads.drop_switches();
+        }
+
         /// The delay after a `session_switching` answer is over.
         pub(in crate::features::session) fn reads_release(&mut self) {
             self.reads.release();
@@ -1910,6 +1936,7 @@ pub(in crate::features::session) mod desktop {
         fn abandon(&mut self) {
             self.session.abandon();
             self.step = Step::Idle;
+            self.gave_up = true;
             self.generation += 1;
             // Nothing pumps the config or read queues until the channel is
             // probed again, so their waiting tickets are answered now.

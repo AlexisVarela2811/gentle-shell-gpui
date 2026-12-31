@@ -1166,6 +1166,7 @@ impl SessionView {
     /// Forget the conversation shown, for another one on the same backend.
     pub(super) fn reset_conversation(&mut self) {
         self.conversation_read = false;
+        self.interrupted = false;
         self.history.clear();
         self.transcript = Transcript::default();
         self.backend.preload = Preload::Off;
@@ -1203,6 +1204,29 @@ impl SessionView {
             .get_or_insert(gentle_core::backend::Backend::Command { prefix: Vec::new() });
         self.backend.status = BackendStatus::Ready(Link::Local(process));
         self.run_pending_actions(cx);
+        self._io = cx.spawn_in(window, async move |this, cx| {
+            apply_incoming(&this, &rx, cx).await;
+        });
+    }
+
+    /// Follow `served`, listed by this machine's server, as this tab's
+    /// session: its stand-in process goes.
+    #[cfg(all(test, unix))]
+    pub(crate) fn follow_stand_in(
+        &mut self,
+        served: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let at = crate::features::remote::SessionRef {
+            machine: gentle_core::remote_machines::THIS_MACHINE.into(),
+            machine_name: "This machine".into(),
+            session: served.into(),
+            title: served.into(),
+        };
+        let (session, rx) = crate::features::remote::follow(&at, cx).unwrap();
+        self.served = Some(served.into());
+        self.backend.status = BackendStatus::Ready(Link::Remote(session));
         self._io = cx.spawn_in(window, async move |this, cx| {
             apply_incoming(&this, &rx, cx).await;
         });

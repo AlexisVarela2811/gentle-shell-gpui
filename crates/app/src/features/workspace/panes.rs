@@ -334,7 +334,7 @@ impl Workspace {
                     // An open switcher lists every workspace's activity.
                     if let Some((Overlay::Palette(view), _)) = &self.overlay {
                         let (view, rows) = (view.clone(), self.workspace_rows(cx));
-                        view.update(cx, |view, cx| view.set_workspaces(rows, cx));
+                        view.update(cx, |view, cx| view.set_workspaces(rows, window, cx));
                     }
                 }
                 // Also when no pane's chrome changed: the Command center's
@@ -688,6 +688,8 @@ impl Workspace {
         })
     }
 
+    /// Put `connection`'s shell in the pane that had it, where it is, or in
+    /// a new one, shown.
     pub(super) fn show_relay_terminal(
         &mut self,
         machine: String,
@@ -766,7 +768,7 @@ impl Workspace {
             ._subscriptions
             .push(subscription);
         if replace.is_some() {
-            self.reveal_pane(id, window, cx);
+            cx.notify();
             return;
         }
         // Beside a pane of the shown tab, along the side `tile` picks.
@@ -1151,6 +1153,7 @@ impl Workspace {
         }
         self.focus_active(window, cx);
         self.start_shown(window, cx);
+        self.reattach_shown(window, cx);
         // One selection: the tab shown selects its machine (another
         // machine's session) or its workspace (this computer).
         self.selected_machine = self.spaces[space_index]
@@ -1159,6 +1162,23 @@ impl Workspace {
             .and_then(|tab| self.tab_machine(&tab.state, cx));
         self.schedule_save(cx);
         cx.notify();
+    }
+
+    /// Attach again the shells of the shown tab whose connection dropped, of
+    /// this computer by another of its addresses: no row under Machines does
+    /// it for them. One left before that stays behind.
+    fn reattach_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dropped: Vec<_> = self
+            .tab()
+            .into_iter()
+            .flat_map(Tab::leaves)
+            .filter_map(|pane| self.reattaches(pane, cx))
+            .filter(|(owner, _)| crate::features::remote::is_this_computer(owner, cx))
+            .collect();
+        for (owner, id) in dropped {
+            let start = crate::features::remote::StartTerminal::Attach(id);
+            self.start_relay_terminal(&owner, start, None, false, window, cx);
+        }
     }
 
     /// Start the backends of the shown tab's agents: restored tabs start the

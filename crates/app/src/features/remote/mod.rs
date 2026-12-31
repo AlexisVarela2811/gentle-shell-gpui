@@ -299,7 +299,8 @@ impl Global for Remote {}
 /// (`GENTLE_SHELL_GPUI_DATA_DIR`) gets a server of its own, in its folder.
 /// Without it, an installed app downloads it beside itself from its own
 /// release, once per run (`app_update::repair_server`): an update by
-/// 0.1.31's updater brought only the app. Else how to get it: a
+/// 0.1.31's updater brought only the app. So it does with one older than
+/// itself. Else how to get it: a
 /// development build (the app's folder is Cargo's, which keeps its
 /// `.cargo-lock` there) builds it. Blocking: it runs on the thread that
 /// reaches this machine.
@@ -317,6 +318,14 @@ pub(crate) fn this_machine_server() -> anyhow::Result<(PathBuf, Vec<(String, std
         .as_deref()
         .map(|dir| dir.join(name))
         .filter(|program| program.is_file());
+    // An update that couldn't replace the server left the one of the version
+    // before. Brought back the same way; until it can be, that one serves,
+    // and Configuration says it is older.
+    if let Some(program) = &beside
+        && pi_rpc::remote::local::older_program(program, env!("CARGO_PKG_VERSION"))
+    {
+        let _ = crate::features::app_update::repair_server();
+    }
     let program = match beside.or_else(|| pi_rpc::find_program("gentle-shell-server")) {
         Some(program) => program,
         None if folder
@@ -383,6 +392,15 @@ pub(crate) fn load(store: Option<PathBuf>, dir: Option<PathBuf>, this_machine: b
 
 pub fn get(cx: &App) -> Option<&Remote> {
     cx.try_global::<Remote>()
+}
+
+/// Whether the machine whose key is `fingerprint` is this computer, by any
+/// of its addresses.
+pub(crate) fn is_this_computer(fingerprint: &str, cx: &App) -> bool {
+    get(cx).is_some_and(|remote| {
+        let mut machines = remote.machines().iter();
+        machines.any(|m| m.saved.fingerprint == fingerprint && m.is_this_computer())
+    })
 }
 
 /// Whether the machine whose key is `fingerprint` last listed session
@@ -526,6 +544,16 @@ impl Remote {
                 .list
                 .iter()
                 .any(|machine| machine.saved.fingerprint == fingerprint)
+    }
+
+    /// The machines that list under Machines: every one but this computer,
+    /// whose sessions list under Workspaces. The host's shared list names
+    /// this computer too, by the address the others reach it at, so they and
+    /// the phone find it; here that entry is this computer again.
+    pub fn other_machines(&self) -> impl Iterator<Item = &Machine> {
+        self.machines()
+            .iter()
+            .filter(|machine| !machine.is_this_computer())
     }
 
     /// Why the machine list could not be read or saved.

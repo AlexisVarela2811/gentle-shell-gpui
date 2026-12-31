@@ -482,6 +482,13 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Rename the workspace with this id, if it is still open.
+    pub(super) fn rename_workspace_by_id(&mut self, id: u64, name: String, cx: &mut Context<Self>) {
+        if let Some(index) = self.spaces.iter().position(|space| space.id == id) {
+            self.rename_workspace(index, name, cx);
+        }
+    }
+
     pub(super) fn replace_workspace_name(&mut self, index: usize, name: &str) -> Option<String> {
         let others = self
             .spaces
@@ -571,6 +578,7 @@ impl Workspace {
         let space = self.spaces.remove(index);
         self.remember_folder(space.root.clone());
         self.forget_closed_in(index);
+        self.tab_list.forget_group(space.id);
         for tab in space.tabs {
             for pane in tab.leaves() {
                 // An agent a server runs is left running there, detached,

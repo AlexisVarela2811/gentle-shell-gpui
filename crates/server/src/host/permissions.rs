@@ -90,7 +90,10 @@ impl Session {
     /// Whether it leaves its conversation to go on in `file`, or in none.
     pub(super) fn leaves(&self, file: Option<&str>) -> bool {
         let had = self.session_file.as_deref();
-        had.is_some_and(|had| file != Some(had) && (file.is_some() || Path::new(had).is_file()))
+        had.is_some_and(|known| match file {
+            Some(file) => !same_file(had, file),
+            None => Path::new(known).is_file(),
+        })
     }
 
     /// It is in another conversation: nothing is allowed yet.
@@ -104,8 +107,12 @@ impl Session {
     pub(super) fn goes_on_in(&mut self, file: String) {
         // Its agent said it already, and what was allowed since is of this one.
         let said = std::mem::take(&mut self.left);
-        if self.leaves(Some(&file)) && !said {
-            self.starts_anew();
+        if self.leaves(Some(&file)) {
+            // A turn cut in the conversation it left is not this one's.
+            self.interrupted = false;
+            if !said {
+                self.starts_anew();
+            }
         }
         self.session_file = Some(file);
     }

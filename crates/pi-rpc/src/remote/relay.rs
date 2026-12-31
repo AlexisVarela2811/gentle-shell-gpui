@@ -230,6 +230,7 @@
 //!   changes. A server's entries also carry `cwd`, `state` ([`Activity`]),
 //!   `since` (Unix milliseconds the state began), for `error`, `error`,
 //!   `restored` while a session it brought back after a restart hasn't run,
+//!   `interrupted` while one that was at work when its server stopped hasn't,
 //!   `closed` while one closed with `undo` waits to stop, `activationId`,
 //!   what linked machines call it, once its agent said so, and `agent`
 //!   ([`Agent`]) when it doesn't run Gentle Shell. `nextModel`, as
@@ -268,7 +269,8 @@
 //!   in, its own session says.
 //! - `{"type":"snapshot","session":"…","messages":[…],"state":{…},"questions":[…]}`:
 //!   the backend's `get_messages` and `get_state` data and the open
-//!   questions (`extension_ui_request` records). With `historyPaging:true` on
+//!   questions (`extension_ui_request` records), and `"interrupted":true` as
+//!   the list says it. With `historyPaging:true` on
 //!   attach, large histories carry the newest page and `historyPage`
 //!   (generation, start, total, before/after cursors). Use host-only
 //!   `get_history_page` with a cursor, or `get_history_chunk` with a
@@ -2897,6 +2899,9 @@ pub struct SessionInfo {
     /// The server brought it back after a restart and it hasn't run since:
     /// its conversation is there, what was running then was interrupted.
     pub restored: bool,
+    /// Its server stopped while it was at work, which ended there, and it
+    /// hasn't run since. A server from before this doesn't say.
+    pub interrupted: bool,
     /// A client closed it with `undo`: its agent still runs, out of every
     /// list a person sees, until attaching undoes the close or it stops.
     pub closed: bool,
@@ -2924,6 +2929,7 @@ impl SessionInfo {
             since: None,
             error: None,
             restored: false,
+            interrupted: false,
             closed: false,
             hibernated: false,
             session_file: None,
@@ -2948,6 +2954,9 @@ impl SessionInfo {
         }
         if self.restored {
             entry["restored"] = json!(true);
+        }
+        if self.interrupted {
+            entry["interrupted"] = json!(true);
         }
         if self.closed {
             entry["closed"] = json!(true);
@@ -2991,6 +3000,7 @@ pub fn parse_sessions(message: &Value) -> Vec<SessionInfo> {
                 since: entry["since"].as_u64(),
                 error: text(entry, "error"),
                 restored: entry["restored"] == true,
+                interrupted: entry["interrupted"] == true,
                 closed: entry["closed"] == true,
                 hibernated: entry["hibernated"] == true,
                 session_file: text(entry, "sessionFile"),
@@ -3609,6 +3619,10 @@ pub fn compact_len(value: &(impl serde::Serialize + ?Sized), limit: usize) -> Op
     serde_json::to_writer(&mut budget, value).ok()?;
     Some(limit - budget.0)
 }
+
+/// The `detached` reason a server that stops gives: its sessions come back
+/// with it.
+pub const SERVER_STOPPED: &str = "the server stopped";
 
 /// The `error` reason a session record over [`super::LINE_LIMIT`] is sent as.
 pub const RECORD_TOO_LARGE: &str = "session record exceeds the relay line limit";
@@ -4986,6 +5000,7 @@ mod tests {
                 since: Some(1_700_000_000_000),
                 error: Some("the agent exited with code 1".into()),
                 restored: true,
+                interrupted: true,
                 closed: true,
                 hibernated: false,
                 session_file: None,

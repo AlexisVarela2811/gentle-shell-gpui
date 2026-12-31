@@ -233,6 +233,28 @@ fn wsl_share(path: &str) -> Option<(&str, &str)> {
 
 const PATH_START: &str = "__GENTLE_PATH_START__";
 const PATH_END: &str = "__GENTLE_PATH_END__";
+const VAR_START: &str = "__GENTLE_VAR_START__";
+const VAR_END: &str = "__GENTLE_VAR_END__";
+
+/// The variables an agent in WSL takes from the user's login shell besides
+/// PATH: how to reach its model from behind a proxy, and which certificates
+/// to trust there. A fixed list, never the whole environment.
+pub const LOGIN_VARS: [&str; 12] = [
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "NODE_EXTRA_CA_CERTS",
+    // Node's switch for the certificates installed in the system, the other
+    // way to trust a company's.
+    "NODE_USE_SYSTEM_CA",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
 
 /// `sh` that sets `s` to the user's login shell: `$SHELL`, else the
 /// password database's, else `/bin/sh`.
@@ -244,14 +266,24 @@ const LOGIN_SHELL: &str = r#"s="${SHELL:-}"; [ -n "$s" ] || s="$(getent passwd "
 /// programs without a login shell, so `gentle-shell` and its Node would not
 /// be found otherwise.
 ///
+/// The same run then prints the exported [`LOGIN_VARS`]. A plain `sh` does,
+/// so any login shell will do (fish too), and after the PATH, which is read
+/// even if that part fails.
+///
 /// The shell runs without a terminal: no controlling one (`setsid -w`, where
 /// the system has it; `wsl.exe --exec` leaves one) and stdin from `/dev/null`.
 /// An rc file that auto-attaches to the terminal (tmux, zellij or herdr),
 /// whether it finds it through `/dev/tty` or `[ -t 0 ]`, would never answer.
 pub fn path_probe() -> Vec<String> {
-    let shell = format!(r#""$s" -l -i -c 'printf "{PATH_START}%s{PATH_END}" "$PATH"' </dev/null"#);
+    let vars = format!(
+        r#"for v in {}; do if x=$(printenv "$v"); then printf "{VAR_START}%s=%s{VAR_END}" "$v" "$x"; fi; done"#,
+        LOGIN_VARS.join(" ")
+    );
+    let shell = format!(
+        r#""$s" -l -i -c 'printf "{PATH_START}%s{PATH_END}" "$PATH"; /bin/sh -c "$GENTLE_LOGIN_VARS"' </dev/null"#
+    );
     let script = format!(
-        "{LOGIN_SHELL}; if setsid -w true </dev/null >/dev/null 2>&1; then exec setsid -w {shell}; fi; exec {shell}"
+        "{LOGIN_SHELL}; export GENTLE_LOGIN_VARS='{vars}'; if setsid -w true </dev/null >/dev/null 2>&1; then exec setsid -w {shell}; fi; exec {shell}"
     );
     vec!["sh".to_string(), "-c".to_string(), script]
 }
@@ -268,11 +300,89 @@ pub fn is_windows_file(path: &str) -> bool {
 }
 
 /// The PATH [`path_probe`] printed, fenced from anything the rc files wrote.
+/// Only its absolute folders: agents start in the project's, where a relative
+/// or empty entry would find the project's own `gentle-shell` or `node`. With
+/// none, the system's: no PATH at all would leave the one the backend has,
+/// where such entries may be.
 pub fn parse_path_probe(out: &str) -> Option<String> {
     let start = out.find(PATH_START)? + PATH_START.len();
     let end = out[start..].find(PATH_END)? + start;
-    let path = out[start..end].trim();
-    (!path.is_empty()).then(|| path.to_string())
+    let printed = out[start..end].trim();
+    if printed.is_empty() {
+        return None;
+    }
+    let dirs = printed.split(':').filter(|dir| dir.starts_with('/'));
+    let path = dirs.collect::<Vec<_>>().join(":");
+    Some(if path.is_empty() {
+        "/usr/bin:/bin".to_string()
+    } else {
+        path
+    })
+}
+
+/// The [`LOGIN_VARS`] [`path_probe`] printed that have a value. A proxy's
+/// may hold a password: never log them.
+pub fn parse_login_vars(out: &str) -> Vec<(&'static str, String)> {
+    out.split(VAR_START)
+        .skip(1)
+        .filter_map(|rest| {
+            let (name, value) = rest.split_once(VAR_END)?.0.split_once('=')?;
+            let name = LOGIN_VARS.into_iter().find(|known| *known == name)?;
+            (!value.is_empty()).then(|| (name, value.to_string()))
+        })
+        .collect()
+}
+
+/// How `vars` ([`parse_login_vars`]) reach a program in a WSL distro: the
+/// variables to set on its `wsl.exe`, and the argv, after
+/// [`Backend::launch`], that runs the program appended to it with them.
+/// Both empty when there is nothing to pass.
+///
+/// `WSLENV` carries them, not the command line, which other programs on
+/// Windows can read and security tools record. They cross under names of
+/// their own: Windows reads `HTTP_PROXY` and `http_proxy` as one variable,
+/// and WSL sets a `WSLENV` name it doesn't find, compared by case, to empty.
+/// Listed with no flag, they also go back, emptied by the `unset`: with `/u`
+/// a Windows program the agent starts would inherit the values from `wsl.exe`.
+///
+/// `host` reads this computer's environment: a variable its own `WSLENV`
+/// already forwards, in either case, stays as the user set it for the app.
+pub fn wsl_login_vars(
+    vars: &[(&'static str, String)],
+    host: impl Fn(&str) -> Option<String>,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let mut wslenv = host("WSLENV").unwrap_or_default().trim_end().to_string();
+    let forwarded: Vec<String> = wslenv
+        .split(':')
+        .map(|entry| entry.split_once('/').unwrap_or((entry, "")))
+        .filter(|(name, flags)| {
+            !flags.contains('w') && host(name).is_some_and(|value| !value.is_empty())
+        })
+        .map(|(name, _)| name.to_string())
+        .collect();
+    let mut env = Vec::new();
+    let mut script = String::new();
+    for (name, value) in vars {
+        if forwarded.iter().any(|set| set.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        let carrier = format!("GENTLE_LOGIN_VAR_{}", env.len());
+        if !wslenv.is_empty() {
+            wslenv.push(':');
+        }
+        wslenv.push_str(&carrier);
+        script.push_str(&format!(
+            r#"[ -z "${carrier}" ] || export {name}="${carrier}"; unset {carrier}; "#
+        ));
+        env.push((carrier, value.clone()));
+    }
+    if env.is_empty() {
+        return (env, Vec::new());
+    }
+    env.push(("WSLENV".to_string(), wslenv));
+    script.push_str(r#"exec "$@""#);
+    let argv = ["/bin/sh", "-c", &script, "sh"].map(str::to_string);
+    (env, argv.to_vec())
 }
 
 /// One distro of `wsl.exe --list --verbose`.
@@ -669,10 +779,142 @@ mod tests {
             parse_path_probe(out).as_deref(),
             Some("/home/ana/.nvm/bin:/usr/bin")
         );
+        // A relative or empty entry there would be the project's folder.
+        assert_eq!(
+            parse_path_probe("__GENTLE_PATH_START__.:/a::b/c:/d:__GENTLE_PATH_END__").as_deref(),
+            Some("/a:/d")
+        );
+        assert_eq!(
+            parse_path_probe("__GENTLE_PATH_START__tools:.:__GENTLE_PATH_END__").as_deref(),
+            Some("/usr/bin:/bin")
+        );
         assert_eq!(parse_path_probe("no markers"), None);
         assert_eq!(
             parse_path_probe("__GENTLE_PATH_START____GENTLE_PATH_END__"),
             None
+        );
+    }
+
+    /// `path_probe` run by a real login shell whose `.profile` is `profile`.
+    #[cfg(unix)]
+    fn probe_with_profile(name: &str, profile: &str) -> String {
+        let home = std::env::temp_dir().join(format!("gsg-probe-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(".profile"), profile).unwrap();
+        let argv = path_probe();
+        let out = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .env_clear()
+            .env("HOME", &home)
+            .env("SHELL", "/bin/sh")
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_reads_the_exported_proxy_and_certificate_variables_as_they_are() {
+        let out = probe_with_profile(
+            "vars",
+            r#"echo "Welcome! HTTP_PROXY=http://banner"
+export HTTPS_PROXY='http://ana:p=a"s%40@proxy.corp:8080/?a=b'
+export https_proxy='http://lower.corp:3128'
+export NO_PROXY='localhost, 127.0.0.1
+.corp'
+export NODE_EXTRA_CA_CERTS="$HOME/it's a ca.pem" SSL_CERT_DIR=
+export AWS_SECRET_ACCESS_KEY=private
+ALL_PROXY=http://not-exported
+"#,
+        );
+        assert!(parse_path_probe(&out).unwrap().contains("/usr/bin"));
+        let vars = parse_login_vars(&out);
+        let names: Vec<_> = vars.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            names,
+            [
+                "HTTPS_PROXY",
+                "https_proxy",
+                "NO_PROXY",
+                "NODE_EXTRA_CA_CERTS"
+            ]
+        );
+        assert_eq!(vars[0].1, r#"http://ana:p=a"s%40@proxy.corp:8080/?a=b"#);
+        assert_eq!(vars[1].1, "http://lower.corp:3128");
+        assert_eq!(vars[2].1, "localhost, 127.0.0.1\n.corp");
+        assert!(vars[3].1.ends_with("/it's a ca.pem"));
+        assert!(!out.contains("private"), "only the listed ones are printed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_login_shell_without_the_variables_still_gives_its_path() {
+        let out = probe_with_profile("none", "echo hi; PATH=/opt/none/bin:$PATH\n");
+        assert!(
+            parse_path_probe(&out)
+                .unwrap()
+                .starts_with("/opt/none/bin:")
+        );
+        assert_eq!(parse_login_vars(&out), []);
+        assert_eq!(wsl_login_vars(&[], |_| None), (vec![], vec![]));
+    }
+
+    #[test]
+    fn login_variables_are_read_only_whole_and_by_their_names() {
+        // The PATH alone, as the probe printed it before.
+        assert_eq!(
+            parse_login_vars("__GENTLE_PATH_START__/usr/bin__GENTLE_PATH_END__"),
+            []
+        );
+        let out = "__GENTLE_VAR_START__LD_PRELOAD=/x.so__GENTLE_VAR_END__noise\
+                   __GENTLE_VAR_START__HTTP_PROXY=http://a__GENTLE_VAR_END__noise\
+                   __GENTLE_VAR_START__HTTPS_PROXY=http://cut";
+        assert_eq!(
+            parse_login_vars(out),
+            [("HTTP_PROXY", "http://a".to_string())]
+        );
+    }
+
+    /// Names and `WSLENV` only: the values never reach the argv, and what the
+    /// user already forwards to WSL for the app isn't replaced.
+    #[test]
+    fn login_variables_cross_to_wsl_off_the_command_line() {
+        let vars = [
+            ("HTTPS_PROXY", "http://ana:secret@upper".to_string()),
+            ("https_proxy", "http://ana:secret@lower".to_string()),
+            ("NODE_EXTRA_CA_CERTS", "/ca.pem".to_string()),
+        ];
+        let host = |wslenv: &'static str| {
+            move |name: &str| match name {
+                "WSLENV" => Some(wslenv.to_string()),
+                "https_proxy" | "HTTPS_PROXY" => Some("http://set-for-the-app".to_string()),
+                _ => None,
+            }
+        };
+        let carried = |wslenv| {
+            let (env, argv) = wsl_login_vars(&vars, host(wslenv));
+            assert!(!argv.concat().contains("secret"), "{argv:?}");
+            let (wslenv, values) = env.split_last().unwrap();
+            assert_eq!(wslenv.0, "WSLENV");
+            let values: Vec<_> = values.iter().map(|(_, value)| value.clone()).collect();
+            (wslenv.1.clone(), values)
+        };
+        let all: Vec<_> = vars.iter().map(|(_, value)| value.clone()).collect();
+        // No flag: with `/u`, Windows programs started there got the values.
+        let own = "GENTLE_LOGIN_VAR_0:GENTLE_LOGIN_VAR_1:GENTLE_LOGIN_VAR_2";
+        assert_eq!(carried(""), (own.to_string(), all.clone()));
+        // Only from WSL to Windows, or named without a value: not forwarded.
+        for kept in ["HTTPS_PROXY/w", "NODE_EXTRA_CA_CERTS/p"] {
+            assert_eq!(carried(kept), (format!("{kept}:{own}"), all.clone()));
+        }
+        assert_eq!(
+            carried("KEEP/p:https_proxy/u "),
+            (
+                "KEEP/p:https_proxy/u:GENTLE_LOGIN_VAR_0".to_string(),
+                vec!["/ca.pem".to_string()]
+            )
         );
     }
 

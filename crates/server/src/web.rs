@@ -1630,14 +1630,18 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
     let ended = |stream: &mut TcpStream, reason: &str| {
         let _ = event(stream, "ended", &json!({"reason": reason}));
     };
+    // Its server is gone, not the session: the page follows it again once
+    // its machine lists it.
+    let lost = |stream: &mut TcpStream, reason: &str| {
+        let _ = event(stream, "ended", &json!({"reason": reason, "lost": true}));
+    };
     let watching = match hub.view(machine, session) {
         Ok(watching) => watching,
-        Err(
-            Failure::Unknown(why)
-            | Failure::Unreachable(why)
-            | Failure::Refused(why)
-            | Failure::Unsupported(why),
-        ) => {
+        Err(Failure::Unreachable(why)) => {
+            lost(&mut stream, &why);
+            return;
+        }
+        Err(Failure::Unknown(why) | Failure::Refused(why) | Failure::Unsupported(why)) => {
             ended(&mut stream, &why);
             return;
         }
@@ -1653,6 +1657,10 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
                 // A `response` is what came of a choice of model that took long.
                 Some("event" | "response") => event(&mut stream, "record", &message["record"]),
                 Some("resolved") => event(&mut stream, "resolved", &json!({"id": message["id"]})),
+                Some("detached") if message["reason"] == wire::SERVER_STOPPED => {
+                    lost(&mut stream, wire::SERVER_STOPPED);
+                    return;
+                }
                 Some("detached") => {
                     ended(
                         &mut stream,
@@ -1677,7 +1685,7 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
                 return;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                ended(&mut stream, "the connection to the machine closed");
+                lost(&mut stream, "the connection to the machine closed");
                 return;
             }
         };
@@ -1693,6 +1701,9 @@ fn snapshot(stream: &mut TcpStream, snapshot: &Value) -> std::io::Result<()> {
         "questions": snapshot["questions"]});
     if snapshot["historyBefore"].is_string() {
         data["historyBefore"] = snapshot["historyBefore"].clone();
+    }
+    if snapshot["interrupted"] == true {
+        data["interrupted"] = json!(true);
     }
     event(stream, "snapshot", &data)
 }

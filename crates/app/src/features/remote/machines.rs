@@ -157,6 +157,8 @@ pub struct Machine {
     shell_folders: ShellFolders,
     /// The system its server runs on, as its `hello` said.
     os: Option<String>,
+    /// The version of its server, as its `hello` said.
+    server: Option<String>,
     /// The run of its server, as its last `hello` said; none from one that
     /// doesn't say.
     instance: Option<String>,
@@ -819,6 +821,11 @@ impl Machine {
         self.os.as_deref()
     }
 
+    /// The version of its server, as its last `hello` said.
+    pub fn server(&self) -> Option<&str> {
+        self.server.as_deref()
+    }
+
     /// Whether its folders compare without case: its own file system, as
     /// its `hello` said which system its server runs on.
     pub fn ignore_case(&self) -> bool {
@@ -841,6 +848,7 @@ impl Machine {
             info.since,
             info.error.as_deref(),
             info.restored,
+            info.interrupted,
             info.hibernated,
             self.last_seen,
             crate::features::usage::now_ms().max(0) as u64,
@@ -915,6 +923,7 @@ impl Machine {
             terminal_refresh: 0,
             shell_folders: ShellFolders::default(),
             os: None,
+            server: None,
             instance: None,
             same_run: None,
             first_host_recovery: false,
@@ -2294,6 +2303,7 @@ fn attached(
     machine.answers_listed = plain::answers_listed(hello);
     machine.first_host_recovery = plain::supports_first_host_recovery(hello);
     machine.os = plain::server_os(hello).map(str::to_string);
+    machine.server = hello["server"].as_str().map(str::to_string);
     machine.instance = hello["instance"].as_str().map(str::to_string);
     machine.exec = plain::runs_exec(hello);
     machine.engram = plain::runs_engram(hello);
@@ -3037,7 +3047,7 @@ pub fn next_model<'a>(fingerprint: &str, session: &str, cx: &'a App) -> Option<&
 /// Why not, when it can't be asked. `folder` is sent as given: spaces are
 /// part of a picked folder's name (a blank one is refused).
 pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(), String> {
-    if let Some((id, machine)) = ask_open(fingerprint, folder, cx)? {
+    if let Some((id, machine)) = ask_open(fingerprint, folder, None, cx)? {
         machine.opening = Some(id);
         machine.open_error = None;
         cx.refresh_windows();
@@ -3046,13 +3056,15 @@ pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(),
 }
 
 /// The same for who waits for it: the receiver gets the session's id, or why
-/// not, and closes unanswered when the connection drops. It opens no tab.
+/// not, and closes unanswered when the connection drops. It opens no tab. With
+/// `agent`, one that machine runs, the session is of that one.
 pub fn start_there(
     fingerprint: &str,
     folder: &str,
+    agent: Option<wire::Agent>,
     cx: &mut App,
 ) -> Result<async_channel::Receiver<Result<String, String>>, String> {
-    let (id, machine) = ask_open(fingerprint, folder, cx)?.ok_or(GONE)?;
+    let (id, machine) = ask_open(fingerprint, folder, agent, cx)?.ok_or(GONE)?;
     let (answer, answered) = async_channel::bounded(1);
     machine.starting.insert(id, answer);
     Ok(answered)
@@ -3063,6 +3075,7 @@ pub fn start_there(
 fn ask_open<'a>(
     fingerprint: &str,
     folder: &str,
+    agent: Option<wire::Agent>,
     cx: &'a mut App,
 ) -> Result<Option<(String, &'a mut Machine)>, String> {
     if folder.trim().is_empty() {
@@ -3080,7 +3093,10 @@ fn ask_open<'a>(
         .find(|machine| machine.saved.fingerprint == fingerprint)
         .ok_or(GONE)?;
     let connection = machine.connection.as_ref().ok_or(NOT_CONNECTED)?;
-    let open = wire::open(&id, folder);
+    let mut open = wire::open(&id, folder);
+    if let Some(agent) = agent {
+        open = wire::with_agent(open, agent);
+    }
     connection.send(&open).map_err(|err| format!("{err:#}"))?;
     Ok(Some((id, machine)))
 }
@@ -3534,6 +3550,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         terminal_refresh: 0,
         shell_folders: ShellFolders::default(),
         os: None,
+        server: None,
         instance: None,
         same_run: None,
         first_host_recovery: false,
@@ -3604,7 +3621,7 @@ pub fn engram_machines(cx: &App) -> Vec<EngramMachine> {
         .machines
         .list
         .iter()
-        .filter(|machine| machine.engram && !machine.saved.is_this_machine())
+        .filter(|machine| machine.engram && !machine.is_this_computer())
         .map(|machine| {
             let sessions = machine.sessions.iter().filter_map(|s| s.cwd.as_deref());
             let terminals = machine.terminals.iter().flatten().map(|t| t.cwd.as_str());

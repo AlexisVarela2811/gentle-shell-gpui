@@ -110,6 +110,8 @@ pub(super) struct WorkspaceRename {
     pub index: usize,
     pub source: WorkspaceMenuSource,
     project_group: bool,
+    /// What the field opened with.
+    from: String,
     pub input: Entity<InputState>,
     pub _subscription: Subscription,
 }
@@ -519,10 +521,8 @@ impl Workspace {
         let machines: Vec<_> = crate::features::remote::get(cx)
             .map(|state| {
                 state
-                    .machines()
-                    .iter()
                     // This machine's sessions are the workspaces' tabs.
-                    .filter(|m| gentle_core::remote_machines::in_machines(&m.saved))
+                    .other_machines()
                     .map(|m| {
                         let sessions: Vec<_> = m
                             .sessions
@@ -602,10 +602,8 @@ impl Workspace {
                             .icon(Icon::new(IconName::Server))
                             .checked(on_machine)
                             .on_click(move |_, _, cx| {
-                                let _ = weak.update(cx, |ws, cx| {
-                                    ws.selected_machine = Some(machine.clone());
-                                    cx.notify();
-                                });
+                                let _ = weak
+                                    .update(cx, |ws, cx| ws.select_machine(machine.clone(), cx));
                             }),
                     );
                     for (at, label) in sessions {
@@ -718,7 +716,7 @@ impl Workspace {
         self.finish_workspace_rename(false, window, cx);
         let len = name.len();
         let input = cx.new(|cx| {
-            let input = InputState::new(window, cx).default_value(name);
+            let input = InputState::new(window, cx).default_value(name.clone());
             if project_group {
                 input.placeholder(language::text(
                     cx,
@@ -746,6 +744,7 @@ impl Workspace {
             index,
             source,
             project_group,
+            from: name,
             input,
             _subscription: subscription,
         });
@@ -773,12 +772,15 @@ impl Workspace {
             return;
         };
         let focused = rename.input.focus_handle(cx).is_focused(window);
-        let name = rename.input.read(cx).value().trim().to_string();
+        let typed = rename.input.read(cx).value();
+        let name = typed.trim().to_string();
         cx.notify();
         if focused {
             self.focus_active(window, cx);
         }
-        if !commit {
+        // An untouched field changes nothing: `gsd` or a paired phone may
+        // have renamed the workspace since it opened.
+        if !commit || typed == rename.from {
             return;
         }
         if rename.project_group {
@@ -1016,7 +1018,8 @@ impl Workspace {
 
     /// A workspace dropped on a group's header joins it as its last member,
     /// so the header stays where it was. A member dropped on its own header
-    /// moves to the end of the group; the member already last stays put.
+    /// moves to the end of the group; the member already last stays put. A
+    /// group emptied during the drag is gone, and the drop changes nothing.
     pub(super) fn drop_workspace_on_group(
         &mut self,
         from: usize,
@@ -1027,6 +1030,9 @@ impl Workspace {
         let Some(space) = self.spaces.get(from) else {
             return;
         };
+        if !self.project_group_exists(name) {
+            return;
+        }
         let already_member = space.project_group.as_deref() == Some(name);
         let drawn = self.workspace_sidebar_order();
         let last = drawn
@@ -1488,6 +1494,34 @@ mod tests {
                     entry("w4", None)
                 ]
             );
+        });
+    }
+
+    /// Issue #1235: a group whose only member was removed (`gsd workspace
+    /// remove`) while a workspace was dragged is not made again by the drop.
+    #[::gpui::test]
+    fn dropping_on_a_group_just_emptied_does_not_make_it_again(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                grouped_four(ws);
+                ws.spaces[3].project_group = Some("Q".into());
+                ws.delete_workspace(3, window, cx);
+                ws.drop_workspace_on_group(1, "Q", window, cx);
+                let groups: Vec<_> = ws
+                    .spaces
+                    .iter()
+                    .map(|s| (s.name.clone(), s.project_group.clone()))
+                    .collect();
+                assert_eq!(
+                    groups,
+                    [
+                        entry("w1", Some("P")),
+                        entry("w2", None),
+                        entry("w3", Some("P"))
+                    ]
+                );
+            })
         });
     }
 

@@ -108,7 +108,7 @@ impl Server {
             return Ok(false);
         }
         // Before the session is looked at: a server that stops takes the
-        // sessions first, and then these.
+        // clients first, and then these.
         let mut library = self.library.lock().unwrap();
         let (cwd, launch, attachment) = {
             let mut state = self.state.lock().unwrap();

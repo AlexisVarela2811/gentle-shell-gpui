@@ -46,6 +46,9 @@ pub struct Saved {
     /// The profile the user chose in it. Its conversation says it too, once
     /// something was said there.
     pub profile: Option<String>,
+    /// It was at work, or had work a stop cut and no run since: brought back,
+    /// it says so. Nothing runs again by itself.
+    pub interrupted: bool,
 }
 
 impl Saved {
@@ -77,6 +80,9 @@ impl Saved {
         }
         if let Some(profile) = &self.profile {
             value["profile"] = json!(profile);
+        }
+        if self.interrupted {
+            value["interrupted"] = json!(true);
         }
         value
     }
@@ -112,6 +118,7 @@ impl Saved {
                 allowed: value["allowed"].as_array().cloned().unwrap_or_default(),
             },
             profile: text("profile"),
+            interrupted: value["interrupted"] == true,
         })
     }
 }
@@ -233,6 +240,7 @@ mod tests {
                     allowed: vec![json!({"command": "make"})],
                 },
                 profile: Some("work".into()),
+                interrupted: true,
             },
             Saved {
                 id: "b2".into(),
@@ -246,6 +254,7 @@ mod tests {
                 asleep_since: None,
                 permissions: Permissions::default(),
                 profile: None,
+                interrupted: false,
             },
         ];
         write(&path, &list).unwrap();

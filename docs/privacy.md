@@ -21,12 +21,13 @@ To turn it off, use any of these:
 | --- | --- | --- |
 | At startup, at most every 6 hours (release builds) | The app version, to look for an update | GitHub |
 | Windows and Linux, when the server file is missing | A download request for the same version | GitHub |
+| Windows, at startup, when the terminals' pseudoconsole files are missing (installed release builds, in a folder the app can write to); each version downloads them at most once, and a download that fails is tried again at the next start | A download request for the same version | GitHub |
 | When Git history is shown with author avatars | Commit authors' email addresses to GitHub, and a hash of them to Gravatar | GitHub, Gravatar |
 | When you open **Configuration → Updates** | Requests for the latest versions and release notes | npm, GitHub |
 | When you open **Usage**, with some versions of Gentle Shell | Your sign-in token for that provider, to read your own usage | ChatGPT, NaN Builders |
 | At startup, if you saved remote machines | A connection to each of them | The machines you added |
 
-There is no setting to turn off the update check or the avatars yet. App updates install only when you click.
+There is no setting to turn off the update check, the downloads of missing files or the avatars yet. App updates install only when you click.
 
 ## Things you start
 

@@ -49,11 +49,16 @@ fn config_path_in(over: Option<std::ffi::OsString>, home: &Path) -> PathBuf {
     }
 }
 
-/// The last resolution, with the stamps of the config file and of the agent
-/// dir's settings it read; everything else it depends on is this process's
-/// environment.
-static HOMES: Mutex<Option<Resolved>> = Mutex::new(None);
-type Resolved = (Option<Stamp>, (Option<Stamp>, Homes));
+/// The last resolution, with the stamp of the agent dir's settings it read;
+/// everything else it depends on is this process's environment.
+static HOMES: Mutex<Option<(HomesKey, Resolved)>> = Mutex::new(None);
+type Resolved = (Option<Stamp>, Homes);
+
+/// What the homes change with while the app runs: the launcher config file
+/// (another one once gentle-ai's managed install is chosen), its stamp, and
+/// the install in its own folder, which can appear or go with no config file
+/// before or after.
+type HomesKey = (PathBuf, Option<Stamp>, Option<PathBuf>);
 
 /// The homes of the backend agents run on (a WSL distro's, as this computer
 /// reaches them), when the app runs them there: see [`use_backend_homes`].
@@ -96,7 +101,7 @@ pub fn backend_homes(agent: PathBuf) -> Homes {
 /// gentle-ai's managed install (its own homes, whatever the app
 /// inherited), then `--link`, `--isolated`, `--home <dir>` (from
 /// `GENTLE_SHELL_ARGS`), then `~/.gentle-shell/config.json`, then the
-/// isolated default. Cached until that config file changes.
+/// isolated default. Cached until that config file or the install changes.
 pub fn resolve_homes() -> Homes {
     if let Some(homes) = BACKEND_HOMES
         .lock()
@@ -117,29 +122,30 @@ pub fn this_computer_homes() -> Homes {
         (Stamp::of(&homes.agent.join("settings.json")), homes)
     };
     let config = launcher_config_path();
-    let (read, homes) = memo_by_stamp(&HOMES, &config, resolve);
+    let stamp = Stamp::of(&config);
+    let key: HomesKey = (config, stamp, crate::launch::bundled_launcher());
+    let (read, homes) = memo(&HOMES, key.clone(), resolve);
     if Stamp::of(&homes.agent.join("settings.json")) == read {
         return homes;
     }
     *HOMES.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    memo_by_stamp(&HOMES, &config, resolve).1
+    memo(&HOMES, key, resolve).1
 }
 
-/// `slot`'s value while `path` keeps the stamp it had when `compute` last ran.
-fn memo_by_stamp<T: Clone>(
-    slot: &Mutex<Option<(Option<Stamp>, T)>>,
-    path: &Path,
+/// `slot`'s value while `key` is the one it had when `compute` last ran.
+fn memo<K: PartialEq, T: Clone>(
+    slot: &Mutex<Option<(K, T)>>,
+    key: K,
     compute: impl FnOnce() -> T,
 ) -> T {
-    let stamp = Stamp::of(path);
     let mut cached = slot.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, value)) = cached.as_ref()
-        && *at == stamp
+        && *at == key
     {
         return value.clone();
     }
     let value = compute();
-    *cached = Some((stamp, value.clone()));
+    *cached = Some((key, value.clone()));
     value
 }
 
@@ -1042,23 +1048,23 @@ mod tests {
         let path = std::env::temp_dir().join(format!("pi-rpc-homes-{}.json", std::process::id()));
         let slot = Mutex::new(None);
         let read = || std::fs::read_to_string(&path).ok();
-        assert_eq!(memo_by_stamp(&slot, &path, read), None);
+        assert_eq!(memo(&slot, Stamp::of(&path), read), None);
 
         std::fs::write(&path, "link").unwrap();
         set_mtime(&path, 2_000_000);
-        assert_eq!(memo_by_stamp(&slot, &path, read).as_deref(), Some("link"));
+        assert_eq!(memo(&slot, Stamp::of(&path), read).as_deref(), Some("link"));
 
         // Same mtime and length: the cached resolution stands.
         std::fs::write(&path, "path").unwrap();
         set_mtime(&path, 2_000_000);
-        assert_eq!(memo_by_stamp(&slot, &path, read).as_deref(), Some("link"));
+        assert_eq!(memo(&slot, Stamp::of(&path), read).as_deref(), Some("link"));
 
         // `gentle-shell home` rewrote it.
         set_mtime(&path, 2_000_001);
-        assert_eq!(memo_by_stamp(&slot, &path, read).as_deref(), Some("path"));
+        assert_eq!(memo(&slot, Stamp::of(&path), read).as_deref(), Some("path"));
 
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(memo_by_stamp(&slot, &path, read), None);
+        assert_eq!(memo(&slot, Stamp::of(&path), read), None);
     }
 
     /// `config.json` as `gentle-shell home` writes it: a `home` key, beside
