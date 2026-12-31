@@ -458,6 +458,26 @@ impl Transcript {
         self.push(Item::Notice { level, text });
     }
 
+    /// Show or drop the notice `text`: one that says how things stand, not
+    /// what happened, so it is there once or not at all.
+    pub fn standing_notice(&mut self, level: NoticeLevel, text: String, stands: bool) {
+        let is_it = |item: &Item| matches!(item, Item::Notice { text: said, .. } if *said == text);
+        let Some(at) = self.items.iter().position(is_it) else {
+            if stands {
+                self.notice(level, text);
+            }
+            return;
+        };
+        if !stands {
+            self.items.remove(at);
+            self.streaming = self.streaming.map(|ix| ix - usize::from(ix > at));
+            self.dirty = Some(Dirty {
+                from: 0,
+                reset: true,
+            });
+        }
+    }
+
     /// An extension command's gathered `notify` output, as one result.
     pub fn command_output(&mut self, command: String, notices: Vec<(NoticeLevel, String)>) {
         self.push(Item::CommandOutput { command, notices });

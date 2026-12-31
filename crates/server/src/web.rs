@@ -1608,12 +1608,11 @@ fn session(mut stream: TcpStream, hub: &Hub, request: &Request, stop: &AtomicBoo
     };
     let watching = match hub.view(machine, session) {
         Ok(watching) => watching,
-        Err(
-            Failure::Unknown(why)
-            | Failure::Unreachable(why)
-            | Failure::Refused(why)
-            | Failure::Unsupported(why),
-        ) => {
+        Err(Failure::Unreachable(why)) => {
+            lost(&mut stream, &why);
+            return;
+        }
+        Err(Failure::Unknown(why) | Failure::Refused(why) | Failure::Unsupported(why)) => {
             ended(&mut stream, &why);
             return;
         }

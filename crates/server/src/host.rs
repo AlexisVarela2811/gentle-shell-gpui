@@ -828,6 +828,14 @@ struct State {
     idle_floor: u64,
     idle_worker: Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
     stopping: bool,
+    /// The saved sessions are being brought back: nothing is saved until all
+    /// were, or a server killed meanwhile would lose the ones to come.
+    restoring: bool,
+    /// Its agents were asked to exit, the last step of stopping. What each
+    /// session was doing then is what the stop cut: from here on a run that
+    /// ends was ended, and one that starts is cut too. None gets another
+    /// agent.
+    ending: bool,
 }
 
 struct Session {
@@ -1648,7 +1656,7 @@ impl State {
     }
 
     fn save(&self, path: &Path) -> Result<()> {
-        if self.stopping {
+        if self.stopping || self.restoring {
             return Ok(());
         }
         saved::write(path, &self.saved())
@@ -1724,15 +1732,18 @@ impl Server {
                 return;
             }
         };
-        // A save by another restoration must not discard a bot entry that
-        // has not yet been attempted or that failed this time.
-        self.state.lock().unwrap().parked_bots.extend(
-            saved
-                .iter()
-                .filter(|entry| entry.bot_id.is_some())
-                .cloned()
-                .map(|entry| (entry, None)),
-        );
+        // A save must not discard a bot entry that failed this time.
+        {
+            let mut state = self.state.lock().unwrap();
+            state.restoring = true;
+            state.parked_bots.extend(
+                saved
+                    .iter()
+                    .filter(|entry| entry.bot_id.is_some())
+                    .cloned()
+                    .map(|entry| (entry, None)),
+            );
+        }
         for entry in saved {
             let cwd = PathBuf::from(&entry.cwd);
             // Ordinary sessions can start afresh. Bot sessions must resume
@@ -1802,7 +1813,8 @@ impl Server {
             }
         }
         let known: Vec<String> = {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            state.restoring = false;
             state.persist(&self.saved_path());
             let listed = state.sessions.iter().map(|session| session.id.clone());
             let parked = state.parked_bots.iter().map(|(saved, _)| saved.id.clone());
@@ -1908,6 +1920,9 @@ impl Server {
             return;
         };
         let mut state = self.state.lock().unwrap();
+        if state.ending {
+            return;
+        }
         let Some(session) = state.session(id) else {
             return;
         };
@@ -2556,14 +2571,9 @@ impl Server {
         if let Some(hub) = hub {
             hub.stop();
         }
-        // The clients first: none starts another turn from here on. What is
-        // at work now ends with its agent: it comes back as interrupted.
+        // The clients first: none asks for another turn from here on.
         let mut state = self.state.lock().unwrap();
         let clients = std::mem::take(&mut state.clients);
-        for session in &mut state.sessions {
-            session.interrupted = session.unfinished();
-        }
-        let mut saved = state.saved();
         for client in &clients {
             for attachment in &client.attached {
                 if let Some(forwarding) = &attachment.forwarding {
@@ -2592,35 +2602,40 @@ impl Server {
                 scope.spawn(|| self.remember_file(id));
             }
         });
-        let sessions = std::mem::take(&mut self.state.lock().unwrap().sessions);
-        for entry in &mut saved {
-            if let Some(session) = sessions.iter().find(|session| session.id == entry.id) {
-                entry.title.clone_from(&session.title);
-                entry.session_file.clone_from(&session.session_file);
-                entry.interrupted = session.interrupted;
+        let write = |saved: &[Saved]| {
+            if let Err(error) = saved::write(&self.saved_path(), saved) {
+                eprintln!("could not save the sessions: {error:#}");
             }
-        }
-        if let Err(error) = saved::write(&self.saved_path(), &saved) {
-            eprintln!("could not save the sessions: {error:#}");
-        }
-        for session in &sessions {
-            if let Some(process) = &session.process {
-                process.shutdown(STOP_GRACE);
-            }
-        }
-        // Wait for them, so a service manager stopping the server next
-        // finds nothing left to kill.
-        for session in &sessions {
-            for _ in 0..(STOP_GRACE.as_millis() / 50 + 20) {
-                if session
-                    .process
-                    .as_ref()
-                    .is_none_or(|process| process.ended())
-                {
-                    break;
+        };
+        let saved = {
+            let mut state = self.state.lock().unwrap();
+            state.ending = true;
+            for session in &mut state.sessions {
+                session.interrupted = session.unfinished();
+                if let Some(process) = &session.process {
+                    process.shutdown(STOP_GRACE);
                 }
-                std::thread::sleep(Duration::from_millis(50));
             }
+            state.saved()
+        };
+        write(&saved);
+        // Wait for them, and for all they said to be heard, so a service
+        // manager stopping the server next finds nothing left to kill.
+        let until = Instant::now() + STOP_GRACE + Duration::from_secs(1);
+        let ended = |session: &Session| {
+            session.process.as_ref().is_none_or(|process| {
+                process.ended() && (session.closing || session.ended.is_some())
+            })
+        };
+        while Instant::now() < until && !self.state.lock().unwrap().sessions.iter().all(ended) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mut state = self.state.lock().unwrap();
+        let last = state.saved();
+        state.sessions.clear();
+        drop(state);
+        if last != saved {
+            write(&last);
         }
         // `finish` only queues what the clients were told: it goes out on
         // each connection's writer thread, which ends with this process.
@@ -3913,8 +3928,9 @@ impl Server {
         let (process, incoming, resume) =
             spawned.map_err(|why| format!("could not start its agent again: {why}"))?;
         let mut state = self.state.lock().unwrap();
-        let Some(session) = state.session(id) else {
-            // Closed meanwhile.
+        let ending = state.ending;
+        let Some(session) = state.session(id).filter(|_| !ending) else {
+            // Closed meanwhile, or the server stops.
             drop(state);
             process.shutdown(STOP_GRACE);
             return Err(NO_SESSION.into());
@@ -4856,8 +4872,9 @@ impl Server {
             None => Self::spawn_agent(&cwd, launch.as_ref(), resume.as_deref()),
         };
         let mut state = self.state.lock().unwrap();
-        let Some(session) = state.session(id) else {
-            // Closed meanwhile.
+        let ending = state.ending;
+        let Some(session) = state.session(id).filter(|_| !ending) else {
+            // Closed meanwhile, or the server stops.
             if let Ok((process, _)) = spawned {
                 process.shutdown(STOP_GRACE);
             }
@@ -4948,6 +4965,7 @@ impl Server {
                 }
                 Incoming::Event(event) => {
                     let mut state = self.state.lock().unwrap();
+                    let ending = state.ending;
                     let mut retitled = false;
                     if let Some(session) = state.live(id, generation) {
                         session.sync_work();
@@ -4960,7 +4978,7 @@ impl Server {
                                 // The list goes out below, as it starts
                                 // working.
                                 session.restored = false;
-                                session.interrupted = false;
+                                session.interrupted = ending;
                             }
                             Some("tool_execution_start" | "tool_execution_end")
                                 if note_cancel(
@@ -4983,6 +5001,10 @@ impl Server {
                                     ) => {}
                             Some("agent_settled") => {
                                 session.running = false;
+                                // One its agent's exit ended is aborted.
+                                if event["aborted"] != true {
+                                    session.interrupted = ending && !session.background.is_empty();
+                                }
                                 // An aborted run ends its dialogs, as the
                                 // taps take it (`PiProcess::tap`).
                                 if event["aborted"] == true {
@@ -5062,6 +5084,11 @@ impl Server {
         };
         let code = exit.flatten();
         match ended_by(exit, session.closing || stopping) {
+            // It comes back with the server, as it was: `stop` saves it.
+            None if stopping && !session.closing => {
+                session.ended = Some(wire::SERVER_STOPPED.into());
+                return;
+            }
             None => {
                 state.sessions.retain(|session| session.id != id);
                 state.persist(&self.saved_path());

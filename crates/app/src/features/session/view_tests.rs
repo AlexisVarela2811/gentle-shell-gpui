@@ -474,6 +474,16 @@ fn a_turn_a_server_stop_cut_is_said_after_its_conversation(cx: &mut TestAppConte
     snapshot["interrupted"] = json!(false);
     view.update(cx, |view, cx| view.apply_snapshot(&snapshot, cx));
     assert_eq!(told(&view, cx), (0, false));
+
+    // Its conversation file gone, it comes back empty: nothing to load again.
+    let (view, cx) = tab(cx);
+    snapshot["messages"] = json!([]);
+    for interrupted in [true, true, false, false, true] {
+        snapshot["interrupted"] = json!(interrupted);
+        view.update(cx, |view, cx| view.apply_snapshot(&snapshot, cx));
+        let shown = view.read_with(cx, |view, _| view.transcript.items.len());
+        assert_eq!(shown, usize::from(interrupted));
+    }
 }
 
 /// A remote tab that attaches again gets a snapshot of what may be another

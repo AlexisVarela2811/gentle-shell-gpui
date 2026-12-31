@@ -4417,6 +4417,84 @@ test('a session whose server stopped is followed again once its machine is back,
   assert.equal(following().length, 2, 'followed once');
 });
 
+// The session's stream and the machines' list are separate connections: what
+// each says of a stop comes in any order, and the list may skip what passed.
+{
+  const listed = { id: 's5', state: 'idle', title: 'Deploy', cwd: '/work/api' };
+  const LISTS = {
+    before: () => studio([listed]), // the list that hasn't noticed the stop
+    away: () => studio([listed], { status: 'unreachable', sessionsKnown: false }),
+    unread: () => studio([], { sessionsKnown: false }),
+    back: () => studio([{ ...listed, interrupted: true }], { sessionsKnown: true }),
+    without: () => studio([], { sessionsKnown: true }),
+  };
+  const hears = [];
+  for (const last of ['back', 'without']) {
+    for (const passed of [[], ['away'], ['unread'], ['away', 'unread'], ['before', 'away', 'unread']]) {
+      for (let at = 0; at <= passed.length + 1; at += 1) hears.push([...passed, last].toSpliced(at, 0, 'lost'));
+    }
+  }
+  for (const heard of hears) {
+    for (const loaded of [true, false]) {
+      test(`a session lost with its server is followed again or said to be over: ${heard.join(', ')}${loaded ? '' : ', nothing shown yet'}`, async (t) => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const { root, view, sources } = conversationOf(t, listed);
+        const following = () => sources.filter((s) => s.url.startsWith('api/session'));
+        let answered = 1;
+        // What the host answers each stream opened since: the server is back
+        // once the list says so, at the latest.
+        const answers = async (list) => {
+          for (; answered < following().length; answered += 1) {
+            const stream = following()[answered];
+            assert.equal(following()[answered - 1].readyState, EventSource.CLOSED, 'one stream at a time');
+            stream.fire('open');
+            if (list === 'back') stream.fire('snapshot', { messages: [{ role: 'user', content: 'ship it' }], state: {}, questions: [], interrupted: true });
+            else stream.fire('ended', list === 'without' ? { reason: 'there is no such session' } : { reason: 'the server stopped', lost: true });
+            await settle();
+          }
+        };
+        if (loaded) following()[0].fire('snapshot', { messages: [{ role: 'user', content: 'ship it' }], state: {}, questions: [] });
+        await settle();
+        let list = 'before';
+        for (const step of heard) {
+          if (step === 'lost') following()[0].fire('ended', { reason: 'the server stopped', lost: true });
+          else {
+            list = step;
+            app.state.machines = [LISTS[step]()];
+            view.machines();
+          }
+          await settle();
+          await answers(list);
+        }
+        for (let i = 0; i < 20; i += 1) {
+          t.mock.timers.tick(1000);
+          await settle();
+          await answers(list);
+        }
+        const over = !classed(root, 'ended')[0].hidden || /This session isn’t there/.test(root.textContent);
+        assert.equal(over, list === 'without');
+        assert.equal(view.streamDown(), false, 'nothing is left reconnecting');
+        if (list === 'back') assert.match(textOf(classed(root, 'tx')[0]), /ship it.*The last turn was interrupted/s);
+        assert.equal(following().at(-1).readyState, list === 'back' ? 1 : EventSource.CLOSED);
+      });
+    }
+  }
+
+  test('a session its connected machine keeps losing is said to be over, with why', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { root, sources } = conversationOf(t, listed);
+    const following = () => sources.filter((s) => s.url.startsWith('api/session'));
+    for (let i = 0; i < 120 && classed(root, 'ended')[0].hidden; i += 1) {
+      const stream = following().at(-1);
+      if (stream.readyState === 1) stream.fire('ended', { reason: 'studio did not send the session', lost: true });
+      t.mock.timers.tick(1000);
+      await settle();
+    }
+    assert.equal(following().length, 6);
+    assert.match(textOf(classed(root, 'ended')[0]), /Studio did not send the session/);
+  });
+}
+
 test('the working strip’s live region holds only its words; the ticking clock sits outside it', async (t) => {
   const { root, stream } = conversationOf(t, { id: 's1', state: 'working', title: 'Busy', since: Date.now() - 5000, cwd: '/work/x' });
   stream.fire('snapshot', { messages: [], state: { isStreaming: true }, questions: [] });

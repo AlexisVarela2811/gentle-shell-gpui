@@ -5333,20 +5333,30 @@ fn stop_ends_the_server_and_its_sessions() {
 struct Killable(std::process::Child);
 
 impl Killable {
-    fn run(scratch: &Scratch, args: &[&str]) -> Self {
-        let server = scratch
+    /// Started, and not waited for.
+    fn spawn(scratch: &Scratch, args: &[&str]) -> Self {
+        scratch
             .command("run")
             .args(args)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .map(Self)
-            .unwrap();
-        // Until it answers, a client would start another one.
-        let socket = scratch.0.join("state/server.sock");
+            .unwrap()
+    }
+
+    /// Started, and answering: until then a client would start another one.
+    fn run(scratch: &Scratch, args: &[&str]) -> Self {
+        let mut server = Self::spawn(scratch, args);
         for _ in 0..400 {
-            if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+            let status = scratch.command("status").output().unwrap();
+            if status.stdout.starts_with(b"running;") {
                 return server;
+            }
+            // One killed as it forked an agent leaves its lock to that child
+            // until it execs: this one found it taken, and is started again.
+            if server.0.try_wait().unwrap().is_some() {
+                server = Self::spawn(scratch, args);
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -5487,6 +5497,154 @@ fn a_turn_cut_by_a_stop_is_told_to_every_client() {
 #[test]
 fn a_turn_cut_by_a_killed_server_is_told_to_every_client() {
     a_cut_turn_is_told("cut-kill", |_, server| server.kill());
+}
+
+/// An agent that plays `steps` in the files of its folder: `before` when it
+/// is told to, `reads` as the stopping server asks for its conversation, and
+/// `exiting` once it is asked to exit.
+const STEPS: &str = r#"
+play() {
+  steps=$(cat "$1" 2>/dev/null)
+  rm -f "$1"
+  for step in $steps; do case $step in
+    start) printf '{"type":"agent_start"}\n' ;;
+    settle) printf '{"type":"agent_settled","aborted":false}\n' ;;
+    aborted) printf '{"type":"agent_settled","aborted":true}\n' ;;
+    other) printf other > file-name ;;
+    exit) exit 0 ;;
+  esac; done
+}
+trap 'play exiting; exit 0' TERM
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  data='{}'
+  case "$line" in
+    *'"type":"before"'*) play before ;;
+    *'"type":"get_messages"'*) data='{"messages":[]}' ;;
+    *'"type":"get_state"'*)
+      if [ -f ../stopping ]; then play reads; fi
+      data="{\"isStreaming\":false,\"sessionFile\":\"$PWD/$(cat file-name).jsonl\"}" ;;
+  esac
+  printf '{"type":"response","id":"%s","command":"x","success":true,"data":%s}\n' "$id" "$data"
+done
+exit 0
+"#;
+
+/// Whatever the order a turn starts, ends or moves to another conversation in
+/// while the server stops, it is saved as interrupted when its agent's end
+/// cut it, or an earlier stop did in that conversation, and only then.
+#[test]
+fn a_stop_says_what_it_cut_whatever_the_order() {
+    // Interrupted already; played before, during the reads and at the exit;
+    // then whether it comes back interrupted, and in the other conversation.
+    let cases = [
+        (false, "", "", "", false, false),
+        (false, "start settle", "", "", false, false),
+        (false, "start", "", "", true, false),
+        (false, "start", "", "aborted", true, false),
+        (false, "start", "", "settle", false, false),
+        (false, "start", "settle", "", false, false),
+        (false, "start", "exit", "", true, false),
+        (false, "other start", "", "", true, true),
+        (false, "other start", "", "aborted", true, true),
+        (false, "start", "settle other start", "", true, true),
+        (false, "", "start", "", true, false),
+        (false, "", "start settle", "", false, false),
+        (false, "", "other start", "", true, true),
+        (false, "", "", "start", true, false),
+        (false, "", "", "start aborted", true, false),
+        (false, "", "", "start settle", false, false),
+        (false, "", "exit", "", false, false),
+        (true, "", "", "", true, false),
+        (true, "", "exit", "", true, false),
+        (true, "", "other", "", false, true),
+        (true, "", "other start", "", true, true),
+        (true, "start settle", "", "", false, false),
+        (true, "", "start settle", "", false, false),
+        (true, "", "", "start settle", false, false),
+    ];
+    let scratch = Scratch::new("stop-order");
+    let saved = scratch.0.join("state/sessions.json");
+    std::fs::create_dir_all(scratch.0.join("state")).unwrap();
+    let mut before = Vec::new();
+    for (n, (old, plays, reads, exiting, ..)) in cases.iter().enumerate() {
+        let folder = scratch.0.join(format!("s{n}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("conversation.jsonl");
+        for (name, text) in [
+            ("startup", STEPS),
+            ("before", plays),
+            ("reads", reads),
+            ("exiting", exiting),
+            ("file-name", "conversation"),
+            ("conversation.jsonl", ""),
+        ] {
+            std::fs::write(folder.join(name), text).unwrap();
+        }
+        before.push(json!({"id": format!("s{n}"), "title": "t", "cwd": folder,
+            "sessionFile": file, "interrupted": old}));
+    }
+    std::fs::write(&saved, Value::Array(before).to_string()).unwrap();
+    let client = scratch.client();
+    for (n, (_, plays, ..)) in cases.iter().enumerate() {
+        if plays.is_empty() {
+            continue;
+        }
+        let id = format!("s{n}");
+        client.send(&relay::attach(&id)).unwrap();
+        let play = relay::request(&id, "1", json!({"type": "before"}));
+        client.send(&play).unwrap();
+        next(&client, "response");
+        let state = if plays.ends_with("start") {
+            "working"
+        } else {
+            "idle"
+        };
+        client.send(&json!({"type": "list"})).unwrap();
+        entry_where(&client, &id, |entry| {
+            entry["state"] == state && entry.get("restored").is_none()
+        });
+    }
+    std::fs::write(scratch.0.join("stopping"), "").unwrap();
+    let stopped = scratch.command("stop").output().unwrap();
+    assert!(stopped.status.success(), "{stopped:?}");
+
+    let saved: Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    let mut wrong = Vec::new();
+    for (n, case) in cases.iter().enumerate() {
+        let entry = saved.as_array().unwrap().iter();
+        let entry = entry.clone().find(|entry| entry["id"] == format!("s{n}"));
+        let found = entry.map(|entry| {
+            let file = entry["sessionFile"].as_str().unwrap();
+            (entry["interrupted"] == true, file.ends_with("other.jsonl"))
+        });
+        if found != Some((case.4, case.5)) {
+            wrong.push(format!("{case:?}: {found:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A server killed while it brings its sessions back has all of them saved
+/// still, not only the ones it came to.
+#[test]
+fn a_server_killed_while_it_restores_loses_no_session() {
+    let scratch = Scratch::new("kill-restore");
+    let saved = scratch.0.join("state/sessions.json");
+    std::fs::create_dir_all(scratch.0.join("state")).unwrap();
+    let list: Vec<Value> = (0..40)
+        .map(|n| json!({"id": format!("s{n}"), "title": "t", "cwd": scratch.0.join("project")}))
+        .collect();
+    std::fs::write(&saved, Value::Array(list).to_string()).unwrap();
+    let server = Killable::spawn(&scratch, &[]);
+    // It started some of them, and not all yet.
+    let pids = scratch.0.join("state/agents.pids");
+    while !pids.exists() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    server.kill();
+    let left: Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    assert_eq!(left.as_array().unwrap().len(), 40);
 }
 
 /// `/new` starts a conversation without a run: the stop asks which one each

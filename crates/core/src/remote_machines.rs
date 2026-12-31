@@ -685,12 +685,15 @@ pub fn session_status(
     };
     let failure = || format!("stopped: {}", error.unwrap_or("the agent ended"));
     if let Some(seen) = last_seen {
-        let was = if hibernated {
+        let was = if hibernated && interrupted {
+            "asleep, interrupted".to_string()
+        } else if hibernated {
             "asleep".to_string()
         } else {
             match activity {
                 Activity::Working => "was working".to_string(),
                 Activity::Waiting => "was waiting for you".to_string(),
+                Activity::Idle if interrupted => "interrupted".to_string(),
                 Activity::Idle => "idle".to_string(),
                 Activity::Error => failure(),
             }
@@ -710,7 +713,11 @@ pub fn session_status(
     if hibernated {
         return Some(SessionStatus {
             short: "asleep".into(),
-            detail: format!("asleep{since}"),
+            detail: if interrupted {
+                format!("asleep{since}; interrupted: its server stopped while it was working")
+            } else {
+                format!("asleep{since}")
+            },
             tone: Tone::Asleep,
         });
     }
@@ -1376,6 +1383,43 @@ mod tests {
             ("asleep", Tone::Asleep)
         );
         assert_eq!(asleep.detail, "asleep since 4:03 p.m.");
+
+        // Interrupted, and not run since: asleep or out of reach, it still
+        // says so.
+        for (hibernated, last_seen, tone, detail) in [
+            (
+                true,
+                None,
+                Tone::Asleep,
+                "asleep since 4:03 p.m.; interrupted: its server stopped while it was working",
+            ),
+            (
+                true,
+                Some(now - 60_000),
+                Tone::Quiet,
+                "asleep, interrupted · last seen 4:12 p.m.; the machine is unreachable",
+            ),
+            (
+                false,
+                Some(now - 60_000),
+                Tone::Quiet,
+                "interrupted · last seen 4:12 p.m.; the machine is unreachable",
+            ),
+        ] {
+            let cut = session_status(
+                Some(Activity::Idle),
+                Some(ten_min_ago),
+                None,
+                false,
+                true,
+                hibernated,
+                last_seen,
+                now,
+                offset,
+            )
+            .unwrap();
+            assert_eq!((cut.tone, cut.detail.as_str()), (tone, detail));
+        }
 
         // Its machine unreachable: what it was doing when last seen.
         let gone = session_status(

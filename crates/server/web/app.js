@@ -3534,6 +3534,7 @@ const AGENT_WAKE = '[System-generated Gentle Agents notification, not written by
 const PATH_TOOLS = new Set(['edit', 'write', 'read', 'ls']);
 const OUTPUT_LINES = 400;
 const GONE_AFTER = 3; // refused session streams before asking whether it still exists
+const LOST_TRIES = 5; // times a lost session is asked for again while its machine says it is connected
 
 function toolTitle(name) {
   if (TOOL_TITLES[name]) return TOOL_TITLES[name];
@@ -4466,6 +4467,9 @@ export function conversation(machineId, sessionId) {
     sending: false,
     reloading: false, // `/reload` is restarting its agent
     switching: false, // `/resume` asked for another conversation
+    lost: false, // its server stopped: `seek` looks for it
+    seeking: 0, // the timer of its next look
+    tries: 0, // looks since its machine was last away, or it last came
     replaced: null, // and the one on screen may not be the session's any more: 'waiting' for its snapshot, or 'loaded' and not drawn yet
     refusals: 0, // the host refused the stream this many times in a row
     gone: false, // and lists no such session
@@ -4877,6 +4881,7 @@ export function conversation(machineId, sessionId) {
 
   function flush() {
     frame = 0;
+    if (c.gone) return; // what says so stays
     if (c.reset) {
       c.stick = true;
       const focused = focusedThought(tx);
@@ -5826,6 +5831,8 @@ export function conversation(machineId, sessionId) {
     {
       snapshot(snap) {
         if (c.replaced) c.replaced = 'loaded';
+        found();
+        c.tries = 0;
         loadSnapshot(snap);
         schedule();
         refreshAll();
@@ -5844,9 +5851,9 @@ export function conversation(machineId, sessionId) {
       ended(data) {
         // The browser reconnects by itself if the restart then fails.
         if (c.reloading) return;
-        // Its server stopped, and brings the session back when it returns:
-        // followed again once its machine is connected.
-        if (data?.lost) {
+        // Its server stopped, and brings the session back when it returns.
+        if (data?.lost && c.tries < LOST_TRIES) {
+          found();
           c.lost = true;
           c.working = false;
           c.linked = false;
@@ -5854,8 +5861,10 @@ export function conversation(machineId, sessionId) {
           showBanner();
           schedule();
           drawChrome();
+          seek(1000 * 2 ** c.tries);
           return;
         }
+        found();
         c.ended = data?.reason || true;
         c.working = false;
         c.replaced = null;
@@ -5880,12 +5889,46 @@ export function conversation(machineId, sessionId) {
     },
   );
 
-  // The host keeps refusing this session's stream and its machine, connected,
-  // doesn't list it: say so instead of loading forever.
+  // Not looking for a lost session any more.
+  function found() {
+    c.lost = false;
+    clearTimeout(c.seeking);
+    c.seeking = 0;
+  }
+
+  // What becomes of a lost session. The list and its stream come in any order,
+  // so each time either speaks it is decided from what both say now:
+  // - its machine isn't connected, or the list is old: wait for the list;
+  // - it is, and lists the session: follow it, after `wait`, as the list may
+  //   not have noticed the stop yet;
+  // - it is, and has listed all it has without it: over (`checkGone`).
+  function seek(wait = 0) {
+    if (!c.lost) return;
+    const { machine, session } = meta();
+    if (!state.linked || machine?.status !== 'connected') {
+      clearTimeout(c.seeking);
+      c.seeking = 0;
+      c.tries = 0;
+    } else if (session && !c.seeking) {
+      const again = () => {
+        found();
+        c.tries++;
+        live.reopen();
+      };
+      if (wait) c.seeking = setTimeout(again, wait);
+      else again();
+    }
+    checkGone();
+  }
+
+  // Its machine, connected, doesn't list this session, which was lost or whose
+  // stream the host keeps refusing: say so instead of loading forever.
   function checkGone() {
-    if (c.gone || c.ended || c.refusals < GONE_AFTER || !state.linked || !state.machines) return;
+    if (c.gone || c.ended || !(c.lost || c.refusals >= GONE_AFTER) || !state.linked || !state.machines) return;
     const { machine, session } = meta();
     if (session || (machine && machine.status !== 'connected')) return;
+    if (c.lost && machine && !sessionsKnown(machine, false)) return;
+    found();
     live.close();
     c.linked = true;
     c.replaced = null;
@@ -5914,11 +5957,7 @@ export function conversation(machineId, sessionId) {
   });
   return {
     machines() {
-      const { machine, session } = meta();
-      if (c.lost && session && machine.status === 'connected') {
-        c.lost = false;
-        live.reopen();
-      }
+      seek();
       drawChrome();
       checkGone();
     },
@@ -5933,6 +5972,7 @@ export function conversation(machineId, sessionId) {
       left = true;
       // Not the text on its way: it comes back only if it is refused.
       keepUnsent(input.value.trim() === c.sendingText ? '' : input.value, files.filter((file) => !sending.includes(file)));
+      found();
       live.close();
       stopTick();
       stopPoll();
