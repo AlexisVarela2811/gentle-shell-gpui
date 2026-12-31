@@ -268,11 +268,14 @@ pub fn is_windows_file(path: &str) -> bool {
 }
 
 /// The PATH [`path_probe`] printed, fenced from anything the rc files wrote.
+/// Only its absolute folders: agents start in the project's, where a relative
+/// or empty entry would find the project's own `gentle-shell` or `node`.
 pub fn parse_path_probe(out: &str) -> Option<String> {
     let start = out.find(PATH_START)? + PATH_START.len();
     let end = out[start..].find(PATH_END)? + start;
-    let path = out[start..end].trim();
-    (!path.is_empty()).then(|| path.to_string())
+    let dirs = out[start..end].trim().split(':');
+    let path: Vec<&str> = dirs.filter(|dir| dir.starts_with('/')).collect();
+    (!path.is_empty()).then(|| path.join(":"))
 }
 
 /// One distro of `wsl.exe --list --verbose`.
@@ -668,6 +671,11 @@ mod tests {
         assert_eq!(
             parse_path_probe(out).as_deref(),
             Some("/home/ana/.nvm/bin:/usr/bin")
+        );
+        // A relative or empty entry there would be the project's folder.
+        assert_eq!(
+            parse_path_probe("__GENTLE_PATH_START__.:/a::b/c:/d:__GENTLE_PATH_END__").as_deref(),
+            Some("/a:/d")
         );
         assert_eq!(parse_path_probe("no markers"), None);
         assert_eq!(

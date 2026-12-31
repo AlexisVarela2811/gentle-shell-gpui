@@ -88,9 +88,9 @@ pub fn ensure_x11_authority() {
         &runtime_cookies,
         home_xauthority,
     ) {
-        // SAFETY: `main` calls this as its first statement, before the crash
-        // handler, the single-instance listener (`instance::claim`) and GPUI
-        // start any thread, so nothing else reads or writes the environment.
+        // SAFETY: `main` calls this before the crash handler, the
+        // single-instance listener (`instance::claim`) and GPUI start any
+        // thread, so nothing else reads or writes the environment.
         unsafe {
             std::env::set_var("XAUTHORITY", path);
         }
