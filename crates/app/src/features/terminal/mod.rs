@@ -452,6 +452,11 @@ fn spawn_pty(
         ("TERM".to_string(), "xterm-256color".to_string()),
         ("COLORTERM".to_string(), "truecolor".to_string()),
         ("TERM_PROGRAM".to_string(), "GentleShell".to_string()),
+        // What is typed here is the user's, even if an agent started this app.
+        (
+            crate::platform::instance::AGENT_ENV.to_string(),
+            String::new(),
+        ),
     ]);
     #[cfg(target_os = "macos")]
     if local
@@ -5137,6 +5142,55 @@ mod tests {
             no_master.is_none(),
             "a backend's shell has no master side kept"
         );
+    }
+
+    /// A terminal is the user's, even in an app that an agent started: what
+    /// they type there doesn't pass for the agent's (`instance::run_by_agent`).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_terminals_commands_are_the_users() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use rio_vt::event::WindowSize;
+        use rio_vt::event::sync::FairMutex;
+
+        let dir = std::env::temp_dir().join(format!("gentle-pty-user-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (events, _rx) = async_channel::unbounded();
+        let listener = Listener {
+            events,
+            relay: false,
+        };
+        let term = Crosswords::new(
+            CrosswordsSize::new(20, 4),
+            CursorShape::Block,
+            listener.clone(),
+            WindowId::from(0),
+            0,
+            0,
+        );
+        let size = WindowSize {
+            rows: 4,
+            cols: 20,
+            width: 160,
+            height: 64,
+        };
+        let shell = || {
+            let marker = crate::platform::instance::AGENT_ENV;
+            let script = format!("echo \"[${{{marker}-inherited}}]\" > part && mv part marker");
+            ("/bin/sh".to_string(), vec!["-c".to_string(), script])
+        };
+        let term = Arc::new(FairMutex::new(term));
+        let _pty = super::spawn_pty(&dir, term, listener, size, None, shell).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut marker = std::fs::read_to_string(dir.join("marker"));
+        while marker.is_err() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            marker = std::fs::read_to_string(dir.join("marker"));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(marker.unwrap(), "[]\n");
     }
 
     /// S14 (orca-hyperlinks T1): the program in the terminal's foreground,

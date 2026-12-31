@@ -146,7 +146,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Reply {
-        if matches!(command, Command::OpenTab { .. }) && self.floating_terminal_visible() {
+        let covers = matches!(command, Command::OpenTab { .. }) && !self.stays_home(&command);
+        if covers && self.floating_terminal_visible() {
             // Uncover the destination before it takes focus. Keep the entire
             // float until the save succeeds so an error can return to it.
             let float = self.floating_terminal.take().unwrap();
@@ -163,14 +164,34 @@ impl Workspace {
         self.apply_workspace_command(command, window, cx)
     }
 
+    /// Whether `command` leaves the Command center on screen: an agent opens
+    /// a session, which shows there.
+    fn stays_home(&self, command: &Command) -> bool {
+        let session = matches!(
+            command,
+            Command::OpenTab {
+                kind: protocol::TabKind::Agent,
+                by_agent: true,
+                ..
+            }
+        );
+        session && self.home.is_some()
+    }
+
     fn apply_workspace_command(
         &mut self,
         command: Command,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Reply {
+        let stays = self.stays_home(&command);
         let message = match command {
-            Command::OpenTab { kind, root } => {
+            Command::OpenTab { root, .. } if stays => {
+                let space = self.workspace_at(command_root(root)?, cx);
+                self.open_session_behind(space, None, window, cx);
+                format!("Opened tab in '{}'", self.spaces[space].name)
+            }
+            Command::OpenTab { kind, root, .. } => {
                 let root = command_root(root)?;
                 if self.overlay.is_some() {
                     self.on_close_overlay(&CloseOverlay, window, cx);
@@ -787,6 +808,7 @@ mod tests {
             let request = |root| Command::OpenTab {
                 kind: protocol::TabKind::Terminal,
                 root,
+                by_agent: false,
             };
             let root = std::env::current_dir().unwrap();
             let missing = root.join("missing");
@@ -900,6 +922,7 @@ mod tests {
                     Command::OpenTab {
                         root: folder.clone(),
                         kind,
+                        by_agent: false,
                     },
                     window,
                     cx,

@@ -1165,7 +1165,23 @@ impl Workspace {
             prompt,
             url,
             device,
+            by_agent,
         } = request;
+        // The session an agent opens shows in the Command center, and the
+        // user stays there.
+        if by_agent && self.home.is_some() && url.is_none() && device.is_none() {
+            let space = match folder {
+                None if !self.spaces.is_empty() => self.current,
+                folder => {
+                    let folder = folder.unwrap_or_else(|| self.root());
+                    self.workspace_at(folder, cx)
+                }
+            };
+            if prompt.is_some() {
+                self.open_session_behind(space, prompt, window, cx);
+            }
+            return;
+        }
         if let Some(folder) = folder {
             // Only a folder opens nothing to type in: `gsd` typed in the
             // floating terminal leaves the keyboard there.

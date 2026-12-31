@@ -2514,6 +2514,14 @@ impl CommandCenter {
             }
             return;
         }
+        // What is written is for this session: nobody else opens.
+        if self.written(cx) {
+            if let Some(chosen) = &mut self.chosen {
+                chosen.reading = None;
+            }
+            self.focus_message(window, cx);
+            return;
+        }
         let next = self.for_you.next_after(&talk.key).cloned();
         self.go_to_next(next, window, cx);
     }

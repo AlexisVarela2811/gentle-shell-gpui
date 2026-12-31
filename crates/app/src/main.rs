@@ -139,6 +139,7 @@ fn main() {
         prompt: prompt.clone(),
         url: url.clone(),
         device: None,
+        by_agent: instance::run_by_agent(),
     };
     // `gentle-open` run by an agent shows the page in the app that started
     // the agent, whatever data folder the agent's environment implies.
