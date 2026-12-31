@@ -2164,11 +2164,16 @@ impl Server {
             file.is_some() && session.told.file(another && session.session_file.is_some());
         session.told.state(&data);
         let was_interrupted = session.interrupted;
+        let known = file.is_some();
         if let Some(file) = file.filter(|_| another) {
             session.goes_on_in(file);
             self.intercom.look_again(id);
-        } else if !renamed {
-            return;
+        } else {
+            // A change it said is over: it says nothing of a later one.
+            session.left &= !known;
+            if !renamed {
+                return;
+            }
         }
         let interrupted = session.interrupted;
         state.persist(&self.saved_path());

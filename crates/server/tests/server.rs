@@ -6911,6 +6911,55 @@ fn phone_access_forgets_a_to_do_when_its_file_changes_after_the_first_one_was_un
     assert_eq!(told.details(), json!({}));
 }
 
+/// A change of conversation it said, to the one it had, is over once its file
+/// is read: when it goes to another one later, on its own, nothing the user
+/// allowed meanwhile goes there.
+#[test]
+fn a_conversation_its_agent_moves_to_later_has_nothing_allowed() {
+    let mut told = Told::new("webstale");
+    let project = told.scratch.project().join("project");
+    let path = state_dir(&told.scratch).join("sessions.json");
+    let saved = |text: &str| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let saved = std::fs::read_to_string(&path).unwrap_or_default();
+            if saved.contains(text) {
+                return saved;
+            }
+            assert!(std::time::Instant::now() < deadline, "no {text}: {saved}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let run = [
+        json!({"type": "agent_start"}),
+        json!({"type": "agent_settled", "aborted": false}),
+    ];
+    told.emit(&run);
+    saved("conversation.jsonl");
+    told.does(json!({"type": "switch_session"}));
+    // The name comes with the file, and shows that it was read.
+    std::fs::write(
+        project.join("agent-busy"),
+        "sessionName\":\"Read\",\"named\n",
+    )
+    .unwrap();
+    told.emit(&run);
+    told.listed(|session| session["title"] == "Read");
+    std::fs::remove_file(project.join("agent-busy")).unwrap();
+
+    let line = json!({"schema": "gentle-shell.desktop-rpc/v1", "kind": "event", "seq": 1,
+        "event": "permission_mode_changed", "data": {"mode": "yolo", "source": "external"}});
+    told.emit(&[
+        json!({"type": "extension_ui_request", "id": "m", "method": "setWidget",
+        "widgetKey": "gentle-desktop-rpc", "widgetLines": [line.to_string()]}),
+    ]);
+    saved("yolo");
+    std::fs::write(project.join("file-name"), "second").unwrap();
+    told.emit(&run);
+    let saved = saved("second.jsonl");
+    assert!(!saved.contains("yolo"), "{saved}");
+}
+
 /// The widget Gentle Shell tells its subagents with, and the Desktop event
 /// that lists them, restored ones included.
 fn subagents_say(tasks: Value) -> Value {
