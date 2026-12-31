@@ -861,6 +861,7 @@ impl SessionView {
         let key = match need {
             Need::SignIn => "session.agent.not_signed_in",
             Need::Install => "session.agent.not_installed",
+            Need::NormalUser => "session.agent.as_root",
         };
         let name = language::provider_name(cx, agent.provider());
         Some((need, language::text(cx, key).replace("{agent}", &name)))
@@ -871,7 +872,8 @@ impl SessionView {
     /// others read the models there are now.
     pub(crate) fn agent_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let why = self.failure(cx).filter(|_| self.agent_failed());
-        if why.is_some_and(|why| self.agent_help(&why, cx).is_some()) {
+        let help = why.and_then(|why| self.agent_help(&why, cx));
+        if help.is_some_and(|(need, _)| need != Need::NormalUser) {
             self.restart_stopped(window, cx);
         } else if self.backend.started && !self.asleep {
             self.refresh_models(cx);

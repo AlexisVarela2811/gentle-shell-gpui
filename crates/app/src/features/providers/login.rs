@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use gentle_core::agent_help::page_to_open;
+use gentle_core::agent_help::{Need, need, page_to_open};
 use gentle_core::list_nav;
 use gentle_core::login_options::default_option;
 use gpui_kit::component::input::InputState;
@@ -243,6 +243,13 @@ impl ProvidersView {
             }
             LoginMessage::Error(message) => match &mut self.flow {
                 Some(flow) => {
+                    let agent = flow
+                        .agent
+                        .filter(|agent| need(agent.program(), &message) == Some(Need::NormalUser));
+                    let message = agent.map_or(message, |agent| {
+                        let name = language::provider_name(cx, agent.provider());
+                        language::text(cx, "session.agent.as_root").replace("{agent}", &name)
+                    });
                     // Why it was stopped, over that it stopped.
                     flow.finished.get_or_insert(Err(message));
                     flow.prompt = None;
@@ -499,6 +506,38 @@ mod tests {
                 view.update_in(cx, |this, window, cx| this.handle(ends, window, cx));
                 assert_eq!(label(cx, button), None);
             }
+        }
+    }
+
+    /// Its own words name an option nobody here chose.
+    #[gpui_kit::test]
+    fn a_sign_in_as_root_says_to_use_a_normal_user(cx: &mut TestAppContext) {
+        let (view, cx) = drawn(cx);
+        let as_root = "Claude couldn't sign in: --dangerously-skip-permissions cannot be used \
+            with root/sudo privileges for security reasons";
+        let normal_user = "Anthropic · subscription doesn't work as root or with sudo. Start the \
+            app, or the server the session runs on, as a normal user and try again.";
+        for (agent, why, says) in [
+            (Some(Agent::Claude), as_root, normal_user),
+            (Some(Agent::Claude), "No network", "No network"),
+            (None, as_root, as_root),
+        ] {
+            view.update_in(cx, |this, window, cx| {
+                this.flow = Some(Flow {
+                    provider: "One".into(),
+                    agent,
+                    install: false,
+                    answered: false,
+                    log: Vec::new(),
+                    auth_url: None,
+                    device: None,
+                    prompt: None,
+                    finished: None,
+                });
+                this.handle(LoginMessage::Error(why.into()), window, cx);
+                let finished = this.flow.as_ref().unwrap().finished.clone();
+                assert_eq!(finished, Some(Err(says.into())));
+            });
         }
     }
 

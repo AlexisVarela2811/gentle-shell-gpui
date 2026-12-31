@@ -13,6 +13,8 @@ pub enum Need {
     Install,
     /// Nobody signed in.
     SignIn,
+    /// Somebody else to run it: it refuses to work as root.
+    NormalUser,
 }
 
 /// What `why`, the failure of a session on the agent whose program is
@@ -21,6 +23,9 @@ pub enum Need {
 pub fn need(program: &str, why: &str) -> Option<Need> {
     if why.contains(&format!("{program} was not found on your PATH")) {
         return Some(Need::Install);
+    }
+    if program == "claude" && why.contains("cannot be used with root/sudo privileges") {
+        return Some(Need::NormalUser);
     }
     let said: &[&str] = match program {
         "claude" => &["Claude isn't signed in", "`claude auth login`"],
@@ -106,6 +111,21 @@ pub fn last_line(said: &str) -> Option<String> {
         .find(|line| !line.is_empty())
 }
 
+/// A `line` of an installer as the app shows it: without the `?` that Windows'
+/// console writes for a symbol it doesn't have, and none when it only says how
+/// to put the program on a terminal's PATH. The app finds it without that.
+pub fn installer_line(line: &str) -> Option<&str> {
+    const FOR_A_TERMINAL: [&str; 3] = [
+        "in your active PATH",
+        "restart your active terminal session",
+        "export PATH=",
+    ];
+    if FOR_A_TERMINAL.iter().any(|advice| line.contains(advice)) {
+        return None;
+    }
+    Some(line.strip_prefix("? ").unwrap_or(line))
+}
+
 /// Whether `line` has a part of `code` that tells of it: 6 characters in a row,
 /// in any case, or all of a shorter one.
 pub fn has_code(line: &str, code: &str) -> bool {
@@ -155,6 +175,10 @@ mod tests {
         ] {
             assert_eq!(need(program, why), Some(Need::SignIn), "{why}");
         }
+        let as_root = "Claude ended: --dangerously-skip-permissions cannot be used with \
+            root/sudo privileges for security reasons";
+        assert_eq!(need("claude", as_root), Some(Need::NormalUser));
+        assert_eq!(need("agy", as_root), None);
         assert_eq!(need("claude", "Overloaded"), None);
         assert_eq!(need("agy", "Claude isn't signed in"), None);
     }
@@ -230,6 +254,38 @@ mod tests {
             (" \n\x1b[0m\n", None),
         ] {
             assert_eq!(last_line(said).as_deref(), line, "{said:?}");
+        }
+    }
+
+    #[test]
+    fn an_installer_shows_without_what_only_a_terminal_needs() {
+        for (line, shown) in [
+            // A Windows console without the symbol writes this in its place.
+            ("? Installation complete!", Some("Installation complete!")),
+            // The app finds the program without any of this.
+            (
+                "Please restart your active terminal session, or add it manually if needed.",
+                None,
+            ),
+            (
+                "Note: The binary is installed, but it is not in your active PATH. Please \
+                 follow the instructions above to add it, then restart your terminal session.",
+                None,
+            ),
+            (
+                r#"echo 'export PATH="/me/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc"#,
+                None,
+            ),
+        ] {
+            assert_eq!(installer_line(line), shown, "{line}");
+        }
+        for line in [
+            "✅ Installation complete!",
+            "Continue?",
+            "Write Error: Permission denied when attempting to create /me/.local/bin.",
+            "Error: C:\\agy is not a valid PATH entry",
+        ] {
+            assert_eq!(installer_line(line), Some(line));
         }
     }
 

@@ -1077,6 +1077,7 @@
   "session.submit.attach_prompt": "Adjuntar",
   "session.submit.coming_soon": "va a llegar pronto a Gentle Desktop.",
   "session.submit.fork_pending": "Espera a que termine el fork de la conversación.",
+  "session.agent.as_root": "{agent} no funciona como root ni con sudo. Abre la app, o el servidor donde corre la sesión, con un usuario normal y vuelve a intentarlo.",
   "session.agent.no_command": "{command} no funciona con {agent}",
   "session.agent.not_installed": "{agent} no está instalado en el equipo donde corre esta sesión. Uso y privacidad: Configuración → Acerca de. Instálalo, inicia sesión y vuelve a enviar tu mensaje.",
   "session.agent.not_signed_in": "{agent} no tiene la sesión iniciada en el equipo donde corre esta sesión. Uso y privacidad: Configuración → Acerca de. Inicia sesión y vuelve a enviar tu mensaje.",

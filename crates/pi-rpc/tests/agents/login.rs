@@ -520,4 +520,14 @@ fn installing_runs_the_makers_command() {
     let why = "Claude couldn't be installed: curl: (6) Could not resolve host";
     assert_eq!(rest.last(), Some(&json!({"type": "error", "message": why})));
     assert_eq!(code, Some(1));
+    // Advice for a terminal isn't shown, unless it is why it failed.
+    let advice = "Please restart your active terminal session, or add it manually if needed.";
+    let (rest, _, _) = run(&format!(
+        "echo 'echo \"? Installation complete!\"; echo \"{advice}\"'"
+    ));
+    assert_eq!(rest, [says("Installation complete!"), done("claude-code")]);
+    let (rest, code, _) = run(&format!("echo '{advice}' >&2; exit 6"));
+    let why = format!("Claude couldn't be installed: {advice}");
+    assert_eq!(rest, [json!({"type": "error", "message": why})]);
+    assert_eq!(code, Some(1));
 }

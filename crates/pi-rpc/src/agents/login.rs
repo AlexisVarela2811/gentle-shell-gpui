@@ -374,7 +374,11 @@ impl Running {
             for line in whole.lines() {
                 // A line drawn again and again shows as it ended.
                 if let Some(line) = agent_help::last_line(line) {
-                    say(&json!({"type": "event", "event": {"type": "progress", "message": line}}))?;
+                    if let Some(line) = agent_help::installer_line(&line) {
+                        let event = json!({"type": "progress", "message": line});
+                        say(&json!({"type": "event", "event": event}))?;
+                    }
+                    // Whatever it is, it can be why it fails.
                     self.last = Some(line);
                 }
             }

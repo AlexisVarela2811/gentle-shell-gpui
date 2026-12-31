@@ -1643,16 +1643,19 @@ impl SessionView {
         }
     }
 
-    /// What the tab's agent needs, in words, and the button that does it.
+    /// What the tab's agent needs, in words, and the button that does it, if
+    /// one can.
     fn render_agent_help(
         &self,
         ix: usize,
         (need, says): (Need, String),
         cx: &mut Context<Self>,
     ) -> Div {
-        let (icon, label) = match need {
-            Need::SignIn => (IconName::LogIn, "providers.sign_in"),
-            Need::Install => (IconName::Download, "providers.install"),
+        let does = match need {
+            Need::SignIn => Some((IconName::LogIn, "providers.sign_in")),
+            Need::Install => Some((IconName::Download, "providers.install")),
+            // Nothing the app can do.
+            Need::NormalUser => None,
         };
         v_flex()
             .debug_selector(|| "agent-help".into())
@@ -1661,7 +1664,7 @@ impl SessionView {
             .text_size(rems(13. / 16.))
             .text_color(ui::fg())
             .child(says)
-            .child(
+            .children(does.map(|(icon, label)| {
                 h_flex().child(
                     div().debug_selector(|| "agent-help-do".into()).child(
                         ActionButton::new(("agent-help-do", ix))
@@ -1675,8 +1678,8 @@ impl SessionView {
                                 }
                             })),
                     ),
-                ),
-            )
+                )
+            }))
     }
 
     /// In place of the raw refresh error (a stack trace) when a provider's

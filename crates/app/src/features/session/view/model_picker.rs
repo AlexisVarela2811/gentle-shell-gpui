@@ -13,6 +13,7 @@ use crate::features::session::SessionView;
 use crate::features::session::state::{BackendStatus, MissingModels, ModelInfo};
 use crate::shared::language;
 use crate::shared::ui;
+use gentle_core::agent_help::{Need, need};
 use gentle_core::transcript::format_tokens;
 use pi_rpc::remote::relay::Agent;
 
@@ -40,6 +41,11 @@ impl SessionView {
         missing: &MissingModels,
         cx: &App,
     ) -> String {
+        let agent = Agent::of_provider(&missing.provider);
+        if agent.and_then(|agent| need(agent.program(), &missing.why)) == Some(Need::NormalUser) {
+            let name = language::provider_name(cx, &missing.provider);
+            return language::text(cx, "session.agent.as_root").replace("{agent}", &name);
+        }
         if !missing.sign_in {
             return language::text(cx, "session.picker.not_listed").replace("{why}", &missing.why);
         }
@@ -298,6 +304,13 @@ impl SessionView {
         }
     }
 
+    /// Whose subscription runs the tab's model, by the name people read; none
+    /// for Gentle Shell's. Not every model's own name says it.
+    pub(in crate::features::session) fn model_runs_on(&self, cx: &App) -> Option<String> {
+        let agent = Agent::of_provider(&self.models.current.as_ref()?.provider)?;
+        Some(language::provider_name(cx, agent.provider()))
+    }
+
     /// The model the tab is on, and the one it goes on with once its work
     /// ends.
     pub(in crate::features::session) fn model_label(&self, cx: &App) -> String {
@@ -322,6 +335,7 @@ impl SessionView {
         let provisional = self.provisional_model();
         let next = self.next_model(cx);
         let label = self.model_label(cx);
+        let runs_on = self.model_runs_on(cx).filter(|_| next.is_none());
         let dot = self
             .models
             .current
@@ -340,7 +354,11 @@ impl SessionView {
             } else if provisional.is_some() {
                 language::text(cx, "session.picker.default_model_waiting")
             } else {
-                language::text(cx, "session.picker.choose_model")
+                let choose = language::text(cx, "session.picker.choose_model");
+                match &runs_on {
+                    Some(name) => format!("{choose} · {name}"),
+                    None => choose,
+                }
             })
             .map(|button| match provisional {
                 Some(_) => button.child(ui::spinner(Size::XSmall, ui::muted())),
@@ -353,6 +371,18 @@ impl SessionView {
                     .truncate()
                     .child(label),
             )
+            // Gives its room up before the model's name does.
+            .when_some(runs_on.filter(|_| !narrow), |button, name| {
+                button.child(
+                    div()
+                        .debug_selector(|| "model-runs-on".into())
+                        .min_w_0()
+                        .flex_shrink(1000.)
+                        .truncate()
+                        .text_color(ui::muted())
+                        .child(format!("· {name}")),
+                )
+            })
             .dropdown_caret(true);
 
         // Sorted and searched only while the list shows: the closed picker

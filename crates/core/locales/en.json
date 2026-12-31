@@ -1077,6 +1077,7 @@
   "session.submit.attach_prompt": "Attach",
   "session.submit.coming_soon": "is coming soon to Gentle Desktop.",
   "session.submit.fork_pending": "Wait for the conversation fork to finish.",
+  "session.agent.as_root": "{agent} doesn't work as root or with sudo. Start the app, or the server the session runs on, as a normal user and try again.",
   "session.agent.no_command": "{command} doesn't work with {agent}",
   "session.agent.not_installed": "{agent} isn't installed on the computer this session runs on. Use and privacy: Configuration → About. Install it, sign in, then send your message again.",
   "session.agent.not_signed_in": "{agent} isn't signed in on the computer this session runs on. Use and privacy: Configuration → About. Sign in, then send your message again.",

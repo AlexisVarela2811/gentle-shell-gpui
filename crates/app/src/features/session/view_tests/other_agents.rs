@@ -220,6 +220,47 @@ fn the_wait_for_plan_limits_ends_with_the_turn(cx: &mut TestAppContext) {
     assert_eq!(shows(&replaced, cx), [true, false], "another process");
 }
 
+/// S6: a model whose name doesn't say whose it is ("Orchestrator (Neon)" is
+/// Antigravity's own) has beside it who runs it, while there is room.
+#[gpui::test]
+fn the_model_says_whose_agent_runs_it(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    for (provider, says) in [
+        ("antigravity", Some("Gemini · subscription")),
+        ("claude-code", Some("Anthropic · subscription")),
+        ("openai-codex", None),
+    ] {
+        view.update(cx, |view, cx| {
+            view.models.current = Some(model(provider, "neon", "Orchestrator (Neon)"));
+            cx.notify();
+        });
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.model_runs_on(cx).as_deref(), says, "{provider}");
+            assert_eq!(view.model_label(cx), "Orchestrator (Neon)");
+        });
+        for (width, scale) in [360., 560., 900.]
+            .into_iter()
+            .flat_map(|width| [0.8, 1., 1.5].map(|scale| (width, scale)))
+        {
+            cx.simulate_resize(gpui_kit::size(px(width), px(700.)));
+            cx.update(|window, _| window.set_rem_size(px(16. * scale)));
+            view.update(cx, |view, cx| {
+                view.pane_width.set(width);
+                cx.notify();
+            });
+            let at = format!("{provider} {width} px at {scale}");
+            let narrow = width < f32::from(px(520. * scale));
+            assert_eq!(
+                drawn(cx, "model-runs-on"),
+                says.is_some() && !narrow,
+                "{at}"
+            );
+            let chip = cx.debug_bounds("model-chip").expect(&at);
+            assert!(chip.right() <= px(width), "{at}: {chip:?}");
+        }
+    }
+}
+
 /// While its server changes what runs it, a session answers nothing: a
 /// request's time doesn't count then. One that is only slow runs out of it.
 #[gpui::test]
@@ -316,6 +357,12 @@ fn another_agent_has_no_auto_compaction_switch(cx: &mut TestAppContext) {
     assert!(!switch(Some(Agent::Antigravity), cx));
 }
 
+/// What `claude` says as root, and what the app says of it.
+const AS_ROOT: &str = "Claude ended: --dangerously-skip-permissions cannot be used with \
+    root/sudo privileges for security reasons";
+const NORMAL_USER: &str = "Anthropic · subscription doesn't work as root or with sudo. Start the \
+    app, or the server the session runs on, as a normal user and try again.";
+
 /// S21: not installed or not signed in, the tab says so with a button for it,
 /// and nothing to run.
 #[gpui::test]
@@ -356,6 +403,11 @@ fn a_missing_agent_has_a_button_for_it(cx: &mut TestAppContext) {
         super::click(cx, "agent-help-do");
         assert_eq!(asked.borrow_mut().pop(), Some(Agent::Claude), "{why}");
     }
+    // Nothing here changes who runs the app: there is only what to do.
+    assert!(fails(AS_ROOT, cx));
+    assert!(!drawn(cx, "agent-help-do"));
+    let says = view.read_with(cx, |view, cx| view.agent_help(AS_ROOT, cx).unwrap().1);
+    assert_eq!(says, NORMAL_USER);
     // The same words in a Gentle Shell tab are only an error.
     view.update(cx, |view, _| view.run_by(None));
     assert!(!fails(missing, cx));
@@ -370,7 +422,11 @@ fn a_sign_in_reaches_the_tabs_of_its_machine(cx: &mut TestAppContext) {
     let (view, cx) = run_by(Some(Agent::Claude), cx);
     cx.update(|_, cx| cx.set_global(crate::features::session::InertTestBackend(starts.clone())));
     let signed_out = "Claude isn't signed in. Sign in, then send your message again.";
-    for (why, again) in [("no space left on the disk", 0), (signed_out, 1)] {
+    for (why, again) in [
+        ("no space left on the disk", 0),
+        (AS_ROOT, 0),
+        (signed_out, 1),
+    ] {
         cx.update(|window, cx| {
             view.update(cx, |view, cx| {
                 view.backend.status = BackendStatus::Failed(why.into());
@@ -737,6 +793,9 @@ fn the_picker_says_why_a_providers_models_are_missing(cx: &mut TestAppContext) {
                     "Not signed in on studio.",
                 ];
                 assert_eq!(says.collect::<Vec<_>>(), expected);
+                let mut as_root = view.models.missing[0].clone();
+                as_root.why = AS_ROOT.into();
+                assert_eq!(view.missing_says(&as_root, cx), NORMAL_USER);
             });
             // It is found as the provider is, by the name people read.
             for (typed, agy, claude) in [("gemini", true, false), ("gpt", false, false)] {
