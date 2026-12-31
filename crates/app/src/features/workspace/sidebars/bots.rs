@@ -362,6 +362,7 @@ impl Workspace {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
                             this.open_bot_menu(&menu, event.position, window, cx)
                         }),
                     )
@@ -2854,6 +2855,22 @@ mod tests {
             0,
             "cancelling sends nothing"
         );
+    }
+
+    /// Issue #1235: a right click on a bot opens its menu, not the sidebar's
+    /// empty-area one in its place.
+    #[gpui_kit::test]
+    fn a_right_click_on_a_bot_opens_its_menu(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = window(cx, std::env::temp_dir(), 1280., 1.);
+        let relay = attach(&mut cx, &studio(), &json!({"botDefinitions": true}));
+        listed(&mut cx, &relay, STUDIO, &[bot(BOT, "Notes", "/srv")]);
+        let at = cx
+            .debug_bounds(sel(format!("bot-{STUDIO}-{BOT}")))
+            .unwrap()
+            .center();
+        cx.simulate_mouse_down(at, gpui_kit::MouseButton::Right, Modifiers::none());
+        cx.run_until_parked();
+        workspace.read_with(&cx, |ws, _| assert!(ws.menu_open("bot-menu")));
     }
 
     fn focus_search(cx: &mut VisualTestContext, workspace: &Entity<Workspace>) {
