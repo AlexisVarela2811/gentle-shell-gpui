@@ -1284,6 +1284,22 @@ struct Client {
     image_asks: Option<mpsc::Sender<ImageAsk>>,
 }
 
+impl Client {
+    fn new(number: u64, connection: Connection, via: Via) -> Self {
+        Self {
+            number,
+            connection: Arc::new(connection),
+            attached: Vec::new(),
+            held: HashSet::new(),
+            asked_idle_timeout: false,
+            asked_close_asleep: false,
+            via,
+            exec_turn: Arc::default(),
+            image_asks: None,
+        }
+    }
+}
+
 /// A client's `get_image`: the image `reference` of `session`, answered
 /// under the client's request `id`.
 struct ImageAsk {
@@ -2102,9 +2118,13 @@ impl Server {
         let mut hello = self::hello(self.terminals.is_some());
         #[cfg(not(unix))]
         let mut hello = self::hello(false);
-        let role = wire::machine_list(self.role.lock().unwrap().list());
-        hello["host"] = role["host"].clone();
-        hello["hostMoved"] = role["hostMoved"].clone();
+        let messages = connection.incoming();
+        // Held until the client is registered: a change to the machine list
+        // is either in its `hello` or told to it, never missed between them.
+        let role = self.role.lock().unwrap();
+        let list = wire::machine_list(role.list());
+        hello["host"] = list["host"].clone();
+        hello["hostMoved"] = list["hostMoved"].clone();
         hello["instance"] = json!(self.instance);
         // `restart` with `ifIdle` (wire::supports_restart_if_idle).
         hello["restartIfIdle"] = json!(true);
@@ -2118,37 +2138,35 @@ impl Server {
             hello["botAssignmentRuns"] = json!(true);
             hello["botActivations"] = json!(true);
             hello["botDelete"] = json!(true);
-            if self.state.lock().unwrap().has_idle_worker() {
+        }
+        let number = self.next();
+        {
+            let mut state = self.state.lock().unwrap();
+            if via.is_owner() && state.has_idle_worker() {
                 hello["idleTimeout"] = json!(true);
                 hello["closeAsleep"] = json!(true);
             }
+            // Under the lock `tell` takes, so `hello` comes first.
+            if connection.send(&hello).is_err() {
+                return;
+            }
+            state.clients.push(Client::new(number, connection, via));
         }
-        if connection.send(&hello).is_err() {
-            return;
-        }
-        self.serve_client(connection, via);
+        drop(role);
+        self.serve_client(number, &messages, via);
     }
 
-    /// Serve `connection`, past `hello`, until it closes: its messages in
-    /// order.
-    fn serve_client(self: Arc<Self>, connection: Connection, via: Via) {
-        let local = via == Via::Local;
-        let messages = connection.incoming();
-        let number = self.next();
-        self.state.lock().unwrap().clients.push(Client {
-            number,
-            connection: Arc::new(connection),
-            attached: Vec::new(),
-            held: HashSet::new(),
-            asked_idle_timeout: false,
-            asked_close_asleep: false,
-            via,
-            exec_turn: Arc::default(),
-            image_asks: None,
-        });
+    /// Serve client `number`, registered and past `hello`, until it closes:
+    /// its `messages` in order.
+    fn serve_client(
+        self: Arc<Self>,
+        number: u64,
+        messages: &async_channel::Receiver<Value>,
+        via: Via,
+    ) {
         while let Ok(message) = messages.recv_blocking() {
             // Only this machine's own programs stop the server.
-            if message["type"] == "stop_server" && local {
+            if message["type"] == "stop_server" && via == Via::Local {
                 self.state.lock().unwrap().stopping = true;
                 // The accept loop is blocked: one more connection wakes it,
                 // and it stops the server.
@@ -2204,9 +2222,16 @@ impl Server {
                         };
                         // A device that just paired is in the list now.
                         server.announce_devices();
-                        let _ = std::thread::Builder::new()
-                            .name("device".into())
-                            .spawn(move || server.serve_client(connection, Via::Paired));
+                        let _ =
+                            std::thread::Builder::new()
+                                .name("device".into())
+                                .spawn(move || {
+                                    let messages = connection.incoming();
+                                    let number = server.next();
+                                    let client = Client::new(number, connection, Via::Paired);
+                                    server.state.lock().unwrap().clients.push(client);
+                                    server.serve_client(number, &messages, Via::Paired);
+                                });
                     }
                 });
         }
@@ -6573,6 +6598,50 @@ mod tests {
         let task = std::thread::spawn(move || server.admit(accepted, via, None));
         let hello = plain::greet(&client, HELLO_DEADLINE).unwrap().unwrap();
         (client, hello, task)
+    }
+
+    /// `hello` says whether this machine is the host, and the clients are
+    /// told when that changes: a change can't come between a client's `hello`
+    /// and its registration, where neither would say it.
+    #[cfg(unix)]
+    #[test]
+    fn a_client_being_greeted_never_misses_a_change_to_the_machine_list() {
+        let server = test_server("greeted-list", None);
+        std::fs::create_dir_all(&server.paths.dir).unwrap();
+        let (peer, accepted) = std::os::unix::net::UnixStream::pair().unwrap();
+        let client = Connection::plain(Stream::Unix(peer), "test".into()).unwrap();
+        let accepted = Connection::plain(Stream::Unix(accepted), "test".into()).unwrap();
+
+        // The client can't be registered while this holds the state; it has
+        // got as far as that once it takes its number.
+        let state = server.state.lock().unwrap();
+        let numbered = server.counter.load(Ordering::Relaxed);
+        client.send(&plain::hello()).unwrap();
+        let task = std::thread::spawn({
+            let server = server.clone();
+            move || server.admit(accepted, Via::Tailnet { owner: false }, None)
+        });
+        while server.counter.load(Ordering::Relaxed) == numbered {
+            assert!(!task.is_finished(), "the client was not admitted");
+            std::thread::yield_now();
+        }
+        assert!(
+            server.role.try_lock().is_err(),
+            "the machine list could change before the client is told of changes"
+        );
+        drop(state);
+
+        let hello = plain::first_message(&client, HELLO_DEADLINE).unwrap();
+        assert!(!plain::is_host(&hello));
+        server
+            .change_role(|role| role.make_host(Vec::new()))
+            .unwrap();
+        let told = plain::first_message(&client, HELLO_DEADLINE).unwrap();
+        assert!(wire::parse_machine_list(&told).unwrap().host, "{told}");
+
+        drop(client);
+        task.join().unwrap();
+        let _ = std::fs::remove_dir_all(&server.paths.dir);
     }
 
     #[cfg(unix)]
