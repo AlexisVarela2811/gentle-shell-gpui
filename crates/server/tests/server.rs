@@ -4822,6 +4822,92 @@ fn engram_reads_ignore_proxy_variables() {
     );
 }
 
+/// The Engram on this machine's port is read unless it is known to be
+/// another user's (its `/health` names another `instance_id` than `engram
+/// instance-id`, kept once it answers): of that one nothing is sent, and nothing but
+/// `/health` is asked, without the token. `ENGRAM_URL` is read whoever's it
+/// is.
+#[test]
+fn another_users_engram_is_not_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    const OWN: &str = "echo 0123456789abcdef0123456789abcdef";
+    const SAME: &str = r#"{"instance_id":"0123456789abcdef0123456789abcdef"}"#;
+    const OTHER: &str = r#"{"instance_id":"fedcba9876543210fedcba9876543210"}"#;
+    let old = "echo 'unknown command: instance-id'; exit 1";
+    // What `engram instance-id` does, what `/health` says, whether
+    // `ENGRAM_URL` is set, whether it is another user's and whether
+    // `/health` is asked.
+    for (n, (own, health, url, theirs, checked)) in [
+        (OWN, OTHER, false, true, true),
+        (OWN, SAME, false, false, true),
+        (OWN, r#"{"status":"ok"}"#, false, false, true),
+        (old, OTHER, false, false, false),
+        (OWN, OTHER, true, false, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let scratch = Scratch::new(&format!("engramid{n}"));
+        let engram = scratch.0.join("engram");
+        let script = format!("#!/bin/sh\necho \"$@\" >> \"$0.runs\"\n{own}\n");
+        std::fs::write(&engram, script).unwrap();
+        std::fs::set_permissions(&engram, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (port, heard) = stand_in_engram_answering(move |target| {
+            let (status, body) = match target {
+                "/health" => (200, health),
+                target => engram_says(target),
+            };
+            http_answer(status, "", body)
+        });
+        let mut start = scratch.command("start");
+        start
+            .env("ENGRAM_BIN", &engram)
+            .env("ENGRAM_PORT", port.to_string())
+            .env("ENGRAM_HTTP_TOKEN", "secret")
+            .env_remove("ENGRAM_URL");
+        if url {
+            start.env("ENGRAM_URL", format!("http://127.0.0.1:{port}"));
+        }
+        let started = start.output().unwrap();
+        assert!(started.status.success(), "{started:?}");
+        let client = scratch.client();
+        for id in ["m1", "m2"] {
+            client
+                .send(&json!({"type": "engram", "id": id,
+                    "read": {"kind": "recent", "limit": 5}}))
+                .unwrap();
+            let expected = if theirs {
+                json!({"type": "error", "id": id,
+                    "message": "the Engram answering on this machine belongs to another user \
+                                of it; setting a different ENGRAM_PORT for one of the two \
+                                solves it"})
+            } else {
+                json!({"type": "engram_result", "id": id, "status": 200,
+                    "body": [{"id": 1, "title": "one"}]})
+            };
+            assert_eq!(engram_answer(&client), expected, "{own}, {health}, {url}");
+        }
+        let asked = ("GET /health".to_string(), None);
+        let read = (
+            "GET /observations/recent?all_projects=true&limit=5".to_string(),
+            Some("Bearer secret".to_string()),
+        );
+        let mut each = Vec::new();
+        each.extend(checked.then_some(asked));
+        each.extend((!theirs).then_some(read));
+        let heard: Vec<_> = heard.try_iter().collect();
+        assert_eq!(heard, [each.clone(), each].concat(), "{own}, {health}");
+        let runs = std::fs::read_to_string(scratch.0.join("engram.runs")).unwrap_or_default();
+        // Kept once known; asked again while it isn't.
+        let times = match (url, checked) {
+            (true, _) => 0,
+            (_, true) => 1,
+            _ => 2,
+        };
+        assert_eq!(runs, "instance-id\n".repeat(times), "{own}");
+    }
+}
+
 /// Whatever a read's values hold, they stay values of its one fixed path:
 /// percent-encoded, they add no parameter and change no path; fields a
 /// read doesn't have are ignored; a read that isn't valid is refused and

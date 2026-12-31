@@ -4,8 +4,9 @@
 //! on loopback at `ENGRAM_PORT` (or Engram's 7437), with `ENGRAM_HTTP_TOKEN`
 //! as a bearer token when set, straight there (never through a proxy the
 //! environment names, which would get the token) and never following a
-//! redirect. Only `GET`s of those five paths: nothing here writes. The
-//! caller reads on a thread of its own: it blocks up to
+//! redirect. Only `GET`s of those five paths, and of `/health` before them
+//! to refuse another user's Engram ([`pi_rpc::engram`]): nothing here writes.
+//! The caller reads on a thread of its own: each `GET` blocks up to
 //! [`wire::ENGRAM_TIMEOUT_MS`].
 
 use std::time::Duration;
@@ -30,9 +31,23 @@ fn base_url() -> String {
     format!("http://127.0.0.1:{port}")
 }
 
-/// Ask this machine's Engram `read`: its status and body (`None` when the
-/// body isn't JSON), or why it couldn't be asked.
+/// Ask this machine's Engram `read`, unless it is another user's: its status
+/// and body, or why it couldn't be asked.
 pub fn read(read: &EngramRead) -> Result<EngramAnswer, String> {
+    if pi_rpc::engram::is_another_users(|| ask("/health", None).map(|answer| answer.body))? {
+        return Err(
+            "the Engram answering on this machine belongs to another user of it; setting a \
+             different ENGRAM_PORT for one of the two solves it"
+                .into(),
+        );
+    }
+    let token = std::env::var("ENGRAM_HTTP_TOKEN").ok();
+    ask(&read.path(), token.filter(|token| !token.is_empty()))
+}
+
+/// `GET` `path` of this machine's Engram: its status and body (`None` when
+/// the body isn't JSON), or why it couldn't be asked.
+fn ask(path: &str, token: Option<String>) -> Result<EngramAnswer, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .proxy(None)
         .tls_config(
@@ -47,10 +62,8 @@ pub fn read(read: &EngramRead) -> Result<EngramAnswer, String> {
         .into();
     let url = base_url();
     let secure = url.starts_with("https://");
-    let mut request = agent.get(format!("{url}{}", read.path()));
-    if let Ok(token) = std::env::var("ENGRAM_HTTP_TOKEN")
-        && !token.is_empty()
-    {
+    let mut request = agent.get(format!("{url}{path}"));
+    if let Some(token) = token {
         request = request.header("Authorization", format!("Bearer {token}"));
     }
     let mut response = request.call().map_err(|error| why(&error, secure))?;

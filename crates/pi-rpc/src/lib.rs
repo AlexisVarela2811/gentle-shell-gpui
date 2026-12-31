@@ -7,6 +7,7 @@
 
 pub mod agents;
 pub mod desktop_rpc;
+pub mod engram;
 pub mod extensions;
 pub mod file_cache;
 pub mod harness;

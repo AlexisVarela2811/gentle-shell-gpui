@@ -3817,6 +3817,7 @@
   "history.tool.stash_tip": "Guardar los cambios en un stash",
   "memory.empty.no_match": "Ninguna memoria coincide.",
   "memory.empty.nothing": "Todavía no hay nada recordado de este proyecto. el Gentleman guarda aquí decisiones, bugs y descubrimientos mientras trabajas.",
+  "memory.error.another_user": "El Engram que responde aquí es de otro usuario de esta computadora. Se soluciona al definir un ENGRAM_PORT distinto para uno de los dos.",
   "memory.error.answered_prefix": "Engram respondió",
   "memory.error.no_answer_prefix": "Engram no respondió",
   "memory.error.not_running": "Engram no está corriendo. Gentle Shell lo inicia con la primera sesión.",
