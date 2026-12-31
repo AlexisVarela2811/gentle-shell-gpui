@@ -148,7 +148,7 @@ impl PaletteView {
                     group: language::text(cx, "palette.group.workspaces"),
                     action: PaletteAction::SwitchWorkspace(w.index),
                     pending: false,
-                    workspace: Some(w.index),
+                    workspace: Some(w.id),
                     current: w.current,
                 }
             })
@@ -516,6 +516,29 @@ mod tests {
                 ("B".into(), PaletteAction::SwitchWorkspace(1)),
             ]
         );
+    }
+
+    /// Issue #1235: a rename whose workspace is gone from a refreshed list
+    /// ends, so the keys act on the rows shown; another's stays open.
+    #[gpui::test]
+    fn a_rename_ends_with_its_workspace(cx: &mut TestAppContext) {
+        let row = |index: usize, id: u64| WorkspaceRow {
+            id,
+            index,
+            name: format!("w{id}"),
+            tabs: 1,
+            current: index == 0,
+            activity: Default::default(),
+        };
+        let rows = vec![row(0, 10), row(1, 11), row(2, 12)];
+        let (view, cx) = open(cx, Category::Workspaces, rows, Vec::new());
+        view.update_in(cx, |this, window, cx| {
+            this.start_rename(12, window, cx);
+            this.set_workspaces(vec![row(0, 10), row(1, 12)], cx);
+            assert!(this.renaming.is_some(), "12 only moved");
+            this.set_workspaces(vec![row(0, 10)], cx);
+            assert!(this.renaming.is_none(), "12 is gone");
+        });
     }
 
     /// Recent folders follow the workspaces in their own group, most recent

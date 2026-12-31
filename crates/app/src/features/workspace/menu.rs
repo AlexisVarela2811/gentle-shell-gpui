@@ -110,6 +110,8 @@ pub(super) struct WorkspaceRename {
     pub index: usize,
     pub source: WorkspaceMenuSource,
     project_group: bool,
+    /// What the field opened with.
+    from: String,
     pub input: Entity<InputState>,
     pub _subscription: Subscription,
 }
@@ -714,7 +716,7 @@ impl Workspace {
         self.finish_workspace_rename(false, window, cx);
         let len = name.len();
         let input = cx.new(|cx| {
-            let input = InputState::new(window, cx).default_value(name);
+            let input = InputState::new(window, cx).default_value(name.clone());
             if project_group {
                 input.placeholder(language::text(
                     cx,
@@ -742,6 +744,7 @@ impl Workspace {
             index,
             source,
             project_group,
+            from: name,
             input,
             _subscription: subscription,
         });
@@ -769,12 +772,15 @@ impl Workspace {
             return;
         };
         let focused = rename.input.focus_handle(cx).is_focused(window);
-        let name = rename.input.read(cx).value().trim().to_string();
+        let typed = rename.input.read(cx).value();
+        let name = typed.trim().to_string();
         cx.notify();
         if focused {
             self.focus_active(window, cx);
         }
-        if !commit {
+        // An untouched field changes nothing: `gsd` or a paired phone may
+        // have renamed the workspace since it opened.
+        if !commit || typed == rename.from {
             return;
         }
         if rename.project_group {

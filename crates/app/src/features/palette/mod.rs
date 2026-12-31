@@ -129,8 +129,10 @@ pub enum PaletteAction {
     SwitchWorkspace(usize),
     /// Show the tab with this id, in whichever workspace it is.
     GoToTab(usize),
+    /// Rename the workspace with this id: its index may change while the
+    /// palette is open.
     RenameWorkspace {
-        index: usize,
+        id: u64,
         name: String,
     },
     DeleteWorkspace(usize),
@@ -304,9 +306,18 @@ struct Row {
     action: PaletteAction,
     /// A command the backend lists but can't run yet: shown, never run.
     pending: bool,
-    /// Workspace rows get rename/delete buttons.
-    workspace: Option<usize>,
+    /// The workspace's id: its row gets rename/delete buttons.
+    workspace: Option<u64>,
     current: bool,
+}
+
+/// The inline rename of a workspace.
+struct Renaming {
+    /// The workspace's id.
+    id: u64,
+    /// The name the field opened with.
+    from: String,
+    input: Entity<InputState>,
 }
 
 enum Line {
@@ -327,7 +338,7 @@ pub struct PaletteView {
     root: PathBuf,
     files: Option<Vec<FileEntry>>,
     branches: Option<Vec<Branch>>,
-    renaming: Option<(usize, Entity<InputState>)>,
+    renaming: Option<Renaming>,
     /// The query as last matched.
     needle: Needle,
     /// Matched rows and their display lines, recomputed by
@@ -484,6 +495,9 @@ impl PaletteView {
     /// finished or asked something): re-list them in place.
     pub fn set_workspaces(&mut self, workspaces: Vec<WorkspaceRow>, cx: &mut Context<Self>) {
         self.workspaces = workspaces;
+        // The field goes with its workspace.
+        self.renaming
+            .take_if(|renaming| !self.workspaces.iter().any(|w| w.id == renaming.id));
         self.refresh_rows(cx);
         cx.notify();
     }

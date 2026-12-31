@@ -76,11 +76,14 @@ impl Workspace {
         let subscription = cx.subscribe_in(
             &view,
             window,
-            |this, _, event: &PaletteEvent, window, cx| match event {
+            |this, view, event: &PaletteEvent, window, cx| match event {
                 PaletteEvent::Close => this.close_overlay(window, cx),
-                PaletteEvent::Run(PaletteAction::RenameWorkspace { index, name }) => {
-                    // Renaming happens in place; the switcher stays open.
-                    this.rename_workspace(*index, name.clone(), cx);
+                PaletteEvent::Run(PaletteAction::RenameWorkspace { id, name }) => {
+                    // Renaming happens in place; the switcher stays open and
+                    // lists the names as they are now.
+                    this.rename_workspace_by_id(*id, name.clone(), cx);
+                    let rows = this.workspace_rows(cx);
+                    view.update(cx, |view, cx| view.set_workspaces(rows, cx));
                 }
                 PaletteEvent::Run(PaletteAction::ForgetFolder(folder)) => {
                     // Removed in place too; the switcher stays open.
@@ -361,8 +364,8 @@ impl Workspace {
             PaletteAction::Screen(screen) => self.open_screen(screen, tab, window, cx),
             PaletteAction::GoToTab(id) => self.go_to_tab(id, window, cx),
             PaletteAction::SwitchWorkspace(index) => self.switch_workspace(index, window, cx),
-            PaletteAction::RenameWorkspace { index, name } => {
-                self.rename_workspace(index, name, cx)
+            PaletteAction::RenameWorkspace { id, name } => {
+                self.rename_workspace_by_id(id, name, cx)
             }
             PaletteAction::DeleteWorkspace(index) => {
                 self.confirm_delete_workspace(index, window, cx)
