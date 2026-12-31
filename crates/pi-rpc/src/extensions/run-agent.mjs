@@ -7,6 +7,8 @@
 // It also tells the session's model, once and unseen, that another agent went on
 // with the conversation meanwhile (`handover`).
 // And it lets the user's Claude do Gentle Shell's own reviews (`reviewer`).
+// And it reads models.json again when the app asks, never while the session
+// works (`reloadModels`).
 // Written by the server at each start: changes made here are lost.
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -21,6 +23,13 @@ const {
  * tells them. */
 const WIDGET = 'gentle-run-agents';
 const STOP_COMMAND = 'gentle-run-agents:stop';
+/** With an id after it: reads models.json again, when the session does nothing. */
+const RELOAD_COMMAND = 'gentle-run-agents:reload-models';
+/** The widget that answers it: the id, and `reloaded`, `failed` or `busy`. */
+const RELOAD_ANSWER = 'gentle-run-agents:models';
+/** What Pi says first when it could read nothing of models.json. Its other
+ * errors are of one provider, and the rest of the file counts. */
+const UNREAD = /^(Failed to (load|parse) models\.json|Invalid models\.json)/;
 /** With the question's id after it, the widget that marks the dialog written
  * right before. Clearing it is how the app learns that nobody waits for the
  * answer any more: Pi writes nothing for a dialog that is aborted. */
@@ -209,6 +218,16 @@ class Engine {
   }
 }
 
+/** What became of reading models.json again: it never throws. */
+async function reloadModels(registry) {
+  try {
+    const { aborted } = await registry.refresh({ allowNetwork: false });
+    return aborted || UNREAD.test(registry.getError()) ? 'failed' : 'reloaded';
+  } catch {
+    return 'failed';
+  }
+}
+
 export default function runAgent(pi) {
   // An agent of an agent has none of this.
   if (!PROGRAM || process.env.GENTLE_PI_AGENTS_CHILD === '1') return;
@@ -222,6 +241,7 @@ export default function runAgent(pi) {
   let modes; // who knows the permission mode
   let telling = Promise.resolve();
   let reviewers = []; // the providers there are while a review runs
+  let reloading; // models.json being read again, until it ends
   const dialogs = new Map();
 
   function show(activity, update) {
@@ -432,8 +452,30 @@ You go on with this same conversation. Before you answer, read what Engram has a
     description: 'Used by the app: stops an agent of run_agent',
     handler: async (id) => engine?.command({ type: 'cancel_subagent', taskId: id.trim() }),
   });
+  pi.registerCommand(RELOAD_COMMAND, {
+    description: 'Used by the app: reads models.json again',
+    handler: async (id, { isIdle, modelRegistry, ui }) => {
+      const answer = (result) => {
+        ui.setWidget(RELOAD_ANSWER, [id.trim(), result]);
+        // An app that doesn't know it would show it.
+        ui.setWidget(RELOAD_ANSWER, undefined);
+      };
+      if (!isIdle()) return answer('busy');
+      // Nothing is awaited since the check: a turn that starts now waits below.
+      reloading ??= reloadModels(modelRegistry).finally(() => { reloading = undefined; });
+      answer(await reloading);
+    },
+  });
+  // Pi changes its providers halfway through, and each request looks for its
+  // own. It is still idle while a prompt goes through `input`: a reload can
+  // start after that one, so the turn waits too. No time limit: it would let a
+  // request go out in between.
+  const reloaded = async () => { await reloading; };
+  pi.on('input', reloaded);
+  pi.on('session_before_compact', reloaded);
   pi.on('session_start', (_event, context) => { session = context; });
   pi.on('before_agent_start', async (_event, context) => {
+    await reloading;
     session = context;
     handover();
     await offer();

@@ -30,7 +30,7 @@ use super::state::desktop::supervision::Applied as SupervisionApplied;
 use super::state::desktop::voice::Applied as VoiceApplied;
 use super::state::desktop::{self, Applied as DesktopApplied, Send as DesktopSend};
 use super::state::{
-    BackendStatus, Link, MissingModels, ModelInfo, Preload, Preloaded, Provisional,
+    BackendStatus, Link, MissingModels, ModelInfo, ModelsReload, Preload, Preloaded, Provisional,
 };
 use super::{SessionEvent, SessionView, attachments, builtins};
 use crate::features::profiles::{
@@ -117,7 +117,8 @@ fn queued_text(data: &Value) -> String {
         .join("\n\n")
 }
 
-/// How often Pi is asked whether it is still in a turn the tab has not seen.
+/// How often Pi is asked whether it is still in a turn the tab has not seen,
+/// or to read its models again after it was.
 pub(super) const UNSEEN_TURN_CHECK: Duration = Duration::from_secs(2);
 
 /// What a prompt does about the turn the agent may be in.
@@ -360,7 +361,6 @@ impl SessionView {
             self.set_model_default(default, cx);
         }
         self.sync_reads(cx);
-        self.sync_models_reload(cx);
     }
 
     /// Send what an output read decided. Its failures show where the output
@@ -791,6 +791,10 @@ impl SessionView {
     pub(super) fn reset_desktop_channel(&mut self) {
         self.desktop.reset();
         self.voice_detach();
+        // Its answer may have gone with what the tab missed.
+        if let ModelsReload::Asked { .. } = self.models.reload {
+            self.models.reload = ModelsReload::Wanted;
+        }
     }
 
     /// Cancel one running background job over `cancel_job`. There is no job

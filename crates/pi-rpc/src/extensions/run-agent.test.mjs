@@ -126,7 +126,7 @@ async function until(is, what) {
 
 let loads = 0;
 /** The extension in a session that is only what it uses of one. */
-async function session(t, { env = {}, ui = {}, mode, cwd, branch = [], registry } = {}) {
+async function session(t, { env = {}, ui = {}, mode, cwd, branch = [], registry, isIdle } = {}) {
   // Nothing of the extension keeps this process open.
   const open = setInterval(() => {}, 1000);
   let tell;
@@ -140,12 +140,12 @@ async function session(t, { env = {}, ui = {}, mode, cwd, branch = [], registry 
   const { default: extension } = await import(`${EXTENSION}?${loads += 1}`);
   const [hooks, tools, commands, widgets, told] = [new Map(), new Map(), new Map(), [], []];
   const adapter = mode && { readMode: async () => mode.now, observe: (told) => { mode.changed = told; }, dispose: () => { mode.disposed = true; } };
-  const context = { cwd: cwd ?? work, modelRegistry: registry, model: { provider: 'openai', id: 'gpt-5' }, sessionManager: { getSessionId: () => 'here', getBranch: () => branch },
+  const context = { cwd: cwd ?? work, modelRegistry: registry, isIdle, model: { provider: 'openai', id: 'gpt-5' }, sessionManager: { getSessionId: () => 'here', getBranch: () => branch },
     ui: { setWidget: (key, lines) => widgets.push({ key, lines }), ...ui } };
   extension({
     on: (event, run) => hooks.set(event, run),
     registerTool: (tool) => tools.set(tool.name, tool),
-    registerCommand: (name, { handler }) => commands.set(name, handler),
+    registerCommand: (name, { handler }) => commands.set(name, (args) => handler(args, context)),
     sendMessage: (message, options) => told.push({ message, options }),
     registerProvider: (provider) => registry.registerProvider(provider),
     unregisterProvider: (name) => registry.unregisterProvider(name),
@@ -316,6 +316,64 @@ test('the tasks go in a widget of their own, and the app stops one by its id', a
   await pi.commands.get('gentle-run-agents:stop')(' agent-1 ');
   const stop = await until(() => pi.seen().find(({ type }) => type === 'cancel_subagent'), 'a stop');
   assert.equal(stop.taskId, 'agent-1');
+});
+
+const RELOAD = 'gentle-run-agents:reload-models';
+/** What the app is told of the reload `id`: shown nowhere, as it is cleared at
+ * once. */
+const told = (id, result) => [{ key: 'gentle-run-agents:models', lines: [id, result] }, { key: 'gentle-run-agents:models', lines: undefined }];
+
+/** Models whose refreshes wait for the test: each ends as it says. */
+function heldModels() {
+  const held = [];
+  return { held, error: undefined, getError() { return this.error; },
+    refresh: (options) => new Promise((resolve, reject) => { held.push({ options, resolve, reject }); }) };
+}
+
+test('the models are not read again while the agent works', alone, async (t) => {
+  const registry = heldModels();
+  const pi = await session(t, { registry, isIdle: () => false });
+  await pi.commands.get(RELOAD)('a1');
+  assert.deepEqual([registry.held, pi.widgets], [[], told('a1', 'busy')]);
+});
+
+for (const [how, end, result] of [
+  ['works', ({ resolve }) => resolve({ aborted: false, errors: new Map() }), 'reloaded'],
+  ['is aborted', ({ resolve }) => resolve({ aborted: true, errors: new Map() }), 'failed'],
+  ['throws', ({ reject }) => reject(new Error('no')), 'failed'],
+]) {
+  test(`turns and compactions wait for a reload that ${how}`, alone, async (t) => {
+    const registry = heldModels();
+    const pi = await session(t, { registry, isIdle: () => true });
+    const hooks = ['input', 'before_agent_start', 'session_before_compact'];
+    // Without one, nothing waits.
+    for (const hook of hooks) assert.equal(await pi.tell(hook), undefined);
+    const asked = pi.commands.get(RELOAD)('a1');
+    const passed = [];
+    const waiting = hooks.map((hook) => Promise.resolve(pi.tell(hook)).then((value) => { passed.push(hook); return value; }));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.deepEqual([passed, pi.widgets], [[], []]);
+    assert.deepEqual(registry.held.map(({ options }) => options), [{ allowNetwork: false }]);
+    end(registry.held[0]);
+    assert.deepEqual(await Promise.all(waiting), [undefined, undefined, undefined]);
+    await asked;
+    assert.deepEqual(pi.widgets, told('a1', result));
+    // It is over: the next one reads them again.
+    const again = pi.commands.get(RELOAD)('a2');
+    assert.equal(registry.held.length, 2);
+    registry.held[1].resolve({ aborted: false });
+    await again;
+  });
+}
+
+test('two that ask at once share one reload', alone, async (t) => {
+  const registry = heldModels();
+  const pi = await session(t, { registry, isIdle: () => true });
+  const both = ['a1', 'b1'].map((id) => pi.commands.get(RELOAD)(id));
+  assert.equal(registry.held.length, 1);
+  registry.held[0].resolve({ aborted: false });
+  await Promise.all(both);
+  assert.deepEqual(pi.widgets, [...told('a1', 'reloaded'), ...told('b1', 'reloaded')]);
 });
 
 for (const [reason, left] of [['quit', 'cancelled'], ['reload', 'cancelled'], ['new', undefined], ['resume', undefined], ['fork', undefined]]) {
@@ -836,6 +894,84 @@ export default (pi) => {
   const looked = readFileSync(join(pi.work, 'looked'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
   assert.deepEqual(looked, [['during', [true, true], 'opus', ['fake/m']], ['after', [false, false], null, ['fake/m']]]);
   assert.deepEqual(await lists('b2'), before);
+});
+
+/** Gentle Shell with a refresh of its models that waits for the file `go`. */
+async function slowModels(t) {
+  const probe = `import { appendFileSync, existsSync } from 'node:fs';
+export default (pi) => pi.on('session_start', (_event, { modelRegistry }) => {
+  const refresh = modelRegistry.refresh.bind(modelRegistry);
+  modelRegistry.refresh = async (options) => {
+    appendFileSync('refreshes', 'x');
+    while (!existsSync('go')) await new Promise((resolve) => setTimeout(resolve, 10));
+    return refresh(options);
+  };
+});`;
+  const pi = await shell(t, { more: ['probe.mjs'], before: ({ dir }) => writeFileSync(join(dir, 'probe.mjs'), probe) });
+  const file = join(pi.home, 'agent', 'models.json');
+  const refreshes = () => (existsSync(join(pi.work, 'refreshes')) ? readFileSync(join(pi.work, 'refreshes'), 'utf8').length : 0);
+  const reload = (id) => pi.send({ type: 'prompt', id, message: `/${RELOAD} ${id}` });
+  const answer = async (id) => (await pi.next(({ widgetLines }) => widgetLines?.[0] === id, `the reload ${id}`)).widgetLines[1];
+  /** models.json with the models `ids` and nothing else changed. */
+  const edit = (ids) => {
+    const config = JSON.parse(readFileSync(file, 'utf8'));
+    config.providers.fake.models = ids.map((id) => ({ id }));
+    writeFileSync(file, JSON.stringify(config));
+  };
+  const models = async (id) => {
+    pi.send({ type: 'get_available_models', id });
+    return (await pi.next((record) => record.id === id, 'the models')).data.models.map(({ id }) => id);
+  };
+  return { ...pi, file, refreshes, reload, answer, edit, models, go: () => writeFileSync(join(pi.work, 'go'), '') };
+}
+
+test('in Gentle Shell a prompt waits for the reload of the models', real, async (t) => {
+  const pi = await slowModels(t);
+  // What it asks once, in its first turn, is over.
+  pi.send({ type: 'prompt', id: 'p', message: 'one' });
+  await pi.settled();
+  const before = pi.requests.length;
+  pi.edit(['m', 'added']);
+  pi.reload('r1');
+  await until(() => pi.refreshes() === 1, 'the refresh');
+  pi.send({ type: 'prompt', id: 'p', message: 'two' });
+  // A turn of this model takes far less.
+  await new Promise((resolve) => setTimeout(resolve, 2_000));
+  assert.equal(pi.requests.length, before, 'it asked the model during the reload');
+  pi.go();
+  assert.equal(await pi.answer('r1'), 'reloaded');
+  await pi.settled();
+  assert.deepEqual(texts(pi.talks.at(-1)).slice(-1), ['user: two']);
+  assert.deepEqual(await pi.models('l1'), ['m', 'added']);
+});
+
+test('in Gentle Shell the models are not read again in a turn, which goes on', real, async (t) => {
+  const pi = await slowModels(t);
+  pi.go();
+  const dialog = JSON.stringify({ method: 'select', title: 'reviewer: Go?', options: ['Yes'] });
+  pi.send({ type: 'prompt', id: 'p', message: `CALL run_agent ${JSON.stringify({ role: 'reviewer', task: dialog })}` });
+  const { id } = await pi.next(({ method }) => method === 'select', 'the question');
+  // With these its next request would have no provider.
+  const models = readFileSync(pi.file);
+  writeFileSync(pi.file, '{"providers":{}}');
+  pi.reload('r1');
+  assert.equal(await pi.answer('r1'), 'busy');
+  assert.equal(pi.refreshes(), 0);
+  const before = pi.requests.length;
+  pi.send({ type: 'extension_ui_response', id, value: 'Yes' });
+  await pi.settled();
+  assert.equal(pi.requests.length, before + 1);
+  assert.equal(pi.seen.findLast(({ type, message }) => type === 'message_end' && message.role === 'assistant').message.content[0].text, 'done');
+  // One half written is told, and the whole one is read.
+  writeFileSync(pi.file, models.subarray(0, 20));
+  pi.reload('r2');
+  assert.equal(await pi.answer('r2'), 'failed');
+  writeFileSync(pi.file, models);
+  pi.reload('r3');
+  assert.equal(await pi.answer('r3'), 'reloaded');
+  pi.send({ type: 'prompt', id: 'p', message: 'two' });
+  await pi.settled();
+  assert.deepEqual(texts(pi.talks.at(-1)).slice(-1), ['user: two']);
 });
 
 /** What a model is sent of `messages`, each as its text. */

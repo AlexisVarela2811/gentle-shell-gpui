@@ -7,7 +7,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 use pi_rpc::desktop_rpc::{DesktopMethod, DesktopRecord, DesktopRpcError, decode_widget};
-use pi_rpc::extensions::{RUN_AGENTS_WIDGET, RunAgents};
+use pi_rpc::extensions::{MODELS_RELOAD_WIDGET, RUN_AGENTS_WIDGET, RunAgents};
 use pi_rpc::{Incoming, UiAnswer, UiMethod, UiRequest};
 use serde_json::Value;
 
@@ -453,6 +453,15 @@ impl SessionView {
             UiMethod::SetWidget { ref key, .. } if key == RUN_AGENTS_WIDGET => {
                 if let Some(told) = RunAgents::told(&request.method) {
                     self.activity.run_agents = told;
+                }
+            }
+            UiMethod::SetWidget {
+                ref key, ref lines, ..
+            } if key == MODELS_RELOAD_WIDGET => {
+                if let Some([id, result]) = lines.as_deref()
+                    && let Ok(id) = id.parse()
+                {
+                    self.models_reload_answered(id, result, cx);
                 }
             }
             UiMethod::SetWidget { key, lines, .. } => {

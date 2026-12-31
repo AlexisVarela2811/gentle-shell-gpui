@@ -109,6 +109,7 @@ pub fn hidden(name: &str) -> bool {
         "gentle:desktop"
             | "gentle-ui:event"
             | "gentle-run-agents:stop"
+            | "gentle-run-agents:reload-models"
             | "gentle:guide"
             | "gentle:panel"
     )
@@ -713,6 +714,7 @@ mod tests {
             "gentle-ui:event",
             "/gentle-ui:event {\"id\":\"ui-1\"}",
             "gentle-run-agents:stop",
+            "gentle-run-agents:reload-models",
         ] {
             assert!(hidden(name), "{name}");
         }

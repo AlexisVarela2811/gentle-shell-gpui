@@ -317,11 +317,6 @@ impl Reads {
             .map(|capabilities| capabilities.supports(method))
     }
 
-    /// Nothing is queued, on the wire or held.
-    pub(in crate::features::session) fn is_idle(&self) -> bool {
-        !self.held && self.in_flight.is_none() && self.queue.is_empty()
-    }
-
     /// Queue `request`; [`Self::pump`] sends it.
     pub(in crate::features::session) fn enqueue(
         &mut self,

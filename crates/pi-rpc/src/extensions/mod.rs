@@ -18,6 +18,13 @@ const RUN_AGENT: &str = include_str!("run-agent.mjs");
 pub const RUN_AGENTS_WIDGET: &str = "gentle-run-agents";
 /// The prompt that stops the one whose id follows it.
 pub const STOP_RUN_AGENT: &str = "/gentle-run-agents:stop";
+/// The prompt that reads the session's `models.json` again, with an id after it.
+/// Only while the session does nothing, and its turns and compactions wait for
+/// the end.
+pub const RELOAD_MODELS: &str = "/gentle-run-agents:reload-models";
+/// The widget that answers it, in two lines: the id, and `reloaded`, `failed` or
+/// `busy`. The extension clears it right after.
+pub const MODELS_RELOAD_WIDGET: &str = "gentle-run-agents:models";
 /// The widget, with its id after it, that marks the dialog written right before
 /// as a question of an agent. Cleared, nobody waits for its answer any more: Pi
 /// writes nothing for it, and only this side knows the dialog's id.
@@ -150,6 +157,8 @@ mod tests {
         for name in [
             RUN_AGENTS_WIDGET,
             STOP_RUN_AGENT.trim_start_matches('/'),
+            RELOAD_MODELS.trim_start_matches('/'),
+            MODELS_RELOAD_WIDGET,
             QUESTION_MARK,
             "GENTLE_SHELL_AGENTS_PROGRAM",
             "GENTLE_SHELL_AGENTS_SESSIONS",

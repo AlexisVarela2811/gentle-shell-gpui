@@ -2,6 +2,7 @@
 //! conversation (now or once the turn ends), resuming a saved session and
 //! the conversation state a fresh start or switch resets.
 
+use std::hash::{BuildHasher as _, RandomState};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -13,8 +14,11 @@ use gpui_kit::*;
 use pi_rpc::PiProcess;
 
 use pi_rpc::desktop_rpc::DesktopMethod;
+use pi_rpc::extensions::RELOAD_MODELS;
 
 use super::command_center::Refused;
+use super::rpc::UNSEEN_TURN_CHECK;
+use super::state::desktop::Step;
 use super::state::desktop::permission::Report;
 use super::state::{BackendStatus, Link, ModelsReload, Preload, Preloaded, Provisional};
 use super::view;
@@ -146,10 +150,9 @@ impl SessionView {
     }
 
     /// The model picker opened: the agent reads its `models.json` again, as
-    /// Pi's own `/model` does, and the list follows. Until then, and with a
-    /// Shell that can't, the picker shows the last list.
+    /// Pi's own `/model` does, and the list follows. Until then, and with an
+    /// agent that can't, the picker shows the last list.
     pub(super) fn want_models_reload(&mut self, cx: &mut Context<Self>) {
-        self.settle_models_reload(cx);
         match &mut self.models.reload {
             ModelsReload::Asked { again, .. } => *again = true,
             reload => *reload = ModelsReload::Wanted,
@@ -157,11 +160,12 @@ impl SessionView {
         self.sync_models_reload(cx);
     }
 
-    /// Ask for the reload the open picker wants, once the channel is free and
-    /// the agent idle. Pi rebuilds its providers from the file: a turn whose
-    /// provider was renamed there, or caught the file half-written, would
-    /// fail at its next request. Never left in the queue, where a turn could
-    /// start before it goes out.
+    /// Ask for the reload the open picker wants, once the agent seems idle.
+    /// Pi rebuilds its providers from the file: a turn whose provider was
+    /// renamed there would fail at its next request, and another client's can
+    /// start unseen. So only the command of the app's extension is asked,
+    /// which looks and reads in the agent itself; never `reload_credentials`,
+    /// which reads in a turn too.
     pub(super) fn sync_models_reload(&mut self, cx: &mut Context<Self>) {
         if self.models.reload != ModelsReload::Wanted || !self.asks_on_its_own() {
             return;
@@ -170,40 +174,59 @@ impl SessionView {
             self.models.reload = ModelsReload::Idle;
             return;
         }
-        if self.busy() || self.usage.compacting {
+        // Until this agent listed its commands they are the last one's, and
+        // one without the command would take it for a message.
+        if self.busy() || self.usage.compacting || self.desktop.step() == Step::Idle {
             return;
         }
-        match self.read_support(DesktopMethod::ReloadCredentials) {
-            ReadSupport::NotReady => {}
-            ReadSupport::Legacy => self.models.reload = ModelsReload::Idle,
-            ReadSupport::Rpc if self.desktop.reads_free() => {
-                self.models.reload = self
-                    .desktop
-                    .reads_enqueue(ReadRequest::ReloadCredentials)
-                    .map_or(ModelsReload::Idle, |ticket| ModelsReload::Asked {
-                        ticket,
-                        again: false,
-                    });
-                self.sync_reads(cx);
-            }
-            ReadSupport::Rpc => {}
+        let command = RELOAD_MODELS.trim_start_matches('/');
+        if !self.commands.iter().any(|(name, _)| name == command) {
+            self.models.reload = ModelsReload::Idle;
+            return;
         }
+        let id = RandomState::new().hash_one(());
+        self.models.reload = ModelsReload::Asked { id, again: false };
+        // Its widget says how it went.
+        self.run_extension_command(
+            format!("{RELOAD_MODELS} {id}"),
+            cx,
+            move |result, this, cx| {
+                if result.is_err() {
+                    this.models_reload_answered(id, "failed", cx);
+                }
+            },
+        );
     }
 
-    /// The picker's reload, once it answered: read the list again. One that
-    /// failed leaves the list as it was, and the tab running.
-    pub(super) fn settle_models_reload(&mut self, cx: &mut Context<Self>) {
-        let ModelsReload::Asked { ticket, again } = self.models.reload else {
+    /// What the agent said of the reload `id`: read the list again. One that
+    /// failed leaves the list as it was, and the tab running. A `busy` agent
+    /// is asked again: at the end of the turn, or shortly if the tab sees none.
+    pub(super) fn models_reload_answered(&mut self, id: u64, result: &str, cx: &mut Context<Self>) {
+        let asked = move |this: &Self| match this.models.reload {
+            ModelsReload::Asked { id: asked, again } if asked == id => Some(again),
+            _ => None,
+        };
+        let Some(again) = asked(self) else {
             return;
         };
-        let Some(outcome) = self.take_read(ticket) else {
+        if result == "busy" {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(UNSEEN_TURN_CHECK).await;
+                let _ = this.update(cx, |this, cx| {
+                    if asked(this).is_some() {
+                        this.models.reload = ModelsReload::Wanted;
+                        this.sync_models_reload(cx);
+                    }
+                });
+            })
+            .detach();
             return;
-        };
+        }
         self.models.reload = match again {
             true => ModelsReload::Wanted,
             false => ModelsReload::Idle,
         };
-        if credentials_settled(&outcome) == Settled::Reloaded {
+        if result == "reloaded" {
             self.refresh_models(cx);
         }
     }
@@ -573,6 +596,7 @@ impl SessionView {
         self.backend.version = None;
         self.backend.startup = crate::features::diagnostics::StartupClock::start();
         self.models.loaded = false;
+        self.models.reload = ModelsReload::Idle;
         // This tab now has a backend of its own to ask: the previous one's
         // Desktop answers and event numbering are gone.
         self.desktop.reset();

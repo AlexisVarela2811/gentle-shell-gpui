@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use gentle_core::command_center::{End, LETTER_MOST, Launches, Letter, Said, one_line, writes};
 use gentle_core::transcript::content_text;
 use pi_rpc::desktop_rpc::PROMPT_COMMAND;
-use pi_rpc::extensions::STOP_RUN_AGENT;
+use pi_rpc::extensions::{RELOAD_MODELS, STOP_RUN_AGENT};
 use serde_json::{Value, json};
 
 use super::details::said;
@@ -123,7 +123,7 @@ impl Letters {
 pub fn written(command: &Value) -> Option<String> {
     let kind = command["type"].as_str()?;
     let text = command["message"].as_str()?;
-    let of_the_app = [PROMPT_COMMAND, STOP_RUN_AGENT]
+    let of_the_app = [PROMPT_COMMAND, STOP_RUN_AGENT, RELOAD_MODELS]
         .iter()
         .any(|c| text.starts_with(c));
     if !["prompt", "steer", "follow_up"].contains(&kind) || of_the_app {
@@ -317,6 +317,7 @@ mod tests {
         assert_eq!(prompt("Fix it"), Some("Fix it".into()));
         assert_eq!(prompt("/gentle:desktop {}"), None);
         assert_eq!(prompt("/gentle-run-agents:stop agent-1"), None);
+        assert_eq!(prompt("/gentle-run-agents:reload-models 7"), None);
     }
 
     #[test]

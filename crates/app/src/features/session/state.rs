@@ -310,12 +310,10 @@ pub(super) enum ModelsReload {
     Idle,
     /// The picker opened; asked once the agent can take it.
     Wanted,
-    /// `again`: the picker opened once more since, maybe after the agent had
-    /// read the file.
-    Asked {
-        ticket: desktop::reads::ReadTicket,
-        again: bool,
-    },
+    /// Asked as `id`, by which the tab knows its answer from another
+    /// client's. `again`: the picker opened once more since, maybe after the
+    /// agent had read the file.
+    Asked { id: u64, again: bool },
 }
 
 /// The session's model, the ones it can switch to, and its thinking level.
@@ -1084,7 +1082,6 @@ pub(in crate::features::session) mod desktop {
             self.covered
         }
 
-        #[cfg(test)]
         pub(in crate::features::session) fn step(&self) -> Step {
             self.step
         }
@@ -1497,14 +1494,6 @@ pub(in crate::features::session) mod desktop {
                 (_, None) => reads::ReadSupport::NotReady,
                 (_, Some(true)) => reads::ReadSupport::Rpc,
             }
-        }
-
-        /// Whether a read queued now goes out at once.
-        pub(in crate::features::session) fn reads_free(&self) -> bool {
-            self.step == Step::Ready
-                && !self.pending_resync
-                && self.session.pending().is_none()
-                && self.reads.is_idle()
         }
 
         /// Queue a read; [`Self::reads_pump`] sends it.
