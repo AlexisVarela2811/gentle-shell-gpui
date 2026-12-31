@@ -869,6 +869,9 @@ impl SessionView {
                 self.sync_chrome(cx);
             }
         }
+        // Every way the agent becomes idle passes here, also one that only
+        // the ticker notices.
+        self.sync_models_reload(cx);
         ticker_needed(
             running,
             self.transcript.shells_running(),

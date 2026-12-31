@@ -3,6 +3,7 @@
 //! the file again (#1988). The agent is played, as in `remote_profiles`.
 
 use std::cell::{Cell, RefCell};
+use std::time::Duration;
 
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 use pi_rpc::desktop_rpc::{DesktopMethod, PROMPT_COMMAND, SCHEMA, WIDGET_KEY};
@@ -14,6 +15,8 @@ use super::super::{ReadRequest, ReadSupport, SessionView};
 use super::remote_profiles::{Played, desktop_requests, on_desktop, remote_tab, studio};
 
 const RELOAD: &str = "reload_credentials";
+/// At least one step of the tab's ticker.
+const TICK: Duration = Duration::from_millis(250);
 
 /// An agent on `zai/glm-5.3` and the models it offers.
 struct Agent {
@@ -93,7 +96,8 @@ impl Agent {
         played.play(view, cx, &|message| self.answer(message), done);
     }
 
-    /// The tab has the agent's list and knows what its Shell serves.
+    /// The tab has the agent's list and knows what its Shell serves, with
+    /// nothing left on its way.
     fn connect(&self, view: &Entity<SessionView>, cx: &mut VisualTestContext) -> Played {
         let mut played = Played::attach(view, cx);
         self.play(&mut played, view, cx, |_, cx| {
@@ -101,6 +105,7 @@ impl Agent {
                 view.models.loaded
                     && view.models.current.is_some()
                     && view.read_support(DesktopMethod::GetStatus) == ReadSupport::Rpc
+                    && view.desktop.reads_free()
             })
         });
         played
@@ -117,11 +122,16 @@ impl Agent {
         self.play(played, view, cx, |_, cx| offered(view, cx) == models);
     }
 
-    /// Answer the request it held, the last one the tab sent it.
-    fn release(&self, played: &Played) {
+    /// Its answer, as of now, to the request it held: the last one the tab
+    /// sent it.
+    fn answer_held(&self, played: &Played) -> Vec<Value> {
         self.holds.set("");
         let held = played.sent.iter().rfind(|sent| sent["type"] == "desktop");
-        for reply in self.answer(held.expect("a request held")) {
+        self.answer(held.expect("a request held"))
+    }
+
+    fn release(&self, played: &Played) {
+        for reply in self.answer_held(played) {
             played.session.deliver(&reply);
         }
     }
@@ -302,4 +312,55 @@ fn the_highlight_stays_on_its_model_when_the_list_changes(cx: &mut TestAppContex
     };
     agent.play(&mut played, &view, cx, |played, _| picked(played).is_some());
     assert_eq!(picked(&played).unwrap()["modelId"], "auto:old");
+}
+
+/// Opened again after the agent read the file but before it answered: an
+/// edit made in between is asked for once that answer is in.
+#[gpui::test]
+fn a_picker_opened_again_before_the_answer_reloads_again(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let agent = Agent::new(true);
+    let mut played = agent.connect(&view, cx);
+    *agent.file.borrow_mut() = vec!["glm-5.3", "auto:new"];
+    agent.holds.set(RELOAD);
+    show_picker(&view, true, cx);
+    agent.play(&mut played, &view, cx, |played, _| reloads(played) == 1);
+    let late = agent.answer_held(&played);
+
+    *agent.file.borrow_mut() = vec!["glm-5.3", "auto:newer"];
+    show_picker(&view, false, cx);
+    show_picker(&view, true, cx);
+    for reply in &late {
+        played.session.deliver(reply);
+    }
+    agent.until_offered(&["glm-5.3", "auto:newer"], &mut played, &view, cx);
+    agent.catch_up(&mut played, &view, cx);
+    assert_eq!(reloads(&played), 2);
+}
+
+/// A command that starts no turn also holds the reload back, and nothing
+/// says it is over: the tab stops waiting for a turn on its own.
+#[gpui::test]
+fn a_command_without_a_turn_only_delays_the_reload(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let agent = Agent::new(true);
+    let mut played = agent.connect(&view, cx);
+    *agent.file.borrow_mut() = vec!["glm-5.3", "auto:new"];
+    // The timers of the requests that connected it are over.
+    cx.executor().advance_clock(Duration::from_secs(120));
+    cx.run_until_parked();
+
+    view.update(cx, |view, cx| view.send_prompt("/quiet".into(), cx));
+    show_picker(&view, true, cx);
+    agent.catch_up(&mut played, &view, cx);
+    assert!(view.read_with(cx, |view, _| view.busy()));
+    assert_eq!(reloads(&played), 0);
+
+    agent.play(&mut played, &view, cx, |_, cx| {
+        cx.executor().advance_clock(TICK);
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| !view.busy())
+    });
+    agent.until_offered(&["glm-5.3", "auto:new"], &mut played, &view, cx);
+    assert_eq!(reloads(&played), 1);
 }

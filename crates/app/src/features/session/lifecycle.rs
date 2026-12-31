@@ -145,8 +145,9 @@ impl SessionView {
     /// Shell that can't, the picker shows the last list.
     pub(super) fn want_models_reload(&mut self, cx: &mut Context<Self>) {
         self.settle_models_reload(cx);
-        if self.models.reload == ModelsReload::Idle {
-            self.models.reload = ModelsReload::Wanted;
+        match &mut self.models.reload {
+            ModelsReload::Asked { again, .. } => *again = true,
+            reload => *reload = ModelsReload::Wanted,
         }
         self.sync_models_reload(cx);
     }
@@ -174,7 +175,10 @@ impl SessionView {
                 self.models.reload = self
                     .desktop
                     .reads_enqueue(ReadRequest::ReloadCredentials)
-                    .map_or(ModelsReload::Idle, ModelsReload::Asked);
+                    .map_or(ModelsReload::Idle, |ticket| ModelsReload::Asked {
+                        ticket,
+                        again: false,
+                    });
                 self.sync_reads(cx);
             }
             ReadSupport::Rpc => {}
@@ -184,13 +188,16 @@ impl SessionView {
     /// The picker's reload, once it answered: read the list again. One that
     /// failed leaves the list as it was, and the tab running.
     pub(super) fn settle_models_reload(&mut self, cx: &mut Context<Self>) {
-        let ModelsReload::Asked(ticket) = self.models.reload else {
+        let ModelsReload::Asked { ticket, again } = self.models.reload else {
             return;
         };
         let Some(outcome) = self.take_read(ticket) else {
             return;
         };
-        self.models.reload = ModelsReload::Idle;
+        self.models.reload = match again {
+            true => ModelsReload::Wanted,
+            false => ModelsReload::Idle,
+        };
         if credentials_settled(&outcome) == Settled::Reloaded {
             self.refresh_models(cx);
         }

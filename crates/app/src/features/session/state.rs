@@ -289,7 +289,12 @@ pub(super) enum ModelsReload {
     Idle,
     /// The picker opened; asked once the agent can take it.
     Wanted,
-    Asked(desktop::reads::ReadTicket),
+    /// `again`: the picker opened once more since, maybe after the agent had
+    /// read the file.
+    Asked {
+        ticket: desktop::reads::ReadTicket,
+        again: bool,
+    },
 }
 
 /// The session's model, the ones it can switch to, and its thinking level.
