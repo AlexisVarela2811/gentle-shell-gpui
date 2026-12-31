@@ -13064,6 +13064,8 @@ fn the_host_follows_its_machines_over_ssh_and_keeps_the_last_known_when_one_goes
     let bin = host.0.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::os::unix::fs::symlink(SERVER, bin.join("gentle-shell-server")).unwrap();
+    // The legacy server answers a keepalive (an empty line) with its own: only
+    // what it can't do is unexpected.
     let ssh = bin.join("ssh");
     std::fs::write(
         &ssh,
@@ -13075,7 +13077,10 @@ fn the_host_follows_its_machines_over_ssh_and_keeps_the_last_known_when_one_goes
                  printf '%s\\n' '{{\"type\":\"hello\",\"version\":1}}'\n\
                  read -r list || exit 1\n\
                  printf '%s\\n' '{{\"type\":\"sessions\",\"sessions\":[]}}'\n\
-                 if read -r unexpected; then echo \"unexpected relay: $unexpected\" >> '{log}'; fi\n\
+                 while read -r line; do\n\
+                   if [ -z \"$line\" ]; then echo; continue; fi\n\
+                   echo \"unexpected relay: $line\" >> '{log}'\n\
+                 done\n\
                  exit 0 ;;\n\
                *me@self*) state='{host}' ;; *) state='{other}' ;; esac\n\
              export GENTLE_SHELL_SERVER_DIR=\"$state\" GENTLE_SHELL_BIN='{agent}'\n\
