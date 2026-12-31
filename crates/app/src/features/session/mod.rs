@@ -287,6 +287,10 @@ pub struct SessionView {
     remote: Option<crate::features::remote::SessionRef>,
     /// The connection to that machine was lost and the tab waits for it.
     reconnecting: bool,
+    /// Its server's stop cut the last turn of this conversation, as the
+    /// snapshot said, and it hasn't run since: said over the composer. How
+    /// things stand, not something the conversation has.
+    interrupted: bool,
     /// The attachment whose snapshot the tab shows; `None` until one came.
     shown_attachment: Option<u64>,
     /// The conversation's messages were read since it last started over.
@@ -417,6 +421,12 @@ pub struct SessionView {
     session_name: Option<String>,
     session_file: Option<PathBuf>,
     fork_pending: bool,
+    /// The saved conversation the tab was opened for, until its Shell goes
+    /// to it (`reads.rs`).
+    awaited: Option<reads::Awaited>,
+    /// The file last asked of the backend, and its number: the tab goes to it
+    /// for as long as `identity` awaits that answer.
+    opening: Option<(u64, PathBuf)>,
     /// Which conversation the tab shows; a restart or resume on the same one
     /// keeps it.
     identity: identity::Identity,
@@ -689,6 +699,7 @@ impl SessionView {
             stream_pace: Default::default(),
             remote: None,
             reconnecting: false,
+            interrupted: false,
             shown_attachment: None,
             conversation_read: false,
             held: Vec::new(),
@@ -747,6 +758,8 @@ impl SessionView {
             session_name: None,
             session_file: None,
             fork_pending: false,
+            awaited: None,
+            opening: None,
             identity: Default::default(),
             title: None,
             restored_title: None,
@@ -894,7 +907,10 @@ impl SessionView {
     /// there"; left running, nothing is sent.
     ///
     /// [`UNDO_CLOSE_SECS`]: pi_rpc::remote::relay::UNDO_CLOSE_SECS
-    pub fn close_agent(&self, cx: &mut App) {
+    pub fn close_agent(&mut self, cx: &mut App) {
+        // Before the close: with another client on the session, it only lets
+        // go of this one, whose cancel its server then refuses.
+        self.close_lent_voice();
         if self.keep_running {
             return;
         }
@@ -1081,7 +1097,24 @@ impl SessionView {
     /// Something was said here, a turn is running or a saved conversation
     /// is about to be resumed: moving this agent to another folder loses it.
     pub fn has_conversation(&self) -> bool {
-        self.transcript.running || !self.hero_shown() || self.backend.pending_session.is_some()
+        self.in_turn()
+            || !self.hero_shown()
+            || self.backend.pending_session.is_some()
+            || self.going_to().is_some()
+    }
+
+    /// Nothing was said here, is on its way or may still turn up: another
+    /// conversation can take this tab's place and nobody loses anything. A
+    /// tab that doesn't know yet what its session holds isn't blank, nor is
+    /// one whose backend stopped.
+    pub(crate) fn is_blank(&self) -> bool {
+        let new = self.session_file.is_none() && self.served.is_none() && !self.is_remote();
+        (self.conversation_read || new)
+            && !self.has_conversation()
+            && self.launching_session().is_none()
+            && self.backend.pending_prompt.is_none()
+            && self.conversation() == self.conversation_shown()
+            && !self.stopped()
     }
 
     /// A dialog (a question, a confirmation) waits for an answer.
@@ -1203,10 +1236,17 @@ impl SessionView {
     /// The conversation this tab shows: a resume still in flight (or waiting
     /// for the backend to start) wins over the live session file.
     pub fn session_file(&self) -> Option<PathBuf> {
-        self.backend
-            .pending_session
-            .clone()
-            .or_else(|| self.session_file.clone())
+        let file = self.file_ahead().or(self.session_file.as_ref());
+        file.cloned()
+    }
+
+    /// The file of the conversation the tab is going to, by its file: waiting
+    /// for the backend to start, or asked of it and not answered yet.
+    fn file_ahead(&self) -> Option<&PathBuf> {
+        let opening = self.opening.as_ref();
+        let opening = opening.filter(|(asked, _)| self.identity.awaits(*asked));
+        let waiting = self.backend.pending_session.as_ref();
+        waiting.or(opening.map(|(_, file)| file))
     }
 
     /// The conversation a start is launching to resume, while that launch is
@@ -1473,6 +1513,21 @@ impl SessionView {
         self.live.escape_down = true;
     }
 
+    /// An Esc typed here is about to close something open over this tab,
+    /// which keeps the keyboard: it settles as [`Self::escape_closed_over`]
+    /// says, and a first press armed before goes with it. False for a key
+    /// repeat, which closes nothing.
+    pub(crate) fn escape_closes_over(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.live.escape_down {
+            return false;
+        }
+        self.escape_closed_over();
+        if self.live.escape_stop.reset() {
+            cx.notify();
+        }
+        true
+    }
+
     /// Whether an Esc counts as held here, and whether one closed something
     /// over this tab ([`Self::escape_closed_over`]).
     #[cfg(test)]
@@ -1572,9 +1627,18 @@ impl SessionView {
     }
 
     /// Any key but Esc, ahead of the key bindings: a pending first Esc
-    /// starts over (its hint goes) and the next Esc is a new press.
+    /// starts over (its hint goes) and the next Esc is a new press. An Esc
+    /// that closes a menu or picker here never reaches [`Self::abort`]: once
+    /// it has run, it counts as held too, until it comes up.
     fn escape_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
         if keystroke.key == "escape" && !keystroke.modifiers.modified() {
+            let closed = self.live.escape_closed;
+            let this = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = this.update(cx, |this, _| {
+                    this.live.escape_down |= this.live.escape_closed != closed;
+                });
+            });
             return;
         }
         self.live.escape_down = false;

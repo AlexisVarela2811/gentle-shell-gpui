@@ -541,7 +541,7 @@ pub(super) mod tests {
     use crate::features::remote::{self, SavedMachine};
     use crate::features::session::InertTestBackend;
 
-    fn pair() -> (Connection, Connection) {
+    pub(in super::super) fn pair() -> (Connection, Connection) {
         let (ours, theirs) = UnixStream::pair().unwrap();
         (
             Connection::plain(Stream::Unix(ours), "server".into()).unwrap(),

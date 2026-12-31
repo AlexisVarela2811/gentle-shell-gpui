@@ -86,7 +86,7 @@ const LINE_LEAST: f32 = 140.;
 const TALK_MAX_WIDTH: f32 = 760.;
 
 /// Around the screen's parts and between them, px at 100 %.
-const GAP: f32 = 16.;
+pub(super) const GAP: f32 = 16.;
 
 /// The tasks of a long list shown around the one under way.
 const TASKS_MOST: usize = 7;
@@ -125,7 +125,7 @@ pub(super) fn text(
         .child(text)
 }
 
-fn heading(id: &'static str, words: impl Into<SharedString>) -> Stateful<Div> {
+pub(super) fn heading(id: &'static str, words: impl Into<SharedString>) -> Stateful<Div> {
     text(id, Role::Heading, words)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(ui::fg())
@@ -206,6 +206,7 @@ impl Render for CommandCenter {
         self.note_keyboard(window, cx);
         self.follow_time(cx);
         self.follow_motion(window, cx);
+        self.follow_welcome(window, cx);
         self.follow_profile(window, cx);
         self.drawn = self.on_screen();
         let available = self.available(window);
@@ -219,7 +220,14 @@ impl Render for CommandCenter {
         let veil = self.drop_over.then(|| drop_veil(cx));
         let first = self.beside.is_none();
         self.keep_reading(beside);
-        let talk = self.render_talk(window, cx);
+        let welcomes = self.draws_welcome(cx);
+        self.bare_drawn = self.bare() && !welcomes;
+        // The map isn't there to go up in the welcome.
+        let up = match self.bare() {
+            true => None,
+            false => self.going_up(available.width - 2. * GAP, cx),
+        };
+        let card = self.render_box(up.map_or(0., |(under, _)| under), window, cx);
         let screen = v_flex()
             .id("command-center")
             .key_context(CONTEXT)
@@ -230,7 +238,9 @@ impl Render for CommandCenter {
             .size_full()
             .min_w_0()
             .min_h_0()
-            .capture_any_mouse_down(cx.listener(|this, event, _, _| this.on_mouse_press(event)))
+            .capture_any_mouse_down(
+                cx.listener(|this, event, _, cx| this.on_mouse_press(event, cx)),
+            )
             .capture_key_down(
                 cx.listener(|this, event, window, cx| this.on_key_press(event, window, cx)),
             )
@@ -263,12 +273,28 @@ impl Render for CommandCenter {
                 cx.stop_propagation();
             }))
             .child(self.measure(first, cx));
+        if welcomes {
+            let talk = self.render_welcome(card, available, cx);
+            return screen
+                .child(self.render_page(v_flex().w_full().p_4().child(talk)))
+                .children(veil);
+        }
+        let talk = self.render_talk(card, window, cx);
         if self.bare() {
             let talk = talk.max_w(rems(TALK_MAX_WIDTH / 16.)).mx_auto();
+            let talk = talk.opacity(self.leaving(cx).unwrap_or(1.));
             return screen
                 .child(v_flex().size_full().justify_center().p_4().child(talk))
                 .children(veil);
         }
+        // From the welcome all of it goes up, with the box as wide as it was.
+        let (talk, screen) = match up {
+            Some((under, wide)) => (
+                talk.max_w(rems(wide / 16.)).mx_auto(),
+                screen.top(rems(under / 16.)),
+            ),
+            None => (talk, screen),
+        };
         let panel = self.render_panel(cx);
         let loads = self.follow_load(window, cx);
         let latest = self.render_latest(cx);
@@ -316,36 +342,32 @@ impl Render for CommandCenter {
             let map = map.relative();
             map.child(self.hold_map(loads, window, cx))
         });
+        let column = v_flex().w_full().gap_4().p_4();
         screen
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        div()
-                            .id("command-center-page")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.page)
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .gap_4()
-                                    .p_4()
-                                    .child(talk)
-                                    .child(panel)
-                                    .children(map),
-                            ),
-                    )
-                    .vertical_scrollbar(&self.page),
-            )
+            .child(self.render_page(column.child(talk).child(panel).children(map)))
             .children(latest.map(|latest| div().flex_none().px_4().child(latest)))
             .children(veil)
     }
 }
 
 impl CommandCenter {
+    /// The only `column`, which scrolls whole.
+    fn render_page(&self, column: Div) -> impl IntoElement + use<> {
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .id("command-center-page")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.page)
+                    .child(column),
+            )
+            .vertical_scrollbar(&self.page)
+    }
+
     /// The panel goes beside the map, or over it in the only column: it is as
     /// far under the field in both, so what is read of it stays in sight with
     /// the same scroll.
@@ -371,10 +393,11 @@ impl CommandCenter {
     /// since the screen shows used the size it had when it was left: nothing
     /// was read in that layout.
     fn measure(&self, first: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let size = self.size.clone();
+        let (size, top) = (self.size.clone(), self.screen_top.clone());
         let view = cx.entity().downgrade();
         canvas(
             move |bounds, window, cx| {
+                top.set(bounds.top());
                 let (measured, was) = (at_100(bounds.size, window), size.get());
                 let changed = |a: f32, b: f32| (a - b).abs() >= 0.5;
                 if changed(measured.width, was.width) || changed(measured.height, was.height) {
@@ -406,6 +429,7 @@ impl CommandCenter {
         let (page, side) = (self.page.clone(), self.panel_scroll.clone());
         let (focus, last) = (focus.clone(), self.in_sight.clone());
         let map_at = self.map_at.clone();
+        let welcomes = self.welcome.is_some();
         let view = cx.entity().downgrade();
         let follow = canvas(
             move |bounds, window, cx| {
@@ -415,7 +439,8 @@ impl CommandCenter {
                 }
                 *last.borrow_mut() = window.focused(cx);
                 // The map is measured in the only column.
-                let scroll = if map_at.get().is_some() { page } else { side };
+                let column = welcomes || map_at.get().is_some();
+                let scroll = if column { page } else { side };
                 let (seen, at) = (scroll.bounds(), scroll.offset());
                 let bounds = bounds.dilate(rems(GAP / 2. / 16.).to_pixels(window.rem_size()));
                 let y = at.y.min(at.y + seen.bottom() - bounds.bottom());
@@ -432,7 +457,7 @@ impl CommandCenter {
     }
 
     /// A `part` of the panel that holds buttons, brought in sight with them.
-    fn part(&self, of: Part, part: Div, cx: &mut Context<Self>) -> Div {
+    pub(super) fn part(&self, of: Part, part: Div, cx: &mut Context<Self>) -> Div {
         let focus = &self.part_focus[of as usize];
         self.follows(part.track_focus(focus), focus, cx)
     }
@@ -478,19 +503,20 @@ impl CommandCenter {
         })
     }
 
-    /// The field and who gets what is written, under the question of the day
-    /// when there is nothing else to look at. The line under them has always
-    /// its room, beside the button that starts a new session: it says what was
-    /// sent, else what the sessions do.
-    fn render_talk(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    /// The field, who gets what is written and what sends it. `under` is how
+    /// far the screen is under its place.
+    fn render_box(&mut self, under: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let welcomes = self.draws_welcome(cx);
         let hint = self.message_hint(cx);
-        if hint != self.hint {
-            self.hint = hint.clone();
-            self.message.update(cx, |input, cx| {
-                input.set_placeholder(hint.clone(), window, cx)
-            });
+        let shown = match welcomes {
+            true => language::text(cx, "command_center.welcome.placeholder"),
+            false => hint.clone(),
+        };
+        if shown != self.hint {
+            self.hint = shown.clone();
+            self.message
+                .update(cx, |input, cx| input.set_placeholder(shown, window, cx));
         }
-        let question = language::text(cx, "command_center.question");
         let send = match self.answering() {
             Some(_) => "command_center.answer",
             None => "command_center.send",
@@ -498,6 +524,79 @@ impl CommandCenter {
         // The panel offers to send the words as a message instead.
         let gone = self.answering().is_some() && matches!(self.standing(cx), Standing::Gone);
         let weak = cx.entity().downgrade();
+        let field = div()
+            .debug_selector(|| "command-center-message".into())
+            .min_w_0()
+            .child(
+                Textarea::new(&self.message)
+                    .appearance(false)
+                    .token(|token, _, _| attach_token(token))
+                    .on_paste(move |item, window, cx| {
+                        weak.update(cx, |this, cx| this.paste(item, window, cx))
+                            .unwrap_or(false)
+                    })
+                    .aria_label(hint),
+            );
+        let ends = h_flex()
+            .flex_none()
+            .gap_2()
+            .child(div().flex_none().child(self.render_attach(cx)))
+            .child(div().flex_none().child(self.render_voice(cx)))
+            .child(
+                main_button("command-center-send", language::text(cx, send))
+                    .disabled(gone)
+                    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
+            );
+        let (field, foot) = if welcomes {
+            let place = div().min_w_0().max_w_full();
+            let foot = h_flex()
+                .flex_wrap()
+                .gap_1()
+                .child(place.child(self.render_place(window, cx)))
+                .children(self.render_model(cx))
+                .child(ends.ml_auto());
+            (self.room_to_write(field, cx), foot)
+        } else {
+            let foot = h_flex()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        // As wide as its name, which yields.
+                        .child(div().min_w_0().child(self.render_target(window, cx))),
+                )
+                .child(ends);
+            (field, foot)
+        };
+        let inside = v_flex()
+            .min_w_0()
+            .gap_2()
+            .children(self.render_attached(cx))
+            .child(field)
+            .child(foot.min_w_0());
+        let card = self
+            .follows(ui::card(), &self.message.read(cx).focus_handle(cx), cx)
+            .debug_selector(|| "command-center-box".into())
+            .min_w_0()
+            .p_2()
+            .when(self.message_focused(window, cx), |card| {
+                card.border_color(ui::petal())
+            })
+            .child(self.note_box(under));
+        match welcomes {
+            true => self.born(card, cx).child(self.inside(inside, cx)),
+            false => card.child(inside),
+        }
+    }
+
+    /// `card`, the field, under the question of the day when there is nothing
+    /// else to look at. The line under them has always its room, beside the
+    /// button that starts a new session: it says what was sent, else what the
+    /// sessions do.
+    fn render_talk(&mut self, card: Div, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let question = language::text(cx, "command_center.question");
         v_flex()
             .debug_selector(|| "command-center-talk".into())
             .flex_none()
@@ -505,55 +604,9 @@ impl CommandCenter {
             .min_w_0()
             .gap_2()
             .when(self.bare(), |talk| {
-                talk.child(heading("command-center-question", question.clone()).text_xl())
+                talk.child(heading("command-center-question", question).text_xl())
             })
-            .child(
-                self.follows(ui::card(), &self.message.read(cx).focus_handle(cx), cx)
-                    .min_w_0()
-                    .p_2()
-                    .gap_2()
-                    .when(self.message_focused(window, cx), |card| {
-                        card.border_color(ui::petal())
-                    })
-                    .children(self.render_attached(cx))
-                    .child(
-                        div()
-                            .debug_selector(|| "command-center-message".into())
-                            .min_w_0()
-                            .child(
-                                Textarea::new(&self.message)
-                                    .appearance(false)
-                                    .token(|token, _, _| attach_token(token))
-                                    .on_paste(move |item, window, cx| {
-                                        weak.update(cx, |this, cx| this.paste(item, window, cx))
-                                            .unwrap_or(false)
-                                    })
-                                    .aria_label(hint),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    // As wide as its name, which yields.
-                                    .child(div().min_w_0().child(self.render_target(window, cx))),
-                            )
-                            .child(div().flex_none().child(self.render_attach(cx)))
-                            .child(div().flex_none().child(self.render_voice(cx)))
-                            .child(
-                                main_button("command-center-send", language::text(cx, send))
-                                    .disabled(gone)
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| this.send(window, cx)),
-                                    ),
-                            ),
-                    ),
-            )
+            .child(card)
             .children(self.render_install(cx))
             .child(
                 h_flex()
@@ -618,7 +671,7 @@ impl CommandCenter {
     }
 
     /// Asks before the voice model is installed, as a session does.
-    fn render_install(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn render_install(&self, cx: &mut Context<Self>) -> Option<Div> {
         let lender = self.lender(cx).ok()?;
         if !lender.read(cx).lent_voice_confirms() {
             return None;
@@ -632,7 +685,7 @@ impl CommandCenter {
     }
 
     /// What was sent and didn't arrive while the user wrote something else.
-    fn render_returned(&self, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+    pub(super) fn render_returned(&self, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
         let rows = self.returned.iter().enumerate().map(|(ix, back)| {
             let whose = match &back.to {
                 Some(to) => self.whose(to),
@@ -756,26 +809,71 @@ impl CommandCenter {
             .on_open_change(|open, window, cx| popover_open(TARGET_MENU, *open, window, cx))
     }
 
-    /// Starts a new session with what is written: it asks where, and its last
-    /// row goes to the workspaces' panel, for a place that isn't there. The
-    /// message creates it.
-    fn render_new(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Where the welcome works: a menu of the places, or the folder to choose
+    /// when there is none.
+    fn render_place(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let shown = match self.new_in() {
+            None => language::text(cx, "command_center.welcome.in_none"),
+            Some(site) => {
+                let says = match self.is_machine(site) {
+                    true => "command_center.welcome.on",
+                    false => "command_center.welcome.in",
+                };
+                language::text(cx, says).replace("{}", &site.name)
+            }
+        };
+        let place = button("command-center-target", shown)
+            .ghost()
+            .text_color(ui::fg())
+            .aria_description(language::text(cx, "command_center.target"))
+            .max_w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .dropdown_caret(true);
+        if self.workspaces.is_empty() {
+            let asks = cx.listener(|this, _, _, cx| {
+                if this.pressed() {
+                    cx.emit(CommandCenterEvent::Folder);
+                }
+            });
+            return place.on_click(asks).into_any_element();
+        }
+        place
+            .dropdown_menu(self.menu_of_places(window, cx))
+            .on_open_change(|open, window, cx| popover_open(TARGET_MENU, *open, window, cx))
+            .into_any_element()
+    }
+
+    /// The places a new session can go to, and a last row that goes to the
+    /// workspaces' panel, for one that isn't there.
+    fn menu_of_places(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static + use<>
+    {
         let height = rems(MENU_MAX_HEIGHT / 16.).to_pixels(window.rem_size());
         let view = cx.entity().downgrade();
         let places = menu_of(view.clone(), height, Self::places, Self::start_new);
+        move |menu, window, cx| {
+            let view = view.clone();
+            let another = language::text(cx, "command_center.new_session_elsewhere");
+            places(menu, window, cx).separator().item(
+                keyed_menu_item(another.clone(), &OpenWorkspaces)
+                    .accessibility_label(another)
+                    .on_click(move |_, window, cx| {
+                        let _ = view.update(cx, |this, cx| this.another_place(window, cx));
+                    }),
+            )
+        }
+    }
+
+    /// Starts a new session with what is written: it asks where. The message
+    /// creates it.
+    fn render_new(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         button(NEW_MENU, language::text(cx, "command_center.new_session"))
             .icon(Icon::new(IconName::Plus))
-            .dropdown_menu(move |menu, window, cx| {
-                let view = view.clone();
-                let another = language::text(cx, "command_center.new_session_elsewhere");
-                places(menu, window, cx).separator().item(
-                    keyed_menu_item(another.clone(), &OpenWorkspaces)
-                        .accessibility_label(another)
-                        .on_click(move |_, window, cx| {
-                            let _ = view.update(cx, |this, cx| this.another_place(window, cx));
-                        }),
-                )
-            })
+            .dropdown_menu(self.menu_of_places(window, cx))
             .on_open_change(|open, window, cx| popover_open(NEW_MENU, *open, window, cx))
     }
 
@@ -892,7 +990,7 @@ impl CommandCenter {
     }
 
     /// What came of the last message or answer.
-    fn render_note(&self, note: &Note, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_note(&self, note: &Note, cx: &mut Context<Self>) -> Div {
         let (id, open_id) = ("command-center-sent", "command-center-sent-open");
         let color = if note.refused {
             ui::warning()
@@ -2342,7 +2440,7 @@ struct Choice {
 }
 
 /// `size` in px at 100 %.
-fn at_100(size: Size<Pixels>, window: &Window) -> Size<f32> {
+pub(super) fn at_100(size: Size<Pixels>, window: &Window) -> Size<f32> {
     size.map(|side| side.as_f32() * 16. / window.rem_size().as_f32())
 }
 

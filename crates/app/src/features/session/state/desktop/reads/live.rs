@@ -179,7 +179,7 @@ impl Tab {
     }
 
     fn after_reads(&mut self, applied: super::Applied) {
-        if applied.switched {
+        if applied.switched.is_some() {
             // `apply_reads`: the session was replaced; re-probe it.
             self.switches += 1;
             self.desktop.reset();

@@ -225,7 +225,12 @@ pub(super) fn shown_markdown<'a>(
 impl SessionView {
     /// A prompt is in flight: Pi is working or has not picked it up yet.
     pub(crate) fn busy(&self) -> bool {
-        self.transcript.running || self.live.pending.is_some()
+        self.in_turn() || self.live.pending.is_some()
+    }
+
+    /// Pi is in a turn, seen or not told of yet.
+    pub(crate) fn in_turn(&self) -> bool {
+        self.transcript.running || self.live.unseen.is_some()
     }
 
     /// Something the Stop button, ⌘. or Esc can stop: a turn or a `!command`.
@@ -237,6 +242,7 @@ impl SessionView {
     pub(super) fn turn_since(&self) -> Option<Instant> {
         self.live
             .turn
+            .or(self.live.unseen)
             .or_else(|| self.live.pending.as_ref().map(|p| p.since))
     }
 
@@ -806,12 +812,18 @@ impl SessionView {
         let now = Instant::now();
         let running = self.transcript.running;
         if running {
-            self.live.turn.get_or_insert(now);
+            // One not seen until now goes on by its clock, and so does a stop
+            // asked for it.
+            let since = self.live.unseen.take().unwrap_or(now);
+            self.live.turn.get_or_insert(since);
         } else {
             self.live.turn = None;
         }
 
         let ready = self.backend.is_ready();
+        if !ready {
+            self.live.unseen = None;
+        }
         let items = &self.transcript.items;
         let dialogs = !self.extension.dialogs.is_empty();
         let live = &mut self.live;
@@ -857,10 +869,13 @@ impl SessionView {
                 self.sync_chrome(cx);
             }
         }
+        // Every way the agent becomes idle passes here, also one that only
+        // the ticker notices.
+        self.sync_models_reload(cx);
         ticker_needed(
             running,
             self.transcript.shells_running(),
-            self.live.pending.is_some(),
+            self.live.unseen.is_some() || self.live.pending.is_some(),
         )
     }
 
@@ -897,7 +912,7 @@ impl SessionView {
         self.live.ticks += 1;
         let stamp = label_stamp(
             (self.live.open_spans > 0).then_some(self.live.ticks),
-            self.live.turn.map(|t| t.elapsed()),
+            self.live.turn.or(self.live.unseen).map(|t| t.elapsed()),
             self.live.pending.as_ref().map(|p| p.since.elapsed()),
         );
         if self.live.stamp != Some(stamp) || had_pending != self.live.pending.is_some() {
@@ -3116,7 +3131,33 @@ impl Render for SessionView {
                 // Bar docks the composer in a strip across the pane, on a
                 // hairline; Prompt adds its status strip along the bottom.
                 let dock = super::input_style::style(cx) == InputStyle::Bar;
-                main.child(
+                // Over the composer, which never yields: in a short pane this
+                // shrinks and scrolls instead.
+                main.children(self.interrupted.then(|| {
+                    let told = language::text(cx, "session.events.interrupted");
+                    h_flex()
+                        .id("turn-interrupted")
+                        .w_full()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .items_start()
+                        .justify_center()
+                        .px(composer_gutter(narrow))
+                        .pb_1p5()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .when_some(super::chat_width::cap(COMPOSER_MAX, cx), |d, max| {
+                                    d.max_w(max)
+                                })
+                                .child(
+                                    notice_card(NoticeLevel::Warning, &told)
+                                        .debug_selector(|| "turn-interrupted".into()),
+                                ),
+                        )
+                }))
+                .child(
                     h_flex()
                         .w_full()
                         // A long dialog can shrink to the pane. Stretch the dock's

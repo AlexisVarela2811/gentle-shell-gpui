@@ -1466,6 +1466,10 @@ pub(super) mod tests {
                     tab_stamps: HashMap::new(),
                     last_stamp: 0,
                     home: None,
+                    welcomed: Default::default(),
+                    default_model_read: None,
+                    checking_setup: false,
+                    rails_motion: Default::default(),
                     command_center: None,
                     overlay: None,
                     floating_terminal: None,
@@ -1521,6 +1525,7 @@ pub(super) mod tests {
                     selected_machine: None,
                     tab_remote_roots: HashMap::new(),
                     remote_closed: Default::default(),
+                    resuming_there: Vec::new(),
                     which_key: None,
                     tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                     closed: Vec::new(),
@@ -3640,6 +3645,72 @@ exec /bin/cat >/dev/null
         });
     }
 
+    /// An agent in a turn it has not told of yet has a message queued that
+    /// goes with it: closing its tab or quitting asks first, as in one seen.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn an_agent_in_a_turn_not_seen_yet_is_asked_about(cx: &mut TestAppContext) {
+        if isolated_with_shell(
+            "features::workspace::view::tests::an_agent_in_a_turn_not_seen_yet_is_asked_about",
+            true,
+        ) {
+            return;
+        }
+        use crate::features::session::InertTestBackend;
+        use std::time::{Duration, Instant};
+        let script = r#"while IFS= read -r line; do
+  id=${line##*'"id":"'}
+  id=${id%%'"'*}
+  case "$line" in
+    *'"message":"go"'*)
+      printf '{"type":"queue_update","steering":["go"],"followUp":[]}\n'
+      data='{"disposition":"queued"}' ;;
+    *) data='{"isStreaming":true}' ;;
+  esac
+  printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$id" "$data"
+done"#;
+        let spec = pi_rpc::LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        cx.executor().allow_parking();
+        let (ws, mut cx) = workspace_window(cx);
+        let session = cx.update(|window, cx| {
+            cx.set_global(InertTestBackend(Default::default()));
+            ws.update(cx, |ws, cx| {
+                let root = std::env::temp_dir();
+                ws.open_tab(PaneKind::Agent, root, None, None, window, cx);
+                ws.active_session().expect("the agent's tab")
+            })
+        });
+        session.update_in(&mut cx, |view, window, cx| {
+            view.start_stand_in(&spec, window, cx);
+            assert!(!view.in_turn());
+            view.send_message("go", window, cx).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !session.read_with(&cx, |view, _| view.in_turn()) {
+            assert!(Instant::now() < deadline, "the message was never queued");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                let agent = ws.active_session();
+                let pane = ws.panes.iter().find(|(_, pane)| pane.session == agent);
+                let pane = *pane.unwrap().0;
+                assert!(!ws.panes[&pane].running, "nothing says it works yet");
+                assert_eq!(ws.busy_titles([pane], cx).len(), 1);
+                assert!(!ws.may_close(window, cx));
+            });
+        });
+        session.update(&mut cx, |view, _| view.shutdown_backend());
+    }
+
     pub(crate) fn settings_capture_window(
         cx: &mut TestAppContext,
     ) -> (
@@ -4385,6 +4456,10 @@ exec /bin/cat >/dev/null
                         tab_stamps: HashMap::new(),
                         last_stamp: 0,
                         home: None,
+                        welcomed: Default::default(),
+                        default_model_read: None,
+                        checking_setup: false,
+                        rails_motion: Default::default(),
                         command_center: None,
                         overlay: None,
                         floating_terminal: None,
@@ -4441,6 +4516,7 @@ exec /bin/cat >/dev/null
                         selected_machine: None,
                         tab_remote_roots: HashMap::new(),
                         remote_closed: Default::default(),
+                        resuming_there: Vec::new(),
                         which_key: None,
                         tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                         recent_folders: Vec::new(),

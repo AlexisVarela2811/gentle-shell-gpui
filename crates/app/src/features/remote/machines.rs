@@ -157,6 +157,8 @@ pub struct Machine {
     shell_folders: ShellFolders,
     /// The system its server runs on, as its `hello` said.
     os: Option<String>,
+    /// The version of its server, as its `hello` said.
+    server: Option<String>,
     /// The run of its server, as its last `hello` said; none from one that
     /// doesn't say.
     instance: Option<String>,
@@ -716,6 +718,14 @@ impl Machine {
         self.state == State::Connected && self.listed
     }
 
+    /// Nothing more is awaited to know all it runs: it listed it, couldn't
+    /// list its terminals, or can't be reached.
+    pub(crate) fn resolved(&self) -> bool {
+        matches!(self.state, State::Unreachable(_) | State::Refused(_))
+            || self.inventory_known()
+            || (self.sessions_known() && self.terminals_error.is_some())
+    }
+
     /// All it runs is known: its sessions and, when it offers terminals,
     /// its shells, listed apart. Until then none listed doesn't mean none.
     pub(crate) fn inventory_known(&self) -> bool {
@@ -808,6 +818,11 @@ impl Machine {
         self.os.as_deref()
     }
 
+    /// The version of its server, as its last `hello` said.
+    pub fn server(&self) -> Option<&str> {
+        self.server.as_deref()
+    }
+
     /// Whether its folders compare without case: its own file system, as
     /// its `hello` said which system its server runs on.
     pub fn ignore_case(&self) -> bool {
@@ -830,6 +845,7 @@ impl Machine {
             info.since,
             info.error.as_deref(),
             info.restored,
+            info.interrupted,
             info.hibernated,
             self.last_seen,
             crate::features::usage::now_ms().max(0) as u64,
@@ -904,6 +920,7 @@ impl Machine {
             terminal_refresh: 0,
             shell_folders: ShellFolders::default(),
             os: None,
+            server: None,
             instance: None,
             same_run: None,
             first_host_recovery: false,
@@ -2276,6 +2293,7 @@ fn attached(
     machine.answers_listed = plain::answers_listed(hello);
     machine.first_host_recovery = plain::supports_first_host_recovery(hello);
     machine.os = plain::server_os(hello).map(str::to_string);
+    machine.server = hello["server"].as_str().map(str::to_string);
     machine.instance = hello["instance"].as_str().map(str::to_string);
     machine.exec = plain::runs_exec(hello);
     machine.engram = plain::runs_engram(hello);
@@ -3445,7 +3463,7 @@ pub fn this_machine(cx: &App) -> Option<State> {
 
 /// Put this machine first in the list as `state`, never reached: what local
 /// tabs do with its server in that state, without starting one.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) fn set_this_machine(state: State, cx: &mut App) {
     let list = &mut cx.global_mut::<Remote>().machines.list;
     list.retain(|machine| !machine.saved.is_this_machine());
@@ -3482,6 +3500,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         terminal_refresh: 0,
         shell_folders: ShellFolders::default(),
         os: None,
+        server: None,
         instance: None,
         same_run: None,
         first_host_recovery: false,
@@ -3551,7 +3570,7 @@ pub fn engram_machines(cx: &App) -> Vec<EngramMachine> {
         .machines
         .list
         .iter()
-        .filter(|machine| machine.engram && !machine.saved.is_this_machine())
+        .filter(|machine| machine.engram && !machine.is_this_computer())
         .map(|machine| {
             let sessions = machine.sessions.iter().filter_map(|s| s.cwd.as_deref());
             let terminals = machine.terminals.iter().flatten().map(|t| t.cwd.as_str());
@@ -3732,6 +3751,14 @@ pub(crate) fn serve_machine(
 pub(crate) fn set_machine_state(fingerprint: &str, state: State, cx: &mut App) {
     if let Some(machine) = machine(fingerprint, cx) {
         machine.state = state;
+    }
+}
+
+/// The machine whose key is `fingerprint` couldn't list its terminals.
+#[cfg(all(test, unix))]
+pub(crate) fn fail_terminal_list(fingerprint: &str, cx: &mut App) {
+    if let Some(machine) = machine(fingerprint, cx) {
+        machine.terminals_error = Some("no answer".into());
     }
 }
 

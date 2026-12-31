@@ -67,12 +67,24 @@ pub(super) fn shell_command(text: &str) -> Option<(&str, bool)> {
 }
 
 impl SessionView {
+    /// Why nothing can be sent for now, while the tab goes to another
+    /// conversation: a message would stay in the one it leaves.
+    fn moving(&self, cx: &App) -> Option<String> {
+        let why = if self.fork_pending {
+            "session.submit.fork_pending"
+        } else if self.going_to().is_some() {
+            "session.submit.resume_pending"
+        } else {
+            return None;
+        };
+        Some(language::text(cx, why))
+    }
+
     /// Enter, and the strip's send button: what the composer would send. The
     /// user's own attachments are judged first, then the disk (off the UI
     /// thread), then the backend.
     pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.fork_pending {
-            let waiting = language::text(cx, "session.submit.fork_pending");
+        if let Some(waiting) = self.moving(cx) {
             self.note(waiting, cx);
             return;
         }
@@ -428,8 +440,7 @@ impl SessionView {
     /// Run a slash command the way typing it would: built-ins and natively
     /// shown commands run here, the rest goes to Pi.
     pub fn run_prompt(&mut self, text: String, cx: &mut Context<Self>) {
-        if self.fork_pending {
-            let waiting = language::text(cx, "session.submit.fork_pending");
+        if let Some(waiting) = self.moving(cx) {
             self.note(waiting, cx);
             return;
         }

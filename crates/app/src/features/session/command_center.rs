@@ -898,7 +898,7 @@ impl SessionView {
             return Err(NotTaken::Empty);
         }
         let switching = self.conversation() != self.conversation_shown();
-        if switching || self.fork_pending || self.edit_waiting() {
+        if switching || self.fork_pending || self.going_to().is_some() || self.edit_waiting() {
             return Err(NotTaken::Busy);
         }
         if self.backend.pending_prompt.is_some() {

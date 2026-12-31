@@ -215,7 +215,8 @@ impl RemoteSession {
                     Incoming::Event(json!({"type": SNAPSHOT, "attachment": attachment,
                         "messages": message["messages"], "state": message["state"],
                         "historyPage": message["historyPage"], "historyError": message["historyError"],
-                        "omittedMessages": message["omittedMessages"]})),
+                        "omittedMessages": message["omittedMessages"],
+                        "interrupted": message["interrupted"] == true})),
                 );
                 for question in message["questions"].as_array().into_iter().flatten() {
                     if !link.following {

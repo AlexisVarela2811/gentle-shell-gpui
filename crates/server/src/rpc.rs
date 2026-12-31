@@ -17,7 +17,8 @@
 //! - Its input ending detaches once the commands sent have their
 //!   responses; SIGINT or SIGTERM detach at once. Either way it exits with
 //!   0 and the agent runs on. A session that ends (closed, its agent
-//!   stopped, the server stopped) ends it with a message on stderr.
+//!   stopped, the server stopped) ends it with a message on stderr, and
+//!   attaching to one whose last turn a server's stop cut says so there.
 
 use std::collections::HashMap;
 use std::io::{BufRead as _, Write as _};
@@ -55,7 +56,16 @@ pub fn rpc(paths: &Paths, session: &str) -> Result<()> {
             .recv_blocking()
             .map_err(|_| anyhow!("the server closed the connection"))?;
         match message["type"].as_str() {
-            Some("snapshot") if message["session"] == session => break open_questions(&message),
+            Some("snapshot") if message["session"] == session => {
+                // Pi has no record for it, so not on stdout.
+                if message["interrupted"] == true {
+                    eprintln!(
+                        "gentle-shell-server: this session's last turn was interrupted: its \
+                         server stopped. Nothing of it runs again until you ask."
+                    );
+                }
+                break open_questions(&message);
+            }
             Some("error") if message["session"] == session => bail!(
                 "session {session}: {}",
                 message["message"].as_str().unwrap_or("refused")

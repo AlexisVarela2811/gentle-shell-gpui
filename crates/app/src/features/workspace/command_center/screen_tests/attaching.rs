@@ -158,7 +158,7 @@ fn what_is_attached_goes_with_the_message(cx: &mut TestAppContext) {
         let says = format!("look at [Image #1] {LONG}\n\nAttached files:\n- {file}");
         assert_eq!(sent[0]["message"], says);
         assert_eq!(images(&sent[0]), ["#1"]);
-        assert_eq!(sent[0]["streamingBehavior"] == "steer", steers);
+        assert_eq!(sent[0]["streamingBehavior"], "steer");
         home.nothing_attached();
     }
 }

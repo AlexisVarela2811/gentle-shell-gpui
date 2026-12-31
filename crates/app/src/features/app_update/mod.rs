@@ -6,7 +6,8 @@
 //! the release's `SHA256SUMS`, extracted and swapped in place of the running
 //! app, and "Restart now" relaunches it once this process has quit.
 //!
-//! The cache and the "Skip this version" choice live in
+//! The cache, the "Skip this version" choice and the version that already
+//! downloaded its missing pseudoconsole live in
 //! `<data dir>/gentle-shell-gpui/app-update.json`.
 
 use std::io;
@@ -359,7 +360,10 @@ pub fn init(cx: &mut App) {
         _job: Task::ready(()),
     });
     cx.background_executor()
-        .spawn(async { remove_leftovers() })
+        .spawn(async {
+            remove_leftovers();
+            repair::repair_conpty();
+        })
         .detach();
     if !is_dev(CURRENT) {
         check(false, cx);

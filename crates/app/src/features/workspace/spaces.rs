@@ -42,8 +42,8 @@ impl Workspace {
     /// else the one shown last; `prompt` opens in a new agent tab there.
     /// With neither, the Command center shows and no tab is opened, so no
     /// agent starts. With neither a saved workspace nor a folder none is
-    /// created: the explorer opens to choose one (a prompt opens in the
-    /// launch folder, which becomes the first workspace).
+    /// created: the Command center asks for one once it is needed (a prompt
+    /// opens in the launch folder, which becomes the first workspace).
     pub(super) fn show_launch(
         &mut self,
         folder: Option<PathBuf>,
@@ -60,12 +60,9 @@ impl Workspace {
                 None => self.push_space(None, folder),
             },
             None if self.spaces.is_empty() => {
-                match prompt {
-                    Some(prompt) => {
-                        let root = self.root();
-                        self.open_tab(PaneKind::Agent, root, Some(prompt), None, window, cx);
-                    }
-                    None => self.open_explorer(window, cx),
+                if let Some(prompt) = prompt {
+                    let root = self.root();
+                    self.open_tab(PaneKind::Agent, root, Some(prompt), None, window, cx);
                 }
                 return;
             }
@@ -485,6 +482,13 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Rename the workspace with this id, if it is still open.
+    pub(super) fn rename_workspace_by_id(&mut self, id: u64, name: String, cx: &mut Context<Self>) {
+        if let Some(index) = self.spaces.iter().position(|space| space.id == id) {
+            self.rename_workspace(index, name, cx);
+        }
+    }
+
     pub(super) fn replace_workspace_name(&mut self, index: usize, name: &str) -> Option<String> {
         let others = self
             .spaces
@@ -556,6 +560,11 @@ impl Workspace {
         }
         self.close_popups(window, cx);
         self.finish_workspace_rename(false, window, cx);
+        let mut others = self.spaces.iter().enumerate();
+        if others.all(|(i, space)| i == index || space.tabs.is_empty()) && self.home.is_none() {
+            // Nothing is left to switch to.
+            self.show_command_center(window, cx);
+        }
         if index == self.current {
             let next = self.previous_workspace(index).unwrap_or(0);
             if self.home.is_some() {
@@ -569,6 +578,7 @@ impl Workspace {
         let space = self.spaces.remove(index);
         self.remember_folder(space.root.clone());
         self.forget_closed_in(index);
+        self.tab_list.forget_group(space.id);
         for tab in space.tabs {
             for pane in tab.leaves() {
                 // An agent a server runs is left running there, detached,
@@ -754,15 +764,15 @@ mod tests {
         matches!(ws.overlay, Some((Overlay::Explorer(_), _)))
     }
 
-    /// No saved workspace and no folder: none is created, the explorer
-    /// opens on the launch folder, and the empty list is what gets saved,
-    /// so the next launch opens the explorer again.
+    /// No saved workspace and no folder: none is created, no folder is asked
+    /// for over the Command center, and the empty list is what gets saved.
     #[gpui::test]
-    fn a_launch_without_workspaces_opens_the_explorer(cx: &mut TestAppContext) {
+    fn a_launch_without_workspaces_asks_for_no_folder(cx: &mut TestAppContext) {
         with_workspace(cx, Vec::new(), 0, |ws, window, cx| {
             ws.show_launch(None, None, window, cx);
             assert!(ws.spaces.is_empty(), "no workspace is created");
-            assert!(explorer_open(ws), "the explorer opens");
+            assert!(ws.home.is_some());
+            assert!(ws.overlay.is_none(), "nothing opens over it");
             assert_eq!(ws.active_cwd(cx), crate::cli::default_cwd());
             assert_eq!(ws.root(), crate::cli::default_cwd());
             assert!(ws.tab().is_none());
@@ -771,14 +781,12 @@ mod tests {
         });
     }
 
-    /// Closing the explorer leaves the empty state; a new tab there has no
-    /// folder, so the explorer opens again and nothing is created.
+    /// A new tab in the empty state has no folder, so the explorer opens and
+    /// nothing is created.
     #[gpui::test]
     fn without_a_workspace_a_new_tab_asks_for_a_folder(cx: &mut TestAppContext) {
         with_workspace(cx, Vec::new(), 0, |ws, window, cx| {
             ws.show_launch(None, None, window, cx);
-            ws.close_overlay(window, cx);
-            assert!(ws.overlay.is_none());
             assert!(ws.spaces.is_empty());
             ws.on_new_tab(&NewTab, window, cx);
             assert!(explorer_open(ws), "⌘T opens the explorer");
@@ -800,6 +808,7 @@ mod tests {
         let out = captured.clone();
         with_workspace(cx, Vec::new(), 0, move |ws, window, cx| {
             ws.show_launch(None, None, window, cx);
+            ws.open_explorer(window, cx);
             let handle = window.window_handle().downcast().unwrap();
             *out.borrow_mut() = Some((cx.entity(), handle));
         });

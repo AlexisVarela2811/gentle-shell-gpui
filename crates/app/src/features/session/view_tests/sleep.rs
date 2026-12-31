@@ -26,6 +26,8 @@ pub(super) const SESSION: &str = "s1";
 /// with.
 const TAG: u64 = 3;
 const KEY: &str = "ssh://me@studio";
+/// What [`Played::settle`] sends behind the tab's messages.
+const MARK: &str = "played_mark";
 const MACHINE: &str = "studio";
 
 /// How long a played exchange may take before the test fails.
@@ -60,6 +62,9 @@ pub(super) struct Played {
     pub(super) host: async_channel::Receiver<Value>,
     pub(super) sent: Vec<Value>,
     pub(super) _host: Connection,
+    /// The app's end of the session's connection. A machine keeps its own
+    /// while a session on it restarts, so what that one sent still goes out.
+    pub(super) app: Arc<Connection>,
     /// The machine's own connection's other end, kept open.
     _machine: Connection,
 }
@@ -94,7 +99,8 @@ pub(super) fn tab(
     });
     let (app_side, host_side) = pair();
     let (session, items) = RemoteSession::new(SESSION);
-    session.attach(Arc::new(app_side));
+    let app = Arc::new(app_side);
+    session.attach(app.clone());
     let mut built = None;
     let (_root, cx) = cx.add_window_view(|window, cx| {
         let at = remote::SessionRef {
@@ -119,6 +125,7 @@ pub(super) fn tab(
         host: host_side.incoming(),
         sent: Vec::new(),
         _host: host_side,
+        app,
         _machine: machine_host,
     };
     // The attachment the tab starts with: the host's snapshot of its
@@ -146,10 +153,18 @@ impl Played {
         answering: bool,
     ) {
         let deadline = Instant::now() + DEADLINE;
+        // What the tab sends leaves on a writer thread and crosses a loopback
+        // pair, in order: once a mark sent behind it is here, so is all of it.
+        let (mut marks, mut marked) = (0, false);
         loop {
             cx.run_until_parked();
             let mut moved = false;
+            let mut here = false;
             while let Ok(message) = self.host.try_recv() {
+                if message["type"] == MARK {
+                    here = message["n"] == marks;
+                    continue;
+                }
                 moved = true;
                 if answering {
                     for reply in desktop_answer(&message) {
@@ -163,25 +178,21 @@ impl Played {
                 moved = true;
                 view.update_in(cx, |view, window, cx| view.handle_batch(items, window, cx));
             }
-            if !moved && self.quiet(cx) {
-                return;
-            }
             assert!(Instant::now() < deadline, "the played exchange never ended");
-        }
-    }
-
-    /// Whether the connection is quiet for a moment: what the tab sends
-    /// leaves on a writer thread and crosses a loopback pair, so an empty
-    /// channel right now is not the end of what it sent.
-    fn quiet(&self, cx: &mut VisualTestContext) -> bool {
-        for _ in 0..3 {
-            std::thread::sleep(Duration::from_millis(5));
-            cx.run_until_parked();
-            if !self.host.is_empty() {
-                return false;
+            if moved {
+                // The tab may have sent more because of it.
+                marked = false;
+            } else if marked && here {
+                return;
+            } else if marked {
+                std::thread::sleep(Duration::from_millis(1));
+            } else {
+                marks += 1;
+                marked = true;
+                let mark = json!({"type": MARK, "n": marks});
+                self.app.send(&mark).expect("the played connection is open");
             }
         }
-        true
     }
 
     /// The requests the tab sent to wake its session.
@@ -914,6 +925,91 @@ fn a_message_waits_for_a_followed_sessions_snapshot(cx: &mut TestAppContext) {
         view.update_in(cx, |view, window, cx| {
             view.backend.status = BackendStatus::Exited(None);
             view.restart_stopped(window, cx);
+        });
+    }
+}
+
+/// A tab its machine's reconnection left out because the session slept, and
+/// shown once another client's prompt woke it: with the answer half written,
+/// and with it in the snapshot but its end not told yet. It shows the prompt
+/// and the answer, once (#1504).
+#[gpui_kit::test]
+fn a_tab_shown_after_another_client_woke_its_session_shows_the_answer_once(
+    cx: &mut TestAppContext,
+) {
+    use gentle_core::transcript::{Block, Item};
+
+    let (view, host, cx) = unstarted(cx);
+    let hello = json!({"role": "user", "content": "hello"});
+    let asked = json!({"role": "user", "content": "connected?"});
+    let answer = json!({"role": "assistant", "timestamp": 7, "stopReason": "stop",
+        "content": [{"type": "thinking", "thinking": ""}, {"type": "text", "text": "Yes"}]});
+    let snapshot = |messages: Value, streaming: bool| {
+        let state = json!({"isStreaming": streaming});
+        wire::snapshot(SESSION, messages, state, Vec::new())
+    };
+    view.update_in(cx, |view, window, cx| view.ensure_started(window, cx));
+    hears(&host.incoming(), &mut Vec::new(), "attach", cx);
+    attachment(&view, cx).deliver(&snapshot(json!([hello]), false));
+    cx.run_until_parked();
+
+    let update = json!({"type": "message_update", "assistantMessageEvent":
+        {"type": "text_delta", "contentIndex": 1, "delta": "s"}});
+    let midway = (json!([hello, asked]), Some(update));
+    let at_its_end = (json!([hello, asked, answer]), None);
+    for (messages, update) in [midway, at_its_end] {
+        let (again, host) = pair();
+        let machine = json!({"version": 1});
+        cx.update(|_, cx| remote::reconnect(KEY, Some(again), &machine, cx));
+        let (incoming, mut heard) = (host.incoming(), Vec::new());
+        hears(&incoming, &mut heard, "list", cx);
+        host.send(&wire::sessions(&[listed(true)])).unwrap();
+        let deadline = Instant::now() + DEADLINE;
+        while !view.update(cx, |view, cx| {
+            view.sync_sleep(false, cx);
+            view.reconnecting() && view.asleep
+        }) {
+            assert!(Instant::now() < deadline, "never listed asleep");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The other client's prompt wakes it; this tab is still hidden.
+        host.send(&wire::sessions(&[listed(false)])).unwrap();
+        while view.update(cx, |view, cx| {
+            view.sync_sleep(false, cx);
+            view.asleep
+        }) {
+            assert!(Instant::now() < deadline, "never listed awake");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(heard.iter().all(|message| message["type"] != "attach"));
+        view.update(cx, |view, cx| view.sync_sleep(true, cx));
+        hears(&incoming, &mut heard, "attach", cx);
+
+        let session = attachment(&view, cx);
+        session.deliver(&snapshot(messages, true));
+        let end = json!({"type": "message_end", "message": answer});
+        let settled = json!({"type": "agent_settled", "aborted": false});
+        for record in update.into_iter().chain([end, settled]) {
+            session.deliver(&wire::event(SESSION, record));
+        }
+        while view.read_with(cx, |view, _| view.reconnecting() || view.transcript.running) {
+            assert!(Instant::now() < deadline, "the turn never ended");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        view.read_with(cx, |view, _| {
+            let items = &view.transcript.items;
+            assert!(
+                matches!(&items[..], [
+                    Item::User { text: first, .. },
+                    Item::User { text: prompt, .. },
+                    Item::Assistant { blocks, streaming: false, error: None },
+                ] if first == "hello" && prompt == "connected?"
+                    && blocks[1..] == [Block::Text("Yes".into())]),
+                "{items:?}"
+            );
         });
     }
 }

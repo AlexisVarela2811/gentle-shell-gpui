@@ -31,6 +31,9 @@ pub struct Saved {
     /// When it went to sleep (Unix ms), while it sleeps. A list from before
     /// this field doesn't say.
     pub asleep_since: Option<u64>,
+    /// It was at work, or had work a stop cut and no run since: brought back,
+    /// it says so. Nothing runs again by itself.
+    pub interrupted: bool,
 }
 
 impl Saved {
@@ -50,6 +53,9 @@ impl Saved {
         }
         if let Some(since) = self.asleep_since {
             value["asleepSince"] = json!(since);
+        }
+        if self.interrupted {
+            value["interrupted"] = json!(true);
         }
         value
     }
@@ -78,6 +84,7 @@ impl Saved {
             bot_id,
             hibernated: value["hibernated"] == true,
             asleep_since: value["asleepSince"].as_u64(),
+            interrupted: value["interrupted"] == true,
         })
     }
 }
@@ -193,6 +200,7 @@ mod tests {
                 bot_id: None,
                 hibernated: true,
                 asleep_since: Some(1_700_000_000_000),
+                interrupted: true,
             },
             Saved {
                 id: "b2".into(),
@@ -203,6 +211,7 @@ mod tests {
                 bot_id: Some("0123456789abcdef".into()),
                 hibernated: false,
                 asleep_since: None,
+                interrupted: false,
             },
         ];
         write(&path, &list).unwrap();

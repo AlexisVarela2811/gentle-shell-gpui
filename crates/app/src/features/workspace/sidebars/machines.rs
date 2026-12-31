@@ -85,9 +85,9 @@ impl Workspace {
             return false;
         };
         remote::get(cx).is_some_and(|state| {
-            state.machines().iter().any(|machine| {
-                machine.saved.fingerprint == owner && machines::in_machines(&machine.saved)
-            })
+            state
+                .other_machines()
+                .any(|machine| machine.saved.fingerprint == owner)
         })
     }
 
@@ -112,9 +112,7 @@ impl Workspace {
             }
         }
         let machines: Vec<Listed> = state
-            .machines()
-            .iter()
-            .filter(|machine| machines::in_machines(&machine.saved))
+            .other_machines()
             .filter_map(|machine| {
                 let named = found(&machine.saved.name);
                 let ignore_case = machine.ignore_case();
@@ -328,25 +326,29 @@ impl Workspace {
                 guide = guide.child(self.detached_terminal_row(&saved.fingerprint, info, cx));
             }
             if let Some(why) = terminals_error {
-                // One line; the whole reason in its tooltip.
-                let text: SharedString =
-                    language::text(cx, "workspace.machines.terminal_list_failed")
-                        .replace("{}", &why)
-                        .into();
-                let tip = text.clone();
-                guide = guide.child(
-                    Self::quiet_row(text.to_string(), INDENT - 14.)
-                        .truncate()
-                        .id(("machine-terminals-error", ix))
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                        .debug_selector(|| "machine-terminals-error".into()),
-                );
+                guide = guide.child(Self::terminals_error_row(&saved.fingerprint, &why, cx));
             }
             let bot_query = if found(&saved.name) { "" } else { &query };
             section =
                 section.child(guide.children(self.bots_sidebar(&saved.fingerprint, bot_query, cx)));
         }
         Some(section)
+    }
+
+    /// Why the machine whose key is `machine` couldn't list its terminals, in
+    /// one line; the whole reason in its tooltip.
+    fn terminals_error_row(machine: &str, why: &str, cx: &App) -> impl IntoElement {
+        let text: SharedString = language::text(cx, "workspace.machines.terminal_list_failed")
+            .replace("{}", why)
+            .into();
+        let tip = text.clone();
+        Self::quiet_row(text.to_string(), INDENT - 14.)
+            .truncate()
+            .id(SharedString::from(format!(
+                "machine-terminals-error-{machine}"
+            )))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .debug_selector(|| "machine-terminals-error".into())
     }
 
     /// A relay terminal open in pane `pane`, titled `title`: a click shows
@@ -374,21 +376,7 @@ impl Workspace {
             None => d,
         })
         .on_click(cx.listener(move |this, _, window, cx| {
-            let attach = this.relay_terminal(pane, cx).and_then(|(owner, terminal)| {
-                if !terminal.can_reattach() {
-                    return None;
-                }
-                remote::get(cx)?
-                    .machines()
-                    .iter()
-                    .find(|m| m.saved.fingerprint == owner && m.supports_terminals())?
-                    .terminals
-                    .as_ref()?
-                    .iter()
-                    .find(|info| terminal.follows_terminal(owner, &info.terminal))
-                    .map(|info| (owner.to_owned(), info.terminal.clone()))
-            });
-            if let Some((owner, id)) = attach {
+            if let Some((owner, id)) = this.reattaches(pane, cx) {
                 this.open_relay_terminal(&owner, StartTerminal::Attach(id), None, window, cx);
             } else {
                 this.reveal_pane(pane, window, cx);
@@ -397,15 +385,80 @@ impl Workspace {
         .test_support()
     }
 
+    /// The machine and the id of the shell of pane `pane`, whose connection
+    /// dropped, when it can be attached again: its machine is connected and
+    /// still lists it.
+    pub(in super::super) fn reattaches(&self, pane: PaneId, cx: &App) -> Option<(String, String)> {
+        let (owner, terminal) = self.relay_terminal(pane, cx)?;
+        if !terminal.can_reattach() {
+            return None;
+        }
+        remote::get(cx)?
+            .machines()
+            .iter()
+            .find(|m| m.saved.fingerprint == owner && m.supports_terminals())?
+            .terminals
+            .as_ref()?
+            .iter()
+            .find(|info| terminal.follows_terminal(owner, &info.terminal))
+            .map(|info| (owner.to_owned(), info.terminal.clone()))
+    }
+
+    /// Choose the machine whose key is `fingerprint`; not one found to be
+    /// this computer since the list it was chosen from opened.
+    pub(in super::super) fn select_machine(&mut self, fingerprint: String, cx: &mut Context<Self>) {
+        if !remote::is_this_computer(&fingerprint, cx) {
+            self.selected_machine = Some(fingerprint);
+            cx.notify();
+        }
+    }
+
+    /// The shells left running on this computer by another of its addresses,
+    /// which Machines doesn't list, that no tab shows or can attach again by
+    /// its own address: each with the key of the entry that lists it and
+    /// where it goes.
+    pub(super) fn detached_shells(&self, cx: &App) -> Vec<(String, TerminalInfo, Placement)> {
+        let shown: Vec<(&str, &str, bool)> = self
+            .spaces
+            .iter()
+            .flat_map(|space| &space.tabs)
+            .flat_map(Tab::leaves)
+            .filter_map(|pane| {
+                let (owner, terminal) = self.relay_terminal(pane, cx)?;
+                let (_, id) = terminal.relay_terminal()?;
+                let follows = terminal.follows_terminal(owner, id);
+                (follows && remote::is_this_computer(owner, cx)).then(|| {
+                    let reached = !terminal.can_reattach() || self.reattaches(pane, cx).is_some();
+                    (owner, id, reached)
+                })
+            })
+            .collect();
+        let machines = remote::get(cx).into_iter().flat_map(|it| it.machines());
+        let mut shells: Vec<(String, TerminalInfo, Placement)> = Vec::new();
+        for machine in machines.filter(|machine| machine.is_this_computer()) {
+            let by = machine.saved.fingerprint.as_str();
+            for info in machine.terminals.iter().flatten() {
+                let listed = shells.iter().any(|(_, it, _)| it.terminal == info.terminal);
+                let shown = shown
+                    .iter()
+                    .any(|(owner, id, reached)| *id == info.terminal && (*reached || *owner == by));
+                if listed || shown {
+                    continue;
+                }
+                let space = self.workspace_holding(Some(&info.cwd));
+                let placement = space.map_or(Placement::Elsewhere, Placement::Workspace);
+                let owner = machine.saved.fingerprint.clone();
+                shells.push((owner, info.clone(), placement));
+            }
+        }
+        shells
+    }
+
     /// This machine's sessions no tab holds, each with where it lists, in
-    /// its server's order.
+    /// its server's order; while its own connection is cut, as another of
+    /// its addresses lists them.
     pub(super) fn detached_sessions(&self, cx: &App) -> Vec<Detached> {
-        let Some(here) = remote::get(cx).and_then(|state| {
-            state
-                .machines()
-                .iter()
-                .find(|machine| machine.saved.is_this_machine())
-        }) else {
+        let Some(here) = remote::this_computer(cx) else {
             return Vec::new();
         };
         let open = self.served_here(cx);
@@ -454,15 +507,32 @@ impl Workspace {
     }
 
     /// The ids of this machine's sessions a tab holds: the agents of built
-    /// tabs (a canvas's floating one too), and the sessions tabs not built
-    /// yet follow once shown.
+    /// tabs (a canvas's floating one too), also one following it by another
+    /// of this computer's addresses, and the sessions tabs not built yet
+    /// follow once shown. Not one whose address is cut while another of this
+    /// computer's lists its sessions: that one opens it.
     fn served_here(&self, cx: &App) -> Vec<String> {
+        let machines = remote::get(cx).map_or(&[][..], |state| state.machines());
+        let lists = |machine: &remote::Machine| machine.state == MachineState::Connected;
+        let listed = remote::this_computer(cx).is_some_and(lists);
+        let reached = |address: &str| {
+            let mut machines = machines.iter();
+            let own = machines.find(|machine| machine.saved.fingerprint == address);
+            !listed || own.is_none_or(lists)
+        };
+        let here = gentle_core::remote_machines::THIS_MACHINE;
         let built = self.panes.iter().filter_map(|(id, pane)| {
             let agent = pane
                 .session
                 .clone()
                 .or_else(|| self.canvas_view(*id)?.read(cx).agent_session())?;
-            agent.read(cx).served().map(str::to_string)
+            let agent = agent.read(cx);
+            let at = agent.remote_session();
+            let at = at.filter(|at| remote::is_this_computer(&at.machine, cx));
+            let served = agent.served().map(|session| (here, session));
+            let at = at.map(|at| (at.machine.as_str(), at.session.as_str()));
+            let (address, session) = served.or(at)?;
+            reached(address).then(|| session.to_string())
         });
         let unbuilt = self
             .spaces
@@ -470,16 +540,18 @@ impl Workspace {
             .flat_map(|space| &space.tabs)
             .filter_map(|tab| tab.state.unbuilt())
             .flat_map(|saved| saved.layout.leaves())
-            .filter_map(|pane| pane.served.clone());
+            .filter_map(|pane| pane.served.clone())
+            .filter(|_| reached(here));
         built.chain(unbuilt).collect()
     }
 
-    /// This machine's detached sessions no workspace holds: a group of
-    /// their own after the workspaces; while searching, those that match.
+    /// This machine's detached sessions and shells no workspace holds: a
+    /// group of their own after the workspaces; while searching, those that match.
     /// Opening one adds the workspace of its folder.
     pub(super) fn other_folders_group(
         &self,
         detached: &[Detached],
+        shells: &[(String, TerminalInfo, Placement)],
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let query = self.tab_search.read(cx).value().trim().to_lowercase();
@@ -488,7 +560,22 @@ impl Workspace {
             .filter(|d| d.placement == Placement::Elsewhere)
             .filter(|d| query.is_empty() || d.at.title.to_lowercase().contains(&query))
             .collect();
-        if rows.is_empty() {
+        let shells: Vec<_> = shells
+            .iter()
+            .filter(|(_, _, placement)| *placement == Placement::Elsewhere)
+            .filter(|(_, info, _)| query.is_empty() || info.cwd.to_lowercase().contains(&query))
+            .collect();
+        // Why there may be more: this computer has no section to say it in.
+        let machines = remote::get(cx).into_iter().flat_map(|it| it.machines());
+        let errors: Vec<(String, String)> = machines
+            .filter(|machine| machine.is_this_computer() && machine.supports_terminals())
+            .filter(|_| query.is_empty())
+            .filter_map(|machine| {
+                let why = machine.terminals_error.clone()?;
+                Some((machine.saved.fingerprint.clone(), why))
+            })
+            .collect();
+        if rows.is_empty() && shells.is_empty() && errors.is_empty() {
             return None;
         }
         let tip: SharedString = language::text(cx, "workspace.sidebar.other_folders_tip").into();
@@ -517,6 +604,12 @@ impl Workspace {
         let mut guide = Self::indent_guide();
         for d in rows {
             guide = guide.child(self.detached_row(d, cx));
+        }
+        for (machine, info, _) in shells {
+            guide = guide.child(self.detached_terminal_row(machine, info.clone(), cx));
+        }
+        for (machine, why) in errors {
+            guide = guide.child(Self::terminals_error_row(&machine, &why, cx));
         }
         Some(v_flex().gap_px().child(header).child(guide))
     }
@@ -727,7 +820,10 @@ impl Workspace {
             }))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, _, window, cx| this.open_remote_access(window, cx)),
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_remote_access(window, cx)
+                }),
             )
             .child(
                 h_flex()
@@ -2780,6 +2876,166 @@ pub(super) mod launcher_tests {
         );
         redraw_until(&mut cx, |cx| {
             cx.debug_bounds("machine-terminals-error").is_none()
+        });
+
+        // Found to be this computer, it has no section to say it in.
+        let _ends = is_this_computer(&studio, &hello, &mut cx);
+        assert!(cx.debug_bounds("sidebar-machine-0").is_none());
+        assert!(cx.debug_bounds("machine-terminals-error").is_none());
+        list(
+            json!({"type":"error", "id":"list", "message":"no ptys"}),
+            &mut cx,
+        );
+        redraw_until(&mut cx, |cx| {
+            cx.debug_bounds("machine-terminals-error").is_some()
+        });
+    }
+
+    /// `machine` and this computer connect as one server, which lists the
+    /// shell "shell" by that address: their servers' ends.
+    fn is_this_computer(
+        machine: &SavedMachine,
+        hello: &serde_json::Value,
+        cx: &mut VisualTestContext,
+    ) -> [Connection; 2] {
+        use serde_json::json;
+
+        let mut hello = hello.clone();
+        hello["instance"] = "run".into();
+        cx.update(|_, cx| {
+            if remote::this_computer(cx).is_none() {
+                remote::set_this_machine(remote::MachineState::Connecting, cx);
+            }
+        });
+        let shells = queue_terminal(cx, &hello);
+        let here = gentle_core::remote_machines::THIS_MACHINE;
+        let ends = [here, &machine.fingerprint].map(|machine| {
+            let (desktop, server) = relay_pair();
+            cx.update(|_, cx| remote::reconnect(machine, Some(desktop), &hello, cx));
+            server
+        });
+        assert_eq!(
+            next_record(cx, &shells),
+            json!({"type":"terminal_list", "id":"list"})
+        );
+        shells
+            .send(&json!({"type":"terminals", "id":"list", "terminals":[
+                {"terminal":"shell", "cwd":"/srv/box"}
+            ]}))
+            .unwrap();
+        redraw_until(cx, |cx| {
+            cx.update(|_, cx| {
+                let found = remote::terminal_machine(&machine.fingerprint, &machine.name, cx);
+                let listed = found.ok().and_then(|machine| machine.terminals.as_ref());
+                listed.is_some_and(|listed| !listed.is_empty())
+            })
+        });
+        ends
+    }
+
+    /// A terminal of this computer by another of its addresses lists as a
+    /// tab: once its connection drops, showing that tab attaches it again,
+    /// as its row under Machines did, and doesn't bring back who left it.
+    /// With its address cut, what another one lists shows (#1503).
+    #[gpui_kit::test]
+    fn a_dropped_terminal_of_this_computer_attaches_again_from_its_tab(cx: &mut TestAppContext) {
+        use serde_json::json;
+
+        cx.executor().allow_parking();
+        let dir = Scratch(std::env::temp_dir().join(format!(
+            "gentle-own-shell-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let mut space = Space::new("app".into(), dir.0.clone());
+        space.sidebar_expanded = true;
+        let (workspace, mut cx) = drawn_workspace(cx, space, 1280., 1.);
+        let (studio, hello, _follower) = studio_with_terminals(&mut cx, &dir, vec![]);
+        let _ends = is_this_computer(&studio, &hello, &mut cx);
+        let (shell, peer) = relay_pair();
+        let (pane, view) = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                let relay = remote::RelayTerminal::for_test(shell, "shell");
+                let (machine, title) = (studio.fingerprint.clone(), "Relay shell".into());
+                ws.show_relay_terminal(machine, title, relay, None, window, cx);
+                let pane = ws.focused_pane().unwrap();
+                ws.open_tab(PaneKind::Terminal, dir.0.clone(), None, None, window, cx);
+                (pane, ws.panes[&pane].terminal_view().unwrap().clone())
+            })
+        });
+        let dropped = |cx: &mut VisualTestContext| {
+            redraw_until(cx, |cx| {
+                workspace.read_with(cx, |ws, cx| {
+                    let view = ws.panes[&pane].terminal_view().unwrap();
+                    view.read(cx).can_reattach()
+                })
+            });
+        };
+        let click = |cx: &mut VisualTestContext, selector: &'static str| {
+            let at = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_click(at, gpui_kit::Modifiers::none());
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        let attach = |cx: &mut VisualTestContext| {
+            assert!(cx.debug_bounds("detached-relay-terminal").is_none());
+            let relay = queue_terminal(cx, &hello);
+            click(cx, "sidebar-tab-0-0");
+            assert_eq!(
+                next_record(cx, &relay),
+                json!({"type":"terminal_attach", "id":"attach", "terminal":"shell"})
+            );
+            relay
+        };
+        let attached = |relay: &Connection, cx: &mut VisualTestContext| {
+            let was = workspace.read_with(cx, |ws, _| ws.panes[&pane].item.view.entity_id());
+            relay
+                .send(&json!({"type":"terminal_attached", "id":"attach", "terminal":"shell"}))
+                .unwrap();
+            redraw_until(cx, |cx| {
+                workspace.read_with(cx, |ws, _| ws.panes[&pane].item.view.entity_id() != was)
+            });
+        };
+        drop(peer);
+        dropped(&mut cx);
+        drop(view);
+        let relay = attach(&mut cx);
+        attached(&relay, &mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            assert_eq!(ws.focused_pane(), Some(pane));
+            assert_eq!(ws.panes.len(), 2);
+        });
+        cx.update(|window, cx| {
+            let focus = workspace.read(cx).panes[&pane].item.focus.clone();
+            assert!(focus.is_focused(window), "it has the keyboard");
+        });
+
+        // Left before it attached: it does, and the other tab stays.
+        drop(relay);
+        dropped(&mut cx);
+        let relay = attach(&mut cx);
+        click(&mut cx, "sidebar-tab-0-1");
+        attached(&relay, &mut cx);
+        workspace.read_with(&cx, |ws, _| assert_ne!(ws.focused_pane(), Some(pane)));
+
+        // Its address cut, the tab can't bring it; another address can.
+        drop(relay);
+        dropped(&mut cx);
+        cx.update(|_, cx| remote::reconnect(&studio.fingerprint, None, &hello, cx));
+        let other = SavedMachine::over_ssh(&SshAddress::parse("ssh://me@other").unwrap());
+        cx.update(|_, cx| {
+            remote::serve_machine(other.clone(), relay_pair().0, &hello, Vec::new(), cx)
+        });
+        redraw_until(&mut cx, |cx| {
+            cx.debug_bounds("detached-relay-terminal").is_none()
+        });
+        let _others = is_this_computer(&other, &hello, &mut cx);
+        redraw_until(&mut cx, |cx| {
+            cx.debug_bounds("detached-relay-terminal").is_some()
         });
     }
 
@@ -5592,6 +5848,8 @@ mod tests {
             std::process::id(),
             std::thread::current().id()
         )));
+        // The connections read on their own threads.
+        cx.executor().allow_parking();
         let (workspace, mut cx, _) = picker_workspace(cx, &scratch);
         let shown =
             |cx: &mut gpui_kit::VisualTestContext| cx.debug_bounds("memory-machines").is_some();
@@ -5622,6 +5880,38 @@ mod tests {
         let (_, _, choices) = docked_memory(&workspace, &mut cx);
         let current: Vec<_> = choices.iter().map(|(_, _, current)| *current).collect();
         assert_eq!(current, [false, true, false]);
+
+        // It is this computer under another address: offered once, and
+        // marked also while a tab reads it by that one.
+        let mut hello = serde_json::json!({"type": "hello", "version": 1, "engram": true});
+        hello["instance"] = "run".into();
+        cx.update(|_, cx| {
+            remote::set_this_machine(remote::MachineState::Connecting, cx);
+            for machine in [gentle_core::remote_machines::THIS_MACHINE, &far.fingerprint] {
+                remote::reconnect(machine, Some(recorded().0), &hello, cx);
+            }
+            // Nothing answers there what Memory would ask.
+            remote::reconnect(&far.fingerprint, None, &hello, cx);
+        });
+        let once = [
+            (None, "This computer".to_string(), true),
+            (Some(near.fingerprint.clone()), near.name.clone(), false),
+        ];
+        assert_eq!(docked_memory(&workspace, &mut cx).2, once);
+        let at = SessionRef {
+            machine: far.fingerprint.clone(),
+            machine_name: far.name.clone(),
+            session: "s".into(),
+            title: "s".into(),
+        };
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx)
+            })
+        });
+        let ((machine, _), _, choices) = docked_memory(&workspace, &mut cx);
+        assert_eq!(machine, Some(far.fingerprint));
+        assert_eq!(choices, once);
     }
 
     /// A machine picked in the docked Memory holds while the focus moves

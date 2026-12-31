@@ -431,6 +431,12 @@ impl ProfilesView {
 }
 
 impl ProfilesView {
+    /// The folder it is about.
+    #[cfg(all(test, unix))]
+    pub fn folder(&self) -> PathBuf {
+        self.cwd.clone()
+    }
+
     pub fn new(
         cwd: PathBuf,
         models: Vec<ModelChoice>,

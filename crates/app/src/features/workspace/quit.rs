@@ -48,7 +48,7 @@ impl Workspace {
             });
             if let Some(agent) = agent {
                 let agent = agent.read(cx);
-                let busy = agent.needs_you() || agent.is_running() || agent.is_running_shell();
+                let busy = agent.needs_you() || agent.in_turn() || agent.is_running_shell();
                 if agent.served().is_some() {
                     // It goes on in the server.
                     running.continuing += usize::from(busy);

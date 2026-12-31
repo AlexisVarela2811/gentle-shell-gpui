@@ -15,12 +15,15 @@ use gentle_core::browser::{PARKED_PAGE_IDLE, Profile};
 
 #[cfg(target_os = "macos")]
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::v_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{Sandbox, native, page_background, pump_interval};
+use super::{Sandbox, external, native, page_background, pump_interval};
+use crate::shared::button::ActionButton;
 #[cfg(target_os = "macos")]
 use crate::shared::floating;
+use crate::shared::language;
 use crate::shared::ui;
 
 thread_local! {
@@ -257,6 +260,17 @@ impl WebSurface {
     /// Why the page can't run, if it can't.
     pub fn failure(&self) -> Option<&str> {
         self.failed.as_deref()
+    }
+
+    /// What the page's room says when it can't run. On Wayland that is
+    /// always why, read while drawing so it follows the interface language.
+    pub(super) fn failure_note(&self, cx: &App) -> Option<String> {
+        let error = self.failed.as_ref()?;
+        Some(if external::window_on_wayland(cx) {
+            language::text(cx, "browser.needs_x11")
+        } else {
+            error.clone()
+        })
     }
 
     /// Run `script`; `done` gets its value as JSON. False when no view runs.
@@ -613,7 +627,10 @@ impl Render for WebSurface {
             native::remember_app_focus(window, cx);
         }
         let this = cx.entity();
-        let note = self.failed.clone();
+        let note = self.failure_note(cx);
+        // A page of its own also works outside the app; one the app serves
+        // or scripts (an HTML panel, a device's viewer) doesn't.
+        let outside = (self.sandbox.is_none() && self.script.is_none()).then(|| self.url.clone());
         let built = self.view.is_some();
         #[cfg(test)]
         let built = built || self.placements.is_some();
@@ -662,16 +679,35 @@ impl Render for WebSurface {
             .children(page)
             .when_some(note, |d, note| {
                 d.child(
-                    div()
+                    v_flex()
                         .absolute()
                         .inset_0()
-                        .flex()
                         .items_center()
                         .justify_center()
+                        .gap_3()
                         .p_4()
                         .text_size(rems(12. / 16.))
                         .text_color(ui::muted())
-                        .child(note),
+                        // As wide as the page at most, so it wraps.
+                        .child(
+                            div()
+                                .debug_selector(|| "page-failure".into())
+                                .w_full()
+                                .max_w(rems(36.))
+                                .text_center()
+                                .child(note),
+                        )
+                        .when_some(outside, |d, url| {
+                            d.child(
+                                div().debug_selector(|| "page-failure-open".into()).child(
+                                    ActionButton::new("page-failure-open")
+                                        .small()
+                                        .outline()
+                                        .label(language::text(cx, "browser.open_external"))
+                                        .on_click(move |_, _, cx| external::open(&url, cx)),
+                                ),
+                            )
+                        }),
                 )
             })
     }
