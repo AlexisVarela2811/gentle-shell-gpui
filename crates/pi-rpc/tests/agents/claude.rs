@@ -225,6 +225,8 @@ fn claude_starts_as_the_users_own_with_the_harness_it_is_given() {
     assert!(env.contains("CLAUDE_CODE_ENABLE_TODO_TOOLS=1\n"));
     assert!(env.contains("CLAUDE_CODE_ENABLE_TASKS=0\n"));
     assert!(!env.contains("CLAUDE_AGENT_SDK_VERSION"));
+    // Its memories are Engram's.
+    assert!(env.contains("CLAUDE_CODE_DISABLE_AUTO_MEMORY=1\n"));
 }
 
 /// As npm installs it on Windows: a script that runs the program.

@@ -690,7 +690,13 @@ fn standalone_status(claude: Option<bool>, agy_installed: bool) -> Option<bool> 
 }
 
 /// Claude Code runs directly, independently of the Shell's providers.
-pub fn check_provider(agent: &Path, claude_login: Option<bool>, words: &Words) -> (Status, Fix) {
+/// `unchecked` is what to say when nothing else is found.
+pub fn check_provider(
+    agent: &Path,
+    claude_login: Option<bool>,
+    unchecked: Option<&str>,
+    words: &Words,
+) -> (Status, Fix) {
     if claude_login == Some(true) {
         return (Status::Ok(words.subscription.clone()), Fix::None);
     }
@@ -708,7 +714,8 @@ pub fn check_provider(agent: &Path, claude_login: Option<bool>, words: &Words) -
             Fix::None,
         );
     }
-    (Status::Missing(words.provider_none.clone()), Fix::SignIn)
+    let missing = unchecked.unwrap_or(&words.provider_none);
+    (Status::Missing(missing.into()), Fix::SignIn)
 }
 
 #[cfg(test)]
@@ -782,8 +789,34 @@ mod tests {
         let words = Words::english();
         let agent = std::env::temp_dir().join("no-agent-home");
         assert_eq!(
-            check_provider(&agent, Some(true), &words),
+            check_provider(&agent, Some(true), None, &words),
             (Status::Ok("Anthropic · subscription".into()), Fix::None)
+        );
+    }
+
+    /// S1: Antigravity's program alone says neither that somebody is signed in
+    /// nor that nobody is.
+    #[test]
+    fn an_unchecked_subscription_is_not_a_missing_provider() {
+        if environment_key(environment_has).is_some() {
+            return;
+        }
+        let words = Words::english();
+        let agent = std::env::temp_dir().join("no-agent-home");
+        let unchecked = "Gemini · subscription: installed, but its sign-in couldn't be checked";
+        assert_eq!(words.provider_unchecked, unchecked);
+        let check = |claude, unchecked| check_provider(&agent, claude, unchecked, &words);
+        assert_eq!(
+            check(Some(false), Some(unchecked)),
+            (Status::Missing(unchecked.into()), Fix::SignIn)
+        );
+        assert_eq!(
+            check(Some(true), Some(unchecked)),
+            (Status::Ok("Anthropic · subscription".into()), Fix::None)
+        );
+        assert_eq!(
+            check(Some(false), None),
+            (Status::Missing("No provider signed in".into()), Fix::SignIn)
         );
     }
 

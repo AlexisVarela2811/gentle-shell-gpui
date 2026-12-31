@@ -740,6 +740,18 @@ impl Agent for Claude {
                 command.arg(name).arg(value);
             }
         }
+        if let Some(plugin) = &options.engram_plugin {
+            command.arg("--plugin-dir").arg(plugin);
+            // Its scripts run Engram by its name, and without one it refuses
+            // to save anything.
+            if let Some(folder) = options.engram.as_ref().and_then(|engram| engram.parent())
+                && which::which("engram").is_err()
+            {
+                let path = std::env::var_os("PATH").unwrap_or_default();
+                let folders = std::env::split_paths(&path).chain([folder.to_owned()]);
+                command.env("PATH", std::env::join_paths(folders)?);
+            }
+        }
         if options.role_prompt.is_some() {
             // It starts no other agent.
             command.args(["--disallowedTools", "Agent,Task,Workflow"]);
@@ -924,6 +936,8 @@ fn started_by_us(command: &mut Command) {
     // Set when Gentle Shell itself was started from claude, which then
     // takes this one for a nested session.
     command.env_remove("CLAUDECODE");
+    // Its own memory: Engram is the one it uses here.
+    command.env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
 }
 
 /// How to start `program` in the empty folder `cwd` for one review, whose text

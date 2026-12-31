@@ -76,8 +76,12 @@ pub struct Check {
     pub need: Need,
     pub status: Status,
     pub fix: Fix,
-    /// A separate sign-in that the Shell's registry cannot rule out.
-    pub subscription: Option<String>,
+    /// The subscriptions signed in here, by their provider's id: the Shell's
+    /// registry knows nothing of them.
+    pub subscriptions: Vec<String>,
+    /// What to say instead of that nobody is signed in: a subscription's
+    /// program is here, and whether somebody is signed in to it isn't known.
+    pub unchecked: Option<String>,
 }
 
 /// Progress and tool output, one line at a time.
@@ -187,6 +191,7 @@ pub struct Words {
     provider_claude_sign_in: String,
     subscription: String,
     provider_none: String,
+    provider_unchecked: String,
     // Gentle Shell and its setup.
     shell_missing: String,
     shell_no_pi: String,
@@ -423,6 +428,8 @@ impl Words {
             provider_claude_sign_in: text("setup.provider.claude_sign_in"),
             subscription: text("provider.claude_code"),
             provider_none: text("setup.provider.none"),
+            provider_unchecked: text("setup.provider.unchecked")
+                .replace("{name}", &text("provider.antigravity")),
             shell_missing: text("setup.shell.missing"),
             shell_no_pi: text("setup.shell.no_pi"),
             shell_no_version: text("setup.shell.no_version"),
@@ -717,6 +724,8 @@ pub fn run_checks(words: &Words) -> Vec<Check> {
     let agent = pi_rpc::resolve_homes().agent;
     let claude = pi_rpc::find_program("claude");
     let signed_in = claude.as_deref().and_then(gentle::claude_signed_in);
+    // Only starting it says whether somebody is signed in, so not here.
+    let unchecked = pi_rpc::find_program("agy").map(|_| words.provider_unchecked.clone());
     check_order(std::env::consts::OS)
         .into_iter()
         .map(|id| {
@@ -725,7 +734,9 @@ pub fn run_checks(words: &Words) -> Vec<Check> {
                 CheckId::Go => extras::check_go(words),
                 CheckId::GentleShell => gentle::check_gentle_shell(&launcher, words),
                 CheckId::Setup => gentle::check_setup(&launcher, words),
-                CheckId::Provider => extras::check_provider(&agent, signed_in, words),
+                CheckId::Provider => {
+                    extras::check_provider(&agent, signed_in, unchecked.as_deref(), words)
+                }
                 CheckId::Git => extras::check_git(words),
                 CheckId::Engram => extras::check_engram(words),
             };
@@ -742,8 +753,11 @@ pub fn run_checks(words: &Words) -> Vec<Check> {
                 need,
                 status,
                 fix,
-                subscription: (id == CheckId::Provider && signed_in == Some(true))
-                    .then(|| words.subscription.clone()),
+                subscriptions: (id == CheckId::Provider && signed_in == Some(true))
+                    .then(|| pi_rpc::remote::relay::Agent::Claude.provider().into())
+                    .into_iter()
+                    .collect(),
+                unchecked: unchecked.clone().filter(|_| id == CheckId::Provider),
             }
         })
         .collect()

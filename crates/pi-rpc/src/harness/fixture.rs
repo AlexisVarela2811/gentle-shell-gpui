@@ -164,6 +164,26 @@ pub fn add_momentum(base: &Path, named: &str) {
     write(base, path, &settings.to_string());
 }
 
+pub const ENGRAM_PLUGIN: &str = ".claude/plugins/cache/engram/engram/0.1.30";
+
+/// Adds what Engram's own setup leaves in `base`: its plugin, the list where
+/// Claude has it, with `$HOME` for the home, and the clone it came from.
+pub fn add_engram(base: &Path) {
+    let plugin = at(base, ENGRAM_PLUGIN);
+    write(
+        &plugin,
+        ".claude-plugin/plugin.json",
+        r#"{"name": "engram"}"#,
+    );
+    write(&plugin, "hooks/hooks.json", r#"{"hooks": {}}"#);
+    write(&plugin, "scripts/start.sh", "# Otherwise ~/.claude.\n");
+    let list = format!(
+        r#"{{"version": 2, "plugins": {{"engram@engram": [{{"installPath": "$HOME/{ENGRAM_PLUGIN}"}}]}}}}"#
+    );
+    write(base, ".claude/plugins/installed_plugins.json", &list);
+    write(base, ".claude/plugins/marketplaces/engram/go.mod", "Large.");
+}
+
 /// Every file below `dir` with its bytes and whether it can be written or run.
 pub fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>, std::fs::Permissions)> {
     let mut files: Vec<_> = super::build::files(dir)
@@ -227,8 +247,10 @@ extern "C" fn before_main() {
 }
 
 /// Copies the `fixture` beside it into its home, slowly enough to overlap
-/// another run. Given no Engram, it only installs one, where gentle-ai does
-/// when it can't write in `/usr/local/bin`.
+/// another run; the plugins only when it sets Engram up, which fails half way
+/// when there is a file `breaks`; one that says `held` also has it leave a
+/// folder that can't be removed. Given no Engram, it only installs one, where
+/// gentle-ai does when it can't write in `/usr/local/bin`.
 fn generates(here: &Path) {
     let runs = std::fs::File::options()
         .append(true)
@@ -245,10 +267,30 @@ fn generates(here: &Path) {
         eprintln!("There is no fixture.");
         std::process::exit(1);
     };
+    let sets_up = std::env::var_os("GENTLE_AI_ENGRAM_SETUP_MODE").is_none();
     for path in files {
-        let to = home.join(path.strip_prefix(&fixture).unwrap());
+        let name = path.strip_prefix(&fixture).unwrap();
+        if name.starts_with(at(Path::new(""), ".claude/plugins")) && !sets_up {
+            continue;
+        }
+        let to = home.join(name);
         std::fs::create_dir_all(to.parent().unwrap()).unwrap();
-        std::fs::copy(&path, to).unwrap();
+        std::fs::copy(&path, &to).unwrap();
+        if name.ends_with("installed_plugins.json") {
+            let list = std::fs::read_to_string(&to).unwrap();
+            let home = home.to_str().unwrap().replace('\\', "/");
+            std::fs::write(&to, list.replace("$HOME", &home)).unwrap();
+        }
+    }
+    if sets_up && here.join("breaks").exists() {
+        #[cfg(unix)]
+        if read(here, "breaks") == "held" {
+            write(&home, "held/file", "");
+            let read_only = std::os::unix::fs::PermissionsExt::from_mode(0o500);
+            std::fs::set_permissions(home.join("held"), read_only).unwrap();
+        }
+        eprintln!("The connection was lost.");
+        std::process::exit(1);
     }
 }
 
@@ -301,6 +343,7 @@ impl StandIn {
                 },
                 engram: Some("/opt/engram".into()),
                 design: None,
+                engram_setup: false,
             },
             dir,
         }

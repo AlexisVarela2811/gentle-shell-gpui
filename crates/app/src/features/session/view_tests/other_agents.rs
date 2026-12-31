@@ -537,6 +537,75 @@ fn on_opus(cx: &mut TestAppContext) -> (Entity<SessionView>, Played, &mut Visual
     (view, played, cx)
 }
 
+/// S1, S2, S4: who is signed in on this computer is what its server's list of
+/// models says, and nothing when the tab runs elsewhere.
+#[gpui::test]
+fn the_models_say_who_is_signed_in_here(cx: &mut TestAppContext) {
+    let gemini = Some(Agent::Antigravity);
+    let of = |provider: &str| json!([{"provider": provider, "id": "m", "name": "M"}]);
+    let missing =
+        |sign_in: bool| json!([{"provider": "antigravity", "why": "no", "signIn": sign_in}]);
+    for (runs, asked, data, says) in [
+        (
+            None,
+            gemini,
+            json!({"models": of("antigravity")}),
+            Some(true),
+        ),
+        (None, gemini, json!({"models": of("google")}), None),
+        (
+            None,
+            gemini,
+            json!({"models": [], "unavailable": missing(true)}),
+            Some(false),
+        ),
+        (
+            None,
+            gemini,
+            json!({"models": [], "unavailable": missing(false)}),
+            None,
+        ),
+        (
+            None,
+            Some(Agent::Claude),
+            json!({"models": of("claude-code")}),
+            Some(true),
+        ),
+        // Claude's own tab lists its models signed in or not.
+        (
+            Some(Agent::Claude),
+            Some(Agent::Claude),
+            json!({"models": of("claude-code")}),
+            None,
+        ),
+        (
+            gemini,
+            gemini,
+            json!({"models": of("antigravity")}),
+            Some(true),
+        ),
+    ] {
+        let (view, mut played, cx) = remote_tab(vec![listed_by(runs)], cx);
+        view.update(cx, |view, cx| view.refresh_models(cx));
+        played.settle(&view, cx);
+        answer(
+            &played,
+            "get_available_models",
+            json!({"success": true, "data": data}),
+        );
+        played.settle(&view, cx);
+        let asked = asked.unwrap();
+        let signed_in =
+            |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.signed_in_here(asked));
+        assert_eq!(signed_in(cx), None, "another machine's: {data}");
+        view.update(cx, |view, _| {
+            let here = gentle_core::remote_machines::THIS_MACHINE;
+            view.remote.as_mut().unwrap().machine = here.into();
+        });
+        assert_eq!(signed_in(cx), says, "{runs:?} {data}");
+    }
+}
+
 #[gpui::test]
 fn first_run_offers_profiles_only_after_the_model_is_confirmed(cx: &mut TestAppContext) {
     let (view, mut played, cx) = on_opus(cx);

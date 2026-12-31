@@ -7,7 +7,7 @@
 
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::json;
@@ -22,6 +22,8 @@ const PREVIOUS: &str = "previous";
 const MADE_WITH: &str = "made-with.json";
 /// Beside it: whoever reads the version has it locked.
 const IN_USE: &str = "in-use";
+/// How long a version without Engram's plugin waits to try it again.
+const PLUGIN_RETRY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Makes a version with `binaries` and `overlay` (block names and the bodies
 /// that replace them), activates it and returns its `out`. A failure removes
@@ -54,8 +56,24 @@ pub fn update(
     let make = || {
         std::fs::create_dir(&base)
             .with_context(|| format!("Couldn't create {}", base.display()))?;
-        generate::base(&binaries.gentle_ai, binaries.engram.as_deref(), &base)?;
-        build::build(&base, &out, hooks, &binaries.gentle_ai.path, overlay)?;
+        let base = generate::base(
+            &binaries.gentle_ai,
+            binaries.engram.as_deref(),
+            binaries.engram_setup,
+            &base,
+        )?;
+        let engram = binaries
+            .engram
+            .as_deref()
+            .context("The harness needs Engram.")?;
+        build::build(
+            &base,
+            &out,
+            hooks,
+            &binaries.gentle_ai.path,
+            engram,
+            overlay,
+        )?;
         build::validate(&base, &out)?;
         if let Some(design) = &binaries.design {
             build::add_skills(&design.folders, &out)?;
@@ -89,13 +107,15 @@ fn made_with(binaries: &Binaries, user: Option<&Path>, overlay: &[(&str, &str)])
         "engram": binaries.engram.as_deref().map(text),
         "designSkillsSha256": binaries.design.as_ref().map(|skills| &skills.sha256),
         "hooksGentleAi": text(hooks(binaries, user)),
+        "engramSetup": binaries.engram_setup,
         "overlay": overlay,
     });
     format!("{record:#}\n")
 }
 
 /// The `out` of the active version when its record says these same things.
-/// A record that is missing or can't be read doesn't.
+/// A record that is missing or can't be read doesn't. One that should have
+/// Engram's plugin and doesn't, because the network failed, is good for a day.
 pub fn current(
     root: &Path,
     binaries: &Binaries,
@@ -103,9 +123,14 @@ pub fn current(
     overlay: &[(&str, &str)],
 ) -> Option<PathBuf> {
     let id = pointer(root, ACTIVE).ok()??;
-    let record = std::fs::read_to_string(root.join("versions").join(&id).join(MADE_WITH)).ok()?;
-    let same = record == made_with(binaries, user, overlay);
-    same.then(|| out(root, &id).ok()).flatten()
+    let path = root.join("versions").join(&id).join(MADE_WITH);
+    let same = std::fs::read_to_string(&path).ok()? == made_with(binaries, user, overlay);
+    let out = same.then(|| out(root, &id).ok()).flatten()?;
+    let lacks_plugin =
+        binaries.engram_setup && !out.join("claude").join(build::ENGRAM_FOLDER).is_dir();
+    let age = || path.metadata().ok()?.modified().ok()?.elapsed().ok();
+    let try_again = lacks_plugin && age().is_some_and(|age| age > PLUGIN_RETRY);
+    (!try_again).then_some(out)
 }
 
 /// The `out` of the active version, or `None` when there is none yet.
@@ -284,7 +309,9 @@ mod tests {
             let settings = |out: &Path, name: &str| -> serde_json::Value {
                 serde_json::from_str(&read(out, &format!("claude/{name}.json"))).unwrap()
             };
-            let without = settings(&make(), "settings");
+            let before = make();
+            let without = settings(&before, "settings");
+            let role = settings(&before, "role-settings");
             add_momentum(&stand_in.dir.0.join("fixture"), named);
             let out = make();
 
@@ -313,7 +340,7 @@ mod tests {
             hooks["PostToolUse"] =
                 json!([{"hooks": [hook], "matcher": "^(TaskUpdate|TodoWrite)$"}]);
             assert_eq!(settings(&out, "settings"), expected);
-            assert_eq!(settings(&out, "role-settings"), without);
+            assert_eq!(settings(&out, "role-settings"), role);
         }
     }
 

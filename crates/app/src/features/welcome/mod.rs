@@ -124,6 +124,12 @@ impl WelcomeView {
         self.setup.clone()
     }
 
+    /// Somebody just signed in to Antigravity on this computer.
+    pub(crate) fn antigravity_signed_in(&mut self, cx: &mut Context<Self>) {
+        self.setup
+            .update(cx, |setup, cx| setup.adopt_antigravity(true, cx));
+    }
+
     pub(crate) fn check_again(&mut self, cx: &mut Context<Self>) {
         self.setup.update(cx, |setup, cx| setup.check_again(cx));
     }

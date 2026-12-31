@@ -1826,7 +1826,7 @@ impl Workspace {
         let subscription = cx.subscribe_in(
             &view,
             window,
-            |this, _, event: &ProvidersEvent, window, cx| match event {
+            |this, providers, event: &ProvidersEvent, window, cx| match event {
                 ProvidersEvent::Close => {
                     this.close_overlay(window, cx);
                     // Signed in from the welcome screen: back to its sequence.
@@ -1860,7 +1860,14 @@ impl Workspace {
                     if machine.is_none()
                         && let Some(view) = &this.resume_welcome
                     {
-                        view.update(cx, |view, cx| view.check_again(cx));
+                        let agy = pi_rpc::remote::relay::Agent::Antigravity;
+                        let signed_in = providers.read(cx).signed_in_here(agy);
+                        view.update(cx, |view, cx| {
+                            if signed_in {
+                                view.antigravity_signed_in(cx);
+                            }
+                            view.check_again(cx)
+                        });
                     }
                     let here = gentle_core::remote_machines::THIS_MACHINE;
                     let changed = machine.as_deref().unwrap_or(here);

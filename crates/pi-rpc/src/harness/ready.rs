@@ -26,6 +26,10 @@ pub struct Harness {
     pub claude_mcp: PathBuf,
     /// For `--plugin-dir`.
     pub claude_plugin: PathBuf,
+    /// The plugin of Engram, for a session's second `--plugin-dir`.
+    pub claude_engram: Option<PathBuf>,
+    /// The Engram its scripts run, by its name.
+    pub engram: Option<PathBuf>,
     /// For agy's `--gemini-dir`.
     pub gemini: PathBuf,
     /// For agy's `--app-data-dir`, which must be relative to `gemini`. It is
@@ -52,6 +56,8 @@ impl Harness {
             claude_settings: settings,
             claude_mcp: claude.join("mcp.json"),
             claude_plugin: claude.join("plugin"),
+            claude_engram: Some(claude.join(build::ENGRAM_FOLDER)).filter(|dir| dir.is_dir()),
+            engram: build::engram_of(&claude.join("mcp.json")),
             gemini: out.join("gemini"),
             gemini_app_data: "../../../../antigravity",
             update_error,
@@ -133,7 +139,7 @@ fn lock(root: &Path) -> Result<(File, PathBuf)> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::fixture::{ENGRAM, StandIn, at, read, stand_in_program, write};
+    use super::super::fixture::{ENGRAM, StandIn, add_engram, at, read, stand_in_program, write};
     use super::*;
 
     fn ready(stand_in: &StandIn) -> Result<Harness> {
@@ -147,7 +153,7 @@ mod tests {
         let mut user = None;
         let mut overlay: &[(&str, &str)] = &[];
         type Change = fn(&mut StandIn, &mut Option<&Path>, &mut &[(&str, &str)]);
-        let changes: [(&str, Change); 11] = [
+        let changes: [(&str, Change); 12] = [
             ("nothing generated yet", |_, _, _| {}),
             ("gentle-ai's version", |s, _, _| {
                 s.binaries.gentle_ai.version = "5.4.0".into();
@@ -157,6 +163,11 @@ mod tests {
             }),
             ("Engram", |s, _, _| {
                 s.binaries.engram = Some("/my/engram".into());
+            }),
+            // Then it can be set up for Claude. When that fails it isn't done
+            // again at each start, only a day later.
+            ("what Engram's setup needs", |s, _, _| {
+                s.binaries.engram_setup = true;
             }),
             ("the hooks' gentle-ai", |_, user, _| {
                 *user = Some(Path::new("/my/gentle-ai"));
@@ -192,6 +203,98 @@ mod tests {
             assert_eq!(made, again, "{what}");
             assert_eq!(made.update_error, None, "{what}");
         }
+    }
+
+    /// As the ones of 0.2.0's own test builds: the app's version is the same.
+    #[test]
+    fn a_harness_from_before_the_memories_is_generated_again() {
+        let stand_in = StandIn::new();
+        let first = ready(&stand_in).unwrap();
+        let gentle_ai = &stand_in.binaries.gentle_ai;
+        let record = serde_json::json!({
+            "app": env!("CARGO_PKG_VERSION"),
+            "gentleAi": gentle_ai.version,
+            "gentleAiSha256": gentle_ai.sha256,
+            "gentleAiPath": gentle_ai.path,
+            "engram": stand_in.binaries.engram,
+            "designSkillsSha256": null,
+            "hooksGentleAi": gentle_ai.path,
+            "overlay": [],
+        });
+        let id = read(&stand_in.root, "active");
+        let path = format!("versions/{id}/made-with.json");
+        write(&stand_in.root, &path, &format!("{record:#}\n"));
+        let second = ready(&stand_in).unwrap();
+        assert_eq!(stand_in.runs(), 2);
+        assert!(second != first && second.update_error.is_none());
+        assert_eq!(ready(&stand_in).unwrap(), second);
+        assert_eq!(stand_in.runs(), 2);
+    }
+
+    /// As on Windows, where what a run that timed out started keeps its folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_setup_whose_folder_cant_be_removed_still_leaves_a_harness() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut stand_in = StandIn::new();
+        add_engram(&stand_in.dir.0.join("fixture"));
+        stand_in.binaries.engram_setup = true;
+        write(&stand_in.dir.0, "breaks", "held");
+        let made = ready(&stand_in);
+        for version in stand_in.versions() {
+            let held = stand_in.root.join("versions").join(version);
+            let held = held.join("base").join("held");
+            std::fs::set_permissions(held, PermissionsExt::from_mode(0o700)).unwrap();
+        }
+        let harness = made.unwrap();
+        assert_eq!((harness.claude_engram, harness.update_error), (None, None));
+        assert!(harness.claude_settings.is_file());
+        assert_eq!(stand_in.runs(), 2);
+    }
+
+    #[test]
+    fn engrams_plugin_is_in_the_harness_when_it_can_be_set_up() {
+        let mut stand_in = StandIn::new();
+        add_engram(&stand_in.dir.0.join("fixture"));
+        assert_eq!(ready(&stand_in).unwrap().claude_engram, None);
+
+        // A setup that fails half way leaves the harness without it.
+        stand_in.binaries.engram_setup = true;
+        write(&stand_in.dir.0, "breaks", "");
+        let broken = ready(&stand_in).unwrap();
+        assert_eq!((broken.claude_engram, broken.update_error), (None, None));
+        assert!(broken.claude_settings.is_file());
+        assert_eq!(stand_in.runs(), 3);
+        ready(&stand_in).unwrap();
+        assert_eq!(stand_in.runs(), 3);
+
+        // It is tried again a day later, and never once it's there.
+        std::fs::remove_file(stand_in.dir.0.join("breaks")).unwrap();
+        let a_day_passes = || {
+            let id = read(&stand_in.root, "active");
+            let record = stand_in.root.join("versions").join(id);
+            let record = File::options()
+                .write(true)
+                .open(record.join("made-with.json"))
+                .unwrap();
+            let day = std::time::Duration::from_secs(24 * 60 * 60 + 1);
+            record
+                .set_modified(std::time::SystemTime::now() - day)
+                .unwrap();
+        };
+        a_day_passes();
+        let harness = ready(&stand_in).unwrap();
+        assert_eq!(stand_in.runs(), 4);
+        a_day_passes();
+        assert_eq!(ready(&stand_in).unwrap(), harness);
+        assert_eq!(stand_in.runs(), 4);
+        let plugin = harness.claude_engram.unwrap();
+        assert!(plugin.join("hooks").join("hooks.json").is_file());
+        assert_eq!(harness.engram.as_deref(), Some(Path::new("/opt/engram")));
+        // The clone it came from is large.
+        let files = super::build::files(&stand_in.root).unwrap();
+        assert!(!files.iter().any(|path| path.ends_with("go.mod")));
     }
 
     /// Both clients list them by their names, and find their files.

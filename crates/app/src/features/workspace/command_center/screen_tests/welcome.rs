@@ -281,7 +281,8 @@ fn first_run_refreshes_setup_after_provider_change(cx: &mut TestAppContext) {
             need: Need::Required,
             status: Status::Missing("No provider signed in".into()),
             fix: Fix::SignIn,
-            subscription: None,
+            subscriptions: Vec::new(),
+            unchecked: None,
         });
         ws.open_welcome(Some(initial), window, cx);
     });
@@ -310,6 +311,61 @@ fn first_run_refreshes_setup_after_provider_change(cx: &mut TestAppContext) {
     home.redraw();
     assert!(home.overlay(|it| matches!(it, Overlay::Welcome(_))));
     assert!(!setup.read_with(&home.cx, |setup, _| setup.needs_sign_in()));
+}
+
+/// S1: signed in to Antigravity from the welcome, its check says so, though a
+/// look at the computer can't tell.
+#[gpui::test]
+fn first_run_antigravity_sign_in_passes_the_check(cx: &mut TestAppContext) {
+    use crate::features::onboarding::{OnboardingEvent, Probe};
+    use crate::features::providers::ProvidersEvent;
+    use crate::features::setup::{Check, CheckId, Fix, Need, Status};
+
+    let mut home = Home::welcomed(cx, false);
+    let probe = || Probe {
+        platform: "test".into(),
+        first_run: true,
+        checks: vec![Check {
+            id: CheckId::Provider,
+            title: "setup.check.provider.title",
+            summary: "setup.check.provider.summary",
+            need: Need::Required,
+            status: Status::Missing("not checked".into()),
+            fix: Fix::SignIn,
+            subscriptions: Vec::new(),
+            unchecked: Some("not checked".into()),
+        }],
+    };
+    act(&home.workspace, &mut home.cx, |ws, window, cx| {
+        ws.open_welcome(Some(probe()), window, cx);
+    });
+    let setup = home.cx.update(|_, cx| {
+        let Some((Overlay::Welcome(view), _)) = &home.workspace.read(cx).overlay else {
+            unreachable!()
+        };
+        view.read(cx).test_setup()
+    });
+    for (signed_in, needs) in [(false, true), (true, false)] {
+        setup.update(&mut home.cx, |setup, cx| {
+            setup.test_probe = Some(std::sync::Arc::new(probe));
+            cx.emit(OnboardingEvent::SignIn);
+        });
+        home.redraw();
+        home.cx.update(|_, cx| {
+            let Some((Overlay::Providers(view), _)) = &home.workspace.read(cx).overlay else {
+                unreachable!()
+            };
+            view.clone().update(cx, |view, cx| {
+                let row = serde_json::json!({
+                    "id": "antigravity", "name": "Gemini", "configured": signed_in});
+                view.list_for_test(vec![serde_json::from_value(row).unwrap()]);
+                cx.emit(ProvidersEvent::AgentChanged(None));
+                cx.emit(ProvidersEvent::Close);
+            });
+        });
+        home.redraw();
+        assert_eq!(setup.read_with(&home.cx, |it, _| it.needs_sign_in()), needs);
+    }
 }
 
 #[gpui::test]

@@ -186,7 +186,7 @@ fn chosen(path: &str) -> anyhow::Result<PathBuf> {
     Ok(shell)
 }
 
-fn bash() -> anyhow::Result<PathBuf> {
+pub(crate) fn bash() -> anyhow::Result<PathBuf> {
     if !cfg!(windows) {
         let usual = PathBuf::from("/bin/bash");
         let found = Some(usual).filter(|bash| bash.exists());

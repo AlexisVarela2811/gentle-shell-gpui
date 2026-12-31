@@ -22,22 +22,35 @@ const RULE_BYTES: usize = 24_000;
 /// by its name or by its path.
 const MOMENTUM: &str = " momentum hook --agent claude-code";
 
-/// The settings of a role, beside `settings.json`; only when they differ.
+/// The settings of a role, beside `settings.json`. Versions from before may not
+/// have it.
 pub const ROLE_SETTINGS: &str = "role-settings.json";
+
+/// The plugin of Engram, beside them, when the base has it.
+pub const ENGRAM_FOLDER: &str = "engram";
 
 /// Builds `out` from `base`. Both are absolute, real paths, and `out` is where
 /// the clients will read it: its files name that path. The hooks run
 /// `gentle_ai`, but Momentum's run `generator`, the one that wrote `base`:
-/// another may not know them. `overlay` holds block names and the bodies that
-/// replace them.
+/// another may not know them. A session uses `engram` when
+/// `base` has no plugin of Engram's. `overlay` holds block names and the bodies
+/// that replace them.
 pub fn build(
     base: &Path,
     out: &Path,
     gentle_ai: &Path,
     generator: &Path,
+    engram: &Path,
     overlay: &[(&str, &str)],
 ) -> Result<()> {
-    claude(base, &out.join("claude"), gentle_ai, generator, overlay)?;
+    claude(
+        base,
+        &out.join("claude"),
+        gentle_ai,
+        generator,
+        engram,
+        overlay,
+    )?;
     antigravity(base, &out.join("gemini"), overlay)
 }
 
@@ -60,6 +73,7 @@ fn claude(
     out: &Path,
     gentle_ai: &Path,
     generator: &Path,
+    engram: &Path,
     overlay: &[(&str, &str)],
 ) -> Result<()> {
     let home = base.join(".claude");
@@ -85,7 +99,19 @@ fn claude(
         }),
     )?;
 
-    let prompt = replace_blocks(&read(&home.join("CLAUDE.md"))?, overlay)
+    let engrams = engram_plugin(base);
+    // gentle-ai gives Claude a short protocol of Engram: the plugin has the
+    // rest. Without it, the one gentle-ai gives Antigravity is whole.
+    let guidance = [".gemini", "config", "gentle-ai", "guidance.md"];
+    let guidance = guidance.iter().fold(base.to_owned(), |dir, p| dir.join(p));
+    let guidance = std::fs::read_to_string(guidance).unwrap_or_default();
+    let whole = guidance
+        .split_once("<!-- gentle-ai:engram-protocol -->\n")
+        .and_then(|(_, rest)| rest.split_once("<!-- /gentle-ai:engram-protocol -->"))
+        .filter(|_| engrams.is_none())
+        .map(|(body, _)| ("engram-protocol", body));
+    let prompt = replace_blocks(&read(&home.join("CLAUDE.md"))?, whole.as_slice())
+        .and_then(|prompt| replace_blocks(&prompt, overlay))
         .map_err(|error| anyhow!("Claude: {error}"))?;
     // The persona block leaves the tone to the active output style. That one
     // is a setting of the user's, so its text goes with the instructions.
@@ -110,16 +136,59 @@ fn claude(
         .cloned()
         .with_context(|| format!("{} has no hooks.", path.display()))?;
     // For the agents that `run_agent` starts: Momentum is for who has the
-    // whole request.
+    // whole request, and a session of Engram for who talks with the user.
     let mut role = hooks.clone();
     drop_hooks(&mut role, MOMENTUM);
-    if role != hooks {
-        run_hooks_with(&mut role, gentle_ai, generator, cfg!(windows));
-        drop_empty(&mut role);
-        write_json(&out.join(ROLE_SETTINGS), &json!({ "hooks": role }))?;
-    }
+    run_hooks_with(&mut role, gentle_ai, generator, cfg!(windows));
+    drop_empty(&mut role);
     run_hooks_with(&mut hooks, gentle_ai, generator, cfg!(windows));
-    write_json(&out.join("settings.json"), &json!({ "hooks": hooks }))
+    match engrams {
+        Some(plugin) => copy_tree(&plugin, &out.join(ENGRAM_FOLDER), &[])?,
+        None => add_session(&mut hooks, engram),
+    }
+    for (name, hooks) in [(ROLE_SETTINGS, role), ("settings.json", hooks)] {
+        // Also here, because a project's own settings win over the environment
+        // it starts with, and these win over them.
+        let env = json!({"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"});
+        write_json(&out.join(name), &json!({ "env": env, "hooks": hooks }))?;
+    }
+    Ok(())
+}
+
+/// The Engram that `mcp`, the file with Claude's servers, runs.
+pub fn engram_of(mcp: &Path) -> Option<PathBuf> {
+    let servers = json(mcp).ok()?;
+    let engram = servers["mcpServers"]["engram"]["command"].as_str()?;
+    Some(engram.into())
+}
+
+/// Engram's plugin in `base`, when its setup left it whole: Claude lists it
+/// last.
+fn engram_plugin(base: &Path) -> Option<PathBuf> {
+    let plugins = base.join(".claude").join("plugins");
+    let list = json(&plugins.join("installed_plugins.json")).ok()?;
+    let mut listed = list["plugins"].as_object()?.iter();
+    let (_, installed) = listed.find(|(name, _)| name.starts_with("engram@"))?;
+    let plugin = PathBuf::from(installed[0]["installPath"].as_str()?);
+    let hooks = plugin.join("hooks").join("hooks.json");
+    hooks.is_file().then_some(plugin)
+}
+
+/// Has `engram` register the conversation and tell its id when it starts and
+/// after each compaction. The memories aren't given: the prompt says how to
+/// look for them when they're needed. With `args` Claude starts it without a
+/// shell. One that fails or takes too long adds nothing.
+fn add_session(hooks: &mut Value, engram: &Path) {
+    let engram = engram.to_string_lossy();
+    let args = ["hook", "claude-session-context"];
+    let group = json!({
+        "matcher": "startup|resume|clear|fork|compact",
+        "hooks": [{"type": "command", "command": engram, "args": args, "timeout": 5}],
+    });
+    match hooks["SessionStart"].as_array_mut() {
+        Some(groups) => groups.push(group),
+        None => hooks["SessionStart"] = json!([group]),
+    }
 }
 
 /// The lists of hooks of every event.
@@ -262,7 +331,11 @@ pub fn validate(base: &Path, out: &Path) -> Result<()> {
         let bytes =
             std::fs::read(&path).with_context(|| format!("Couldn't read {}", path.display()))?;
         let text = String::from_utf8_lossy(&bytes);
-        if let Some(reference) = forbidden.iter().find(|r| text.contains(r.as_str())) {
+        // Engram's plugin, which goes as it came, says where Claude's folder
+        // usually is.
+        let engrams = path.starts_with(claude.join(ENGRAM_FOLDER));
+        let mut forbidden = forbidden.iter().skip(if engrams { 2 } else { 0 });
+        if let Some(reference) = forbidden.find(|r| text.contains(r.as_str())) {
             bail!("{} still points to {reference}.", path.display());
         }
         if path
@@ -385,11 +458,13 @@ fn json(path: &Path) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::super::fixture::{
-        TempDir, at, base_5_1_0, base_5_4_0, block, read, snapshot, write,
+        ENGRAM_PLUGIN, TempDir, add_engram, at, base_5_1_0, base_5_4_0, block, read, snapshot,
+        write,
     };
     use super::*;
 
     const GENTLE_AI: &str = "/opt/gentle-ai";
+    const ENGRAM: &str = "/opt/engram";
 
     /// A temporary folder with a `base` already generated.
     fn generated(fixture: fn(&Path)) -> (TempDir, PathBuf, PathBuf) {
@@ -417,7 +492,15 @@ mod tests {
         ] {
             let (_dir, base, out) = generated(fixture);
             let before = snapshot(&base);
-            build(&base, &out, Path::new(GENTLE_AI), Path::new(GENTLE_AI), &[]).unwrap();
+            build(
+                &base,
+                &out,
+                Path::new(GENTLE_AI),
+                Path::new(GENTLE_AI),
+                Path::new(ENGRAM),
+                &[],
+            )
+            .unwrap();
             validate(&base, &out).unwrap();
             assert!(snapshot(&base) == before, "the base changed");
 
@@ -428,6 +511,7 @@ mod tests {
                 "claude/plugin/skills/_shared/verify.md",
                 "claude/plugin/skills/go-testing/SKILL.md",
                 "claude/prompt.md",
+                "claude/role-settings.json",
                 "claude/settings.json",
                 "gemini/antigravity-cli/settings.json",
                 "gemini/config/agents/jd-fix-agent.md",
@@ -492,7 +576,15 @@ mod tests {
     fn hooks_run_the_given_gentle_ai_and_nothing_else_of_the_settings_stays() {
         let (_dir, base, out) = generated(base_5_1_0);
         let gentle_ai = r"C:\Program Files\it's\gentle-ai.exe";
-        build(&base, &out, Path::new(gentle_ai), Path::new(GENTLE_AI), &[]).unwrap();
+        build(
+            &base,
+            &out,
+            Path::new(gentle_ai),
+            Path::new(GENTLE_AI),
+            Path::new(ENGRAM),
+            &[],
+        )
+        .unwrap();
         let (stop, telemetry) = if cfg!(windows) {
             (
                 json!({"command": gentle_ai, "args": ["review", "stop-hook", "--agent", "claude-code"], "timeout": 60, "type": "command"}),
@@ -505,20 +597,77 @@ mod tests {
                 json!({"command": format!("{quoted} telemetry runtime claude --json"), "type": "command"}),
             )
         };
-        assert_eq!(
-            json(&out.join("claude").join("settings.json")).unwrap(),
-            json!({"hooks": {
-                "Stop": [
-                    {"hooks": [stop], "matcher": ""},
-                    {"hooks": [telemetry], "matcher": ""},
-                ],
-                "UserPromptSubmit": [
-                    {"hooks": [
-                        {"command": "echo hi", "type": "command"},
-                    ], "matcher": ""},
-                ],
-            }})
+        // For a session and for a role.
+        for name in ["settings.json", ROLE_SETTINGS] {
+            let mut settings = json(&out.join("claude").join(name)).unwrap();
+            settings["hooks"]
+                .as_object_mut()
+                .unwrap()
+                .remove("SessionStart");
+            assert_eq!(
+                settings,
+                json!({"env": {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}, "hooks": {
+                    "Stop": [
+                        {"hooks": [stop], "matcher": ""},
+                        {"hooks": [telemetry], "matcher": ""},
+                    ],
+                    "UserPromptSubmit": [
+                        {"hooks": [
+                            {"command": "echo hi", "type": "command"},
+                        ], "matcher": ""},
+                    ],
+                }}),
+                "{name}"
+            );
+        }
+    }
+
+    /// Engram runs without a shell, so its path goes as it is. This one isn't
+    /// there: what is written never depends on its version, because updating
+    /// it in place doesn't make the harness again.
+    #[test]
+    fn a_session_is_registered_in_engram_and_a_role_is_not() {
+        let engram = r#"/my "own" engram's/engram"#;
+        let settings = |base: &Path, out: &Path, name: &str| {
+            build(
+                base,
+                out,
+                Path::new(GENTLE_AI),
+                Path::new(GENTLE_AI),
+                Path::new(engram),
+                &[],
+            )
+            .unwrap();
+            json(&out.join("claude").join(name)).unwrap()["hooks"]["SessionStart"].take()
+        };
+        let args = ["hook", "claude-session-context"];
+        let registers = json!({
+            "matcher": "startup|resume|clear|fork|compact",
+            "hooks": [{"type": "command", "command": engram, "args": args, "timeout": 5}],
+        });
+        let (_dir, base, out) = generated(base_5_1_0);
+        assert_eq!(settings(&base, &out, "settings.json"), json!([registers]));
+        assert_eq!(settings(&base, &out, ROLE_SETTINGS), Value::Null);
+
+        // Beside the one of gentle-ai 5.5.1.
+        let path = base.join(".claude").join("settings.json");
+        let mut own = json(&path).unwrap();
+        let mut review = own["hooks"]["Stop"][0].clone();
+        review["matcher"] = json!("startup|resume|clear|compact");
+        own["hooks"]["SessionStart"] = json!([review]);
+        write_json(&path, &own).unwrap();
+        run_hooks_with(
+            &mut own["hooks"],
+            Path::new(GENTLE_AI),
+            Path::new(GENTLE_AI),
+            cfg!(windows),
         );
+        let review = own["hooks"]["SessionStart"][0].take();
+        assert_eq!(
+            settings(&base, &out, "settings.json"),
+            json!([review, registers])
+        );
+        assert_eq!(settings(&base, &out, ROLE_SETTINGS), json!([review]));
     }
 
     #[test]
@@ -551,6 +700,7 @@ mod tests {
             &out,
             Path::new(GENTLE_AI),
             Path::new(GENTLE_AI),
+            Path::new(ENGRAM),
             &[("orchestrator", "Ours, in `~/.claude/skills`.\n")],
         )
         .unwrap();
@@ -577,6 +727,96 @@ mod tests {
         );
     }
 
+    /// gentle-ai gives Claude a short one, which leaves the rest to a hook of
+    /// Engram's plugin.
+    #[test]
+    fn claude_gets_the_full_protocol_of_engram_when_the_base_has_it() {
+        let (_dir, base, out) = generated(base_5_4_0);
+        let prompt = || {
+            build(
+                &base,
+                &out,
+                Path::new(GENTLE_AI),
+                Path::new(GENTLE_AI),
+                Path::new(ENGRAM),
+                &[],
+            )
+            .unwrap();
+            validate(&base, &out).unwrap();
+            read(&out, "claude/prompt.md")
+        };
+        let short = prompt();
+        assert!(short.contains(&block("engram-protocol", "Save to memory.")));
+
+        let full = block("engram-protocol", "All of it.\n\nIn `~/.claude/skills`.");
+        let path = ".gemini/config/gentle-ai/guidance.md";
+        write(&base, path, &format!("Rules.\n\n{full}\nMore."));
+        let skills = format!("{}/claude/plugin/skills", slashes(&out));
+        let full = full.replace("~/.claude/skills", &skills);
+        let expected = short.replace(&block("engram-protocol", "Save to memory."), &full);
+        assert_eq!(prompt(), expected);
+
+        std::fs::remove_file(at(&base, path)).unwrap();
+        assert_eq!(prompt(), short);
+    }
+
+    /// It has hooks and the protocol of its own: nothing goes twice.
+    #[test]
+    fn the_plugin_of_engram_goes_as_it_came_and_replaces_our_hooks() {
+        let (_dir, base, out) = generated(base_5_4_0);
+        let build = || {
+            build(
+                &base,
+                &out,
+                Path::new(GENTLE_AI),
+                Path::new(GENTLE_AI),
+                Path::new(ENGRAM),
+                &[],
+            )
+            .unwrap();
+            validate(&base, &out).unwrap();
+            let settings = json(&out.join("claude").join("settings.json")).unwrap();
+            settings["hooks"]["SessionStart"].is_array()
+        };
+        let guidance = block("engram-protocol", "All of it.");
+        write(&base, ".gemini/config/gentle-ai/guidance.md", &guidance);
+        add_engram(&base);
+        let plugin = at(&base, ENGRAM_PLUGIN);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let script = plugin.join("scripts").join("start.sh");
+            std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // One that was cut: Claude lists it when all of it is there.
+        let listed = ".claude/plugins/installed_plugins.json";
+        let list = read(&base, listed);
+        std::fs::remove_file(at(&base, listed)).unwrap();
+        assert!(build());
+        assert!(!out.join("claude").join(ENGRAM_FOLDER).exists());
+        assert!(read(&out, "claude/prompt.md").contains(&guidance));
+
+        write(&base, listed, &list.replace("$HOME", &slashes(&base)));
+        assert!(!build());
+        let came = |dir: &Path| -> Vec<_> {
+            let files = snapshot(dir).into_iter();
+            files
+                .map(|(path, bytes, mode)| {
+                    (path.strip_prefix(dir).unwrap().to_owned(), bytes, mode)
+                })
+                .collect()
+        };
+        assert!(came(&out.join("claude").join(ENGRAM_FOLDER)) == came(&plugin));
+        let prompt = read(&out, "claude/prompt.md");
+        assert!(prompt.contains(&block("engram-protocol", "Save to memory.")));
+        assert!(!prompt.contains("All of it."));
+
+        // It may name the user's folder, and never the base.
+        write(&out, "claude/engram/scripts/start.sh", &slashes(&base));
+        let error = validate(&base, &out).unwrap_err().to_string();
+        assert!(error.contains("still points to"), "{error}");
+    }
+
     #[test]
     fn a_block_a_client_lacks_or_repeats_is_named() {
         let error = |change: fn(&Path)| {
@@ -587,6 +827,7 @@ mod tests {
                 &out,
                 Path::new(GENTLE_AI),
                 Path::new(GENTLE_AI),
+                Path::new(ENGRAM),
                 &[("persona", "x"), ("engram-protocol", "x")],
             )
             .unwrap_err()
@@ -629,7 +870,15 @@ mod tests {
             let script = at(&at(&base, tree), script);
             std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        build(&base, &out, Path::new(GENTLE_AI), Path::new(GENTLE_AI), &[]).unwrap();
+        build(
+            &base,
+            &out,
+            Path::new(GENTLE_AI),
+            Path::new(GENTLE_AI),
+            Path::new(ENGRAM),
+            &[],
+        )
+        .unwrap();
         for tree in ["claude/plugin", "gemini/config"] {
             let mode = std::fs::metadata(at(&at(&out, tree), script))
                 .unwrap()
@@ -682,7 +931,15 @@ mod tests {
         ];
         for (path, damage, expected) in cases {
             let (_dir, base, out) = generated(base_5_1_0);
-            build(&base, &out, Path::new(GENTLE_AI), Path::new(GENTLE_AI), &[]).unwrap();
+            build(
+                &base,
+                &out,
+                Path::new(GENTLE_AI),
+                Path::new(GENTLE_AI),
+                Path::new(ENGRAM),
+                &[],
+            )
+            .unwrap();
             damage(&base, &at(&out, path));
             let error = validate(&base, &out).unwrap_err().to_string();
             assert!(error.contains(expected), "{path}: {error}");

@@ -31,7 +31,7 @@ pub fn install(gentle_ai: &GentleAi, root: &Path, home: &Path) -> Result<()> {
 
 fn install_in(gentle_ai: &GentleAi, own: &Path, home: &Path) -> Result<()> {
     std::fs::create_dir(own).with_context(|| format!("Couldn't create {}", own.display()))?;
-    generate::run(gentle_ai, None, own)?;
+    generate::run(gentle_ai, None, false, own)?;
     let made = own.join(".local").join("bin");
     let made = made.join(format!("engram{EXE_SUFFIX}"));
     // Homebrew and Windows have their own places, which last.

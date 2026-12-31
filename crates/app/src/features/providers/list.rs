@@ -17,15 +17,29 @@ impl ProvidersView {
     /// Only positive evidence from an explicitly opened local sign-in.
     /// A failed model listing also produces an unconfigured row.
     pub(crate) fn local_subscription(&self) -> bool {
+        Agent::ALL
+            .into_iter()
+            .any(|agent| self.signed_in_here(agent))
+    }
+
+    /// [`Self::local_subscription`], to `agent`.
+    pub(crate) fn signed_in_here(&self, agent: Agent) -> bool {
         self.machine.is_none()
             && self.remote.is_none()
             && (self
                 .providers
                 .iter()
-                .any(|row| row.configured && Agent::of_provider(&row.id).is_some())
+                .any(|row| row.configured && row.id == agent.provider())
                 || self.flow.as_ref().is_some_and(|flow| {
-                    flow.agent.is_some() && !flow.install && matches!(flow.finished, Some(Ok(())))
+                    flow.agent == Some(agent)
+                        && !flow.install
+                        && matches!(flow.finished, Some(Ok(())))
                 }))
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn list_for_test(&mut self, providers: Vec<ProviderInfo>) {
+        self.providers = providers;
     }
 
     pub(super) fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -314,7 +328,7 @@ mod tests {
     use gpui_kit::TestAppContext;
     use serde_json::json;
 
-    use super::{Mode, ProviderInfo, ProvidersView};
+    use super::{Agent, Mode, ProviderInfo, ProvidersView};
 
     fn row(id: &str, configured: bool) -> ProviderInfo {
         serde_json::from_value(json!({
@@ -335,6 +349,9 @@ mod tests {
                 assert!(!view.local_subscription());
                 view.providers = vec![row("anthropic", false), row(id, true)];
                 assert!(view.local_subscription());
+                for agent in Agent::ALL {
+                    assert_eq!(view.signed_in_here(agent), agent.provider() == id);
+                }
             }
         });
     }

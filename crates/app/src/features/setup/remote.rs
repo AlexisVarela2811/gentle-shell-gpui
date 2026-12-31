@@ -185,7 +185,8 @@ pub(super) fn run_checks(choice: &Backend, words: &Words) -> Vec<Check> {
                 need,
                 status,
                 fix,
-                subscription: None,
+                subscriptions: Vec::new(),
+                unchecked: None,
             }
         })
         .collect()

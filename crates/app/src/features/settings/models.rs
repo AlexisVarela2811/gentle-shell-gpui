@@ -36,7 +36,11 @@ pub(super) fn models_section(s: &Snapshot, cx: &App) -> Div {
     ))
 }
 
-pub(super) fn providers_section(s: &Snapshot, cx: &mut Context<SettingsView>) -> Div {
+pub(super) fn providers_section(
+    s: &Snapshot,
+    sign_ins: String,
+    cx: &mut Context<SettingsView>,
+) -> Div {
     let none = language::text(cx, "settings.models.none");
     section(
         IconName::Bot,
@@ -56,15 +60,7 @@ pub(super) fn providers_section(s: &Snapshot, cx: &mut Context<SettingsView>) ->
     ))
     .child(row(
         language::text(cx, "settings.models.sign_ins"),
-        if s.sign_ins.is_empty() {
-            none.clone()
-        } else {
-            s.sign_ins
-                .iter()
-                .map(|(p, t)| format!("{p} ({t})"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        },
+        sign_ins,
     ))
     .child(row(
         language::text(cx, "settings.models.custom_providers"),
@@ -87,4 +83,33 @@ pub(super) fn providers_section(s: &Snapshot, cx: &mut Context<SettingsView>) ->
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::OpenProfiles))),
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    /// S3: the default only chooses among Gentle Shell's own providers, and a
+    /// subscription is chosen with a default profile.
+    #[test]
+    fn the_default_model_promises_no_subscription() {
+        let catalog = gentle_core::locale::Catalog::builtin();
+        for (language, says) in [
+            (
+                "en",
+                ["Gentle Shell's own", "subscription", "default profile"],
+            ),
+            (
+                "es",
+                [
+                    "propios de Gentle Shell",
+                    "suscripción",
+                    "perfil predeterminado",
+                ],
+            ),
+        ] {
+            let text = catalog.text(language, "settings.models.default_model_fallback");
+            for part in says {
+                assert!(text.contains(part), "{language}: {text}");
+            }
+        }
+    }
 }

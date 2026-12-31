@@ -67,7 +67,7 @@ impl SettingsView {
             }
             SettingsPage::ModelsProviders => snapshot.map(|s| {
                 page_
-                    .child(models::providers_section(s, cx))
+                    .child(models::providers_section(s, self.sign_ins_text(s, cx), cx))
                     .children(self.bridge_section(s, cx))
             }),
             SettingsPage::DevicesDevices => Some(devices::devices(self, cx)),

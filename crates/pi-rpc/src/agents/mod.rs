@@ -44,6 +44,7 @@ pub use log::last_agent;
 pub use login::changed as sign_in_changed;
 pub use models::{Refused, offered, translator};
 pub use profile::starting_model;
+pub(crate) use shell::bash;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -121,6 +122,10 @@ struct Options {
     mcp_config: Option<PathBuf>,
     settings: Option<PathBuf>,
     plugin_dir: Option<PathBuf>,
+    /// Engram's plugin and the Engram it runs. A role has none: it isn't who
+    /// talks with the user.
+    engram_plugin: Option<PathBuf>,
+    engram: Option<PathBuf>,
     system_prompt: Option<PathBuf>,
     // For agy.
     gemini_dir: Option<PathBuf>,
@@ -173,6 +178,8 @@ impl Options {
             mcp_config: None,
             settings: None,
             plugin_dir: None,
+            engram_plugin: None,
+            engram: None,
             system_prompt: None,
             gemini_dir: None,
             app_data_dir: None,
@@ -243,6 +250,10 @@ impl Options {
             None => harness.claude_settings,
         });
         self.plugin_dir.get_or_insert(harness.claude_plugin);
+        if self.role_prompt.is_none() {
+            self.engram_plugin = harness.claude_engram;
+            self.engram = harness.engram;
+        }
         self.system_prompt.get_or_insert(harness.claude_prompt);
         // Its data folder is relative to its own `gemini`, no other.
         if self.gemini_dir.is_none() {

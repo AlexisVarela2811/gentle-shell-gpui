@@ -880,6 +880,35 @@ impl SessionView {
         Some((need, language::text(cx, key).replace("{agent}", &name)))
     }
 
+    /// Whether the tab's agent runs on this computer, not on another machine
+    /// nor in WSL, a container or through a command.
+    pub(crate) fn runs_here(&self) -> bool {
+        let here = gentle_core::remote_machines::THIS_MACHINE;
+        self.remote.as_ref().is_none_or(|at| at.machine == here)
+            && self.credential_backend() == gentle_core::backend::Backend::Local
+    }
+
+    /// Whether somebody is signed in to `agent` on this computer, as the list
+    /// of models of its server says; `None` when it doesn't, or the tab runs
+    /// elsewhere.
+    pub(crate) fn signed_in_here(&self, agent: Agent) -> Option<bool> {
+        // Claude lists its models to its own tab signed in or not.
+        if !self.runs_here()
+            || !self.models.loaded
+            || self.agent == Some(Agent::Claude) && agent == Agent::Claude
+        {
+            return None;
+        }
+        let provider = agent.provider();
+        if (self.models.available.iter()).any(|model| model.provider == provider) {
+            return Some(true);
+        }
+        let mut missing = self.models.missing.iter();
+        missing
+            .any(|missing| missing.provider == provider && missing.sign_in)
+            .then_some(false)
+    }
+
     /// Somebody signed in to Claude or Antigravity where the session runs, or
     /// installed it: one that stopped for want of that starts again, and the
     /// others read the models there are now.
@@ -1370,6 +1399,21 @@ impl SessionView {
         self.backend.pending_session = None;
         self.backend.status = state::BackendStatus::Starting;
         self.backend.launching_session = Some(path);
+    }
+
+    /// Its list of models came, as `get_available_models` answers it.
+    #[cfg(all(test, unix))]
+    pub(crate) fn models_for_test(&mut self, data: &serde_json::Value) {
+        let all = |key: &str| data[key].as_array().cloned().unwrap_or_default();
+        let models = all("models");
+        self.models.available = (models.iter())
+            .filter_map(state::ModelInfo::parse)
+            .collect();
+        let missing = all("unavailable");
+        self.models.missing = (missing.iter())
+            .filter_map(state::MissingModels::parse)
+            .collect();
+        self.models.loaded = true;
     }
 
     /// The conversation file its running backend has open now: `None`

@@ -63,7 +63,9 @@ fn claude_says_its_models_and_leaves_no_conversation() {
     let folder = Folder::of("claude");
     let (code, stdout, stderr) = list(&folder, "claude");
     assert_eq!((code, &*stderr), (Some(0), ""));
-    assert!(!folder.read("env").contains("CLAUDE_CODE_ENABLE_TODO_TOOLS"));
+    let env = folder.read("env");
+    assert!(!env.contains("CLAUDE_CODE_ENABLE_TODO_TOOLS"));
+    assert!(env.contains("CLAUDE_CODE_DISABLE_AUTO_MEMORY=1\n"));
     let said: Value = serde_json::from_str(&stdout).unwrap();
     // As its session gives them.
     let mut pi = folder.start();
@@ -75,6 +77,7 @@ fn claude_says_its_models_and_leaves_no_conversation() {
     let args = folder.read("args-1");
     let args: Vec<_> = args.lines().collect();
     assert!(args.contains(&"--no-session-persistence"));
+    assert!(!args.contains(&"--settings"), "it has no hooks");
     assert!(!folder.dir.join("harness").exists(), "it needs none");
     let sources = args.iter().position(|arg| *arg == "--setting-sources");
     assert_eq!(args[sources.unwrap() + 1], "", "no settings of a project");

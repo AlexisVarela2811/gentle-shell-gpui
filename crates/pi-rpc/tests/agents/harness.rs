@@ -102,8 +102,65 @@ fn a_role_starts_with_its_own_settings() {
         if agent == "claude" {
             assert!(has_pair(&args(&folder), "--settings", &one_for_all));
         }
-        assert!(!child.read("env").contains("CLAUDE_CODE_ENABLE_TODO_TOOLS"));
+        let env = child.read("env");
+        assert!(!env.contains("CLAUDE_CODE_ENABLE_TODO_TOOLS"));
+        assert!(env.contains("CLAUDE_CODE_DISABLE_AUTO_MEMORY=1\n"));
     }
+}
+
+/// The user talks with a session; a role would be one more in Engram.
+#[test]
+fn only_a_session_has_engrams_plugin_and_finds_engram() {
+    let child = Folder::of("claude");
+    child.script(0, &answers("Hi"));
+    let mut folder = session("claude", &[&child]);
+    let (root, out) = harness(&folder);
+    let claude = out.join("claude");
+    let plugin = claude.join("engram");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(claude.join("role-settings.json"), "{}").unwrap();
+    let name = format!("engram{}", std::env::consts::EXE_SUFFIX);
+    let engram = folder.dir.join("its own").join(&name);
+    let mcp = json!({"mcpServers": {"engram": {"command": engram, "args": ["mcp"]}}});
+    std::fs::write(claude.join("mcp.json"), mcp.to_string()).unwrap();
+    let there = folder.dir.join("there");
+    std::fs::create_dir(&there).unwrap();
+    // The role's Claude first, and none of this computer's Engram.
+    let given = [child.dir.clone(), there.clone()];
+    let joined = std::env::join_paths(&given).unwrap();
+    folder.vars.push(("PATH", joined));
+
+    let path = |folder: &Folder| {
+        let env = folder.read("env");
+        let mut lines = env.lines();
+        let path = lines.find_map(|line| {
+            let (name, value) = line.split_once('=')?;
+            name.eq_ignore_ascii_case("PATH").then(|| value.to_owned())
+        });
+        std::env::split_paths(&path.unwrap()).collect::<Vec<_>>()
+    };
+    let options = ["--wait-ms", LONG, "--harness", &root];
+    let mut pi = folder.start_with(&options);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    let own = claude.join("plugin").display().to_string();
+    let plugin = plugin.display().to_string();
+    assert!(has_pair(&args(&folder), "--plugin-dir", &own));
+    assert!(has_pair(&args(&folder), "--plugin-dir", &plugin));
+    let its = engram.parent().unwrap().to_path_buf();
+    assert_eq!(path(&folder), [&given[..], &[its]].concat());
+
+    let (said, failed) = mcp.run("run_agent", task("explorer", "x"));
+    assert!(!failed, "{said}");
+    assert!(has_pair(&args(&child), "--plugin-dir", &own));
+    assert!(!args(&child).contains(&plugin));
+    drop(mcp);
+    pi.finish();
+
+    // One that is there stays the one.
+    std::fs::copy(folder.program(), there.join(name)).unwrap();
+    let mut pi = folder.start_with(&options);
+    pi.get(json!({"type": "get_available_models"}));
+    assert_eq!(path(&folder), given);
 }
 
 #[test]

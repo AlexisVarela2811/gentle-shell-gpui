@@ -29,6 +29,8 @@ pub struct Binaries {
     pub engram: Option<PathBuf>,
     /// `None` when Gentle Shell's gentle-pi has none: the harness goes without.
     pub design: Option<DesignSkills>,
+    /// Whether there is all that Engram needs to set itself up for Claude.
+    pub engram_setup: bool,
 }
 
 /// Gentle Design's skill and the one it reads. They come with gentle-pi:
@@ -59,6 +61,10 @@ pub fn find(cwd: &Path) -> Result<Binaries> {
             installed_engram(&home, local)
         }),
         design: crate::gentle_pi_root(&spec).and_then(|package| design(&package)),
+        engram_setup: ["claude", "jq", "curl"]
+            .iter()
+            .all(|name| crate::find_program(name).is_some())
+            && crate::agents::bash().is_ok(),
     })
 }
 
