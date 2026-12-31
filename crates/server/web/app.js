@@ -4020,6 +4020,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     items: [],
     tools: new Map(),
     streamIx: null,
+    loadedAnswer: null, // the `timestamp` of the snapshot's newest answer, until another one comes
     questions: new Map(), // id -> {req, busy, error, done, draft}
     working: false,
     startedAt: null,
@@ -4056,6 +4057,13 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
       touch(item);
     }
     c.streamIx = null;
+  }
+
+  // An answer being written, `blocks` so far: the records that follow go to it.
+  function startAnswer(blocks) {
+    push({ kind: 'assistant', id: sayId(), blocks, streaming: true, error: null });
+    c.streamIx = c.items.length - 1;
+    c.loadedAnswer = null;
   }
 
   function settleTools() {
@@ -4226,6 +4234,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     const messages = Array.isArray(snap?.messages) ? snap.messages : [];
     // A call with no result yet is still running while the agent streams.
     const streaming = Boolean(snap?.state?.isStreaming);
+    c.loadedAnswer = messages.findLast((m) => m?.role === 'assistant')?.timestamp ?? null;
     for (const item of itemsOf(messages, streaming, 0)) {
       push(item);
       if (item.kind !== 'tool') continue;
@@ -4298,18 +4307,14 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           if (text != null) push({ kind: 'user', text, images: imagesOf(m.content) });
         } else if (m.role === 'assistant') {
           closeStream();
-          push({ kind: 'assistant', id: sayId(), blocks: blocksOf(m.content), streaming: true, error: null });
-          c.streamIx = c.items.length - 1;
+          startAnswer(blocksOf(m.content));
         }
         break;
       }
       case 'message_update': {
         const update = r.assistantMessageEvent || {};
-        if (c.streamIx == null) {
-          // Attached mid-message: the snapshot didn't hold it yet.
-          push({ kind: 'assistant', id: sayId(), blocks: [], streaming: true, error: null });
-          c.streamIx = c.items.length - 1;
-        }
+        // Attached mid-message: the snapshot didn't hold it yet.
+        if (c.streamIx == null) startAnswer([]);
         const item = c.items[c.streamIx];
         const at = Number(update.contentIndex) || 0;
         // Blocks before this one that the stream hasn't described yet.
@@ -4337,7 +4342,13 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         const m = r.message || {};
         if (m.role === 'custom') {
           if (m.display !== false && textOf(m.content).trim()) push(customItem(m));
-        } else if (m.role === 'assistant' && c.streamIx != null) {
+        } else if (m.role === 'assistant') {
+          // Pi adds the finished answer to its messages before it writes this
+          // record: a snapshot taken in between already holds it.
+          const loaded = c.loadedAnswer;
+          c.loadedAnswer = null;
+          if (loaded != null && loaded === m.timestamp) break;
+          if (c.streamIx == null) startAnswer([]);
           const item = c.items[c.streamIx];
           item.blocks = blocksOf(m.content);
           item.streaming = false;

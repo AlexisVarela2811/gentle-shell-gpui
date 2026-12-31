@@ -201,6 +201,9 @@ pub struct Transcript {
     running_shells: usize,
     /// Tool items still [`ToolStatus::Running`].
     running_tools: usize,
+    /// The `timestamp` of the newest answer of the conversation just loaded,
+    /// until another answer comes: its `message_end` may still be on its way.
+    loaded_answer: Option<u64>,
 }
 
 impl Default for Transcript {
@@ -218,6 +221,7 @@ impl Default for Transcript {
             }),
             running_shells: 0,
             running_tools: 0,
+            loaded_answer: None,
         }
     }
 }
@@ -596,6 +600,7 @@ impl Transcript {
         self.streaming = None;
         self.running_shells = 0;
         self.running_tools = 0;
+        self.loaded_answer = None;
         self.dirty = Some(Dirty {
             from: 0,
             reset: true,
@@ -619,6 +624,7 @@ impl Transcript {
                 Some("assistant") => {
                     self.message_start(message);
                     self.message_end(message);
+                    self.loaded_answer = message["timestamp"].as_u64();
                     for block in message["content"].as_array().into_iter().flatten() {
                         if block["type"] != "toolCall" {
                             continue;
@@ -724,20 +730,32 @@ impl Transcript {
             }
             Some("assistant") => {
                 self.close_stream();
-                self.push(Item::Assistant {
-                    blocks: parse_blocks(&message["content"]),
-                    streaming: true,
-                    error: None,
-                });
-                self.streaming = Some(self.items.len() - 1);
+                self.start_answer(parse_blocks(&message["content"]));
             }
             _ => {}
         }
     }
 
+    /// Show an answer being written, `blocks` so far; the events that follow
+    /// go to it.
+    fn start_answer(&mut self, blocks: Vec<Block>) -> usize {
+        self.loaded_answer = None;
+        self.push(Item::Assistant {
+            blocks,
+            streaming: true,
+            error: None,
+        });
+        let index = self.items.len() - 1;
+        self.streaming = Some(index);
+        index
+    }
+
     fn message_update(&mut self, update: &Value) {
-        let Some(stream_ix) = self.streaming else {
-            return;
+        // Loaded mid-answer: Pi's `get_messages` leaves out the one still
+        // being written, and its `message_start` came before the load.
+        let stream_ix = match self.streaming {
+            Some(index) => index,
+            None => self.start_answer(Vec::new()),
         };
         let Some(Item::Assistant { blocks, .. }) = self.items.get_mut(stream_ix) else {
             return;
@@ -778,9 +796,18 @@ impl Transcript {
         if message["role"] != "assistant" {
             return;
         }
-        let Some(index) = self.streaming.take() else {
+        // Pi adds the finished answer to its messages before it writes this
+        // event, so a load in between already has it.
+        let loaded = self.loaded_answer.take();
+        if loaded.is_some() && loaded == message["timestamp"].as_u64() {
             return;
+        }
+        // Loaded without it, after its last update: it is shown here.
+        let index = match self.streaming {
+            Some(index) => index,
+            None => self.start_answer(Vec::new()),
         };
+        self.streaming = None;
         if let Some(Item::Assistant {
             blocks,
             streaming,
@@ -1273,6 +1300,119 @@ mod tests {
             panic!()
         };
         assert!(details.is_null());
+    }
+
+    /// The items a client that loaded `messages` mid-turn shows after `events`.
+    fn joined(messages: &[Value], events: &[Value]) -> Vec<Item> {
+        let mut t = Transcript::default();
+        t.load_messages(messages);
+        apply_all(&mut t, events);
+        assert_eq!(t.streaming_item(), None);
+        t.items
+    }
+
+    /// A client that joins while an answer is being written gets a
+    /// conversation without it, and never sees its `message_start` (#1504).
+    #[test]
+    fn an_answer_joined_midway_is_shown() {
+        let asked = json!({"role":"user","content":"hi"});
+        let end = json!({"type":"message_end","message":{"role":"assistant","timestamp":7,"stopReason":"stop","content":[{"type":"thinking","thinking":""},{"type":"text","text":"Hello"}]}});
+        let update = json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"lo"}});
+        // Joined during its last words, and after them.
+        for events in [vec![update, end.clone()], vec![end]] {
+            let items = joined(std::slice::from_ref(&asked), &events);
+            let [
+                Item::User { .. },
+                Item::Assistant {
+                    blocks,
+                    streaming: false,
+                    error: None,
+                },
+            ] = &items[..]
+            else {
+                panic!("{items:?}")
+            };
+            assert_eq!(
+                blocks,
+                &[Block::Thinking(String::new()), Block::Text("Hello".into())]
+            );
+        }
+    }
+
+    /// Pi lists a finished answer before it writes its `message_end`.
+    #[test]
+    fn an_answer_loaded_before_its_end_is_shown_once() {
+        let answer = |at: u64| json!({"role":"assistant","timestamp":at,"stopReason":"stop","content":[{"type":"text","text":"Done"}]});
+        let end = |at: u64| json!({"type":"message_end","message":answer(at)});
+        assert_eq!(joined(&[answer(7)], &[end(7)]).len(), 1);
+        // The next answer may say the same, even in the same millisecond:
+        // only one event ends the loaded one.
+        assert_eq!(joined(&[answer(7)], &[end(7), end(9)]).len(), 2);
+        assert_eq!(joined(&[answer(7)], &[end(7), end(7)]).len(), 2);
+        // With no time to know it by, showing it is better than losing it.
+        let mut untimed = end(7);
+        untimed["message"]
+            .as_object_mut()
+            .unwrap()
+            .remove("timestamp");
+        assert_eq!(joined(&[], &[untimed]).len(), 1);
+    }
+
+    /// The calls of an answer follow it, once, whether the conversation was
+    /// loaded before the answer ended or just after.
+    #[test]
+    fn an_answer_joined_midway_keeps_its_tool_calls_after_it() {
+        let asked = json!({"role":"user","content":"hi"});
+        let answer = json!({"role":"assistant","timestamp":7,"stopReason":"toolUse","content":[{"type":"text","text":"Looking"},{"type":"toolCall","id":"a","name":"read","arguments":{"path":"x"}}]});
+        let events = [
+            json!({"type":"message_end","message":answer}),
+            json!({"type":"tool_execution_start","toolCallId":"a","toolName":"read","args":{"path":"x"}}),
+            json!({"type":"tool_execution_end","toolCallId":"a","toolName":"read","isError":false,"result":{"content":[{"type":"text","text":"ok"}]}}),
+        ];
+        for messages in [vec![asked.clone()], vec![asked, answer]] {
+            let mut t = Transcript::default();
+            t.load_messages(&messages);
+            t.resume(&messages);
+            apply_all(&mut t, &events);
+            assert!(
+                matches!(
+                    &t.items[..],
+                    [
+                        Item::User { .. },
+                        Item::Assistant {
+                            streaming: false,
+                            ..
+                        },
+                        Item::Tool {
+                            status: ToolStatus::Done,
+                            ..
+                        },
+                    ]
+                ),
+                "{:?}",
+                t.items
+            );
+            assert_eq!(t.running_tools(), 0);
+        }
+    }
+
+    /// Stopped after the conversation was loaded, it shows what it got to say.
+    #[test]
+    fn an_answer_joined_midway_and_stopped_says_so() {
+        let update = json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"lf"}});
+        let end = json!({"type":"message_end","message":{"role":"assistant","timestamp":7,"stopReason":"aborted","content":[{"type":"text","text":"Half"}]}});
+        let settled = json!({"type":"agent_settled","aborted":true});
+        for events in [
+            vec![update, end.clone(), settled.clone()],
+            vec![end, settled],
+        ] {
+            let items = joined(&[], &events);
+            assert!(
+                matches!(&items[..], [Item::Assistant { blocks, streaming: false, error: Some(error) }]
+                    if blocks == &[Block::Text("Half".into())] && error == "Aborted"),
+                "{items:?}"
+            );
+        }
     }
 
     #[test]
