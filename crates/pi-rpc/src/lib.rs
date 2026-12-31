@@ -378,6 +378,19 @@ impl PiProcess {
         self.taps.lock().unwrap().ended
     }
 
+    /// Whether the backend itself exited, though something it left may still
+    /// hold its output open ([`Self::ended`]). Never waits: while it is being
+    /// killed, it hasn't yet.
+    pub fn exited(&self) -> bool {
+        use std::sync::TryLockError;
+        let mut child = match self.child.try_lock() {
+            Ok(child) => child,
+            Err(TryLockError::WouldBlock) => return false,
+            Err(TryLockError::Poisoned(child)) => child.into_inner(),
+        };
+        !matches!(child.try_wait(), Ok(None))
+    }
+
     /// The dialog `id`'s `timeout` passed unanswered: Pi resolved it as a
     /// cancel. Nothing is written; the taps get the cancel unless it already
     /// ended (see [`Self::tap`]), and later taps no longer get the dialog.

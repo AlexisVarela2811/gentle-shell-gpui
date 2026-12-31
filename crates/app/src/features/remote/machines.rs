@@ -845,6 +845,7 @@ impl Machine {
             info.since,
             info.error.as_deref(),
             info.restored,
+            info.interrupted,
             info.hibernated,
             self.last_seen,
             crate::features::usage::now_ms().max(0) as u64,

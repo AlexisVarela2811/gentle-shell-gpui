@@ -34,6 +34,10 @@ const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 /// How long the server may take to answer a client here.
 const ANSWER_DEADLINE: Duration = Duration::from_secs(10);
 
+/// How long the server may take to stop: its agents have that of
+/// `Server::stop` to end their turns, name their conversations and exit.
+const STOP_DEADLINE: Duration = Duration::from_secs(30);
+
 /// What an SSH session sets to say "you are inside me". The server outlives
 /// whatever started it, which is often `stdio` run over SSH by another
 /// machine's Desktop, so it never keeps them: its sessions, local ones
@@ -339,10 +343,10 @@ pub fn stop(paths: &Paths) -> Result<()> {
         return Ok(());
     };
     connection.send(&json!({"type": "stop_server"}))?;
-    let until = Instant::now() + ANSWER_DEADLINE;
+    let until = Instant::now() + STOP_DEADLINE;
     while local::connect(paths).is_ok() || local::lock_held(paths) {
         if Instant::now() >= until {
-            bail!("the server did not stop within {ANSWER_DEADLINE:?}");
+            bail!("the server did not stop within {STOP_DEADLINE:?}");
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -576,13 +580,21 @@ pub fn list(paths: &Paths, json: bool) -> Result<()> {
         .into_iter()
         .filter(|session| !session.closed)
         .collect();
-    let state = |session: &relay::SessionInfo| session.activity.map_or("", |a| a.as_str());
+    let state = |session: &relay::SessionInfo| match session.activity {
+        Some(relay::Activity::Idle) if session.interrupted => "interrupted",
+        activity => activity.map_or("", |a| a.as_str()),
+    };
     if json {
         let entries: Vec<serde_json::Value> = sessions
             .iter()
             .map(|session| {
-                json!({"id": session.id, "state": session.activity.map(|a| a.as_str()),
-                    "title": session.title, "cwd": session.cwd})
+                let mut entry = json!({"id": session.id,
+                    "state": session.activity.map(|a| a.as_str()),
+                    "title": session.title, "cwd": session.cwd});
+                if session.interrupted {
+                    entry["interrupted"] = json!(true);
+                }
+                entry
             })
             .collect();
         println!("{}", serde_json::Value::Array(entries));

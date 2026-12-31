@@ -1400,6 +1400,7 @@ impl SessionView {
         } else {
             self.transcript.running = false;
         }
+        self.interrupted = snapshot["interrupted"] == true;
         if let Some((prompt, said)) = in_flight {
             let items = &self.transcript.items;
             let (times, last) = prompt.said_last(items);

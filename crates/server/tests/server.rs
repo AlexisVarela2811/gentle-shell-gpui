@@ -5329,6 +5329,558 @@ fn stop_ends_the_server_and_its_sessions() {
     assert!(String::from_utf8_lossy(&status.stdout).starts_with("not running"));
 }
 
+/// The server run by the test itself, which can kill it; stopped with it.
+struct Killable(std::process::Child);
+
+impl Killable {
+    /// Started, and not waited for.
+    fn spawn(scratch: &Scratch, args: &[&str]) -> Self {
+        scratch
+            .command("run")
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(Self)
+            .unwrap()
+    }
+
+    /// Started, and answering: until then a client would start another one.
+    fn run(scratch: &Scratch, args: &[&str]) -> Self {
+        let mut server = Self::spawn(scratch, args);
+        for _ in 0..400 {
+            let status = scratch.command("status").output().unwrap();
+            if status.stdout.starts_with(b"running;") {
+                return server;
+            }
+            // One killed as it forked an agent leaves its lock to that child
+            // until it execs: this one found it taken, and is started again.
+            if server.0.try_wait().unwrap().is_some() {
+                server = Self::spawn(scratch, args);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("the server did not start");
+    }
+
+    /// SIGKILL: it saves and says nothing.
+    fn kill(mut self) {
+        self.0.kill().unwrap();
+        self.0.wait().unwrap();
+    }
+}
+
+impl Drop for Killable {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A new session in the scratch's folder `name`.
+fn open_in(scratch: &Scratch, client: &Connection, name: &str) -> String {
+    let folder = scratch.0.join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    client
+        .send(&relay::open(name, folder.to_str().unwrap()))
+        .unwrap();
+    next(client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// #703: a turn the server's end cut is said to every client that comes
+/// back, until the session runs again; one at rest then has nothing cut.
+fn a_cut_turn_is_told(name: &str, end: impl Fn(&Scratch, Killable)) {
+    let scratch = Scratch::new(name);
+    let server = Killable::run(&scratch, &[]);
+    let client = scratch.client();
+    let cut = open_in(&scratch, &client, "cut");
+    let rest = open_in(&scratch, &client, "rest");
+    for (session, command) in [(&cut, "run"), (&rest, "run"), (&rest, "settle")] {
+        client.send(&relay::attach(session)).unwrap();
+        let request = relay::request(session, "1", json!({"type": command}));
+        client.send(&request).unwrap();
+        next(&client, "response");
+        client.send(&relay::detach(session)).unwrap();
+        next(&client, "detached");
+    }
+    let listed = |client: &Connection, session: &str, state: &str| {
+        client.send(&json!({"type": "list"})).unwrap();
+        entry_where(client, session, |entry| entry["state"] == state)
+    };
+    listed(&client, &cut, "working");
+    listed(&client, &rest, "idle");
+    end(&scratch, server);
+    drop(client);
+
+    // Nobody looked before the second end: it is still told after it.
+    let server = Killable::run(&scratch, &[]);
+    server.kill();
+    let port = free_port();
+    let web = format!("--web={port}");
+    let _server = Killable::run(&scratch, &[&web, "--web-local"]);
+    let client = scratch.client();
+    client.send(&relay::make_host(&[])).unwrap();
+    let prefix = web_of(&client).prefix;
+
+    // The list, which Desktop's sidebar shows, and the tab's snapshot.
+    let snapshot = |session: &str| {
+        client.send(&relay::attach(session)).unwrap();
+        let snapshot = next(&client, "snapshot");
+        client.send(&relay::detach(session)).unwrap();
+        next(&client, "detached");
+        snapshot
+    };
+    let entry = listed(&client, &cut, "idle");
+    assert_eq!(entry["interrupted"], true, "{entry}");
+    assert_eq!(snapshot(&cut)["interrupted"], true);
+    let entry = listed(&client, &rest, "idle");
+    assert_eq!(entry["restored"], true, "{entry}");
+    assert_eq!(entry.get("interrupted"), None, "{entry}");
+    assert_eq!(snapshot(&rest).get("interrupted"), None);
+
+    // The phone's list and conversation.
+    let phone = (port, prefix.as_str());
+    let mut events = Events::open(phone, "/api/events");
+    let machines = events.next_of("machines");
+    let sessions = machines[0]["sessions"].as_array().unwrap();
+    let told = |id: &str| {
+        let entry = sessions.iter().find(|entry| entry["id"] == id).unwrap();
+        entry["interrupted"].clone()
+    };
+    assert_eq!((told(&cut), told(&rest)), (json!(true), Value::Null));
+    let viewed = |session: &str| {
+        let target = format!("/api/session?machine=this&session={session}");
+        Events::open(phone, &target).next_of("snapshot")["interrupted"].clone()
+    };
+    assert_eq!((viewed(&cut), viewed(&rest)), (json!(true), Value::Null));
+
+    // The headless commands: `list`, and `rpc` on stderr, its stdout Pi's.
+    let printed: Value = serde_json::from_slice(&list(&scratch, true).stdout).unwrap();
+    for entry in printed.as_array().unwrap() {
+        let is = entry["id"] == cut.as_str();
+        assert_eq!(entry["interrupted"] == true, is, "{printed}");
+    }
+    let table = String::from_utf8(list(&scratch, false).stdout).unwrap();
+    assert_eq!(table.matches("interrupted").count(), 1, "{table}");
+    for (session, says) in [(&cut, true), (&rest, false)] {
+        let mut bridge = Bridge::start(&scratch, session);
+        bridge.close_input();
+        let (status, said) = bridge.wait();
+        assert!(status.success(), "{status}: {said}");
+        assert_eq!(said.contains("was interrupted"), says, "{said}");
+    }
+
+    // Nothing ran again by itself, and it still works: its next run ends it.
+    client.send(&relay::attach(&cut)).unwrap();
+    client
+        .send(&relay::request(&cut, "2", json!({"type": "run"})))
+        .unwrap();
+    assert_eq!(next(&client, "response")["record"]["success"], true);
+    client.send(&relay::detach(&cut)).unwrap();
+    next(&client, "detached");
+    let entry = listed(&client, &cut, "working");
+    assert_eq!(entry.get("interrupted"), None, "{entry}");
+    assert_eq!(snapshot(&cut).get("interrupted"), None);
+}
+
+#[test]
+fn a_turn_cut_by_a_stop_is_told_to_every_client() {
+    a_cut_turn_is_told("cut-stop", |scratch, _server| {
+        let stopped = scratch.command("stop").output().unwrap();
+        assert!(stopped.status.success(), "{stopped:?}");
+    });
+}
+
+#[test]
+fn a_turn_cut_by_a_killed_server_is_told_to_every_client() {
+    a_cut_turn_is_told("cut-kill", |_, server| server.kill());
+}
+
+/// An agent that plays `steps` in the files of its folder: `before` when it
+/// is told to, `reads` as the stopping server asks for its conversation, and
+/// `exiting` once it is asked to exit. It leaves in `<file>-begun` and
+/// `<file>-done` the steps it came to: a busy machine may end it before all.
+const STEPS: &str = r#"
+tell() {
+  printf '{"type":"%s","%s":{"role":"custom","details":{"%s":{"%s":"%s","status":"%s"}}}}\n' "$@"
+}
+play() {
+  steps="$(cat "$1" 2>/dev/null) "
+  rm -f "$1"
+  # Not `for step in $steps`: macOS's bash 3.2 plays the exit inside the
+  # `IFS= read` below, where nothing splits.
+  while [ -n "${steps% }" ]; do step=${steps%% *}; steps=${steps#* }; printf '%s ' "$step" >> "$1-begun"; case $step in
+    start) printf '{"type":"agent_start"}\n' ;;
+    settle) printf '{"type":"agent_settled","aborted":false}\n' ;;
+    aborted) printf '{"type":"agent_settled","aborted":true}\n' ;;
+    job) tell tool_execution_end result gentleJobs jobId j running ;;
+    jobend) tell message_end message gentleJobs jobId j exited ;;
+    jobcut) tell message_end message gentleJobs jobId j stopped ;;
+    agent) tell tool_execution_end result gentleAgents taskId a running ;;
+    agentend) tell message_end message gentleAgents taskId a completed ;;
+    agentcut) tell message_end message gentleAgents taskId a cancelled ;;
+    listcut) printf '{"type":"extension_ui_request","id":"e","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"schema\\":\\"gentle-shell.desktop-rpc/v1\\",\\"kind\\":\\"event\\",\\"seq\\":1,\\"event\\":\\"agents_update\\",\\"data\\":{\\"agents\\":[{\\"id\\":\\"a\\",\\"status\\":\\"cancelled\\"}]}}"]}\n' ;;
+    other) printf other > file-name ;;
+    exit) exit 0 ;;
+  esac; printf '%s ' "$step" >> "$1-done"; done
+}
+trap 'play exiting; exit 0' TERM
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  data='{}'
+  case "$line" in
+    *'"type":"before"'*) play before ;;
+    *'"type":"get_messages"'*) data='{"messages":[]}' ;;
+    *'"type":"get_state"'*)
+      if [ -f ../stopping ]; then play reads; fi
+      data="{\"isStreaming\":false,\"sessionFile\":\"$PWD/$(cat file-name).jsonl\"}" ;;
+  esac
+  printf '{"type":"response","id":"%s","command":"x","success":true,"data":%s}\n' "$id" "$data"
+done
+exit 0
+"#;
+
+/// Whatever the order a turn or background work starts, ends or moves to
+/// another conversation in while the server stops, it is saved as interrupted
+/// when its agent's end cut it, or an earlier stop did in that conversation,
+/// and only then. An agent ended before it played all its part at the exit is
+/// held to the row of what it did play, and one too slow to answer the
+/// stopping server's read to nothing that depends on it.
+#[test]
+fn a_stop_says_what_it_cut_whatever_the_order() {
+    // Interrupted already; played before, during the reads and at the exit;
+    // then whether it comes back interrupted, and in the other conversation.
+    let cases = [
+        (false, "", "", "", false, false),
+        (false, "start settle", "", "", false, false),
+        (false, "start", "", "", true, false),
+        (false, "start", "", "aborted", true, false),
+        (false, "start", "", "settle", false, false),
+        (false, "start", "settle", "", false, false),
+        (false, "start", "exit", "", true, false),
+        (false, "other start", "", "", true, true),
+        (false, "other start", "", "aborted", true, true),
+        (false, "start", "settle other start", "", true, true),
+        (false, "", "start", "", true, false),
+        (false, "", "start settle", "", false, false),
+        (false, "", "other start", "", true, true),
+        (false, "", "", "start", true, false),
+        (false, "", "", "start aborted", true, false),
+        (false, "", "", "start settle", false, false),
+        (false, "", "exit", "", false, false),
+        (true, "", "", "", true, false),
+        (true, "", "exit", "", true, false),
+        (true, "", "other", "", false, true),
+        (true, "", "other start", "", true, true),
+        (true, "start settle", "", "", false, false),
+        (true, "", "start settle", "", false, false),
+        (true, "", "", "start", true, false),
+        (true, "", "", "start settle", false, false),
+        // Work in the background: a job and a subagent, without a turn…
+        (false, "job", "", "", true, false),
+        (false, "job jobend", "", "", false, false),
+        (false, "job", "jobend", "", false, false),
+        (false, "job", "", "jobend", false, false),
+        (false, "job", "jobcut", "", false, false),
+        (false, "job", "", "jobcut", true, false),
+        (false, "agent", "", "", true, false),
+        (false, "agent", "", "agentend", false, false),
+        (false, "agent", "", "agentcut", true, false),
+        (false, "agent", "", "listcut", true, false),
+        (false, "job agent", "", "", true, false),
+        (false, "job agent", "jobend", "", true, false),
+        (false, "job agent", "", "jobend", true, false),
+        (false, "job agent", "", "jobend agentend", false, false),
+        (false, "job agent", "", "jobend agentcut", true, false),
+        (true, "job", "", "", true, false),
+        (true, "job", "", "jobend", true, false),
+        // …and with one.
+        (false, "start job", "", "", true, false),
+        (false, "start job", "", "settle", true, false),
+        (false, "start job", "", "settle jobend", false, false),
+        (false, "start job", "", "jobend", true, false),
+        (false, "start job", "", "jobend settle", false, false),
+        (false, "start job", "", "jobend aborted", true, false),
+        (false, "start job", "", "jobcut", true, false),
+        (false, "start job", "", "jobcut settle", true, false),
+        (false, "start job", "jobend settle", "", false, false),
+    ];
+    let scratch = Scratch::new("stop-order");
+    let saved = scratch.0.join("state/sessions.json");
+    // Opened through a link, whose real path is what an agent names its
+    // conversation by: still the same one.
+    let link = scratch.0.join("link");
+    std::os::unix::fs::symlink(&scratch.0, &link).unwrap();
+    std::fs::create_dir_all(scratch.0.join("state")).unwrap();
+    let mut before = Vec::new();
+    for (n, (old, plays, reads, exiting, ..)) in cases.iter().enumerate() {
+        let folder = link.join(format!("s{n}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("conversation.jsonl");
+        for (name, text) in [
+            ("startup", STEPS),
+            ("before", plays),
+            ("reads", reads),
+            ("exiting", exiting),
+            ("file-name", "conversation"),
+            ("conversation.jsonl", ""),
+        ] {
+            std::fs::write(folder.join(name), text).unwrap();
+        }
+        before.push(json!({"id": format!("s{n}"), "title": "t", "cwd": folder,
+            "sessionFile": file, "interrupted": old}));
+    }
+    std::fs::write(&saved, Value::Array(before).to_string()).unwrap();
+    let client = scratch.client();
+    for (n, (_, plays, ..)) in cases.iter().enumerate() {
+        let id = format!("s{n}");
+        client.send(&relay::attach(&id)).unwrap();
+        // It answers, so it is ready to play its part at the exit too.
+        next(&client, "snapshot");
+        if plays.is_empty() {
+            continue;
+        }
+        let play = relay::request(&id, "1", json!({"type": "before"}));
+        client.send(&play).unwrap();
+        next(&client, "response");
+        let rests = ["start settle", "job jobend"].contains(plays);
+        let state = if rests { "idle" } else { "working" };
+        client.send(&json!({"type": "list"})).unwrap();
+        entry_where(&client, &id, |entry| {
+            // Only a turn makes it more than brought back.
+            entry["state"] == state && (entry["restored"] != true || !plays.contains("start"))
+        });
+    }
+    std::fs::write(scratch.0.join("stopping"), "").unwrap();
+    let stopped = scratch.command("stop").output().unwrap();
+    assert!(stopped.status.success(), "{stopped:?}");
+
+    let saved: Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    let log = std::fs::read_to_string(scratch.0.join("state/server.log")).unwrap();
+    let mut wrong = Vec::new();
+    for (n, case) in cases.iter().enumerate() {
+        let (old, plays, reads, ..) = *case;
+        let slow = log.lines().any(|line| {
+            line.starts_with(&format!("session s{n}: could not read"))
+                && line.contains("did not answer within")
+        });
+        if slow && (!reads.is_empty() || plays.contains("other")) {
+            continue;
+        }
+        // How far it came: between the two when it was ended in a step.
+        let played = |mark: &str| {
+            let file = scratch.0.join(format!("s{n}/exiting-{mark}"));
+            std::fs::read_to_string(file).unwrap_or_default()
+        };
+        let may_be = [played("begun"), played("done")].map(|exiting| {
+            let row = cases
+                .iter()
+                .find(|row| (row.0, row.1, row.2, row.3) == (old, plays, reads, exiting.trim()));
+            let row = row.unwrap_or_else(|| panic!("no row for {case:?} up to {exiting:?}"));
+            Some((row.4, row.5))
+        });
+        let entry = saved.as_array().unwrap().iter();
+        let entry = entry.clone().find(|entry| entry["id"] == format!("s{n}"));
+        let found = entry.map(|entry| {
+            let file = entry["sessionFile"].as_str().unwrap();
+            (entry["interrupted"] == true, file.ends_with("other.jsonl"))
+        });
+        if !may_be.contains(&found) {
+            wrong.push(format!("{case:?}, which may be {may_be:?}: {found:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A server killed while it brings its sessions back has all of them saved
+/// still, not only the ones it came to.
+#[test]
+fn a_server_killed_while_it_restores_loses_no_session() {
+    let scratch = Scratch::new("kill-restore");
+    let saved = scratch.0.join("state/sessions.json");
+    std::fs::create_dir_all(scratch.0.join("state")).unwrap();
+    let list: Vec<Value> = (0..40)
+        .map(|n| json!({"id": format!("s{n}"), "title": "t", "cwd": scratch.0.join("project")}))
+        .collect();
+    std::fs::write(&saved, Value::Array(list).to_string()).unwrap();
+    let server = Killable::spawn(&scratch, &[]);
+    // It started some of them, and not all yet.
+    let pids = scratch.0.join("state/agents.pids");
+    while !pids.exists() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    server.kill();
+    let left: Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    assert_eq!(left.as_array().unwrap().len(), 40);
+}
+
+/// What a stop cut is of one conversation: `/new` and the like leave it, and
+/// neither the list, nor whoever attaches, nor the next server says it of the
+/// other. What isn't a turn, nor another conversation, leaves it said.
+#[test]
+fn an_interruption_stays_with_its_conversation() {
+    let scratch = Scratch::new("cut-moved");
+    let kinds = ["new_session", "switch_session", "fork", "clone"];
+    let stay = ["refused", "cancelled", "reload", "sleep"];
+    std::fs::create_dir_all(scratch.0.join("state")).unwrap();
+    let list: Vec<Value> = kinds
+        .iter()
+        .chain(&stay)
+        .map(|name| {
+            let folder = scratch.0.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            let file = folder.join("conversation.jsonl");
+            std::fs::write(&file, "").unwrap();
+            json!({"id": name, "title": "t", "cwd": folder, "sessionFile": file,
+                "interrupted": true})
+        })
+        .collect();
+    let saved = scratch.0.join("state/sessions.json");
+    std::fs::write(&saved, Value::Array(list).to_string()).unwrap();
+    let server = Killable::run(&scratch, &[]);
+    let client = scratch.client();
+    let flagged = |entry: &Value| entry["interrupted"] == true;
+    let snapshot = |session: &str| {
+        let other = scratch.client();
+        other.send(&relay::attach(session)).unwrap();
+        next(&other, "snapshot")["interrupted"] == true
+    };
+    let asks = |session: &str, command: Value| {
+        client.send(&relay::attach(session)).unwrap();
+        next(&client, "snapshot");
+        client.send(&relay::request(session, "1", command)).unwrap();
+        next(&client, "response");
+    };
+    for kind in kinds {
+        std::fs::write(scratch.0.join(kind).join("file-name"), "newer").unwrap();
+        asks(kind, json!({"type": kind}));
+        assert!(!snapshot(kind), "{kind}");
+        client.send(&json!({"type": "list"})).unwrap();
+        entry_where(&client, kind, |entry| !flagged(entry));
+    }
+    asks("refused", json!({"type": "new_session", "tag": "refuse"}));
+    std::fs::write(scratch.0.join("cancelled/moved"), r#"{"cancelled":true}"#).unwrap();
+    asks("cancelled", json!({"type": "new_session"}));
+    let folder = scratch.0.join("reload");
+    let file = folder.join("conversation.jsonl");
+    let reload = relay::restart(
+        "reload",
+        folder.to_str().unwrap(),
+        None,
+        Some(file.to_str().unwrap()),
+    );
+    client.send(&reload).unwrap();
+    client.send(&relay::hibernate("sleep")).unwrap();
+    entry_where(&client, "sleep", |entry| entry["hibernated"] == true);
+    for name in stay {
+        client.send(&json!({"type": "list"})).unwrap();
+        assert!(flagged(&entry_where(&client, name, |_| true)), "{name}");
+        assert!(snapshot(name), "{name}");
+    }
+    server.kill();
+    let saved: Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    for entry in saved.as_array().unwrap() {
+        let id = entry["id"].as_str().unwrap();
+        let newer = entry["sessionFile"]
+            .as_str()
+            .unwrap()
+            .ends_with("newer.jsonl");
+        let moved = kinds.contains(&id);
+        assert_eq!((flagged(entry), newer), (!moved, moved), "{entry}");
+    }
+}
+
+/// `/new` starts a conversation without a run: the stop asks which one each
+/// session has, so that one comes back and not the one it left.
+#[test]
+fn a_stop_keeps_the_conversation_each_session_has_then() {
+    let scratch = Scratch::new("stop-file");
+    let client = scratch.client();
+    open_in(&scratch, &client, "project");
+    let saved = scratch.0.join("state/sessions.json");
+    let names = |file: &str| {
+        std::fs::read_to_string(&saved)
+            .unwrap_or_default()
+            .contains(file)
+    };
+    for _ in 0..200 {
+        if names("conversation.jsonl") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::fs::write(scratch.0.join("project/file-name"), "newer").unwrap();
+    assert!(scratch.command("stop").output().unwrap().status.success());
+    assert!(names("newer.jsonl") && !names("conversation.jsonl"));
+}
+
+/// Agents that answer nothing are waited for together, not one after the
+/// other, so `stop` says it stopped and the server is gone.
+#[test]
+fn stop_does_not_give_up_on_agents_that_do_not_answer() {
+    let scratch = Scratch::new("stop-stall");
+    let client = scratch.client();
+    for name in ["a", "b", "c", "d"] {
+        std::fs::create_dir_all(scratch.0.join(name)).unwrap();
+        std::fs::write(scratch.0.join(name).join("stall-state"), "").unwrap();
+        open_in(&scratch, &client, name);
+    }
+    let stopped = scratch.command("stop").output().unwrap();
+    assert!(stopped.status.success(), "{stopped:?}");
+    assert_eq!(stopped.stdout, b"stopped\n");
+}
+
+/// A busy machine may be late to ask an agent to exit: the server waits for
+/// its end all the same, and leaves none running.
+#[test]
+fn a_stop_waits_for_an_agent_asked_late() {
+    let scratch = Scratch::new("stop-late");
+    let bin = scratch.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let kill = bin.join("kill");
+    std::fs::write(
+        &kill,
+        "#!/bin/sh\nif [ \"$1\" = -TERM ]; then sleep 3; fi\nPATH=${PATH#*:}\nexec kill \"$@\"\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&kill, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Neither the exit request nor its input closing ends it at once.
+    let startup = "trap '' TERM\ntrap 'sleep 20' EXIT\n";
+    std::fs::write(scratch.0.join("project/startup"), startup).unwrap();
+    let mut command = scratch.command("stdio");
+    let path = std::env::var("PATH").unwrap();
+    command.env("PATH", format!("{}:{path}", bin.display()));
+    let (client, _) = Scratch::greet(command);
+    open_in(&scratch, &client, "project");
+    let stopped = scratch.command("stop").output().unwrap();
+    assert!(stopped.status.success(), "{stopped:?}");
+    let pids = std::fs::read_to_string(scratch.0.join("state/agents.pids")).unwrap();
+    for pid in pids.lines() {
+        assert!(!running(pid), "agent {pid} outlived the server");
+    }
+}
+
+/// The phone's stream of a session whose server stops says the session is
+/// out of reach (`lost`), not over: the page follows it again once back.
+#[test]
+fn a_stopped_server_loses_the_phones_session_and_does_not_end_it() {
+    let scratch = Scratch::new("web-lost");
+    let (client, port, prefix) = phone_host(&scratch, &[], |_| {});
+    let session = open_in(&scratch, &client, "project");
+    let target = format!("/api/session?machine=this&session={session}");
+    let mut events = Events::open((port, &prefix), &target);
+    events.next_of("snapshot");
+    assert!(scratch.command("stop").output().unwrap().status.success());
+    assert_eq!(
+        events.next_of("ended"),
+        json!({"reason": "the server stopped", "lost": true})
+    );
+}
+
 /// `pi_rpc::remote::ssh::connect` as the app runs it, with a stand-in
 /// `ssh` found first on the search PATH: it logs its arguments and runs the
 /// remote command in `sh`, as sshd would in the login shell, on the PATH
@@ -16189,11 +16741,11 @@ fn a_refused_hibernation_leaves_the_saved_sessions_as_they_were() {
     next(&client, "snapshot");
     waiting_for_its_file(&scratch);
     let saved = state_dir(&scratch).join("sessions.json");
-    let before = std::fs::read(&saved).unwrap();
 
     // Its turn running: refused, and what a restart would bring back is
     // exactly what it was before the hibernate.
     sent(&client, &session, "1", json!({"type": "run"}), "working");
+    let before = std::fs::read(&saved).unwrap();
     let error = refused(&client, &relay::hibernate(&session));
     assert_eq!(error["message"], "that session is running a turn");
     assert_eq!(

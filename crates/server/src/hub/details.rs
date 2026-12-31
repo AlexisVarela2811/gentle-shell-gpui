@@ -77,6 +77,8 @@ pub struct Told {
     switches: Vec<String>,
     /// It went to another conversation, whose file isn't known yet.
     moved: bool,
+    /// It went to another conversation since [`Self::left`] was asked.
+    left: bool,
     /// Something the list says may have changed since [`Self::changed`].
     news: bool,
 }
@@ -88,6 +90,7 @@ impl Told {
         if self.leaves(record) {
             *self = Self {
                 moved: true,
+                left: true,
                 news: true,
                 // Never the same one twice: these are others.
                 agents_rev: self.agents_rev,
@@ -129,6 +132,12 @@ impl Told {
     /// Whether something the list says may have changed since the last time.
     pub fn changed(&mut self) -> bool {
         std::mem::take(&mut self.news)
+    }
+
+    /// Whether it went to another conversation since the last time, whose
+    /// file is then to be asked for.
+    pub fn left(&mut self) -> bool {
+        std::mem::take(&mut self.left)
     }
 
     /// Remember that `command`, tagged for its agent, asks it to go to

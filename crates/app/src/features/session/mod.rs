@@ -287,6 +287,10 @@ pub struct SessionView {
     remote: Option<crate::features::remote::SessionRef>,
     /// The connection to that machine was lost and the tab waits for it.
     reconnecting: bool,
+    /// Its server's stop cut the last turn of this conversation, as the
+    /// snapshot said, and it hasn't run since: said over the composer. How
+    /// things stand, not something the conversation has.
+    interrupted: bool,
     /// The attachment whose snapshot the tab shows; `None` until one came.
     shown_attachment: Option<u64>,
     /// The conversation's messages were read since it last started over.
@@ -695,6 +699,7 @@ impl SessionView {
             stream_pace: Default::default(),
             remote: None,
             reconnecting: false,
+            interrupted: false,
             shown_attachment: None,
             conversation_read: false,
             held: Vec::new(),

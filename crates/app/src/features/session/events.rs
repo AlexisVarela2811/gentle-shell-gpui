@@ -153,6 +153,7 @@ impl SessionView {
         };
         self.extension.live |= event["type"] != pi_rpc::remote::SNAPSHOT;
         match event["type"].as_str() {
+            Some("agent_start") => self.interrupted = false,
             Some("queue_update") => {
                 self.activity.queue = gentle_core::message_queue::parse(event);
             }
