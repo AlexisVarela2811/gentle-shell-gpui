@@ -1,6 +1,7 @@
 //! Claude, through a stand-in that speaks its stream-json.
 
-use std::path::Path;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -1641,19 +1642,29 @@ fn a_saved_session_goes_on_where_it_was() {
     assert_eq!(messages["messages"].as_array().unwrap().len(), 4);
 }
 
-/// Each claude process counts from zero, also one that resumes.
+/// A turn for each of `costs`, which is what claude counts at its end.
+fn turns<const N: usize>(costs: [f64; N]) -> Vec<Value> {
+    let turn = |cost| {
+        let mut steps = answers("Hi");
+        steps.pop();
+        steps.push(done(cost));
+        steps
+    };
+    costs.map(turn).concat()
+}
+
+/// What the session costs after one more turn.
+fn cost_of_a_turn(pi: &mut Translator) -> Value {
+    pi.prompt("go");
+    pi.settled();
+    pi.get(json!({"type": "get_session_stats"}))["cost"].take()
+}
+
+/// A claude process that nothing was saved for counts from zero, also one that
+/// resumes.
 #[test]
 fn what_a_conversation_cost_before_it_was_resumed_still_counts() {
     let folder = with_claude();
-    let turns = |costs: [f64; 2]| {
-        let turn = |cost| {
-            let mut steps = answers("Hi");
-            steps.pop();
-            steps.push(done(cost));
-            steps
-        };
-        costs.map(turn).concat()
-    };
     folder.script(1, &turns([0.25, 0.5]));
     folder.script(3, &turns([0.125, 0.25]));
     let mut pi = folder.start();
@@ -1666,12 +1677,171 @@ fn what_a_conversation_cost_before_it_was_resumed_still_counts() {
             pi.get(json!({"type": "switch_session", "sessionPath": file}));
         }
         for _ in 0..2 {
-            pi.prompt("go");
-            pi.settled();
-            costs.push(pi.get(json!({"type": "get_session_stats"}))["cost"].clone());
+            costs.push(cost_of_a_turn(&mut pi));
         }
     }
     assert_eq!(costs, [0.25, 0.5, 0.625, 0.75]);
+}
+
+/// The file where claude keeps its conversation `native`, in its folder
+/// `config`.
+fn transcript(config: &Path, native: &Value) -> PathBuf {
+    let project = config.join("projects").join("-some-project");
+    std::fs::create_dir_all(&project).unwrap();
+    project.join(format!("{}.jsonl", native.as_str().unwrap()))
+}
+
+/// What claude adds to that file when it ends, unless it is killed.
+fn cost_state(native: &Value, cost: Value) -> String {
+    let state = json!({"type": "cost-state", "sessionId": native, "totalCostUSD": cost});
+    format!("{state}\n")
+}
+
+fn add(file: &Path, text: &[u8]) {
+    let file = std::fs::File::options()
+        .append(true)
+        .create(true)
+        .open(file);
+    file.unwrap().write_all(text).unwrap();
+}
+
+/// Claude goes on from the cost it saved when it ended, in the folder the user
+/// gave it or in its usual one.
+#[test]
+fn a_cost_claude_goes_on_from_is_not_counted_twice() {
+    for in_home in [true, false] {
+        let mut folder = with_claude();
+        let own = folder.dir.join("own");
+        let config = if in_home {
+            folder.home = Some(own.clone());
+            own.join(".claude")
+        } else {
+            folder.vars.push(("CLAUDE_CONFIG_DIR", own.clone().into()));
+            own
+        };
+        std::fs::create_dir_all(config.join("projects").join("-another")).unwrap();
+        folder.script(1, &turns([0.125, 0.25]));
+        // The first one adds nothing to what was saved.
+        folder.script(2, &turns([0.25, 0.375]));
+        // The third is the new session's.
+        folder.script(4, &turns([0.5]));
+        let mut pi = folder.start();
+        let file = pi.file();
+        assert_eq!(cost_of_a_turn(&mut pi), 0.125);
+        assert_eq!(cost_of_a_turn(&mut pi), 0.25);
+        assert_eq!(pi.finish().0, Some(0));
+        let native = native_of(&file);
+        let kept = transcript(&config, &native);
+
+        add(&kept, cost_state(&native, json!(0.25)).as_bytes());
+        let mut pi = folder.start_with(&["--session", file.to_str().unwrap()]);
+        assert_eq!(cost_of_a_turn(&mut pi), 0.25);
+        assert_eq!(cost_of_a_turn(&mut pi), 0.375);
+
+        pi.get(json!({"type": "new_session"}));
+        pi.get(json!({"type": "get_available_models"}));
+        assert!(folder.agent_ends(2));
+        add(&kept, cost_state(&native, json!(0.375)).as_bytes());
+        pi.get(json!({"type": "switch_session", "sessionPath": file}));
+        assert_eq!(cost_of_a_turn(&mut pi), 0.5);
+        let mut saved = entries(&file);
+        saved.retain(|entry| entry["customType"] == "gentle-agent.cost");
+        let saved: Vec<_> = saved.iter().map(|entry| &entry["data"]).collect();
+        let whole = [0.125, 0.25, 0.375, 0.5].map(|cost| json!({"total": cost, "own": cost}));
+        assert_eq!(saved, whole.iter().collect::<Vec<_>>());
+    }
+}
+
+/// A claude that is killed saves nothing: the next one goes on from what an
+/// earlier one saved, as seen with 2.1.358.
+#[test]
+fn what_a_killed_claude_cost_still_counts() {
+    let mut folder = with_claude();
+    let config = folder.dir.join("own");
+    folder
+        .vars
+        .push(("CLAUDE_CONFIG_DIR", config.clone().into()));
+    let mut pi = folder.script(1, &turns([0.25, 0.5])).start();
+    let file = pi.file();
+    assert_eq!(cost_of_a_turn(&mut pi), 0.25);
+    assert_eq!(cost_of_a_turn(&mut pi), 0.5);
+    assert_eq!(pi.finish().0, Some(0));
+    let native = native_of(&file);
+    let kept = transcript(&config, &native);
+    // What each process counts after its turn, what it saves, and the total.
+    for (start, (counts, saves, total)) in [
+        (0.25, Some(0.25), 0.75),
+        (0.5, None, 1.0),
+        (0.5, Some(0.5), 1.25),
+        (0.75, None, 1.5),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        folder.script(start + 2, &turns([counts]));
+        let mut pi = folder.start_with(&["--session", file.to_str().unwrap()]);
+        assert_eq!(cost_of_a_turn(&mut pi), total);
+        assert_eq!(pi.finish().0, Some(0));
+        if let Some(cost) = saves {
+            add(&kept, cost_state(&native, json!(cost)).as_bytes());
+        }
+    }
+}
+
+#[test]
+fn only_a_cost_claude_saved_for_the_conversation_is_gone_on_from() {
+    let native = json!("NATIVE");
+    let state = |cost: Value| cost_state(&native, cost);
+    let said = |content: Value| {
+        let message = json!({"role": "user", "content": content});
+        format!(
+            "{}\n",
+            json!({"type": "user", "sessionId": native, "message": message})
+        )
+    };
+    let quoted = said(json!(state(json!(0.125))));
+    let nested = said(json!([{"type": "cost-state", "sessionId": native, "totalCostUSD": 0.125}]));
+    let another = cost_state(&json!("another"), json!(0.125));
+    let good = state(json!(0.25));
+    let zero = [
+        said(json!("Hi")),
+        quoted.clone(),
+        nested.clone(),
+        another.clone(),
+        state(json!(-0.25)),
+        state(json!("0.25")),
+    ];
+    let zero = zero.map(|text| (text.into_bytes(), 0.75));
+    // None of what follows it hides it.
+    let mut noisy = [&*good, &quoted, &nested, &another].concat().into_bytes();
+    noisy.extend(b"\xff\"cost-state\"\n{\"type\":\"cost-state\",\n");
+    for (text, total) in zero.into_iter().chain([(noisy, 0.5)]) {
+        let mut folder = with_claude();
+        let config = folder.dir.join("own");
+        folder
+            .vars
+            .push(("CLAUDE_CONFIG_DIR", config.clone().into()));
+        folder.script(1, &turns([0.25]));
+        folder.script(2, &turns([0.5]));
+        let mut pi = folder.start();
+        let file = pi.file();
+        assert_eq!(cost_of_a_turn(&mut pi), 0.25);
+        assert_eq!(pi.finish().0, Some(0));
+        let native = native_of(&file);
+        let id = native.as_str().unwrap().as_bytes();
+        // Not as text: one line isn't.
+        let mut kept = Vec::new();
+        let mut rest = &*text;
+        while let Some(at) = rest.windows(6).position(|part| part == b"NATIVE") {
+            kept.extend([&rest[..at], id].concat());
+            rest = &rest[at + 6..];
+        }
+        kept.extend(rest);
+        add(&transcript(&config, &native), &kept);
+        let mut pi = folder.start_with(&["--session", file.to_str().unwrap()]);
+        let shown = String::from_utf8_lossy(&text);
+        assert_eq!(cost_of_a_turn(&mut pi), total, "{shown}");
+    }
 }
 
 /// As with a full disk: what was said meanwhile is lost, and nothing else.

@@ -414,6 +414,13 @@ impl Translator {
             .env("GS_ARGS", args)
             .env("CLAUDE_AGENT_SDK_VERSION", "1.0")
             .envs(folder.env())
+            // Claude's own files are never the real ones: they are in the
+            // `.claude` of `home`, or else in a folder that has none.
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .envs(
+                (folder.home.is_none())
+                    .then(|| ("CLAUDE_CONFIG_DIR", folder.dir.join("claude-config"))),
+            )
             .envs(folder.vars.iter().map(|(name, value)| (name, value)))
             .envs(folder.home.iter().map(|home| ("HOME", home)))
             .envs(folder.home.iter().map(|home| ("USERPROFILE", home)))

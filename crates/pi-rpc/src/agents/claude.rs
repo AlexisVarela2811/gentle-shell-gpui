@@ -7,7 +7,9 @@ mod project;
 mod tools;
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::fs::File;
+use std::io::{BufRead as _, BufReader};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -658,6 +660,37 @@ impl Claude {
     }
 }
 
+/// What a claude that resumes its conversation `native` counts its cost from:
+/// the last count in its own file of it, where each one saves its own when it
+/// ends unless it is killed. Without any, it counts from zero. That file has
+/// all that was said too: nothing else of it is to be told.
+fn saved_cost(native: &str) -> f64 {
+    let saved = || {
+        let own = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty());
+        let own = own.map(PathBuf::from);
+        let own = own.or_else(|| Some(std::env::home_dir()?.join(".claude")))?;
+        let name = format!("{native}.jsonl");
+        let mut projects = std::fs::read_dir(own.join("projects")).ok()?.flatten();
+        let file = projects.find_map(|project| File::open(project.path().join(&name)).ok())?;
+        let mut last = None;
+        for line in BufReader::new(file).split(b'\n') {
+            let line = line.ok()?;
+            // It can be long: only what may be a count is parsed.
+            let line = str::from_utf8(&line).ok();
+            let Some(line) = line.filter(|line| line.contains("\"cost-state\"")) else {
+                continue;
+            };
+            let state: Value = serde_json::from_str(line).unwrap_or_default();
+            if state["type"] == "cost-state" && state["sessionId"] == native {
+                let cost = state["totalCostUSD"].as_f64().filter(|cost| *cost >= 0.0);
+                last = cost.or(last);
+            }
+        }
+        last
+    };
+    saved().unwrap_or_default()
+}
+
 impl Agent for Claude {
     fn command(&mut self, cwd: &Path, pi: &mut Pi) -> anyhow::Result<Command> {
         let mut command = crate::command(self.options.program()?);
@@ -716,8 +749,7 @@ impl Agent for Claude {
         }
         if let Some(native) = &pi.log.native {
             command.args(["--resume", native]);
-            // Each process counts its cost from zero.
-            pi.log.own_cost = 0.0;
+            pi.log.own_cost = saved_cost(native);
         } else {
             let native = uuid();
             command.args(["--session-id", &native]);
