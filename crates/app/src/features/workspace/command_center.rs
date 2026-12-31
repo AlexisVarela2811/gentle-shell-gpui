@@ -274,27 +274,7 @@ impl Workspace {
             CommandCenterEvent::Folder => self.choose_first_folder(window, cx),
             CommandCenterEvent::Profiles => self.open_profiles_of_new(window, cx),
             CommandCenterEvent::Providers => self.open_providers_here(window, cx),
-            CommandCenterEvent::ChooseModel => {
-                if self.ask_for_workspace(window, cx) {
-                    return;
-                }
-                let cwd = self.new_session_cwd(cx);
-                let pane = self.new_agent_pane(cwd, None, None, true, window, cx);
-                let session = self.pane_agent(pane, cx);
-                let into = self
-                    .command_center
-                    .as_ref()
-                    .and_then(|(view, _)| view.read(cx).new_session_in());
-                let space = self
-                    .spaces
-                    .iter()
-                    .position(|space| Some(all_sessions::space_site(space).id.as_str()) == into);
-                self.push_tab_in(space.unwrap_or(self.current), pane);
-                self.reveal_pane(pane, window, cx);
-                if let Some(session) = session {
-                    session.update(cx, |view, cx| view.choose_first_model(window, cx));
-                }
-            }
+            CommandCenterEvent::ChooseModel => self.choose_model_in_new(window, cx),
             CommandCenterEvent::NewSession(message, space) => {
                 let sites = self.spaces.iter().map(all_sessions::space_site);
                 let place = |id: &String| sites.clone().position(|site| site.id == *id);
@@ -377,6 +357,38 @@ impl Workspace {
     pub(super) fn message_for_the_folder(&self, cx: &mut Context<Self>) -> Option<Message> {
         let (view, _) = self.command_center.as_ref()?;
         view.update(cx, |view, _| view.take_first_message())
+    }
+
+    /// A new session with its model picker open, in the workspace a new one
+    /// goes to; with none, once its folder is chosen.
+    pub(super) fn choose_model_in_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((view, _)) = &self.command_center else {
+            return;
+        };
+        let view = view.clone();
+        if self.ask_for_workspace(window, cx) {
+            view.update(cx, |view, _| view.wait_to_choose_model());
+            return;
+        }
+        let cwd = self.new_session_cwd(cx);
+        let pane = self.new_agent_pane(cwd, None, None, true, window, cx);
+        let session = self.pane_agent(pane, cx);
+        let into = view.read(cx).new_session_in();
+        let space = self
+            .spaces
+            .iter()
+            .position(|space| Some(all_sessions::space_site(space).id.as_str()) == into);
+        self.push_tab_in(space.unwrap_or(self.current), pane);
+        self.reveal_pane(pane, window, cx);
+        if let Some(session) = session {
+            session.update(cx, |view, cx| view.choose_first_model(window, cx));
+        }
+    }
+
+    /// Whether the model picker waited for the folder just chosen.
+    pub(super) fn takes_model_choice(&self, cx: &mut Context<Self>) -> bool {
+        let view = self.command_center.as_ref();
+        view.is_some_and(|(view, _)| view.update(cx, |view, _| view.take_model_choice()))
     }
 
     /// What is picked in the panel or the explorer that just opened is for the

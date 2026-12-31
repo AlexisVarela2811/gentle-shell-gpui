@@ -445,10 +445,16 @@ impl Workspace {
                     }
                     _ => None,
                 };
+                let choose_model =
+                    matches!(event, ExplorerEvent::OpenAgent(_)) && this.takes_model_choice(cx);
                 this.close_overlay(window, cx);
                 match event {
                     ExplorerEvent::OpenAgent(folder) => {
                         this.show_folder(folder.clone(), window, cx);
+                        if choose_model {
+                            this.choose_model_in_new(window, cx);
+                            return;
+                        }
                         if let Some(message) = message {
                             this.show_command_center(window, cx);
                             this.start_with(&message, this.current, window, cx);

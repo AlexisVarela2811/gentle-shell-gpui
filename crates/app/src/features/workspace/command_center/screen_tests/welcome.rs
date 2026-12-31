@@ -487,6 +487,44 @@ fn in_asks_for_the_first_folder(cx: &mut TestAppContext) {
     assert_eq!((home.tabs(), home.started.get()), (0, 0));
 }
 
+/// Someone new has no folder yet: the picker opens once they choose it, and
+/// not in what they open later if they don't.
+#[gpui::test]
+fn first_run_choose_a_model_asks_for_the_folder_first(cx: &mut TestAppContext) {
+    use super::super::super::welcomes::TestConnected;
+
+    for chosen in [true, false] {
+        let mut home = Home::new(cx);
+        home.cx.update(|_, cx| cx.set_global(TestConnected(true)));
+        act(&home.workspace, &mut home.cx, |ws, _, cx| {
+            ws.spaces.clear();
+            ws.current = 0;
+            ws.read_default_model(cx);
+        });
+        home.redraw();
+        home.types("keep my message");
+        home.click("command-center-choose-model");
+        home.redraw();
+        assert!(home.overlay(|it| matches!(it, Overlay::Explorer(_))));
+        let folder = home.dir.0.join("lab");
+        std::fs::create_dir(&folder).unwrap();
+        if !chosen {
+            home.uncovers();
+            act(&home.workspace, &mut home.cx, |ws, window, cx| {
+                ws.open_explorer(window, cx)
+            });
+        }
+        home.picks(ExplorerEvent::OpenAgent(folder));
+        home.redraw();
+        assert_eq!(home.tabs(), 1);
+        assert_eq!(home.shows("session-model-search"), chosen);
+        act(&home.workspace, &mut home.cx, |ws, window, cx| {
+            ws.show_command_center(window, cx)
+        });
+        assert_eq!(home.message(), "keep my message");
+    }
+}
+
 /// With a folder "in…" has the places of a new session, and the way to another
 /// one, as "+ New session" has.
 #[gpui::test]
