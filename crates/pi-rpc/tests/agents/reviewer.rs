@@ -153,7 +153,12 @@ fn a_review_without_a_claude_says_so() {
     let mut folder = session("claude", &[]);
     // Nowhere: neither on the PATH nor where it is usually installed.
     folder.home = Some(folder.dir.clone());
-    folder.vars = vec![("PATH", folder.work.clone().into())];
+    // Windows' registry has the user's PATH too, read with the `reg.exe` of
+    // this folder: there is none here, so nothing is read.
+    folder.vars = vec![
+        ("PATH", folder.work.clone().into()),
+        ("SystemRoot", folder.work.clone().into()),
+    ];
     let mut pi = engine(&folder, LONG);
     review(&mut pi, "r", json!({}));
     let said = reply(&mut pi, "r");
