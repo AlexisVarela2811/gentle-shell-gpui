@@ -269,13 +269,23 @@ pub fn is_windows_file(path: &str) -> bool {
 
 /// The PATH [`path_probe`] printed, fenced from anything the rc files wrote.
 /// Only its absolute folders: agents start in the project's, where a relative
-/// or empty entry would find the project's own `gentle-shell` or `node`.
+/// or empty entry would find the project's own `gentle-shell` or `node`. With
+/// none, the system's: no PATH at all would leave the one the backend has,
+/// where such entries may be.
 pub fn parse_path_probe(out: &str) -> Option<String> {
     let start = out.find(PATH_START)? + PATH_START.len();
     let end = out[start..].find(PATH_END)? + start;
-    let dirs = out[start..end].trim().split(':');
-    let path: Vec<&str> = dirs.filter(|dir| dir.starts_with('/')).collect();
-    (!path.is_empty()).then(|| path.join(":"))
+    let printed = out[start..end].trim();
+    if printed.is_empty() {
+        return None;
+    }
+    let dirs = printed.split(':').filter(|dir| dir.starts_with('/'));
+    let path = dirs.collect::<Vec<_>>().join(":");
+    Some(if path.is_empty() {
+        "/usr/bin:/bin".to_string()
+    } else {
+        path
+    })
 }
 
 /// One distro of `wsl.exe --list --verbose`.
@@ -676,6 +686,10 @@ mod tests {
         assert_eq!(
             parse_path_probe("__GENTLE_PATH_START__.:/a::b/c:/d:__GENTLE_PATH_END__").as_deref(),
             Some("/a:/d")
+        );
+        assert_eq!(
+            parse_path_probe("__GENTLE_PATH_START__tools:.:__GENTLE_PATH_END__").as_deref(),
+            Some("/usr/bin:/bin")
         );
         assert_eq!(parse_path_probe("no markers"), None);
         assert_eq!(
