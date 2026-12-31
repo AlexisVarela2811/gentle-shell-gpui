@@ -288,6 +288,7 @@ impl SessionView {
             self.bound_live_history(cx);
             self.activity.phase = None;
             self.activity.queue.clear();
+            self.desktop.set_turn_ended();
             self.live.unseen = None;
             self.refresh_stats(cx);
             // A stopped turn needs no alert: the user just stopped it.

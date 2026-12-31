@@ -610,9 +610,11 @@ impl SessionView {
         // The mic toggle beside send, only on a Shell with the voice domain.
         let voice = self.render_voice_button(cx);
         let plan = self.render_plan_limits_chip(legacy_chips_shown, narrow, cx);
-        // Claude reports its windows with a response, not at process startup.
+        // Claude reports its windows with a response, not at process startup:
+        // a turn that ended without them leaves nothing to wait for.
         let waiting = plan.is_none()
             && !legacy_chips_shown
+            && !self.desktop.turn_ended()
             && self.agent == Some(pi_rpc::remote::relay::Agent::Claude);
         // The profile, model, effort and plan chips every style keeps together.
         let controls = h_flex()

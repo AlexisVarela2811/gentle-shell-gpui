@@ -183,6 +183,43 @@ fn the_plan_limits_an_agent_tells_show(cx: &mut TestAppContext) {
     }
 }
 
+/// A turn of Claude's that ends without its limits is no reason to go on
+/// waiting for them; the next one can tell them, and so can another process.
+#[gpui::test]
+fn the_wait_for_plan_limits_ends_with_the_turn(cx: &mut TestAppContext) {
+    let (view, mut played, cx) = remote_tab(vec![listed_by(Some(Agent::Claude))], cx);
+    view.update(cx, |view, cx| {
+        view.models.current = Some(model("claude-code", "fable", "Fable"));
+        cx.notify();
+    });
+    let mut shows = |records: &[serde_json::Value], cx: &mut VisualTestContext| {
+        for record in records {
+            played.session.deliver(record);
+        }
+        played.settle(&view, cx);
+        ["plan-limits-waiting", "plan-limits-chip"].map(|it| drawn(cx, it))
+    };
+    let event = |record| relay::event(SESSION, record);
+    let turn = [
+        event(json!({"type": "agent_start"})),
+        event(json!({"type": "agent_settled", "aborted": false})),
+    ];
+    assert_eq!(shows(&turn[..1], cx), [true, false], "it can still tell");
+    assert_eq!(shows(&turn[1..], cx), [false, false]);
+    let limits = json!([{"name": "claude", "limitReached": false, "windows": [{"label": "7d",
+        "usedPercent": 23, "windowSeconds": 604_800, "resetAt": null}]}]);
+    let snapshot = json!({"provider": "claude-code", "status": "ok", "fetchedAt": 1,
+        "limits": limits});
+    let said = json!({"schema": SCHEMA, "kind": "event", "seq": 2, "event": "rate_limit",
+        "data": {"source": "response", "snapshots": [snapshot]}});
+    let widget = json!({"type": "extension_ui_request", "id": "w", "method": "setWidget",
+        "widgetKey": WIDGET_KEY, "widgetLines": [said.to_string()]});
+    let told = [turn[0].clone(), event(widget), turn[1].clone()];
+    assert_eq!(shows(&told, cx), [false, true]);
+    let replaced = [relay::agent_replaced(SESSION)];
+    assert_eq!(shows(&replaced, cx), [true, false], "another process");
+}
+
 /// While its server changes what runs it, a session answers nothing: a
 /// request's time doesn't count then. One that is only slow runs out of it.
 #[gpui::test]

@@ -811,6 +811,8 @@ pub(in crate::features::session) mod desktop {
         review: review::Review,
         /// The composer's voice dictation (`voice_*` and `voice_update`).
         voice: voice::Voice,
+        /// A turn of this backend ended: it had the chance to tell its limits.
+        turn_ended: bool,
     }
 
     impl Default for Desktop {
@@ -842,6 +844,7 @@ pub(in crate::features::session) mod desktop {
                 output: output::Output::default(),
                 review: review::Review::default(),
                 voice: voice::Voice::default(),
+                turn_ended: false,
             }
         }
 
@@ -869,6 +872,15 @@ pub(in crate::features::session) mod desktop {
             self.output.reset();
             self.review.reset();
             self.voice.reset();
+            self.turn_ended = false;
+        }
+
+        pub(in crate::features::session) fn turn_ended(&self) -> bool {
+            self.turn_ended
+        }
+
+        pub(in crate::features::session) fn set_turn_ended(&mut self) {
+            self.turn_ended = true;
         }
 
         /// The backend is ready and Pi listed (or did not list) the extension's
