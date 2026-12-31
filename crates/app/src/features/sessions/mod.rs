@@ -2,10 +2,10 @@
 //!
 //! When the window's active agent tab runs a Gentle Shell that advertises
 //! `list_sessions` and `switch_session` (and its folder is the one browsed),
-//! that Shell lists the sessions (newest first, a page at a time) and opens
-//! one by id in the same tab, so the app reads no session file. Otherwise —
-//! no agent tab, an older Shell, a tab in another folder — the app reads the
-//! files itself:
+//! that Shell lists the sessions (newest first, a page at a time) and, while
+//! the tab is blank, opens one by id in it, so the app reads no session file.
+//! Otherwise — no agent tab, an older Shell, a tab in another folder — the app
+//! reads the files itself:
 //!
 //! Pi stores one JSONL file per session under `<agent>/sessions/--<cwd>--/`
 //! (`<timestamp>_<id>.jsonl`), unless `settings.json` sets `sessionDir`, in
@@ -14,10 +14,13 @@
 //! `SessionManager.list`/`listAll`, and resume with Pi's own `switch_session
 //! {sessionPath}`.
 //!
-//! Either way a session from another project opens in a new tab rooted at its
-//! folder, as does any session when no agent tab is left (the one that ran it
-//! was closed); Gentle Shell's listing names projects, not folders, so that one
-//! file is found by its id.
+//! Either way a session never takes the place of a conversation: the tab that
+//! already shows it comes to the front, a blank tab takes it, and otherwise it
+//! opens in a new tab rooted at its folder, as does one from another project,
+//! or any when no agent tab is left (the one that ran it was closed). Gentle
+//! Shell's listing names projects, not folders, so that one file is found by
+//! its id; one this computer has no file of (its agent runs in a WSL distro or
+//! a container) is resumed by its id in the new tab.
 //!
 //! Each row also renames or deletes its session the way Pi's `/resume` does
 //! (`manage`), since Gentle Shell's Desktop RPC offers neither for a saved
@@ -25,9 +28,10 @@
 //!
 //! A tab following another machine's session browses that session's folder
 //! there through its Shell only, over the relay: it resumes by id in the same
-//! tab, and never reads, opens, renames or deletes this computer's session
-//! files for it. When that Shell can't list (too old, its session gone) the
-//! screen says so, naming the machine.
+//! tab while it is blank, else in a new session there, and never reads, opens,
+//! renames or deletes this computer's session files for it. When that Shell
+//! can't list (too old, its session gone) the screen says so, naming the
+//! machine.
 
 use std::collections::HashMap;
 use std::io::Read as _;
@@ -155,11 +159,19 @@ fn resumed_messages_with_limit(path: &Path, limit: u64) -> Option<Vec<serde_json
 }
 
 pub enum SessionsEvent {
-    /// Resume `path`. When `cwd` is the tab's cwd send RPC
-    /// `switch_session {sessionPath: path}`; otherwise the session belongs to
-    /// another project and should open in a new tab rooted at `cwd`.
+    /// Resume `path`: in the tab that shows it, in the agent tab at `cwd`
+    /// while it is blank (RPC `switch_session {sessionPath: path}`), or in a
+    /// new tab rooted at `cwd`.
     Open {
         path: PathBuf,
+        cwd: PathBuf,
+    },
+    /// Resume the session `id`, which the tab's Shell listed for `cwd` and
+    /// finds in `scope`, without touching what the tab shows: in the tab that
+    /// shows it, or in a new one on the same machine.
+    OpenById {
+        id: String,
+        scope: Option<SessionsScope>,
         cwd: PathBuf,
     },
     /// Start a fresh conversation in this tab (RPC `new_session`).
@@ -271,6 +283,9 @@ pub struct SessionsView {
     filter: Entity<InputState>,
     /// Every conversation the window's tabs show, for renames and deletes.
     open_tabs: Vec<OpenTab>,
+    /// The ids of the conversations of the machine browsed that the window's
+    /// tabs show, or are about to.
+    shown: Vec<String>,
     renaming: Option<Renaming>,
     _load: Task<()>,
     /// The rename or delete in flight, until a rename through a tab is sent:

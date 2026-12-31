@@ -417,6 +417,12 @@ pub struct SessionView {
     session_name: Option<String>,
     session_file: Option<PathBuf>,
     fork_pending: bool,
+    /// The saved conversation the tab was opened for, until its Shell goes
+    /// to it (`reads.rs`).
+    awaited: Option<reads::Awaited>,
+    /// The file last asked of the backend, and its number: the tab goes to it
+    /// for as long as `identity` awaits that answer.
+    opening: Option<(u64, PathBuf)>,
     /// Which conversation the tab shows; a restart or resume on the same one
     /// keeps it.
     identity: identity::Identity,
@@ -747,6 +753,8 @@ impl SessionView {
             session_name: None,
             session_file: None,
             fork_pending: false,
+            awaited: None,
+            opening: None,
             identity: Default::default(),
             title: None,
             restored_title: None,
@@ -1081,7 +1089,24 @@ impl SessionView {
     /// Something was said here, a turn is running or a saved conversation
     /// is about to be resumed: moving this agent to another folder loses it.
     pub fn has_conversation(&self) -> bool {
-        self.in_turn() || !self.hero_shown() || self.backend.pending_session.is_some()
+        self.in_turn()
+            || !self.hero_shown()
+            || self.backend.pending_session.is_some()
+            || self.going_to().is_some()
+    }
+
+    /// Nothing was said here, is on its way or may still turn up: another
+    /// conversation can take this tab's place and nobody loses anything. A
+    /// tab that doesn't know yet what its session holds isn't blank, nor is
+    /// one whose backend stopped.
+    pub(crate) fn is_blank(&self) -> bool {
+        let new = self.session_file.is_none() && self.served.is_none() && !self.is_remote();
+        (self.conversation_read || new)
+            && !self.has_conversation()
+            && self.launching_session().is_none()
+            && self.backend.pending_prompt.is_none()
+            && self.conversation() == self.conversation_shown()
+            && !self.stopped()
     }
 
     /// A dialog (a question, a confirmation) waits for an answer.
@@ -1203,10 +1228,17 @@ impl SessionView {
     /// The conversation this tab shows: a resume still in flight (or waiting
     /// for the backend to start) wins over the live session file.
     pub fn session_file(&self) -> Option<PathBuf> {
-        self.backend
-            .pending_session
-            .clone()
-            .or_else(|| self.session_file.clone())
+        let file = self.file_ahead().or(self.session_file.as_ref());
+        file.cloned()
+    }
+
+    /// The file of the conversation the tab is going to, by its file: waiting
+    /// for the backend to start, or asked of it and not answered yet.
+    fn file_ahead(&self) -> Option<&PathBuf> {
+        let opening = self.opening.as_ref();
+        let opening = opening.filter(|(asked, _)| self.identity.awaits(*asked));
+        let waiting = self.backend.pending_session.as_ref();
+        waiting.or(opening.map(|(_, file)| file))
     }
 
     /// The conversation a start is launching to resume, while that launch is

@@ -66,6 +66,8 @@ mod menu;
 mod overlays;
 mod panes;
 mod persistence;
+#[cfg(all(test, unix))]
+mod picked_session_tests;
 mod quit;
 pub(crate) mod remote_close;
 mod render;
@@ -769,6 +771,9 @@ pub struct Workspace {
     /// machine's key then the folder's (`remote_machines::Folder::key`):
     /// open by default, and kept for as long as the app runs.
     remote_closed: std::collections::HashSet<String>,
+    /// The conversations picked on other machines whose session is still
+    /// starting there: the machine's key and the conversation's id.
+    resuming_there: Vec<(String, String)>,
     /// The which-key panel for a sequence GPUI holds pending (`gg`); the
     /// leader and pane mode draw their own.
     which_key: Option<which_key::WhichKey>,
@@ -1027,6 +1032,7 @@ impl Workspace {
             selected_machine: None,
             tab_remote_roots: HashMap::new(),
             remote_closed: Default::default(),
+            resuming_there: Vec::new(),
             which_key: None,
             tab_list: sidebars::TabList::new(cx),
             closed: Vec::new(),
