@@ -2498,3 +2498,134 @@ fn retry_takes_a_second_short_renewal_after_the_window_cleared(cx: &mut TestAppC
         assert!(matches!(&v.transcript.items[..], [Item::User { text, .. }] if text == "again"));
     });
 }
+
+/// The file of the conversation `id`, which starts with `first`.
+fn saved_as(folder: &crate::TestDir, id: &str, first: &str) -> PathBuf {
+    let file = folder.0.join(format!("{id}.jsonl"));
+    let lines = [
+        json!({"type": "session", "version": 3, "id": id, "cwd": "/w",
+            "timestamp": "2026-01-01T00:00:00.000Z"}),
+        json!({"type": "message", "id": "a", "parentId": null,
+            "message": {"role": "user", "content": first}}),
+    ];
+    std::fs::write(&file, lines.map(|line| format!("{line}\n")).concat()).unwrap();
+    file
+}
+
+/// The last page of a conversation of 60 messages.
+fn last_page() -> Value {
+    json!({"messages": [{"role": "user", "content": "which word?"}],
+        "historyPage": {"generation": "a", "total": 60, "start": 59, "before": "older",
+            "after": null}})
+}
+
+/// [`studio`], its session kept in `file` as `name`, of which it sends the
+/// last page.
+fn with_last_page(message: &Value, file: &std::path::Path, name: &Value) -> Vec<Value> {
+    let mut replies = studio(message);
+    let state = json!({"sessionId": "s1", "sessionFile": file, "sessionName": name});
+    if message["type"] == "attach" {
+        replies[0]["state"] = state;
+    } else if message["command"]["type"] == "get_state" {
+        replies[0]["record"]["data"] = state;
+    } else if message["command"]["type"] == "get_messages" {
+        replies[0]["record"]["data"] = last_page();
+    }
+    replies
+}
+
+/// S15: a conversation resumed with only its last page is still called by its
+/// first message, and by its name when it has one.
+#[gpui::test]
+fn a_resumed_conversation_is_called_by_its_first_message(cx: &mut TestAppContext) {
+    for (name, title) in [
+        (json!(null), "remember the word mango"),
+        (json!("Fruit"), "Fruit"),
+    ] {
+        let folder = crate::TestDir::new();
+        let file = saved_as(&folder, "s1", "remember the word mango");
+        let (view, cx) = super::tab(cx);
+        let mut played = Played::attach(&view, cx);
+        view.update(cx, |view, cx| view.open_session(file.clone(), cx));
+        let answer = |message: &Value| with_last_page(message, &file, &name);
+        played.play(&view, cx, &answer, |cx| {
+            view.read_with(cx, |view, _| !view.transcript.items.is_empty())
+        });
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.named_title().as_deref(), Some(title));
+        });
+    }
+}
+
+/// S15: a conversation that outgrows a page goes on with its last one, with
+/// nobody asking for it: its title stays.
+#[gpui::test]
+fn a_conversation_that_outgrows_a_page_keeps_its_title(cx: &mut TestAppContext) {
+    let folder = crate::TestDir::new();
+    let file = saved_as(&folder, "s1", "remember the word mango");
+    let (view, cx) = super::tab(cx);
+    let mut played = Played::attach(&view, cx);
+    view.update(cx, |view, cx| view.workspace_linked(cx));
+    let answer = |message: &Value| with_last_page(message, &file, &json!(null));
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    view.update_in(cx, |view, window, cx| {
+        let said = |text: String| {
+            Incoming::Event(json!({"type": "message_start",
+                "message": {"role": "user", "content": text}}))
+        };
+        let more = (0..52).map(|i| said(i.to_string()));
+        let rows = std::iter::once(said("remember the word mango".into())).chain(more);
+        view.handle_batch(rows, window, cx);
+        view.bound_live_history(cx);
+    });
+    let shown = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            (view.transcript.items.len(), view.named_title().unwrap())
+        })
+    };
+    assert_eq!(shown(cx), (53, "remember the word mango".into()));
+    played.play(&view, cx, &answer, |cx| shown(cx).0 == 1);
+    assert_eq!(shown(cx).1, "remember the word mango");
+}
+
+/// S15: another machine's session file is not one of this computer's, though
+/// one here has the same path.
+#[gpui::test]
+fn another_machines_conversation_is_not_called_by_a_file_here(cx: &mut TestAppContext) {
+    let folder = crate::TestDir::new();
+    let file = saved_as(&folder, "s1", "of this computer");
+    let (view, cx) = remote_tab(cx);
+    let mut played = Played::attach(&view, cx);
+    let answer = |message: &Value| with_last_page(message, &file, &json!(null));
+    played.play(&view, cx, &answer, |cx| probed(&view, cx));
+    view.update(cx, |view, cx| view.refresh_state(cx));
+    played.play(&view, cx, &answer, |cx| {
+        view.read_with(cx, |view, _| !view.transcript.items.is_empty())
+    });
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.session_file(), Some(file.clone()));
+        assert_eq!(view.named_title().as_deref(), Some("which word?"));
+    });
+}
+
+/// S15: another client moves the session to another conversation while the
+/// title of the one it leaves is still being read: the tab is called by the
+/// new one's.
+#[gpui::test]
+fn a_title_read_late_is_not_another_conversations(cx: &mut TestAppContext) {
+    let folder = crate::TestDir::new();
+    let (view, cx) = super::tab(cx);
+    let _played = Played::attach(&view, cx);
+    view.update(cx, |view, cx| {
+        for (id, first) in [("s1", "remember the word mango"), ("s2", "tea or coffee")] {
+            let mut snapshot = last_page();
+            snapshot["state"] =
+                json!({"sessionId": id, "sessionFile": saved_as(&folder, id, first)});
+            view.apply_snapshot(&snapshot, cx);
+        }
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.named_title().as_deref(), Some("tea or coffee"));
+    });
+}

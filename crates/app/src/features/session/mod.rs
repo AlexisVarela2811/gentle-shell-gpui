@@ -1066,16 +1066,25 @@ impl SessionView {
     pub fn set_restored_title(&mut self, title: Option<String>, cx: &mut Context<Self>) {
         self.restored_title = title;
         self.sync_chrome(cx);
-        let (None, Some(file)) = (&self.restored_title, self.session_file()) else {
+        self.title_from_file(cx);
+    }
+
+    /// Without a title kept, the session file gives it: also when what is
+    /// loaded doesn't start with the first prompt. Another machine's file is
+    /// not here to read.
+    pub(super) fn title_from_file(&mut self, cx: &mut Context<Self>) {
+        let (None, None, Some(file)) = (&self.restored_title, &self.remote, self.session_file())
+        else {
             return;
         };
+        let conversation = self.conversation();
         cx.spawn(async move |this, cx| {
             let title = cx
                 .background_executor()
                 .spawn(async move { crate::features::sessions::file_title(&file) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.restored_title.is_none() {
+                if this.restored_title.is_none() && this.conversation() == conversation {
                     this.restored_title = title;
                     this.sync_chrome(cx);
                 }

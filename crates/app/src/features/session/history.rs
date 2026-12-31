@@ -679,6 +679,9 @@ impl SessionView {
             self.history.projected = self.transcript.items.len();
         }
         self.history.checkpoint_total = Some(page.bounds.total);
+        if page.bounds.start > 0 {
+            self.title_from_file(cx);
+        }
         let needs_fragment = page.fragment.as_ref().is_some_and(|f| f.start.is_none());
         self.history.pages.push_back(page);
         if needs_fragment {

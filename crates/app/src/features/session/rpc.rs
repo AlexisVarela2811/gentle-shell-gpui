@@ -1370,6 +1370,11 @@ impl SessionView {
             self.reset_conversation();
             self.capture = capture;
             self.restored_title = title;
+            // Another client moved it to another conversation: its file, too.
+            let file = snapshot["state"]["sessionFile"].as_str();
+            if let Some(file) = file.filter(|_| !is_same && self.remote.is_none()) {
+                self.session_file = Some(file.into());
+            }
         }
         let asked = self.extension.dialogs.drain(..);
         let asked = asked.map(|dialog| (dialog.id, (dialog.asked_at, dialog.known)));
