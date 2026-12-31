@@ -226,6 +226,10 @@ The open tab names itself; a **Search files** field under the tabs opens the fil
 <details>
 <summary><kbd>More</kbd> <strong>Tree, editors, changes, branches and file viewer</strong></summary>
 
+The tree follows what the agent or another program creates or deletes, within a few seconds while it is shown, also in a folder without git.
+
+<br>
+
 **Show Ignored Files** applies to all open trees, is used by newly opened trees, and is remembered for future launches.
 
 <br>
