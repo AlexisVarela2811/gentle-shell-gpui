@@ -646,24 +646,39 @@ fn environment_connected(has: impl Fn(&str) -> bool) -> Option<bool> {
 /// has no lightweight status command, so its presence alone is inconclusive.
 pub(crate) fn welcome_connected() -> Option<bool> {
     let agent = pi_rpc::this_computer_homes().agent;
-    let auth = json_keys(&agent.join("auth.json"), None);
-    let environment = environment_connected(environment_has);
-    if environment == Some(true) || auth.as_ref().is_some_and(|keys| !keys.is_empty()) {
+    let has_any = |file: &str, field| Some(!json_keys(&agent.join(file), field)?.is_empty());
+    connected(
+        has_any("auth.json", None),
+        environment_connected(environment_has),
+        || match pi_rpc::find_program("claude") {
+            Some(program) => super::gentle::claude_signed_in(&program),
+            None => Some(false),
+        },
+        || pi_rpc::find_program("agy").is_some(),
+        || has_any("models.json", Some("providers")),
+    )
+}
+
+/// Whether any provider is connected, from what each place says; `None` when
+/// that is unclear. The last three are only asked when the ones before don't
+/// settle it: they look for programs, run one or read another file.
+fn connected(
+    auth: Option<bool>,
+    environment: Option<bool>,
+    claude: impl FnOnce() -> Option<bool>,
+    agy_installed: impl FnOnce() -> bool,
+    custom_models: impl FnOnce() -> Option<bool>,
+) -> Option<bool> {
+    if environment == Some(true) || auth == Some(true) {
         return Some(true);
     }
-    let claude = match pi_rpc::find_program("claude") {
-        Some(program) => super::gentle::claude_signed_in(&program),
-        None => Some(false),
-    };
-    let standalone = standalone_status(claude, pi_rpc::find_program("agy").is_some())?;
-    if standalone {
+    if standalone_status(claude(), agy_installed())? {
         return Some(true);
     }
     auth?;
     environment?;
     // A custom provider definition need not include credentials.
-    let models = json_keys(&agent.join("models.json"), Some("providers"))?;
-    models.is_empty().then_some(false)
+    (!custom_models()?).then_some(false)
 }
 
 fn standalone_status(claude: Option<bool>, agy_installed: bool) -> Option<bool> {
@@ -706,6 +721,38 @@ mod tests {
         assert_eq!(standalone_status(Some(false), true), None);
         assert_eq!(standalone_status(Some(false), false), Some(false));
         assert_eq!(standalone_status(Some(true), true), Some(true));
+    }
+
+    #[test]
+    fn first_run_says_what_all_the_places_together_say() {
+        let (yes, no, unclear) = (Some(true), Some(false), None);
+        for (auth, environment, claude, agy, models, says) in [
+            // Any one that is sure of a provider is enough.
+            (yes, no, no, false, no, yes),
+            (yes, unclear, unclear, true, unclear, yes),
+            (no, yes, no, false, no, yes),
+            (unclear, yes, unclear, true, unclear, yes),
+            (no, no, yes, false, no, yes),
+            (unclear, unclear, yes, true, unclear, yes),
+            // There is none only when every one is sure.
+            (no, no, no, false, no, no),
+            (unclear, no, no, false, no, unclear),
+            (no, unclear, no, false, no, unclear),
+            (no, no, unclear, false, no, unclear),
+            (no, no, no, true, no, unclear),
+            (no, no, no, false, unclear, unclear),
+            // A provider of the user's own may have no credentials.
+            (no, no, no, false, yes, unclear),
+        ] {
+            assert_eq!(
+                connected(auth, environment, || claude, || agy, || models),
+                says,
+                "{auth:?} {environment:?} {claude:?} {agy} {models:?}"
+            );
+        }
+        // No program is looked for, nor run, once it is known.
+        let never = || unreachable!();
+        assert_eq!(connected(yes, no, never, || unreachable!(), never), yes);
     }
 
     #[test]
