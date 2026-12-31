@@ -338,7 +338,7 @@ One PR per change, from a `feat/…` or `refactor/…` branch. PRs are merged wi
 
 | Workflow | Triggers | What it does |
 | --- | --- | --- |
-| `ci.yml` (CI) | `push` to `main` and `pull_request`, both with `paths-ignore: ["**.md", "packaging/icons/**"]` | Matrix `macos-latest`, `ubuntu-latest`, `windows-latest` (`fail-fast: false`): `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked`, without debug info (`CARGO_PROFILE_DEV_DEBUG=0`). Cache `Swatinem/rust-cache@v2`, saved only on `main` (`save-if`); pull requests restore it. |
+| `ci.yml` (CI) | `push` to `main` and `pull_request`, both with `paths-ignore: ["**.md", "packaging/icons/**"]` | Matrix `macos-latest`, `ubuntu-latest`, `windows-latest` (`fail-fast: false`): `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked`, without debug info (`CARGO_PROFILE_DEV_DEBUG=0`). Then the Node tests of what the app adds to the agents, inside a real Gentle Shell from npm (the version and its lockfile are in `.github/gentle-shell/`: raise it with each gentle-pi release the app should work with). On macOS and Linux that release's gentle-ai also makes the harness of Claude and Antigravity (`live_ready`), so one our overlay no longer fits fails there. Cache `Swatinem/rust-cache@v2`, saved only on `main` (`save-if`); pull requests restore it. |
 | `cache-warm.yml` (Cache warm) | `push` to `main` touching `Cargo.lock`, `**/Cargo.toml`, `cache-warm.yml` or `release.yml`; `workflow_dispatch` | Builds `--profile dist` for the four targets and saves the cache with `shared-key: dist-<target>`. It exists because a tag can only restore caches from the default branch. |
 | `release.yml` (Release) | Tags `v*`; `workflow_dispatch` (dry run) | See [Releases](#releases). |
 | `security.yml` (Security) | `pull_request`, `push` to `main`, Mondays, `workflow_dispatch` | `cargo-deny`, dependency review, `zizmor` on the workflows and the PR risk report. See [`security.md`](security.md). |
@@ -434,6 +434,15 @@ packaging/icons/generate.sh
 ```
 
 It runs `generate.py` (SVG), `render.swift` (PNG in several sizes), `iconutil` (`AppIcon.icns`) and `ico.py` (`icon.ico`), and writes `icon-1024.png`, `icon-512.png`. CI never runs it: commit the results. `icon-512.png` is embedded in the binary with `include_bytes!`, so an icon change requires a rebuild.
+
+## A new gentle-ai
+
+Claude and Antigravity sessions read what gentle-ai itself writes, made again when its version changes ([integrations.md](integrations.md), `<server state>/harness/`), so a new one needs no change here. What is ours goes on top of it and never in it: `OVERLAY` in `crates/pi-rpc/src/harness/ready.rs`, whole blocks by name (none today).
+
+1. In `.github/gentle-shell/`, run `npm install --package-lock-only --ignore-scripts --save-exact gentle-pi@VERSION`: a block that is gone, or files in another place, fail that pull request.
+2. A block we replace hides what gentle-ai improves in it, and nothing says so: compare each one in `OVERLAY` with its new text. Prefer adding something elsewhere to replacing a block.
+
+On a user's computer, a harness that can't be made leaves the previous one in use and the session says why.
 
 ## Troubleshooting
 

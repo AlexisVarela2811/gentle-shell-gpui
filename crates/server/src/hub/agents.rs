@@ -10,6 +10,7 @@ use gentle_core::activity::{
 use gentle_core::command_center::{AgentNumbers, Subagents, one_line, subagents_shown};
 use gentle_core::tools;
 use pi_rpc::desktop_rpc::{DesktopAgent, DesktopRecord, WIDGET_KEY, decode_payload};
+use pi_rpc::extensions::{RUN_AGENTS_WIDGET, RunAgents};
 use serde_json::{Value, json};
 
 use super::details::said;
@@ -47,6 +48,8 @@ pub struct Agents {
     /// in the app; until then the widget does.
     listed: Option<Vec<DesktopAgent>>,
     live: Option<Activity>,
+    /// The ones of `run_agent`, which neither of those has.
+    run: RunAgents,
     numbers: AgentNumbers,
     /// The tasks given to `subagent_run`: by call until it says which subagent
     /// it started, then by subagent. The widget has only their start.
@@ -69,13 +72,15 @@ impl Agents {
     /// Take in `record`; whether what is said of them changed.
     pub fn hears(&mut self, record: &Value) -> bool {
         match record["type"].as_str() {
+            Some("extension_ui_request") if record["widgetKey"] == RUN_AGENTS_WIDGET => {
+                let Some(mut told) = RunAgents::parse(&lines_of(record)) else {
+                    return false;
+                };
+                told.activity.tasks.iter_mut().for_each(trim);
+                self.run = told;
+            }
             Some("extension_ui_request") if record["widgetKey"] == WIDGET => {
-                let lines = record["widgetLines"].as_array().into_iter().flatten();
-                let lines: Vec<String> = lines
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect();
-                let Some(mut told) = activity::parse(&lines) else {
+                let Some(mut told) = activity::parse(&lines_of(record)) else {
                     return false;
                 };
                 told.tasks.iter_mut().for_each(trim);
@@ -219,6 +224,13 @@ impl Agents {
                 })
                 .collect(),
         };
+        helpers.extend(self.run.agents.iter().map(|one| Helper {
+            id: &one.id,
+            agent: &one.agent,
+            status: &one.status,
+            live: self.run.live(&one.id),
+            listed: Some(one),
+        }));
         helpers.retain(|one| !one.id.is_empty() && one.id.len() <= ID_MOST);
         helpers.sort_by_key(|one| self.numbers.place(one.id));
         helpers
@@ -314,6 +326,11 @@ impl Agents {
         figures(&one, &mut about);
         Some(about)
     }
+}
+
+fn lines_of(widget: &Value) -> Vec<String> {
+    let lines = widget["widgetLines"].as_array().into_iter().flatten();
+    lines.filter_map(Value::as_str).map(String::from).collect()
 }
 
 /// Put in `about` the model, the spending, the time and the progress of
@@ -530,7 +547,46 @@ pub fn checked_about(about: &Value) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    use pi_rpc::desktop_rpc::{DesktopAgentStep, DesktopAgentUsage};
+
     use super::*;
+
+    #[test]
+    fn a_subagents_cost_is_left_out_when_nobody_knows_it() {
+        for (cost, shown) in [(None, None), (Some(0.), Some(json!(0.)))] {
+            let one = DesktopAgent {
+                id: "a".into(),
+                agent: "worker".into(),
+                status: "completed".into(),
+                model: None,
+                model_source: None,
+                fallback_from: None,
+                thinking: None,
+                last_step: DesktopAgentStep::Completed,
+                turns: None,
+                tool_calls: None,
+                active_tool: None,
+                usage: DesktopAgentUsage {
+                    total: 5,
+                    cost,
+                    input: None,
+                    output: None,
+                    cache: None,
+                    reasoning: None,
+                },
+            };
+            let helper = Helper {
+                id: &one.id,
+                agent: &one.agent,
+                status: &one.status,
+                live: None,
+                listed: Some(&one),
+            };
+            let mut about = json!({});
+            figures(&helper, &mut about);
+            assert_eq!(about.get("cost"), shown.as_ref());
+        }
+    }
 
     #[test]
     fn subagents_from_any_server_are_cut_and_only_what_is_known() {

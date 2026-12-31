@@ -43,6 +43,21 @@ There is no setting to turn off the update check, the downloads of missing files
 
 Those services apply their own privacy policies, including [GitHub](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement) and [Gravatar](https://automattic.com/privacy/).
 
+## Subscription agents
+
+Gentle Shell is independent and is not endorsed by Anthropic or Google. It runs the official, unmodified Claude Code CLI (`claude`) and connects to the official Antigravity CLI (`agy`) through the Agent Client Protocol (ACP). Use the program’s own sign-in on the computer that runs the session, including for a remote workspace. Guests who control agents can run tasks using accounts signed in on that computer, including through delegated roles. Those tasks can consume the account holder’s quota or incur charges. Network access does not verify who owns a provider account. On a shared computer, run separate server instances under separate operating system accounts and restrict access to each instance. Don’t give guests access to your subscription, extract or share credentials, or turn the connection into a proxy for API requests.
+
+- **Before sending a task**, check the provider and the agent’s permissions. Agents differ in what they can do without asking. Tools can read and edit files and run commands on the session computer. Your prompts, relevant file contents and tool results go to the provider. Only open projects you trust and include material you can share.
+- **When switching providers in a tab**, the new agent receives conversation history. Start a new tab instead if you want to keep that history separate.
+- **For roles and reviews**, check the models in **Profiles**. A subagent or reviewer can receive instructions, code and changes from another provider’s session. Its results can go back to the main agent’s provider. Claude Code can run roles and reviews. Antigravity can run roles but not Gentle Shell reviews, which require tools to be off.
+- **For charges and limits**, check your provider’s plan and usage settings. Roles and reviews also use the selected models. An API key uses separate billing, not the subscription allowance.
+
+Under the applicable terms, you’re responsible for your own use and misuse of each service, the access you grant and the actions you authorize. If a role or review uses another provider, check that provider’s terms and privacy policy too.
+
+**Claude Code.** We recommend using one Claude account at a time. If you have separate work and personal accounts, choose the one for the task. Don’t rotate accounts to bypass limits. Check [which terms apply](https://code.claude.com/docs/en/legal-and-compliance): [personal use](https://www.anthropic.com/legal/consumer-terms) or [business and API use](https://www.anthropic.com/legal/commercial-terms). See also [Anthropic’s usage policy](https://www.anthropic.com/legal/aup) and [privacy policy](https://www.anthropic.com/legal/privacy).
+
+**Antigravity.** See [Google’s terms](https://policies.google.com/terms), [Antigravity’s additional terms, especially sections 3–6 and 8](https://antigravity.google/terms) and [Google’s privacy policy](https://policies.google.com/privacy). Depending on your plan and settings, Google may store and review interactions to improve its services. Check your Antigravity data settings before sharing code. Turning off Gentle AI telemetry does not change provider settings.
+
 ## Your data
 
 The app keeps its settings, logs, and themes on your computer. Gentle Shell keeps your sessions and sign-ins in its own folder, `~/.gentle-shell` by default, or in `~/.pi/agent` if you linked it to Pi. The copy Gentle AI installs uses `~/.local/share/gentle-shell` or, on Windows, `%LOCALAPPDATA%\gentle-shell`. These are the defaults: environment variables can change them. Uninstalling the app leaves these folders in place: see [Uninstall](install.md#uninstall) to delete them.

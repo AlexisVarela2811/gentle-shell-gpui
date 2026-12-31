@@ -140,17 +140,19 @@ impl Workspace {
             )
     }
 
-    /// The row a search with no match leaves, at `indent`.
+    /// The row a search with no match leaves, at `indent`; it grows by the
+    /// lines its text needs.
     pub(super) fn quiet_row(text: String, indent: f32) -> Div {
         div()
             .flex_none()
-            .h(rems(ROW / 16.))
+            .min_h(rems(ROW / 16.))
             .flex()
             .items_center()
             .pl(rems((6. + indent) / 16.))
             .text_xs()
             .text_color(ui::faint())
-            .child(text)
+            // Bare text wouldn't shrink under its one-line width.
+            .child(div().min_w_0().child(text))
     }
 
     /// A tab as a 26 px row: kind icon in its state's tone, title, pin,

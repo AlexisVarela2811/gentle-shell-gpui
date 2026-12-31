@@ -2870,6 +2870,9 @@ pub(super) mod launcher_tests {
             why(&mut cx).as_deref(),
             Some("invalid terminal listing: missing field `cwd`")
         );
+        // However long, it is one line.
+        let row = cx.debug_bounds("machine-terminals-error").unwrap();
+        assert_eq!(row.size.height, gpui_kit::px(26.));
         list(
             json!({"type":"terminals", "id":"list", "terminals":[]}),
             &mut cx,
@@ -3754,6 +3757,7 @@ mod tests {
                     session: None,
                     title: Some(served.into()),
                     served: Some(served.into()),
+                    agent: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -4515,6 +4519,7 @@ mod tests {
                     session: None,
                     title: Some("held".into()),
                     served: Some("held".into()),
+                    agent: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -5221,6 +5226,7 @@ mod tests {
                     session: None,
                     title: Some("here".into()),
                     served: None,
+                    agent: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -5617,6 +5623,7 @@ mod tests {
                     session: None,
                     title: Some("here".into()),
                     served: None,
+                    agent: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -5725,6 +5732,7 @@ mod tests {
                 session: None,
                 title: Some("here".into()),
                 served: None,
+                agent: None,
             })
         };
         let mut space = Space::new("app".into(), root.clone());
@@ -6063,6 +6071,7 @@ mod tests {
                     session: None,
                     title: Some("here".into()),
                     served: None,
+                    agent: None,
                 }),
                 pinned: false,
                 focused: 0,

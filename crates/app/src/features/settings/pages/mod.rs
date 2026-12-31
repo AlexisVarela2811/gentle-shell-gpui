@@ -14,6 +14,8 @@ mod integrations;
 mod remote_access;
 mod updates;
 
+pub(crate) use about::privacy_link;
+
 use super::{SettingsView, models, navigation::SettingsPage, snapshot::Snapshot};
 use crate::shared::{language, ui};
 use gpui_kit::component::spinner::Spinner;
@@ -86,7 +88,11 @@ impl SettingsView {
             SettingsPage::UpdatesTools => {
                 snapshot.map(|s| page_.child(updates::backend_updates_section(self, s, cx)))
             }
-            SettingsPage::AboutApp => Some(page_.child(about::about_section(cx))),
+            SettingsPage::AboutApp => Some(
+                page_
+                    .child(about::about_section(cx))
+                    .child(about::provider_use_section(cx)),
+            ),
             SettingsPage::AboutCredits => Some(page_.child(about::credits_section(cx))),
             SettingsPage::AboutThirdParty => Some(page_.child(about::third_party_section(cx))),
         };

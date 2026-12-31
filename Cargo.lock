@@ -6518,6 +6518,7 @@ dependencies = [
  "async-channel",
  "base64 0.22.1",
  "dunce",
+ "gentle-core",
  "ignore",
  "libc",
  "pollster 1.0.3",

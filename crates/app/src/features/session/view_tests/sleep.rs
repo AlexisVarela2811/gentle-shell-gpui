@@ -25,7 +25,7 @@ pub(super) const SESSION: &str = "s1";
 /// The attachment number the played host tags the tab's Desktop requests
 /// with.
 const TAG: u64 = 3;
-const KEY: &str = "ssh://me@studio";
+pub(super) const KEY: &str = "ssh://me@studio";
 /// What [`Played::settle`] sends behind the tab's messages.
 const MARK: &str = "played_mark";
 const MACHINE: &str = "studio";
@@ -286,7 +286,7 @@ fn desktop_answer(message: &Value) -> Vec<Value> {
             let data = match document["method"].as_str() {
                 Some("capabilities") => json!({"schema": SCHEMA, "command": PROMPT_COMMAND,
                     "widget": WIDGET_KEY, "methods": ["get_status", "get_snapshot", "get_config"],
-                    "events": []}),
+                    "events": ["rate_limit"]}),
                 Some("get_snapshot") => json!({"schema": SCHEMA, "sequence": 1, "state": {}}),
                 _ => return vec![handled()],
             };

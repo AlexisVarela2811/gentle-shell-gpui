@@ -931,12 +931,9 @@ impl Workspace {
             Some((Overlay::Welcome(view), _)) => view.read(cx).usable(cx),
             _ => false,
         };
+        self.recheck_welcome(cx);
         self.overlay = None;
         self.no_folder_chosen(cx);
-        // The screen may have changed it.
-        if self.welcomed == welcomes::Welcomes::Yes {
-            self.read_default_model(cx);
-        }
         if retry {
             self.retry_failed_sessions(window, cx);
         }
@@ -1288,6 +1285,7 @@ mod tests {
             session: None,
             title: None,
             served: None,
+            agent: None,
         };
         let space = Space::new("A".into(), std::env::temp_dir());
         let (workspace, mut cx) = drawn_workspaces(cx, vec![space], 0, 1000., 1.);

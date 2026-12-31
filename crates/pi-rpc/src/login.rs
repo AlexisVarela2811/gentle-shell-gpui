@@ -1,6 +1,10 @@
 //! Provider sign-in without a terminal. Pi has no RPC login command, so this
 //! drives Pi's own `ModelRuntime.login` through a small Node helper
 //! (`login-helper.mjs`) that speaks JSONL, and which writes `auth.json` itself.
+//! The user's own Claude and Antigravity are beside its providers
+//! ([`official`]), which work without it.
+
+mod official;
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -16,6 +20,7 @@ use serde_json::{Value, json};
 use crate::home::{Homes, gentle_pi_root, home_dir, pi_package};
 use crate::launch::{LaunchSpec, child_path, resolve_node};
 use crate::remote::relay;
+use official::Official;
 
 const SCRIPT: &str = include_str!("login-helper.mjs");
 
@@ -32,6 +37,12 @@ pub struct ProviderInfo {
     pub oauth: Option<OAuthInfo>,
     #[serde(rename = "apiKey")]
     pub api_key: Option<ApiKeyInfo>,
+    /// Its program isn't there, and can be installed.
+    #[serde(default)]
+    pub install: bool,
+    /// Whether it is signed in is on its way, in another list.
+    #[serde(default)]
+    pub checking: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -82,6 +93,10 @@ pub enum AuthEvent {
     AuthUrl {
         url: String,
         instructions: Option<String>,
+        /// Whether the program that signs in opened it already, on the
+        /// computer it runs on.
+        #[serde(default)]
+        opened: bool,
     },
     DeviceCode {
         #[serde(rename = "userCode")]
@@ -105,6 +120,9 @@ pub enum LoginRequest {
     Login { provider: String, oauth: bool },
     /// Remove `provider`'s stored credentials.
     Logout { provider: String },
+    /// Get the program of `provider`, Claude or Antigravity, with its maker's
+    /// own command; told and ended as a sign-in.
+    Install { provider: String },
     /// The answer to prompt `id` (an API key, a code, a choice).
     Answer { id: u64, value: String },
     /// Prompt `id` goes unanswered: the sign-in it belongs to fails.
@@ -122,6 +140,7 @@ impl LoginRequest {
                 json!({"type": "login", "provider": provider, "authType": if *oauth { "oauth" } else { "api_key" }})
             }
             Self::Logout { provider } => json!({"type": "logout", "provider": provider}),
+            Self::Install { provider } => json!({"type": "install", "provider": provider}),
             Self::Answer { id, value } => json!({"type": "response", "id": id, "value": value}),
             Self::CancelPrompt { id } => json!({"type": "cancel_prompt", "id": id}),
             Self::Cancel => json!({"type": "cancel"}),
@@ -136,6 +155,7 @@ impl std::fmt::Debug for LoginRequest {
             Self::List => write!(f, "List"),
             Self::Login { provider, oauth } => write!(f, "Login({provider}, oauth: {oauth})"),
             Self::Logout { provider } => write!(f, "Logout({provider})"),
+            Self::Install { provider } => write!(f, "Install({provider})"),
             Self::Answer { id, .. } => write!(f, "Answer({id})"),
             Self::CancelPrompt { id } => write!(f, "CancelPrompt({id})"),
             Self::Cancel => write!(f, "Cancel"),
@@ -147,16 +167,17 @@ impl std::fmt::Debug for LoginRequest {
 pub enum LoginMessage {
     Ready,
     Providers(Vec<ProviderInfo>),
-    Prompt { id: u64, prompt: AuthPrompt },
+    Prompt {
+        id: u64,
+        prompt: AuthPrompt,
+    },
     PromptDismissed(u64),
     Event(AuthEvent),
+    /// Why the list lacks all but Claude and Antigravity.
+    Notice(String),
     Done,
     Error(String),
     Exited,
-}
-
-fn parse(line: &str) -> Option<LoginMessage> {
-    parse_message(&serde_json::from_str(line).ok()?)
 }
 
 /// One of the helper's messages, as it wrote it (a line of its output, or
@@ -173,6 +194,7 @@ pub fn parse_message(value: &Value) -> Option<LoginMessage> {
         },
         "prompt_dismissed" => LoginMessage::PromptDismissed(value["id"].as_u64()?),
         "event" => LoginMessage::Event(serde_json::from_value(value["event"].clone()).ok()?),
+        "notice" => LoginMessage::Notice(value["message"].as_str()?.to_string()),
         "done" => LoginMessage::Done,
         "error" => LoginMessage::Error(
             value["message"]
@@ -198,23 +220,33 @@ fn helper_args(script: &Path, package: &Path, gentle_pi: Option<&Path>) -> Vec<O
 }
 
 pub struct LoginHelper {
+    /// Gentle Shell's; `None` when it couldn't start.
+    helper: Option<Helper>,
+    official: Arc<Official>,
+    messages: async_channel::Sender<Value>,
+}
+
+/// `login-helper.mjs`, running.
+struct Helper {
     stdin: Mutex<Option<ChildStdin>>,
     child: Arc<Mutex<Child>>,
 }
 
 impl LoginHelper {
     /// Start the helper for `spec`'s Gentle Shell, on `homes`' `auth.json`:
-    /// its messages, and [`LoginMessage::Exited`] once it ends.
+    /// its messages, and [`LoginMessage::Exited`] once it ends. Without one
+    /// that starts, only Claude and Antigravity are there, and why. `harness`
+    /// is the folder their sessions run with.
     pub fn spawn(
-        spec: &LaunchSpec,
+        spec: Result<LaunchSpec>,
         homes: &Homes,
-    ) -> Result<(Self, async_channel::Receiver<LoginMessage>)> {
-        let (helper, stdout) = Self::start(spec, homes)?;
+        harness: PathBuf,
+    ) -> (Self, async_channel::Receiver<LoginMessage>) {
+        let (helper, messages) = Self::spawn_relayed(spec, homes, harness);
         let (tx, rx) = async_channel::unbounded();
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                if let Some(message) = parse(&line)
+            while let Ok(message) = messages.recv_blocking() {
+                if let Some(message) = parse_message(&message)
                     && tx.send_blocking(message).is_err()
                 {
                     return;
@@ -222,7 +254,7 @@ impl LoginHelper {
             }
             let _ = tx.send_blocking(LoginMessage::Exited);
         });
-        Ok((helper, rx))
+        (helper, rx)
     }
 
     /// [`Self::spawn`], for a server that relays the helper to another
@@ -231,26 +263,74 @@ impl LoginHelper {
     /// than [`relay::LOGIN_LINE_LIMIT`] skipped. The channel closes once it
     /// ends.
     pub fn spawn_relayed(
-        spec: &LaunchSpec,
+        spec: Result<LaunchSpec>,
         homes: &Homes,
-    ) -> Result<(Self, async_channel::Receiver<Value>)> {
-        let (helper, stdout) = Self::start(spec, homes)?;
+        harness: PathBuf,
+    ) -> (Self, async_channel::Receiver<Value>) {
         let (tx, rx) = async_channel::unbounded();
-        std::thread::spawn(move || {
-            read_lines(
-                stdout,
-                relay::LOGIN_LINE_LIMIT,
-                |line| match serde_json::from_slice::<Value>(line) {
-                    Ok(message) if parse_message(&message).is_some() => {
-                        tx.send_blocking(message).is_ok()
-                    }
-                    _ => true,
-                },
-            );
-        });
-        Ok((helper, rx))
+        let official = Official::new(tx.clone(), harness);
+        let helper = match spec.and_then(|spec| Helper::start(&spec, homes)) {
+            Ok((helper, stdout)) => {
+                let (tx, official) = (tx.clone(), official.clone());
+                std::thread::spawn(move || {
+                    read_lines(stdout, relay::LOGIN_LINE_LIMIT, |line| {
+                        let Ok(message) = serde_json::from_slice::<Value>(line) else {
+                            return true;
+                        };
+                        match parse_message(&message) {
+                            None => {}
+                            Some(LoginMessage::Providers(_)) => {
+                                let others = message["providers"].as_array().cloned();
+                                official.list(others.unwrap_or_default());
+                            }
+                            Some(_) => return tx.try_send(message).is_ok(),
+                        }
+                        true
+                    });
+                    tx.close();
+                });
+                Some(helper)
+            }
+            Err(error) => {
+                let _ = tx.try_send(json!({"type": "ready"}));
+                let why = json!({"type": "notice", "message": format!("{error:#}")});
+                let _ = tx.try_send(why);
+                None
+            }
+        };
+        let login = Self {
+            helper,
+            official,
+            messages: tx,
+        };
+        (login, rx)
     }
 
+    /// Send `request` to the helper, or do it when it is about Claude or
+    /// Antigravity.
+    pub fn request(&self, request: &LoginRequest) -> Result<()> {
+        if self.official.request(request)? {
+            return Ok(());
+        }
+        match &self.helper {
+            Some(helper) => (helper.send(request.to_json())).context("the sign-in helper stopped"),
+            None if *request == LoginRequest::List => {
+                self.official.list(Vec::new());
+                Ok(())
+            }
+            None => Err(anyhow!("the sign-in helper stopped")),
+        }
+    }
+}
+
+impl Drop for LoginHelper {
+    fn drop(&mut self) {
+        self.official.stop();
+        self.messages.close();
+    }
+}
+
+impl Helper {
     fn start(spec: &LaunchSpec, homes: &Homes) -> Result<(Self, ChildStdout)> {
         let package = pi_package(spec)?;
         // A Shell without a locatable gentle-pi package keeps the providers it
@@ -296,11 +376,6 @@ impl LoginHelper {
         stdin.write_all(&line)?;
         stdin.flush()?;
         Ok(())
-    }
-
-    /// Send `request` to the helper.
-    pub fn request(&self, request: &LoginRequest) -> Result<()> {
-        self.send(request.to_json())
     }
 }
 
@@ -439,7 +514,7 @@ fn read_lines(reader: impl Read, limit: usize, mut line: impl FnMut(&[u8]) -> bo
     }
 }
 
-impl Drop for LoginHelper {
+impl Drop for Helper {
     fn drop(&mut self) {
         self.stdin.lock().unwrap().take();
         let mut child = self.child.lock().unwrap();
@@ -638,6 +713,7 @@ mod tests {
 
     #[test]
     fn helper_records_parse() {
+        let parse = |line: &str| parse_message(&serde_json::from_str(line).unwrap());
         let providers = r#"{"type":"providers","providers":[{"id":"anthropic","name":"Anthropic","configured":false,"source":null,"oauth":{"label":"Anthropic (Claude Pro/Max)","subscription":true},"apiKey":{"interactive":true}}]}"#;
         let LoginMessage::Providers(list) = parse(providers).unwrap() else {
             panic!()

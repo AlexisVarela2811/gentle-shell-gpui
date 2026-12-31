@@ -106,7 +106,12 @@ pub fn hidden(name: &str) -> bool {
     let name = name.split_whitespace().next().unwrap_or_default();
     matches!(
         name,
-        "gentle:desktop" | "gentle-ui:event" | "gentle:guide" | "gentle:panel"
+        "gentle:desktop"
+            | "gentle-ui:event"
+            | "gentle-run-agents:stop"
+            | "gentle-run-agents:reload-models"
+            | "gentle:guide"
+            | "gentle:panel"
     )
 }
 
@@ -233,6 +238,52 @@ pub fn menu(
     }
     for command in extensions {
         push(command.clone());
+    }
+    rows
+}
+
+/// Whether the app's own command `name` also works in a session that runs
+/// another agent than Gentle Shell. The rest act on what only Gentle Shell has:
+/// its sign-ins, its forks, its exports and everything under `gentle:`.
+pub fn works_with_any_agent(name: &str) -> bool {
+    matches!(
+        name,
+        "model"
+            | "thinking"
+            | "settings"
+            | "resume"
+            | "session"
+            | "hotkeys"
+            | "bug"
+            | "history"
+            | "compact"
+            | "name"
+            | "copy"
+            | "web"
+            | "exit"
+            | "quit"
+    )
+}
+
+/// [`menu`] for a session that runs another agent: the app's commands that
+/// work with any, then the ones that agent has.
+pub fn agent_menu(app: &[(&str, &str)], agent: &[(String, String)]) -> Vec<SlashCommand> {
+    let row = |(name, description): (&str, &str)| SlashCommand {
+        name: name.into(),
+        description: description.into(),
+        terminal: false,
+        pending: false,
+        source: None,
+    };
+    let app = app
+        .iter()
+        .copied()
+        .filter(|(name, _)| works_with_any_agent(name));
+    let mut rows: Vec<SlashCommand> = app.map(row).collect();
+    for (name, description) in agent {
+        if !hidden(name) && rows.iter().all(|row| row.name != *name) {
+            rows.push(row((name, description)));
+        }
     }
     rows
 }
@@ -370,6 +421,43 @@ mod tests {
         assert_eq!(names.first().map(String::as_str), Some("copy"));
         assert_eq!(names.last().map(String::as_str), Some("skill:x"));
         assert_eq!(names.iter().filter(|name| soon(name)).count(), SOON.len());
+    }
+
+    /// Another agent's menu has what works there and its own commands, none
+    /// of Gentle Shell's and none marked as coming.
+    #[test]
+    fn another_agents_menu_leaves_out_what_only_gentle_shell_does() {
+        let app = [
+            ("model", "m"),
+            ("fork", "f"),
+            ("login", "l"),
+            ("gentle:persona", "p"),
+            ("export", "e"),
+            ("compact", "c"),
+        ];
+        let agent = [
+            ("gentle:desktop".to_string(), String::new()),
+            ("review".to_string(), "Its own review".to_string()),
+            ("export".to_string(), "Its own export".to_string()),
+            ("compact".to_string(), "Its own compact".to_string()),
+        ];
+        let rows = agent_menu(&app, &agent);
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|row| (row.name.as_str(), row.description.as_str(), row.pending))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("model", "m", false),
+                ("compact", "c", false),
+                ("review", "Its own review", false),
+                ("export", "Its own export", false),
+            ]
+        );
+        for name in ["gentle:jobs", "gentle:profiles", "clone", "reload-x"] {
+            assert!(!works_with_any_agent(name), "{name}");
+        }
     }
 
     #[test]
@@ -625,6 +713,8 @@ mod tests {
             "gentle:panel",
             "gentle-ui:event",
             "/gentle-ui:event {\"id\":\"ui-1\"}",
+            "gentle-run-agents:stop",
+            "gentle-run-agents:reload-models",
         ] {
             assert!(hidden(name), "{name}");
         }

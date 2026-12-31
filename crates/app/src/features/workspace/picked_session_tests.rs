@@ -35,6 +35,8 @@ struct Server {
     folder: String,
     /// Each session it runs, and the conversation in it.
     runs: Vec<(String, String)>,
+    /// What runs all of them, when it isn't Gentle Shell.
+    agent: Option<relay::Agent>,
     /// The Desktop switches asked of its agents: the session and the id.
     switches: Vec<(String, String)>,
     /// What it leaves unanswered for now, and what came of it so far.
@@ -63,7 +65,10 @@ impl Server {
     fn sessions(&self) -> Value {
         let runs = self.runs.iter();
         let list: Vec<_> = runs
-            .map(|(id, _)| listed(id, Activity::Idle, Some(&self.folder)))
+            .map(|(id, _)| relay::SessionInfo {
+                agent: self.agent,
+                ..listed(id, Activity::Idle, Some(&self.folder))
+            })
             .collect();
         relay::sessions(&list)
     }
@@ -236,6 +241,7 @@ impl Played {
                 end,
                 folder: folder.into(),
                 runs,
+                agent: None,
                 switches: Vec::new(),
                 holds: None,
                 held: Vec::new(),
@@ -514,6 +520,31 @@ fn a_pick_on_another_machine_opens_there_beside_the_conversation(cx: &mut TestAp
     assert_eq!(played.front(), first);
     there(&played);
     assert_eq!(played.servers[1].runs.len(), 2);
+}
+
+/// A tab of Claude lists Claude's conversations, which only Claude can open:
+/// the new session there is Claude's too, whatever a new one begins with.
+#[gpui::test]
+fn a_pick_on_another_machine_keeps_what_runs_it(cx: &mut TestAppContext) {
+    if super::isolate_test_homes(
+        "features::workspace::picked_session_tests::a_pick_on_another_machine_keeps_what_runs_it",
+    ) {
+        return;
+    }
+    for agent in [None, Some(relay::Agent::Claude)] {
+        let mut played = Played::new(cx);
+        played.servers[1].agent = agent;
+        played.follows("run0");
+        played.front_shows(Some("one"));
+        played.servers[1].holds = Some(|message| message["type"] == "open");
+        played.pick("past");
+        played.until_all("a session asked for", |played| {
+            !played.servers[1].held.is_empty()
+        });
+        assert_eq!(relay::agent(&played.servers[1].held[0]), Ok(agent));
+        played.servers[1].releases();
+        played.front_shows(Some("past"));
+    }
 }
 
 /// A tab still waiting for the conversation picked has it already: picked

@@ -148,6 +148,9 @@ fn main() -> ExitCode {
             print!("{USAGE}");
             Ok(())
         }
+        // A session of the user's own `claude`, as a process that speaks
+        // Pi's RPC. Started by the server, never by a person: not in the help.
+        "agent-rpc" => std::process::exit(pi_rpc::agents::run(arguments())),
         other => run(other),
     };
     match result {

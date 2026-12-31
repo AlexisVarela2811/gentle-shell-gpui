@@ -1,34 +1,70 @@
 //! The model picker on an agent whose `models.json` changed: it answers
-//! `get_available_models` from what it last read, until it is asked to read
-//! the file again (#1988). The agent is played, as in `remote_profiles`.
+//! `get_available_models` from what it last read, until the command of the
+//! app's extension makes it read the file again (#1988). The agent is played,
+//! as in `remote_profiles`.
 
 use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
-use pi_rpc::desktop_rpc::{DesktopMethod, PROMPT_COMMAND, SCHEMA, WIDGET_KEY};
-use pi_rpc::remote::relay;
+use pi_rpc::desktop_rpc::{PROMPT_COMMAND, SCHEMA, WIDGET_KEY};
+use pi_rpc::extensions::{MODELS_RELOAD_WIDGET, RELOAD_MODELS};
+use pi_rpc::remote::{AGENT_REPLACED, relay};
 use serde_json::{Value, json};
 
+use super::super::SessionView;
+use super::super::rpc::UNSEEN_TURN_CHECK;
 use super::super::state::BackendStatus;
-use super::super::{ReadRequest, ReadSupport, SessionView};
-use super::remote_profiles::{Played, desktop_requests, on_desktop, remote_tab, studio};
+use super::super::state::desktop::Step;
+use super::remote_profiles::{Played, on_desktop, remote_tab, studio};
 
-const RELOAD: &str = "reload_credentials";
+/// What a sign-in asks for, which reads the file in a turn too.
+const CREDENTIALS: &str = "reload_credentials";
 /// At least one step of the tab's ticker.
 const TICK: Duration = Duration::from_millis(250);
 
-/// An agent on `zai/glm-5.3` and the models it offers.
+/// An agent on `zai/glm-5.3` and the models it offers. Its Gentle Shell has
+/// `reload_credentials`.
 struct Agent {
     /// Its `models.json`, and what it last read of it.
     file: RefCell<Vec<&'static str>>,
     read: RefCell<Vec<&'static str>>,
-    /// Its Gentle Shell has `reload_credentials`.
+    /// Its extension has the command that reads the file again.
     reloads: bool,
-    /// The file can't be read again.
-    fails: Cell<bool>,
-    /// The Desktop method it takes and doesn't answer yet.
+    /// What the command answers.
+    says: Cell<&'static str>,
+    /// What it takes and doesn't answer yet, as [`kind`] names it.
     holds: Cell<&'static str>,
+}
+
+/// The Desktop method or the command of `message`, and [`RELOAD_MODELS`] for
+/// its prompt.
+fn kind(message: &Value) -> String {
+    if message["type"] == "desktop" {
+        let document: Value = serde_json::from_str(message["payload"].as_str().unwrap()).unwrap();
+        return document["method"].as_str().unwrap().into();
+    }
+    match reload_id(message) {
+        Some(_) => RELOAD_MODELS.into(),
+        None => (message["command"]["type"].as_str())
+            .unwrap_or_default()
+            .into(),
+    }
+}
+
+/// The id a prompt asks the reload with.
+fn reload_id(message: &Value) -> Option<&str> {
+    let text = message["command"]["message"].as_str()?;
+    text.strip_prefix(RELOAD_MODELS)?.strip_prefix(' ')
+}
+
+/// What the extension writes for the reload `id`.
+fn answered(id: &str, result: &str) -> [Value; 2] {
+    let widget = json!({"type": "extension_ui_request", "id": "w", "method": "setWidget",
+        "widgetKey": MODELS_RELOAD_WIDGET});
+    let mut told = widget.clone();
+    told["widgetLines"] = json!([id, result]);
+    [told, widget].map(|record| relay::event("7", record))
 }
 
 impl Agent {
@@ -38,42 +74,59 @@ impl Agent {
             file: RefCell::new(models.clone()),
             read: RefCell::new(models),
             reloads,
-            fails: Cell::new(false),
+            says: Cell::new("reloaded"),
             holds: Cell::new(""),
         }
     }
 
     fn answer(&self, message: &Value) -> Vec<Value> {
-        if message["command"]["type"] == "get_available_models" {
-            let models: Vec<Value> = (self.read.borrow().iter())
-                .map(|id| json!({"provider": "zai", "id": id, "name": id}))
-                .collect();
-            return vec![relay::response(
+        let kind = kind(message);
+        if !kind.is_empty() && kind == self.holds.get() {
+            return Vec::new();
+        }
+        let response = |data: Value| {
+            relay::response(
                 "7",
                 message["id"].as_str().unwrap(),
-                json!({"type": "response", "command": "get_available_models",
-                    "success": true, "data": {"models": models}}),
-            )];
+                json!({"type": "response", "command": "x", "success": true, "data": data}),
+            )
+        };
+        if let Some(id) = reload_id(message) {
+            assert!(self.reloads, "it would go to the model");
+            if self.says.get() == "reloaded" {
+                *self.read.borrow_mut() = self.file.borrow().clone();
+            }
+            let mut said = answered(id, self.says.get()).to_vec();
+            said.push(response(json!({"disposition": "handled"})));
+            return said;
         }
-        if message["type"] != "desktop" {
-            return studio(message);
+        match kind.as_str() {
+            "get_available_models" => {
+                let models: Vec<Value> = (self.read.borrow().iter())
+                    .map(|id| json!({"provider": "zai", "id": id, "name": id}))
+                    .collect();
+                return vec![response(json!({"models": models}))];
+            }
+            "get_commands" => {
+                let mut names = vec![PROMPT_COMMAND];
+                names.extend(self.reloads.then_some(RELOAD_MODELS));
+                let commands: Vec<Value> = (names.iter())
+                    .map(
+                        |name| json!({"name": name.trim_start_matches('/'), "source": "extension"}),
+                    )
+                    .collect();
+                return vec![response(json!({"commands": commands}))];
+            }
+            _ if message["type"] != "desktop" => return studio(message),
+            _ => {}
         }
         on_desktop(message, &|document| match document["method"].as_str()? {
-            method if method == self.holds.get() => None,
-            "capabilities" => {
-                let mut methods = vec!["capabilities", "get_snapshot", "get_status"];
-                methods.extend(self.reloads.then_some(RELOAD));
-                Some(Ok(
-                    json!({"schema": SCHEMA, "command": PROMPT_COMMAND, "widget": WIDGET_KEY,
-                    "methods": methods, "events": []}),
-                ))
-            }
-            "get_snapshot" => Some(Ok(json!({"schema": SCHEMA, "sequence": 1, "state": {}}))),
-            RELOAD if self.fails.get() => Some(Err(
-                json!({"code": "reload_failed", "message": "The reload failed"}),
+            "capabilities" => Some(Ok(
+                json!({"schema": SCHEMA, "command": PROMPT_COMMAND, "widget": WIDGET_KEY,
+                    "methods": ["capabilities", "get_snapshot", CREDENTIALS], "events": []}),
             )),
-            RELOAD => {
-                assert_eq!(document["params"], json!({}));
+            "get_snapshot" => Some(Ok(json!({"schema": SCHEMA, "sequence": 1, "state": {}}))),
+            CREDENTIALS => {
                 *self.read.borrow_mut() = self.file.borrow().clone();
                 Some(Ok(
                     json!({"reloaded": true, "aborted": false, "failedProviders": [],
@@ -104,8 +157,7 @@ impl Agent {
             view.read_with(cx, |view, _| {
                 view.models.loaded
                     && view.models.current.is_some()
-                    && view.read_support(DesktopMethod::GetStatus) == ReadSupport::Rpc
-                    && view.desktop.reads_free()
+                    && view.desktop.step() == Step::Ready
             })
         });
         played
@@ -122,11 +174,10 @@ impl Agent {
         self.play(played, view, cx, |_, cx| offered(view, cx) == models);
     }
 
-    /// Its answer, as of now, to the request it held: the last one the tab
-    /// sent it.
+    /// Its answer, as of now, to the last request it held.
     fn answer_held(&self, played: &Played) -> Vec<Value> {
-        self.holds.set("");
-        let held = played.sent.iter().rfind(|sent| sent["type"] == "desktop");
+        let holds = self.holds.replace("");
+        let held = played.sent.iter().rfind(|sent| kind(sent) == holds);
         self.answer(held.expect("a request held"))
     }
 
@@ -167,11 +218,16 @@ fn show_picker(view: &Entity<SessionView>, open: bool, cx: &mut VisualTestContex
     });
 }
 
+/// How often the file was asked for. The picker never asks for it as a
+/// sign-in does.
 fn reloads(played: &Played) -> usize {
-    desktop_requests(played)
-        .iter()
-        .filter(|document| document["method"] == RELOAD)
-        .count()
+    assert_eq!(asked(played, CREDENTIALS), 0);
+    asked(played, RELOAD_MODELS)
+}
+
+fn asked(played: &Played, what: &str) -> usize {
+    let sent = played.sent.iter();
+    sent.filter(|message| kind(message) == what).count()
 }
 
 /// The agent's own record, as its server forwards it.
@@ -198,6 +254,9 @@ fn opening_the_picker_shows_what_models_json_has_now(cx: &mut TestAppContext) {
         view.read_with(cx, |view, _| view.current_model().map(|model| model.1))
     };
     assert_eq!(current(cx).as_deref(), Some("glm-5.3"));
+    view.read_with(cx, |view, _| {
+        assert!(view.extension.widgets.is_empty(), "the answer shows")
+    });
 
     for _ in 0..3 {
         view.update(cx, |_, cx| cx.notify());
@@ -214,37 +273,40 @@ fn opening_the_picker_shows_what_models_json_has_now(cx: &mut TestAppContext) {
 }
 
 /// The app opened again on an agent that kept running, its picker opened
-/// before the tab knows what its Shell serves.
+/// before the tab knows the commands it has.
 #[gpui::test]
 fn a_picker_opened_while_the_tab_connects_reloads_once_it_can(cx: &mut TestAppContext) {
     let (view, cx) = remote_tab(cx);
     let agent = Agent::new(true);
     *agent.file.borrow_mut() = vec!["glm-5.3", "auto:new"];
-    agent.holds.set("capabilities");
+    agent.holds.set("get_commands");
     let mut played = Played::attach(&view, cx);
     agent.play(&mut played, &view, cx, |played, cx| {
-        !desktop_requests(played).is_empty() && view.read_with(cx, |view, _| view.models.loaded)
+        asked(played, "get_commands") > 0 && view.read_with(cx, |view, _| view.models.loaded)
     });
     show_picker(&view, true, cx);
+    agent.catch_up(&mut played, &view, cx);
+    assert_eq!(reloads(&played), 0);
     agent.release(&played);
     agent.until_offered(&["glm-5.3", "auto:new"], &mut played, &view, cx);
     assert_eq!(reloads(&played), 1);
 }
 
-/// A Shell without the request, and one whose reload fails, keep their list;
-/// neither restarts the tab.
+/// An agent without the command, which is sent nothing the model could read,
+/// and one whose reload fails keep their list; neither restarts the tab.
 #[gpui::test]
 fn a_picker_that_cannot_reload_keeps_its_list(cx: &mut TestAppContext) {
     let (view, cx) = remote_tab(cx);
-    for (offers, asked) in [(false, 0), (true, 1)] {
+    for (offers, asks) in [(false, 0), (true, 1)] {
         let agent = Agent::new(offers);
-        agent.fails.set(true);
+        agent.says.set("failed");
         view.update(cx, |view, _| view.reset_desktop_channel());
         let mut played = agent.connect(&view, cx);
         *agent.file.borrow_mut() = vec!["auto:new"];
         show_picker(&view, true, cx);
         agent.catch_up(&mut played, &view, cx);
-        assert_eq!(reloads(&played), asked, "offers it: {offers}");
+        assert_eq!(reloads(&played), asks, "offers it: {offers}");
+        assert_eq!(asked(&played, "prompt"), 0);
         assert_eq!(offered(&view, cx), ["glm-5.3", "auto:old"]);
         view.read_with(cx, |view, _| {
             assert!(matches!(view.backend.status, BackendStatus::Ready(_)));
@@ -254,9 +316,8 @@ fn a_picker_that_cannot_reload_keeps_its_list(cx: &mut TestAppContext) {
     }
 }
 
-/// Pi rebuilds its providers from the file, which a turn's next request
-/// reads: nothing is asked while one runs, nor left queued for one that
-/// starts first. The picker still open then reloads.
+/// Nothing is asked while the tab sees a turn. The picker still open then
+/// reloads.
 #[gpui::test]
 fn a_turn_is_never_met_by_the_reload(cx: &mut TestAppContext) {
     let (view, cx) = remote_tab(cx);
@@ -264,24 +325,10 @@ fn a_turn_is_never_met_by_the_reload(cx: &mut TestAppContext) {
     let mut played = agent.connect(&view, cx);
     *agent.file.borrow_mut() = vec!["glm-5.3", "auto:new"];
 
-    // Another read holds the channel when the picker opens.
-    agent.holds.set("get_status");
-    view.update(cx, |view, cx| view.read(ReadRequest::Status, cx))
-        .expect("the Shell serves it");
-    show_picker(&view, true, cx);
     says(&played, "agent_start");
-    agent.play(&mut played, &view, cx, |played, cx| {
-        view.read_with(cx, |view, _| view.in_turn())
-            && desktop_requests(played)
-                .iter()
-                .any(|document| document["method"] == "get_status")
-    });
-    agent.release(&played);
     agent.play(&mut played, &view, cx, |_, cx| {
-        view.read_with(cx, |view, _| view.desktop.reads_free())
+        view.read_with(cx, |view, _| view.in_turn())
     });
-    // And opened again, in the turn, on a free channel.
-    show_picker(&view, false, cx);
     show_picker(&view, true, cx);
     agent.catch_up(&mut played, &view, cx);
     assert_eq!(reloads(&played), 0);
@@ -290,6 +337,79 @@ fn a_turn_is_never_met_by_the_reload(cx: &mut TestAppContext) {
     says(&played, "agent_settled");
     agent.until_offered(&["glm-5.3", "auto:new"], &mut played, &view, cx);
     assert_eq!(reloads(&played), 1);
+}
+
+/// Another client's turn starts before the tab hears of it: the agent says
+/// it is busy, and is asked again once idle, while the picker is open.
+#[gpui::test]
+fn a_busy_agent_is_asked_again_when_idle(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let agent = Agent::new(true);
+    let mut played = agent.connect(&view, cx);
+    *agent.file.borrow_mut() = vec!["glm-5.3", "auto:new"];
+    agent.says.set("busy");
+    show_picker(&view, true, cx);
+    agent.catch_up(&mut played, &view, cx);
+    assert_eq!(reloads(&played), 1, "not at once");
+    assert_eq!(offered(&view, cx), ["glm-5.3", "auto:old"]);
+    // Still not told of.
+    cx.executor().advance_clock(UNSEEN_TURN_CHECK);
+    agent.catch_up(&mut played, &view, cx);
+    assert_eq!(reloads(&played), 2);
+
+    says(&played, "agent_start");
+    agent.catch_up(&mut played, &view, cx);
+    cx.executor().advance_clock(UNSEEN_TURN_CHECK * 3);
+    agent.catch_up(&mut played, &view, cx);
+    assert_eq!(reloads(&played), 2, "in the turn");
+    agent.says.set("reloaded");
+    says(&played, "agent_settled");
+    agent.until_offered(&["glm-5.3", "auto:new"], &mut played, &view, cx);
+    assert_eq!(reloads(&played), 3);
+
+    // Closed meanwhile, nobody wants it.
+    agent.says.set("busy");
+    show_picker(&view, false, cx);
+    show_picker(&view, true, cx);
+    agent.catch_up(&mut played, &view, cx);
+    show_picker(&view, false, cx);
+    cx.executor().advance_clock(UNSEEN_TURN_CHECK * 3);
+    agent.catch_up(&mut played, &view, cx);
+    assert_eq!(reloads(&played), 4);
+}
+
+/// The agent that was asked went, and its answer with it.
+#[gpui::test]
+fn a_new_agent_is_asked_again(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let agent = Agent::new(true);
+    let mut played = agent.connect(&view, cx);
+    *agent.file.borrow_mut() = vec!["auto:new"];
+    agent.holds.set(RELOAD_MODELS);
+    show_picker(&view, true, cx);
+    agent.play(&mut played, &view, cx, |played, _| reloads(played) == 1);
+    agent.holds.set("");
+    says(&played, AGENT_REPLACED);
+    agent.until_offered(&["auto:new"], &mut played, &view, cx);
+    assert_eq!(reloads(&played), 2);
+}
+
+/// A sign-in still reloads in place, in a turn too.
+#[gpui::test]
+fn a_sign_in_reloads_as_before(cx: &mut TestAppContext) {
+    let (view, cx) = remote_tab(cx);
+    let agent = Agent::new(true);
+    let mut played = agent.connect(&view, cx);
+    *agent.file.borrow_mut() = vec!["auto:new"];
+    says(&played, "agent_start");
+    agent.play(&mut played, &view, cx, |_, cx| {
+        view.read_with(cx, |view, _| view.in_turn())
+    });
+    view.update_in(cx, |view, window, cx| view.reload_credentials(window, cx));
+    agent.until_offered(&["auto:new"], &mut played, &view, cx);
+    let count = |what| asked(&played, what);
+    assert_eq!((count(CREDENTIALS), count(RELOAD_MODELS)), (1, 0));
+    assert!(!view.read_with(cx, |view, _| view.backend.restart_pending));
 }
 
 /// A model added above the highlighted one doesn't take its place: Enter
@@ -322,7 +442,7 @@ fn a_picker_opened_again_before_the_answer_reloads_again(cx: &mut TestAppContext
     let agent = Agent::new(true);
     let mut played = agent.connect(&view, cx);
     *agent.file.borrow_mut() = vec!["glm-5.3", "auto:new"];
-    agent.holds.set(RELOAD);
+    agent.holds.set(RELOAD_MODELS);
     show_picker(&view, true, cx);
     agent.play(&mut played, &view, cx, |played, _| reloads(played) == 1);
     let late = agent.answer_held(&played);
@@ -330,6 +450,12 @@ fn a_picker_opened_again_before_the_answer_reloads_again(cx: &mut TestAppContext
     *agent.file.borrow_mut() = vec!["glm-5.3", "auto:newer"];
     show_picker(&view, false, cx);
     show_picker(&view, true, cx);
+    // Another client's is none of its own.
+    for record in answered("1", "reloaded") {
+        played.session.deliver(&record);
+    }
+    agent.catch_up(&mut played, &view, cx);
+    assert_eq!(reloads(&played), 1);
     for reply in &late {
         played.session.deliver(reply);
     }

@@ -1213,6 +1213,13 @@ impl DesktopResponse {
         PermissionModeState::from_data(self.data()?)
     }
 
+    /// Folder grants are separate from the mode. Older peers don't report them.
+    pub fn folder_edits(&self) -> bool {
+        self.result
+            .as_ref()
+            .is_ok_and(|data| data["folder_edits"] == true)
+    }
+
     /// The response to `set_permission_mode`.
     pub fn set_permission_mode(&self) -> Result<SetPermissionModeResult, DesktopRpcError> {
         SetPermissionModeResult::from_data(self.data()?)
@@ -1739,6 +1746,14 @@ fn cost_field(data: &Value, field: &'static str) -> Result<f64, DesktopRpcError>
     Ok(value)
 }
 
+/// The same, or `null` when nobody knows it. It can't be absent.
+fn nullable_cost_field(data: &Value, field: &'static str) -> Result<Option<f64>, DesktopRpcError> {
+    match data.get(field) {
+        Some(Value::Null) => Ok(None),
+        _ => cost_field(data, field).map(Some),
+    }
+}
+
 /// An optional boolean field: absent and `null` both decode to `None`.
 fn optional_bool_field(data: &Value, field: &'static str) -> Result<Option<bool>, DesktopRpcError> {
     match data.get(field) {
@@ -1950,7 +1965,8 @@ impl PermissionModeChanged {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DesktopAgentUsage {
     pub total: u64,
-    pub cost: f64,
+    /// `None` when the owner says that it doesn't know it (`null`).
+    pub cost: Option<f64>,
     pub input: Option<u64>,
     pub output: Option<u64>,
     pub cache: Option<u64>,
@@ -1961,7 +1977,7 @@ impl DesktopAgentUsage {
     fn from_data(data: &Value) -> Result<Self, DesktopRpcError> {
         Ok(Self {
             total: u64_field(data, "total")?,
-            cost: cost_field(data, "cost")?,
+            cost: nullable_cost_field(data, "cost")?,
             input: optional_u64_field(data, "input")?,
             output: optional_u64_field(data, "output")?,
             cache: optional_u64_field(data, "cache")?,

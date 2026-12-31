@@ -494,7 +494,7 @@ impl Workspace {
     }
 
     /// Whether the right tool is on, and there was room for it.
-    fn right_tool_shown(&self) -> bool {
+    pub(super) fn right_tool_shown(&self) -> bool {
         self.right_tool_on() && !self.files_sidebar_motion.suspended
     }
 
@@ -1638,5 +1638,41 @@ mod memory_follow_tests {
         cx.update(|window, cx| workspace.update(cx, |ws, cx| ws.switch_workspace(1, window, cx)));
         cx.run_until_parked();
         assert_eq!(shown(&workspace, &mut cx), empty, "back to the empty one");
+    }
+
+    /// S14: the docked Memory reads again each time it comes back on screen,
+    /// from another tool or from a closed sidebar, and only then.
+    #[gpui_kit::test]
+    fn docked_memory_reads_again_when_it_is_shown_again(cx: &mut TestAppContext) {
+        use super::super::LayoutTool;
+        use gpui_kit::{Context, Window};
+        let (workspace, mut cx) = drawn_workspaces(cx, vec![space_with("app", &[1])], 0, 1280., 1.);
+        // Whether drawing after `act` made it read; that read never leaves.
+        let mut reads = |act: fn(&mut Workspace, &mut Window, &mut Context<Workspace>)| {
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| act(ws, window, cx));
+                let _ = window.draw(cx);
+                let memory = workspace.read(cx).sidebar_memory.as_ref().unwrap();
+                let memory = memory.0.clone();
+                memory.update(cx, |memory, _| {
+                    let loading = memory.loading();
+                    memory.without_engram();
+                    loading
+                })
+            })
+        };
+        let memory: fn(&mut Workspace, &mut Window, &mut Context<Workspace>) =
+            |ws, window, cx| ws.select_right_tool(LayoutTool::Engram, window, cx);
+        assert!(reads(memory), "opened");
+        assert!(!reads(|_, _, cx| cx.notify()), "drawn again");
+        assert!(!reads(|ws, window, cx| {
+            ws.select_right_tool(LayoutTool::Agents, window, cx)
+        }));
+        assert!(reads(memory), "back from another tool");
+        assert!(!reads(|ws, window, cx| ws.toggle_sidebar(window, cx)));
+        assert!(
+            reads(|ws, window, cx| ws.toggle_sidebar(window, cx)),
+            "open again"
+        );
     }
 }

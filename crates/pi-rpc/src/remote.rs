@@ -125,7 +125,7 @@ const LIMITS: Limits = Limits {
 /// Write `bytes` to `dir/name` atomically (a temp file renamed over it),
 /// creating `dir` when missing. On Unix the file is readable by its owner
 /// only (0600), and so is a directory this creates (0700).
-fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);

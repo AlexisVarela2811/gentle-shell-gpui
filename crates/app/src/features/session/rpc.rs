@@ -29,7 +29,9 @@ use super::state::desktop::subscription::Applied as SubscriptionApplied;
 use super::state::desktop::supervision::Applied as SupervisionApplied;
 use super::state::desktop::voice::Applied as VoiceApplied;
 use super::state::desktop::{self, Applied as DesktopApplied, Send as DesktopSend};
-use super::state::{BackendStatus, Link, ModelInfo, Preload, Preloaded, Provisional};
+use super::state::{
+    BackendStatus, Link, MissingModels, ModelInfo, ModelsReload, Preload, Preloaded, Provisional,
+};
 use super::{SessionEvent, SessionView, attachments, builtins};
 use crate::features::profiles::{
     ConfigChange, ConfigFailure, ConfigOutcome, ConfigSupport, ConfigTicket, ProfileApply,
@@ -100,6 +102,10 @@ fn conversation_key(session: &Value, omitted: u64, messages: &[Value]) -> u64 {
     hasher.finish()
 }
 
+/// How a server answers a `set_model` that waited when another took its place
+/// (`crates/server/src/host/engines.rs`).
+const MODEL_REPLACED: &str = "Another model was chosen instead";
+
 /// The messages Pi's `clear_queue` took out of the queue, joined as Pi's own
 /// Esc joins them: steering first, then follow-ups, a blank line apart. Pi
 /// returns their text only; images queued with them are not returned.
@@ -111,7 +117,8 @@ fn queued_text(data: &Value) -> String {
         .join("\n\n")
 }
 
-/// How often Pi is asked whether it is still in a turn the tab has not seen.
+/// How often Pi is asked whether it is still in a turn the tab has not seen,
+/// or to read its models again after it was.
 pub(super) const UNSEEN_TURN_CHECK: Duration = Duration::from_secs(2);
 
 /// What a prompt does about the turn the agent may be in.
@@ -233,7 +240,9 @@ impl SessionView {
         match result {
             Ok(data) => Some(data),
             Err(error) => {
-                if !self.disconnected(&error) {
+                // Another choice took its place: nothing failed.
+                let replaced = error.to_string() == MODEL_REPLACED;
+                if !replaced && !self.disconnected(&error) {
                     self.transcript
                         .notice(NoticeLevel::Error, format!("{error:#}"));
                 }
@@ -352,7 +361,6 @@ impl SessionView {
             self.set_model_default(default, cx);
         }
         self.sync_reads(cx);
-        self.sync_models_reload(cx);
     }
 
     /// Send what an output read decided. Its failures show where the output
@@ -688,17 +696,8 @@ impl SessionView {
         );
         self.note(note, cx);
         self.set_session_profile(Some(profile), cx);
-        if let Some((provider, id)) = model {
-            self.send_command(
-                serde_json::json!({"type": "set_model", "provider": provider, "modelId": id}),
-                cx,
-            );
-        }
-        if let Some(level) = thinking {
-            self.send_command(
-                serde_json::json!({"type": "set_thinking_level", "level": level}),
-                cx,
-            );
+        if let Some(model) = model {
+            self.go_on_with(model, thinking, cx);
         }
     }
 
@@ -792,6 +791,10 @@ impl SessionView {
     pub(super) fn reset_desktop_channel(&mut self) {
         self.desktop.reset();
         self.voice_detach();
+        // Its answer may have gone with what the tab missed.
+        if let ModelsReload::Asked { .. } = self.models.reload {
+            self.models.reload = ModelsReload::Wanted;
+        }
     }
 
     /// Cancel one running background job over `cancel_job`. There is no job
@@ -825,22 +828,14 @@ impl SessionView {
     /// request the user just picked.
     fn sync_permission_ui(&mut self, cx: &mut Context<Self>) {
         let confirmed = self.permission.confirmed();
-        let mut changed = false;
-        if let Some(mode) = confirmed.mode.map(super::from_desktop_mode)
-            && self.mode != Some(mode)
-        {
+        if let Some(mode) = confirmed.mode.map(super::from_desktop_mode) {
             self.mode = Some(mode);
-            changed = true;
         }
-        if let Some(default_mode) = confirmed.default_mode.map(super::from_desktop_mode)
-            && self.default_mode != Some(default_mode)
-        {
+        if let Some(default_mode) = confirmed.default_mode.map(super::from_desktop_mode) {
             self.default_mode = Some(default_mode);
-            changed = true;
         }
-        if changed {
-            cx.notify();
-        }
+        // The folder grant can change without either mode changing.
+        cx.notify();
     }
 
     /// Hand Gentle Desktop requests to the backend. Each one is a `prompt` the
@@ -862,9 +857,17 @@ impl SessionView {
             return;
         }
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(desktop_timeout(method))
-                .await;
+            let mut left = desktop_timeout(method);
+            while !left.is_zero() {
+                let step = left.min(Duration::from_secs(1));
+                cx.background_executor().timer(step).await;
+                // Its server keeps what is asked while it changes the agent.
+                match this.read_with(cx, |this, cx| this.next_model(cx).is_some()) {
+                    Ok(true) => {}
+                    Ok(false) => left -= step,
+                    Err(_) => return,
+                }
+            }
             let _ = this.update(cx, |this, cx| {
                 // Only its own request: a newer one has another generation.
                 this.expire_desktop(generation, method, cx);
@@ -1157,6 +1160,18 @@ impl SessionView {
                         .filter_map(ModelInfo::parse)
                         .collect();
                     this.offer_models(available, cx);
+                    this.models.missing = data["unavailable"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(MissingModels::parse)
+                        .collect();
+                    this.models.loading_more = data["loading"] == true;
+                }
+                // Another agent says its models only once it has started, and
+                // which one is in use, its window and its levels with them.
+                if this.agent.is_some() {
+                    this.refresh_model(cx);
                 }
             },
         );
@@ -1282,6 +1297,7 @@ impl SessionView {
             return;
         }
         self.shown_attachment = snapshot["attachment"].as_u64();
+        self.sync_agent(cx);
         self.reconnecting = false;
         self.waking = None;
         // Image fetches sent before it may have been lost on the way.
@@ -1352,8 +1368,17 @@ impl SessionView {
             // A command still in flight is answered after the snapshot (the
             // agent that woke for it): its output still goes to its card.
             let capture = self.capture.take();
+            // A long one can come back without its first prompt.
+            let is_same = session.is_string() && session.as_str() == self.identity.session_id();
+            let title = self.named_title().filter(|_| is_same);
             self.reset_conversation();
             self.capture = capture;
+            self.restored_title = title;
+            // Another client moved it to another conversation: its file, too.
+            let file = snapshot["state"]["sessionFile"].as_str();
+            if let Some(file) = file.filter(|_| !is_same && self.remote.is_none()) {
+                self.session_file = Some(file.into());
+            }
         }
         let asked = self.extension.dialogs.drain(..);
         let asked = asked.map(|dialog| (dialog.id, (dialog.asked_at, dialog.known)));
@@ -1682,12 +1707,53 @@ impl SessionView {
         }
     }
 
-    pub(super) fn set_model(&mut self, model: ModelInfo, cx: &mut Context<Self>) {
+    /// Go on with the model `id` of `provider`, and then at `thinking`: the
+    /// change may wait for the work under way, and the level isn't for the
+    /// model there is until then.
+    pub(crate) fn go_on_with(
+        &mut self,
+        (provider, id): (String, String),
+        thinking: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let command = json!({"type": "set_model", "provider": provider, "modelId": id});
+        self.request(command, cx, |this, result, cx| {
+            let took = this.report(result).is_some();
+            match thinking.filter(|_| took) {
+                Some(level) => {
+                    this.send_command(json!({"type": "set_thinking_level", "level": level}), cx)
+                }
+                None => this.refresh_model(cx),
+            }
+        });
+    }
+
+    pub(super) fn offer_profiles(&self, cx: &mut Context<Self>) {
+        self.toast_then(
+            Notification::info(language::text(cx, "command_center.welcome.default")),
+            |_, cx| {
+                cx.emit(SessionEvent::OpenScreen(
+                    gentle_core::commands::Screen::Profiles,
+                ))
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn set_model(
+        &mut self,
+        model: ModelInfo,
+        offer_profiles: bool,
+        cx: &mut Context<Self>,
+    ) {
         let command = json!({"type": "set_model", "provider": model.provider, "modelId": model.id});
         self.request(command, cx, move |this, result, cx| {
             if this.report(result).is_some() {
                 this.models.current = Some(model);
                 this.models.provisional = Provisional::Off;
+                if offer_profiles {
+                    this.offer_profiles(cx);
+                }
                 this.refresh_stats(cx);
                 this.refresh_thinking_levels(cx);
                 this.request(json!({"type": "get_state"}), cx, |this, result, _| {
@@ -2058,6 +2124,8 @@ impl SessionView {
             || !first
             || self.session_name.is_some()
             || self.remote.is_some()
+            // Gentle Shell writes the title, on its own account.
+            || self.agent.is_some()
             || self.title_asked == Some(self.conversation())
         {
             return;
@@ -2429,6 +2497,10 @@ const TITLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// or thinking, on `asked`, with the tab's `model` when known; its stdout.
 /// Blocking; call off the UI thread.
 fn title_reply(cwd: &std::path::Path, model: Option<&str>, asked: &str) -> Option<String> {
+    // A test would ask on the user's account, and wait for it on its thread.
+    if cfg!(test) {
+        return None;
+    }
     let spec = crate::features::backend::shell_spec(cwd).ok()?;
     let mut args = vec!["--print", "--no-session", "--no-tools", "--thinking", "off"];
     if let Some(model) = model {

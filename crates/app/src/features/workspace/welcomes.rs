@@ -36,6 +36,12 @@ pub(super) struct TestSettings(pub String);
 #[cfg(all(test, unix))]
 impl Global for TestSettings {}
 
+#[cfg(all(test, unix))]
+pub(super) struct TestConnected(pub bool);
+
+#[cfg(all(test, unix))]
+impl Global for TestConnected {}
+
 impl Workspace {
     /// Whether the Command center shows with nothing open: no tab of any
     /// kind, no session on any machine, also as last seen on one out of
@@ -104,14 +110,56 @@ impl Workspace {
         space.map_or_else(|| self.active_cwd(cx), |space| space.root.clone())
     }
 
+    /// Read the welcome's model and provider again as a screen that can
+    /// change them leaves, closed or replaced by another.
+    pub(super) fn recheck_welcome(&mut self, cx: &mut Context<Self>) {
+        if self.welcomed == Welcomes::Yes
+            && self.selected_machine.is_none()
+            && matches!(
+                &self.overlay,
+                Some((
+                    Overlay::Providers(_)
+                        | Overlay::Profiles(_)
+                        | Overlay::Settings(_)
+                        | Overlay::Onboarding(_)
+                        | Overlay::Welcome(_),
+                    _
+                ))
+            )
+        {
+            self.read_default_model(cx);
+        }
+    }
+
     /// Tell the welcome the default model of a new session, read off the UI
     /// thread from where its agent will run.
     pub(super) fn read_default_model(&mut self, cx: &mut Context<Self>) {
         let Some((view, _)) = self.command_center.as_ref() else {
             return;
         };
+        view.update(cx, |view, cx| view.set_connected(None, cx));
         let view = view.downgrade();
         let cwd = self.new_session_cwd(cx);
+        #[cfg(all(test, unix))]
+        let answer = cx.try_global::<TestConnected>().map(|it| it.0);
+        #[cfg(not(all(test, unix)))]
+        let answer = None;
+        let signed_in = matches!(
+            &self.overlay,
+            Some((Overlay::Providers(view), _)) if view.read(cx).local_subscription()
+        );
+        let connected = if cfg!(test) {
+            Task::ready(signed_in.then_some(true).or(answer))
+        } else {
+            let folder = cwd.clone();
+            cx.background_executor().spawn(async move {
+                use crate::features::{backend, setup};
+                if backend::for_tab(&folder) != gentle_core::backend::Backend::Local {
+                    return None;
+                }
+                signed_in.then_some(true).or_else(setup::welcome_connected)
+            })
+        };
         let settings = agent_settings(cwd.clone(), cx);
         let read = cx.background_executor().spawn(async move {
             let settings = serde_json::from_str(&settings()?).ok()?;
@@ -120,6 +168,8 @@ impl Workspace {
         let tell = cx.spawn(async move |_, cx| {
             let model = read.await.map(|found| found.model);
             let _ = view.update(cx, |view, cx| view.set_model(model, cx));
+            let connected = connected.await;
+            let _ = view.update(cx, |view, cx| view.set_connected(connected, cx));
         });
         self.default_model_read = Some((cwd, tell));
     }

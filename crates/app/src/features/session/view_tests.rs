@@ -6,6 +6,7 @@ pub(in crate::features) mod command_center;
 mod conversation_only;
 mod lost_message;
 mod models_reload;
+mod other_agents;
 pub(in crate::features) mod profile_switch;
 mod remote_files;
 pub(in crate::features) mod remote_profiles;
@@ -1164,6 +1165,52 @@ fn the_agent_detail_pane_fills_its_width(cx: &mut TestAppContext) {
         model.origin.x + model.size.width,
         right
     );
+}
+
+/// Several subagents of one kind are told apart in the detail as in the list:
+/// by the name each was given, with its kind below. A model its agent never
+/// said reads so.
+#[gpui::test]
+fn the_agent_detail_says_the_name_a_subagent_was_given(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
+
+    let (view, cx) = open(&[], cx);
+    view.update(cx, |view, cx| view.open_agents_panel(AgentsTab::Agents, cx));
+    cx.run_until_parked();
+    cx.simulate_resize(gpui_kit::size(px(1200.), px(800.)));
+    let listed = |seq: u64| {
+        Incoming::Ui(widget(json!({
+            "schema": SCHEMA, "kind": "event", "seq": seq, "event": "agents_update",
+            "data": {"agents": [{"id": "a", "agent": "research", "status": "running",
+                "model": null, "lastStep": "running", "usage": {"total": 0, "cost": 0.0}}]},
+        })))
+    };
+    let told = |label: Value| {
+        let tasks = json!([{"summary": {"id": "a", "agent": "research", "label": label,
+            "status": "running"}}]);
+        let document =
+            json!({"schema": "gentle-agents.activity/v1", "summary": {}, "tasks": tasks});
+        let mut told = widget(json!({}));
+        told.method = pi_rpc::UiMethod::SetWidget {
+            key: "gentle-agents".into(),
+            lines: Some(vec![document.to_string()]),
+            placement: None,
+        };
+        Incoming::Ui(told)
+    };
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([listed(2), told(json!("Performance Auditor"))], window, cx);
+    });
+    assert!(drawn(cx, "agent-detail-name-Performance Auditor"));
+    assert!(drawn(cx, "agent-detail-kind-research"));
+    assert!(drawn(cx, "agent-detail-model-not reported by the agent"));
+
+    // Without a name, its kind is all there is.
+    view.update_in(cx, |view, window, cx| {
+        view.handle_batch([listed(3), told(Value::Null)], window, cx);
+    });
+    assert!(drawn(cx, "agent-detail-name-research"));
+    assert!(!drawn(cx, "agent-detail-kind-research"));
 }
 
 /// A helper's activity opens in the docked panel when it shows the agent,
@@ -7273,6 +7320,31 @@ fn show_select(
         );
     });
     cx.run_until_parked();
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn subscription_permission_click_sends_the_original_grant(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    cx.update(|_, cx| crate::shared::language::use_for_test("es", cx));
+    let options = ["Allow once", "Allow all edits for this session", "Deny"];
+    show_select(&view, cx, "Allow Edit? /w/a.txt".into(), &options);
+    let backend = Backend::start(&view, cx);
+    click(cx, "dialog-option-1");
+    backend.settle(&view, cx, |read| {
+        read.iter().any(|kind| kind == "extension_ui_response")
+    });
+    let log = std::fs::read_to_string(&backend.log).unwrap();
+    backend.stop(&view, cx);
+    let replies: Vec<_> = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|record| record["type"] == "extension_ui_response")
+        .collect();
+    assert_eq!(
+        replies,
+        [json!({"type":"extension_ui_response", "id":"review", "value":options[1]})]
+    );
 }
 
 #[gpui::test]

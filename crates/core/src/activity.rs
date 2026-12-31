@@ -242,15 +242,12 @@ pub fn format_cost(cost: f64) -> String {
     format!("${cost:.4}")
 }
 
-/// What a helper reports it spent, when the figure is real. An in-flight
+/// What a helper reports it spent, when the figure is real. `None` is one
+/// that says it doesn't know, whatever its status. An in-flight
 /// helper reports `0.0` until the runtime knows its cost (never a free run);
 /// a settled helper's `0.0` is a real amount (a free or local model).
-pub fn known_cost(status: &str, cost: f64) -> Option<f64> {
-    if is_active_status(status) && cost == 0.0 {
-        None
-    } else {
-        Some(cost)
-    }
+pub fn known_cost(status: &str, cost: Option<f64>) -> Option<f64> {
+    cost.filter(|cost| !is_active_status(status) || *cost != 0.0)
 }
 
 /// The Agents dock's header: how many helpers are at work, how many ended,
@@ -687,20 +684,26 @@ mod tests {
     }
 
     #[test]
-    fn a_cost_is_unknown_only_while_an_active_helper_reports_zero() {
+    fn a_cost_is_unknown_when_told_so_or_while_an_active_helper_reports_zero() {
         // In flight with 0.0: the runtime does not know the cost yet.
         for status in ["running", "queued", "waiting"] {
-            assert_eq!(known_cost(status, 0.0), None, "{status}");
-            assert_eq!(known_cost(status, 0.27), Some(0.27), "{status}");
+            assert_eq!(known_cost(status, Some(0.0)), None, "{status}");
+            assert_eq!(known_cost(status, Some(0.27)), Some(0.27), "{status}");
+            assert_eq!(known_cost(status, None), None, "{status}");
         }
         // Settled: the reported cost is final, even a real $0.0000.
         for status in ["completed", "failed", "cancelled", "done", ""] {
-            assert_eq!(known_cost(status, 0.0), Some(0.0), "{status}");
-            assert_eq!(known_cost(status, 0.27), Some(0.27), "{status}");
+            assert_eq!(known_cost(status, Some(0.0)), Some(0.0), "{status}");
+            assert_eq!(known_cost(status, Some(0.27)), Some(0.27), "{status}");
+            assert_eq!(known_cost(status, None), None, "{status}");
         }
         // In the figures line the unknown cost is left out, never zeroed.
         assert_eq!(
-            agent_figures(Some(188_000), known_cost("running", 0.0), Some("25.0s")),
+            agent_figures(
+                Some(188_000),
+                known_cost("running", Some(0.0)),
+                Some("25.0s")
+            ),
             "188k · 25.0s"
         );
     }

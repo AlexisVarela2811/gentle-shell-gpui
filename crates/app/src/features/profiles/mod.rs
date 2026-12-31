@@ -270,6 +270,9 @@ pub struct ProfilesView {
     definitions: Option<(ReadTicket, bool)>,
     /// The `clear_profile_binding` in flight.
     clearing: Option<ConfigTicket>,
+    /// The `apply_profile` in flight in a session that keeps no profiles
+    /// (Claude's and Antigravity's), off the RPC path.
+    asked: Option<(ConfigTicket, ProfileApply)>,
     /// A seed for a missing `profiles` store is being written.
     seeding: bool,
     /// The `profiles` store was read while other reads were in flight; the
@@ -518,6 +521,7 @@ impl ProfilesView {
             local_loaded: false,
             definitions: None,
             clearing: None,
+            asked: None,
             seeding: false,
             profiles_moved: false,
             io_jobs: 0,
@@ -592,7 +596,7 @@ impl ProfilesView {
     fn sync_busy(&mut self) {
         let remote = match &self.backend {
             Backend::Rpc(remote) => remote.writing() || remote.loading() || remote.applying(),
-            _ => false,
+            _ => self.asked.is_some(),
         };
         self.busy = self.io_jobs > 0 || remote;
     }
@@ -732,7 +736,7 @@ impl ProfilesView {
             cx.notify();
         }
         match self.backend {
-            Backend::Legacy => {}
+            Backend::Legacy => self.take_asked(&session, cx),
             Backend::Unserved { support, up } => {
                 if self.session_state(cx) != (support, up) {
                     self.backend = Backend::Undecided;
@@ -811,6 +815,14 @@ impl ProfilesView {
                 .session
                 .as_ref()
                 .is_some_and(|session| session.read(cx).profile_apply_supported())
+    }
+
+    /// Whether the tab's session takes a profile itself, whatever runs it. On
+    /// another machine only one read there.
+    fn session_applies(&self, cx: &App) -> bool {
+        let session = self.session.as_ref();
+        let session = session.filter(|_| self.is_rpc() || self.machine.is_none());
+        session.is_some_and(|session| session.read(cx).profile_apply_supported())
     }
 
     /// Read every store over RPC, and the agent names and Pi's default
@@ -972,6 +984,31 @@ impl ProfilesView {
         else {
             return;
         };
+        self.landed(landed, cx);
+    }
+
+    /// The answer to [`Self::asked`], once it came.
+    fn take_asked(&mut self, session: &Entity<SessionView>, cx: &mut Context<Self>) {
+        let Some((asked, _)) = &self.asked else {
+            return;
+        };
+        let outcomes = session.update(cx, |session, _| session.take_config_outcomes());
+        let mut outcomes = outcomes.into_iter();
+        let Some((_, outcome)) = outcomes.find(|(ticket, _)| ticket == asked) else {
+            return;
+        };
+        let Some((_, request)) = self.asked.take() else {
+            return;
+        };
+        match outcome {
+            ConfigOutcome::Applied(result) => self.landed(Landed::Applied(request, result), cx),
+            ConfigOutcome::Failed(why) => self.landed(Landed::ApplyFailed(request, why), cx),
+            _ => self.sync_busy(),
+        }
+        cx.notify();
+    }
+
+    fn landed(&mut self, landed: Landed<Then>, cx: &mut Context<Self>) {
         match landed {
             Landed::Ignored => {}
             Landed::Read(store) | Landed::Refreshed(store) => {

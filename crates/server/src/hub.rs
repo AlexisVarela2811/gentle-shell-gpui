@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
-use pi_rpc::remote::relay::{self as wire, Activity, SessionInfo};
+use pi_rpc::remote::relay::{self as wire, Activity, Agent, SessionInfo};
 use pi_rpc::remote::{Connection, plain};
 use serde_json::{Value, json};
 
@@ -195,6 +195,22 @@ impl Seen {
         self.sessions_known = false;
     }
 
+    /// Whether `command` chooses the model `session` goes on with once its
+    /// work ends: it is answered then, however long that takes.
+    fn waits_for(&self, session: &str, command: &Value) -> bool {
+        let next = self
+            .center
+            .get(session)
+            .and_then(center::Listed::next_model);
+        let chosen = command["provider"]
+            .as_str()
+            .zip(command["modelId"].as_str());
+        command["type"] == "set_model"
+            && next
+                .zip(chosen)
+                .is_some_and(|(next, (provider, id))| next == format!("{provider}/{id}"))
+    }
+
     /// The phone's entry for it (`/api/events`).
     fn to_json(&self, id: &str, name: &str, host: bool) -> Value {
         let reached = self.status == Status::Connected;
@@ -222,6 +238,9 @@ impl Seen {
                 }
                 if session.hibernated {
                     entry["hibernated"] = json!(true);
+                }
+                if let Some(agent) = session.agent {
+                    entry["agent"] = json!(agent.as_str());
                 }
                 if self.sessions_known
                     && let Some(question) = &session.question
@@ -267,7 +286,7 @@ pub enum Failure {
     Unreachable(String),
     /// The machine's server refused, and said why.
     Refused(String),
-    /// The connection does not advertise the API it needs (private bots, themes).
+    /// The connection does not advertise the API it needs (private bots, themes, agents).
     Unsupported(String),
 }
 
@@ -280,6 +299,7 @@ struct Peer {
     bot_activations: bool,
     bot_delete: bool,
     theme: bool,
+    agents: bool,
     answers_listed: bool,
 }
 
@@ -373,6 +393,13 @@ impl Link {
                     self.pending.lock().unwrap().remove(id);
                     return Err(Failure::Unsupported(
                         "the machine's server is too old to say its theme".into(),
+                    ));
+                }
+                // One too old would open Gentle Shell instead.
+                if (message["type"] == "agents" || message["agent"].is_string()) && !peer.agents {
+                    self.pending.lock().unwrap().remove(id);
+                    return Err(Failure::Unsupported(
+                        "that machine's server is too old to run other agents; update it".into(),
                     ));
                 }
                 let allowed = match message["type"].as_str() {
@@ -829,11 +856,24 @@ impl Hub {
         Ok(reply)
     }
 
-    /// Start a session in `cwd` on `machine`: its id.
-    pub fn open(&self, machine: &str, cwd: &str) -> Result<String, Failure> {
+    /// The agents `machine` has besides Gentle Shell.
+    pub fn agents(&self, machine: &str) -> Result<Vec<Agent>, Failure> {
+        let link = self.link(machine)?;
+        let id = self.next("agents");
+        let reply = link.ask(&id, &wire::agents(&id))?;
+        wire::parse_agents(&reply).ok_or_else(|| refusal(&reply))
+    }
+
+    /// Start a session in `cwd` on `machine`, on `agent` when it isn't
+    /// Gentle Shell: its id.
+    pub fn open(&self, machine: &str, cwd: &str, agent: Option<Agent>) -> Result<String, Failure> {
         let link = self.link(machine)?;
         let id = self.next("open");
-        let reply = link.ask(&id, &wire::open(&id, cwd))?;
+        let mut message = wire::open(&id, cwd);
+        if let Some(agent) = agent {
+            message = wire::with_agent(message, agent);
+        }
+        let reply = link.ask(&id, &message)?;
         match reply["type"].as_str() {
             Some("opened") => Ok(reply["session"].as_str().unwrap_or_default().to_string()),
             _ => Err(refusal(&reply)),
@@ -957,7 +997,9 @@ impl Hub {
     }
 
     /// Send `command` to `session`'s agent on `machine`: its response, or
-    /// the relay's refusal as a failed response.
+    /// the relay's refusal as a failed response. A `set_model` that has to wait
+    /// for the session's work says so (`data.waits`) once the deadline passes;
+    /// what comes of it reaches the phone with the session's records.
     pub fn command(&self, machine: &str, session: &str, command: Value) -> Result<Value, Failure> {
         let kind = command["type"].clone();
         let viewer = self.viewer(machine, session)?;
@@ -967,7 +1009,14 @@ impl Hub {
         } else {
             ANSWER_DEADLINE
         };
-        let reply = viewer.ask_within(&id, &wire::request(session, &id, command), deadline)?;
+        let request = wire::request(session, &id, command.clone());
+        let reply = match viewer.ask_within(&id, &request, deadline)? {
+            None if self.waits_for(machine, session, &command) => {
+                return Ok(json!({"type": "response", "command": kind, "success": true,
+                    "data": {"waits": true}}));
+            }
+            reply => reply.ok_or_else(unanswered)?,
+        };
         match reply["type"].as_str() {
             Some("response") => Ok(reply["record"].clone()),
             _ => Ok(
@@ -975,6 +1024,12 @@ impl Hub {
                 "error": reply["message"].as_str().unwrap_or("refused")}),
             ),
         }
+    }
+
+    /// Whether `machine` lists `session` as waiting to do `command`.
+    fn waits_for(&self, machine: &str, session: &str, command: &Value) -> bool {
+        self.link(machine)
+            .is_ok_and(|link| link.seen.lock().unwrap().waits_for(session, command))
     }
 
     /// What the Command center shows of `session` on `machine` beyond the
@@ -1400,6 +1455,7 @@ fn keep(hub: &Weak<Hub>, link: &Arc<Link>, woken: &mpsc::Receiver<()>) {
                     bot_activations: hello["botActivations"] == true,
                     bot_delete: wire::supports_bot_delete(&hello),
                     theme: wire::supports_theme(&hello),
+                    agents: wire::supports_agents(&hello),
                     answers_listed: plain::answers_listed(&hello),
                 });
                 if link.stopped.load(Ordering::SeqCst) {
@@ -1505,20 +1561,35 @@ pub struct Viewer {
 impl Viewer {
     /// Send `message`, answered by a message with `id`, and wait for it.
     fn ask(&self, id: &str, message: &Value) -> Result<Value, Failure> {
-        self.ask_within(id, message, ANSWER_DEADLINE)
+        self.ask_within(id, message, ANSWER_DEADLINE)?
+            .ok_or_else(unanswered)
     }
 
-    /// Like [`Self::ask`], waiting at most `deadline`.
-    fn ask_within(&self, id: &str, message: &Value, deadline: Duration) -> Result<Value, Failure> {
+    /// Like [`Self::ask`], waiting at most `deadline`; nothing when that
+    /// passes.
+    fn ask_within(
+        &self,
+        id: &str,
+        message: &Value,
+        deadline: Duration,
+    ) -> Result<Option<Value>, Failure> {
         let (answer, answered) = mpsc::channel();
         self.pending.lock().unwrap().insert(id.to_string(), answer);
         let reply = match self.connection.send(message) {
-            Ok(()) => answered.recv_timeout(deadline).ok(),
-            Err(_) => None,
+            Ok(()) => match answered.recv_timeout(deadline) {
+                Ok(reply) => Ok(Some(reply)),
+                Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+                Err(mpsc::RecvTimeoutError::Disconnected) => Err(unanswered()),
+            },
+            Err(_) => Err(unanswered()),
         };
         self.pending.lock().unwrap().remove(id);
-        reply.ok_or_else(|| Failure::Unreachable("the machine did not answer".into()))
+        reply
     }
+}
+
+fn unanswered() -> Failure {
+    Failure::Unreachable("the machine did not answer".into())
 }
 
 /// Pass what a viewer's server sends: answers to whoever waits for them,
@@ -1555,7 +1626,9 @@ fn dispatch(
         let ours = message["session"] == session;
         let record = matches!(kind, "snapshot" | "event" | "resolved" | "detached")
             // Its attach refused: no `id`, its session.
-            || kind == "error" && message.get("id").is_none();
+            || kind == "error" && message.get("id").is_none()
+            // What came of a choice of model nobody waits for any more.
+            || kind == "response" && message["record"]["command"] == "set_model";
         // Nobody reads them for a command's own attachment: dropped.
         if ours
             && record
@@ -1827,6 +1900,37 @@ mod tests {
         let behind = AtomicBool::new(false);
         dispatch(&incoming, &Pending::default(), "s", records, &behind);
         received.try_iter().collect()
+    }
+
+    #[test]
+    fn a_late_answer_to_a_choice_of_model_reaches_the_phone_records() {
+        let answered = |command: &str| {
+            json!({"type": "response", "session": "s", "id": "web-3", "record": {
+                "type": "response", "command": command, "success": false, "error": "no sign-in"}})
+        };
+        let got = dispatched_records(vec![answered("prompt"), answered("set_model")]);
+        assert_eq!(got, [answered("set_model")]);
+    }
+
+    #[test]
+    fn a_session_says_the_model_it_goes_on_with_and_a_choice_of_it_waits() {
+        let mut seen = Seen::new();
+        seen.connected(1_000, None);
+        let list = json!({"type": "sessions", "sessions": [
+            {"id": "a", "title": "a", "state": "working", "nextModel": "claude-code/opus"},
+            {"id": "b", "title": "b", "state": "working"},
+        ]});
+        seen.listed(wire::parse_sessions(&list));
+        seen.center = center::listed(&list);
+        let entry = seen.to_json(THIS, "studio", true);
+        assert_eq!(entry["sessions"][0]["nextModel"], "claude-code/opus");
+        assert_eq!(entry["sessions"][1].get("nextModel"), None);
+
+        let choice = |kind: &str, provider: &str, id: &str| json!({"type": kind, "provider": provider, "modelId": id});
+        assert!(seen.waits_for("a", &choice("set_model", "claude-code", "opus")));
+        assert!(!seen.waits_for("a", &choice("set_model", "openai", "opus")));
+        assert!(!seen.waits_for("a", &choice("prompt", "claude-code", "opus")));
+        assert!(!seen.waits_for("b", &choice("set_model", "claude-code", "opus")));
     }
 
     #[test]

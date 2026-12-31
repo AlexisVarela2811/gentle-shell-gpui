@@ -108,6 +108,25 @@ fn a_project_never_supplies_the_launcher_or_node() {
     }
 }
 
+/// With no folder to search, the system's: the one of the agents' installers,
+/// which is always there, doesn't stand for them.
+#[test]
+fn a_path_without_folders_is_the_systems() {
+    if let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) {
+        let dirs: Vec<PathBuf> = std::env::split_paths(&pi_rpc::child_path()).collect();
+        let local = root.join("home/.local/bin");
+        assert_eq!(dirs, [PathBuf::from("/usr/bin"), "/bin".into(), local]);
+        return;
+    }
+    let scratch = scratch("none");
+    run_with(
+        "a_path_without_folders_is_the_systems",
+        &scratch.0,
+        ".",
+        ".",
+    );
+}
+
 /// Entries around the relative ones keep their order, and `~`, which only
 /// some programs expand, is the home for all of them.
 #[test]

@@ -93,6 +93,8 @@ pub enum CommandCenterEvent {
     Folder,
     /// Open the profiles.
     Profiles,
+    Providers,
+    ChooseModel,
     /// What is written and not sent, or who it is for, changed: it is to be
     /// saved ([`CommandCenter::unsent`]).
     Unsent,
@@ -165,6 +167,8 @@ pub struct CommandCenter {
     own_words: Vec<OwnWords>,
     /// A first message, while the user chooses the folder it goes to.
     first: Option<Message>,
+    /// The model of a first session is chosen once its folder is.
+    model_waits: bool,
     /// The panel it asked for ([`CommandCenterEvent::Workspaces`]), or the
     /// explorer that one leads to, is open: what is picked there is for it.
     picks: bool,
@@ -245,6 +249,7 @@ pub struct CommandCenter {
     moving: Option<Move>,
     /// The default model of a new session, as the welcome says it.
     model: Option<String>,
+    connected: Option<bool>,
     map: Map,
     /// What the sessions, their subagents and the user tell each other, by
     /// the milliseconds since `began`.
@@ -545,6 +550,7 @@ impl CommandCenter {
             titles: HashMap::new(),
             own_words: Vec::new(),
             first: None,
+            model_waits: false,
             picks: false,
             on_the_way: Vec::new(),
             note: None,
@@ -586,6 +592,7 @@ impl CommandCenter {
             boxed: Rc::default(),
             moving: None,
             model: None,
+            connected: None,
             map: Map::new(window, cx),
             traffic: Traffic::default(),
             noted_beside: false,
@@ -2169,6 +2176,16 @@ impl CommandCenter {
         self.first.take()
     }
 
+    /// The model picker waits for the folder that the explorer asks for.
+    pub fn wait_to_choose_model(&mut self) {
+        self.model_waits = true;
+    }
+
+    /// Whether the model picker waited for the folder, which was chosen.
+    pub fn take_model_choice(&mut self) -> bool {
+        std::mem::take(&mut self.model_waits)
+    }
+
     /// What is picked in the panel that just opened is for this screen.
     pub fn wait_for_pick(&mut self) {
         self.picks = true;
@@ -2250,7 +2267,7 @@ impl CommandCenter {
     /// The panel closed: nothing was picked in it, and a message that waited
     /// for a folder stays.
     pub fn no_folder(&mut self, cx: &mut Context<Self>) {
-        self.picks = false;
+        (self.picks, self.model_waits) = (false, false);
         if self.first.take().is_some() {
             let why = language::text(cx, "command_center.refused.no_folder");
             self.note = Some(Note::refused(why));

@@ -226,6 +226,10 @@ The open tab names itself; a **Search files** field under the tabs opens the fil
 <details>
 <summary><kbd>More</kbd> <strong>Tree, editors, changes, branches and file viewer</strong></summary>
 
+The tree follows what the agent or another program creates or deletes, within a few seconds while it is shown, also in a folder without git.
+
+<br>
+
 **Show Ignored Files** applies to all open trees, is used by newly opened trees, and is remembered for future launches.
 
 <br>
@@ -274,9 +278,56 @@ Each skill row, here and in the composer's `/` list, says where the skill comes 
 
 ---
 
+### Claude and Gemini by subscription — Two providers more
+
+Before installing or signing in, read **Configuration → About → Gentle Shell GPUI → Use and privacy** or [how subscription agents handle your data](privacy.md#subscription-agents). Use your own account on the computer running the session. Your provider determines which models you can use, usage limits and any charges. API keys are billed separately. Check the models assigned to roles and reviews in **Profiles** too: each provider’s terms apply to the tasks it runs. We recommend using one Claude account at a time. Choose the appropriate work or personal account before signing in; don’t rotate accounts to bypass limits.
+
+When the computer a session runs on has `claude` or `agy`, their models are listed with the rest: **Anthropic · subscription** and **Gemini · subscription**, apart from the Anthropic and Google models you pay by API key. Choose them in a tab's model picker or in a profile, for the orchestrator or for any role. Gentle Shell's reviews take Claude but not Antigravity, which can't start without its tools: a review's list shows its models disabled, with that reason. With Antigravity as the orchestrator, RDD (Gentle AI's code reviews) doesn't run, and the profile says so beside it. There is one kind of agent tab: the server runs it on Gentle Shell, your Claude or your Antigravity, whichever has the model, and a new tab starts with the orchestrator of the profile that counts in its folder.
+
+Choosing a model of another of them goes on in the same tab and conversation. If the agent is working, the change waits: the picker shows both (**Opus → Fable**) and you can keep writing meanwhile. Your draft, attachments, queue, place in the conversation and permissions stay. If the change can't be done, the tab says why and keeps the model it had. If you choose another one first, that one counts.
+
+It uses your own program and your own sign-in. When either is missing, the tab says so, shows the command for the system that session runs on (macOS, Linux or Windows) and **Open a terminal** types it there for you to run.
+
+Right after the server starts, these models can take a few seconds to come. Meanwhile the tab's model picker says **Loading more models…** under the list, and the phone says it beside the count, in a profile's list too (**8 models · loading more…**). It goes by itself when they come or can't be listed.
+
+If the program is there but its models can't be listed, the tab's model picker says why under the provider's name, after the other models. When you aren't signed in, it says so with a **Sign in** button, which opens [Providers](#providers---sign-in-once-from-the-app) and starts that sign-in on the computer the session runs on. The models come in a few seconds, with nothing to restart. A tab that stopped because its program isn't there or isn't signed in has the same button, **Install** or **Sign in**: when it's done, send your message again.
+
+A project can bring its own Claude or Antigravity settings, which can run commands on your computer. In a folder that Gentle Shell doesn't have as trusted, the tab asks before using them: **Trust** or **Don't trust** in Claude, **Trust and open** or **Don't open** in Antigravity.
+
+They have Gentle Shell's own tools for working with you, and you see and answer them as in any other tab, also from the Command center and the phone:
+
+- **Surfaces and designs.** Diagrams, tables, forms, reviews and the rest of `gentle_ui`, and the Gentle Design canvas, which the agent opens. Agent UI (Configuration) counts here too.
+- **Questions.** The agent asks you with options to choose from, or you type your answer. When a question isn't needed any more, it closes by itself.
+- **Roles.** The agent gives tasks to your profile's roles (see Agents of other providers). One that ends after the turn shows its result as a card and the agent goes on with it. If you stopped the turn, it hears of it with your next message.
+- **Memory.** Both use your Engram. If this computer has none, Gentle AI installs it by itself when a session first needs it, and your first messages wait until it's done. If it can't, the tab says why. On a Mac this needs Homebrew.
+
+These tools don't ask for permission: they only show you something, ask you or write in the project's `design` folder, and a role asks for whatever it does. If `design` is a link to another folder, they follow it and write there, also outside the project; a design inside it that links out of that folder is refused. Reading, saving and updating memories doesn't ask either. Deleting, joining or judging them does. Where Antigravity loads settings from the project's folders, it asks for all of them, because those settings could have put another program under Engram's name.
+
+Take your time with a review or a question: after two and a half minutes the agent is told to go on waiting. Your answer also reaches it when its turn ended meanwhile, and it goes on with it by itself. If you answered and stopped the turn before the agent went on, it usually hears it with your next message. A review stays open when you stop the turn: what you decide after that starts a new one. In the app, a surface says **Sent** once your answer was taken. If it wasn't, it says why and you can retry. The phone shows an answer as sent also when the agent had changed that surface meanwhile. The surfaces, designs and questions come from the Gentle Shell on your computer. On a busy computer, an Antigravity tab may have them only from your second message after it opens. If they can't start, the tab says why, the rest works, and your next messages try again, up to three times. A phone you open while the agent already waits for a review shows it once those two and a half minutes pass; one that was open shows it at once.
+
+`!` commands run in their tabs too, and what they said goes to the agent with your next message (`!!` keeps it from the agent). A new session of theirs starts in Gentle Shell's default permission mode; one you already had keeps its own. What only Gentle Shell has isn't shown while a tab runs on one of them: review mode, fork, clone, export, `/gentle:*` (except `/gentle:design`) and automatic titles. **Use in this session** works in every tab. Their models aren't listed where agents run in WSL or a container: these agents run on the computer itself.
+
+<details>
+<summary><kbd>More</kbd> <strong>Known limits of Claude and Antigravity</strong></summary>
+
+<br>
+
+- **A plugin of Gentle Shell whose provider is called `claude-code` or `antigravity`**, as some bridges to Antigravity do: its models aren't offered in the app, where those names are your own `claude` and `agy`, installed or not.
+- **In a terminal**, Gentle Shell doesn't have these providers: a default profile that uses them for its orchestrator doesn't work there.
+- **A folder you don't trust.** Claude works without the project's settings, `CLAUDE.local.md` and the `CLAUDE.md` of the folders above. Antigravity doesn't start, as it can't leave them out, and asks again next time. No screen changes the answer you gave for Claude yet.
+- **Antigravity** doesn't say what a turn cost, can't stop only one of its own subagents, and ends the turn without a word when you deny something. In a project inside the system's temporary folder it writes files without asking, in any mode. Its cards of read files can be empty. Recent versions (seen in 1.6.5) list folders and search only with commands: a role that can't run commands reads just the files it is told about or finds named in others, and is asked to say what it couldn't see. Super YOLO isn't offered in its tabs: when it is your default, they start in YOLO.
+- **A role keeps the permission mode it started with**, also when you lower the tab's. One that may run commands can write files with a command you approve, and Claude runs a few that only read, such as `cat`, without asking.
+- **Stop** ends the session when Claude or Antigravity hasn't stopped its turn after 2 minutes. What was said is kept.
+- **Plan limits** show in a Claude tab once Claude tells them, which it does as it answers, and only the windows it tells: 5 hours, week or both. An Antigravity tab asks for its own as it starts and after each turn, from the version of `agy` that has `/usage` (seen in 1.6.4), without using the model or leaving anything in the conversation. They are one for the Gemini models and one for the Claude and GPT ones: the chip's percent is the most used of both, whatever the tab's model, and its card says whose each window is. Usage shows them too, as the tab had them when it was opened or refreshed.
+- **A change of model or profile that waits** is lost if the session starts again or its server stops meanwhile: choose it again.
+- **Network folders** that can't lock files don't start roles that write.
+- **From the phone**, an answer given while the machine takes over 30 seconds to reply shows that it did not answer, but it may have arrived. `/resume` of another machine can list a conversation of another folder that it can't open.
+
+</details>
+
 ### Sessions (⌘⇧O) — Pick up any conversation
 
-Resume previous conversations for this project or any project. Picking one never replaces the conversation you are in or closes a tab: it opens in a new tab, or in the current one while nothing was said there yet, and one that is already open brings its tab to the front, in whichever workspace it is. Sessions from another project always open in a new tab. Hover a row to rename it (✎, Enter saves, Esc cancels) or move it to the Trash (after a confirmation that names it); both work like the terminal's `/resume`, so Gentle Shell sees the same names and sessions. A session open in a tab, or running in another Gentle Shell, is not deleted until that tab or Gentle Shell is closed. ⌘N (Ctrl+N elsewhere) or the palette's **New session** starts a new session in a new agent tab of the same workspace, as ⌘T does, and never replaces the conversation you are in; the screen's **New session** button and `/new` start one in the active tab. **Continue last session** (in the command palette, and in a workspace row's **+** menu) opens the newest session of that workspace's folder that no tab already shows, in a new agent tab; when none is left it says so and changes nothing. With a Gentle Shell newer than 4.8 (its `main`), the active agent tab's Shell lists them itself (`list_sessions`, 50 at a time with **Load older sessions**) and, while nothing was said in that tab, opens one by id in it (`switch_session`); 4.8 and older keep reading the session files. On the phone, `/resume` in a session's composer lists its folder's conversations and opens the one you pick in that session, and `/reload` restarts its agent with the same conversation; both wait for you to try again if the agent is working.
+Resume previous conversations for this project or any project. Picking one never replaces the conversation you are in or closes a tab: it opens in a new tab, or in the current one while nothing was said there yet, and one that is already open brings its tab to the front, in whichever workspace it is. Sessions from another project always open in a new tab. Hover a row to rename it (✎, Enter saves, Esc cancels) or move it to the Trash (after a confirmation that names it); both work like the terminal's `/resume`, so Gentle Shell sees the same names and sessions. A session open in a tab, or running in another Gentle Shell, is not deleted until that tab or Gentle Shell is closed. Conversations with Claude and Antigravity on this computer are listed with the rest and go on where they were. ⌘N (Ctrl+N elsewhere) or the palette's **New session** starts a new session in a new agent tab of the same workspace, as ⌘T does, and never replaces the conversation you are in; the screen's **New session** button and `/new` start one in the active tab. **Continue last session** (in the command palette, and in a workspace row's **+** menu) opens the newest session of that workspace's folder that no tab already shows, in a new agent tab; when none is left it says so and changes nothing. With a Gentle Shell newer than 4.8 (its `main`), the active agent tab's Shell lists them itself (`list_sessions`, 50 at a time with **Load older sessions**) and, while nothing was said in that tab, opens one by id in it (`switch_session`); 4.8 and older keep reading the session files. On the phone, `/resume` in a session's composer lists its folder's conversations and opens the one you pick in that session, and `/reload` restarts its agent with the same conversation; both wait for you to try again if the agent is working.
 
 ---
 
@@ -309,7 +360,7 @@ Extension notices go to a notification center instead of piling up as toasts; on
 
 ## The conversation
 
-**Reading a long conversation.** In Workspace and Machines, scroll up to load older messages and down to return to newer ones, including after `/resume`. Desktop keeps a few pages at a time. A large message can span several fragments. If a page fails, click the retry notice. With an older server or unavailable temporary storage, a very long conversation may show only its latest messages. This affects the view, not the saved conversation or the agent's context.
+**Reading a long conversation.** In Workspace and Machines, scroll up to load older messages and down to return to newer ones, including after `/resume`. Desktop keeps a few pages at a time. A large message can span several fragments. If a page fails, click the retry notice. With an older server or unavailable temporary storage, a very long conversation may show only its latest messages. Notices and commands' output stay after the message they followed, and go once that message is no longer loaded. This affects the view, not the saved conversation or the agent's context.
 
 ### Start screen — The rose, written in
 
@@ -395,7 +446,7 @@ As in Tern, what a session tracks sits in chips over the composer instead of a s
 
 Click a chip for its card. The task list is a Dynamic-Island-style pill at the top of the conversation: when a session has tasks, **Todos 2/7** appears there with a small progress equalizer. Click it to unfold the task list downward over the conversation, then click again to fold it; the list shows each task's status (done, in progress, pending, blocked, dropped) and note. Folded it covers no message: it sits in the margin beside them, and where the pane has none the conversation starts under it. The unfolded list goes over the chat, so opening it moves nothing, and nothing is added around the composer. While a generative UI surface is expanded the island steps aside, and Esc takes you back to the conversation.
 
-**Configuration → Appearance → Language** picks the language of the app's own text, saved as `interfaceLanguage`: **English** (the default) and **Español**, each named in its own language. English is also the fallback, so a text a language is missing is drawn in English instead of being left blank. The choice covers the app's own menus, settings, buttons, tooltips and status messages; the language you write to agents in does not change. This first release brings the setting and the localization layer, and the screens are translated area by area, so expect English around the translated text until they land.
+**Configuration → Appearance → Language** picks the language of the app's own text, saved as `interfaceLanguage`: **English** (the default) and **Español**, each named in its own language. English is also the fallback, so a text a language is missing is drawn in English instead of being left blank. The choice covers the app's own menus, settings, buttons, tooltips and status messages; the language you write to agents in does not change. The permission and “Trust this folder?” cards of Claude and Antigravity follow it too, in the tab and in the Command center; on the phone they follow the phone's own language. This first release brings the setting and the localization layer, and the screens are translated area by area, so expect English around the translated text until they land.
 
 **Configuration → Appearance → Task list** chooses where the list shows (saved as `todoStyle`): **Island** (the default, above); **Chip**, beside the model and effort, whose card opens above the composer; **Line**, a progress line along the conversation's top edge, one segment per task colored by status, with the current task under it, which unfolds the list below; **Panel**, a column beside the conversation, always open, that also lists the session's helpers (subagents) and background jobs, whose chips over the composer step aside while it shows; each is a card, a long task list folds what is done into one row and shows the open tasks, helpers and jobs show four each, with **Show all** or **Show N more** for the rest, and a click on a helper opens its activity (in the docked Agents panel when it is open, as the Helpers card does) and a click on a job its output in the Agents window's Jobs tab (an island where the pane can't spare 292 px next to a 480 px conversation; on a wide pane it floats in the margin of the **Reading**-width conversation, and at **Full** width it always keeps its own column so it never covers a message); **Card**, a card above the composer with the current task and its neighbours and **+N more** for the rest; **Corner**, a small widget with a progress ring, the current task and the next one, which unfolds on a click and moves to the nearest corner when dragged (saved as `todoCorner`); and **Drawer**, a ring by Engram and the review that pops when a task finishes and breathes amber while one is blocked, and raises the list from behind the composer, its rows rising one after another. In every look a task that finishes draws its check in and strikes its title from left to right. Two switches go with it: **Progress on tab** (`todoTabProgress`) puts a progress ring on the agent's tab in the title bar, the sidebar and the icon rail, its tooltip listing the tasks; **Task notices** (`todoToasts`) keeps blocked tasks in the list without a notice. When a task finishes, a click on its notice takes you to that agent (its workspace, tab and pane, even from another workspace) and leaves the list as it was. A click on any other notice an agent raises takes you to that agent too.
 
@@ -553,6 +604,14 @@ Never for short answers, small edits or when you want text only; an open surface
 
 ## Agents and control
 
+### Agents of other providers — Your Claude and Antigravity as roles of Gentle Shell
+
+A role of your profile can run in your own Claude or Antigravity, whatever model the orchestrator has, and the other way round. A Gentle Shell orchestrator gets `run_agent`, `wait_agent` and `cancel_agent` for it, and one that it gives to Gentle Shell's own `subagent_run` is sent there instead. They use your programs and sign-ins, in the folder of the tab and with its permission mode, and what needs your approval is asked in the tab. Only one agent that writes works in a folder at a time, those of your other tabs included.
+
+You see them beside Gentle Shell's own subagents, with **Stop**, in the tab, the Command center and the phone. To choose them, open a role in Profiles: their models are listed as any other provider's. **All agents** sets them for every one; with Antigravity's, the reviews keep their model, and it says so. With Claude's, a review of Gentle Shell runs in your own Claude, with no tools, settings, hooks or MCP servers and without saving a session. Not in WSL, a container or a virtual machine. If they can't start, the tab works as before and the tool says why.
+
+---
+
 ### Agents (⌘⇧A) — Every helper, live
 
 Gentle Agents helpers: status, last step and the thread (Activity tab). With Gentle Shell 4.8+ the list comes from its Desktop channel (`list_subagents` and live `agents_update`), with each helper's model, tokens and cost (an in-flight helper's cost reads "unavailable" until known), and **Stop** cancels it host-side (`cancel_subagent`); the thread, prompt and live progress still come from Shell's `gentle-agents` activity widget, joined by task id. In the Command center, a session's context lists its subagents; choose one to see what it does, and **Open Agents** there opens this window on it.
@@ -595,6 +654,13 @@ A profile Gentle Shell binds to a Claude account in `claude-profile-accounts.jso
 
 Normal / Auto / YOLO / Super YOLO picker. With Gentle Shell 4.8+ the live mode and the default come from Shell (`get_permission_mode`), and the choice applies to the live session through `set_permission_mode` (and is saved as the default), with no restart; an older Shell gets the previous behavior: the app reads and saves `permission-mode.json` and starts a new session.
 
+A mode keeps its name when you change models, but **Normal** doesn't ask for the same in each agent. The picker says so too:
+
+| The tab runs on | In Normal it asks before |
+| --- | --- |
+| **Anthropic · subscription**, **Gemini · subscription** | Editing files and most commands. Claude runs a few that only read, such as `cat`, without asking, and Antigravity writes without asking in a project inside the system's temporary folder. |
+| Any Gentle Shell model | Guarded commands (`git push`, `git rebase`, forced branch deletion, `npm publish` and others that can lose data) and edits outside the project or the system's temporary folder. Other commands, and edits in the project, run without asking. |
+
 <details>
 <summary><kbd>More</kbd> <strong>Live modes and older Shells</strong></summary>
 
@@ -627,6 +693,13 @@ Configuration → General → **Where agents run** keeps the app as the native f
 Sign in with a subscription (Claude Pro/Max, ChatGPT, Copilot, …) or an API key (DeepSeek, OpenAI, Gemini, …), or sign out. It runs Pi's own `ModelRuntime.login` through a small Node helper, and Pi writes `auth.json` as `/login` does.
 
 Under its name, each row also says where the provider's requests go: the host they are sent to, and its region where one family serves from more than one (Z.AI's China and international endpoints), so a key is stored under the right one.
+
+Your own Claude Code and Antigravity are two more rows, **Anthropic · subscription** and **Gemini · subscription**, on this computer or on the machine the tab's session runs on:
+
+- **Sign in** opens the maker's own page in your browser. If no browser opens, **Copy address** gives you the page to open yourself. If the page gives you a code, paste it in the app. If it doesn't, the app goes on by itself when you finish there. When you are signed in already, the button says **Sign in again**: use it to change the account.
+- **Install** shows when the program isn't there. It runs the maker's own install command, shows how it goes, and then offers **Sign in**, unless you were already signed in.
+- Neither needs Node.js or Gentle Shell. Signing out is done in the program itself.
+- They aren't offered when your agents run in WSL, a container or through a command of yours.
 
 <details>
 <summary><kbd>More</kbd> <strong>How sign-in works</strong></summary>

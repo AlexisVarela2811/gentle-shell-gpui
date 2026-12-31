@@ -515,6 +515,7 @@ button.shead:hover .eyebrow { color: var(--fg) }
 .opt .ol { display: grid; min-width: 0 }
 .opt .ol b { font-weight: 600; display: flex; gap: var(--gap); align-items: center; min-width: 0; overflow-wrap: anywhere }
 .opt .ol .d, .opt .ol > span:not(.path) { font-size: var(--tab-size); color: var(--muted); overflow-wrap: anywhere }
+.opt .ol .d.warn { color: var(--warning) }
 .opt .ol .path { font: var(--tab-size) var(--mono); color: var(--muted) }
 /* A theme in the picker: its accent and text on its background. */
 .opt .swatch { display: flex; align-items: center; justify-content: center; gap: 4px; border-color: var(--line) }
@@ -935,6 +936,8 @@ li.done > .ck-row .ck-label { color: var(--muted); text-decoration: line-through
 .more { flex: none; font: var(--tab-size) var(--mono); color: var(--muted); padding: 0 6px }
 .chip-btn { flex: none; display: flex; align-items: center; min-height: 44px; padding: 0 2px; max-width: 14rem }
 .chip-btn > span.pill { display: inline-flex; align-items: center; gap: 5px; height: 32px; padding: 0 10px; border-radius: 999px; background: var(--hover); border: 1px solid var(--edge); font-size: var(--tab-size); white-space: nowrap; max-width: 100%; color: var(--fg) }
+/* Two models: the one it goes on with is what matters, and comes last. */
+.chip-btn.next { max-width: 22rem }
 .chip-btn:hover > span.pill { background: var(--raised) }
 .chip-btn span.pill > span { overflow: hidden; text-overflow: ellipsis }
 .chip-btn svg { width: .875rem; height: .875rem; color: var(--muted) }

@@ -48,7 +48,7 @@ fn main() {
     let first = std::env::args().nth(1);
     features::diagnostics::crash::install(matches!(
         first.as_deref(),
-        Some("workspace" | "--tab" | "--device" | "--browser" | "--screen")
+        Some("workspace" | "--tab" | "--device" | "--browser" | "--screen" | "agent-rpc")
             | Some(features::diagnostics::REPORT_FLAG)
     ));
     // What the diagnostics' startup steps count from.
@@ -66,6 +66,9 @@ fn main() {
         Some("--device") => std::process::exit(features::devices::cli::run(args.collect())),
         Some("--browser") => std::process::exit(features::browser::cli::run(args.collect())),
         Some("--screen") => std::process::exit(features::screen::cli::run(args.collect())),
+        // A session of the user's own `claude`, as a process that speaks
+        // Pi's RPC. Started by the app, never by a person.
+        Some("agent-rpc") => std::process::exit(pi_rpc::agents::run(args.collect())),
         Some(features::diagnostics::REPORT_FLAG) => std::process::exit(
             features::diagnostics::print_report(args.next().map(Into::into)),
         ),

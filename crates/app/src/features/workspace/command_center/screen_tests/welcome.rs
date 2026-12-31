@@ -209,6 +209,183 @@ fn an_idea_fills_the_box_and_sends_nothing(cx: &mut TestAppContext) {
     assert_eq!((home.tabs(), home.started.get()), (0, 0));
 }
 
+#[gpui::test]
+fn first_run_guides_only_after_confirming_no_provider(cx: &mut TestAppContext) {
+    use super::super::super::welcomes::TestConnected;
+
+    let mut home = Home::welcomed(cx, false);
+    let guide = "command-center-providers";
+    assert!(!home.shows(guide), "unknown, with no default");
+    home.types("keep this");
+    act(&home.workspace, &mut home.cx, |ws, _, cx| {
+        cx.set_global(TestConnected(false));
+        ws.read_default_model(cx);
+    });
+    home.redraw();
+    assert!(home.shows(guide));
+    home.over(PaletteAction::OpenExplorer);
+    home.cx.update(|_, cx| cx.set_global(TestConnected(true)));
+    home.uncovers();
+    home.redraw();
+    assert!(home.shows(guide), "Explorer does not recheck providers");
+    home.click(guide);
+    home.redraw();
+    assert!(home.overlay(|it| matches!(it, Overlay::Providers(_))));
+    home.uncovers();
+    home.redraw();
+    assert!(!home.shows(guide), "signed in, still no default");
+    assert_eq!(home.message(), "keep this");
+    assert_eq!((home.tabs(), home.started.get()), (0, 0));
+}
+
+#[gpui::test]
+fn first_run_never_guides_a_remote_target_from_local_status(cx: &mut TestAppContext) {
+    use super::super::super::all_sessions::tests::serve;
+    use super::super::super::welcomes::TestConnected;
+    use super::there::ON_BOX;
+
+    let mut home = Home::new(cx);
+    let served = serve(Vec::new(), Vec::new(), &mut home.cx);
+    let _end = home.answers(&served.1.fingerprint, None, &[]);
+    home.cx.update(|_, cx| cx.set_global(TestConnected(false)));
+    home.closes_all();
+    home.redraw();
+    let guide = "command-center-providers";
+    assert!(home.shows(guide));
+    home.target(ON_BOX);
+    home.redraw();
+    assert!(!home.shows(guide));
+    home.target(IN_B);
+    home.redraw();
+    assert!(home.shows(guide));
+}
+
+#[gpui::test]
+fn first_run_refreshes_setup_after_provider_change(cx: &mut TestAppContext) {
+    use crate::features::onboarding::Probe;
+    use crate::features::providers::ProvidersEvent;
+    use crate::features::setup::{Check, CheckId, Fix, Need, Status};
+
+    let mut home = Home::welcomed(cx, false);
+    let probe = || Probe {
+        platform: "test".into(),
+        first_run: true,
+        checks: Vec::new(),
+    };
+    act(&home.workspace, &mut home.cx, |ws, window, cx| {
+        let mut initial = probe();
+        initial.checks.push(Check {
+            id: CheckId::Provider,
+            title: "setup.check.provider.title",
+            summary: "setup.check.provider.summary",
+            need: Need::Required,
+            status: Status::Missing("No provider signed in".into()),
+            fix: Fix::SignIn,
+            subscription: None,
+        });
+        ws.open_welcome(Some(initial), window, cx);
+    });
+    let setup = home.cx.update(|_, cx| {
+        let Some((Overlay::Welcome(view), _)) = &home.workspace.read(cx).overlay else {
+            unreachable!()
+        };
+        let setup = view.read(cx).test_setup();
+        setup.update(cx, |setup, cx| {
+            assert!(setup.needs_sign_in() && setup.ready());
+            setup.test_probe = Some(std::sync::Arc::new(probe));
+            cx.emit(OnboardingEvent::SignIn);
+        });
+        setup
+    });
+    home.redraw();
+    home.cx.update(|_, cx| {
+        let Some((Overlay::Providers(view), _)) = &home.workspace.read(cx).overlay else {
+            unreachable!()
+        };
+        view.clone().update(cx, |_, cx| {
+            cx.emit(ProvidersEvent::AgentChanged(None));
+            cx.emit(ProvidersEvent::Close);
+        });
+    });
+    home.redraw();
+    assert!(home.overlay(|it| matches!(it, Overlay::Welcome(_))));
+    assert!(!setup.read_with(&home.cx, |setup, _| setup.needs_sign_in()));
+}
+
+#[gpui::test]
+fn first_run_rechecks_when_another_screen_replaces_providers(cx: &mut TestAppContext) {
+    use super::super::super::welcomes::TestConnected;
+    use crate::features::onboarding::Probe;
+
+    let mut home = Home::welcomed(cx, false);
+    let guide = "command-center-providers";
+    act(&home.workspace, &mut home.cx, |ws, window, cx| {
+        cx.set_global(TestConnected(false));
+        ws.read_default_model(cx);
+        let probe = Probe {
+            platform: "test".into(),
+            first_run: true,
+            checks: Vec::new(),
+        };
+        ws.open_welcome(Some(probe), window, cx);
+    });
+    home.redraw();
+    assert!(home.shows(guide));
+    home.cx.update(|_, cx| {
+        let Some((Overlay::Welcome(view), _)) = &home.workspace.read(cx).overlay else {
+            unreachable!()
+        };
+        let setup = view.read(cx).test_setup();
+        setup.update(cx, |_, cx| cx.emit(OnboardingEvent::SignIn));
+    });
+    home.redraw();
+    assert!(home.overlay(|it| matches!(it, Overlay::Providers(_))));
+    home.cx.update(|_, cx| cx.set_global(TestConnected(true)));
+    home.over(PaletteAction::OpenExplorer);
+    home.uncovers();
+    home.redraw();
+    assert!(
+        !home.shows(guide),
+        "signed in before Providers was replaced"
+    );
+}
+
+#[gpui::test]
+fn first_run_choose_a_model_without_sending(cx: &mut TestAppContext) {
+    use super::super::super::welcomes::TestConnected;
+    let mut home = Home::new(cx);
+    home.cx.update(|_, cx| cx.set_global(TestConnected(true)));
+    home.closes_all();
+    home.redraw();
+    home.types("keep my message");
+    home.redraw();
+    for width in [480., 1200.] {
+        for scale in [0.8, 1., 1.5] {
+            home.resized(width, 600., scale);
+            let screen = home.bounds("command-center");
+            for id in ["command-center-choose-model", SEND] {
+                let bounds = home.bounds(id);
+                assert!(
+                    bounds.left() >= screen.left() && bounds.right() <= screen.right(),
+                    "{id} at {width}/{scale}: {bounds:?}"
+                );
+            }
+        }
+    }
+    assert!(!home.shows("command-center-default"));
+    assert_eq!(home.tabs(), 0);
+    home.click("command-center-choose-model");
+    home.redraw();
+    assert_eq!(home.tabs(), 1);
+    assert!(home.shows("session-model-search"));
+    home.keys("escape");
+    act(&home.workspace, &mut home.cx, |ws, window, cx| {
+        ws.show_command_center(window, cx);
+    });
+    home.redraw();
+    assert_eq!(home.message(), "keep my message");
+}
+
 /// D4: with what it works, when a default is known, which opens Profiles. It
 /// is read again when that closes.
 #[gpui::test]
@@ -308,6 +485,44 @@ fn in_asks_for_the_first_folder(cx: &mut TestAppContext) {
     assert_eq!(home.talks_to(), "in lab");
     assert_eq!(home.message(), "fix");
     assert_eq!((home.tabs(), home.started.get()), (0, 0));
+}
+
+/// Someone new has no folder yet: the picker opens once they choose it, and
+/// not in what they open later if they don't.
+#[gpui::test]
+fn first_run_choose_a_model_asks_for_the_folder_first(cx: &mut TestAppContext) {
+    use super::super::super::welcomes::TestConnected;
+
+    for chosen in [true, false] {
+        let mut home = Home::new(cx);
+        home.cx.update(|_, cx| cx.set_global(TestConnected(true)));
+        act(&home.workspace, &mut home.cx, |ws, _, cx| {
+            ws.spaces.clear();
+            ws.current = 0;
+            ws.read_default_model(cx);
+        });
+        home.redraw();
+        home.types("keep my message");
+        home.click("command-center-choose-model");
+        home.redraw();
+        assert!(home.overlay(|it| matches!(it, Overlay::Explorer(_))));
+        let folder = home.dir.0.join("lab");
+        std::fs::create_dir(&folder).unwrap();
+        if !chosen {
+            home.uncovers();
+            act(&home.workspace, &mut home.cx, |ws, window, cx| {
+                ws.open_explorer(window, cx)
+            });
+        }
+        home.picks(ExplorerEvent::OpenAgent(folder));
+        home.redraw();
+        assert_eq!(home.tabs(), 1);
+        assert_eq!(home.shows("session-model-search"), chosen);
+        act(&home.workspace, &mut home.cx, |ws, window, cx| {
+            ws.show_command_center(window, cx)
+        });
+        assert_eq!(home.message(), "keep my message");
+    }
 }
 
 /// With a folder "in…" has the places of a new session, and the way to another

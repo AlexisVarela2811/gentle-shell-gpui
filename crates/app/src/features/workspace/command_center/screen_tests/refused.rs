@@ -318,6 +318,13 @@ fn put_back_with_its_session_closed_it_is_for_no_other(cx: &mut TestAppContext) 
     let log = home.dir.0.join("1.jsonl");
     let log = std::fs::read_to_string(log).unwrap_or_default();
     assert!(!log.contains("go on"), "{log}");
+    // A closed destination can be replaced without sending or losing the draft.
+    home.click("command-center-reuse-draft");
+    home.redraw();
+    home.quiet_about("This session closed");
+    assert_eq!(home.message(), "go on");
+    assert_eq!(home.tabs(), 2);
+    assert!(home.talks_to().contains("New session in"));
     // For another one, once the user says so.
     home.target("command-center-target-0");
     home.keys("enter");

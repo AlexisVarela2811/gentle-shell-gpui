@@ -2,11 +2,13 @@
 //! providers on this machine, as the app's Sign in does on its own: this
 //! server starts this machine's sign-in helper (`pi_rpc::LoginHelper`, the
 //! same `login-helper.mjs` the app runs, for the Gentle Shell it starts
-//! agents with and under its homes), gives it the client's requests and
+//! agents with and under its homes; and the machine's own Claude and
+//! Antigravity), gives it the client's requests and
 //! relays what it writes. So credentials land in this machine's
-//! `auth.json`, never the client's. Nothing here logs a request or what a
+//! `auth.json`, or in its Claude or Antigravity, never the client's. Nothing here logs a request or what a
 //! helper writes: they carry API keys, codes and sign-in links.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -52,7 +54,9 @@ impl Default for Logins {
 impl Logins {
     /// Start this machine's sign-in helper for client `client` as `id`,
     /// answering on `connection`: `login_opened`, then each message it
-    /// writes (`login_message`), and `login_closed` once it ends. Why not,
+    /// writes (`login_message`), and `login_closed` once it ends. `harness`
+    /// is where Claude and Antigravity run from, and `changed` hears that
+    /// somebody signed in to one of them, or installed it. Why not,
     /// when the client has one by that id, has as many as it may, or the
     /// helper can't start here.
     pub fn open(
@@ -60,14 +64,16 @@ impl Logins {
         client: u64,
         id: &str,
         connection: Arc<Connection>,
+        harness: PathBuf,
+        changed: impl Fn() + Send + 'static,
     ) -> Result<(), String> {
         // As agents start here: the account's home, the server's
         // `gentle-shell` and its homes.
-        self.open_with(client, id, connection, || {
+        self.open_with(client, id, connection, changed, || {
             let home = crate::host::folder("~")?;
-            pi_rpc::resolve_backend(&home)
-                .and_then(|spec| LoginHelper::spawn_relayed(&spec, &pi_rpc::resolve_homes()))
-                .map_err(|error| format!("{error:#}"))
+            let spec = pi_rpc::resolve_backend(&home);
+            let homes = pi_rpc::resolve_homes();
+            Ok(LoginHelper::spawn_relayed(spec, &homes, harness))
         })
     }
 
@@ -77,6 +83,7 @@ impl Logins {
         client: u64,
         id: &str,
         connection: Arc<Connection>,
+        changed: impl Fn() + Send + 'static,
         spawn: impl FnOnce() -> Result<(LoginHelper, async_channel::Receiver<Value>), String>,
     ) -> Result<(), String> {
         {
@@ -111,6 +118,10 @@ impl Logins {
             .spawn(move || {
                 while let Ok(message) = messages.recv_blocking() {
                     let _ = connection.send(&wire::login_message(&id, &message));
+                    let provider = message["provider"].as_str().unwrap_or_default();
+                    if message["type"] == "done" && wire::Agent::of_provider(provider).is_some() {
+                        changed();
+                    }
                 }
                 // It exited, or was stopped: gone either way.
                 drop(logins.remove(|o| o.serial == serial));
@@ -151,9 +162,7 @@ impl Logins {
             let _ = found.touch.send(());
             found.helper.clone()
         };
-        helper
-            .request(request)
-            .map_err(|_| "the sign-in helper stopped".to_string())
+        helper.request(request).map_err(|error| error.to_string())
     }
 
     /// Stop client `client`'s helper `id` (`login_closed` follows); why
@@ -307,9 +316,16 @@ export class ModelRuntime {{
             ..Logins::default()
         });
         logins
-            .open_with(1, "s1", server.clone(), || {
-                LoginHelper::spawn_relayed(&spec, &homes).map_err(|error| format!("{error:#}"))
-            })
+            .open_with(
+                1,
+                "s1",
+                server.clone(),
+                || {},
+                || {
+                    let harness = dir.join("harness");
+                    Ok(LoginHelper::spawn_relayed(Ok(spec), &homes, harness))
+                },
+            )
             .unwrap();
         let incoming = client.incoming();
         // The next message within `within`, `meanwhile` run while none came.

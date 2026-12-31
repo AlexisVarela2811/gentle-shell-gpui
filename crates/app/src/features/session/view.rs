@@ -22,6 +22,7 @@ use super::{CONTEXT, SessionView};
 use crate::shared::language;
 use crate::shared::overlay::LiveSlots;
 use crate::shared::ui;
+use gentle_core::agent_help::Need;
 use gentle_core::input_style::InputStyle;
 use gentle_core::todo_view::{RAIL_GUTTER, TodoStyle};
 use gentle_core::tools;
@@ -57,7 +58,7 @@ pub(crate) use voice::voice_confirm_card;
 
 pub(super) use activity::parse_rate_limit;
 pub(super) use cards::{custom_markdown, markdown_custom};
-pub(crate) use dialogs::{checkbox_box, checkbox_option};
+pub(crate) use dialogs::{checkbox_box, checkbox_option, select_labels};
 use live::{ConfirmedSkill, Relay, Span, TICK, label_stamp, ticker_needed, track};
 pub(super) use live::{Live, RateLimit};
 pub(super) use path_menu::PathMenu;
@@ -1279,7 +1280,7 @@ impl SessionView {
         } else {
             language::text(cx, "session.view.try_again")
         };
-        let (title, body): (String, String) = match &self.backend.status {
+        let (title, mut body): (String, String) = match &self.backend.status {
             BackendStatus::Starting | BackendStatus::Ready(_) => {
                 let label = match (&self.remote, &self.backend.status) {
                     (Some(at), BackendStatus::Ready(_)) if self.reconnecting => {
@@ -1318,6 +1319,12 @@ impl SessionView {
             ),
             BackendStatus::Exited(_) => self.stopped_card_text(cx).expect("the backend is Exited"),
         };
+        let mut help = None;
+        if self.agent.is_some() {
+            // Its server has its last words, not this end of the link.
+            body = self.failure(cx).unwrap_or(body);
+            help = self.agent_help(&body, cx);
+        }
         Some(
             ui::card()
                 .mt_6()
@@ -1349,6 +1356,7 @@ impl SessionView {
                         .whitespace_normal()
                         .child(body),
                 )
+                .children(help.map(|help| self.render_agent_help(0, help, cx)))
                 .child(
                     h_flex().child(folder_missing_action("backend-restart", |button| {
                         button
@@ -1560,6 +1568,9 @@ impl SessionView {
                         self.expired_login_card(ix, error, cx)
                             .unwrap_or_else(|| notice_card(NoticeLevel::Error, error)),
                     );
+                    if let Some(help) = self.agent_help(error, cx) {
+                        column = column.child(self.render_agent_help(ix + 1, help, cx));
+                    }
                 }
                 if let Some(hint) = self.balance_hint(ix, cx) {
                     column = column.child(hint);
@@ -1630,6 +1641,45 @@ impl SessionView {
                     .into_any_element(),
             },
         }
+    }
+
+    /// What the tab's agent needs, in words, and the button that does it, if
+    /// one can.
+    fn render_agent_help(
+        &self,
+        ix: usize,
+        (need, says): (Need, String),
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let does = match need {
+            Need::SignIn => Some((IconName::LogIn, "providers.sign_in")),
+            Need::Install => Some((IconName::Download, "providers.install")),
+            // Nothing the app can do.
+            Need::NormalUser => None,
+        };
+        v_flex()
+            .debug_selector(|| "agent-help".into())
+            .w_full()
+            .gap_2()
+            .text_size(rems(13. / 16.))
+            .text_color(ui::fg())
+            .child(says)
+            .children(does.map(|(icon, label)| {
+                h_flex().child(
+                    div().debug_selector(|| "agent-help-do".into()).child(
+                        ActionButton::new(("agent-help-do", ix))
+                            .primary()
+                            .small()
+                            .icon(Icon::new(icon))
+                            .label(language::text(cx, label))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(agent) = this.agent {
+                                    cx.emit(super::SessionEvent::SignIn(agent))
+                                }
+                            })),
+                    ),
+                )
+            }))
     }
 
     /// In place of the raw refresh error (a stack trace) when a provider's

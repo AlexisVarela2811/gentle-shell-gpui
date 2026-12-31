@@ -7,11 +7,11 @@ use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::time::Duration;
 
-use super::release::{Release, hex, parse_release};
+use super::release::{Release, hex, parse_release, release_tagged};
 use super::{Phase, Problem, Words, fail};
+use crate::shared::http::{GITHUB, latest_release_tag};
 
-const RELEASES_API: &str =
-    "https://api.github.com/repos/Gentleman-Programming/gentle-shell-gpui/releases";
+const REPO: &str = "Gentleman-Programming/gentle-shell-gpui";
 const USER_AGENT: &str = concat!("gentle-shell-gpui/", env!("CARGO_PKG_VERSION"));
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -49,17 +49,32 @@ fn get(
 }
 
 pub(super) fn fetch_release(words: &Words) -> Result<Release, Problem> {
-    fetch_release_at(&format!("{RELEASES_API}/latest"), words)
+    match fetch_release_at("latest", words) {
+        Ok(Some(release)) => Ok(release),
+        Ok(None) => latest_release_tag(GITHUB, REPO)
+            .and_then(|tag| release_tagged(&format!("{GITHUB}/{REPO}"), &tag))
+            .ok_or_else(|| Problem::new(words.rate_limit.clone())),
+        Err(problem) => Err(problem),
+    }
 }
 
 /// The release tagged `v<version>`, read as the latest one is.
 pub(super) fn fetch_tagged_release(version: &str, words: &Words) -> Result<Release, Problem> {
-    fetch_release_at(&format!("{RELEASES_API}/tags/v{version}"), words)
+    let tag = format!("v{version}");
+    match fetch_release_at(&format!("tags/{tag}"), words)? {
+        Some(release) => Ok(release),
+        None => release_tagged(&format!("{GITHUB}/{REPO}"), &tag)
+            .ok_or_else(|| Problem::new(words.rate_limit.clone())),
+    }
 }
 
-fn fetch_release_at(url: &str, words: &Words) -> Result<Release, Problem> {
+/// `which` release as GitHub's API tells it; `None` when it takes no more
+/// requests from this network for now.
+fn fetch_release_at(which: &str, words: &Words) -> Result<Option<Release>, Problem> {
     let mut response = agent(false)
-        .get(url)
+        .get(format!(
+            "https://api.github.com/repos/{REPO}/releases/{which}"
+        ))
         .header("User-Agent", USER_AGENT)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
@@ -68,14 +83,16 @@ fn fetch_release_at(url: &str, words: &Words) -> Result<Release, Problem> {
     match response.status().as_u16() {
         200..=299 => {}
         404 => return Err(Problem::new(words.no_release.clone())),
-        403 | 429 => return Err(Problem::new(words.rate_limit.clone())),
+        403 | 429 => return Ok(None),
         status => return Err(Problem::new(format!("{} {status}.", words.http))),
     }
     let body = response
         .body_mut()
         .read_to_string()
         .map_err(|e| Problem::new(format!("{} {e}", words.read_answer)))?;
-    parse_release(&body).ok_or_else(|| Problem::new(words.not_stable.clone()))
+    parse_release(&body)
+        .map(Some)
+        .ok_or_else(|| Problem::new(words.not_stable.clone()))
 }
 
 /// Stream `url` into `dest`, hashing on the way; returns the sha256 hex.

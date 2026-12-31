@@ -30,7 +30,7 @@ use gentle_core::remote_host::RemoteHost;
 use gentle_core::remote_machines::TailnetAddress;
 use gpui_kit::*;
 use pi_rpc::remote::proxy::{Net, WebProxy};
-use pi_rpc::remote::relay::{self as wire, HostSetting, Hosting};
+use pi_rpc::remote::relay::{self as wire, Agent, HostSetting, Hosting};
 use pi_rpc::remote::{Device, PairingRequest};
 use serde_json::Value;
 
@@ -72,21 +72,28 @@ pub(crate) use machines::{
 pub use machines::{
     Machine, NOT_CONNECTED, State as MachineState, add as add_machine, asleep, browse,
     close as close_session, engram_folder, engram_machines, files_folder, follow, is_server,
-    make_host, offers_close_undo, offers_engram, offers_exec, offers_files, open_session,
-    opening as opening_session, out_of_reach, remove as remove_machine, rename as rename_machine,
-    serves, session_cwd, session_folder, start_here, start_there, terminal_folder, this_machine,
+    make_host, next_model, offers_close_undo, offers_engram, offers_exec, offers_files,
+    open_session, opening as opening_session, out_of_reach, remove as remove_machine,
+    rename as rename_machine, serves, session_agent, session_cwd, session_folder, start_here,
+    start_there, terminal_folder, this_machine,
 };
 pub(crate) use machines::{WAKE_WAIT, attach_deferred, attaches_when_asked};
 #[cfg(all(test, unix))]
 pub(crate) use machines::{fail_terminal_list, run_over, serve_this_machine, set_machine_state};
 #[cfg(test)]
-pub(crate) use machines::{reconnect, serve_machine};
+pub(crate) use machines::{hear, reconnect, serve_machine};
 pub use runner::Runner;
 #[cfg(test)]
 pub(crate) use terminals::TestTerminalConnections;
 pub(crate) use terminals::{
     RelayTerminal, StartTerminal, TerminalInfo, TerminalRecord, start_terminal,
 };
+
+/// The agent a saved conversation is `kind`'s, as its header says it: the
+/// word it is started with (`agent-rpc`), not the relay's.
+pub fn agent_of_file(kind: &str) -> Option<Agent> {
+    Agent::ALL.into_iter().find(|agent| agent.program() == kind)
+}
 
 /// One of a machine's sessions, as a tab follows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -330,15 +337,20 @@ pub(crate) fn this_machine_server() -> anyhow::Result<(PathBuf, Vec<(String, std
         None => crate::features::app_update::repair_server().map_err(anyhow::Error::msg)?,
     };
     let mut env = Vec::new();
-    if data_dir::overridden()
-        && let Some(dir) = data_dir::app()
-    {
-        env.push((
-            "GENTLE_SHELL_SERVER_DIR".to_string(),
-            dir.join("server").into_os_string(),
-        ));
+    if let Some(dir) = own_server_dir() {
+        env.push((SERVER_DIR.to_string(), dir.into_os_string()));
     }
     Ok((program, env))
+}
+
+/// The variable that says where the server keeps its state.
+pub(crate) const SERVER_DIR: &str = "GENTLE_SHELL_SERVER_DIR";
+
+/// Where an isolated app's own server keeps its state; `None` for the
+/// server every other app shares.
+pub(crate) fn own_server_dir() -> Option<PathBuf> {
+    let dir = data_dir::overridden().then(data_dir::app).flatten()?;
+    Some(dir.join("server"))
 }
 
 /// Read the saved setting and reach this machine's server, which hosts.

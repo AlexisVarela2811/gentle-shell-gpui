@@ -298,7 +298,7 @@ impl ProfilesView {
         let Some(name) = self.selected.clone() else {
             return;
         };
-        if self.shell_applies(cx) {
+        if self.session_applies(cx) {
             self.save_then(cx, move |this, saved, cx| {
                 if saved {
                     this.say(
@@ -503,7 +503,17 @@ impl ProfilesView {
     /// store write waits until it answers.
     pub(super) fn shell_apply(&mut self, request: ProfileApply, cx: &mut Context<Self>) {
         let name = request.profile.clone();
-        let sent = self.with_remote(cx, |remote, port| remote.apply(port, request));
+        let sent = match (&self.backend, self.session.clone()) {
+            (Backend::Rpc(_), _) | (_, None) => {
+                self.with_remote(cx, |remote, port| remote.apply(port, request).map(drop))
+            }
+            (_, Some(session)) => {
+                let asked = request.clone();
+                let ticket =
+                    session.update(cx, |session, cx| session.config_apply_profile(asked, cx));
+                Some(ticket.map(|ticket| self.asked = Some((ticket, request))))
+            }
+        };
         match sent {
             Some(Ok(_)) => self.say(
                 format!(

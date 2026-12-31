@@ -248,6 +248,27 @@ impl ModelInfo {
     }
 }
 
+/// A provider whose program is on the session's machine and whose models its
+/// server couldn't list.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct MissingModels {
+    pub(super) provider: String,
+    pub(super) why: String,
+    /// Signing in is what it lacks.
+    pub(super) sign_in: bool,
+}
+
+impl MissingModels {
+    pub(super) fn parse(value: &Value) -> Option<Self> {
+        Some(Self {
+            provider: value["provider"].as_str()?.to_string(),
+            why: value["why"].as_str()?.to_string(),
+            // An older server only gives the command that does it.
+            sign_in: value["signIn"] == true || value["command"].is_string(),
+        })
+    }
+}
+
 /// The model a starting tab shows before its backend answers `get_state`:
 /// the agent home's default (`settings.json`), display only. It is never
 /// sent to the agent nor taken as the session's model.
@@ -289,12 +310,10 @@ pub(super) enum ModelsReload {
     Idle,
     /// The picker opened; asked once the agent can take it.
     Wanted,
-    /// `again`: the picker opened once more since, maybe after the agent had
-    /// read the file.
-    Asked {
-        ticket: desktop::reads::ReadTicket,
-        again: bool,
-    },
+    /// Asked as `id`, by which the tab knows its answer from another
+    /// client's. `again`: the picker opened once more since, maybe after the
+    /// agent had read the file.
+    Asked { id: u64, again: bool },
 }
 
 /// The session's model, the ones it can switch to, and its thinking level.
@@ -305,6 +324,11 @@ pub(super) struct Models {
     /// Agent-home default reported by this backend's Desktop channel.
     pub(super) default: Option<String>,
     pub(super) available: Vec<ModelInfo>,
+    /// As read with `available`; none from an older server.
+    pub(super) missing: Vec<MissingModels>,
+    /// As read with `available`: its server still asks other agents for
+    /// theirs. An older one doesn't say it.
+    pub(super) loading_more: bool,
     /// `get_available_models` answered since the backend started.
     pub(super) loaded: bool,
     pub(super) reload: ModelsReload,
@@ -323,6 +347,8 @@ impl Default for Models {
             provisional: Provisional::Off,
             default: None,
             available: Vec::new(),
+            missing: Vec::new(),
+            loading_more: false,
             loaded: false,
             reload: ModelsReload::Idle,
             rev: 0,
@@ -445,6 +471,8 @@ pub(super) struct TurnActivity {
     pub(super) launches: gentle_core::command_center::Launches,
     /// Helpers (`gentle-agents` widget).
     pub(super) agents: Option<gentle_core::activity::Activity>,
+    /// The ones of `run_agent`, in a widget of their own.
+    pub(super) run_agents: pi_rpc::extensions::RunAgents,
 }
 
 /// The task list, and how its view folds and moves (see [`view`] for the
@@ -785,6 +813,8 @@ pub(in crate::features::session) mod desktop {
         review: review::Review,
         /// The composer's voice dictation (`voice_*` and `voice_update`).
         voice: voice::Voice,
+        /// A turn of this backend ended: it had the chance to tell its limits.
+        turn_ended: bool,
     }
 
     impl Default for Desktop {
@@ -817,6 +847,7 @@ pub(in crate::features::session) mod desktop {
                 output: output::Output::default(),
                 review: review::Review::default(),
                 voice: voice::Voice::default(),
+                turn_ended: false,
             }
         }
 
@@ -845,6 +876,15 @@ pub(in crate::features::session) mod desktop {
             self.output.reset();
             self.review.reset();
             self.voice.reset();
+            self.turn_ended = false;
+        }
+
+        pub(in crate::features::session) fn turn_ended(&self) -> bool {
+            self.turn_ended
+        }
+
+        pub(in crate::features::session) fn set_turn_ended(&mut self) {
+            self.turn_ended = true;
         }
 
         /// The backend is ready and Pi listed (or did not list) the extension's
@@ -1070,7 +1110,6 @@ pub(in crate::features::session) mod desktop {
             self.covered
         }
 
-        #[cfg(test)]
         pub(in crate::features::session) fn step(&self) -> Step {
             self.step
         }
@@ -1483,14 +1522,6 @@ pub(in crate::features::session) mod desktop {
                 (_, None) => reads::ReadSupport::NotReady,
                 (_, Some(true)) => reads::ReadSupport::Rpc,
             }
-        }
-
-        /// Whether a read queued now goes out at once.
-        pub(in crate::features::session) fn reads_free(&self) -> bool {
-            self.step == Step::Ready
-                && !self.pending_resync
-                && self.session.pending().is_none()
-                && self.reads.is_idle()
         }
 
         /// Queue a read; [`Self::reads_pump`] sends it.
@@ -1975,6 +2006,7 @@ pub(in crate::features::session) mod desktop {
             pub(in crate::features::session) mode: Option<PermissionMode>,
             pub(in crate::features::session) default_mode: Option<PermissionMode>,
             pub(in crate::features::session) persisted: Option<bool>,
+            pub(in crate::features::session) folder_edits: bool,
         }
 
         /// The one pending `set_permission_mode` intent: the mode and persist
@@ -2390,6 +2422,7 @@ pub(in crate::features::session) mod desktop {
             fn apply_get(&mut self, response: DesktopResponse) -> Applied {
                 match response.permission_mode() {
                     Ok(state) => {
+                        self.confirmed.folder_edits = response.folder_edits();
                         self.confirmed.mode = Some(state.mode);
                         self.confirmed.default_mode = Some(state.default_mode);
                         Applied::default()
@@ -2426,6 +2459,7 @@ pub(in crate::features::session) mod desktop {
                             mode: Some(result.mode),
                             default_mode: Some(result.default_mode),
                             persisted: Some(result.persisted),
+                            folder_edits: false,
                         };
                         match result.persist_error {
                             Some(error) => Applied {
@@ -2470,6 +2504,7 @@ pub(in crate::features::session) mod desktop {
                             mode: Some(change.mode),
                             default_mode: Some(change.default_mode),
                             persisted: Some(change.persisted),
+                            folder_edits: event.data["folder_edits"] == true,
                         };
                         Applied::default()
                     }
@@ -5480,6 +5515,37 @@ mod tests {
             None,
             "get does not report whether the default is saved"
         );
+    }
+
+    #[test]
+    fn permission_folder_edits_follow_reattach_and_same_mode_events() {
+        let (mut permission, mut session) = permission_ready(&["permission_mode_changed"]);
+        let applied = permission.get_permission_mode(&mut session);
+        let id = applied.sends[0].request.request_id();
+        let data = json!({"mode": "normal", "default_mode": "normal", "folder_edits": true});
+        permission.apply(&mut session, &desktop_widget(set_mode_lines(id, data)));
+        assert!(permission.confirmed().folder_edits);
+
+        // Picking the checked row must still send the explicit choice.
+        let applied =
+            permission.set_permission_mode(&mut session, PermissionMode::Normal, Some(true));
+        let request = &applied.sends[0].request;
+        assert_eq!(request.method(), DesktopMethod::SetPermissionMode);
+        assert!(permission.confirmed().folder_edits);
+
+        for (seq, allowed) in [(1, false), (2, true)] {
+            let mut change = permission_change("normal", "normal", "normal", false);
+            change["source"] = json!("external");
+            if allowed {
+                change["folder_edits"] = json!(true);
+            }
+            let widget = desktop_widget(permission_event_lines(seq, change));
+            permission.apply(&mut session, &widget);
+            assert_eq!(permission.confirmed().folder_edits, allowed);
+            assert_eq!(permission.confirmed().mode, Some(PermissionMode::Normal));
+        }
+        permission.reset(&mut session);
+        assert!(!permission.confirmed().folder_edits);
     }
 
     #[test]

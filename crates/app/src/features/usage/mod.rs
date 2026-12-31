@@ -16,7 +16,8 @@ use gpui_kit::*;
 
 use gentle_core::usage::stats::{StatsRange, StatsSummary, aggregate_stats};
 use gentle_core::usage::subscription::{
-    ProviderUsage, UsageLimit, UsageWindow, humanize_provider_id, same_subscription,
+    ANTHROPIC_PROVIDER, ProviderUsage, UsageLimit, UsageWindow, humanize_provider_id,
+    same_subscription,
 };
 use pi_rpc::desktop_rpc::{
     DesktopMethod, ProviderUsage as RpcProviderUsage, StatsScope, UsageLimit as RpcUsageLimit,
@@ -26,6 +27,7 @@ use pi_rpc::desktop_rpc::{
 use crate::features::session::{
     READ_DECIDE_WAIT, ReadOutcome, ReadRequest, ReadSupport, ReadTicket, SessionView,
 };
+use crate::shared::language;
 
 mod credentials;
 mod fetch;
@@ -234,6 +236,17 @@ fn rpc_cards(providers: &[RpcProviderUsage], scope: &[String], now: i64) -> Vec<
     // Stable: equal ranks (every provider out of scope) keep the reported order.
     cards.sort_by_key(|(rank, _)| rank.unwrap_or(usize::MAX));
     cards.into_iter().map(|(_, card)| card).collect()
+}
+
+/// `cards`, those of Gentle Shell's own sign-ins, after what the agent that
+/// runs the tab `told`. What Claude tells takes the place of the note that its
+/// windows can't be read.
+fn with_told(mut told: Vec<ProviderCard>, mut cards: Vec<ProviderCard>) -> Vec<ProviderCard> {
+    if told.iter().any(|card| card.id == "claude-code") {
+        cards.retain(|card| card.id != ANTHROPIC_PROVIDER);
+    }
+    told.append(&mut cards);
+    told
 }
 
 /// What the Subscription tab should do when the owning session changes, given
@@ -446,6 +459,21 @@ impl UsageView {
         cx.notify();
     }
 
+    /// What Claude or Antigravity, when one runs the tab, told of its plan:
+    /// nobody can be asked for it.
+    fn told(&self, cx: &App) -> Vec<ProviderCard> {
+        let session = self.session.as_ref().map(|session| session.read(cx));
+        let Some(session) = session.filter(|session| session.agent().is_some()) else {
+            return Vec::new();
+        };
+        let told = session.subscription_snapshot(cx).providers;
+        let mut cards = rpc_cards(&told, &session.usage_scope(), now_ms());
+        for card in &mut cards {
+            card.title = language::provider_name(cx, &card.id).into();
+        }
+        cards
+    }
+
     /// The legacy `auth.json` + provider API path, unchanged from before. It
     /// runs only when there is no agent session, or its capabilities are known
     /// not to offer the subscription methods.
@@ -491,7 +519,7 @@ impl UsageView {
             if this
                 .update(cx, |this, cx| {
                     this.usage = UsageState::Loaded {
-                        cards,
+                        cards: with_told(this.told(cx), cards),
                         others: discovery.others,
                         empty: UsageEmpty::SignedIn,
                     };
@@ -754,8 +782,8 @@ mod tests {
     use pi_rpc::desktop_rpc::{UsageRefresh, UsageStatus};
 
     use super::{
-        UsageAction, UsageEmpty, UsageMode, UsageState, rpc_cards, rpc_provider_card,
-        rpc_provider_title, rpc_usage_state, usage_action,
+        ProviderCard, UsageAction, UsageEmpty, UsageMode, UsageState, discover, rpc_cards,
+        rpc_provider_card, rpc_provider_title, rpc_usage_state, usage_action, with_told,
     };
     use crate::features::usage::credentials::CardState;
 
@@ -852,6 +880,34 @@ mod tests {
             NOW,
         );
         assert!(matches!(unavailable.state, CardState::Unavailable));
+    }
+
+    #[test]
+    fn what_the_tabs_agent_told_takes_the_place_of_claudes_note() {
+        let auth = serde_json::json!({"anthropic": {"type": "oauth"}, "nan": {"type": "api_key"}});
+        let known = || {
+            let auth = auth.as_object().unwrap();
+            let cards = discover(auth, NOW).cards;
+            cards.into_iter().map(|(card, _)| card).collect::<Vec<_>>()
+        };
+        let ids = |cards: &[ProviderCard]| -> Vec<String> {
+            cards.iter().map(|card| card.id.clone()).collect()
+        };
+        assert_eq!(ids(&with_told(Vec::new(), known())), ["anthropic", "nan"]);
+        let usage = usage_with(serde_json::json!({
+            "provider": "claude-code", "status": "ok", "fetchedAt": NOW,
+            "limits": [{"name": "claude", "limitReached": false, "windows": [
+                {"label": "5h", "usedPercent": 22, "windowSeconds": 18_000, "resetAt": null},
+                {"label": "7d", "usedPercent": 36, "windowSeconds": 604_800, "resetAt": null},
+            ]}],
+        }));
+        let told = rpc_cards(&usage.providers, &["claude-code".into()], NOW);
+        let cards = with_told(told, known());
+        assert_eq!(ids(&cards), ["claude-code", "nan"]);
+        let CardState::Ready(usage) = &cards[0].state else {
+            panic!("{:?}", cards[0].state);
+        };
+        assert_eq!(usage.limits[0].windows.len(), 2);
     }
 
     #[test]

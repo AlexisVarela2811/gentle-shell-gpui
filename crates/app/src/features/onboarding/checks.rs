@@ -112,6 +112,11 @@ pub(super) fn with_registry(checks: &mut [Check], answer: &Result<String, String
                 check.fix = Fix::None;
             }
             Err(missing) => {
+                if let Some(subscription) = &check.subscription {
+                    check.status = Status::Ok(subscription.clone());
+                    check.fix = Fix::None;
+                    continue;
+                }
                 if is_ok(check) {
                     check.fix = Fix::SignIn;
                 }
@@ -172,6 +177,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn first_run_registry_cannot_rule_out_a_separate_subscription() {
+        let mut provider = ok(CheckId::Provider, Need::Recommended);
+        provider.subscription = Some("Anthropic · subscription".into());
+        let checks = std::slice::from_mut(&mut provider);
+        with_registry(checks, &Ok("Signed in: groq".into()));
+        assert_eq!(checks[0].status, Status::Ok("Signed in: groq".into()));
+        with_registry(checks, &Err("No provider signed in".into()));
+        assert_eq!(
+            checks[0].status,
+            Status::Ok("Anthropic · subscription".into())
+        );
+        assert_eq!(checks[0].fix, Fix::None);
+        assert!(required_ok(checks));
+    }
+
     fn check(id: CheckId, need: Need, status: Status, fix: Fix) -> Check {
         Check {
             id,
@@ -180,6 +201,7 @@ mod tests {
             need,
             status,
             fix,
+            subscription: None,
         }
     }
 

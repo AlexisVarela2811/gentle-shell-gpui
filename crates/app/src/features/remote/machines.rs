@@ -43,8 +43,8 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 use pi_rpc::Incoming;
 use pi_rpc::remote::relay::{
-    self as wire, BOT_ASSIGNMENT_LIMIT, BotAssignment, BotDailyActivation, BotDefinition, BotReply,
-    BotSpec, DeviceMessage, MachineClock, MachineList, SessionInfo,
+    self as wire, Agent, BOT_ASSIGNMENT_LIMIT, BotAssignment, BotDailyActivation, BotDefinition,
+    BotReply, BotSpec, DeviceMessage, MachineClock, MachineList, SessionInfo,
 };
 use pi_rpc::remote::{Connection, Execs, Identity, PairingLink, RemoteSession, plain};
 use serde_json::{Value, json};
@@ -180,6 +180,9 @@ pub struct Machine {
     /// for the machine's owner, with its own helper and `auth.json`: its
     /// tabs' Sign in acts there ([`login_target`]).
     login: bool,
+    /// The model each of its sessions goes on with once its work ends, as
+    /// `provider/model` (`nextModel` in its list).
+    next_models: HashMap<String, String>,
     /// Runs programs there through its connection, off the UI thread.
     runner: Runner,
     /// When its connection was lost (Unix ms), while it is; `None` while
@@ -928,6 +931,7 @@ impl Machine {
             engram: false,
             files: false,
             login: false,
+            next_models: HashMap::new(),
             runner,
             last_seen: None,
             listed: false,
@@ -1838,10 +1842,12 @@ pub(crate) fn terminal_target(fingerprint: &str, cx: &App) -> Option<(Saved, Opt
 /// `fingerprint` signs in: that machine, and this computer's key for a
 /// paired one, when its server signs in there; else why not, by its name
 /// (`name` once it isn't listed): it isn't connected, or its server is
-/// from before signing in there.
+/// from before signing in there. In words for `agent`, when it is only to
+/// sign in to that one.
 pub(crate) fn login_target(
     fingerprint: &str,
     name: &str,
+    agent: Option<Agent>,
     cx: &App,
 ) -> Result<(Saved, Option<Identity>), String> {
     let remote = cx.try_global::<Remote>();
@@ -1857,7 +1863,11 @@ pub(crate) fn login_target(
             let identity = remote.and_then(|remote| remote.machines.identity.clone());
             return Ok((machine.saved.clone(), identity));
         }
-        Some(machine) if machine.state == State::Connected => "providers.machine.unoffered",
+        Some(machine) if machine.state == State::Connected => match agent {
+            Some(_) => "providers.agent.older",
+            None => "providers.machine.unoffered",
+        },
+        _ if agent.is_some() => "providers.agent.offline",
         _ => "providers.machine.offline",
     };
     let name = machine.map_or(name, |machine| machine.saved.name.as_str());
@@ -2477,6 +2487,7 @@ pub(super) fn route(fingerprint: &str, message: &Value, cx: &mut App) {
     }
     match message["type"].as_str() {
         Some("sessions") => {
+            machine.next_models = next_models(message);
             machine.activations = activations(message);
             machine.list(pi_rpc::remote::relay::parse_sessions(message));
             cx.refresh_windows();
@@ -2997,12 +3008,46 @@ pub(crate) fn retry_first_host(cx: &mut App) {
     }
 }
 
+/// Take `message` as the machine whose key is `fingerprint` sends it.
+#[cfg(test)]
+pub(crate) fn hear(fingerprint: &str, message: &Value, cx: &mut App) {
+    route(fingerprint, message, cx);
+}
+
+/// The agent the machine whose key is `fingerprint` lists `session` with:
+/// none when it doesn't list it, else Gentle Shell (`None`) or another.
+pub fn session_agent(fingerprint: &str, session: &str, cx: &App) -> Option<Option<Agent>> {
+    let mut machines = cx.try_global::<Remote>()?.machines.list.iter();
+    let machine = machines.find(|machine| machine.saved.fingerprint == fingerprint)?;
+    let mut sessions = machine.sessions.iter();
+    let listed = sessions.find(|listed| listed.id == session)?;
+    Some(listed.agent)
+}
+
+/// The model each session in `message`, a list, goes on with.
+fn next_models(message: &Value) -> HashMap<String, String> {
+    let sessions = message["sessions"].as_array().into_iter().flatten();
+    let next = sessions.filter_map(|listed| {
+        let next = listed["nextModel"].as_str()?;
+        Some((listed["id"].as_str()?.to_string(), next.to_string()))
+    });
+    next.collect()
+}
+
+/// The model `session` of the machine whose key is `fingerprint` goes on with
+/// once its work ends, as `provider/model`.
+pub fn next_model<'a>(fingerprint: &str, session: &str, cx: &'a App) -> Option<&'a str> {
+    let mut machines = cx.try_global::<Remote>()?.machines.list.iter();
+    let machine = machines.find(|machine| machine.saved.fingerprint == fingerprint)?;
+    machine.next_models.get(session).map(String::as_str)
+}
+
 /// Start a session in `folder` on the machine whose key is `fingerprint`
 /// (one running `gentle-shell-server`); it opens as a tab once started.
 /// Why not, when it can't be asked. `folder` is sent as given: spaces are
 /// part of a picked folder's name (a blank one is refused).
 pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(), String> {
-    if let Some((id, machine)) = ask_open(fingerprint, folder, cx)? {
+    if let Some((id, machine)) = ask_open(fingerprint, folder, None, cx)? {
         machine.opening = Some(id);
         machine.open_error = None;
         cx.refresh_windows();
@@ -3011,13 +3056,15 @@ pub fn open_session(fingerprint: &str, folder: &str, cx: &mut App) -> Result<(),
 }
 
 /// The same for who waits for it: the receiver gets the session's id, or why
-/// not, and closes unanswered when the connection drops. It opens no tab.
+/// not, and closes unanswered when the connection drops. It opens no tab. With
+/// `agent`, one that machine runs, the session is of that one.
 pub fn start_there(
     fingerprint: &str,
     folder: &str,
+    agent: Option<wire::Agent>,
     cx: &mut App,
 ) -> Result<async_channel::Receiver<Result<String, String>>, String> {
-    let (id, machine) = ask_open(fingerprint, folder, cx)?.ok_or(GONE)?;
+    let (id, machine) = ask_open(fingerprint, folder, agent, cx)?.ok_or(GONE)?;
     let (answer, answered) = async_channel::bounded(1);
     machine.starting.insert(id, answer);
     Ok(answered)
@@ -3028,6 +3075,7 @@ pub fn start_there(
 fn ask_open<'a>(
     fingerprint: &str,
     folder: &str,
+    agent: Option<wire::Agent>,
     cx: &'a mut App,
 ) -> Result<Option<(String, &'a mut Machine)>, String> {
     if folder.trim().is_empty() {
@@ -3045,9 +3093,11 @@ fn ask_open<'a>(
         .find(|machine| machine.saved.fingerprint == fingerprint)
         .ok_or(GONE)?;
     let connection = machine.connection.as_ref().ok_or(NOT_CONNECTED)?;
-    connection
-        .send(&pi_rpc::remote::relay::open(&id, folder))
-        .map_err(|err| format!("{err:#}"))?;
+    let mut open = wire::open(&id, folder);
+    if let Some(agent) = agent {
+        open = wire::with_agent(open, agent);
+    }
+    connection.send(&open).map_err(|err| format!("{err:#}"))?;
     Ok(Some((id, machine)))
 }
 
@@ -3508,6 +3558,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         engram: false,
         files: false,
         login: false,
+        next_models: HashMap::new(),
         runner,
         last_seen: None,
         listed: false,
@@ -3827,18 +3878,15 @@ pub fn start_here(
             Ok(())
         }
         Some(session) => {
+            let restart = wire::restart(session, cwd, Some(launch), resume);
             // Its error, if any, reaches the tab following it.
             let _ = answer.try_send(Ok(session.to_string()));
-            connection.send(&pi_rpc::remote::relay::restart(
-                session,
-                cwd,
-                Some(launch),
-                resume,
-            ))
+            connection.send(&restart)
         }
         None => {
+            let open = wire::open_with(&id, cwd, launch, resume);
             machine.starting.insert(id.clone(), answer);
-            connection.send(&pi_rpc::remote::relay::open_with(&id, cwd, launch, resume))
+            connection.send(&open)
         }
     };
     sent.map_err(|err| format!("{err:#}"))?;

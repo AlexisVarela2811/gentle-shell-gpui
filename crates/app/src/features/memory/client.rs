@@ -170,7 +170,7 @@ pub(super) fn observation(folder: &Folder, id: i64, words: &Words) -> Option<Obs
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::io::{BufRead as _, BufReader, Write as _};
     use std::sync::mpsc;
 
@@ -178,7 +178,7 @@ mod tests {
 
     /// Set in the copy of the test binary a test reads Engram in, with the
     /// environment it gives it.
-    const CHILD: &str = "GENTLE_TEST_ENGRAM_CHILD";
+    pub(in super::super) const CHILD: &str = "GENTLE_TEST_ENGRAM_CHILD";
 
     fn words() -> super::Words {
         super::Words {
@@ -226,7 +226,7 @@ mod tests {
 
     /// A loopback listener that answers every request with something that is
     /// not HTTP: a port something listens on, but not Engram. Its port.
-    fn not_engram() -> u16 {
+    pub(in super::super) fn not_engram() -> u16 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -244,7 +244,7 @@ mod tests {
     }
 
     /// A port nothing listens on: a loopback listener's, closed again.
-    fn nothing_listening() -> u16 {
+    pub(in super::super) fn nothing_listening() -> u16 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);

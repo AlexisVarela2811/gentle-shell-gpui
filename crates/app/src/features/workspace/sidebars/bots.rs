@@ -122,9 +122,6 @@ impl Workspace {
                         let target = target.to_owned();
                         move || format!("bots-note-{target}")
                     })
-                    .whitespace_normal()
-                    .h_auto()
-                    .min_h(rems(ROW / 16.))
                     .when(retry, |row| {
                         row.role(Role::Button)
                             .aria_label(text)
@@ -2317,6 +2314,40 @@ mod tests {
         );
     }
 
+    /// The empty group's text wraps inside the sidebar, never cut at its
+    /// edge: at its narrowest, at every interface size.
+    #[gpui_kit::test]
+    fn the_empty_text_wraps_in_the_narrowest_sidebar(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = window(cx, std::env::temp_dir(), 1600., 1.);
+        cx.update(|_, cx| crate::shared::language::use_for_test("es", cx));
+        workspace.update(&mut cx, |ws, cx| {
+            ws.resize_tab_sidebar(gentle_core::workspaces::SIDEBAR_MIN_WIDTH, cx)
+        });
+        let local = attach(&mut cx, &SavedMachine::this_machine(), &runs_hello());
+        listed(&mut cx, &local, LOCAL, &[]);
+        for scale in [0.8, 1., 1.5] {
+            // The window takes its rem from the theme on every render.
+            cx.update(|_, cx| {
+                gpui_kit::component::Theme::global_mut(cx).font_size = px(16. * scale);
+                cx.refresh_windows();
+            });
+            redraw_until(&mut cx, |cx| drawn(cx, &format!("bots-new-{LOCAL}")));
+            let note = cx
+                .debug_bounds(sel(format!("bots-note-{LOCAL}")))
+                .expect("the empty text");
+            let row = px(super::ROW * scale);
+            assert!(
+                note.size.height > row + px(4.),
+                "one line of {:?} at {scale}",
+                note.size
+            );
+            let group = cx
+                .debug_bounds(sel(format!("bots-group-{LOCAL}")))
+                .expect("the group");
+            assert!(note.right() <= group.right(), "{note:?} in {group:?}");
+        }
+    }
+
     #[gpui_kit::test]
     fn late_answers_after_switching_bot_or_machine_change_nothing(cx: &mut TestAppContext) {
         let (_, mut cx) = window(cx, std::env::temp_dir(), 1280., 1.);
@@ -2466,6 +2497,7 @@ mod tests {
         );
         let gone = std::env::temp_dir().join(format!("gentle-bots-gone-{}", std::process::id()));
         let saved = SavedPane {
+            agent: None,
             kind: PaneKind::Agent,
             cwd: gone,
             path: None,

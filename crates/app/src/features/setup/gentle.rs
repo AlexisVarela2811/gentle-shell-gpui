@@ -733,32 +733,30 @@ pub fn run_setup(log: &Log, words: &Words) -> Result<(), String> {
 
 pub const BRIDGE: &str = "pi-claude-bridge";
 
-/// The bridge's version when it is listed and installed in the home;
-/// `Some(None)` when listed but its package is missing.
-pub fn bridge_version(agent: &Path) -> Option<Option<String>> {
-    if !lists_package(agent, BRIDGE) {
-        return None;
-    }
-    let package = agent
-        .join("npm")
-        .join("node_modules")
-        .join(BRIDGE)
-        .join("package.json");
-    Some(read_json(&package).map(|p| p["version"].as_str().unwrap_or("?").to_string()))
-}
-
 /// `claude auth status` → signed in?; `None` when Claude Code isn't installed
 /// or doesn't answer.
 pub fn claude_signed_in(claude: &Path) -> Option<bool> {
     let (_, out) = capture(claude, &["auth", "status"])?;
+    claude_login_status(&out)
+}
+
+fn claude_login_status(out: &str) -> Option<bool> {
     let value: Value = serde_json::from_str(out.trim()).ok()?;
-    Some(value["loggedIn"] == true)
+    value["loggedIn"].as_bool()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn first_run_invalid_claude_status_is_not_signed_out() {
+        assert_eq!(claude_login_status(r#"{"loggedIn":true}"#), Some(true));
+        assert_eq!(claude_login_status(r#"{"loggedIn":false}"#), Some(false));
+        assert_eq!(claude_login_status(r#"{"error":"unavailable"}"#), None);
+        assert_eq!(claude_login_status(""), None);
+    }
 
     struct BrokenLauncher {
         dir: PathBuf,

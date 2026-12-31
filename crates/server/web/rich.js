@@ -209,7 +209,7 @@ function copyButton(code) {
   return button;
 }
 
-function codeBlock(code, lang) {
+export function codeBlock(code, lang) {
   if (lang === 'mermaid') {
     const spec = mermaidDiagram(code);
     if (spec) return h('figure', { class: 'md-diagram' }, diagramView(spec), h('figcaption', {}, 'Mermaid diagram'));

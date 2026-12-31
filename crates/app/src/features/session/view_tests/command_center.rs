@@ -487,6 +487,91 @@ fn the_subagents_say_their_state_and_step(cx: &mut TestAppContext) {
     });
 }
 
+/// The widget of the agents `run_agent` started.
+fn run_agents(agents: &[(&str, &str)]) -> UiMethod {
+    let tasks: Vec<Value> = agents
+        .iter()
+        .map(|(id, status)| {
+            json!({"summary": {"id": id, "agent": "reviewer", "label": "Read it", "status": status}})
+        })
+        .collect();
+    let agents: Vec<Value> = agents
+        .iter()
+        .map(|(id, status)| {
+            json!({"id": id, "agent": "reviewer", "status": status, "lastStep": status,
+                "model": "opus", "usage": {"total": 1200, "cost": 0}})
+        })
+        .collect();
+    let activity = json!({"schema": "gentle-agents.activity/v1", "tasks": tasks});
+    let update = json!({"schema": SCHEMA, "kind": "event", "seq": 1, "event": "agents_update",
+        "data": {"agents": agents}});
+    UiMethod::SetWidget {
+        key: pi_rpc::extensions::RUN_AGENTS_WIDGET.into(),
+        lines: (!agents.is_empty()).then(|| vec![activity.to_string(), update.to_string()]),
+        placement: None,
+    }
+}
+
+/// Gentle Shell doesn't know them, so its whole list never takes them away.
+#[gpui::test]
+fn the_agents_of_run_agent_are_beside_the_sessions_own(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let shown = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| {
+            let subagents = view.subagents().into_iter();
+            subagents.map(|s| (s.id, s.state)).collect::<Vec<_>>()
+        })
+    };
+    let ours = |state| ("agent-9".to_string(), state);
+    assert_eq!(shown(cx), []);
+    // Gentle Shell says its own.
+    seed(&view, &[], cx);
+    let own = ("agent-1".to_string(), SubagentState::Running);
+    assert_eq!(shown(cx), std::slice::from_ref(&own));
+    ask(&view, cx, "w", run_agents(&[("agent-9", "running")]));
+    assert_eq!(shown(cx), [own.clone(), ours(SubagentState::Running)]);
+    view.read_with(cx, |view, _| {
+        assert!(view.extension.widgets.is_empty(), "no chip of its own");
+        let helpers = view.helpers();
+        let figures = helpers[1].figures(0);
+        assert!(figures.starts_with("1.2k"), "{figures}");
+        assert_eq!(helpers[1].label(), Some("Read it"));
+        assert_eq!(view.agents_tally().active, 2);
+    });
+    ask(&view, cx, "w", run_agents(&[("agent-9", "completed")]));
+    assert_eq!(shown(cx), [own.clone(), ours(SubagentState::Finished)]);
+    ask(&view, cx, "w", run_agents(&[]));
+    assert_eq!(shown(cx), [own]);
+    ask(&view, cx, "w", run_agents(&[("agent-9", "completed")]));
+    view.update(cx, |view, _| view.reset_conversation());
+    let ids: Vec<_> = shown(cx).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, ["agent-1"]);
+}
+
+/// Its extension stops one of `run_agent`; Gentle Shell its own, as before.
+#[cfg(unix)]
+#[gpui::test]
+fn an_agent_of_run_agent_stops_through_its_extension(cx: &mut TestAppContext) {
+    let (view, cx) = tab(cx);
+    let backend = Backend::start(&view, cx);
+    seed(&view, &["cancel_subagent"], cx);
+    ask(&view, cx, "w", run_agents(&[("agent-9", "running")]));
+    view.update(cx, |view, cx| {
+        view.stop_agent("agent-9", cx);
+        view.stop_agent("agent-1", cx);
+    });
+    backend.settle(&view, cx, |read| {
+        read.iter().filter(|c| *c == "prompt").count() == 2
+    });
+    let sent: Vec<String> = read_commands(&backend)
+        .iter()
+        .filter_map(|command| command["message"].as_str().map(str::to_string))
+        .collect();
+    backend.stop(&view, cx);
+    assert_eq!(sent[0], "/gentle-run-agents:stop agent-9");
+    assert!(!sent[1].contains("run-agents"), "{}", sent[1]);
+}
+
 /// The `gentle-agents` widget's, of a Shell without the channel.
 #[gpui::test]
 fn the_widgets_subagents_say_their_state_and_step(cx: &mut TestAppContext) {

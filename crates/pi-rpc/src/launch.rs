@@ -91,6 +91,38 @@ pub struct LaunchSpec {
 }
 
 impl LaunchSpec {
+    /// The RPC launch of `agent` in `cwd` through `translator`, the app's or the
+    /// server's own program, which speaks Pi's RPC for it (`agent-rpc`): its
+    /// conversations go in `sessions` and what the agent runs with in `harness`.
+    /// Of `options`, only the folders on the PATH: the rest is Gentle Shell's.
+    pub fn of_agent(
+        translator: PathBuf,
+        agent: crate::remote::relay::Agent,
+        cwd: &Path,
+        options: &LaunchOptions,
+        sessions: &Path,
+        harness: &Path,
+    ) -> Self {
+        let folder = |path: &Path| path.to_string_lossy().into_owned();
+        Self {
+            args: vec![
+                "agent-rpc".into(),
+                agent.program().into(),
+                "--mode".into(),
+                "rpc".into(),
+                "--sessions".into(),
+                folder(sessions),
+                "--harness".into(),
+                folder(harness),
+            ],
+            cwd: cwd.to_path_buf(),
+            env: vec![("PATH".into(), search_path_with(&options.extra_path))],
+            launcher: translator.clone(),
+            program: translator,
+            bundled: None,
+        }
+    }
+
     /// `gentle-shell <sub…>` as this install runs it: the same program and
     /// the arguments that precede Pi's (launcher options from
     /// `GENTLE_SHELL_ARGS`, or a managed install's entry script), in `cwd`
@@ -2161,7 +2193,7 @@ fn save_login_path(file: &Path, source: &str, login: &OsStr) {
 }
 
 /// `login` (the login PATH, if read), then the inherited PATH, then the
-/// `go install` folder, each directory once.
+/// `go install` folder and `~/.local/bin`, each directory once.
 fn merge_login(login: Option<OsString>) -> OsString {
     let current = std::env::var_os("PATH").unwrap_or_default();
     // Last, filling a gap only: where `go install` puts programs (gentle-ai,
@@ -2179,7 +2211,12 @@ fn merge_login(login: Option<OsString>) -> OsString {
     let path = merge_dirs(dirs)
         .or_else(|| merge_dirs(std::env::split_paths(&current)))
         .unwrap_or_default();
-    or_system_dirs(path)
+    let path = or_system_dirs(path);
+    // Where the installers of Claude and Antigravity put them, also when no
+    // shell has it on its PATH. The folder can come later, and never stands
+    // for the system's.
+    let local = crate::home::home_dir().join(".local").join("bin");
+    merge_dirs(std::env::split_paths(&path).chain([local])).unwrap_or(path)
 }
 
 /// `path`, or the system's folders when it is empty: on Unix an empty PATH is

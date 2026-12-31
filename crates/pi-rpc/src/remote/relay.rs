@@ -87,7 +87,12 @@
 //!   ([`Launch`]: variables from [`LAUNCH_ENV`] only, never others; the
 //!   app's instructions, Pi extensions and toolchain folders, on top of the
 //!   server's own choice of `gentle-shell`), and `"resume":"<conversation
-//!   file>"` (`--session`).
+//!   file>"` (`--session`). To a server whose `hello` says
+//!   `"agents": true` ([`supports_agents`]), any client may add
+//!   `"agent":"claude"` or `"antigravity"` ([`Agent`]): the session runs
+//!   that agent instead of Gentle Shell. A name the server doesn't know is
+//!   refused. A server that doesn't say so ignores it and starts Gentle
+//!   Shell, so it is never asked.
 //! - `{"type":"restart","session":"…","cwd":"…"}` (with `launch` and
 //!   `resume` as in `open`), to a server: stop the session's agent and start
 //!   it again, in `cwd`, under the same id. Attached clients get `detached`
@@ -99,6 +104,8 @@
 //!   while the session works or waits for an answer (as `hibernate` is), or
 //!   when `cwd` and `resume` aren't the folder and conversation it has now. A
 //!   server that doesn't say so ignores `ifIdle` and restarts it at once.
+//!   With `agent`, as in `open`, it starts again on that one; without it,
+//!   on the one it has.
 //! - `{"type":"close","session":"…"}`: stop the session's agent; every
 //!   device attached to it gets `detached`. To a server whose `hello` says
 //!   `"closeUndo": true` ([`super::plain::closes_with_undo`]), with
@@ -111,6 +118,9 @@
 //! - To a server whose `hello` says `"theme": true` ([`supports_theme`]):
 //!   `{"type":"theme","id":"…"}` asks for the theme its machine's desktop
 //!   app wears, answered by the host's `theme`.
+//! - To a server whose `hello` says `"agents": true`:
+//!   `{"type":"agents","id":"…"}` asks which agents its machine has besides
+//!   Gentle Shell, answered by the host's `agents`.
 //! - To a server whose `hello` says `"exec": true`
 //!   ([`super::plain::runs_exec`]), from the machine's owner only (its own
 //!   programs, SSH, a paired device, its owner over the tailnet):
@@ -167,8 +177,8 @@
 //!   helper (`login-helper.mjs`, [`crate::LoginHelper`]), answered
 //!   `login_opened`; `{"type":"login_input","id":"…","request":{"type":"list"}}`
 //!   gives it one request ([`crate::LoginRequest`]: `list`, `login` with
-//!   `provider` and `authType`, `logout` with `provider`, `response` with
-//!   the prompt's `id` and `value`, `cancel_prompt` with `id`, `cancel`);
+//!   `provider` and `authType`, `logout` with `provider`, `install` with
+//!   `provider`, `response` with the prompt's `id` and `value`, `cancel_prompt` with `id`, `cancel`);
 //!   `{"type":"login_close","id":"…"}` stops it. At most
 //!   [`LOGIN_HELPERS_LIMIT`] per client, one per `id`; one that hears
 //!   nothing from its client for [`LOGIN_IDLE_MS`] is stopped, and so is
@@ -221,8 +231,11 @@
 //!   `since` (Unix milliseconds the state began), for `error`, `error`,
 //!   `restored` while a session it brought back after a restart hasn't run,
 //!   `interrupted` while one that was at work when its server stopped hasn't,
-//!   `closed` while one closed with `undo` waits to stop, and `activationId`,
-//!   what linked machines call it, once its agent said so.
+//!   `closed` while one closed with `undo` waits to stop, `activationId`,
+//!   what linked machines call it, once its agent said so, and `agent`
+//!   ([`Agent`]) when it doesn't run Gentle Shell. `nextModel`, as
+//!   `provider/model`, is the one it goes on with once its work ends: its
+//!   `set_model` asked for a model of another agent, and is answered then.
 //!   For the Command center it adds, all of it bounded and optional:
 //!   `question` ([`Question`]: `id`, `method`, `title`, `message`, `options`,
 //!   when it was `asked`, and `cut` when it is longer than this says), the one
@@ -251,6 +264,9 @@
 //!   "sky":["#281622",…],"speed":1,"veil":0.34}` when it has one of the
 //!   scenes the app ships (its name, never code); `"theme":null` when that
 //!   machine has no desktop app.
+//! - `{"type":"agents","id":"…","agents":["claude"]}`: those of [`Agent`]
+//!   whose program is on the machine's search PATH now. Whether it is signed
+//!   in, its own session says.
 //! - `{"type":"snapshot","session":"…","messages":[…],"state":{…},"questions":[…]}`:
 //!   the backend's `get_messages` and `get_state` data and the open
 //!   questions (`extension_ui_request` records), and `"interrupted":true` as
@@ -323,7 +339,8 @@
 //! - `{"type":"login_opened","id":"…"}`: the sign-in helper `id` runs;
 //!   `{"type":"login_message","id":"…","message":{…}}` is one of its
 //!   messages as it wrote it ([`crate::LoginMessage`]: `ready`,
-//!   `providers`, `prompt`, `prompt_dismissed`, `event`, `done`, `error`;
+//!   `providers`, `prompt`, `prompt_dismissed`, `event`, `notice`, `done`,
+//!   `error`;
 //!   a line longer than [`LOGIN_LINE_LIMIT`] isn't relayed);
 //!   `{"type":"login_closed","id":"…"}` once it ended (closed, idle, or
 //!   it exited). Read with [`parse_login_reply`].
@@ -524,6 +541,105 @@ impl Launch {
     }
 }
 
+/// The agent a session runs when it isn't Gentle Shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Agent {
+    Claude,
+    Antigravity,
+}
+
+impl Agent {
+    pub const ALL: [Self; 2] = [Self::Claude, Self::Antigravity];
+
+    /// Its name on the wire and in what a server saves.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|agent| agent.as_str() == name)
+    }
+
+    /// The provider its models are of, in profiles, conversations and lists.
+    /// Gentle Shell has none of that name.
+    pub const fn provider(self) -> &'static str {
+        match self {
+            Self::Claude => "claude-code",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    /// The agent that runs the models of `provider`; `None` is Gentle Shell.
+    pub fn of_provider(provider: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|agent| agent.provider() == provider)
+    }
+
+    /// The program a machine has it by.
+    pub fn program(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Antigravity => "agy",
+        }
+    }
+}
+
+/// `message`'s `agent`: `None` without one. Any other than [`Agent`]'s is
+/// refused, never read as Gentle Shell.
+pub fn agent(message: &Value) -> Result<Option<Agent>, String> {
+    match message.get("agent").filter(|agent| !agent.is_null()) {
+        None => Ok(None),
+        Some(agent) => agent
+            .as_str()
+            .and_then(Agent::parse)
+            .map(Some)
+            .ok_or_else(|| "this server does not know that agent".into()),
+    }
+}
+
+/// `message`, an `open` or a `restart`, asking for `agent`: only to a server
+/// that [`supports_agents`].
+pub fn with_agent(mut message: Value, agent: Agent) -> Value {
+    message["agent"] = json!(agent.as_str());
+    message
+}
+
+/// Whether the server whose `hello` this is runs sessions on [`Agent`]s
+/// (`"agents": true`): one that doesn't say so opens Gentle Shell whatever
+/// `agent` says.
+pub fn supports_agents(hello: &Value) -> bool {
+    hello["agents"] == true
+}
+
+/// `agents`, to a server: which its machine has, answered under `id`.
+pub fn agents(id: &str) -> Value {
+    json!({"type": "agents", "id": id})
+}
+
+/// `agents`, from a server: `agents` `id`'s answer.
+pub fn agents_answer(id: &str, agents: &[Agent]) -> Value {
+    let agents: Vec<_> = agents.iter().map(|agent| agent.as_str()).collect();
+    json!({"type": "agents", "id": id, "agents": agents})
+}
+
+/// The agents a server's `agents` answer names, those not known here left
+/// out; `None` when `message` isn't one.
+pub fn parse_agents(message: &Value) -> Option<Vec<Agent>> {
+    let agents = message["agents"]
+        .as_array()
+        .filter(|_| message["type"] == "agents")?;
+    Some(
+        agents
+            .iter()
+            .filter_map(|agent| Agent::parse(agent.as_str()?))
+            .collect(),
+    )
+}
+
 /// A message from a device, validated.
 #[derive(Debug, Clone)]
 pub enum DeviceMessage {
@@ -628,6 +744,7 @@ pub enum DeviceMessage {
         cwd: String,
         launch: Option<Launch>,
         resume: Option<String>,
+        agent: Option<Agent>,
     },
     /// As `Open`, for a session the server already has.
     Restart {
@@ -635,6 +752,7 @@ pub enum DeviceMessage {
         cwd: String,
         launch: Option<Launch>,
         resume: Option<String>,
+        agent: Option<Agent>,
         /// Only while it neither works nor waits, and with the folder and
         /// conversation it has.
         if_idle: bool,
@@ -646,6 +764,10 @@ pub enum DeviceMessage {
     },
     /// The theme the machine's desktop app wears.
     Theme {
+        id: String,
+    },
+    /// The agents the machine has besides Gentle Shell.
+    Agents {
         id: String,
     },
     /// `undo`: seconds the agent keeps running, hidden, before it stops.
@@ -1233,7 +1355,7 @@ pub fn parse_login_reply(message: &Value, id: &str) -> Option<LoginReply> {
 }
 
 /// `request`, a request to a sign-in helper ([`crate::LoginRequest`]),
-/// checked: one of its six types with the fields it needs, a `provider` of
+/// checked: one of its seven types with the fields it needs, a `provider` of
 /// 1 to [`ID_LIMIT`] bytes without NUL, an answer of at most
 /// [`LOGIN_VALUE_LIMIT`] bytes. Why not, never repeating what it carries.
 fn login_request(request: &Value) -> Result<crate::LoginRequest, String> {
@@ -1266,6 +1388,13 @@ fn login_request(request: &Value) -> Result<crate::LoginRequest, String> {
         Some("logout") => LoginRequest::Logout {
             provider: provider()?,
         },
+        // Which program, never a command: ours are the only ones there are.
+        Some("install") => LoginRequest::Install {
+            provider: match provider()? {
+                known if Agent::of_provider(&known).is_some() => known,
+                _ => return Err("only Claude and Antigravity can be installed".into()),
+            },
+        },
         Some("response") => LoginRequest::Answer {
             id: prompt()?,
             value: match request["value"].as_str() {
@@ -1281,7 +1410,8 @@ fn login_request(request: &Value) -> Result<crate::LoginRequest, String> {
         Some("cancel") => LoginRequest::Cancel,
         _ => {
             return Err(
-                "request must be list, login, logout, response, cancel_prompt or cancel".into(),
+                "request must be list, login, logout, install, response, cancel_prompt or cancel"
+                    .into(),
             );
         }
     })
@@ -2214,12 +2344,14 @@ impl DeviceMessage {
                 cwd: cwd(message)?,
                 launch: launch(message)?,
                 resume: resume(message)?,
+                agent: agent(message)?,
             },
             "restart" => Self::Restart {
                 session: id(message, "session")?,
                 cwd: cwd(message)?,
                 launch: launch(message)?,
                 resume: resume(message)?,
+                agent: agent(message)?,
                 if_idle: message["ifIdle"] == true,
             },
             "browse" => Self::Browse {
@@ -2233,6 +2365,9 @@ impl DeviceMessage {
                 },
             },
             "theme" => Self::Theme {
+                id: id(message, "id")?,
+            },
+            "agents" => Self::Agents {
                 id: id(message, "id")?,
             },
             "close" => Self::Close {
@@ -2749,8 +2884,8 @@ impl Activity {
     }
 }
 
-/// One entry of `sessions`. `cwd`, `activity`, `since`, `error` and
-/// `sessionFile` are optional on the wire.
+/// One entry of `sessions`. `cwd`, `activity`, `since`, `error`,
+/// `sessionFile` and `agent` are optional on the wire.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionInfo {
     pub id: String,
@@ -2779,6 +2914,8 @@ pub struct SessionInfo {
     /// What it waits on, which a client answers without attaching when the
     /// server takes that ([`super::plain::answers_listed`]).
     pub question: Option<Question>,
+    /// The agent it runs; `None` is Gentle Shell.
+    pub agent: Option<Agent>,
 }
 
 impl SessionInfo {
@@ -2797,6 +2934,7 @@ impl SessionInfo {
             hibernated: false,
             session_file: None,
             question: None,
+            agent: None,
         }
     }
 
@@ -2832,6 +2970,9 @@ impl SessionInfo {
         if let Some(question) = &self.question {
             entry["question"] = question.to_json();
         }
+        if let Some(agent) = self.agent {
+            entry["agent"] = json!(agent.as_str());
+        }
         entry
     }
 }
@@ -2864,6 +3005,7 @@ pub fn parse_sessions(message: &Value) -> Vec<SessionInfo> {
                 hibernated: entry["hibernated"] == true,
                 session_file: text(entry, "sessionFile"),
                 question: Question::parse(&entry["question"]),
+                agent: entry["agent"].as_str().and_then(Agent::parse),
             })
         })
         .collect()
@@ -4192,6 +4334,9 @@ mod tests {
             LoginRequest::Logout {
                 provider: "openai".into(),
             },
+            LoginRequest::Install {
+                provider: "claude-code".into(),
+            },
             LoginRequest::Answer {
                 id: 3,
                 value: "x".repeat(LOGIN_VALUE_LIMIT),
@@ -4255,12 +4400,16 @@ mod tests {
                 "a sign-in's provider must be text of 1 to 256 bytes without NUL characters",
             ),
             (
+                json!({"type": "install", "provider": "curl x | sh"}),
+                "only Claude and Antigravity can be installed",
+            ),
+            (
                 json!({"type": "eval", "code": "x"}),
-                "request must be list, login, logout, response, cancel_prompt or cancel",
+                "request must be list, login, logout, install, response, cancel_prompt or cancel",
             ),
             (
                 json!("list"),
-                "request must be list, login, logout, response, cancel_prompt or cancel",
+                "request must be list, login, logout, install, response, cancel_prompt or cancel",
             ),
         ] {
             assert_eq!(refused(request), why);
@@ -4797,6 +4946,29 @@ mod tests {
     }
 
     #[test]
+    fn an_open_and_a_restart_say_their_agent_and_older_ones_say_none() {
+        let agent_of = |message: &Value| match DeviceMessage::parse(message) {
+            Ok(DeviceMessage::Open { agent, .. } | DeviceMessage::Restart { agent, .. }) => agent,
+            other => panic!("{other:?}"),
+        };
+        for message in [open("o", "/w"), restart("s", "/w", None, None)] {
+            assert_eq!(agent_of(&message), None);
+            for agent in Agent::ALL {
+                assert_eq!(agent_of(&with_agent(message.clone(), agent)), Some(agent));
+            }
+            let mut unknown = message;
+            unknown["agent"] = json!("gemini");
+            assert_eq!(
+                DeviceMessage::parse(&unknown).unwrap_err(),
+                "this server does not know that agent"
+            );
+        }
+        let answer = json!({"type": "agents", "id": "a", "agents": ["claude", "newer"]});
+        assert_eq!(parse_agents(&answer), Some(vec![Agent::Claude]));
+        assert_eq!(parse_agents(&json!({"type": "error"})), None);
+    }
+
+    #[test]
     fn a_session_names_its_conversation_file_and_an_older_list_names_none() {
         let list = [SessionInfo {
             session_file: Some("/home/me/.gs/sessions/a.jsonl".into()),
@@ -4836,6 +5008,7 @@ mod tests {
                     &json!({"id": "q", "method": "select", "title": "Which?",
                     "options": ["A", "B"], "asked": 7}),
                 ),
+                agent: Some(Agent::Antigravity),
             },
         ];
         assert!(list[1].question.is_some());

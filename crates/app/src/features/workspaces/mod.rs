@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
+use pi_rpc::remote::relay::Agent;
 use serde::{Deserialize, Serialize};
 
 use crate::shared::language;
@@ -44,6 +45,30 @@ pub struct SavedPane {
     /// pane follows it again when it still runs there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served: Option<String>,
+    /// The agent the pane ran, by its name on the wire; absent is Gentle
+    /// Shell. A pane with one this app doesn't know doesn't read, rather than
+    /// come back as Gentle Shell on another agent's conversation.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "write_agent",
+        deserialize_with = "read_agent"
+    )]
+    pub agent: Option<Agent>,
+}
+
+fn write_agent<S: serde::Serializer>(agent: &Option<Agent>, to: S) -> Result<S::Ok, S::Error> {
+    agent.map(Agent::as_str).serialize(to)
+}
+
+fn read_agent<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Agent>, D::Error> {
+    let Some(name) = Option::<String>::deserialize(from)? else {
+        return Ok(None);
+    };
+    let agent = Agent::parse(&name);
+    agent
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom(format!("unknown agent {name}")))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
