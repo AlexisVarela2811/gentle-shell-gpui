@@ -1012,7 +1012,8 @@ impl Workspace {
 
     /// A workspace dropped on a group's header joins it as its last member,
     /// so the header stays where it was. A member dropped on its own header
-    /// moves to the end of the group; the member already last stays put.
+    /// moves to the end of the group; the member already last stays put. A
+    /// group emptied during the drag is gone, and the drop changes nothing.
     pub(super) fn drop_workspace_on_group(
         &mut self,
         from: usize,
@@ -1023,6 +1024,9 @@ impl Workspace {
         let Some(space) = self.spaces.get(from) else {
             return;
         };
+        if !self.project_group_exists(name) {
+            return;
+        }
         let already_member = space.project_group.as_deref() == Some(name);
         let drawn = self.workspace_sidebar_order();
         let last = drawn
@@ -1484,6 +1488,34 @@ mod tests {
                     entry("w4", None)
                 ]
             );
+        });
+    }
+
+    /// Issue #1235: a group whose only member was removed (`gsd workspace
+    /// remove`) while a workspace was dragged is not made again by the drop.
+    #[::gpui::test]
+    fn dropping_on_a_group_just_emptied_does_not_make_it_again(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                grouped_four(ws);
+                ws.spaces[3].project_group = Some("Q".into());
+                ws.delete_workspace(3, window, cx);
+                ws.drop_workspace_on_group(1, "Q", window, cx);
+                let groups: Vec<_> = ws
+                    .spaces
+                    .iter()
+                    .map(|s| (s.name.clone(), s.project_group.clone()))
+                    .collect();
+                assert_eq!(
+                    groups,
+                    [
+                        entry("w1", Some("P")),
+                        entry("w2", None),
+                        entry("w3", Some("P"))
+                    ]
+                );
+            })
         });
     }
 
