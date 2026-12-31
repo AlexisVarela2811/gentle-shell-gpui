@@ -25,7 +25,7 @@ const TAG: u64 = 3;
 pub(super) const MACHINE: &str = "studio";
 
 /// A tab following session "7" of [`MACHINE`].
-fn remote_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
+pub(super) fn remote_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         cx.set_reduce_motion(true);
