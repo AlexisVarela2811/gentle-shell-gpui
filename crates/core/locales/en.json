@@ -1518,6 +1518,7 @@
   "session.agents.column.turns": "Turns",
   "session.agents.column.tools": "Tools",
   "session.agents.detail.model": "Model",
+  "session.agents.detail.model_unreported": "not reported by the agent",
   "session.agents.detail.cost": "Cost",
   "session.agents.detail.usage": "Usage",
   "session.agents.detail.thinking": "Thinking",

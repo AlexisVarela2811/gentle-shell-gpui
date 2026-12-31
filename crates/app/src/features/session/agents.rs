@@ -204,6 +204,15 @@ impl<'a> Helper<'a> {
         self.live()?.summary.label.as_deref()
     }
 
+    /// What to call it: its label, with its kind of agent apart, or that one.
+    fn name(&self) -> (String, Option<String>) {
+        let agent = self.agent().to_string();
+        match self.label() {
+            Some(label) if !label.is_empty() => (label.to_string(), Some(agent)),
+            _ => (agent, None),
+        }
+    }
+
     /// What it spent, where the structured channel carries it and the
     /// figure is known ([`known_cost`]).
     pub(super) fn cost(&self) -> Option<f64> {
@@ -1709,12 +1718,7 @@ impl SessionView {
             let id = helper.id().to_string();
             let is_selected = selected == Some(helper.id());
             let color = status_color(helper.status());
-            let (name, kind) = match helper.label() {
-                Some(label) if !label.is_empty() => {
-                    (label.to_string(), Some(helper.agent().to_string()))
-                }
-                _ => (helper.agent().to_string(), None),
-            };
+            let (name, kind) = helper.name();
             let running = helper.status() == "running";
             let row = h_flex()
                 .id(SharedString::from(format!("agent-row-{}", helper.id())))
@@ -1903,33 +1907,47 @@ impl SessionView {
         match helper {
             Helper::Structured(agent, _) => {
                 let color = status_color(&agent.status);
+                let (name, kind) = helper.name();
+                let selector = format!("agent-detail-name-{name}");
                 v_flex()
                     .debug_selector(|| "agent-detail-card".into())
                     .w_full()
                     .gap_4()
                     .child(
-                        v_flex().gap_1().child(
-                            h_flex()
-                                .gap_2()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_lg()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(ui::fg())
-                                        .child(agent.agent.clone()),
-                                )
-                                .child(ui::chip(agent.status.clone(), color).flex_shrink_0()),
-                        ),
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .debug_selector(move || selector)
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_lg()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ui::fg())
+                                            .child(name),
+                                    )
+                                    .child(ui::chip(agent.status.clone(), color).flex_shrink_0()),
+                            )
+                            .children(kind.map(|kind| {
+                                let selector = format!("agent-detail-kind-{kind}");
+                                div()
+                                    .debug_selector(move || selector)
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(ui::muted())
+                                    .child(kind)
+                            })),
                     )
                     .child(model_line(
                         language::text(cx, "session.agents.detail.model"),
-                        agent
-                            .model
-                            .clone()
-                            .unwrap_or_else(|| language::text(cx, "session.agents.unavailable")),
+                        agent.model.clone().unwrap_or_else(|| {
+                            language::text(cx, "session.agents.detail.model_unreported")
+                        }),
                     ))
                     .child(stats().child(stat(
                         language::text(cx, "session.agents.detail.cost"),
