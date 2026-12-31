@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
+use pi_rpc::extensions::RUN_AGENTS_WIDGET;
 use pi_rpc::remote::relay::{self as wire, Activity, Agent, SessionInfo};
 use pi_rpc::remote::{Connection, plain};
 use serde_json::{Value, json};
@@ -1400,6 +1401,18 @@ fn without_stop_stderr(mut message: Value) -> Value {
     message
 }
 
+/// `message` without what the page doesn't read and is too much for a phone:
+/// each step of an agent of `run_agent` comes with all that every one did, and
+/// the page takes only their list, the second line.
+fn for_the_page(mut message: Value) -> Value {
+    if message["record"]["widgetKey"] == RUN_AGENTS_WIDGET
+        && let Some(did) = message.pointer_mut("/record/widgetLines/0")
+    {
+        *did = json!("{}");
+    }
+    message
+}
+
 fn busy() -> Failure {
     Failure::Refused(
         "that session is working or waiting for an answer; try again once it finishes".into(),
@@ -1633,7 +1646,7 @@ fn dispatch(
         if ours
             && record
             && let Some(sink) = &records
-            && let Err(error) = sink.try_send(without_stop_stderr(message))
+            && let Err(error) = sink.try_send(for_the_page(without_stop_stderr(message)))
         {
             if matches!(error, mpsc::TrySendError::Full(_)) {
                 behind.store(true, Ordering::SeqCst);
@@ -1888,6 +1901,24 @@ mod tests {
         };
         assert_eq!(forward(VIEW_BACKLOG), (VIEW_BACKLOG, false));
         assert_eq!(forward(VIEW_BACKLOG + 50), (VIEW_BACKLOG, true));
+    }
+
+    #[test]
+    fn a_phone_gets_the_agents_of_run_agent_without_all_they_did() {
+        let widget = |did: &str| {
+            json!({"type": "event", "session": "s", "record": {
+                "type": "extension_ui_request", "method": "setWidget",
+                "widgetKey": "gentle-run-agents", "widgetLines": [did, "the list"]}})
+        };
+        let did = "x".repeat(600_000);
+        assert_eq!(dispatched_records(vec![widget(&did)]), [widget("{}")]);
+        // Cleared, it has no lines.
+        let mut none = widget("");
+        none["record"]
+            .as_object_mut()
+            .unwrap()
+            .remove("widgetLines");
+        assert_eq!(dispatched_records(vec![none.clone()]), [none]);
     }
 
     fn dispatched_records(messages: Vec<Value>) -> Vec<Value> {
