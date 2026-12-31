@@ -4142,7 +4142,7 @@
   "providers.agent.code": "Inicia sesión en la página que se abrió. Si te da un código, pégalo aquí.",
   "providers.agent.code_again": "Ese código no se aceptó. Pega el código otra vez.",
   "providers.agent.other_page": "El programa dio una página que no es de su fabricante, así que no se abrió.",
-  "providers.agent.installing": "Instalando…",
+  "providers.agent.installing": "Instalando… Puede tardar unos minutos.",
   "providers.agent.installed": "Instalado. Ahora inicia sesión. Uso y privacidad: Configuración → Acerca de.",
   "providers.agent.installed_signed_in": "Instalado. Ya tienes la sesión iniciada.",
   "providers.agent.signed_in": "Sesión iniciada. Sus modelos ya están en la lista.",

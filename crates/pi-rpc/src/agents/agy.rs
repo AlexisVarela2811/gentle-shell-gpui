@@ -956,8 +956,14 @@ impl Agent for Agy {
             Some("Antigravity can't compact this conversation")
         } else if !pi.log.resumes {
             // Nothing in its own conversation: it would be an ordinary message
-            // for the model.
-            Some("There is nothing to compact yet")
+            // for the model. What was said with another agent, it reads with
+            // the next one.
+            let said = pi.log.messages().is_ok_and(|said| !said.is_empty());
+            Some(if said {
+                "Antigravity hasn't read this conversation yet: send a message, then compact"
+            } else {
+                "There is nothing to compact yet"
+            })
         } else if !instructions.trim().is_empty() {
             Some("Antigravity takes no instructions to compact")
         } else {

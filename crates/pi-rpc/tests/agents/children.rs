@@ -276,6 +276,40 @@ fn it_can_be_cancelled() {
     assert!(child.agent_ends(1));
 }
 
+/// Nobody says how the tool it was at ended.
+#[test]
+fn one_stopped_has_no_tool_under_way() {
+    use gentle_core::activity::ThreadItem;
+    let child = Folder::of("claude");
+    let mut steps = vec![want_user("p"), claude::replay("p")];
+    let find = claude::tool("t1", "Glob", json!({"pattern": "*.rs"}));
+    steps.extend(claude::message("m", &[find]));
+    steps.push(json!({"file": "go"}));
+    child.script(0, &steps);
+    let folder = session("claude", &[&child]);
+    let mut pi = folder.start_with(&["--wait-ms", NONE]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    let id = id_in(&mcp.run("run_agent", task("explorer", "Look")).0);
+    listed(&mut pi, |agents| agents[0]["activeTool"].is_string());
+    let under_way = |pi: &Translator| {
+        let mut drawn = pi.seen.iter().filter(|r| r["widgetKey"] == "gentle-agents");
+        let line = drawn.next_back().unwrap()["widgetLines"][0].to_owned();
+        let line = line.as_str().unwrap().to_string();
+        let activity = gentle_core::activity::parse(&[line]).unwrap();
+        let ThreadItem::Tool {
+            running, is_error, ..
+        } = activity.tasks[0].thread.items[0]
+        else {
+            panic!("{activity:?}");
+        };
+        (running, is_error)
+    };
+    assert_eq!(under_way(&pi), (true, false));
+    pi.desktop("cancel_subagent", json!({"id": id}));
+    listed(&mut pi, |agents| are(agents, &["cancelled"]));
+    assert_eq!(under_way(&pi), (false, true), "it never finished");
+}
+
 #[test]
 fn a_call_the_client_gives_up_on_does_not_stop_the_agent() {
     let child = Folder::of("claude");

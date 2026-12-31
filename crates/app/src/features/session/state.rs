@@ -4560,7 +4560,18 @@ pub(in crate::features::session) mod desktop {
                 if generation != self.generation || !owns_pending(session) {
                     return Applied::default();
                 }
+                let read = matches!(
+                    session.pending(),
+                    Some((
+                        _,
+                        DesktopMethod::GetConfig | DesktopMethod::GetProfileBinding
+                    ))
+                );
                 self.rollback(session, ConfigOutcome::Failed(ConfigFailure::Timeout));
+                if read {
+                    // The screen that asked says it, and offers to try again.
+                    return Applied::default();
+                }
                 report(Report::Timeout)
             }
 
@@ -8324,7 +8335,7 @@ mod tests {
         );
         assert!(desktop.take_config_outcomes().is_empty());
         let expired = desktop.config_expire(generation);
-        assert_eq!(expired.report, Some(ConfigReport::Timeout));
+        assert_eq!(expired.report, None, "the screen that asked says it");
         assert_eq!(
             desktop.take_config_outcomes(),
             vec![(ticket, ConfigOutcome::Failed(ConfigFailure::Timeout))]

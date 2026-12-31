@@ -47,8 +47,9 @@ const DESKTOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The reads that may legitimately take longer: a listing or stats scan
 /// reads every session file in scope, a switch replaces the session, an
-/// update refresh is bounded by the server's own 15-second deadline, and a
-/// status read audits every managed asset file.
+/// update refresh is bounded by the server's own 15-second deadline, a
+/// status read audits every managed asset file, and Profiles can ask for its
+/// config while Gentle Shell still starts the user's MCP servers.
 const DESKTOP_SLOW_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn desktop_timeout(method: DesktopMethod) -> Duration {
@@ -57,7 +58,9 @@ fn desktop_timeout(method: DesktopMethod) -> Duration {
         | DesktopMethod::SwitchSession
         | DesktopMethod::GetUsageStats
         | DesktopMethod::GetUpdateStatus
-        | DesktopMethod::GetStatus => DESKTOP_SLOW_TIMEOUT,
+        | DesktopMethod::GetStatus
+        | DesktopMethod::GetConfig
+        | DesktopMethod::GetProfileBinding => DESKTOP_SLOW_TIMEOUT,
         _ => DESKTOP_TIMEOUT,
     }
 }

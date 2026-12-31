@@ -23,6 +23,7 @@ use pi_rpc::desktop_rpc::{
     DesktopMethod, ProviderUsage as RpcProviderUsage, StatsScope, UsageLimit as RpcUsageLimit,
     UsageResetAt, UsageStats, UsageStatus, UsageWindow as RpcUsageWindow,
 };
+use pi_rpc::remote::relay::Agent;
 
 use crate::features::session::{
     READ_DECIDE_WAIT, ReadOutcome, ReadRequest, ReadSupport, ReadTicket, SessionView,
@@ -249,6 +250,22 @@ fn with_told(mut told: Vec<ProviderCard>, mut cards: Vec<ProviderCard>) -> Vec<P
     told
 }
 
+/// The agents somebody is `signed_in` to that have no card among `cards`: each
+/// tells its plan only to its own tabs. Claude's can be the one of Gentle
+/// Shell's sign-in.
+fn untold(cards: &[ProviderCard], signed_in: impl Fn(Agent) -> bool) -> Vec<Agent> {
+    let has_card = |agent: Agent| {
+        cards.iter().any(|card| {
+            card.id == agent.provider()
+                || agent == Agent::Claude && same_subscription(&card.id, ANTHROPIC_PROVIDER)
+        })
+    };
+    let agents = Agent::ALL.into_iter();
+    agents
+        .filter(|agent| !has_card(*agent) && signed_in(*agent))
+        .collect()
+}
+
 /// What the Subscription tab should do when the owning session changes, given
 /// its current mode and whether the snapshot says the legacy path is due.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -472,6 +489,15 @@ impl UsageView {
             card.title = language::provider_name(cx, &card.id).into();
         }
         cards
+    }
+
+    /// The names of the ones with no usage here: `others`, and [`untold`].
+    fn without_usage(&self, cards: &[ProviderCard], others: &[String], cx: &App) -> Vec<String> {
+        let session = self.session.as_ref().map(|session| session.read(cx));
+        let signed_in = |agent| session.and_then(|it| it.signed_in_here(agent)) == Some(true);
+        let untold = untold(cards, signed_in).into_iter();
+        let untold = untold.map(|agent| language::provider_name(cx, agent.provider()));
+        others.iter().cloned().chain(untold).collect()
     }
 
     /// The legacy `auth.json` + provider API path, unchanged from before. It
@@ -782,8 +808,8 @@ mod tests {
     use pi_rpc::desktop_rpc::{UsageRefresh, UsageStatus};
 
     use super::{
-        ProviderCard, UsageAction, UsageEmpty, UsageMode, UsageState, discover, rpc_cards,
-        rpc_provider_card, rpc_provider_title, rpc_usage_state, usage_action, with_told,
+        Agent, ProviderCard, UsageAction, UsageEmpty, UsageMode, UsageState, discover, rpc_cards,
+        rpc_provider_card, rpc_provider_title, rpc_usage_state, untold, usage_action, with_told,
     };
     use crate::features::usage::credentials::CardState;
 
@@ -902,6 +928,19 @@ mod tests {
             ]}],
         }));
         let told = rpc_cards(&usage.providers, &["claude-code".into()], NOW);
+        // Antigravity tells its own only to its tabs: it is named, once known.
+        let both = |_: Agent| true;
+        assert_eq!(untold(&told, both), [Agent::Antigravity]);
+        assert!(untold(&told, |_| false).is_empty());
+        assert_eq!(untold(&known(), both), [Agent::Antigravity]);
+        assert_eq!(untold(&[], both), Agent::ALL);
+        // Gentle Shell can file Claude's plan under its bridge.
+        let bridge = usage_with(
+            serde_json::json!({"provider": "claude-bridge", "status": "ok",
+            "fetchedAt": NOW, "limits": []}),
+        );
+        let bridge = rpc_cards(&bridge.providers, &[], NOW);
+        assert_eq!(untold(&bridge, both), [Agent::Antigravity]);
         let cards = with_told(told, known());
         assert_eq!(ids(&cards), ["claude-code", "nan"]);
         let CardState::Ready(usage) = &cards[0].state else {

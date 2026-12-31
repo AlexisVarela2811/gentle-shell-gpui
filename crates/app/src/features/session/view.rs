@@ -2793,7 +2793,8 @@ impl SessionView {
                 // hidden) renders no row at all: no padding, no gap, and a
                 // run of steps flows across it. One that starts a run still
                 // holds the run's line.
-                let visible = assistant_visible(item, self.list.thinking());
+                let visible =
+                    assistant_visible(item, self.list.thinking()) && !self.genui.hides(i, item);
                 if !visible && group.is_none() {
                     return div().into_any_element();
                 }

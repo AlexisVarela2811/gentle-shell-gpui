@@ -687,6 +687,16 @@ fn its_steps_are_pis_todo() {
             ("Three", "pending")
         ]
     );
+    // Gentle Shell reads this list when it goes on with the conversation.
+    let kept = &end["result"]["details"]["gentleTodo"];
+    let ids: Vec<_> = kept["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| &t["id"])
+        .collect();
+    assert_eq!(ids, [1, 2, 3]);
+    assert_eq!(kept["nextId"], 4);
 }
 
 #[test]

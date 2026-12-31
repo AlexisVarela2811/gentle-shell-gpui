@@ -1215,7 +1215,10 @@ fn gentle_design_can_be_the_first_message() {
         let mut pi = folder.start();
         let taken = pi.prompt("/gentle:design A login");
         assert_eq!(taken, json!({"disposition": "handled"}), "{kind}");
-        pi.settled();
+        // Its turn may end before the command does.
+        if pi.all("agent_settled").is_empty() {
+            pi.settled();
+        }
         let said = pi.messages("user");
         let said: Vec<_> = said.iter().map(|message| &message["content"]).collect();
         assert_eq!(said, ["Follow the skill"], "{kind}");

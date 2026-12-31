@@ -842,6 +842,13 @@ fn a_todo_list_is_pis_todo() {
     let tasks = gentle_core::tools::todo_tasks(&end["result"]["details"]).unwrap();
     let tasks: Vec<_> = tasks.iter().map(|t| (&*t.title, &*t.status)).collect();
     assert_eq!(tasks, [("One", "done"), ("Two", "in_progress")]);
+    // Gentle Shell reads this list when it goes on with the conversation.
+    let kept = &end["result"]["details"]["gentleTodo"];
+    assert_eq!(
+        (&kept["tasks"][0]["id"], &kept["tasks"][1]["id"]),
+        (&json!(1), &json!(2))
+    );
+    assert_eq!(kept["nextId"], 3);
 }
 
 /// A turn whose tool `t1` asks for permission as `r1`, before the message

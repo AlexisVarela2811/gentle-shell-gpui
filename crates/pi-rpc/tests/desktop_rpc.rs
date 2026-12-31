@@ -6400,6 +6400,18 @@ fn snapshot_decodes_the_spec_session_sections() {
     assert_eq!(unbound.session, None);
 }
 
+/// The lists Claude and Antigravity left before 0.2.1 have no ids: Gentle Shell
+/// says them so when it goes on with the conversation.
+#[test]
+fn a_task_without_an_id_leaves_the_snapshot_readable() {
+    let mut sections = live_session_sections();
+    sections["todo"]["items"] = json!([{ "title": "Ship it", "state": "pending", "note": null }]);
+    let data = json!({ "schema": SCHEMA, "sequence": 4, "state": { "session": sections } });
+    let snapshot = ok_response(data).snapshot().unwrap();
+    let items = snapshot.session.unwrap().todo.unwrap().items;
+    assert_eq!(items[0].title, "Ship it");
+}
+
 #[test]
 fn snapshot_decodes_all_sixteen_sections_of_a_live_answer() {
     let response = ok_response(json!({

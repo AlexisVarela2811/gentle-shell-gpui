@@ -4142,7 +4142,7 @@
   "providers.agent.code": "Sign in on the page that opened. If it gives you a code, paste it here.",
   "providers.agent.code_again": "That code was not accepted. Paste the code again.",
   "providers.agent.other_page": "The program gave a page that isn't its maker's, so it was not opened.",
-  "providers.agent.installing": "Installing…",
+  "providers.agent.installing": "Installing… It can take a few minutes.",
   "providers.agent.installed": "Installed. Now sign in. Use and privacy: Configuration → About.",
   "providers.agent.installed_signed_in": "Installed. You're already signed in.",
   "providers.agent.signed_in": "Signed in. Its models are in the list now.",

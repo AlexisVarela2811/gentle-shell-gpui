@@ -27,6 +27,15 @@ const GENTLE: [(&str, &str); 8] = [
     ("ask_user_question", "ask_user_question"),
 ];
 
+/// The details of a `todo` result: `tasks`, each with the id that Gentle Shell
+/// needs to go on with the list.
+pub(super) fn todo_details(mut tasks: Vec<Value>) -> Value {
+    for (at, task) in tasks.iter_mut().enumerate() {
+        task["id"] = json!(at + 1);
+    }
+    json!({"gentleTodo": {"nextId": tasks.len() + 1, "tasks": tasks}})
+}
+
 /// What the card of a call says when the user stopped the turn.
 pub(super) const STOPPED: &str = "The user stopped the turn.";
 

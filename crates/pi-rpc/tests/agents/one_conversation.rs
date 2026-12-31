@@ -332,7 +332,8 @@ fn antigravity_is_never_freer_than_the_mode_claude_had() {
     assert_eq!(mode["data"]["mode"], "yolo");
     // It has read nothing: the command would be a message for its model.
     let error = pi.refused(json!({"type": "compact"}));
-    assert_eq!(error, "There is nothing to compact yet");
+    let why = "Antigravity hasn't read this conversation yet: send a message, then compact";
+    assert_eq!(error, why);
 }
 
 // ── The note ──────────────────────────────────────────────────────────────

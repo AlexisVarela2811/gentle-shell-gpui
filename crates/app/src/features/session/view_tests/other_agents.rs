@@ -13,6 +13,7 @@ use super::super::state::BackendStatus;
 use super::super::{SessionEvent, SessionView};
 use super::sleep::{KEY, Played, SESSION, listed, tab as remote_tab};
 use super::{click, composer_text, drawn, press_enter, tab, type_text};
+use crate::features::profiles::{ConfigFailure, ConfigOutcome};
 use crate::features::remote;
 
 /// A tab `agent` runs, none started.
@@ -267,8 +268,9 @@ fn the_model_says_whose_agent_runs_it(cx: &mut TestAppContext) {
 fn a_change_of_agent_is_no_time_out(cx: &mut TestAppContext) {
     let (view, mut played, cx) = on_opus(cx);
     let timed_out = |view: &Entity<SessionView>, cx: &mut VisualTestContext| {
-        let items = view.read_with(cx, |view, _| format!("{:?}", view.transcript.items));
-        items.contains("timed out")
+        let outcomes = view.update(cx, |view, _| view.take_config_outcomes());
+        let late = ConfigOutcome::Failed(ConfigFailure::Timeout);
+        outcomes.iter().any(|(_, outcome)| *outcome == late)
     };
     view.update(cx, |view, cx| {
         view.config_get(ConfigStore::Models, cx).unwrap();
@@ -282,7 +284,7 @@ fn a_change_of_agent_is_no_time_out(cx: &mut TestAppContext) {
     wait(&mut played, 60, cx);
     assert!(!timed_out(&view, cx), "it changes");
     list(Some(Agent::Claude), None, cx);
-    wait(&mut played, 8, cx);
+    wait(&mut played, 28, cx);
     assert!(!timed_out(&view, cx), "it has its time still");
     wait(&mut played, 4, cx);
     assert!(timed_out(&view, cx), "it is only slow");

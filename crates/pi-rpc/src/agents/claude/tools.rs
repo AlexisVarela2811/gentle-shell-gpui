@@ -3,7 +3,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::agents::mcp;
-use crate::agents::tools::{Hunk, diff, gentle, gentle_args, text};
+use crate::agents::tools::{Hunk, diff, gentle, gentle_args, text, todo_details};
 
 /// The name in Gentle's server of claude's tool `tool`, when it is there.
 fn of_gentle(tool: &str) -> Option<&str> {
@@ -122,7 +122,7 @@ pub(super) fn details(tool: &str, input: &Value, result: &Value) -> Value {
         }
         "TodoWrite" => {
             let todos = input["todos"].as_array().into_iter().flatten();
-            let tasks: Vec<_> = todos
+            let tasks = todos
                 .map(|todo| {
                     let status = match todo["status"].as_str() {
                         Some("completed") => "done",
@@ -132,7 +132,7 @@ pub(super) fn details(tool: &str, input: &Value, result: &Value) -> Value {
                     json!({"title": todo["content"], "status": status})
                 })
                 .collect();
-            json!({"gentleTodo": {"tasks": tasks}})
+            todo_details(tasks)
         }
         _ => json!({}),
     }

@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use crate::agents::tools::{self, ENGRAM, Hunk, diff, gentle, gentle_args, text};
+use crate::agents::tools::{self, ENGRAM, Hunk, diff, gentle, gentle_args, text, todo_details};
 
 /// The lines around a change that a diff shows, as Pi's does.
 const AROUND: usize = 4;
@@ -188,7 +188,7 @@ pub(super) fn details(name: &str, input: &Value, end: &Value) -> Value {
         "todo" => {
             let steps = input["steps"].as_array().into_iter().flatten();
             let steps = steps.map(|s| json!({"title": s["title"], "status": s["status"]}));
-            json!({"gentleTodo": {"tasks": steps.collect::<Vec<_>>()}})
+            todo_details(steps.collect())
         }
         _ => json!({}),
     }
