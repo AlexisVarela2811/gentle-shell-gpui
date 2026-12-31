@@ -79,6 +79,7 @@ impl ProvidersView {
                     .items_start()
                     .child(
                         notice(IconName::Info, ui::muted(), language::text(cx, key))
+                            .w_full()
                             .debug_selector(move || key.into()),
                     )
                     .child(crate::features::settings::privacy_link(

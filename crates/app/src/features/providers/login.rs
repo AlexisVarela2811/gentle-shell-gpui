@@ -522,7 +522,18 @@ mod tests {
             assert_eq!(shown.as_deref(), Some(*says), "{}", row.id);
         }
         // One notice for the whole list, including Claude account switching.
-        assert!(cx.debug_bounds("providers.agent.claude_use").is_some());
+        use gpui_kit::{px, size};
+        cx.update(|_, cx| crate::shared::language::use_for_test("es", cx));
+        for (width, rem) in [(480., 16.), (960., 12.8), (900., 24.)] {
+            cx.update(|window, _| window.set_rem_size(px(rem)));
+            cx.simulate_resize(size(px(width), px(900.)));
+            cx.run_until_parked();
+            let notice = cx.debug_bounds("providers.agent.claude_use").unwrap();
+            let link = cx.debug_bounds("providers-privacy").unwrap();
+            assert!(notice.right() <= px(width) - notice.left(), "{notice:?}");
+            assert!(notice.size.height > px(2. * rem));
+            assert!(notice.bottom() <= link.top());
+        }
         assert!(cx.debug_bounds("providers.agent.use").is_none());
         view.update(cx, |this, cx| {
             this.providers = vec![rows[1].0.clone()];
