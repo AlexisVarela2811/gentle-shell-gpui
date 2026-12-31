@@ -600,10 +600,8 @@ impl Workspace {
                             .icon(Icon::new(IconName::Server))
                             .checked(on_machine)
                             .on_click(move |_, _, cx| {
-                                let _ = weak.update(cx, |ws, cx| {
-                                    ws.selected_machine = Some(machine.clone());
-                                    cx.notify();
-                                });
+                                let _ = weak
+                                    .update(cx, |ws, cx| ws.select_machine(machine.clone(), cx));
                             }),
                     );
                     for (at, label) in sessions {

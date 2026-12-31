@@ -373,10 +373,7 @@ impl Workspace {
             }
             PaletteAction::OpenFolder(folder) => self.show_folder(folder, window, cx),
             PaletteAction::ForgetFolder(folder) => self.forget_folder(&folder, cx),
-            PaletteAction::SelectMachine(fingerprint) => {
-                self.selected_machine = Some(fingerprint);
-                cx.notify();
-            }
+            PaletteAction::SelectMachine(fingerprint) => self.select_machine(fingerprint, cx),
             PaletteAction::OpenRemoteSession(at) => {
                 self.on_open_remote_session(&crate::features::remote::OpenSession(at), window, cx)
             }

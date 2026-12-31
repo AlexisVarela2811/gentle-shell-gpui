@@ -61,7 +61,7 @@ impl Workspace {
             && machines.iter().all(|machine| {
                 let terminals = machine.terminals.as_ref();
                 machine.sessions.is_empty()
-                    && (machine.is_this_computer() || terminals.is_none_or(Vec::is_empty))
+                    && (machine.saved.is_this_machine() || terminals.is_none_or(Vec::is_empty))
             })
     }
 
@@ -219,7 +219,7 @@ mod tests {
     }
 
     /// S7: a terminal left on another machine is listed in the sidebar, so
-    /// it stays; not one of this computer, also by another of its addresses.
+    /// it stays; so is one of this computer's by another of its addresses.
     #[gpui_kit::test]
     fn a_terminal_on_another_machine_is_no_welcome(cx: &mut TestAppContext) {
         let (workspace, mut cx) = nothing_open(cx);
@@ -248,7 +248,7 @@ mod tests {
             cwd: "/srv/box".into(),
         }];
         cx.update(|_, cx| remote::set_terminal_list(there, left, cx));
-        assert_eq!(says(&workspace, &mut cx), Welcomes::Yes);
+        assert_eq!(says(&workspace, &mut cx), Welcomes::No);
     }
 
     /// The shells of a machine that offers terminals are listed apart from its

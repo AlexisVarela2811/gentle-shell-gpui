@@ -361,6 +361,132 @@ fn a_tab_by_the_other_address_lists_under_its_workspace(cx: &mut TestAppContext)
     assert_eq!(shown(&home), (vec![false], 4, None));
 }
 
+/// What this computer's sidebar says it can open again, by its row's id.
+fn left(home: &mut Home, kind: &str) -> Vec<String> {
+    let mut rows: Vec<_> = nodes(kind, &mut home.cx)
+        .iter()
+        .map(|node| node["aria"]["label"].as_str().unwrap().to_owned())
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// With this computer's own connection cut, a session started since lists as
+/// this computer's by its other address, in the sidebar and the palette, and
+/// opens through it under the workspace that holds its folder (#1503).
+#[gpui::test]
+fn a_session_only_the_other_address_lists_is_not_lost(cx: &mut TestAppContext) {
+    let mut home = Home::pair(cx);
+    let inside = std::env::temp_dir().to_string_lossy().into_owned();
+    let old = || listed("old", Activity::Idle, Some(&inside));
+    let new = || listed("new", Activity::Idle, Some(&inside));
+    let served = serve(vec![old()], vec![old()], &mut home.cx);
+    let mac = served.1.fingerprint.as_str();
+    let _both = [THIS_MACHINE, mac].map(|machine| home.answers(machine, Some("run"), &[old()]));
+    home.drops(THIS_MACHINE);
+    let _mac = home.answers(mac, Some("run"), &[old(), new()]);
+
+    let rows = |home: &Home| {
+        home.workspace.read_with(&home.cx, |ws, cx| {
+            let rows = ws.palette_tabs(cx).into_iter();
+            let rows = rows.filter(|row| row.title.starts_with("new"));
+            rows.map(|row| (row.workspace, row.detached.map(|at| at.machine)))
+                .collect::<Vec<_>>()
+        })
+    };
+    let listed = rows(&home);
+    assert_eq!(listed.len(), 1);
+    let (space, machine) = listed.into_iter().next().unwrap();
+    assert_eq!(machine.as_deref(), Some(mac));
+    assert_eq!(
+        left(&mut home, "\"sidebar-remote-session-here-"),
+        ["new", "old"]
+    );
+
+    // Its row, with another workspace shown.
+    act(&home.workspace, &mut home.cx, |ws, window, cx| {
+        let other = ws.spaces.iter().position(|other| other.name != space);
+        ws.switch_workspace(other.unwrap(), window, cx);
+    });
+    home.click("sidebar-remote-session-here-new");
+    home.redraw();
+    assert_eq!(rows(&home), [(space, None)]);
+    let _here = home.answers(THIS_MACHINE, Some("run"), &[old(), new()]);
+    assert_eq!(rows(&home).len(), 1);
+    assert_eq!(left(&mut home, "\"sidebar-remote-session-here-"), ["old"]);
+}
+
+/// A terminal left running by this computer's other address, which no list of
+/// machines shows any more, stays in the sidebar to be opened or ended: by
+/// its folder, and only while no tab shows it (#1503).
+#[gpui::test]
+fn a_terminal_left_by_the_other_address_is_not_lost(cx: &mut TestAppContext) {
+    let mut home = Home::pair(cx);
+    let served = serve(Vec::new(), Vec::new(), &mut home.cx);
+    let mac = served.1.fingerprint.as_str();
+    let _both = [THIS_MACHINE, mac].map(|machine| home.answers(machine, Some("run"), &[]));
+    let inside = std::env::temp_dir().to_string_lossy().into_owned();
+    let shell = |id: &str, cwd: &str| remote::TerminalInfo {
+        terminal: id.into(),
+        cwd: cwd.into(),
+    };
+    let shells = vec![shell("in", &inside), shell("out", "/srv/box")];
+    home.cx
+        .update(|_, cx| remote::set_terminal_list(mac, shells, cx));
+    home.redraw();
+    let (inside, outside) = (format!("{inside} · in"), "/srv/box · out".to_owned());
+    let row = format!("\"detached-relay-terminal-{mac}-");
+    assert_eq!(left(&mut home, &row), [outside.clone(), inside]);
+
+    let (app, _shell) = std::os::unix::net::UnixStream::pair().unwrap();
+    let app = Connection::plain(Stream::Unix(app), "server".into()).unwrap();
+    act(&home.workspace, &mut home.cx, |ws, window, cx| {
+        let relay = remote::RelayTerminal::for_test(app, "in");
+        ws.show_relay_terminal(mac.into(), "in".into(), relay, None, window, cx);
+    });
+    assert_eq!(left(&mut home, &row), [outside]);
+}
+
+/// The palette and the workspace menu, open since before this computer was
+/// known by its other address, still offer it: chosen then, nothing is
+/// selected that no list shows (#1503).
+#[gpui::test]
+fn a_list_open_since_before_does_not_select_this_computer(cx: &mut TestAppContext) {
+    use crate::features::workspace::Category;
+
+    for menu in [false, true] {
+        for known in [false, true] {
+            let mut home = Home::pair(cx);
+            let served = serve(Vec::new(), Vec::new(), &mut home.cx);
+            let mac = served.1.fingerprint.as_str();
+            let _here = home.answers(THIS_MACHINE, Some("run"), &[]);
+            act(&home.workspace, &mut home.cx, |ws, window, cx| {
+                if menu {
+                    ws.open_workspace_selector(gpui_kit::point(px(300.), px(60.)), window, cx)
+                } else {
+                    ws.open_palette(Category::Workspaces, window, cx)
+                }
+            });
+            if !menu {
+                home.types("box");
+            }
+            let run = if known { "run" } else { "another" };
+            let _mac = home.answers(mac, Some(run), &[]);
+            // In the menu, past both workspaces, the search and the bots; in
+            // the palette, past "Create" and "Open folder…".
+            home.keys(match menu {
+                true => "down down down down down enter",
+                false => "down down enter",
+            });
+            let selected = home
+                .workspace
+                .read_with(&home.cx, |ws, _| ws.selected_machine.clone());
+            let expected = (!known).then(|| mac.to_owned());
+            assert_eq!(selected, expected, "menu: {menu}, known: {known}");
+        }
+    }
+}
+
 /// A machine whose server is another one shows apart, also when it is called
 /// the same or its server is too old to say.
 #[gpui::test]

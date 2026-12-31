@@ -395,15 +395,53 @@ impl Workspace {
         .test_support()
     }
 
+    /// Choose the machine whose key is `fingerprint`; not one found to be
+    /// this computer since the list it was chosen from opened.
+    pub(in super::super) fn select_machine(&mut self, fingerprint: String, cx: &mut Context<Self>) {
+        if !remote::is_this_computer(&fingerprint, cx) {
+            self.selected_machine = Some(fingerprint);
+            cx.notify();
+        }
+    }
+
+    /// The shells left running on this computer by another of its addresses,
+    /// which Machines doesn't list, that no tab shows: each with the key of
+    /// the entry that lists it and where it goes.
+    pub(super) fn detached_shells(&self, cx: &App) -> Vec<(String, TerminalInfo, Placement)> {
+        let shown: Vec<&str> = self
+            .spaces
+            .iter()
+            .flat_map(|space| &space.tabs)
+            .flat_map(Tab::leaves)
+            .filter_map(|pane| {
+                let (owner, terminal) = self.relay_terminal(pane, cx)?;
+                let (_, id) = terminal.relay_terminal()?;
+                (terminal.follows_terminal(owner, id) && remote::is_this_computer(owner, cx))
+                    .then_some(id)
+            })
+            .collect();
+        let machines = remote::get(cx).into_iter().flat_map(|it| it.machines());
+        let mut shells: Vec<(String, TerminalInfo, Placement)> = Vec::new();
+        for machine in machines.filter(|machine| machine.is_this_computer()) {
+            for info in machine.terminals.iter().flatten() {
+                let listed = shells.iter().any(|(_, it, _)| it.terminal == info.terminal);
+                if listed || shown.contains(&info.terminal.as_str()) {
+                    continue;
+                }
+                let space = self.workspace_holding(Some(&info.cwd));
+                let placement = space.map_or(Placement::Elsewhere, Placement::Workspace);
+                let owner = machine.saved.fingerprint.clone();
+                shells.push((owner, info.clone(), placement));
+            }
+        }
+        shells
+    }
+
     /// This machine's sessions no tab holds, each with where it lists, in
-    /// its server's order.
+    /// its server's order; while its own connection is cut, as another of
+    /// its addresses lists them.
     pub(super) fn detached_sessions(&self, cx: &App) -> Vec<Detached> {
-        let Some(here) = remote::get(cx).and_then(|state| {
-            state
-                .machines()
-                .iter()
-                .find(|machine| machine.saved.is_this_machine())
-        }) else {
+        let Some(here) = remote::this_computer(cx) else {
             return Vec::new();
         };
         let open = self.served_here(cx);
@@ -477,12 +515,13 @@ impl Workspace {
         built.chain(unbuilt).collect()
     }
 
-    /// This machine's detached sessions no workspace holds: a group of
-    /// their own after the workspaces; while searching, those that match.
+    /// This machine's detached sessions and shells no workspace holds: a
+    /// group of their own after the workspaces; while searching, those that match.
     /// Opening one adds the workspace of its folder.
     pub(super) fn other_folders_group(
         &self,
         detached: &[Detached],
+        shells: &[(String, TerminalInfo, Placement)],
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let query = self.tab_search.read(cx).value().trim().to_lowercase();
@@ -491,7 +530,12 @@ impl Workspace {
             .filter(|d| d.placement == Placement::Elsewhere)
             .filter(|d| query.is_empty() || d.at.title.to_lowercase().contains(&query))
             .collect();
-        if rows.is_empty() {
+        let shells: Vec<_> = shells
+            .iter()
+            .filter(|(_, _, placement)| *placement == Placement::Elsewhere)
+            .filter(|(_, info, _)| query.is_empty() || info.cwd.to_lowercase().contains(&query))
+            .collect();
+        if rows.is_empty() && shells.is_empty() {
             return None;
         }
         let tip: SharedString = language::text(cx, "workspace.sidebar.other_folders_tip").into();
@@ -520,6 +564,9 @@ impl Workspace {
         let mut guide = Self::indent_guide();
         for d in rows {
             guide = guide.child(self.detached_row(d, cx));
+        }
+        for (machine, info, _) in shells {
+            guide = guide.child(self.detached_terminal_row(machine, info.clone(), cx));
         }
         Some(v_flex().gap_px().child(header).child(guide))
     }
