@@ -928,3 +928,88 @@ fn a_message_waits_for_a_followed_sessions_snapshot(cx: &mut TestAppContext) {
         });
     }
 }
+
+/// A tab its machine's reconnection left out because the session slept, and
+/// shown once another client's prompt woke it: with the answer half written,
+/// and with it in the snapshot but its end not told yet. It shows the prompt
+/// and the answer, once (#1504).
+#[gpui_kit::test]
+fn a_tab_shown_after_another_client_woke_its_session_shows_the_answer_once(
+    cx: &mut TestAppContext,
+) {
+    use gentle_core::transcript::{Block, Item};
+
+    let (view, host, cx) = unstarted(cx);
+    let hello = json!({"role": "user", "content": "hello"});
+    let asked = json!({"role": "user", "content": "connected?"});
+    let answer = json!({"role": "assistant", "timestamp": 7, "stopReason": "stop",
+        "content": [{"type": "thinking", "thinking": ""}, {"type": "text", "text": "Yes"}]});
+    let snapshot = |messages: Value, streaming: bool| {
+        let state = json!({"isStreaming": streaming});
+        wire::snapshot(SESSION, messages, state, Vec::new())
+    };
+    view.update_in(cx, |view, window, cx| view.ensure_started(window, cx));
+    hears(&host.incoming(), &mut Vec::new(), "attach", cx);
+    attachment(&view, cx).deliver(&snapshot(json!([hello]), false));
+    cx.run_until_parked();
+
+    let update = json!({"type": "message_update", "assistantMessageEvent":
+        {"type": "text_delta", "contentIndex": 1, "delta": "s"}});
+    let midway = (json!([hello, asked]), Some(update));
+    let at_its_end = (json!([hello, asked, answer]), None);
+    for (messages, update) in [midway, at_its_end] {
+        let (again, host) = pair();
+        let machine = json!({"version": 1});
+        cx.update(|_, cx| remote::reconnect(KEY, Some(again), &machine, cx));
+        let (incoming, mut heard) = (host.incoming(), Vec::new());
+        hears(&incoming, &mut heard, "list", cx);
+        host.send(&wire::sessions(&[listed(true)])).unwrap();
+        let deadline = Instant::now() + DEADLINE;
+        while !view.update(cx, |view, cx| {
+            view.sync_sleep(false, cx);
+            view.reconnecting() && view.asleep
+        }) {
+            assert!(Instant::now() < deadline, "never listed asleep");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The other client's prompt wakes it; this tab is still hidden.
+        host.send(&wire::sessions(&[listed(false)])).unwrap();
+        while view.update(cx, |view, cx| {
+            view.sync_sleep(false, cx);
+            view.asleep
+        }) {
+            assert!(Instant::now() < deadline, "never listed awake");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(heard.iter().all(|message| message["type"] != "attach"));
+        view.update(cx, |view, cx| view.sync_sleep(true, cx));
+        hears(&incoming, &mut heard, "attach", cx);
+
+        let session = attachment(&view, cx);
+        session.deliver(&snapshot(messages, true));
+        let end = json!({"type": "message_end", "message": answer});
+        let settled = json!({"type": "agent_settled", "aborted": false});
+        for record in update.into_iter().chain([end, settled]) {
+            session.deliver(&wire::event(SESSION, record));
+        }
+        while view.read_with(cx, |view, _| view.reconnecting() || view.transcript.running) {
+            assert!(Instant::now() < deadline, "the turn never ended");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        view.read_with(cx, |view, _| {
+            let items = &view.transcript.items;
+            assert!(
+                matches!(&items[..], [
+                    Item::User { text: first, .. },
+                    Item::User { text: prompt, .. },
+                    Item::Assistant { blocks, streaming: false, error: None },
+                ] if first == "hello" && prompt == "connected?"
+                    && blocks[1..] == [Block::Text("Yes".into())]),
+                "{items:?}"
+            );
+        });
+    }
+}

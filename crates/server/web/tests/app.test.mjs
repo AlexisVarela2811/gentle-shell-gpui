@@ -84,6 +84,22 @@ test('a message update before its start leaves a pending block for the gap', () 
   assert.deepEqual(c.items[0].blocks, [{ type: 'pending', text: '' }, { type: 'text', text: 'hi' }]);
 });
 
+test('an answer whose start came before the snapshot is shown once', () => {
+  const answer = (timestamp) => ({ role: 'assistant', timestamp, stopReason: 'stop', content: [{ type: 'text', text: 'Done' }] });
+  const end = (timestamp) => ({ type: 'message_end', message: answer(timestamp) });
+  const said = (messages, records) => {
+    const { c, loadSnapshot, applyRecord } = transcriptModel();
+    loadSnapshot({ messages: [{ role: 'user', content: 'go' }, ...messages], state: { isStreaming: true } });
+    records.forEach(applyRecord);
+    return c.items.map((i) => (i.kind === 'assistant' ? [i.blocks[0].text, i.streaming] : i.kind));
+  };
+  const done = ['Done', false];
+  // Taken after its last update, and once Pi listed it but before its end.
+  assert.deepEqual(said([], [end(7)]), ['user', done]);
+  assert.deepEqual(said([answer(7)], [end(7)]), ['user', done]);
+  assert.deepEqual(said([answer(7)], [end(9)]), ['user', done, done]);
+});
+
 const turn = [
   { role: 'user', content: 'go' },
   {

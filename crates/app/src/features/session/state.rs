@@ -217,6 +217,12 @@ pub(super) struct ModelInfo {
 }
 
 impl ModelInfo {
+    /// Whether both are the same model, whatever else a catalog read again
+    /// says of it.
+    pub(super) fn same(&self, other: &Self) -> bool {
+        self.provider == other.provider && self.id == other.id
+    }
+
     pub(super) fn parse(value: &Value) -> Option<Self> {
         let id = value["id"].as_str()?;
         if id == "unknown" {
@@ -296,6 +302,22 @@ impl Provisional {
     }
 }
 
+/// The agent reading its `models.json` again for the model picker: it
+/// answers `get_available_models` from what it last read.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum ModelsReload {
+    #[default]
+    Idle,
+    /// The picker opened; asked once the agent can take it.
+    Wanted,
+    /// `again`: the picker opened once more since, maybe after the agent had
+    /// read the file.
+    Asked {
+        ticket: desktop::reads::ReadTicket,
+        again: bool,
+    },
+}
+
 /// The session's model, the ones it can switch to, and its thinking level.
 pub(super) struct Models {
     pub(super) current: Option<ModelInfo>,
@@ -311,6 +333,7 @@ pub(super) struct Models {
     pub(super) loading_more: bool,
     /// `get_available_models` answered since the backend started.
     pub(super) loaded: bool,
+    pub(super) reload: ModelsReload,
     /// Bumped whenever `available` is replaced or the default changes.
     pub(super) rev: u64,
     pub(super) thinking: String,
@@ -329,6 +352,7 @@ impl Default for Models {
             missing: Vec::new(),
             loading_more: false,
             loaded: false,
+            reload: ModelsReload::Idle,
             rev: 0,
             thinking: "off".into(),
             thinking_levels: DEFAULT_THINKING_LEVELS
@@ -1473,6 +1497,14 @@ pub(in crate::features::session) mod desktop {
                 (_, None) => reads::ReadSupport::NotReady,
                 (_, Some(true)) => reads::ReadSupport::Rpc,
             }
+        }
+
+        /// Whether a read queued now goes out at once.
+        pub(in crate::features::session) fn reads_free(&self) -> bool {
+            self.step == Step::Ready
+                && !self.pending_resync
+                && self.session.pending().is_none()
+                && self.reads.is_idle()
         }
 
         /// Queue a read; [`Self::reads_pump`] sends it.

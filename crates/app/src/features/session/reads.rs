@@ -96,6 +96,7 @@ impl SessionView {
             .detach();
         }
         self.settle_credentials(cx);
+        self.settle_models_reload(cx);
         cx.notify();
     }
 }

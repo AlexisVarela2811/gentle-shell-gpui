@@ -16,7 +16,7 @@ use pi_rpc::desktop_rpc::DesktopMethod;
 
 use super::command_center::Refused;
 use super::state::desktop::permission::Report;
-use super::state::{BackendStatus, Link, Preload, Preloaded, Provisional};
+use super::state::{BackendStatus, Link, ModelsReload, Preload, Preloaded, Provisional};
 use super::view;
 use super::{ReadFailure, ReadOutcome, ReadRequest, ReadSupport};
 use super::{SessionEvent, SessionView, attachments};
@@ -142,6 +142,69 @@ impl SessionView {
             Settled::Restart => {
                 self.in_window(cx, |this, window, cx| this.reload_models(window, cx))
             }
+        }
+    }
+
+    /// The model picker opened: the agent reads its `models.json` again, as
+    /// Pi's own `/model` does, and the list follows. Until then, and with a
+    /// Shell that can't, the picker shows the last list.
+    pub(super) fn want_models_reload(&mut self, cx: &mut Context<Self>) {
+        self.settle_models_reload(cx);
+        match &mut self.models.reload {
+            ModelsReload::Asked { again, .. } => *again = true,
+            reload => *reload = ModelsReload::Wanted,
+        }
+        self.sync_models_reload(cx);
+    }
+
+    /// Ask for the reload the open picker wants, once the channel is free and
+    /// the agent idle. Pi rebuilds its providers from the file: a turn whose
+    /// provider was renamed there, or caught the file half-written, would
+    /// fail at its next request. Never left in the queue, where a turn could
+    /// start before it goes out.
+    pub(super) fn sync_models_reload(&mut self, cx: &mut Context<Self>) {
+        if self.models.reload != ModelsReload::Wanted || !self.asks_on_its_own() {
+            return;
+        }
+        if !self.live.model_picker {
+            self.models.reload = ModelsReload::Idle;
+            return;
+        }
+        if self.busy() || self.usage.compacting {
+            return;
+        }
+        match self.read_support(DesktopMethod::ReloadCredentials) {
+            ReadSupport::NotReady => {}
+            ReadSupport::Legacy => self.models.reload = ModelsReload::Idle,
+            ReadSupport::Rpc if self.desktop.reads_free() => {
+                self.models.reload = self
+                    .desktop
+                    .reads_enqueue(ReadRequest::ReloadCredentials)
+                    .map_or(ModelsReload::Idle, |ticket| ModelsReload::Asked {
+                        ticket,
+                        again: false,
+                    });
+                self.sync_reads(cx);
+            }
+            ReadSupport::Rpc => {}
+        }
+    }
+
+    /// The picker's reload, once it answered: read the list again. One that
+    /// failed leaves the list as it was, and the tab running.
+    pub(super) fn settle_models_reload(&mut self, cx: &mut Context<Self>) {
+        let ModelsReload::Asked { ticket, again } = self.models.reload else {
+            return;
+        };
+        let Some(outcome) = self.take_read(ticket) else {
+            return;
+        };
+        self.models.reload = match again {
+            true => ModelsReload::Wanted,
+            false => ModelsReload::Idle,
+        };
+        if credentials_settled(&outcome) == Settled::Reloaded {
+            self.refresh_models(cx);
         }
     }
 
