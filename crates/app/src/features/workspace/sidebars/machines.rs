@@ -2774,6 +2774,9 @@ pub(super) mod launcher_tests {
             why(&mut cx).as_deref(),
             Some("invalid terminal listing: missing field `cwd`")
         );
+        // However long, it is one line.
+        let row = cx.debug_bounds("machine-terminals-error").unwrap();
+        assert_eq!(row.size.height, gpui_kit::px(26.));
         list(
             json!({"type":"terminals", "id":"list", "terminals":[]}),
             &mut cx,
