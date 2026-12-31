@@ -378,6 +378,12 @@ impl PiProcess {
         self.taps.lock().unwrap().ended
     }
 
+    /// Whether the backend itself exited, though something it left may still
+    /// hold its output open ([`Self::ended`]).
+    pub fn exited(&self) -> bool {
+        !matches!(self.child.lock().unwrap().try_wait(), Ok(None))
+    }
+
     /// The dialog `id`'s `timeout` passed unanswered: Pi resolved it as a
     /// cancel. Nothing is written; the taps get the cancel unless it already
     /// ended (see [`Self::tap`]), and later taps no longer get the dialog.

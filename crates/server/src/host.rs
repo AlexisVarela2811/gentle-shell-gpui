@@ -913,7 +913,9 @@ struct Session {
     /// Brought back after a restart, and no run since.
     restored: bool,
     /// A server stopped while it was at work ([`Self::unfinished`]), and no
-    /// run since: kept across restarts, sleeps and wakes until then, so
+    /// run since. A stop alone doesn't set it: work still under way when the
+    /// agent ends counts by itself, and work the agent says it cut on its way
+    /// out sets it. Kept across restarts, sleeps and wakes until then, so
     /// whoever comes back to it is told.
     interrupted: bool,
     /// Its title is the name its agent gave it, which a prompt never
@@ -1217,31 +1219,44 @@ fn note_cancel(
         .is_some_and(|task| event["isError"] != true && background.remove(&task))
 }
 
+/// Whether a subagent's or job's `status` says it was stopped before its end.
+fn was_cut(status: &Value) -> bool {
+    matches!(status.as_str(), Some("cancelled" | "stopped"))
+}
+
+/// [`was_cut`] of the subagent or job a tool result's or notice's `details`
+/// tell of.
+fn background_cut(details: &Value) -> bool {
+    was_cut(&details["gentleAgents"]["status"]) || was_cut(&details["gentleJobs"]["status"])
+}
+
 /// Drop from `background` the subagents a desktop `agents_update` lists as
-/// ended: the only word of one its owner stopped. Whether it changed.
+/// ended: the only word of one its owner stopped. If it changed, whether one
+/// of them [`was_cut`].
 fn note_agents_ended(
     background: &mut std::collections::BTreeSet<String>,
     request: &UiRequest,
-) -> bool {
+) -> Option<bool> {
     if background.is_empty() {
-        return false;
+        return None;
     }
     // Only a record of the protocol counts, as in the app.
     let Ok(Some(DesktopRecord::Event(record))) = decode_widget(request) else {
-        return false;
+        return None;
     };
     if record.event != "agents_update" {
-        return false;
+        return None;
     }
-    let before = background.len();
+    let mut ended = None;
     for agent in record.data["agents"].as_array().into_iter().flatten() {
         if let (Some(id), Some("completed" | "failed" | "cancelled" | "timed_out")) =
             (agent["id"].as_str(), agent["status"].as_str())
+            && background.remove(&format!("agent:{id}"))
         {
-            background.remove(&format!("agent:{id}"));
+            ended = Some(ended == Some(true) || was_cut(&agent["status"]));
         }
     }
-    background.len() != before
+    ended
 }
 
 /// An assignment's run as its owner sees it: the stored outcome, whether its
@@ -2614,8 +2629,7 @@ impl Server {
         let saved = {
             let mut state = self.state.lock().unwrap();
             state.ending = true;
-            for session in &mut state.sessions {
-                session.interrupted = session.unfinished();
+            for session in &state.sessions {
                 if let Some(process) = &session.process {
                     process.shutdown(STOP_GRACE);
                 }
@@ -2623,17 +2637,21 @@ impl Server {
             state.saved()
         };
         write(&saved);
-        // Wait for them, and for all they said to be heard, so a service
-        // manager stopping the server next finds nothing left to kill.
-        let until = Instant::now() + STOP_GRACE + Duration::from_secs(1);
-        let ended = |session: &Session| {
-            session.process.as_ref().is_none_or(|process| {
-                process.ended() && (session.closing || session.ended.is_some())
-            })
+        // Wait for them, so a service manager stopping the server next finds
+        // nothing left to kill, and then for all they said to be heard. Each
+        // is killed once its grace ends, which on a busy machine starts late.
+        let wait = |most: Duration, done: fn(&Session) -> bool| {
+            let until = Instant::now() + most;
+            while Instant::now() < until && !self.state.lock().unwrap().sessions.iter().all(done) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
         };
-        while Instant::now() < until && !self.state.lock().unwrap().sessions.iter().all(ended) {
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        wait(STOP_GRACE * 3, |session| {
+            session.process.as_ref().is_none_or(|it| it.exited())
+        });
+        wait(STOP_GRACE, |session| {
+            session.process.is_none() || session.closing || session.ended.is_some()
+        });
         let mut state = self.state.lock().unwrap();
         let last = state.saved();
         state.sessions.clear();
@@ -4948,6 +4966,7 @@ impl Server {
             match item {
                 Incoming::Ui(request) => {
                     let mut state = self.state.lock().unwrap();
+                    let ending = state.ending;
                     if let Some(session) = state.live(id, generation) {
                         session.sync_work();
                         if session.told.left() {
@@ -4957,10 +4976,11 @@ impl Server {
                             let told = session.told.changed();
                             let unfinished = session.unfinished();
                             let ended = note_agents_ended(&mut session.background, &request);
+                            session.interrupted |= ending && ended == Some(true);
                             if session.unfinished() != unfinished {
                                 state.persist(&self.saved_path());
                             }
-                            if ended || told {
+                            if ended.is_some() || told {
                                 state.touched(id);
                             }
                             continue;
@@ -4987,7 +5007,7 @@ impl Server {
                                 // The list goes out below, as it starts
                                 // working.
                                 session.restored = false;
-                                session.interrupted = ending;
+                                session.interrupted = false;
                             }
                             Some("tool_execution_start" | "tool_execution_end")
                                 if note_cancel(
@@ -5001,19 +5021,25 @@ impl Server {
                                 if note_background(
                                     &mut session.background,
                                     &event["result"]["details"],
-                                ) => {}
+                                ) =>
+                            {
+                                session.interrupted |=
+                                    ending && background_cut(&event["result"]["details"]);
+                            }
                             Some("message_end")
                                 if event["message"]["role"] == "custom"
                                     && note_background(
                                         &mut session.background,
                                         &event["message"]["details"],
-                                    ) => {}
+                                    ) =>
+                            {
+                                session.interrupted |=
+                                    ending && background_cut(&event["message"]["details"]);
+                            }
                             Some("agent_settled") => {
                                 session.running = false;
-                                // One its agent's exit ended is aborted.
-                                if event["aborted"] != true {
-                                    session.interrupted = ending && !session.background.is_empty();
-                                }
+                                // One its agent's exit cut is aborted.
+                                session.interrupted |= ending && event["aborted"] == true;
                                 // An aborted run ends its dialogs, as the
                                 // taps take it (`PiProcess::tap`).
                                 if event["aborted"] == true {

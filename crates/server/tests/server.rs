@@ -5501,18 +5501,29 @@ fn a_turn_cut_by_a_killed_server_is_told_to_every_client() {
 
 /// An agent that plays `steps` in the files of its folder: `before` when it
 /// is told to, `reads` as the stopping server asks for its conversation, and
-/// `exiting` once it is asked to exit.
+/// `exiting` once it is asked to exit. It leaves in `<file>-begun` and
+/// `<file>-done` the steps it came to: a busy machine may end it before all.
 const STEPS: &str = r#"
+tell() {
+  printf '{"type":"%s","%s":{"role":"custom","details":{"%s":{"%s":"%s","status":"%s"}}}}\n' "$@"
+}
 play() {
   steps=$(cat "$1" 2>/dev/null)
   rm -f "$1"
-  for step in $steps; do case $step in
+  for step in $steps; do printf '%s ' "$step" >> "$1-begun"; case $step in
     start) printf '{"type":"agent_start"}\n' ;;
     settle) printf '{"type":"agent_settled","aborted":false}\n' ;;
     aborted) printf '{"type":"agent_settled","aborted":true}\n' ;;
+    job) tell tool_execution_end result gentleJobs jobId j running ;;
+    jobend) tell message_end message gentleJobs jobId j exited ;;
+    jobcut) tell message_end message gentleJobs jobId j stopped ;;
+    agent) tell tool_execution_end result gentleAgents taskId a running ;;
+    agentend) tell message_end message gentleAgents taskId a completed ;;
+    agentcut) tell message_end message gentleAgents taskId a cancelled ;;
+    listcut) printf '{"type":"extension_ui_request","id":"e","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"schema\\":\\"gentle-shell.desktop-rpc/v1\\",\\"kind\\":\\"event\\",\\"seq\\":1,\\"event\\":\\"agents_update\\",\\"data\\":{\\"agents\\":[{\\"id\\":\\"a\\",\\"status\\":\\"cancelled\\"}]}}"]}\n' ;;
     other) printf other > file-name ;;
     exit) exit 0 ;;
-  esac; done
+  esac; printf '%s ' "$step" >> "$1-done"; done
 }
 trap 'play exiting; exit 0' TERM
 while IFS= read -r line; do
@@ -5530,9 +5541,12 @@ done
 exit 0
 "#;
 
-/// Whatever the order a turn starts, ends or moves to another conversation in
-/// while the server stops, it is saved as interrupted when its agent's end
-/// cut it, or an earlier stop did in that conversation, and only then.
+/// Whatever the order a turn or background work starts, ends or moves to
+/// another conversation in while the server stops, it is saved as interrupted
+/// when its agent's end cut it, or an earlier stop did in that conversation,
+/// and only then. An agent ended before it played all its part at the exit is
+/// held to the row of what it did play, and one too slow to answer the
+/// stopping server's read to nothing that depends on it.
 #[test]
 fn a_stop_says_what_it_cut_whatever_the_order() {
     // Interrupted already; played before, during the reads and at the exit;
@@ -5561,7 +5575,36 @@ fn a_stop_says_what_it_cut_whatever_the_order() {
         (true, "", "other start", "", true, true),
         (true, "start settle", "", "", false, false),
         (true, "", "start settle", "", false, false),
+        (true, "", "", "start", true, false),
         (true, "", "", "start settle", false, false),
+        // Work in the background: a job and a subagent, without a turn…
+        (false, "job", "", "", true, false),
+        (false, "job jobend", "", "", false, false),
+        (false, "job", "jobend", "", false, false),
+        (false, "job", "", "jobend", false, false),
+        (false, "job", "jobcut", "", false, false),
+        (false, "job", "", "jobcut", true, false),
+        (false, "agent", "", "", true, false),
+        (false, "agent", "", "agentend", false, false),
+        (false, "agent", "", "agentcut", true, false),
+        (false, "agent", "", "listcut", true, false),
+        (false, "job agent", "", "", true, false),
+        (false, "job agent", "jobend", "", true, false),
+        (false, "job agent", "", "jobend", true, false),
+        (false, "job agent", "", "jobend agentend", false, false),
+        (false, "job agent", "", "jobend agentcut", true, false),
+        (true, "job", "", "", true, false),
+        (true, "job", "", "jobend", true, false),
+        // …and with one.
+        (false, "start job", "", "", true, false),
+        (false, "start job", "", "settle", true, false),
+        (false, "start job", "", "settle jobend", false, false),
+        (false, "start job", "", "jobend", true, false),
+        (false, "start job", "", "jobend settle", false, false),
+        (false, "start job", "", "jobend aborted", true, false),
+        (false, "start job", "", "jobcut", true, false),
+        (false, "start job", "", "jobcut settle", true, false),
+        (false, "start job", "jobend settle", "", false, false),
     ];
     let scratch = Scratch::new("stop-order");
     let saved = scratch.0.join("state/sessions.json");
@@ -5601,14 +5644,12 @@ fn a_stop_says_what_it_cut_whatever_the_order() {
         let play = relay::request(&id, "1", json!({"type": "before"}));
         client.send(&play).unwrap();
         next(&client, "response");
-        let state = if plays.ends_with("start") {
-            "working"
-        } else {
-            "idle"
-        };
+        let rests = ["start settle", "job jobend"].contains(plays);
+        let state = if rests { "idle" } else { "working" };
         client.send(&json!({"type": "list"})).unwrap();
         entry_where(&client, &id, |entry| {
-            entry["state"] == state && entry.get("restored").is_none()
+            // Only a turn makes it more than brought back.
+            entry["state"] == state && (entry["restored"] != true || !plays.contains("start"))
         });
     }
     std::fs::write(scratch.0.join("stopping"), "").unwrap();
@@ -5616,16 +5657,37 @@ fn a_stop_says_what_it_cut_whatever_the_order() {
     assert!(stopped.status.success(), "{stopped:?}");
 
     let saved: Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    let log = std::fs::read_to_string(scratch.0.join("state/server.log")).unwrap();
     let mut wrong = Vec::new();
     for (n, case) in cases.iter().enumerate() {
+        let (old, plays, reads, ..) = *case;
+        let slow = log.lines().any(|line| {
+            line.starts_with(&format!("session s{n}: could not read"))
+                && line.contains("did not answer within")
+        });
+        if slow && (!reads.is_empty() || plays.contains("other")) {
+            continue;
+        }
+        // How far it came: between the two when it was ended in a step.
+        let played = |mark: &str| {
+            let file = scratch.0.join(format!("s{n}/exiting-{mark}"));
+            std::fs::read_to_string(file).unwrap_or_default()
+        };
+        let may_be = [played("begun"), played("done")].map(|exiting| {
+            let row = cases
+                .iter()
+                .find(|row| (row.0, row.1, row.2, row.3) == (old, plays, reads, exiting.trim()));
+            let row = row.unwrap_or_else(|| panic!("no row for {case:?} up to {exiting:?}"));
+            Some((row.4, row.5))
+        });
         let entry = saved.as_array().unwrap().iter();
         let entry = entry.clone().find(|entry| entry["id"] == format!("s{n}"));
         let found = entry.map(|entry| {
             let file = entry["sessionFile"].as_str().unwrap();
             (entry["interrupted"] == true, file.ends_with("other.jsonl"))
         });
-        if found != Some((case.4, case.5)) {
-            wrong.push(format!("{case:?}: {found:?}"));
+        if !may_be.contains(&found) {
+            wrong.push(format!("{case:?}, which may be {may_be:?}: {found:?}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -5767,6 +5829,37 @@ fn stop_does_not_give_up_on_agents_that_do_not_answer() {
     let stopped = scratch.command("stop").output().unwrap();
     assert!(stopped.status.success(), "{stopped:?}");
     assert_eq!(stopped.stdout, b"stopped\n");
+}
+
+/// A busy machine may be late to ask an agent to exit: the server waits for
+/// its end all the same, and leaves none running.
+#[test]
+fn a_stop_waits_for_an_agent_asked_late() {
+    let scratch = Scratch::new("stop-late");
+    let bin = scratch.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let kill = bin.join("kill");
+    std::fs::write(
+        &kill,
+        "#!/bin/sh\nif [ \"$1\" = -TERM ]; then sleep 3; fi\nPATH=${PATH#*:}\nexec kill \"$@\"\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&kill, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Neither the exit request nor its input closing ends it at once.
+    let startup = "trap '' TERM\ntrap 'sleep 20' EXIT\n";
+    std::fs::write(scratch.0.join("project/startup"), startup).unwrap();
+    let mut command = scratch.command("stdio");
+    let path = std::env::var("PATH").unwrap();
+    command.env("PATH", format!("{}:{path}", bin.display()));
+    let (client, _) = Scratch::greet(command);
+    open_in(&scratch, &client, "project");
+    let stopped = scratch.command("stop").output().unwrap();
+    assert!(stopped.status.success(), "{stopped:?}");
+    let pids = std::fs::read_to_string(scratch.0.join("state/agents.pids")).unwrap();
+    for pid in pids.lines() {
+        assert!(!running(pid), "agent {pid} outlived the server");
+    }
 }
 
 /// The phone's stream of a session whose server stops says the session is
