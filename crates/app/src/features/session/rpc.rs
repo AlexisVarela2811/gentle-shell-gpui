@@ -360,6 +360,7 @@ impl SessionView {
             self.set_model_default(default, cx);
         }
         self.sync_reads(cx);
+        self.sync_models_reload(cx);
     }
 
     /// Send what an output read decided. Its failures show where the output
@@ -1144,12 +1145,13 @@ impl SessionView {
                 this.models.loaded = true;
                 this.models.rev += 1;
                 if let Some(data) = this.report(result) {
-                    this.models.available = data["models"]
+                    let available = data["models"]
                         .as_array()
                         .into_iter()
                         .flatten()
                         .filter_map(ModelInfo::parse)
                         .collect();
+                    this.offer_models(available, cx);
                     this.models.missing = data["unavailable"]
                         .as_array()
                         .into_iter()

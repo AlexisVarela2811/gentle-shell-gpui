@@ -40,7 +40,8 @@ const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 /// once and starting only when told, `slow-turn` answering after three
 /// seconds then starting one second after its answer, `fails` with a failed
 /// response, a `prompt` or `steer` whose message says `reject` with a failed
-/// response and nothing else, `slow` with its answer a second later, from a
+/// response and nothing else, one that says `say-emit` with the records in the
+/// file `emit` of its folder, `slow` with its answer a second later, from a
 /// subshell so the stand-in reads commands meanwhile, and an Agent UI event
 /// with the outcome widget, its `reply` back. `no-state` makes every
 /// `get_state` after it fail, and `slow-state` makes it answer two seconds
@@ -175,6 +176,7 @@ while IFS= read -r line; do
         printf '{"type":"response","id":"%s","command":"prompt","success":true,"data":{"disposition":"handled"}}\n' "$id"
       ) &
       continue ;;
+    *'"type":"prompt"'*say-emit*) cat emit ;;
     *'"type":"prompt"'*held-turn*)
       printf '{"type":"response","id":"%s","command":"prompt","success":true,"data":{}}\n' "$id"
       continue ;;
@@ -14508,6 +14510,192 @@ printf '%s\n' '{"type":"extension_ui_request","id":"q1","method":"confirm","titl
         seen.push(of_record(&bridge.next()));
     }
     assert_eq!(seen, ["q1", "s1", "agent_start"], "the bridge");
+}
+
+/// A client as the app's tab follows a session: what its conversation shows
+/// of the snapshots and the records it gets.
+struct Following {
+    connection: Connection,
+    shown: gentle_core::transcript::Transcript,
+}
+
+impl Following {
+    fn new(connection: Connection) -> Self {
+        Self {
+            connection,
+            shown: Default::default(),
+        }
+    }
+
+    /// Follow `session`, up to its snapshot.
+    fn attach(&mut self, session: &str) {
+        self.connection.send(&relay::attach(session)).unwrap();
+        self.until("snapshot");
+    }
+
+    /// Take what comes, up to a snapshot or a record of `kind`.
+    fn until(&mut self, kind: &str) {
+        loop {
+            let message = plain::first_message(&self.connection, Duration::from_secs(30))
+                .unwrap_or_else(|| panic!("no {kind} came"));
+            let came = match message["type"].as_str() {
+                Some("snapshot") => {
+                    let messages = message["messages"].as_array().unwrap();
+                    self.shown.load_messages(messages);
+                    if message["state"]["isStreaming"] == true {
+                        self.shown.resume(messages);
+                    }
+                    &message["type"]
+                }
+                Some("event") => {
+                    self.shown.apply(&message["record"]);
+                    &message["record"]["type"]
+                }
+                Some("error" | "detached") => panic!("{message}"),
+                _ => continue,
+            };
+            if came == kind {
+                return;
+            }
+        }
+    }
+
+    /// Who said what, in order.
+    fn says(&self) -> Vec<String> {
+        use gentle_core::transcript::{Block, Item};
+        let item = |item: &Item| match item {
+            Item::User { text, .. } => format!("user: {text}"),
+            Item::Assistant {
+                blocks,
+                streaming: false,
+                error: None,
+            } => {
+                let text = blocks.iter().filter_map(|block| match block {
+                    Block::Text(text) => Some(text.as_str()),
+                    _ => None,
+                });
+                format!("agent: {}", text.collect::<String>())
+            }
+            other => format!("{other:?}"),
+        };
+        self.shown.items.iter().map(item).collect()
+    }
+}
+
+/// One client's prompt wakes a session that others followed when it went to
+/// sleep. One of them kept its connection. Two lost theirs and came back
+/// while it slept, which leaves their tabs out until they are shown: here
+/// with the answer half written, and with it in the agent's messages but its
+/// end not told yet. All show the prompt and its answer, once (#1504).
+#[test]
+fn every_client_of_a_woken_session_shows_the_prompt_and_its_answer_once() {
+    let scratch = Scratch::new("hib-reply");
+    let cwd = scratch.project().join("project");
+    let write = |name: &str, bytes: Vec<u8>| std::fs::write(cwd.join(name), bytes).unwrap();
+    let pages = |messages: &[&Value]| write("pages", serde_json::to_vec(messages).unwrap());
+    let emit = |records: &[Value]| {
+        let lines = records.iter().map(|record| format!("{record}\n"));
+        write("emit", lines.collect::<String>().into_bytes());
+    };
+    let user = |text: &str| json!({"role": "user", "content": text});
+    let agent = |at: u64, text: &str| {
+        json!({"role": "assistant", "timestamp": at, "stopReason": "stop",
+            "content": [{"type": "thinking", "thinking": ""}, {"type": "text", "text": text}]})
+    };
+    let (hello, hi) = (user("hello"), agent(1, "Hi"));
+    let (asked, answer) = (user("say-emit"), agent(2, "Connected"));
+    let delta = |text: &str| {
+        json!({"type": "message_update", "assistantMessageEvent":
+            {"type": "text_delta", "contentIndex": 1, "delta": text}})
+    };
+    pages(&[&hello, &hi]);
+
+    let mut sender = Following::new(scratch.client());
+    let session = open_for_sweep(&sender.connection, &cwd);
+    sender.attach(&session);
+    let [mut stayed, mut midway, mut at_its_end] = std::array::from_fn(|_| {
+        let mut client = Following::new(scratch.client());
+        client.attach(&session);
+        client
+    });
+    waiting_for_its_file(&scratch);
+    // Refused while something just happened: asked until it sleeps.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        sender.connection.send(&relay::hibernate(&session)).unwrap();
+        let slept = loop {
+            let message = plain::first_message(&sender.connection, Duration::from_secs(30))
+                .expect("no answer came");
+            match message["type"].as_str() {
+                Some("error") => break false,
+                Some("sessions") if message["sessions"][0]["hibernated"] == true => break true,
+                _ => {}
+            }
+        };
+        if slept {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "it never slept");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    for client in [&mut midway, &mut at_its_end] {
+        client.connection = scratch.client();
+        client.connection.send(&json!({"type": "list"})).unwrap();
+        entry_where(&client.connection, &session, |entry| {
+            entry["hibernated"] == true
+        });
+    }
+
+    emit(&[
+        json!({"type": "agent_start"}),
+        json!({"type": "message_start", "message": asked}),
+        json!({"type": "message_end", "message": asked}),
+        json!({"type": "message_start", "message": {"role": "assistant", "content": []}}),
+        delta("Conn"),
+    ]);
+    let send = |id: &str, command: Value| relay::request(&session, id, command);
+    sender
+        .connection
+        .send(&send(
+            "p1",
+            json!({"type": "prompt", "message": "say-emit"}),
+        ))
+        .unwrap();
+    sender.until("message_update");
+    stayed.until("message_update");
+    write("agent-busy", b"isStreaming\n".to_vec());
+    pages(&[&hello, &hi, &asked]);
+    midway.attach(&session);
+    pages(&[&hello, &hi, &asked, &answer]);
+    at_its_end.attach(&session);
+    emit(&[
+        json!({"type": "message_end", "message": answer}),
+        json!({"type": "agent_settled", "aborted": false}),
+    ]);
+    sender
+        .connection
+        .send(&send("e1", json!({"type": "emit"})))
+        .unwrap();
+
+    for (name, client) in [
+        ("the one that sent it", &mut sender),
+        ("the one that stayed", &mut stayed),
+        ("the one shown midway", &mut midway),
+        ("the one shown at its end", &mut at_its_end),
+    ] {
+        client.until("agent_settled");
+        assert_eq!(
+            client.says(),
+            [
+                "user: hello",
+                "agent: Hi",
+                "user: say-emit",
+                "agent: Connected"
+            ],
+            "{name}"
+        );
+    }
+    assert_eq!(agents_started(&scratch).len(), 2);
 }
 
 /// An agent slow to start still gives its snapshot: the wait for it counts
