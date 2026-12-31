@@ -1964,8 +1964,10 @@ impl SessionView {
             self.note("Wait for the conversation fork to finish.".into(), cx);
             return;
         }
-        // What is asked now counts, not the conversation awaited before it.
+        // What is asked now counts, not the conversation picked before it: one
+        // its Shell was already asked for comes first, and is left.
         self.awaited = None;
+        self.desktop.drop_switches();
         if self.link().is_none() {
             return;
         }

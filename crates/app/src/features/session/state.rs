@@ -1497,6 +1497,16 @@ pub(in crate::features::session) mod desktop {
             self.reads.pump(&mut self.session)
         }
 
+        /// The session a switch asked for and not answered yet goes to.
+        pub(in crate::features::session) fn switching(&self) -> Option<&str> {
+            self.reads.switching()
+        }
+
+        /// Withdraw the switches not sent yet.
+        pub(in crate::features::session) fn drop_switches(&mut self) {
+            self.reads.drop_switches();
+        }
+
         /// The delay after a `session_switching` answer is over.
         pub(in crate::features::session) fn reads_release(&mut self) {
             self.reads.release();

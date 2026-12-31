@@ -437,6 +437,26 @@ impl Reads {
         self.generation += 1;
     }
 
+    /// The session the last `switch_session` not answered yet goes to, sent
+    /// or still queued.
+    pub(in crate::features::session) fn switching(&self) -> Option<&str> {
+        let mut open = self.queue.iter().rev().chain(&self.in_flight);
+        open.find_map(|queued| match &queued.request {
+            ReadRequest::SwitchSession { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+    }
+
+    /// Answer the switches not sent yet `Dropped`: the tab goes elsewhere.
+    pub(in crate::features::session) fn drop_switches(&mut self) {
+        let is_switch = |q: &Queued| matches!(q.request, ReadRequest::SwitchSession { .. });
+        while let Some(at) = self.queue.iter().position(is_switch)
+            && let Some(queued) = self.queue.remove(at)
+        {
+            self.answer(queued.ticket, ReadOutcome::Failed(ReadFailure::Dropped));
+        }
+    }
+
     /// Answer every queued (not yet sent) ticket `Dropped`: the channel
     /// stopped and nothing will send them.
     pub(in crate::features::session) fn drop_queued(&mut self) {

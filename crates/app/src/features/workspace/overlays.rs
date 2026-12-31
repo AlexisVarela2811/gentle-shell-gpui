@@ -7,11 +7,16 @@ use pi_rpc::desktop_rpc::SessionsScope;
 use super::*;
 use crate::shared::language;
 
-/// The machine session `at` runs on, unless it is this computer: a tab can
-/// follow one of its own server's too.
-fn another_machine(at: &crate::features::remote::SessionRef) -> Option<&str> {
+/// The machine session `at` runs on, unless it is this computer, by whichever
+/// of its addresses: a tab can follow one of its own server's too.
+fn another_machine<'a>(at: &'a crate::features::remote::SessionRef, cx: &App) -> Option<&'a str> {
     let machine = at.machine.as_str();
-    (machine != gentle_core::remote_machines::THIS_MACHINE).then_some(machine)
+    let mut machines = crate::features::remote::get(cx)
+        .into_iter()
+        .flat_map(|remote| remote.machines());
+    let here = machine == gentle_core::remote_machines::THIS_MACHINE
+        || machines.any(|m| m.saved.fingerprint == machine && m.is_this_computer());
+    (!here).then_some(machine)
 }
 
 /// The keymap pop-up: a new one replaces the previous one.
@@ -1078,7 +1083,7 @@ impl Workspace {
             (None, _) => (self.root(), None),
         };
         let open_tabs = self.open_conversations(cx);
-        let machine = remote.as_ref().and_then(another_machine);
+        let machine = remote.as_ref().and_then(|at| another_machine(at, cx));
         let shown = self.shown_on(machine, cx).into_iter();
         let shown = shown.map(|(id, _)| id).collect();
         let view = cx.new(|cx| {
@@ -1204,7 +1209,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         use crate::features::remote;
-        let machine = at.as_ref().and_then(another_machine);
+        let machine = at.as_ref().and_then(|at| another_machine(at, cx));
         let mut shown = self.shown_on(machine, cx).into_iter();
         if let Some((_, key)) = shown.find(|(shown, _)| *shown == id) {
             // With no tab yet, the one on its way will show it.
@@ -1279,7 +1284,12 @@ impl Workspace {
             .panes
             .iter()
             .filter_map(|(pane, it)| Some((*pane, it.session.as_ref()?.read(cx))))
-            .filter(|(_, agent)| agent.remote_session().and_then(another_machine) == machine)
+            .filter(|(_, agent)| {
+                agent
+                    .remote_session()
+                    .and_then(|at| another_machine(at, cx))
+                    == machine
+            })
             .filter_map(|(pane, agent)| Some((pane, agent.conversation_id()?.to_string())))
             .collect();
         agents.sort_unstable();
@@ -1314,7 +1324,11 @@ impl Workspace {
             .filter_map(|(id, pane)| match &pane.session {
                 Some(session) => {
                     let agent = session.read(cx);
-                    if agent.remote_session().and_then(another_machine).is_some() {
+                    if agent
+                        .remote_session()
+                        .and_then(|at| another_machine(at, cx))
+                        .is_some()
+                    {
                         return None;
                     }
                     let file = agent.session_file();

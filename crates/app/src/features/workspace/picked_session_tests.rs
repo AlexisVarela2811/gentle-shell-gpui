@@ -203,6 +203,12 @@ impl Played {
     /// Workspace A with two saved agent tabs, B with one, none built, and
     /// both servers connected. `box` runs a session in its `/srv/app`.
     fn new(cx: &mut TestAppContext) -> Self {
+        Self::on(cx, None)
+    }
+
+    /// The same; with `run`, both are the one server of this computer, which
+    /// `box` reaches by another address.
+    fn on(cx: &mut TestAppContext, run: Option<&str>) -> Self {
         let (workspace, mut cx, _) = restored(cx);
         let (dir, saved, _) = serve(Vec::new(), Vec::new(), &mut cx);
         cx.update(|_, cx| cx.remove_global::<InertTestBackend>());
@@ -217,7 +223,8 @@ impl Played {
             ),
         ] {
             let (app, end) = pair();
-            let hello = pi_rpc::remote::plain::hello();
+            let mut hello = pi_rpc::remote::plain::hello();
+            hello["instance"] = json!(run);
             cx.update(|_, cx| remote::reconnect(key, Some(app), &hello, cx));
             let server = Server {
                 end,
@@ -611,4 +618,85 @@ fn a_pick_here_ignores_the_tabs_of_another_machine(cx: &mut TestAppContext) {
         .read_with(&played.cx, |ws, cx| ws.open_conversations(cx));
     let file = std::path::Path::new("/s/t_one.jsonl");
     assert_eq!(open.iter().filter(|tab| tab.file == file).count(), 1);
+}
+
+/// A tab that follows a session of this computer by another of its addresses
+/// is this computer's: the conversation it shows is found there.
+#[gpui::test]
+fn a_pick_finds_the_tab_on_this_computers_other_address(cx: &mut TestAppContext) {
+    if super::isolate_test_homes(
+        "features::workspace::picked_session_tests::a_pick_finds_the_tab_on_this_computers_other_address",
+    ) {
+        return;
+    }
+    let mut played = Played::on(cx, Some("run"));
+    let machine = played.machine.clone();
+    played.until("both are this computer", |_, cx| {
+        let mut machines = remote::get(cx).unwrap().machines().iter();
+        machines.all(|machine| machine.is_this_computer())
+    });
+    played.act(|ws, window, cx| {
+        let at = remote::SessionRef {
+            machine,
+            machine_name: "box".into(),
+            session: "run0".into(),
+            title: "one".into(),
+        };
+        ws.open_relay_session(at, false, window, cx);
+    });
+    played.front_shows(Some("one"));
+    let there = played.front();
+    played.act(|ws, window, cx| ws.go_to_tab(11, window, cx));
+    played.front_shows(None);
+    played.pick("one");
+    assert_eq!(played.front(), there);
+    assert_eq!(played.tabs(), [11, 12, there]);
+    assert!(played.servers[0].switches.is_empty());
+}
+
+/// What was picked and never came is no longer open: its tab was closed, or
+/// its session didn't start on the other machine. Picked again, it opens.
+#[gpui::test]
+fn a_conversation_that_never_came_opens_when_picked_again(cx: &mut TestAppContext) {
+    if super::isolate_test_homes(
+        "features::workspace::picked_session_tests::a_conversation_that_never_came_opens_when_picked_again",
+    ) {
+        return;
+    }
+    let mut played = Played::new(cx);
+    played.follows("run0");
+    played.front_shows(Some("one"));
+    let first = played.front();
+
+    played.servers[1].holds = Some(|message| message["type"] == "open");
+    played.pick("past");
+    played.until_all("a session asked for", |played| {
+        !played.servers[1].held.is_empty()
+    });
+    let asked = played.servers[1].held.remove(0);
+    let refused = json!({"type": "error", "id": asked["id"], "message": "no room"});
+    played.servers[1].end.send(&refused).unwrap();
+    played.until("the start given up", |ws, _| ws.resuming_there.is_empty());
+    assert_eq!(played.tabs(), [11, 12, first]);
+
+    // Again, and its tab goes before its Shell answers.
+    played.servers[1].holds =
+        Some(|message| message["type"] == "desktop" && message["session"] == "run1");
+    played.pick("past");
+    played.until_all("its Shell asked", |played| {
+        !played.servers[1].held.is_empty()
+    });
+    assert_eq!(played.tabs().len(), 4);
+    played.act(|ws, window, cx| {
+        let index = ws.space().unwrap().active;
+        ws.close_tab_now(index, window, cx);
+        ws.go_to_tab(first, window, cx);
+    });
+    played.servers[1].holds = None;
+    played.servers[1].held.clear();
+    played.pick("past");
+    played.front_shows(Some("past"));
+    assert_eq!(played.tabs().len(), 4);
+    let only = [("run2".to_owned(), "past".to_owned())];
+    assert_eq!(played.servers[1].switches, only);
 }

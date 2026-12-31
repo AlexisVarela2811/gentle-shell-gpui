@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::super::SessionView;
 use super::super::state::{BackendStatus, Link};
-use crate::features::session::ReadSupport;
+use crate::features::session::{ReadRequest, ReadSupport};
 use crate::features::sessions::{Scope, SessionsEvent, SessionsView};
 
 /// The attachment number the played host tags the tab's Desktop requests
@@ -614,6 +614,150 @@ fn a_new_session_ends_the_wait_for_a_conversation(cx: &mut TestAppContext) {
         };
         played.play(&view, cx, &answer, |_| arrived.get());
         assert!(played.asked("switch_session").is_empty(), "up: {up}");
+    }
+}
+
+/// Where a pick is, from the click to the conversation, and what ends it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stage {
+    /// Behind another read, not sent.
+    Queued,
+    Sent,
+    /// The Shell went to it; its state isn't read yet.
+    Answered,
+    Refused,
+    Cancelled,
+    TimedOut,
+    /// The channel started over: its agent restarted or attached again.
+    Restarted,
+    Exited,
+    /// A new session was asked for while it was queued.
+    NewWhileQueued,
+    /// The same, once it was sent.
+    NewWhileSent,
+}
+
+/// `studio`'s answer to a switch, with `with` in it.
+fn switch_answered(message: &Value, with: &Value) -> Vec<Value> {
+    let mut replies = studio(message);
+    let line = &mut replies[1]["record"]["widgetLines"][0];
+    let mut answer: Value = serde_json::from_str(line.as_str().unwrap()).unwrap();
+    for (key, value) in with.as_object().unwrap() {
+        answer[key] = value.clone();
+    }
+    *line = json!(answer.to_string());
+    replies
+}
+
+/// The conversation of a tab at every stage of a pick, waited for in a tab
+/// opened for it or asked for in place by Sessions: the one picked for as long
+/// as it can still come, the one it had otherwise. While it can come, the tab
+/// isn't blank for another pick.
+#[gpui::test]
+fn a_tab_has_the_conversation_picked_while_it_can_come(cx: &mut TestAppContext) {
+    use Stage::*;
+    const PICKED: Option<&str> = Some("b");
+    const HAD: Option<&str> = Some("had");
+
+    for (stage, opened_for_it, in_place) in [
+        (Queued, PICKED, PICKED),
+        (Sent, PICKED, PICKED),
+        (Answered, PICKED, PICKED),
+        (Refused, HAD, HAD),
+        (Cancelled, HAD, HAD),
+        (TimedOut, HAD, HAD),
+        // One opened for it asks again; Sessions says it failed.
+        (Restarted, PICKED, HAD),
+        (Exited, PICKED, HAD),
+        (NewWhileQueued, None, None),
+        (NewWhileSent, None, None),
+    ] {
+        for (waits, has) in [(true, opened_for_it), (false, in_place)] {
+            let what = format!("{stage:?}, opened for it: {waits}");
+            let (view, cx) = remote_tab(cx);
+            let mut played = Played::attach(&view, cx);
+            played.play(&view, cx, &studio, |cx| probed(&view, cx));
+            let queued = matches!(stage, Queued | NewWhileQueued);
+            view.update(cx, |view, cx| {
+                view.identity.identified("had");
+                assert!(view.is_blank(), "{what}");
+                if queued {
+                    let first = ReadRequest::ListSessions(Default::default());
+                    view.read(first, cx).unwrap();
+                }
+                if waits {
+                    view.resume_by_id("b".into(), None, cx);
+                } else {
+                    let (id, scope) = ("b".into(), None);
+                    let switch = ReadRequest::SwitchSession { id, scope };
+                    view.read(switch, cx).unwrap();
+                }
+            });
+            // Until what goes first is there, unanswered; what the tab asks on
+            // its own as it comes up gets its answers.
+            let first = if queued {
+                "list_sessions"
+            } else {
+                "switch_session"
+            };
+            let asked = RefCell::new(None);
+            let keeps = |message: &Value| {
+                let payload = message["payload"].as_str().unwrap_or("null");
+                let payload: Value = serde_json::from_str(payload).unwrap();
+                if payload["method"] == first {
+                    *asked.borrow_mut() = Some(message.clone());
+                    return Vec::new();
+                }
+                studio(message)
+            };
+            played.play(&view, cx, &keeps, |_| asked.borrow().is_some());
+            let asked = asked.take().unwrap();
+            let switches = usize::from(!queued);
+            assert_eq!(played.asked("switch_session").len(), switches, "{what}");
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.conversation_id(), PICKED, "{what}: on its way");
+            });
+
+            let refused = json!({"ok": false, "data": null,
+                "error": {"code": "not_found", "message": "gone"}});
+            let cancelled = json!({"data": {"id": "b", "changed": false, "cancelled": true}});
+            let replies = match stage {
+                Answered | NewWhileSent => studio(&asked),
+                Refused => switch_answered(&asked, &refused),
+                Cancelled => switch_answered(&asked, &cancelled),
+                NewWhileQueued => studio(&asked),
+                Queued | Sent | TimedOut | Restarted | Exited => Vec::new(),
+            };
+            view.update_in(cx, |view, window, cx| match stage {
+                NewWhileQueued | NewWhileSent => view.new_session(window, cx),
+                Restarted => view.reset_desktop_channel(),
+                Exited => view.handle_batch([Incoming::Exited(Some(1))], window, cx),
+                _ => {}
+            });
+            if stage == TimedOut {
+                cx.executor().advance_clock(Duration::from_secs(60));
+            }
+            for reply in replies {
+                played.session.deliver(&reply);
+            }
+            let no_state = |message: &Value| match message["command"]["type"].as_str() {
+                Some("get_state") => Vec::new(),
+                _ if message["type"] == "desktop" => Vec::new(),
+                _ => studio(message),
+            };
+            played.play(&view, cx, &no_state, |cx| {
+                view.read_with(cx, |view, _| view.conversation_id() == has)
+            });
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.conversation_id(), has, "{what}");
+                if has == PICKED && stage != Answered {
+                    assert!(!view.is_blank(), "{what}: another pick leaves it");
+                }
+            });
+            if stage == NewWhileQueued {
+                assert!(played.asked("switch_session").is_empty(), "{what}");
+            }
+        }
     }
 }
 

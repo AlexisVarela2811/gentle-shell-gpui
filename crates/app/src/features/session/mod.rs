@@ -1088,7 +1088,7 @@ impl SessionView {
         self.in_turn()
             || !self.hero_shown()
             || self.backend.pending_session.is_some()
-            || self.awaited.is_some()
+            || self.going_to().is_some()
     }
 
     /// Nothing was said here, is on its way or may still turn up: another

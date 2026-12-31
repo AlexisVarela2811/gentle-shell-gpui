@@ -72,7 +72,7 @@ impl SessionView {
     fn moving(&self, cx: &App) -> Option<String> {
         let why = if self.fork_pending {
             "session.submit.fork_pending"
-        } else if self.awaited.is_some() {
+        } else if self.going_to().is_some() {
             "session.submit.resume_pending"
         } else {
             return None;

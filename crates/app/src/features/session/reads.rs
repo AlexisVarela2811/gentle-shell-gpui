@@ -91,6 +91,13 @@ impl SessionView {
         cx.notify();
     }
 
+    /// The saved conversation picked for this tab and not here yet, by id:
+    /// awaited until its Shell can go to it, or asked of the Shell.
+    pub(super) fn going_to(&self) -> Option<&str> {
+        let awaited = self.awaited.as_ref().map(|awaited| awaited.id.as_str());
+        awaited.or_else(|| self.desktop.switching())
+    }
+
     /// The Pi id of the conversation the tab is about to show, else of the
     /// one it shows: as its backend named it, or as its file is named until
     /// then. The one answer to "is this conversation open?" for an agent.
@@ -98,9 +105,7 @@ impl SessionView {
         fn named(file: &Option<PathBuf>) -> Option<&str> {
             file.as_deref().and_then(file_session_id)
         }
-        self.awaited
-            .as_ref()
-            .map(|awaited| awaited.id.as_str())
+        self.going_to()
             .or_else(|| named(&self.backend.pending_session))
             .or_else(|| file_session_id(self.launching_session()?))
             .or_else(|| self.pi_id())
