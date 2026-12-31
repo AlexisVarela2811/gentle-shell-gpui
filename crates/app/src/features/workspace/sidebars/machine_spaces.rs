@@ -2186,6 +2186,28 @@ mod tests {
         draw(cx);
     }
 
+    /// Issue #1235: a right click on a machine opens it in Remote access
+    /// alone, without the sidebar's empty-area menu over it.
+    #[gpui_kit::test]
+    fn a_right_click_on_a_machine_opens_no_menu(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _saved, _scratch, _received) = served(cx, "machine-right", vec![]);
+        draw(&mut cx);
+        let row = cx.debug_bounds("sidebar-machine-0").unwrap().center();
+        cx.simulate_mouse_down(
+            row,
+            gpui_kit::MouseButton::Right,
+            gpui_kit::Modifiers::none(),
+        );
+        draw(&mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            assert!(matches!(
+                ws.overlay,
+                Some((super::super::super::Overlay::Settings(_), _))
+            ));
+            assert!(!ws.popups_open(), "a menu opened over Remote access");
+        });
+    }
+
     /// A machine workspace's right-click menu is a local workspace's, with
     /// what runs on that machine, separated as the local one: Rename,
     /// Badge…, Move up / Move down; New agent tab, New terminal tab (only
