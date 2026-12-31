@@ -1469,16 +1469,43 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let models = self
-            .active_session()
-            .map(|t| session_models(t.read(cx)))
-            .unwrap_or_default();
         let session = self.active_session();
+        let models = self.profile_models(session.as_ref(), cx);
+        // Its list comes while the screen is open.
+        if session.is_none() && models.is_empty() {
+            self.follow_one_here(window, cx);
+        }
         let view = cx.new(|cx| ProfilesView::new(cwd, models, session, window, cx));
         if let Some(profile) = profile {
             view.update(cx, |view, cx| view.show_profile(profile, cx));
         }
         self.show_profiles(view, window, cx);
+    }
+
+    /// The models Profiles lists on `session`: its agent's. On none, those an
+    /// agent of this computer offers, where its profiles are: any has them all.
+    fn profile_models(&self, session: Option<&Entity<SessionView>>, cx: &App) -> Vec<ModelChoice> {
+        if let Some(session) = session {
+            return session_models(session.read(cx));
+        }
+        let agents = self.panes.keys().filter_map(|id| {
+            let agent = self.pane_agent(*id, cx)?;
+            let agent = agent.read(cx);
+            let models = session_models(agent);
+            (!models.is_empty() && agent.runs_here()).then_some((id, models))
+        });
+        // The same one each time, so that their order stays.
+        let first = agents.min_by_key(|(id, _)| **id);
+        first.map(|(_, models)| models).unwrap_or_default()
+    }
+
+    /// Give the open Profiles the models there are now.
+    pub(super) fn sync_profile_models(&self, cx: &mut Context<Self>) {
+        let Some((Overlay::Profiles(view), _)) = &self.overlay else {
+            return;
+        };
+        let models = self.profile_models(view.read(cx).session(), cx);
+        view.update(cx, |view, cx| view.set_models(models, cx));
     }
 
     /// Show the profiles library `view`, which reads and edits the active
@@ -1529,6 +1556,8 @@ impl Workspace {
             },
         );
         self.show_overlay(Overlay::Profiles(view), subscription, window, cx);
+        // The composer's switch read them before.
+        self.sync_profile_models(cx);
     }
 
     /// Configuration on its Updates page, for the title-bar update pill.

@@ -20,6 +20,7 @@ mod one_input;
 mod pages;
 mod picked;
 mod profile;
+mod profile_models;
 mod question;
 mod refused;
 mod reopened;

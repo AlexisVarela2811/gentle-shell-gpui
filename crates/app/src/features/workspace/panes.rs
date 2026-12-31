@@ -329,6 +329,7 @@ impl Workspace {
                     let (view, dir) = (view.clone(), self.docs_skill_dir(cx));
                     view.update(cx, |view, cx| view.set_skill_dir(dir, cx));
                 }
+                self.sync_profile_models(cx);
                 self.sync_marks(cx);
                 if changed {
                     // An open switcher lists every workspace's activity.

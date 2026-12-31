@@ -346,6 +346,12 @@ impl ProfilesView {
         self.error.as_deref()
     }
 
+    /// The models its picker lists.
+    #[cfg(all(test, unix))]
+    pub(crate) fn models_listed(&self) -> Vec<String> {
+        self.models.iter().map(ModelChoice::route_id).collect()
+    }
+
     /// Whether the stores are read through the tab's Gentle Shell.
     pub(crate) fn on_rpc(&self) -> bool {
         self.is_rpc()
@@ -438,6 +444,11 @@ impl ProfilesView {
     #[cfg(all(test, unix))]
     pub fn folder(&self) -> PathBuf {
         self.cwd.clone()
+    }
+
+    /// The tab it is opened on, when there is one.
+    pub(crate) fn session(&self) -> Option<&Entity<SessionView>> {
+        self.session.as_ref()
     }
 
     pub fn new(

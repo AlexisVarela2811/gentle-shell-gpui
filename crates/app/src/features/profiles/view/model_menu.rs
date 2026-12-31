@@ -2,8 +2,10 @@
 //! knows, grouped by provider, in an island like the composer's picker, with
 //! ↑/↓/Enter/Esc.
 
+use std::rc::Rc;
+
 use crate::shared::button::ActionButton;
-use gentle_core::profiles::{Shared, normalize_model_id};
+use gentle_core::profiles::{ModelChoice, Shared, normalize_model_id};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::component::popover::Popover;
@@ -126,6 +128,31 @@ impl ProfilesView {
                     _ => false,
                 })
                 .unwrap_or(0);
+            self.scroll_to_cursor(&rows);
+        }
+        cx.notify();
+    }
+
+    /// The models there are to pick from are `models` now. The open picker keeps
+    /// the highlight on what it was on: Enter picks what is highlighted.
+    pub(crate) fn set_models(&mut self, models: Vec<ModelChoice>, cx: &mut Context<Self>) {
+        if *self.models == models {
+            return;
+        }
+        let highlighted = self.model_menu.clone().and_then(|key| {
+            let picks = Self::picks(&self.model_rows(&key, cx));
+            Some((key, *picks.get(self.model_cursor)?))
+        });
+        let before = std::mem::replace(&mut self.models, Rc::new(models));
+        if let Some((key, was)) = highlighted {
+            let rows = self.model_rows(&key, cx);
+            let same = |now: &Pick| match (*now, was) {
+                (Pick::Model(now), Pick::Model(was)) => {
+                    self.models[now].route_id() == before[was].route_id()
+                }
+                (now, was) => now == was,
+            };
+            self.model_cursor = Self::picks(&rows).iter().position(same).unwrap_or(0);
             self.scroll_to_cursor(&rows);
         }
         cx.notify();

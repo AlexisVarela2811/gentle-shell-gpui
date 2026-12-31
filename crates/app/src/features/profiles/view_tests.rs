@@ -426,6 +426,27 @@ fn the_providers_by_subscription_are_offered_as_any_other(cx: &mut TestAppContex
     }
 }
 
+/// A list that comes while the picker is open keeps what it highlights, on
+/// whichever row it is now: Enter picks that.
+#[gpui::test]
+fn a_new_list_keeps_what_the_picker_highlights(cx: &mut TestAppContext) {
+    let (view, _, cx) = opened(&["daily"], 900., 16., cx);
+    view.update_in(cx, |view, window, cx| {
+        view.show_profile("daily".into(), cx);
+        view.set_model_menu(Some("my-agent".into()), window, cx);
+        for _ in 0..2 {
+            view.model_menu_key(&Keystroke::parse("down").unwrap(), window, cx);
+        }
+        let first = ModelChoice {
+            provider: "a-new-one".into(),
+            ..models().remove(0)
+        };
+        view.set_models([vec![first], models()].concat(), cx);
+        view.model_menu_key(&Keystroke::parse("enter").unwrap(), window, cx);
+    });
+    assert_eq!(model_of(&view, "my-agent", cx).as_deref(), Some(SOL));
+}
+
 /// S14 and S16: any agent takes Claude, the reviews too, which don't take
 /// Antigravity; the row of all sets that one on the rest and says so.
 #[gpui::test]
