@@ -416,6 +416,56 @@ fn a_session_only_the_other_address_lists_is_not_lost(cx: &mut TestAppContext) {
     assert_eq!(left(&mut home, "\"sidebar-remote-session-here-"), ["old"]);
 }
 
+/// A tab stands in for its session's row only while its own address is
+/// connected: cut, what the other one lists shows beside it, until it is back
+/// or neither lists it now (#1503).
+#[gpui::test]
+fn a_tab_whose_address_is_cut_hides_no_row(cx: &mut TestAppContext) {
+    let far = || [listed("far", Activity::Idle, Some("/srv/app"))];
+    for by_alias in [true, false] {
+        let mut home = Home::pair(cx);
+        let served = serve(far().into(), far().into(), &mut home.cx);
+        let mac = served.1.fingerprint.as_str();
+        let _both = [THIS_MACHINE, mac].map(|machine| home.answers(machine, Some("run"), &far()));
+        if by_alias {
+            act(&home.workspace, &mut home.cx, |ws, window, cx| {
+                let at = SessionRef {
+                    machine: mac.into(),
+                    machine_name: "box".into(),
+                    session: "far".into(),
+                    title: "far".into(),
+                };
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+            });
+        } else {
+            let tab = home.agents[ONE].clone();
+            home.cx
+                .update(|_, cx| tab.update(cx, |tab, _| tab.follow_served(Some("far".into()))));
+        }
+        let (own, other) = match by_alias {
+            true => (mac, THIS_MACHINE),
+            false => (THIS_MACHINE, mac),
+        };
+        let detached = |home: &Home| {
+            home.workspace.read_with(&home.cx, |ws, cx| {
+                let rows = ws.palette_tabs(cx).into_iter();
+                rows.filter_map(|row| Some(row.detached?.machine))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let row = "\"sidebar-remote-session-here-";
+        assert!(detached(&home).is_empty(), "the tab is it");
+        home.drops(own);
+        assert_eq!(detached(&home), [other], "by alias: {by_alias}");
+        assert_eq!(left(&mut home, row), ["far"]);
+        home.drops(other);
+        assert!(detached(&home).is_empty(), "neither is reached");
+        let _back = home.answers(own, Some("run"), &far());
+        assert!(detached(&home).is_empty(), "the tab is it again");
+        assert!(left(&mut home, row).is_empty());
+    }
+}
+
 /// A terminal left running by this computer's other address, which no list of
 /// machines shows any more, stays in the sidebar to be opened or ended: by
 /// its folder, and only while no tab shows it (#1503).
@@ -436,7 +486,9 @@ fn a_terminal_left_by_the_other_address_is_not_lost(cx: &mut TestAppContext) {
     home.redraw();
     let (inside, outside) = (format!("{inside} · in"), "/srv/box · out".to_owned());
     let row = format!("\"detached-relay-terminal-{mac}-");
-    assert_eq!(left(&mut home, &row), [outside.clone(), inside]);
+    let mut both = [outside.clone(), inside];
+    both.sort();
+    assert_eq!(left(&mut home, &row), both);
 
     let (app, _shell) = std::os::unix::net::UnixStream::pair().unwrap();
     let app = Connection::plain(Stream::Unix(app), "server".into()).unwrap();

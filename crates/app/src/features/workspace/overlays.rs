@@ -586,6 +586,20 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_relay_terminal(fingerprint, start, beside, true, window, cx);
+    }
+
+    /// [`Self::open_relay_terminal`]; one attached again to the pane that
+    /// has it shows that pane only with `reveal`.
+    pub(super) fn start_relay_terminal(
+        &mut self,
+        fingerprint: &str,
+        start: crate::features::remote::StartTerminal,
+        beside: Option<PaneId>,
+        reveal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use crate::features::remote::{self, StartTerminal};
         let existing = match &start {
             StartTerminal::Attach(id) => self.relay_terminal_pane(fingerprint, id, cx),
@@ -648,6 +662,14 @@ impl Workspace {
                         remote::refresh_terminals(&machine, cx);
                     }
                     this.show_relay_terminal(machine, title, connection, beside, window, cx);
+                    match reconnecting {
+                        Some(pane) if reveal => this.reveal_pane(pane, window, cx),
+                        // The keyboard was in what it replaced.
+                        Some(pane) if this.home.is_none() && this.focused_pane() == Some(pane) => {
+                            this.focus_active(window, cx)
+                        }
+                        _ => {}
+                    }
                 }
                 Err(why) => window.push_notification(Notification::warning(format!("{why:#}")), cx),
             });
