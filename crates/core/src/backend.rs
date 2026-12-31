@@ -329,6 +329,8 @@ pub fn parse_login_vars(out: &str) -> Vec<(&'static str, String)> {
 /// Windows can read and security tools record. They cross under names of
 /// their own: Windows reads `HTTP_PROXY` and `http_proxy` as one variable,
 /// and WSL sets a `WSLENV` name it doesn't find, compared by case, to empty.
+/// Listed with no flag, they also go back, emptied by the `unset`: with `/u`
+/// a Windows program the agent starts would inherit the values from `wsl.exe`.
 ///
 /// `host` reads this computer's environment: a variable its own `WSLENV`
 /// already forwards, in either case, stays as the user set it for the app.
@@ -356,7 +358,6 @@ pub fn wsl_login_vars(
             wslenv.push(':');
         }
         wslenv.push_str(&carrier);
-        wslenv.push_str("/u");
         script.push_str(&format!(
             r#"[ -z "${carrier}" ] || export {name}="${carrier}"; unset {carrier}; "#
         ));
@@ -879,7 +880,8 @@ ALL_PROXY=http://not-exported
             (wslenv.1.clone(), values)
         };
         let all: Vec<_> = vars.iter().map(|(_, value)| value.clone()).collect();
-        let own = "GENTLE_LOGIN_VAR_0/u:GENTLE_LOGIN_VAR_1/u:GENTLE_LOGIN_VAR_2/u";
+        // No flag: with `/u`, Windows programs started there got the values.
+        let own = "GENTLE_LOGIN_VAR_0:GENTLE_LOGIN_VAR_1:GENTLE_LOGIN_VAR_2";
         assert_eq!(carried(""), (own.to_string(), all.clone()));
         // Only from WSL to Windows, or named without a value: not forwarded.
         for kept in ["HTTPS_PROXY/w", "NODE_EXTRA_CA_CERTS/p"] {
@@ -888,7 +890,7 @@ ALL_PROXY=http://not-exported
         assert_eq!(
             carried("KEEP/p:https_proxy/u "),
             (
-                "KEEP/p:https_proxy/u:GENTLE_LOGIN_VAR_0/u".to_string(),
+                "KEEP/p:https_proxy/u:GENTLE_LOGIN_VAR_0".to_string(),
                 vec!["/ca.pem".to_string()]
             )
         );
