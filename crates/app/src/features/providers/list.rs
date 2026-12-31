@@ -8,8 +8,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use pi_rpc::ProviderInfo;
 
-use super::render::badge;
-use super::{Mode, ProvidersView};
+use super::render::{badge, notice};
+use super::{Agent, Mode, ProvidersView};
 use crate::shared::language;
 use crate::shared::ui;
 
@@ -29,7 +29,15 @@ impl ProvidersView {
             ("providers.group.subscriptions", Vec::new()),
             ("providers.group.api_keys", Vec::new()),
         ];
+        let mut use_notice = None;
         for provider in matching {
+            match Agent::of_provider(&provider.id) {
+                Some(Agent::Claude) => use_notice = Some("providers.agent.claude_use"),
+                Some(Agent::Antigravity) if use_notice.is_none() => {
+                    use_notice = Some("providers.agent.use");
+                }
+                _ => {}
+            }
             let group = if provider.configured {
                 0
             } else if provider.oauth.is_some() || provider.install || provider.checking {
@@ -63,6 +71,14 @@ impl ProvidersView {
                 ));
         }
         let mut column = v_flex().gap_4();
+        if self.mode != Mode::Logout
+            && let Some(key) = use_notice
+        {
+            column = column.child(
+                notice(IconName::Info, ui::muted(), language::text(cx, key))
+                    .debug_selector(move || key.into()),
+            );
+        }
         for (title, list) in groups {
             if list.is_empty() {
                 continue;

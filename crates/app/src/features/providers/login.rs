@@ -521,6 +521,16 @@ mod tests {
             let shown = label(cx, &format!("oauth-{}", row.id));
             assert_eq!(shown.as_deref(), Some(*says), "{}", row.id);
         }
+        // One notice for the whole list, including Claude account switching.
+        assert!(cx.debug_bounds("providers.agent.claude_use").is_some());
+        assert!(cx.debug_bounds("providers.agent.use").is_none());
+        view.update(cx, |this, cx| {
+            this.providers = vec![rows[1].0.clone()];
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("providers.agent.claude_use").is_none());
+        assert!(cx.debug_bounds("providers.agent.use").is_some());
     }
 
     /// The page the program opened on this computer isn't opened again.

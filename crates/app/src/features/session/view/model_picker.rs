@@ -98,6 +98,24 @@ impl SessionView {
                             .whitespace_normal()
                             .child(self.missing_says(missing, cx)),
                     )
+                    .when(sign_in.is_some(), |column| {
+                        let selector = format!("model-use-{provider}");
+                        column.child(
+                            div()
+                                .debug_selector(move || selector.clone())
+                                .text_xs()
+                                .text_color(ui::muted())
+                                .whitespace_normal()
+                                .child(language::text(
+                                    cx,
+                                    if agent == Some(Agent::Claude) {
+                                        "providers.agent.claude_use"
+                                    } else {
+                                        "providers.agent.use"
+                                    },
+                                )),
+                        )
+                    })
                     .children(sign_in),
             )
     }
