@@ -292,7 +292,8 @@ impl Global for Remote {}
 /// (`GENTLE_SHELL_GPUI_DATA_DIR`) gets a server of its own, in its folder.
 /// Without it, an installed app downloads it beside itself from its own
 /// release, once per run (`app_update::repair_server`): an update by
-/// 0.1.31's updater brought only the app. Else how to get it: a
+/// 0.1.31's updater brought only the app. So it does with one older than
+/// itself. Else how to get it: a
 /// development build (the app's folder is Cargo's, which keeps its
 /// `.cargo-lock` there) builds it. Blocking: it runs on the thread that
 /// reaches this machine.
@@ -310,6 +311,14 @@ pub(crate) fn this_machine_server() -> anyhow::Result<(PathBuf, Vec<(String, std
         .as_deref()
         .map(|dir| dir.join(name))
         .filter(|program| program.is_file());
+    // An update that couldn't replace the server left the one of the version
+    // before. Brought back the same way; until it can be, that one serves,
+    // and Configuration says it is older.
+    if let Some(program) = &beside
+        && pi_rpc::remote::local::older_program(program, env!("CARGO_PKG_VERSION"))
+    {
+        let _ = crate::features::app_update::repair_server();
+    }
     let program = match beside.or_else(|| pi_rpc::find_program("gentle-shell-server")) {
         Some(program) => program,
         None if folder

@@ -616,6 +616,7 @@
   "settings.remote.agents.old_sessions": "{n} sessions on {} can’t be written to, because their agents started with an older Gentle Shell. Type /reload in each one to start it again.",
   "settings.remote.machines.section": "Machines",
   "settings.remote.machines.this_machine_server": "Its own gentle-shell-server",
+  "settings.remote.machines.server_older": "This server is version {server}, older than the app ({app}): an update couldn't replace it. Install Gentle Shell again to update it.",
   "settings.remote.machines.hint": "This machine and the other machines this computer reaches; this machine's sessions are under Workspaces in the sidebar. To add a machine, paste the pairing link created on it, or enter the address of a machine running gentle-shell-server: its SSH address (user@host; this computer's ssh logs in with your keys) or its tailnet address (tailscale://host, when it runs with --tailnet). Sessions you start there keep running when you disconnect.",
   "settings.remote.machines.add_title": "Add a machine",
   "settings.remote.machines.add_placeholder": "gentle-shell://pair?…, user@host or tailscale://host",

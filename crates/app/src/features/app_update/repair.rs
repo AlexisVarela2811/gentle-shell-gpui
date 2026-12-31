@@ -1,4 +1,5 @@
-//! Bringing back a missing `gentle-shell-server`. An app updated by an
+//! Bringing back a missing `gentle-shell-server`, or one an update couldn't
+//! replace, older than the app. An app updated by an
 //! updater that replaced only its program (0.1.31's, on Windows and Linux)
 //! has no server beside it, and local tabs run their agents only there.
 //! Once per run, such an installed app with a stable version downloads its
@@ -29,7 +30,7 @@ use super::{BINARY, CURRENT, Problem, Words, fail};
 const NOT_PLACED: &str = "Couldn't put the server beside the app";
 
 /// The `gentle-shell-server` this app brought beside itself, tried once per
-/// run, the first time none is found; why not otherwise, as a tab says it.
+/// run, the first time none is found or an older one is; why not otherwise, as a tab says it.
 /// Blocking: call it off the UI thread.
 pub fn repair_server() -> Result<PathBuf, String> {
     static REPAIRED: OnceLock<Result<PathBuf, String>> = OnceLock::new();
