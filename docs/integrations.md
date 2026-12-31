@@ -174,7 +174,7 @@ Agents, terminals, git and Setup can run on this computer (the default), in a WS
 
 ## Homes: `crates/pi-rpc/src/home.rs`
 
-`resolve_homes() -> Homes { agent, config }` replicates gentle-pi's `resolveHome` (`lib/gentle-shell-launcher.ts`). It is cached until the `Stamp` of the launcher config (`launcher_config_path()`: `GENTLE_SHELL_CONFIG` or `~/.gentle-shell/config.json`) changes.
+`resolve_homes() -> Homes { agent, config }` replicates gentle-pi's `resolveHome` (`lib/gentle-shell-launcher.ts`). It is cached until the `Stamp` of the launcher config (`launcher_config_path()`: `GENTLE_SHELL_CONFIG` or `~/.gentle-shell/config.json`) or its path changes, or an install in its own folder appears or goes.
 
 gentle-ai's managed install, when it is the launcher a launch runs (`chosen_managed_install`, the same order as `resolve_backend`), fixes both, whatever the app inherited, as its launch environment does: `agent` = `<root>/agent` (or `Agent` from `installation.json` on Unix), `config` = `<root>/config` (not `config/gentle-ai`: it sets `GENTLE_PI_CONFIG_HOME`), and the launcher config is `<root>/config/gentle-shell.json`. On macOS and Linux the PATH is searched for this only when a whole Unix managed install exists (registered in `~/.gentle-ai/shell-installs.json` or in the default folder): the homes follow it when the PATH finds its symlink or nothing, and stay the npm/pnpm launcher's when the PATH finds that. A managed install reached only through the PATH, outside those folders, is launched correctly but these homes do not follow it.
 

@@ -3464,6 +3464,58 @@ mod managed_tests {
         Layout { dir, root, shim }
     }
 
+    /// Installed while the app runs, with no launcher config file before or
+    /// after: the homes are the new install's at once (#1509).
+    #[test]
+    #[cfg(unix)]
+    fn an_install_that_appears_moves_the_homes_at_once() {
+        const CHILD: &str = "PI_RPC_TEST_HOMES_DIR";
+        let homes = crate::home::this_computer_homes;
+        if let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) {
+            let own = dir.join(".gentle-shell");
+            assert_eq!(homes().config, own.join("gentle-ai"));
+
+            let root = dir.join(".local/share/gentle-shell/install");
+            std::fs::rename(dir.join("later"), &root).unwrap();
+            assert_eq!(homes().agent, root.join("agent"), "gentle-ai's");
+
+            std::fs::create_dir_all(own.join("bin")).unwrap();
+            std::fs::write(own.join("bin/gentle-shell"), "").unwrap();
+            assert_eq!(homes().agent, own.join("agent"), "self-contained");
+            std::fs::remove_dir_all(&root).unwrap();
+            assert_eq!(homes().config, own.join("config/gentle-ai"));
+
+            std::fs::remove_dir_all(own.join("bin")).unwrap();
+            assert_eq!(homes().config, own.join("gentle-ai"), "removed");
+            return;
+        }
+        let layout = unix_layout("memo");
+        std::fs::rename(&layout.root, layout.dir.join("later")).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "launch::managed_tests::an_install_that_appears_moves_the_homes_at_once",
+                "--nocapture",
+            ])
+            .env(CHILD, &layout.dir)
+            .env("HOME", &layout.dir)
+            .env("SHELL", "/bin/false")
+            .env("PATH", layout.dir.join("nothing"))
+            .env_remove("GENTLE_SHELL_ARGS")
+            .env_remove("GENTLE_SHELL_BIN")
+            .env_remove("GENTLE_SHELL_CONFIG")
+            .env_remove("GENTLE_SHELL_HOME")
+            .env_remove("GENTLE_PI_CONFIG_HOME")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     #[test]
     fn the_unix_managed_install_runs_its_own_node_in_its_own_homes() {
         let layout = unix_layout("launch");
