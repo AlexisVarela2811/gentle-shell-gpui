@@ -99,12 +99,20 @@ fn hooks<'a>(binaries: &'a Binaries, user: Option<&'a Path>) -> &'a Path {
 /// build it change with this crate's version.
 fn made_with(binaries: &Binaries, user: Option<&Path>, overlay: &[(&str, &str)]) -> String {
     let text = |path: &Path| path.to_string_lossy().into_owned();
+    // An update leaves Engram at the same path, and asking its version would
+    // run it for every session.
+    let file = |path: &Path| {
+        let file = path.metadata().ok()?;
+        let modified = file.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+        Some((file.len(), modified.as_secs()))
+    };
     let record = json!({
         "app": env!("CARGO_PKG_VERSION"),
         "gentleAi": binaries.gentle_ai.version,
         "gentleAiSha256": binaries.gentle_ai.sha256,
         "gentleAiPath": text(&binaries.gentle_ai.path),
         "engram": binaries.engram.as_deref().map(text),
+        "engramFile": binaries.engram.as_deref().and_then(file),
         "designSkillsSha256": binaries.design.as_ref().map(|skills| &skills.sha256),
         "hooksGentleAi": text(hooks(binaries, user)),
         "engramSetup": binaries.engram_setup,
@@ -376,6 +384,20 @@ mod tests {
             stand_in.update(&[]).unwrap_err(),
             "couldn't generate the harness",
         );
+    }
+
+    /// gentle-ai writes the hooks that the installed Engram knows.
+    #[test]
+    fn an_engram_updated_in_its_place_makes_another_version() {
+        let mut stand_in = StandIn::new();
+        let engram = stand_in.dir.0.join("engram");
+        std::fs::write(&engram, "3.9.1").unwrap();
+        stand_in.binaries.engram = Some(engram.clone());
+        let out = stand_in.update(&[]).unwrap();
+        let current = || current(&stand_in.root, &stand_in.binaries, None, &[]);
+        assert_eq!(current(), Some(out));
+        std::fs::write(&engram, "3.10.0").unwrap();
+        assert_eq!(current(), None);
     }
 
     #[test]
