@@ -157,6 +157,8 @@ pub struct Machine {
     shell_folders: ShellFolders,
     /// The system its server runs on, as its `hello` said.
     os: Option<String>,
+    /// The version of its server, as its `hello` said.
+    server: Option<String>,
     /// The run of its server, as its last `hello` said; none from one that
     /// doesn't say.
     instance: Option<String>,
@@ -816,6 +818,11 @@ impl Machine {
         self.os.as_deref()
     }
 
+    /// The version of its server, as its last `hello` said.
+    pub fn server(&self) -> Option<&str> {
+        self.server.as_deref()
+    }
+
     /// Whether its folders compare without case: its own file system, as
     /// its `hello` said which system its server runs on.
     pub fn ignore_case(&self) -> bool {
@@ -912,6 +919,7 @@ impl Machine {
             terminal_refresh: 0,
             shell_folders: ShellFolders::default(),
             os: None,
+            server: None,
             instance: None,
             same_run: None,
             first_host_recovery: false,
@@ -2284,6 +2292,7 @@ fn attached(
     machine.answers_listed = plain::answers_listed(hello);
     machine.first_host_recovery = plain::supports_first_host_recovery(hello);
     machine.os = plain::server_os(hello).map(str::to_string);
+    machine.server = hello["server"].as_str().map(str::to_string);
     machine.instance = hello["instance"].as_str().map(str::to_string);
     machine.exec = plain::runs_exec(hello);
     machine.engram = plain::runs_engram(hello);
@@ -3490,6 +3499,7 @@ fn unreached(saved: Saved, state: State) -> Machine {
         terminal_refresh: 0,
         shell_folders: ShellFolders::default(),
         os: None,
+        server: None,
         instance: None,
         same_run: None,
         first_host_recovery: false,
