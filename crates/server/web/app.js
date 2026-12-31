@@ -4030,6 +4030,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
     loadedAnswer: null, // the `timestamp` of the snapshot's newest answer, until another one comes
     questions: new Map(), // id -> {req, busy, error, done, draft}
     working: false,
+    interrupted: false, // its server's stop cut the last turn, and it hasn't run since
     startedAt: null,
     loaded: false,
     start: '', // the snapshot's conversation, and where it starts (`historyBefore`)
@@ -4248,7 +4249,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
       c.tools.set(item.id, item);
       noteTool(item);
     }
-    if (snap?.interrupted) push({ kind: 'notice', tone: 'warn', text: ui('turn_interrupted') });
+    c.interrupted = Boolean(snap?.interrupted);
     c.working = streaming;
     // The host says how many wait, not which: none left is all it can tell.
     if (snap?.state?.pendingMessageCount === 0) {
@@ -4295,6 +4296,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
   function applyRecord(r) {
     switch (r?.type) {
       case 'agent_start':
+        c.interrupted = false;
         c.working = true;
         if (c.startedAt == null) c.startedAt = Date.now();
         break;
@@ -4467,7 +4469,7 @@ export function conversation(machineId, sessionId) {
     sending: false,
     reloading: false, // `/reload` is restarting its agent
     switching: false, // `/resume` asked for another conversation
-    lost: false, // its server stopped: `seek` looks for it
+    lost: false, // why its server stopped sending it: `seek` looks for it
     seeking: 0, // the timer of its next look
     tries: 0, // looks since its machine was last away, or it last came
     replaced: null, // and the one on screen may not be the session's any more: 'waiting' for its snapshot, or 'loaded' and not drawn yet
@@ -4514,6 +4516,7 @@ export function conversation(machineId, sessionId) {
   const earlier = h('div', { class: 'earlier' });
   earlier.dataset.mark = '';
   const ended = h('section', { class: 'ended', role: 'status', hidden: true });
+  const cut = h('p', { class: 'cut line warn', role: 'status', hidden: true });
   const asks = h('section', { class: 'asks', 'aria-label': 'Questions from the agent' });
   // The working strip: only its words are a live region; the clock ticks outside it.
   const stripIcon = h('span', { 'aria-hidden': 'true' });
@@ -4560,7 +4563,7 @@ export function conversation(machineId, sessionId) {
     h('header', { class: 'convhead' }, backLink(), h('div', { class: 'tw' }, title, machineChip), detailsButton),
     strip,
     h('main', {},
-      tx, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
+      tx, cut, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
   );
   // At the transcript's end while its conversation is on its way: the first
   // one, or the one `/resume` chose.
@@ -4979,6 +4982,9 @@ export function conversation(machineId, sessionId) {
 
   function drawChrome() {
     if (left) return;
+    const says = c.interrupted && !c.gone ? ui('turn_interrupted') : '';
+    cut.hidden = !says;
+    if (cut.textContent !== says) cut.textContent = says;
     drawHeader();
     const { machine } = meta();
     const off = machine?.status === 'unreachable';
@@ -5851,29 +5857,24 @@ export function conversation(machineId, sessionId) {
       ended(data) {
         // The browser reconnects by itself if the restart then fails.
         if (c.reloading) return;
-        // Its server stopped, and brings the session back when it returns.
-        if (data?.lost && c.tries < LOST_TRIES) {
-          found();
-          c.lost = true;
-          c.working = false;
+        found();
+        c.working = false;
+        if (data?.lost) {
+          // Its server stopped, and brings the session back when it returns.
+          c.lost = data.reason || true;
           c.linked = false;
           live.pause();
-          showBanner();
-          schedule();
-          drawChrome();
-          seek(1000 * 2 ** c.tries);
-          return;
+          seek(true);
+        } else {
+          c.ended = data?.reason || true;
+          c.replaced = null;
+          live.close();
+          c.linked = true;
         }
-        found();
-        c.ended = data?.reason || true;
-        c.working = false;
-        c.replaced = null;
-        live.close();
-        c.linked = true;
         showBanner();
         // The host may end a stream before any conversation came: nothing is
         // loading any more, the card above the composer says why.
-        if (!c.loaded) {
+        if (c.ended && !c.loaded) {
           c.loaded = true;
           c.reset = true;
         }
@@ -5898,24 +5899,34 @@ export function conversation(machineId, sessionId) {
 
   // What becomes of a lost session. The list and its stream come in any order,
   // so each time either speaks it is decided from what both say now:
-  // - its machine isn't connected, or the list is old: wait for the list;
-  // - it is, and lists the session: follow it, after `wait`, as the list may
-  //   not have noticed the stop yet;
+  // - its machine isn't connected, or the list is old: wait for the list. The
+  //   tries start over, also while one is under way, and one said to be over
+  //   for having none left is looked for again;
+  // - it is, and lists the session: follow it, later if it was `just` lost, as
+  //   the list may not have noticed the stop yet; with no tries left, over;
   // - it is, and has listed all it has without it: over (`checkGone`).
-  function seek(wait = 0) {
-    if (!c.lost) return;
+  function seek(just = false) {
     const { machine, session } = meta();
     if (!state.linked || machine?.status !== 'connected') {
       clearTimeout(c.seeking);
       c.seeking = 0;
       c.tries = 0;
-    } else if (session && !c.seeking) {
+      if (c.lost && c.ended) {
+        c.ended = null;
+        c.linked = false;
+        showBanner();
+      }
+    } else if (c.lost && !c.ended && session && !c.seeking) {
       const again = () => {
         found();
         c.tries++;
         live.reopen();
       };
-      if (wait) c.seeking = setTimeout(again, wait);
+      if (c.tries >= LOST_TRIES) {
+        c.ended = c.lost;
+        c.replaced = null;
+        c.linked = true;
+      } else if (just) c.seeking = setTimeout(again, 1000 * 2 ** c.tries);
       else again();
     }
     checkGone();

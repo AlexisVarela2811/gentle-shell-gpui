@@ -1927,10 +1927,13 @@ impl Server {
             return;
         };
         let renamed = name.is_some_and(|name| session.rename(&name));
-        let another = file.is_some() && session.session_file != file;
+        let another = file
+            .as_deref()
+            .is_some_and(|file| !same_file(session.session_file.as_deref(), file));
         let unlisted =
             file.is_some() && session.told.file(another && session.session_file.is_some());
         session.told.state(&data);
+        let was_interrupted = session.interrupted;
         if another {
             // A turn cut in the conversation it left is not this one's.
             session.interrupted &= session.session_file.is_none();
@@ -1939,8 +1942,9 @@ impl Server {
         } else if !renamed {
             return;
         }
+        let interrupted = session.interrupted;
         state.persist(&self.saved_path());
-        if renamed || unlisted {
+        if renamed || unlisted || interrupted != was_interrupted {
             state.announce();
         }
         crate::intercom::settle(self);
@@ -4897,7 +4901,9 @@ impl Server {
                 session.work = Work::track(&process);
                 session.process = Some(process);
                 session.ended = None;
-                session.interrupted &= session.session_file == resume;
+                session.interrupted &= resume
+                    .as_deref()
+                    .is_some_and(|file| same_file(session.session_file.as_deref(), file));
                 session.session_file = resume;
                 session.since = now_ms();
                 session.awake_since = Instant::now();
@@ -4944,6 +4950,9 @@ impl Server {
                     let mut state = self.state.lock().unwrap();
                     if let Some(session) = state.live(id, generation) {
                         session.sync_work();
+                        if session.told.left() {
+                            self.remember_file_later(id);
+                        }
                         if !request.method.is_dialog() {
                             let told = session.told.changed();
                             let unfinished = session.unfinished();
@@ -5398,6 +5407,14 @@ fn browse(path: &str) -> Result<(String, Vec<wire::FolderEntry>), String> {
     wire::read_folder(path, paths::home().as_deref())
 }
 
+/// Whether `file` is the conversation `known`, however each is spelled: an
+/// agent may name it by the real path of a folder opened through a link
+/// (macOS's `/tmp` is one).
+fn same_file(known: Option<&str>, file: &str) -> bool {
+    let real = |path: &str| dunce::canonicalize(path).ok();
+    known.is_some_and(|known| known == file || real(known).is_some_and(|k| real(file) == Some(k)))
+}
+
 /// Why an agent that stopped failed, or `None` when its end is no failure:
 /// a client closed it, the server is stopping, or it exited with 0.
 fn ended_by(exit: Option<Option<i32>>, asked: bool) -> Option<String> {
@@ -5540,7 +5557,7 @@ impl Forwarder {
                         record["data"].clone(),
                         questions,
                     );
-                    if self.interrupted() {
+                    if self.interrupted(&snapshot["state"]) {
                         snapshot["interrupted"] = json!(true);
                     }
                     if let Some(history) = &self.paging {
@@ -5635,13 +5652,21 @@ impl Forwarder {
         snapshot
     }
 
-    /// Whether a server's stop cut its session's last turn.
-    fn interrupted(&self) -> bool {
+    /// Whether a server's stop cut the last turn of what a snapshot with
+    /// `state` shows: not one that runs again already, nor another
+    /// conversation the server hasn't heard of yet.
+    fn interrupted(&self, state: &Value) -> bool {
+        let file = state["sessionFile"].as_str();
+        if state["isStreaming"] == true {
+            return false;
+        }
         self.server.upgrade().is_some_and(|server| {
             let mut state = server.state.lock().unwrap();
-            state
-                .session(&self.session)
-                .is_some_and(|session| session.interrupted)
+            state.session(&self.session).is_some_and(|session| {
+                let known = session.session_file.as_deref();
+                session.interrupted
+                    && (known.is_none() || file.is_none_or(|file| same_file(known, file)))
+            })
         })
     }
 
@@ -5726,8 +5751,12 @@ impl Forwarder {
                     && Arc::ptr_eq(current, &ours)
                 {
                     session.sync_work();
+                    let left = session.told.left();
                     if session.told.changed() {
                         state.touched(&self.session);
+                    }
+                    if left {
+                        server.remember_file_later(&self.session);
                     }
                 }
                 drop(state);

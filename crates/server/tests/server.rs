@@ -5565,10 +5565,14 @@ fn a_stop_says_what_it_cut_whatever_the_order() {
     ];
     let scratch = Scratch::new("stop-order");
     let saved = scratch.0.join("state/sessions.json");
+    // Opened through a link, whose real path is what an agent names its
+    // conversation by: still the same one.
+    let link = scratch.0.join("link");
+    std::os::unix::fs::symlink(&scratch.0, &link).unwrap();
     std::fs::create_dir_all(scratch.0.join("state")).unwrap();
     let mut before = Vec::new();
     for (n, (old, plays, reads, exiting, ..)) in cases.iter().enumerate() {
-        let folder = scratch.0.join(format!("s{n}"));
+        let folder = link.join(format!("s{n}"));
         std::fs::create_dir_all(&folder).unwrap();
         let file = folder.join("conversation.jsonl");
         for (name, text) in [
@@ -5587,11 +5591,13 @@ fn a_stop_says_what_it_cut_whatever_the_order() {
     std::fs::write(&saved, Value::Array(before).to_string()).unwrap();
     let client = scratch.client();
     for (n, (_, plays, ..)) in cases.iter().enumerate() {
+        let id = format!("s{n}");
+        client.send(&relay::attach(&id)).unwrap();
+        // It answers, so it is ready to play its part at the exit too.
+        next(&client, "snapshot");
         if plays.is_empty() {
             continue;
         }
-        let id = format!("s{n}");
-        client.send(&relay::attach(&id)).unwrap();
         let play = relay::request(&id, "1", json!({"type": "before"}));
         client.send(&play).unwrap();
         next(&client, "response");
@@ -5645,6 +5651,82 @@ fn a_server_killed_while_it_restores_loses_no_session() {
     server.kill();
     let left: Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
     assert_eq!(left.as_array().unwrap().len(), 40);
+}
+
+/// What a stop cut is of one conversation: `/new` and the like leave it, and
+/// neither the list, nor whoever attaches, nor the next server says it of the
+/// other. What isn't a turn, nor another conversation, leaves it said.
+#[test]
+fn an_interruption_stays_with_its_conversation() {
+    let scratch = Scratch::new("cut-moved");
+    let kinds = ["new_session", "switch_session", "fork", "clone"];
+    let stay = ["refused", "cancelled", "reload", "sleep"];
+    std::fs::create_dir_all(scratch.0.join("state")).unwrap();
+    let list: Vec<Value> = kinds
+        .iter()
+        .chain(&stay)
+        .map(|name| {
+            let folder = scratch.0.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            let file = folder.join("conversation.jsonl");
+            std::fs::write(&file, "").unwrap();
+            json!({"id": name, "title": "t", "cwd": folder, "sessionFile": file,
+                "interrupted": true})
+        })
+        .collect();
+    let saved = scratch.0.join("state/sessions.json");
+    std::fs::write(&saved, Value::Array(list).to_string()).unwrap();
+    let server = Killable::run(&scratch, &[]);
+    let client = scratch.client();
+    let flagged = |entry: &Value| entry["interrupted"] == true;
+    let snapshot = |session: &str| {
+        let other = scratch.client();
+        other.send(&relay::attach(session)).unwrap();
+        next(&other, "snapshot")["interrupted"] == true
+    };
+    let asks = |session: &str, command: Value| {
+        client.send(&relay::attach(session)).unwrap();
+        next(&client, "snapshot");
+        client.send(&relay::request(session, "1", command)).unwrap();
+        next(&client, "response");
+    };
+    for kind in kinds {
+        std::fs::write(scratch.0.join(kind).join("file-name"), "newer").unwrap();
+        asks(kind, json!({"type": kind}));
+        assert!(!snapshot(kind), "{kind}");
+        client.send(&json!({"type": "list"})).unwrap();
+        entry_where(&client, kind, |entry| !flagged(entry));
+    }
+    asks("refused", json!({"type": "new_session", "tag": "refuse"}));
+    std::fs::write(scratch.0.join("cancelled/moved"), r#"{"cancelled":true}"#).unwrap();
+    asks("cancelled", json!({"type": "new_session"}));
+    let folder = scratch.0.join("reload");
+    let file = folder.join("conversation.jsonl");
+    let reload = relay::restart(
+        "reload",
+        folder.to_str().unwrap(),
+        None,
+        Some(file.to_str().unwrap()),
+    );
+    client.send(&reload).unwrap();
+    client.send(&relay::hibernate("sleep")).unwrap();
+    entry_where(&client, "sleep", |entry| entry["hibernated"] == true);
+    for name in stay {
+        client.send(&json!({"type": "list"})).unwrap();
+        assert!(flagged(&entry_where(&client, name, |_| true)), "{name}");
+        assert!(snapshot(name), "{name}");
+    }
+    server.kill();
+    let saved: Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    for entry in saved.as_array().unwrap() {
+        let id = entry["id"].as_str().unwrap();
+        let newer = entry["sessionFile"]
+            .as_str()
+            .unwrap()
+            .ends_with("newer.jsonl");
+        let moved = kinds.contains(&id);
+        assert_eq!((flagged(entry), newer), (!moved, moved), "{entry}");
+    }
 }
 
 /// `/new` starts a conversation without a run: the stop asks which one each

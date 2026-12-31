@@ -3167,6 +3167,12 @@ impl Render for SessionView {
                                     d.children(self.render_todo_board(rem_size, cx))
                                 })
                                 .children(self.render_path_menu(cx))
+                                .children(self.interrupted.then(|| {
+                                    let told = language::text(cx, "session.events.interrupted");
+                                    notice_card(NoticeLevel::Warning, &told)
+                                        .flex_none()
+                                        .debug_selector(|| "turn-interrupted".into())
+                                }))
                                 .child(composer),
                         ),
                 )

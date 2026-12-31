@@ -4410,11 +4410,43 @@ test('a session whose server stopped is followed again once its machine is back,
   assert.equal(following().length, 2);
   following()[1].fire('snapshot', { messages, state: { isStreaming: false }, questions: [], interrupted: true });
   await settle();
-  assert.match(textOf(classed(root, 'tx')[0]), /ship it.*The last turn was interrupted: the server stopped/s);
+  assert.match(textOf(classed(root, 'tx')[0]), /ship it/);
+  assert.match(cutOf(root), /The last turn was interrupted: the server stopped/);
   assert.equal(classed(root, 'ended')[0].hidden, true);
   assert.equal(classed(root, 'composer')[0].hidden, false, 'and it can be written to');
   feeds(studio([{ ...listed, state: 'idle', restored: true, interrupted: true }]));
   assert.equal(following().length, 2, 'followed once');
+});
+
+// The line that says the last turn was cut, or nothing.
+const cutOf = (root) => classed(root, 'cut').filter((el) => !el.hidden).map(textOf).join('');
+
+test('the interruption is said until the session runs again, whoever asked, and only of its conversation', async (t) => {
+  const { root, sources } = conversationOf(t, { id: 's5', state: 'idle', title: 'Deploy', cwd: '/work/api' });
+  const stream = sources.find((s) => s.url.startsWith('api/session'));
+  const snapshot = (interrupted) => stream.fire('snapshot', { messages: [{ role: 'user', content: 'ship it' }], state: {}, questions: [], ...(interrupted && { interrupted }) });
+  const record = (type, more) => stream.fire('record', { type, ...more });
+  const steps = [
+    [() => snapshot(true), true],
+    // Attached again, or read again: still so, and said once.
+    [() => snapshot(true), true],
+    // None of these is a turn.
+    [() => record('compaction_start'), true],
+    [() => record('queue_update', { steering: [] }), true],
+    [() => record('agent_start'), false],
+    [() => record('message_start', { message: { role: 'user', content: 'go on' } }), false],
+    [() => record('agent_settled'), false],
+    [() => snapshot(false), false],
+    [() => snapshot(true), true],
+    // Another conversation (`/new`, `/resume`): the host says it has none.
+    [() => snapshot(false), false],
+  ];
+  for (const [i, [step, says]] of steps.entries()) {
+    step();
+    await settle();
+    assert.equal(/^The last turn was interrupted[^]*to go on\.$/.test(cutOf(root)), says, `step ${i}`);
+    assert.doesNotMatch(textOf(classed(root, 'tx')[0]), /interrupted/);
+  }
 });
 
 // The session's stream and the machines' list are separate connections: what
@@ -4474,8 +4506,54 @@ test('a session whose server stopped is followed again once its machine is back,
         const over = !classed(root, 'ended')[0].hidden || /This session isn’t there/.test(root.textContent);
         assert.equal(over, list === 'without');
         assert.equal(view.streamDown(), false, 'nothing is left reconnecting');
-        if (list === 'back') assert.match(textOf(classed(root, 'tx')[0]), /ship it.*The last turn was interrupted/s);
+        if (list === 'back') {
+          assert.match(textOf(classed(root, 'tx')[0]), /ship it/);
+          assert.match(cutOf(root), /The last turn was interrupted/);
+        }
         assert.equal(following().at(-1).readyState, list === 'back' ? 1 : EventSource.CLOSED);
+      });
+    }
+  }
+
+  // Its machine goes away during a try, or just before or after that try is
+  // lost: the tries start over, whichever number it was.
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    for (const heard of [['away', 'lost', 'back'], ['lost', 'away', 'back'], ['away', 'back', 'lost'], ['away', 'lost', 'unread', 'back']]) {
+      test(`a session is followed again when its machine goes away during try ${attempt}: ${heard.join(', ')}`, async (t) => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const { root, view, sources } = conversationOf(t, listed);
+        const following = () => sources.filter((s) => s.url.startsWith('api/session'));
+        const lose = () => following().at(-1).fire('ended', { reason: 'the server stopped', lost: true });
+        const pass = async (seconds) => {
+          for (let i = 0; i < seconds; i += 1) {
+            t.mock.timers.tick(1000);
+            await settle();
+          }
+        };
+        following()[0].fire('snapshot', { messages: [{ role: 'user', content: 'ship it' }], state: {}, questions: [] });
+        lose();
+        for (let n = 1; following().length <= attempt; n += 1) {
+          assert.ok(n < 60, 'tried again');
+          await pass(1);
+          if (following().length <= attempt && following().at(-1).readyState === 1) lose();
+        }
+        for (const step of heard) {
+          if (step === 'lost') lose();
+          else {
+            app.state.machines = [LISTS[step]()];
+            view.machines();
+          }
+          await settle();
+        }
+        await pass(20);
+        const stream = following().at(-1);
+        assert.equal(stream.readyState, 1, 'followed again');
+        stream.fire('open');
+        stream.fire('snapshot', { messages: [{ role: 'user', content: 'ship it' }], state: {}, questions: [], interrupted: true });
+        await settle();
+        assert.equal(classed(root, 'ended')[0].hidden, true);
+        assert.equal(view.streamDown(), false);
+        assert.match(cutOf(root), /The last turn was interrupted/);
       });
     }
   }

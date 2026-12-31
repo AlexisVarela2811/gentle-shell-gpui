@@ -442,48 +442,58 @@ fn seed_jobs(
     });
 }
 
-/// #703: the server says its stop cut the turn: the tab says so under what
-/// the conversation has, once however often it attaches, until it ran again.
+/// #703: the server says its stop cut the turn: the tab says so over the
+/// composer, however often it attaches and with an empty conversation too,
+/// until the session runs again, whoever asked, or it has another one.
 #[gpui::test]
-fn a_turn_a_server_stop_cut_is_said_after_its_conversation(cx: &mut TestAppContext) {
-    use gentle_core::transcript::{Item, ToolStatus};
-    let (view, cx) = tab(cx);
-    let mut snapshot = json!({"type": pi_rpc::remote::SNAPSHOT, "messages": [
-            {"role": "user", "content": "deploy it"},
-            {"role": "assistant", "stopReason": "toolUse", "content": [
-                {"type": "toolCall", "id": "c1", "name": "bash", "arguments": {}}]},
-        ], "state": {"sessionId": "s1", "isStreaming": false}, "interrupted": true});
-    let told = |view: &Entity<SessionView>, cx: &mut VisualTestContext| {
-        view.read_with(cx, |view, cx| {
-            let interrupted = crate::shared::language::text(cx, "session.events.interrupted");
-            let items = &view.transcript.items;
-            assert!(matches!(&items[1..], [_, Item::Tool { status, .. }, ..]
-                if *status == ToolStatus::Failed));
-            let said =
-                |item: &&Item| matches!(item, Item::Notice { text, .. } if *text == interrupted);
-            (
-                items.iter().filter(said).count(),
-                items.last().is_some_and(|item| said(&item)),
-            )
-        })
-    };
-    for _ in 0..2 {
-        view.update(cx, |view, cx| view.apply_snapshot(&snapshot, cx));
-        assert_eq!(told(&view, cx), (1, true));
-    }
-    snapshot["interrupted"] = json!(false);
-    view.update(cx, |view, cx| view.apply_snapshot(&snapshot, cx));
-    assert_eq!(told(&view, cx), (0, false));
+fn a_turn_a_server_stop_cut_is_said_until_the_next_one(cx: &mut TestAppContext) {
+    use pi_rpc::Incoming;
 
-    // Its conversation file gone, it comes back empty: nothing to load again.
     let (view, cx) = tab(cx);
-    snapshot["messages"] = json!([]);
-    for interrupted in [true, true, false, false, true] {
-        snapshot["interrupted"] = json!(interrupted);
-        view.update(cx, |view, cx| view.apply_snapshot(&snapshot, cx));
-        let shown = view.read_with(cx, |view, _| view.transcript.items.len());
-        assert_eq!(shown, usize::from(interrupted));
+    let snapshot = |messages: &Value, interrupted: bool| {
+        json!({"type": pi_rpc::remote::SNAPSHOT, "messages": messages,
+            "state": {"sessionId": "s1", "isStreaming": false}, "interrupted": interrupted})
+    };
+    let talk = json!([
+        {"role": "user", "content": "deploy it"},
+        {"role": "assistant", "stopReason": "toolUse", "content": [
+            {"type": "toolCall", "id": "c1", "name": "bash", "arguments": {}}]},
+    ]);
+    let none = json!([]);
+    let record = |kind: &str| json!({"type": kind});
+    let steps = [
+        (snapshot(&talk, true), true),
+        (snapshot(&talk, true), true),
+        // None of these is a turn.
+        (record("compaction_start"), true),
+        (record(pi_rpc::remote::RECONNECTING), true),
+        (record(pi_rpc::remote::AGENT_REPLACED), true),
+        (snapshot(&talk, true), true),
+        (record("agent_start"), false),
+        (record("agent_settled"), false),
+        (snapshot(&talk, false), false),
+        (snapshot(&none, true), true),
+        (snapshot(&none, true), true),
+        (snapshot(&none, false), false),
+        (snapshot(&none, true), true),
+        (record("agent_start"), false),
+        (snapshot(&talk, true), true),
+    ];
+    for (n, (event, says)) in steps.into_iter().enumerate() {
+        view.update_in(cx, |view, window, cx| {
+            view.handle_batch([Incoming::Event(event)], window, cx);
+        });
+        cx.run_until_parked();
+        let shown = cx.debug_bounds("turn-interrupted").is_some();
+        assert_eq!(shown, says, "step {n}");
     }
+    // `/new` and `/resume` leave the conversation it was cut in.
+    view.update(cx, |view, cx| {
+        view.reset_conversation();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("turn-interrupted").is_none());
 }
 
 /// A remote tab that attaches again gets a snapshot of what may be another
