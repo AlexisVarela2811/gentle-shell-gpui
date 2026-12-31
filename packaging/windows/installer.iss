@@ -47,9 +47,11 @@ Compression=lzma2/max
 SolidCompression=yes
 ; Close a running Gentle Shell before replacing it, and start it again after.
 CloseApplications=yes
-; Only the app and its server are asked to: the terminals' OpenConsole.exe goes
-; with the app, but Windows closes nothing when it is on the list.
-CloseApplicationsFilter=gentle-shell-*.exe
+; Only the app is asked to. Windows can't close its server nor the terminals'
+; OpenConsole.exe, neither of which has a window, and one that can't be closed
+; ends Setup there: a silent one stops with exit code 5 before any file, and
+; before StopServer. The terminals' go with the app; StopServer ends the server.
+CloseApplicationsFilter=gentle-shell-gpui.exe
 RestartApplications=yes
 ; `gsd` goes on the user PATH: tell running programs the environment changed.
 ChangesEnvironment=yes
@@ -128,12 +130,21 @@ end;
 
 procedure StopServer;
 var
-  Server: string;
+  Server, Old: string;
   Code: Integer;
 begin
   Server := ExpandConstant('{app}\gentle-shell-server.exe');
-  if FileExists(Server) then
-    Exec(Server, 'stop', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  if not FileExists(Server) then
+    exit;
+  Exec(Server, 'stop', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  // One that didn't stop keeps its file, which Setup could only skip, leaving
+  // the old server. A running exe can be renamed, so the new one goes in its
+  // place: the app then replaces the server that runs, and deletes this file
+  // on a later start.
+  Old := Server + '.old';
+  DeleteFile(Old);
+  if RenameFile(Server, Old) then
+    DeleteFile(Old);
 end;
 
 function PathHasEntry(Path, Entry: string): Boolean;
